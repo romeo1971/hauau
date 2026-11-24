@@ -1,6 +1,6 @@
 # Dokumentation
 
-Dieser Ordner enthält alle technischen Dokumentationen, Architektur-Entscheidungen und Konventionen für die Sunriza26-App.
+Dieser Ordner enthält die technischen Dokumentationen, Architektur-Entscheidungen und Konventionen für die Hauau-App.
 
 ## Inhalte
 

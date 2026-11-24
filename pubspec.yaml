@@ -128,8 +128,6 @@ flutter:
     - assets/universalVideo/
     - assets/screenshots/
     - assets/scraped/data/
-    - .env.dev
-    - .env.prod
     - assets/lang/
     - assets/legal/
   generate: true

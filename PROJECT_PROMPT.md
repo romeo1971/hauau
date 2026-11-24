@@ -204,14 +204,11 @@ OpenAI API (LLM & Embeddings)
 
 ### **Deployment-Befehle:**
 ```bash
-# Cloud Functions deployen
-cd functions
-npm install
-firebase deploy --only functions
+# Vollständigen Dev-Deploy mit passendem Einstiegspunkt
+./scripts/firebase_deploy_all.sh -p hauau-dev
 
-# Flutter App builden
-flutter build web
-firebase deploy --only hosting
+# Vollständigen Prod-Deploy mit passendem Einstiegspunkt
+./scripts/firebase_deploy_all.sh -p hauau-prod
 ```
 
 ---

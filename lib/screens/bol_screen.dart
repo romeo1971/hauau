@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import '../services/shared_moments_service.dart';
 import '../models/shared_moment.dart';
 import '../services/media_service.dart';
+import '../services/avatar_section_session.dart';
 import '../models/media_models.dart';
 import '../services/localization_service.dart';
 import 'package:provider/provider.dart';
@@ -52,7 +53,7 @@ class _BolScreenState extends State<BolScreen> {
   }
 
   Future<void> _load({bool force = false}) async {
-    String effectiveAvatarId = _effectiveAvatarId;
+    String effectiveAvatarId = widget.avatarId;
     if (effectiveAvatarId.isEmpty && kIsWeb) {
       try {
         final raw = web.getSessionStorage('last_bol_avatar');
@@ -87,8 +88,11 @@ class _BolScreenState extends State<BolScreen> {
 
     setState(() => _loading = true);
     try {
-      final list = await _svc.list(_effectiveAvatarId);
-      final medias = await _mediaSvc.list(_effectiveAvatarId);
+      final visit = AvatarSectionSession.lookup(effectiveAvatarId);
+      final list = await _svc.list(effectiveAvatarId, visit: visit);
+      final medias = list.isEmpty
+          ? <AvatarMedia>[]
+          : await _mediaSvc.list(effectiveAvatarId, visit: visit);
       if (!mounted) return;
       setState(() {
         _items = list;
@@ -111,6 +115,11 @@ class _BolScreenState extends State<BolScreen> {
   }
 
   void _handleBackNavigation(BuildContext context) async {
+    if (ModalRoute.of(context)?.settings.arguments != null &&
+        Navigator.canPop(context)) {
+      Navigator.pop(context);
+      return;
+    }
     if (widget.fromScreen == 'avatar-list') {
       Navigator.pushNamedAndRemoveUntil(
         context,

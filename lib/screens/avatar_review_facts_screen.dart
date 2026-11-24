@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
 import '../services/avatar_service.dart';
+import '../services/avatar_section_session.dart';
 
 class AvatarReviewFactsScreen extends StatefulWidget {
   final String avatarId;
@@ -28,7 +29,9 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
   bool _isLoading = false;
   bool _isLoadingMore = false;
   bool _hasMore = false;
-  int? _cursor;
+  String? _cursor;
+  bool _loadFailed = false;
+  int _request = 0;
   String _statusFilter = 'pending';
   final Set<String> _processing = {};
 
@@ -45,24 +48,31 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
     super.dispose();
   }
 
-  Future<void> _fetchFacts({bool reset = false}) async {
-    if (_isLoading || _isLoadingMore) return;
+  Future<void> _fetchFacts({bool reset = false, bool fresh = false}) async {
+    if (!reset && (_isLoading || _isLoadingMore)) return;
+    final request = ++_request;
     setState(() {
       if (reset) {
         _isLoading = true;
+        _isLoadingMore = false;
+        _loadFailed = false;
       } else {
         _isLoadingMore = true;
       }
     });
     try {
-      final response = await _service.fetchFacts(
-        widget.avatarId,
-        status: _statusFilter,
-        cursor: reset ? null : _cursor,
-      );
+      final cursor = reset ? null : _cursor;
+      final status = _statusFilter;
+      final visit = AvatarSectionSession.lookup(widget.avatarId);
+      Future<FactListResponse> fetch() =>
+          _service.fetchFacts(widget.avatarId, status: status, cursor: cursor);
+      final response =
+          await (visit?.value(('facts', status, cursor), fetch, fresh: fresh) ??
+              fetch());
+      if (!mounted || request != _request) return;
       setState(() {
         if (reset) {
-          _facts = response.items;
+          _facts = List.of(response.items);
         } else {
           _facts.addAll(response.items);
         }
@@ -70,15 +80,18 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
         _cursor = response.nextCursor;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || request != _request) return;
+      setState(() => _loadFailed = true);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Fakten konnten nicht geladen werden: $e')),
       );
     } finally {
-      setState(() {
-        _isLoading = false;
-        _isLoadingMore = false;
-      });
+      if (mounted && request == _request) {
+        setState(() {
+          _isLoading = false;
+          _isLoadingMore = false;
+        });
+      }
     }
   }
 
@@ -103,6 +116,8 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
         factId: item.factId,
         newStatus: status,
       );
+      AvatarSectionSession.lookup(widget.avatarId)?.invalidateValues();
+      if (!mounted) return;
       setState(() {
         _processing.remove(item.factId);
         _facts = _facts
@@ -125,6 +140,7 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
         ),
       );
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _processing.remove(item.factId);
       });
@@ -146,6 +162,11 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
   }
 
   void _handleBackNavigation(BuildContext context) async {
+    if (ModalRoute.of(context)?.settings.arguments != null &&
+        Navigator.canPop(context)) {
+      Navigator.pop(context);
+      return;
+    }
     if (widget.fromScreen == 'avatar-list') {
       // Von "Meine Avatare" → zurück zu "Meine Avatare" (ALLE Screens schließen)
       Navigator.pushNamedAndRemoveUntil(
@@ -190,9 +211,19 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
           _buildFilterBar(),
           Expanded(
             child: RefreshIndicator(
-              onRefresh: () => _fetchFacts(reset: true),
+              onRefresh: () => _fetchFacts(reset: true, fresh: true),
               child: _isLoading
                   ? const Center(child: CircularProgressIndicator())
+                  : _loadFailed && _facts.isEmpty
+                  ? Center(
+                      child: IconButton(
+                        tooltip: MaterialLocalizations.of(
+                          context,
+                        ).refreshIndicatorSemanticLabel,
+                        icon: const Icon(Icons.refresh),
+                        onPressed: () => _fetchFacts(reset: true, fresh: true),
+                      ),
+                    )
                   : _facts.isEmpty
                   ? ListView(
                       children: const [
@@ -423,7 +454,7 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
               'avatars.refreshTooltip',
             ),
             icon: const Icon(Icons.refresh, color: Colors.white70),
-            onPressed: () => _fetchFacts(reset: true),
+            onPressed: () => _fetchFacts(reset: true, fresh: true),
           ),
         ],
       ),

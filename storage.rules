@@ -38,8 +38,7 @@ service firebase.storage {
                       (
                         (firestore.exists(/databases/(default)/documents/avatars/$(avatarId)) &&
                          firestore.get(/databases/(default)/documents/avatars/$(avatarId)).data.userId == request.auth.uid) ||
-                        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)/avatars/$(avatarId)) ||
-                        resource != null  // Erlaube Löschen wenn Datei existiert (keine Firestore-Prüfung)
+                        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)/avatars/$(avatarId))
                       );
     }
 

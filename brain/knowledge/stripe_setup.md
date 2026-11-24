@@ -7,9 +7,9 @@
 cd functions
 
 # Test Keys von https://dashboard.stripe.com/test/apikeys
-firebase functions:config:set stripe.secret_key="sk_test_YOUR_TEST_KEY"
-firebase functions:config:set stripe.webhook_secret="whsec_YOUR_WEBHOOK_SECRET"
-firebase functions:config:set app.url="http://localhost:4202"
+firebase functions:config:set stripe.secret_key="sk_test_YOUR_TEST_KEY" --project hauau-dev
+firebase functions:config:set stripe.webhook_secret="whsec_YOUR_WEBHOOK_SECRET" --project hauau-dev
+firebase functions:config:set app.url="http://localhost:4202" --project hauau-dev
 
 # Config anzeigen
 firebase functions:config:get
@@ -30,7 +30,7 @@ npm install stripe@latest
 
 ### 4. Functions deployen
 ```bash
-firebase deploy --only functions:createCreditsCheckoutSession,functions:stripeWebhook
+firebase deploy --only functions:createCreditsCheckoutSession,functions:stripeWebhook --project hauau-dev
 ```
 
 ## Stripe Dashboard Setup
@@ -44,7 +44,7 @@ firebase deploy --only functions:createCreditsCheckoutSession,functions:stripeWe
 2. "Add endpoint"
 3. URL: `https://YOUR_REGION-YOUR_PROJECT.cloudfunctions.net/stripeWebhook`
 4. Events auswählen: `checkout.session.completed`
-5. Webhook Secret kopieren → `firebase functions:config:set stripe.webhook_secret="whsec_..."`
+5. Webhook Secret kopieren → `firebase functions:config:set stripe.webhook_secret="whsec_..." --project hauau-dev`
 
 ## Test Cards (Stripe Test Mode)
 
@@ -133,7 +133,7 @@ https://dashboard.stripe.com/test/payments
 
 ### "Function not found"
 ```bash
-firebase deploy --only functions
+firebase deploy --only functions --project hauau-dev
 ```
 
 ### Webhook nicht erreichbar
@@ -157,10 +157,10 @@ stripe listen --forward-to localhost:5001/YOUR_PROJECT/us-central1/stripeWebhook
 3. Webhook für Production URL einrichten
 4. Config updaten:
 ```bash
-firebase functions:config:set stripe.secret_key="sk_live_..."
-firebase functions:config:set stripe.webhook_secret="whsec_live_..."
-firebase functions:config:set app.url="https://your-production-url.com"
-firebase deploy --only functions
+firebase functions:config:set stripe.secret_key="sk_live_..." --project hauau-prod
+firebase functions:config:set stripe.webhook_secret="whsec_live_..." --project hauau-prod
+firebase functions:config:set app.url="https://your-production-url.com" --project hauau-prod
+firebase deploy --only functions --project hauau-prod
 ```
 
 ## Sicherheit

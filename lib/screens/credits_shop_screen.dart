@@ -12,6 +12,7 @@ class CreditsShopScreen extends StatefulWidget {
 }
 
 class _CreditsShopScreenState extends State<CreditsShopScreen> {
+  bool _checkoutBusy = false;
   String _currency = '€'; // € oder $
   // Basis-Euro-Beträge für Standardpakete (Kauflogik bleibt kompatibel)
   final List<int> _creditPackages = [5, 10, 25, 50, 100]; // in Euro (Basis)
@@ -62,7 +63,7 @@ class _CreditsShopScreenState extends State<CreditsShopScreen> {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: () => _purchaseCredits(euroAmount, credits, price, totalPrice),
+          onTap: _checkoutBusy ? null : () => _purchaseCredits(euroAmount, credits, price, totalPrice),
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Row(
@@ -476,7 +477,7 @@ class _CreditsShopScreenState extends State<CreditsShopScreen> {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: () => _purchaseCredits(euroAmount, credits, price, totalPrice),
+          onTap: _checkoutBusy ? null : () => _purchaseCredits(euroAmount, credits, price, totalPrice),
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Row(
@@ -587,13 +588,17 @@ class _CreditsShopScreenState extends State<CreditsShopScreen> {
   }
 
   /// Kaufe Credits
-  void _purchaseCredits(
+  Future<void> _purchaseCredits(
     int euroAmount,
     int credits,
     double price,
     double totalPrice,
-  ) {
-    showDialog(
+  ) async {
+    if (_checkoutBusy) return;
+    setState(() => _checkoutBusy = true);
+    bool answered = false;
+    try {
+      final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         backgroundColor: const Color(0xFF1A1A1A),
@@ -715,8 +720,9 @@ class _CreditsShopScreenState extends State<CreditsShopScreen> {
           ),
           ElevatedButton(
             onPressed: () {
-              Navigator.pop(context);
-              _startStripeCheckout(euroAmount, credits, totalPrice);
+              if (answered) return;
+              answered = true;
+              Navigator.pop(context, true);
             },
             style: ElevatedButton.styleFrom(
               backgroundColor: AppColors.lightBlue,
@@ -729,6 +735,10 @@ class _CreditsShopScreenState extends State<CreditsShopScreen> {
         ],
       ),
     );
+      if (confirmed == true && mounted) await _startStripeCheckout(euroAmount, credits, totalPrice);
+    } finally {
+      if (mounted) setState(() => _checkoutBusy = false);
+    }
   }
 
   /// Startet Stripe-Checkout via Cloud Function
@@ -737,14 +747,13 @@ class _CreditsShopScreenState extends State<CreditsShopScreen> {
     int credits,
     double totalPrice,
   ) async {
+    final nav = Navigator.of(context, rootNavigator: true);
+    final loading = DialogRoute<void>(
+      context: context, barrierDismissible: false,
+      builder: (context) => Center(child: _gmbcSpinner()),
+    );
+    nav.push(loading);
     try {
-      // Loading anzeigen
-      if (!mounted) return;
-      showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => Center(child: _gmbcSpinner()),
-      );
 
       // Cloud Function aufrufen
       final functions = FirebaseFunctions.instance;
@@ -757,7 +766,7 @@ class _CreditsShopScreenState extends State<CreditsShopScreen> {
       });
 
       // Loading schließen
-      if (mounted) Navigator.pop(context);
+      if (loading.isActive) nav.removeRoute(loading);
 
       final checkoutUrl = result.data['url'] as String?;
       if (checkoutUrl == null) {
@@ -794,9 +803,7 @@ class _CreditsShopScreenState extends State<CreditsShopScreen> {
       debugPrint('Fehler beim Stripe-Checkout: $e');
 
       // Loading schließen falls noch offen
-      if (mounted && Navigator.canPop(context)) {
-        Navigator.pop(context);
-      }
+      if (loading.isActive) nav.removeRoute(loading);
 
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

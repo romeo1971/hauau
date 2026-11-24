@@ -2,84 +2,26 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'dart:io';
 import 'package:googleapis/vision/v1.dart';
-import 'package:googleapis_auth/auth_io.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 
 class CloudVisionService {
   static final CloudVisionService _instance = CloudVisionService._internal();
   factory CloudVisionService() => _instance;
   CloudVisionService._internal();
 
-  VisionApi? _visionApi;
-  bool _initialized = false;
-  bool _useCloudAPI = false; // Fallback auf lokale ML Kit
-
-  /// Initialisiert die Vision API (muss vor erster Verwendung aufgerufen werden)
-  Future<void> initialize() async {
-    if (_initialized) return;
-
-    try {
-      // API Key aus Env-Datei laden (getrimmt)
-      final raw = dotenv.env['GOOGLE_CLOUD_VISION_API_KEY'] ?? '';
-      final apiKey = raw.trim();
-      if (apiKey.isEmpty) {
-        throw Exception('GOOGLE_CLOUD_VISION_API_KEY fehlt in Env-Konfiguration');
-      }
-
-      final authClient = clientViaApiKey(apiKey);
-
-      _visionApi = VisionApi(authClient);
-      _useCloudAPI = true;
-      _initialized = true;
-      debugPrint('✅ Google Cloud Vision API mit API Key initialisiert');
-    } catch (e) {
-      debugPrint('❌ Fehler bei Vision API Initialisierung: $e');
-      debugPrint('💡 Verwende lokale ML Kit als Fallback');
-      _useCloudAPI = false;
-      _initialized = true;
-    }
+  Future<List<String>> analyzeImage(String imagePath) async {
+    return analyzeImageBytes(await File(imagePath).readAsBytes());
   }
 
-  /// Analysiert ein Bild mit Google Cloud Vision API
-  Future<List<String>> analyzeImage(String imagePath) async {
-    if (!_initialized) await initialize();
-
-    // Cloud API verwenden - KEIN Fallback!
-    if (!_useCloudAPI || _visionApi == null) {
-      debugPrint('❌ Cloud API nicht verfügbar - KEINE Tags');
-      return [];
-    }
-
+  Future<List<String>> analyzeImageBytes(Uint8List bytes) async {
     try {
-      final file = File(imagePath);
-      final bytes = await file.readAsBytes();
-      final base64Image = base64Encode(bytes);
-
-      final request = BatchAnnotateImagesRequest(
-        requests: [
-          AnnotateImageRequest(
-            image: Image(content: base64Image),
-            features: [
-              // Alle Features für maximale Erkennung
-              Feature(type: 'LABEL_DETECTION', maxResults: 50),
-              Feature(type: 'OBJECT_LOCALIZATION', maxResults: 50),
-              Feature(type: 'FACE_DETECTION', maxResults: 50),
-              Feature(type: 'TEXT_DETECTION', maxResults: 50),
-              Feature(type: 'DOCUMENT_TEXT_DETECTION', maxResults: 50),
-              Feature(type: 'SAFE_SEARCH_DETECTION', maxResults: 10),
-              Feature(type: 'IMAGE_PROPERTIES', maxResults: 10),
-              Feature(type: 'CROP_HINTS', maxResults: 10),
-              Feature(type: 'WEB_DETECTION', maxResults: 50),
-              Feature(type: 'PRODUCT_SEARCH', maxResults: 50),
-              Feature(type: 'LANDMARK_DETECTION', maxResults: 50),
-              Feature(type: 'LOGO_DETECTION', maxResults: 50),
-            ],
-          ),
-        ],
-      );
-
-      final response = await _visionApi!.images.annotate(request);
-      final annotations = response.responses?.first;
+      final result = await FirebaseFunctions.instance
+          .httpsCallable('annotateAvatarImage')
+          .call({'image': base64Encode(bytes)});
+      final data = jsonDecode(jsonEncode(result.data)) as Map<String, dynamic>;
+      final annotations = BatchAnnotateImagesResponse.fromJson(
+        data,
+      ).responses?.first;
 
       if (annotations == null) return [];
 
@@ -481,22 +423,5 @@ class CloudVisionService {
     }
 
     return false;
-  }
-
-  /// Test-Funktion für die Vision API
-  Future<void> testVisionAPI() async {
-    debugPrint('🧪 Teste Google Cloud Vision API...');
-
-    if (!_initialized) {
-      await initialize();
-    }
-
-    if (_useCloudAPI) {
-      debugPrint('✅ Google Cloud Vision API ist bereit!');
-      debugPrint('🔍 Lade ein Bild hoch um die KI-Tags zu sehen');
-    } else {
-      debugPrint('❌ Google Cloud Vision API ist nicht verfügbar');
-      debugPrint('💡 Bitte folge der Anleitung in GOOGLE_CLOUD_SETUP.md');
-    }
   }
 }

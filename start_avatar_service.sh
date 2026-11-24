@@ -1,6 +1,6 @@
 #!/bin/bash
 # BitHuman Avatar Service Starter
-cd /Users/hhsw/Desktop/sunriza26
+cd "$(dirname "$0")" || exit 1
 source venv/bin/activate
 
 # BitHuman API-Key setzen

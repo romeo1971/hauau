@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../../theme/app_theme.dart';
+import '../../../models/profile_media.dart';
 import 'details_media_tab_button.dart';
 
 /// Navigationsleiste für Media-Bereich (Images/Videos)
@@ -8,9 +9,9 @@ class MediaNavigationBar extends StatelessWidget {
   final String currentViewMode;
   final int imageCount;
   final ValueChanged<String> onTabChanged;
-  final VoidCallback onUpload;
+  final VoidCallback? onUpload;
   final VoidCallback onInfoPressed;
-  final VoidCallback onViewModeToggle;
+  final VoidCallback? onViewModeToggle;
   final String? slug;
   final VoidCallback? onCreateSlug;
   final VoidCallback? onShowSlug;
@@ -60,13 +61,18 @@ class MediaNavigationBar extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(left: 8),
                 child: MouseRegion(
-                  cursor: (currentTab == 'images' && imageCount >= 15)
+                  cursor:
+                      onUpload == null ||
+                          (currentTab == 'images' &&
+                              imageCount >= ProfileMedia.imageLimit)
                       ? SystemMouseCursors.forbidden
                       : SystemMouseCursors.click,
                   child: SizedBox(
                     height: 35,
                     child: TextButton(
-                      onPressed: (currentTab == 'images' && imageCount >= 15)
+                      onPressed:
+                          (currentTab == 'images' &&
+                              imageCount >= ProfileMedia.imageLimit)
                           ? null
                           : onUpload,
                       style: ButtonStyle(
@@ -99,8 +105,9 @@ class MediaNavigationBar extends StatelessWidget {
                   child: InkWell(
                     onTap: onCreateSlug,
                     child: ShaderMask(
-                      shaderCallback: (b) =>
-                          Theme.of(context).extension<AppGradients>()!.magentaBlue.createShader(b),
+                      shaderCallback: (b) => Theme.of(
+                        context,
+                      ).extension<AppGradients>()!.magentaBlue.createShader(b),
                       child: const Text(
                         'Avatar URL anlegen',
                         style: TextStyle(
@@ -119,8 +126,9 @@ class MediaNavigationBar extends StatelessWidget {
                   child: InkWell(
                     onTap: onShowSlug,
                     child: ShaderMask(
-                      shaderCallback: (b) =>
-                          Theme.of(context).extension<AppGradients>()!.magentaBlue.createShader(b),
+                      shaderCallback: (b) => Theme.of(
+                        context,
+                      ).extension<AppGradients>()!.magentaBlue.createShader(b),
                       child: const Text(
                         'URL',
                         style: TextStyle(
@@ -152,27 +160,28 @@ class MediaNavigationBar extends StatelessWidget {
                 ),
               ),
               // Toggle View-Mode (Kacheln / Liste) - ganz rechts
-              SizedBox(
-                height: 35,
-                width: 35,
-                child: TextButton(
-                  onPressed: onViewModeToggle,
-                  style: ButtonStyle(
-                    padding: const WidgetStatePropertyAll(EdgeInsets.zero),
-                    minimumSize: const WidgetStatePropertyAll(Size(35, 35)),
-                    backgroundColor: const WidgetStatePropertyAll(
-                      Colors.transparent,
+              if (onViewModeToggle != null)
+                SizedBox(
+                  height: 35,
+                  width: 35,
+                  child: TextButton(
+                    onPressed: onViewModeToggle,
+                    style: ButtonStyle(
+                      padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+                      minimumSize: const WidgetStatePropertyAll(Size(35, 35)),
+                      backgroundColor: const WidgetStatePropertyAll(
+                        Colors.transparent,
+                      ),
+                    ),
+                    child: Icon(
+                      currentViewMode == 'grid'
+                          ? Icons.view_list_outlined
+                          : Icons.grid_view_outlined,
+                      size: 20,
+                      color: Colors.white70,
                     ),
                   ),
-                  child: Icon(
-                    currentViewMode == 'grid'
-                        ? Icons.view_list_outlined
-                        : Icons.grid_view_outlined,
-                    size: 20,
-                    color: Colors.white70,
-                  ),
                 ),
-              ),
             ],
           ),
         ),

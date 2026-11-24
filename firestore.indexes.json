@@ -1,6 +1,15 @@
 {
   "indexes": [
     {
+      "collectionGroup": "avatarFactsQueue",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "avatar_id", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "avatars",
       "queryScope": "COLLECTION",
       "fields": [

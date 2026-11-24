@@ -5,13 +5,13 @@ import 'package:flutter/foundation.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:crop_your_image/crop_your_image.dart' as cyi;
 import 'package:file_picker/file_picker.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
-import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:path/path.dart' as p;
@@ -34,8 +34,12 @@ import '../services/firebase_storage_service.dart';
 import '../services/geo_service.dart';
 import '../services/localization_service.dart';
 import '../services/media_service.dart';
+import '../services/avatar_section_session.dart';
 import '../services/video_trim_service.dart';
 import '../models/media_models.dart';
+import '../models/profile_media.dart';
+import '../widgets/media/media_progress_dialog.dart';
+import '../widgets/media/profile_image_crop_dialog.dart';
 import '../theme/app_theme.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
 // import '../widgets/video_player_widget.dart'; // Jetzt in VideoMediaSection Widget
@@ -166,6 +170,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       return null;
     }
   }
+
   String? _slugCache;
   String? _pendingAvatarId; // für Navigation mit nur avatarId
   final List<String> _imageUrls = [];
@@ -195,109 +200,210 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   bool _isGeneratingLiveAvatar = false;
   String? _liveAvatarAgentId;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
-      _avatarDocSubscription;
+  _avatarDocSubscription;
 
-  // Timeline-Daten in Firebase speichern
-  Future<void> _saveTimelineData() async {
-    if (_avatarData == null) return;
+  bool _profileMediaBusy = false;
 
-    // WICHTIG: Hero-Image (Index 0) ist IMMER aktiv & sichtbar!
-    if (_imageUrls.isNotEmpty) {
-      final heroUrl = _imageUrls[0];
-      _imageActive[heroUrl] = true;
-      _imageExplorerVisible[heroUrl] = true;
-    }
-
-    // Sicherstellen, dass ALLE Bilder eine Duration haben (Min: 60 Sekunden = 1 Minute)
-    for (final url in _imageUrls) {
-      final current = _imageDurations[url];
-      if (current == null || current < 60) {
-        _imageDurations[url] = 60; // Minimum 1 Minute
+  Future<void> _runProfileAction(Future<void> Function() action) async {
+    if (_profileMediaBusy || _avatarData == null || !mounted) return;
+    setState(() => _profileMediaBusy = true);
+    try {
+      await action();
+    } catch (error) {
+      if (mounted) {
+        _showSystemSnack(
+          context.read<LocalizationService>().t(
+            'avatars.details.saveError',
+            params: {'msg': error.toString()},
+          ),
+        );
       }
-    }
-
-    try {
-      await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_avatarData!.id)
-          .update({
-            'imageTimeline': {
-              'durations': _imageDurations,
-              'loopMode': _isImageLoopMode,
-              'enabled': _isTimelineEnabled,
-              'active': _imageActive,
-              'explorerVisible': _imageExplorerVisible,
-            },
-          });
-      debugPrint('✅ Timeline-Daten gespeichert (Hero immer aktiv & sichtbar)');
-    } catch (e) {
-      debugPrint('❌ Fehler beim Speichern der Timeline-Daten: $e');
+    } finally {
+      if (mounted) setState(() => _profileMediaBusy = false);
     }
   }
 
-  // Video-Audio Toggle + Firestore speichern ✅
-  void _toggleVideoAudio(String url) async {
-    if (_avatarData == null) return;
-
-    setState(() {
-      _videoAudioEnabled[url] = !(_videoAudioEnabled[url] ?? false);
+  Future<void> _writeProfileMedia({
+    required String avatarId,
+    required bool video,
+    required void Function(ProfileMedia) change,
+    void Function(Transaction)? writeDocuments,
+    Iterable<QueryDocumentSnapshot<Map<String, dynamic>>> originals = const [],
+    bool invalidateDynamics = false,
+    String? confirmedDynamicsUrl,
+    bool retrain = false,
+  }) async {
+    final db = FirebaseFirestore.instance;
+    final ref = db.collection('avatars').doc(avatarId);
+    final result = await db.runTransaction((tx) async {
+      final data = (await tx.get(ref)).data();
+      if (data == null) throw StateError('Avatar');
+      for (final source in originals) {
+        final latest = await tx.get(source.reference);
+        if (latest.data()?['url'] != source.data()['url']) {
+          throw StateError('Media has changed');
+        }
+      }
+      final media = ProfileMedia.fromAvatar(data, video: video);
+      final previousSelection = media.hero;
+      change(media);
+      // A first upload may set a default, but must never invalidate an existing generated video silently.
+      if (video &&
+          retrain &&
+          previousSelection == null &&
+          data['dynamics']?['basic']?['video_url'] != null) {
+        media.hero = null;
+      }
+      final resetDynamics =
+          invalidateDynamics ||
+          (video && retrain && previousSelection == null && media.hero != null);
+      final training = Map<String, dynamic>.from(data['training'] ?? {});
+      final update = <String, dynamic>{
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      };
+      if (video) {
+        update['videoUrls'] = media.urls;
+        update['videoAudioEnabled'] = media.audio;
+        update['training.heroVideoUrl'] = media.hero ?? FieldValue.delete();
+        if (media.hero == null) {
+          training.remove('heroVideoUrl');
+        } else {
+          training['heroVideoUrl'] = media.hero;
+        }
+        if (resetDynamics) {
+          if (data['dynamics']?['basic']?['video_url'] !=
+              confirmedDynamicsUrl) {
+            throw StateError('Basic Dynamics video changed');
+          }
+          update['dynamics.basic.video_url'] = FieldValue.delete();
+          update['dynamics.basic.status'] = 'pending';
+        }
+      } else {
+        update['imageUrls'] = media.urls;
+        update['avatarImageUrl'] = media.hero ?? FieldValue.delete();
+        update['imageTimeline'] = media.imageTimeline;
+      }
+      if (retrain) {
+        final images = video
+            ? (data['imageUrls'] as List? ?? []).length
+            : media.urls.length;
+        final videos = video
+            ? media.urls.length
+            : (data['videoUrls'] as List? ?? []).length;
+        final texts = (data['textFileUrls'] as List? ?? []).length;
+        final written = (data['writtenTexts'] as List? ?? []).length;
+        final reset = {
+          'status': 'pending',
+          'needsRetrain': true,
+          'startedAt': null,
+          'finishedAt': null,
+          'lastRunAt': null,
+          'progress': 0.0,
+          'totalChunks': 0,
+          'chunkSize': 0,
+          'totalTokens': 0,
+          'vector': null,
+          'lastError': null,
+          'jobId': null,
+          'totalDocuments': images + videos + texts + written,
+          'totalFiles': {
+            'images': images,
+            'videos': videos,
+            'texts': texts,
+            'others': 0,
+          },
+        };
+        training.addAll(reset);
+        for (final entry in reset.entries) {
+          update['training.${entry.key}'] = entry.value;
+        }
+      }
+      tx.update(ref, update);
+      writeDocuments?.call(tx);
+      return (media, training, resetDynamics);
     });
-
-    try {
-      await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_avatarData!.id)
-          .update({'videoAudioEnabled': _videoAudioEnabled});
-      debugPrint(
-        '✅ Video-Audio-Toggle gespeichert: $url → ${_videoAudioEnabled[url]}',
-      );
-    } catch (e) {
-      debugPrint('❌ Fehler beim Speichern Video-Audio: $e');
-    }
-  }
-
-  // Hero-Image setzen (ZENTRAL) - garantiert immer active & visible
-  void _setHeroImage(String url) {
-    _profileImageUrl = url;
-    _imageActive[url] = true;
-    _imageExplorerVisible[url] = true;
-    debugPrint('✅ Hero-Image gesetzt (immer aktiv & sichtbar): $url');
-  }
-
-  // Hero-Image & imageUrls in Firebase speichern
-  Future<void> _saveHeroImageAndUrls() async {
-    if (_avatarData == null) return;
-
-    // WICHTIG: Hero-Image (Index 0) ist IMMER aktiv & sichtbar!
-    if (_imageUrls.isNotEmpty) {
-      final heroUrl = _imageUrls[0];
-      _imageActive[heroUrl] = true;
-      _imageExplorerVisible[heroUrl] = true;
-    }
-
-    try {
-      await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_avatarData!.id)
-          .update({
-            'avatarImageUrl': _profileImageUrl,
-            'imageUrls': _imageUrls,
+    if (!mounted || _avatarData?.id != avatarId) return;
+    final (media, training, resetDynamics) = result;
+    final previousHero = _getHeroVideoUrl();
+    setState(() {
+      if (video) {
+        _videoUrls
+          ..clear()
+          ..addAll(media.urls);
+        _videoAudioEnabled
+          ..clear()
+          ..addAll(media.audio.cast<String, bool>());
+        if (resetDynamics) {
+          _dynamicsData['basic']?['video_url'] = null;
+          _dynamicsData['basic']?['status'] = 'pending';
+        }
+      } else {
+        _imageUrls
+          ..clear()
+          ..addAll(media.urls);
+        _profileImageUrl = media.hero;
+        _isImageLoopMode = media.timeline['loopMode'] as bool? ?? true;
+        _isTimelineEnabled = media.timeline['enabled'] as bool? ?? true;
+        _imageActive
+          ..clear()
+          ..addAll(media.active.cast<String, bool>());
+        _imageExplorerVisible
+          ..clear()
+          ..addAll(media.visible.cast<String, bool>());
+        _imageDurations
+          ..clear()
+          ..addAll({
+            for (final e in media.durations.entries)
+              if (e.value is num) e.key: (e.value as num).round(),
           });
-      debugPrint(
-        '✅ Hero-Image & imageUrls gespeichert: ${_imageUrls.length} Bilder, Hero: $_profileImageUrl',
+      }
+      _avatarData = _avatarData!.copyWith(
+        imageUrls: List.of(_imageUrls),
+        videoUrls: List.of(_videoUrls),
+        avatarImageUrl: _profileImageUrl,
+        clearAvatarImageUrl: _profileImageUrl == null,
+        training: training,
+        updatedAt: DateTime.now(),
       );
-    } catch (e) {
-      debugPrint('❌ Fehler beim Speichern von Hero-Image & imageUrls: $e');
+    });
+    if (video && previousHero != media.hero) {
+      unawaited(_initInlineFromHero());
+      unawaited(_checkHeroVideoDuration());
     }
+  }
+
+  Future<void> _changeImageSettings(void Function(ProfileMedia) change) =>
+      _runProfileAction(
+        () => _writeProfileMedia(
+          avatarId: _avatarData!.id,
+          video: false,
+          change: change,
+        ),
+      );
+
+  Future<void> _selectProfileImage(String url) async {
+    if (_isDeleteMode) return;
+    await _runProfileAction(
+      () => _writeProfileMedia(
+        avatarId: _avatarData!.id,
+        video: false,
+        change: (media) => media.select(url),
+      ),
+    );
   }
 
   // Timeline-Daten aus Firebase laden
-  Future<void> _loadTimelineData(String avatarId) async {
+  Future<void> _loadTimelineData(
+    String avatarId, {
+    DocumentSnapshot<Map<String, dynamic>>? snapshot,
+  }) async {
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .get();
+      final doc =
+          snapshot ??
+          await FirebaseFirestore.instance
+              .collection('avatars')
+              .doc(avatarId)
+              .get();
       if (doc.exists && doc.data() != null) {
         // Timeline-Daten laden
         final timeline = doc.data()!['imageTimeline'] as Map<String, dynamic>?;
@@ -347,8 +453,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           }
 
           // WICHTIG: Hero-Image (Index 0) ist IMMER aktiv & sichtbar!
-          if (_imageUrls.isNotEmpty) {
-            final heroUrl = _imageUrls[0];
+          if (_profileImageUrl != null) {
+            final heroUrl = _profileImageUrl!;
             _imageActive[heroUrl] = true;
             _imageExplorerVisible[heroUrl] = true;
             debugPrint('✅ Hero-Image IMMER aktiv & sichtbar: $heroUrl');
@@ -408,7 +514,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Inline-Vorschaubild nicht nötig, Thumbnails entstehen in den Tiles per FutureBuilder
   final Map<String, Uint8List> _videoThumbCache = {};
   final Map<String, Future<Uint8List?>> _videoThumbFutureCache = {};
-  String? _currentInlineUrl; // merkt die aktuell dargestellte Hero-Video-URL
+
   // bool _autoVideoHeroApplied = false;
   final Set<String> _selectedRemoteImages = {};
   final Set<String> _selectedLocalImages = {};
@@ -681,6 +787,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final seconds = totalSeconds % 60;
     return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
   }
+
   // Explorer-Info-Dialog anzeigen
   Future<void> _showExplorerInfoDialog({bool forceShow = false}) async {
     final prefs = await SharedPreferences.getInstance();
@@ -872,16 +979,19 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   // Lade OriginalFileNames aus Firestore Media-Docs
-  Future<void> _loadMediaOriginalNames(String avatarId) async {
+  Future<void> _loadMediaOriginalNames(
+    String avatarId, {
+    AvatarSectionSession? visit,
+  }) async {
     try {
-      final mediaList = await _mediaSvc.list(avatarId);
+      final mediaList = await _mediaSvc.list(avatarId, visit: visit);
       if (!mounted) return;
-      
+
       String stripQuery(String u) {
         final i = u.indexOf('?');
         return i == -1 ? u : u.substring(0, i);
       }
-      
+
       setState(() {
         _mediaOriginalNames.clear();
         _mediaThumbUrls.clear();
@@ -911,7 +1021,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       final i = u.indexOf('?');
       return i == -1 ? u : u.substring(0, i);
     }
-    
+
     final base = stripQuery(url);
     return _mediaThumbUrls[base];
   }
@@ -966,10 +1076,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       personDataChanged = true;
     }
     // Begrüßungstext (Baseline = initialer Text im Controller, sonst gespeicherter Wert)
-    final baselineGreeting =
-        _greetingBaseline ?? current.greetingText ?? '';
-    final greetingChanged =
-        _greetingController.text.trim() != baselineGreeting;
+    final baselineGreeting = _greetingBaseline ?? current.greetingText ?? '';
+    final greetingChanged = _greetingController.text.trim() != baselineGreeting;
     if (greetingChanged) dirty = true;
 
     // Dates (nur Datum vergleichen)
@@ -1063,10 +1171,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
     });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
       final args = ModalRoute.of(context)?.settings.arguments;
       String? avatarIdFromArgs;
       if (args is AvatarData) {
-        _applyAvatar(args);
+        AvatarSectionSession.open(args);
         avatarIdFromArgs = args.id;
       } else if (args is Map && args['avatarId'] is String) {
         avatarIdFromArgs = (args['avatarId'] as String).trim();
@@ -1075,15 +1184,17 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
 
       // Fallback: Browser-Reload (Web) oder verlorene Navigation → letzte Avatar-ID aus SharedPreferences
-      if ((avatarIdFromArgs == null || avatarIdFromArgs.isEmpty) &&
-          kIsWeb) {
+      if ((avatarIdFromArgs == null || avatarIdFromArgs.isEmpty) && kIsWeb) {
         final prefs = await SharedPreferences.getInstance();
         avatarIdFromArgs = prefs.getString('lastAvatarDetailsId');
       }
 
       if (avatarIdFromArgs != null && avatarIdFromArgs.isNotEmpty) {
         _pendingAvatarId = avatarIdFromArgs;
-        _fetchLatest(avatarIdFromArgs);
+        _fetchLatest(
+          avatarIdFromArgs,
+          fallback: args is AvatarData ? args : null,
+        );
         // Für spätere Reloads merken
         try {
           final prefs = await SharedPreferences.getInstance();
@@ -1110,6 +1221,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     _birthDateController.dispose();
     _deathDateController.dispose();
     _regionInputController.dispose();
+    _inlineRequest++;
     _inlineVideoController?.dispose();
     // Audio-Testplayer sauber beenden
     try {
@@ -1148,8 +1260,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
     List<String> buildSuggestions() {
       final String first = _avatarData!.firstName.trim();
-      final String? nick = (_avatarData!.nickname ?? '').trim().isNotEmpty ? _avatarData!.nickname!.trim() : null;
-      final String? last = (_avatarData!.lastName ?? '').trim().isNotEmpty ? _avatarData!.lastName!.trim() : null;
+      final String? nick = (_avatarData!.nickname ?? '').trim().isNotEmpty
+          ? _avatarData!.nickname!.trim()
+          : null;
+      final String? last = (_avatarData!.lastName ?? '').trim().isNotEmpty
+          ? _avatarData!.lastName!.trim()
+          : null;
       final s = <String>{};
       if (nick != null) s.add(_slugify(nick));
       if (first.isNotEmpty && last != null) s.add(_slugify('$first $last'));
@@ -1170,17 +1286,26 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         return StatefulBuilder(
           builder: (ctx2, setDlg) => AlertDialog(
             backgroundColor: const Color(0xFF1A1A1A),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
             title: ShaderMask(
-              shaderCallback: (b) => Theme.of(ctx2).extension<AppGradients>()!.magentaBlue.createShader(b),
-              child: const Text('Avatar URL anlegen', style: TextStyle(color: Colors.white)),
+              shaderCallback: (b) => Theme.of(
+                ctx2,
+              ).extension<AppGradients>()!.magentaBlue.createShader(b),
+              child: const Text(
+                'Avatar URL anlegen',
+                style: TextStyle(color: Colors.white),
+              ),
             ),
             content: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Wähle deinen eindeutigen Namen (nur einmal festlegbar):',
-                    style: TextStyle(color: Colors.white70, fontSize: 13)),
+                const Text(
+                  'Wähle deinen eindeutigen Namen (nur einmal festlegbar):',
+                  style: TextStyle(color: Colors.white70, fontSize: 13),
+                ),
                 const SizedBox(height: 10),
                 Wrap(
                   spacing: 8,
@@ -1195,12 +1320,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                         });
                       },
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(16),
-                          gradient: Theme.of(ctx2).extension<AppGradients>()!.magentaBlue,
+                          gradient: Theme.of(
+                            ctx2,
+                          ).extension<AppGradients>()!.magentaBlue,
                         ),
-                        child: Text(s, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                        child: Text(
+                          s,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
                     );
                   }).toList(),
@@ -1244,11 +1380,17 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                               });
                               final fs = FirebaseFirestore.instance;
                               try {
-                                final q = await fs.collection('slugs').doc(slug).get();
+                                final q = await fs
+                                    .collection('slugs')
+                                    .doc(slug)
+                                    .get();
                                 setDlg(() {
                                   checking = false;
                                   checked = true;
-                                  available = !q.exists || (q.data()?['avatarId'] == _avatarData!.id);
+                                  available =
+                                      !q.exists ||
+                                      (q.data()?['avatarId'] ==
+                                          _avatarData!.id);
                                 });
                               } catch (_) {
                                 // Fallback bei fehlender Berechtigung → als nicht verfügbar markieren
@@ -1259,13 +1401,31 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                                 });
                               }
                             },
-                      child: checking ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Text('Prüfen'),
+                      child: checking
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text('Prüfen'),
                     ),
                     const SizedBox(width: 10),
                     if (checked && available)
-                      const Text('Verfügbar', style: TextStyle(color: Color(0xFF00FF94), fontWeight: FontWeight.w700))
+                      const Text(
+                        'Verfügbar',
+                        style: TextStyle(
+                          color: Color(0xFF00FF94),
+                          fontWeight: FontWeight.w700,
+                        ),
+                      )
                     else if (checked && !available)
-                      const Text('Schon vergeben', style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.w700)),
+                      const Text(
+                        'Schon vergeben',
+                        style: TextStyle(
+                          color: Colors.redAccent,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 8),
@@ -1276,14 +1436,20 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                     Expanded(
                       child: SelectableText(
                         'https://www.hauau.de/#/avatar/${ctrl.text}',
-                        style: const TextStyle(color: Colors.white54, fontSize: 12),
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 12,
+                        ),
                       ),
                     ),
                     IconButton(
-                      tooltip: (checked && available) ? 'URL kopieren' : 'Bitte zuerst prüfen',
+                      tooltip: (checked && available)
+                          ? 'URL kopieren'
+                          : 'Bitte zuerst prüfen',
                       onPressed: (checked && available)
                           ? () async {
-                              final url = 'https://www.hauau.de/#/avatar/${ctrl.text}';
+                              final url =
+                                  'https://www.hauau.de/#/avatar/${ctrl.text}';
                               await Clipboard.setData(ClipboardData(text: url));
                               if (context.mounted) {
                                 ScaffoldMessenger.of(context).showSnackBar(
@@ -1298,15 +1464,25 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                                   .extension<AppGradients>()!
                                   .magentaBlue
                                   .createShader(b),
-                              child: const Icon(Icons.copy, color: Colors.white, size: 18),
+                              child: const Icon(
+                                Icons.copy,
+                                color: Colors.white,
+                                size: 18,
+                              ),
                             )
-                          : const Icon(Icons.copy, color: Colors.white24, size: 18),
+                          : const Icon(
+                              Icons.copy,
+                              color: Colors.white24,
+                              size: 18,
+                            ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 10),
-                const Text('Achtung: Diese URL ist endgültig und kann später NICHT geändert werden.',
-                    style: TextStyle(color: Colors.white70, fontSize: 12)),
+                const Text(
+                  'Achtung: Diese URL ist endgültig und kann später NICHT geändert werden.',
+                  style: TextStyle(color: Colors.white70, fontSize: 12),
+                ),
               ],
             ),
             actions: [
@@ -1324,7 +1500,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                           await fs.runTransaction((tx) async {
                             final slugRef = fs.collection('slugs').doc(slug);
                             final snap = await tx.get(slugRef);
-                            if (snap.exists && snap.data()?['avatarId'] != _avatarData!.id) {
+                            if (snap.exists &&
+                                snap.data()?['avatarId'] != _avatarData!.id) {
                               throw Exception('exists');
                             }
                             tx.set(slugRef, {'avatarId': _avatarData!.id});
@@ -1332,7 +1509,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                               fs.collection('avatars').doc(_avatarData!.id),
                               {
                                 'slug': slug,
-                                'updatedAt': DateTime.now().millisecondsSinceEpoch,
+                                'updatedAt':
+                                    DateTime.now().millisecondsSinceEpoch,
                               },
                               SetOptions(merge: true),
                             );
@@ -1340,14 +1518,20 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                           if (mounted) {
                             setState(() {
                               _slugCache = slug;
-                              _avatarData = _avatarData!.copyWith(updatedAt: DateTime.now());
+                              _avatarData = _avatarData!.copyWith(
+                                updatedAt: DateTime.now(),
+                              );
                             });
                           }
                           Navigator.pop(ctx2, true);
                         } catch (_) {
                           if (mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Dieser Name wurde soeben vergeben. Bitte anderen wählen.')),
+                              const SnackBar(
+                                content: Text(
+                                  'Dieser Name wurde soeben vergeben. Bitte anderen wählen.',
+                                ),
+                              ),
                             );
                           }
                         }
@@ -1361,9 +1545,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       },
     );
     if (ok == true && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Avatar URL gespeichert')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Avatar URL gespeichert')));
     }
   }
 
@@ -1381,40 +1565,60 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Expanded(
-              child: Text(url, style: const TextStyle(color: Colors.white70), overflow: TextOverflow.ellipsis),
+              child: Text(
+                url,
+                style: const TextStyle(color: Colors.white70),
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
             IconButton(
               tooltip: 'In Zwischenablage kopieren',
               onPressed: () async {
                 await Clipboard.setData(ClipboardData(text: url));
                 if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Kopiert')),
-                  );
+                  ScaffoldMessenger.of(
+                    context,
+                  ).showSnackBar(const SnackBar(content: Text('Kopiert')));
                 }
               },
               icon: ShaderMask(
-                shaderCallback: (b) => Theme.of(ctx).extension<AppGradients>()!.magentaBlue.createShader(b),
+                shaderCallback: (b) => Theme.of(
+                  ctx,
+                ).extension<AppGradients>()!.magentaBlue.createShader(b),
                 child: const Icon(Icons.copy, color: Colors.white),
               ),
             ),
           ],
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Schließen')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Schließen'),
+          ),
         ],
       ),
     );
   }
 
-  Future<void> _fetchLatest(String id) async {
-    final latest = await _avatarService.getAvatar(id);
-    if (latest != null && mounted) {
-      _applyAvatar(latest);
+  Future<void> _fetchLatest(String id, {AvatarData? fallback}) async {
+    try {
+      final snapshot = await AvatarSectionSession.avatar(id);
+      if (!mounted || snapshot.data() == null) return;
+      await _applyAvatar(
+        AvatarData.fromMap(snapshot.data()!),
+        snapshot: snapshot,
+      );
+    } on FirebaseException catch (error) {
+      if (mounted && error.code == 'unavailable' && fallback != null) {
+        await _applyAvatar(fallback);
+      }
     }
   }
 
-  Future<void> _applyAvatar(AvatarData data) async {
+  Future<void> _applyAvatar(
+    AvatarData data, {
+    DocumentSnapshot<Map<String, dynamic>>? snapshot,
+  }) async {
     setState(() {
       _avatarData = data;
       _firstNameController.text = data.firstName;
@@ -1450,43 +1654,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ? _formatDate(_deathDate!)
           : '';
 
+      final images = ProfileMedia.fromAvatar(data.toMap(), video: false);
+      final videos = ProfileMedia.fromAvatar(data.toMap(), video: true);
       _imageUrls
         ..clear()
-        ..addAll(data.imageUrls);
+        ..addAll(images.urls);
       _videoUrls
         ..clear()
-        ..addAll(data.videoUrls);
+        ..addAll(videos.urls);
       _textFileUrls
         ..clear()
         ..addAll(data.textFileUrls);
-      _profileImageUrl =
-          data.avatarImageUrl ??
-          (_imageUrls.isNotEmpty ? _imageUrls.first : null);
-
-      // Recropping-Status zurücksetzen (wichtig nach Hot Reload)
-      _isRecropping.clear();
-
-      // WICHTIG: Hero-Image MUSS an Position 0 sein!
-      if (_profileImageUrl != null && _imageUrls.isNotEmpty) {
-        final heroUrl = _profileImageUrl!;
-        if (_imageUrls.contains(heroUrl) && _imageUrls[0] != heroUrl) {
-          _imageUrls.remove(heroUrl);
-          _imageUrls.insert(0, heroUrl);
-          debugPrint('✅ Hero-Image an Position 0 verschoben: $heroUrl');
-        }
+      _profileImageUrl = images.hero;
+      if (videos.hero != null) {
+        _avatarData = data.copyWith(
+          training: {...data.training ?? {}, 'heroVideoUrl': videos.hero},
+        );
       }
-
-      // WICHTIG: Hero-Video MUSS an Position 0 sein!
-      final heroVideoUrl = _getHeroVideoUrl();
-      if (heroVideoUrl != null && _videoUrls.isNotEmpty) {
-        if (_videoUrls.contains(heroVideoUrl) &&
-            _videoUrls[0] != heroVideoUrl) {
-          _videoUrls.remove(heroVideoUrl);
-          _videoUrls.insert(0, heroVideoUrl);
-          debugPrint('✅ Hero-Video an Position 0 verschoben: $heroVideoUrl');
-        }
-      }
-
       _profileLocalPath = null;
       // aktive Stimme aus training.voice.activeUrl lesen (falls vorhanden)
       final voice = (data.training != null) ? data.training!['voice'] : null;
@@ -1554,15 +1738,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
 
     // OriginalFileNames aus Firestore laden - AWAIT!
-    await _loadMediaOriginalNames(data.id);
+    if (!mounted) return;
+    await _loadMediaOriginalNames(
+      data.id,
+      visit: snapshot == null ? null : AvatarSectionSession.lookup(data.id),
+    );
     // Timeline-Daten laden
-    await _loadTimelineData(data.id);
+    if (!mounted) return;
+    await _loadTimelineData(data.id, snapshot: snapshot);
     // 🎭 Dynamics-Daten laden ✨
-    await _loadDynamicsData(data.id);
+    if (!mounted) return;
+    await _loadDynamicsData(data.id, snapshot: snapshot);
+    if (!mounted) return;
     // Starte Realtime-Listener für Dynamics-Status
     _startDynamicsListener(data.id);
     // 🚀 Live Avatar Agent ID laden
-    await _loadLiveAvatarData(data.id);
+    await _loadLiveAvatarData(data.id, snapshot: snapshot);
+    if (!mounted) return;
     // 🎬 Hero-Video Dauer prüfen (Max 10 Sek für Dynamics)
     await _checkHeroVideoDuration();
     if (!mounted) return;
@@ -1583,11 +1775,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     // Hero-Video in Großansicht initialisieren
     _initInlineFromHero();
     // Kein Autogenerieren mehr – Generierung erfolgt nur auf Nutzeraktion
-    
+
     // Listener registrieren (NACH initialem Befüllen)
     _registerDirtyListeners();
   }
-  
+
   /// Registriert Dirty-Listener für Controller (nur einmal)
   bool _listenersRegistered = false;
   void _registerDirtyListeners() {
@@ -1620,26 +1812,36 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         final url = 'https://www.hauau.de/#/avatar/$s';
         await Clipboard.setData(ClipboardData(text: url));
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Kopiert')));
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('Kopiert')));
         }
       },
-      onTabChanged: (tab) => setState(() => _mediaTab = tab),
-      onUpload: () {
-        // Zur Klick-Zeit entscheiden welcher Upload-Handler aufgerufen wird
-        if (_mediaTab == 'images') {
-          _onAddImages();
-        } else {
-          _onAddVideos();
+      onTabChanged: (tab) => setState(() {
+        if (_mediaTab != tab) {
+          _selectedRemoteImages.clear();
+          _selectedRemoteVideos.clear();
+          _selectedLocalImages.clear();
+          _selectedLocalVideos.clear();
+          _isDeleteMode = false;
         }
-      },
+        _mediaTab = tab;
+      }),
+      onUpload: _profileMediaBusy || _avatarData == null
+          ? null
+          : () => _runProfileAction(
+              _mediaTab == 'images' ? _onAddImages : _onAddVideos,
+            ),
       onInfoPressed: () async {
         await _showExplorerInfoDialog(forceShow: true);
       },
-      onViewModeToggle: () {
-        setState(() {
-          _heroViewMode = _heroViewMode == 'grid' ? 'list' : 'grid';
-        });
-      },
+      onViewModeToggle: _mediaTab != 'images'
+          ? null
+          : () {
+              setState(() {
+                _heroViewMode = _heroViewMode == 'grid' ? 'list' : 'grid';
+              });
+            },
     );
   }
 
@@ -1660,160 +1862,166 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         const SizedBox(height: 12),
 
         // Medienbereich (gelber Rahmen-Bereich) – show/hide
-        if (_mediaTab == 'images')
-          DetailsImageMediaSection(
-            // View Mode
-            heroViewMode: _heroViewMode,
-            isListViewExpanded: _isListViewExpanded,
-            // Images
-            imageUrls: _imageUrls,
-            profileImageUrl: _profileImageUrl,
-            profileLocalPath: _profileLocalPath,
-            // Timeline State
-            imageActive: _imageActive,
-            imageDurations: _imageDurations,
-            imageExplorerVisible: _imageExplorerVisible,
-            isImageLoopMode: _isImageLoopMode,
-            isTimelineEnabled: _isTimelineEnabled,
-            // Delete Mode
-            isDeleteMode: _isDeleteMode,
-            selectedRemoteImages: _selectedRemoteImages,
-            selectedLocalImages: _selectedLocalImages,
-            isGeneratingAvatar: _isGeneratingAvatar,
-            avatarData: _avatarData,
-            isRecropping: _isRecropping,
-            // Callbacks
-            onExpansionChanged: (expanded) {
-              setState(() {
-                _isListViewExpanded = expanded;
-              });
-            },
-            onLoopModeToggle: () {
-              setState(() {
-                _isImageLoopMode = !_isImageLoopMode;
-              });
-              _saveTimelineData();
-            },
-            onTimelineEnabledToggle: () {
-              setState(() {
-                _isTimelineEnabled = !_isTimelineEnabled;
-              });
-              _saveTimelineData();
-            },
-            onReorder: (oldIndex, newIndex) async {
-              final currentHero = _profileImageUrl;
-              setState(() {
-                if (oldIndex < newIndex) {
-                  newIndex -= 1;
-                }
-                final item = _imageUrls.removeAt(oldIndex);
-                _imageUrls.insert(newIndex, item);
-                if (newIndex == 0 &&
-                    item != currentHero &&
-                    _imageUrls.isNotEmpty) {
-                  _setHeroImage(_imageUrls[0]);
-                }
-                if (oldIndex == 0 &&
-                    item == currentHero &&
-                    _imageUrls.isNotEmpty) {
-                  _setHeroImage(_imageUrls[0]);
-                }
-              });
-              await _saveTimelineData();
-              await _saveHeroImageAndUrls();
-            },
-            onImageActiveTap: (url) {
-              setState(() {
-                final currentActive = _imageActive[url] ?? true;
-                _imageActive[url] = !currentActive;
-              });
-              _saveTimelineData();
-            },
-            onExplorerVisibleTap: (url) async {
-              await _showExplorerInfoDialog();
-              setState(() {
-                final currentVisible = _imageExplorerVisible[url] ?? false;
-                _imageExplorerVisible[url] = !currentVisible;
-              });
-              await _saveTimelineData();
-            },
-            onDurationChanged: (url, minutes) {
-              setState(() {
-                _imageDurations[url] = minutes * 60;
-              });
-              _saveTimelineData();
-            },
-            onDeleteModeCancel: () {
-              setState(() {
-                _isDeleteMode = false;
-                _selectedRemoteImages.clear();
-                _selectedLocalImages.clear();
-              });
-            },
-            onDeleteConfirm: _confirmDeleteSelectedImages,
-            onGenerateAvatar: _handleGenerateAvatar,
-            onSetHeroImage: _setHeroImage,
-            onCropImage: _onImageRecrop,
-            // Helper functions
-            fileNameFromUrl: _fileNameFromUrl,
-            getTotalEndTime: _getTotalEndTime,
-            getImageStartTime: _getImageStartTime,
-            handleImageError: _handleImageError,
-            buildHeroImageThumbNetwork: _buildHeroImageThumbNetwork,
-          )
-        else
-          DetailsVideoMediaSection(
-            // Videos
-            videoUrls: (() {
-              final heroUrl = _getHeroVideoUrl();
-              final list = List<String>.from(_videoUrls);
-              if (heroUrl != null && heroUrl.isNotEmpty && !list.contains(heroUrl)) {
-                list.insert(0, heroUrl);
-              }
-              return list;
-            })(),
-            inlineVideoController: _inlineVideoController,
-            // Audio State
-            videoAudioEnabled: _videoAudioEnabled,
-            // Delete Mode
-            isDeleteMode: _isDeleteMode,
-            selectedRemoteVideos: _selectedRemoteVideos,
-            selectedLocalVideos: _selectedLocalVideos,
-            recentlyTrimmedVideoUrls: _recentlyTrimmedVideoUrls,
-            // Callbacks
-            getHeroVideoUrl: _getHeroVideoUrl,
-            playNetworkInline: _playNetworkInline,
-            thumbnailForRemote: _thumbnailForRemote,
-            thumbUrlForMedia: _thumbUrlForMedia,
-            toggleVideoAudio: _toggleVideoAudio,
-            setHeroVideo: _setHeroVideo,
-            onDeleteModeCancel: () {
-              setState(() {
-                _isDeleteMode = false;
-                _selectedRemoteVideos.clear();
-                _selectedLocalVideos.clear();
-              });
-            },
-            onDeleteConfirm: _confirmDeleteSelectedImages,
-            onTrashIconTap: (url) {
-              setState(() {
-                _isDeleteMode = true;
-                if (_selectedRemoteVideos.contains(url)) {
-                  _selectedRemoteVideos.remove(url);
-                } else {
-                  _selectedRemoteVideos.add(url);
-                }
-              });
-            },
-            // Video Controller Helper
-            videoControllerForThumb: _videoControllerForThumb,
-            // Original-Dateiname Resolver
-            fileNameFromUrl: _fileNameFromUrl,
-            // Trim Hero-Video
-            onTrimHeroVideo: _showTrimDialogForHeroVideo,
-            // Trim beliebiges Video
-            onTrimVideo: (url) => _showTrimDialogForVideo(url),
-          ),
+        AbsorbPointer(
+          absorbing: _profileMediaBusy,
+          child: _mediaTab == 'images'
+              ? DetailsImageMediaSection(
+                  // View Mode
+                  heroViewMode: _heroViewMode,
+                  isListViewExpanded: _isListViewExpanded,
+                  // Images
+                  imageUrls: _imageUrls,
+                  profileImageUrl: _profileImageUrl,
+                  profileLocalPath: _profileLocalPath,
+                  // Timeline State
+                  imageActive: _imageActive,
+                  imageDurations: _imageDurations,
+                  imageExplorerVisible: _imageExplorerVisible,
+                  isImageLoopMode: _isImageLoopMode,
+                  isTimelineEnabled: _isTimelineEnabled,
+                  // Delete Mode
+                  isDeleteMode: _isDeleteMode,
+                  selectedRemoteImages: _selectedRemoteImages,
+                  selectedLocalImages: _selectedLocalImages,
+                  isGeneratingAvatar: _isGeneratingAvatar,
+                  avatarData: _avatarData,
+                  isRecropping: _isRecropping,
+                  // Callbacks
+                  onExpansionChanged: (expanded) {
+                    setState(() {
+                      _isListViewExpanded = expanded;
+                    });
+                  },
+                  onLoopModeToggle: () => _changeImageSettings(
+                    (media) => media.timeline['loopMode'] =
+                        !(media.timeline['loopMode'] as bool? ?? true),
+                  ),
+                  onTimelineEnabledToggle: () => _changeImageSettings(
+                    (media) => media.timeline['enabled'] =
+                        !(media.timeline['enabled'] as bool? ?? true),
+                  ),
+                  onReorder: (oldIndex, newIndex) =>
+                      _runProfileAction(() async {
+                        final order = List.of(_imageUrls);
+                        final item = order.removeAt(oldIndex);
+                        final target = newIndex > oldIndex
+                            ? newIndex - 1
+                            : newIndex;
+                        final before = target == order.length
+                            ? null
+                            : order[target];
+                        await _writeProfileMedia(
+                          avatarId: _avatarData!.id,
+                          video: false,
+                          change: (media) => media.reorder(item, before),
+                        );
+                      }),
+                  onImageActiveTap: (url) => _changeImageSettings((media) {
+                    if (media.indexOf(url) >= 0 && !media.isHero(url)) {
+                      media.active[url] = !(media.active[url] as bool? ?? true);
+                    }
+                  }),
+                  onExplorerVisibleTap: (url) => _runProfileAction(() async {
+                    await _showExplorerInfoDialog();
+                    if (!mounted) return;
+                    await _writeProfileMedia(
+                      avatarId: _avatarData!.id,
+                      video: false,
+                      change: (media) {
+                        if (media.indexOf(url) >= 0 && !media.isHero(url)) {
+                          media.visible[url] =
+                              !(media.visible[url] as bool? ?? false);
+                        }
+                      },
+                    );
+                  }),
+                  onDurationChanged: (url, minutes) =>
+                      _changeImageSettings((media) {
+                        if (media.indexOf(url) >= 0) {
+                          media.durations[url] = minutes * 60;
+                        }
+                      }),
+                  onDeleteModeCancel: () {
+                    setState(() {
+                      _isDeleteMode = false;
+                      _selectedRemoteImages.clear();
+                      _selectedLocalImages.clear();
+                    });
+                  },
+                  onDeleteConfirm: () =>
+                      _runProfileAction(_confirmDeleteSelectedImages),
+                  onGenerateAvatar: _handleGenerateAvatar,
+                  onSetHeroImage: _selectProfileImage,
+                  onCropImage: _onImageRecrop,
+                  // Helper functions
+                  fileNameFromUrl: _fileNameFromUrl,
+                  getTotalEndTime: _getTotalEndTime,
+                  getImageStartTime: _getImageStartTime,
+                  handleImageError: _handleImageError,
+                  buildHeroImageThumbNetwork: _buildHeroImageThumbNetwork,
+                )
+              : DetailsVideoMediaSection(
+                  avatarId: _avatarData?.id ?? '',
+                  // Videos
+                  videoUrls: _videoUrls,
+                  inlineVideoController: _inlineVideoController,
+                  // Audio State
+                  videoAudioEnabled: _videoAudioEnabled,
+                  // Delete Mode
+                  isDeleteMode: _isDeleteMode,
+                  selectedRemoteVideos: _selectedRemoteVideos,
+                  selectedLocalVideos: _selectedLocalVideos,
+                  recentlyTrimmedVideoUrls: _recentlyTrimmedVideoUrls,
+                  // Callbacks
+                  getHeroVideoUrl: _getHeroVideoUrl,
+                  playNetworkInline: _playNetworkInline,
+                  thumbnailForRemote: _thumbnailForRemote,
+                  thumbUrlForMedia: _thumbUrlForMedia,
+                  toggleVideoAudio: (url) => _runProfileAction(
+                    () => _writeProfileMedia(
+                      avatarId: _avatarData!.id,
+                      video: true,
+                      change: (media) {
+                        if (media.indexOf(url) >= 0 && !media.isHero(url)) {
+                          media.audio[url] =
+                              !(media.audio[url] as bool? ?? false);
+                        }
+                      },
+                    ),
+                  ),
+                  setHeroVideo: (url) =>
+                      _runProfileAction(() => _setHeroVideo(url)),
+                  onDeleteModeCancel: () {
+                    setState(() {
+                      _isDeleteMode = false;
+                      _selectedRemoteVideos.clear();
+                      _selectedLocalVideos.clear();
+                    });
+                  },
+                  onDeleteConfirm: () =>
+                      _runProfileAction(_confirmDeleteSelectedImages),
+                  onTrashIconTap: (url) {
+                    setState(() {
+                      _isDeleteMode = true;
+                      if (_selectedRemoteVideos.contains(url)) {
+                        _selectedRemoteVideos.remove(url);
+                      } else {
+                        _selectedRemoteVideos.add(url);
+                      }
+                    });
+                  },
+                  // Video Controller Helper
+                  videoControllerForThumb: _videoControllerForThumb,
+                  // Original-Dateiname Resolver
+                  fileNameFromUrl: _fileNameFromUrl,
+                  // Trim Hero-Video
+                  onTrimHeroVideo: () =>
+                      _runProfileAction(_showVideoTrimDialog),
+                  // Trim beliebiges Video
+                  onTrimVideo: (url) =>
+                      _runProfileAction(() => _showTrimDialogForVideo(url)),
+                ),
+        ),
         const SizedBox.shrink(),
 
         const SizedBox(height: 12),
@@ -1861,8 +2069,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               Builder(
                 builder: (context) {
                   final hasNewTextFiles = _newTextFiles.isNotEmpty;
-                  final hasFreeText =
-                      _textAreaController.text.trim().isNotEmpty;
+                  final hasFreeText = _textAreaController.text
+                      .trim()
+                      .isNotEmpty;
                   final showSaveTexts = hasNewTextFiles || hasFreeText;
                   return TextsExpansionTile(
                     onAddTexts: _onAddTexts,
@@ -1873,8 +2082,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                         alignment: Alignment.centerLeft,
                         child: Text(
                           context.read<LocalizationService>().t(
-                                'avatars.details.chunkingLabel',
-                              ),
+                            'avatars.details.chunkingLabel',
+                          ),
                           style: const TextStyle(color: Colors.white70),
                         ),
                       ),
@@ -1972,7 +2181,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       flagsPasteback: _flagsPasteback,
       generatingDynamics: _generatingDynamics,
       dynamicsTimeRemaining: _dynamicsTimeRemaining,
-      onShowVideoTrimDialog: _showVideoTrimDialog,
+      onShowVideoTrimDialog: () => _runProfileAction(_showVideoTrimDialog),
       onSwitchToVideos: () => setState(() => _mediaTab = 'videos'),
       onResetDefaults: (id) => _resetToDefaults(id),
       onDrivingMultiplierChanged: (id, v) =>
@@ -2391,10 +2600,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     ValueListenable<double>? progress,
   }) async {
     if (!mounted) return null;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
+    return withMediaDialog<T?>(
+      context,
+      (ctx) => AlertDialog(
         title: Text(title),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -2432,20 +2640,19 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ],
         ),
       ),
+      () async => await task?.call(),
     );
-    try {
-      final r = await (task != null ? task() : Future.value(null));
-      return r;
-    } finally {
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-    }
   }
 
   Future<void> _loadElevenVoices() async {
     try {
       setState(() => _voicesLoading = true);
-      await ElevenLabsService.initialize();
-      final voices = await ElevenLabsService.getVoices();
+      Future<List<Map<String, dynamic>>?> fetch() async {
+        return ElevenLabsService.getVoices();
+      }
+
+      final visit = AvatarSectionSession.lookup(_avatarData?.id ?? '');
+      final voices = await (visit?.value('voices', fetch) ?? fetch());
       if (voices != null && mounted) {
         setState(() => _elevenVoices = voices);
       }
@@ -2685,6 +2892,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       ],
     );
   }
+
   Widget _buildAudioFilesList() {
     final List<Widget> tiles = [];
 
@@ -3302,12 +3510,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
       // Credits: 1x kostenloses Probehören, danach 250 Zeichen = 1 Credit
       try {
-        final Map<String, dynamic> training =
-            Map<String, dynamic>.from(_avatarData?.training ?? {});
+        final Map<String, dynamic> training = Map<String, dynamic>.from(
+          _avatarData?.training ?? {},
+        );
         final bool freeUsed =
             (training['voiceClonePreviewFreeUsed'] as bool?) ?? false;
-        final normalized =
-            greeting.replaceAll(RegExp(r'\s+'), ' ').trim();
+        final normalized = greeting.replaceAll(RegExp(r'\s+'), ' ').trim();
         final int charCount = normalized.length;
 
         if (!freeUsed) {
@@ -3316,8 +3524,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               .doc(_avatarData!.id)
               .update({'training.voiceClonePreviewFreeUsed': true});
         } else if (charCount > 0) {
-          final int creditsNeeded =
-              (charCount / 250).ceil().clamp(1, 1000);
+          final int creditsNeeded = (charCount / 250).ceil().clamp(1, 1000);
           final ok = await CreditsService.trySpendCredits(
             credits: creditsNeeded,
             actionType: 'voiceClonePreview',
@@ -3325,9 +3532,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             metadata: {'chars': charCount},
           );
           if (!ok) {
-            _showSystemSnack(
-              'Zu wenig Credits für VoiceClone-Vorschau.',
-            );
+            _showSystemSnack('Zu wenig Credits für VoiceClone-Vorschau.');
             return;
           }
         }
@@ -3358,13 +3563,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 final b64 = (data['audio_b64'] as String?) ?? '';
                 return base64Decode(b64);
               })();
-        
+
         if (kIsWeb) {
           // Web: Audio direkt aus Bytes abspielen (ohne File)
           await _voiceTestPlayer.setAudioSource(
-            AudioSource.uri(
-              Uri.dataFromBytes(bytes, mimeType: 'audio/mpeg'),
-            ),
+            AudioSource.uri(Uri.dataFromBytes(bytes, mimeType: 'audio/mpeg')),
           );
           await _voiceTestPlayer.play();
         } else {
@@ -3443,6 +3646,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       );
     }
   }
+
   Future<void> _onCloneVoice() async {
     if (_avatarData == null) return;
     if (_isSaving) {
@@ -3457,8 +3661,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     // Credits: 1x kostenlos, danach 5 Credits pro Klon
     try {
       final training = Map<String, dynamic>.from(_avatarData!.training ?? {});
-      final bool freeUsed =
-          (training['voiceCloneFreeUsed'] as bool?) ?? false;
+      final bool freeUsed = (training['voiceCloneFreeUsed'] as bool?) ?? false;
       if (!freeUsed) {
         training['voiceCloneFreeUsed'] = true;
         await FirebaseFirestore.instance
@@ -3690,6 +3893,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       final i = u.indexOf('?');
       return i == -1 ? u : u.substring(0, i);
     }
+
     final base = stripQuery(url);
 
     // 1. Prüfe ob OriginalFileName in Map vorhanden (aus Firestore Media-Docs)
@@ -4047,125 +4251,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     return lines.join('\n');
   }
 
-  // ignore: unused_element
-  Widget _imageThumbNetwork(String url, bool isHero) {
-    final selected = _selectedRemoteImages.contains(url);
-    return GestureDetector(
-      onTap: () async {
-        if (_isDeleteMode) {
-          setState(() {
-            if (selected) {
-              _selectedRemoteImages.remove(url);
-            } else {
-              _selectedRemoteImages.add(url);
-            }
-          });
-        } else {
-          setState(() {
-            _setHeroImage(url);
-            _updateDirty();
-          });
-          // Hero-Image sofort persistent speichern
-          await _persistTextFileUrls();
-        }
-      },
-      onLongPress: () => setState(() {
-        // Long-Press nur im Löschmodus relevant
-        if (_isDeleteMode) {
-          if (selected) {
-            _selectedRemoteImages.remove(url);
-          } else {
-            _selectedRemoteImages.add(url);
-          }
-        }
-      }),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(12),
-            child: Image.network(
-              url,
-              fit: BoxFit.cover,
-              key: ValueKey(url),
-              errorBuilder: (context, error, stack) {
-                _handleImageError(url);
-                return Container(
-                  color: Colors.black26,
-                  alignment: Alignment.center,
-                  child: const Icon(
-                    Icons.image_not_supported,
-                    color: Colors.white54,
-                  ),
-                );
-              },
-            ),
-          ),
-          if (isHero)
-            const Positioned(
-              top: 4,
-              left: 4,
-              child: Text('⭐', style: TextStyle(fontSize: 16)),
-            ),
-          // Crop-Icon unten links (nur wenn nicht im Delete-Modus)
-          if (!_isDeleteMode)
-            Positioned(
-              left: 6,
-              bottom: 6,
-              child: InkWell(
-                onTap: () => _onImageRecrop(url),
-                child: Container(
-                  padding: const EdgeInsets.all(6),
-                  decoration: BoxDecoration(
-                    color: const Color(0x30000000),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: const Color(0x66FFFFFF)),
-                  ),
-                  child: const Icon(Icons.crop, color: Colors.white, size: 16),
-                ),
-              ),
-            ),
-          // Delete-Icon unten rechts
-          Positioned(
-            right: 6,
-            bottom: 6,
-            child: InkWell(
-              onTap: () {
-                setState(() {
-                  _isDeleteMode = true;
-                  if (selected) {
-                    _selectedRemoteImages.remove(url);
-                  } else {
-                    _selectedRemoteImages.add(url);
-                  }
-                });
-              },
-              child: Container(
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: selected ? null : const Color(0x30000000),
-                  gradient: selected
-                      ? Theme.of(context).extension<AppGradients>()!.magentaBlue
-                      : null,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: selected
-                        ? AppColors.lightBlue.withValues(alpha: 0.7)
-                        : const Color(0x66FFFFFF),
-                  ),
-                ),
-                child: const Icon(
-                  Icons.delete_outline,
-                  color: Colors.white,
-                  size: 16,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
   // Hero-Image Thumbnail mit GMBC Border 2px nur für Hero-Image
   Widget _buildHeroImageThumbNetwork(String url, bool isHero) {
     final selected = _selectedRemoteImages.contains(url);
@@ -4197,6 +4282,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             top: 4,
             left: 4,
             child: Text('⭐', style: TextStyle(fontSize: 16)),
+          ),
+        if (!isHero && !_isDeleteMode)
+          Positioned(
+            top: 2,
+            left: 2,
+            child: IconButton(
+              tooltip: '★ ${_fileNameFromUrl(url)}',
+              constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+              padding: EdgeInsets.zero,
+              icon: const Icon(
+                Icons.star_border,
+                size: 23,
+                color: Colors.white,
+                shadows: [Shadow(blurRadius: 3)],
+              ),
+              onPressed: () => _selectProfileImage(url),
+            ),
           ),
         // Crop-Icon unten links (nur wenn nicht im Delete-Modus)
         if (!_isDeleteMode)
@@ -4273,12 +4375,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                     }
                   });
                 } else {
-                  setState(() {
-                    _setHeroImage(url);
-                    _updateDirty();
-                  });
-                  // Hero-Image sofort persistent speichern
-                  await _persistTextFileUrls();
+                  await _selectProfileImage(url);
                 }
               },
         onLongPress: () => setState(() {
@@ -4348,12 +4445,17 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   // 🚀 Live Avatar Daten aus Firestore laden
-  Future<void> _loadLiveAvatarData(String avatarId) async {
+  Future<void> _loadLiveAvatarData(
+    String avatarId, {
+    DocumentSnapshot<Map<String, dynamic>>? snapshot,
+  }) async {
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .get();
+      final doc =
+          snapshot ??
+          await FirebaseFirestore.instance
+              .collection('avatars')
+              .doc(avatarId)
+              .get();
 
       if (!doc.exists) return;
 
@@ -4451,153 +4553,92 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
   }
 
-  Future<void> _setHeroVideo(String url) async {
-    if (_avatarData == null) return;
-
-    // Prüfe ob Basic Dynamics Video existiert
-    final hasBasicDynamicsVideo = _dynamicsData['basic']?['video_url'] != null;
-
-    if (hasBasicDynamicsVideo) {
-      // Warnung anzeigen
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('⚠️ Neues Hero-Video?'),
-          content: const Text(
-            'Durch das Setzen eines neuen Hero-Videos wird das generierte Basic Dynamics Video gelöscht.\n\n'
-            'Möchtest du fortfahren?',
+  Future<bool> _confirmDynamicsChange() async {
+    if (_dynamicsData['basic']?['video_url'] == null) return true;
+    return await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('⚠️ Neues Hero-Video?'),
+            content: const Text(
+              'Durch das Setzen eines neuen Hero-Videos wird das generierte Basic Dynamics Video gelöscht.\n\nMöchtest du fortfahren?',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(
+                  ctx.read<LocalizationService>().t('avatars.details.cancel'),
+                ),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Fortfahren'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Abbrechen'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              style: TextButton.styleFrom(foregroundColor: Colors.orange),
-              child: const Text('Fortfahren'),
-            ),
-          ],
-        ),
-      );
-
-      if (confirmed != true) return;
-
-      // Lösche NUR Basic Dynamics Video und setze Status auf 'pending'
-      try {
-        final batch = <String, dynamic>{};
-
-        // Nur 'basic' Dynamics
-        if (_dynamicsData['basic']?['video_url'] != null) {
-          batch['dynamics.basic.video_url'] = FieldValue.delete();
-        }
-        batch['dynamics.basic.status'] = 'pending';
-
-        if (batch.isNotEmpty) {
-          await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(_avatarData!.id)
-              .update(batch);
-        }
-
-        setState(() {
-          _dynamicsData['basic']?['video_url'] = null;
-          _dynamicsData['basic']?['status'] = 'pending';
-        });
-
-        debugPrint('✅ Basic Dynamics Video gelöscht, Status auf pending');
-      } catch (e) {
-        debugPrint('❌ Fehler beim Löschen Basic Dynamics Video: $e');
-      }
-    } else {
-      // Auch wenn kein Video vorhanden ist, setze Status auf 'pending'
-      try {
-        await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(_avatarData!.id)
-            .update({'dynamics.basic.status': 'pending'});
-
-        setState(() {
-          _dynamicsData['basic']?['status'] = 'pending';
-        });
-
-        debugPrint('✅ Basic Dynamics Status auf pending gesetzt');
-      } catch (e) {
-        debugPrint('❌ Fehler beim Setzen Status: $e');
-      }
-    }
-
-    try {
-      final tr = Map<String, dynamic>.from(_avatarData!.training ?? {});
-      tr['heroVideoUrl'] = url;
-      debugPrint('🎯 _setHeroVideo -> $url');
-      final updated = _avatarData!.copyWith(
-        training: tr,
-        updatedAt: DateTime.now(),
-      );
-      final ok = await _avatarService.updateAvatar(updated);
-      debugPrint('🎯 updateAvatar returned $ok');
-      if (ok) {
-        _applyAvatar(updated);
-        // Web: „Fertig stellen“-Zustand zurücksetzen, sobald Hero-Video erfolgreich gesetzt wurde
-        if (kIsWeb) {
-          setState(() {
-            _recentlyTrimmedVideoUrls.clear();
-          });
-        }
-        await _initInlineFromHero();
-        if (!mounted) return;
-        _showSystemSnack(
-          context.read<LocalizationService>().t('avatars.details.heroVideoSet'),
-        );
-      }
-    } catch (e) {
-      if (!mounted) return;
-      _showSystemSnack(
-        context.read<LocalizationService>().t(
-          'avatars.details.setHeroVideoError',
-          params: {'msg': '$e'},
-        ),
-      );
-    }
+        ) ==
+        true;
   }
 
-  Future<void> _clearInlinePlayer() async {
-    try {
-      await _inlineVideoController?.pause();
-    } catch (_) {}
-    try {
-      await _inlineVideoController?.dispose();
-    } catch (_) {}
-    _inlineVideoController = null;
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _initInlineFromHero() async {
-    final hero = _getHeroVideoUrl();
-    debugPrint('🎬 _initInlineFromHero hero=$hero');
-    if (hero == null || hero.isEmpty) {
-      await _clearInlinePlayer();
+  Future<void> _setHeroVideo(String url) async {
+    final currentDynamics = _dynamicsData['basic']?['video_url'] as String?;
+    if (_isDeleteMode ||
+        url == _getHeroVideoUrl() ||
+        !await _confirmDynamicsChange() ||
+        !mounted) {
       return;
     }
-    // Immer neu initialisieren (nach Reload kann Controller null sein)
-    // Frische Download-URL sichern (kann ablaufen)
-    final fresh = await _refreshDownloadUrl(hero) ?? hero;
-    debugPrint('🎬 _initInlineFromHero fresh=$fresh');
+    await _writeProfileMedia(
+      avatarId: _avatarData!.id,
+      video: true,
+      change: (media) => media.select(url),
+      invalidateDynamics: true,
+      confirmedDynamicsUrl: currentDynamics,
+    );
+    if (mounted) {
+      setState(() => _recentlyTrimmedVideoUrls.clear());
+      _showSystemSnack(
+        context.read<LocalizationService>().t('avatars.details.heroVideoSet'),
+      );
+    }
+  }
+
+  int _inlineRequest = 0;
+  Future<void> _initInlineFromHero({bool play = false}) async {
+    final request = ++_inlineRequest;
+    final hero = _getHeroVideoUrl();
+    final previous = _inlineVideoController;
+    if (mounted) setState(() => _inlineVideoController = null);
+    await previous?.dispose();
+    if (!mounted || request != _inlineRequest || hero == null) return;
+    VideoPlayerController? pending;
     try {
-      await _clearInlinePlayer();
-      final ctrl = VideoPlayerController.networkUrl(Uri.parse(fresh));
-      await ctrl.initialize();
-      await ctrl.setLooping(false); // kein Looping in Großansicht
-      // nicht auto-play; zeigt erstes Frame
-      _inlineVideoController = ctrl;
-      _currentInlineUrl = hero;
-      debugPrint('✅ Hero-Video erfolgreich initialisiert');
-      if (mounted) setState(() {});
-    } catch (e) {
-      // Bei Fehler: Controller freigeben und auf Thumbnail-Fallback lassen
-      debugPrint('❌ Hero-Video init fehlgeschlagen: $e');
-      await _clearInlinePlayer();
+      final url =
+          await _refreshDownloadUrl(
+            hero,
+          ).timeout(const Duration(seconds: 8), onTimeout: () => null) ??
+          hero;
+      if (!mounted || request != _inlineRequest) return;
+      final ctrl = VideoPlayerController.networkUrl(Uri.parse(url));
+      pending = ctrl;
+      await ctrl.initialize().timeout(const Duration(seconds: 15));
+      if (!mounted || request != _inlineRequest || _getHeroVideoUrl() != hero) {
+        return;
+      }
+      await ctrl.setLooping(false);
+      if (play) await ctrl.play();
+      if (!mounted || request != _inlineRequest) return;
+      setState(() => _inlineVideoController = ctrl);
+      pending = null;
+    } catch (_) {
+      if (play && mounted && request == _inlineRequest) {
+        _showSystemSnack(
+          context.read<LocalizationService>().t(
+            'avatars.details.videoLoadFailed',
+          ),
+        );
+      }
+    } finally {
+      await pending?.dispose();
     }
   }
 
@@ -4639,35 +4680,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _playNetworkInline(String url) async {
-    try {
-      await _inlineVideoController?.dispose();
-      final fresh = await _refreshDownloadUrl(url) ?? url;
-      final controller = VideoPlayerController.networkUrl(Uri.parse(fresh));
-      await controller.initialize();
-      await controller.setLooping(false);
-      controller.addListener(() async {
-        try {
-          final v = controller.value;
-          if (v.isInitialized &&
-              !v.isPlaying &&
-              v.position >= v.duration &&
-              v.duration > Duration.zero) {
-            // Abspielende beendet → Inline-Player räumen, Thumbnail sichtbar
-            await _clearInlinePlayer();
-          }
-        } catch (_) {}
-      });
-      await controller.play();
-      if (!mounted) return;
-      setState(() => _inlineVideoController = controller);
-    } catch (e) {
-      if (!mounted) return;
-      _showSystemSnack(
-        context.read<LocalizationService>().t(
-          'avatars.details.videoLoadFailed',
-        ),
-      );
-    }
+    if (url == _getHeroVideoUrl()) await _initInlineFromHero(play: true);
   }
 
   // Lokales Video im großen Player abspielen
@@ -4987,62 +5000,35 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
   }
 
-  /// Wartet (kurzzeitig) darauf, dass für neu hochgeladene Videos
-  /// die serverseitigen Thumbnails (thumbUrl) in den Media-Docs ankommen
-  /// und aktualisiert dann das lokale Mapping + UI.
-  Future<void> _waitForVideoThumbs(
-    String avatarId,
-    List<String> urls,
-  ) async {
-    if (urls.isEmpty) return;
-    final remaining = urls.toSet();
-    const int maxTries =
-        60; // ~30s bei 500ms Delay – genug Zeit für Cloud Functions + Cold Starts
-
-    for (int attempt = 0;
-        attempt < maxTries && remaining.isNotEmpty && mounted;
-        attempt++) {
-      await Future.delayed(const Duration(milliseconds: 500));
-
-      try {
-        final col = FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(avatarId)
-            .collection('videos');
-
-        bool changed = false;
-        // Parallel nach allen noch offenen URLs suchen
-        final snaps = await Future.wait(
-          remaining.map(
-            (u) => col.where('url', isEqualTo: u).limit(1).get(),
-          ),
-        );
-
-        int idx = 0;
-        for (final snap in snaps) {
-          final url = remaining.elementAt(idx);
-          idx++;
-          if (snap.docs.isEmpty) continue;
-          final data = snap.docs.first.data();
-          final thumb = (data['thumbUrl'] as String?) ?? '';
-          if (thumb.isNotEmpty) {
-            _mediaThumbUrls[url] = thumb;
-            debugPrint('🎬 _waitForVideoThumbs: thumbUrl gefunden für $url');
-            changed = true;
-          }
+  Future<void> _watchVideoThumb(String avatarId, String url) async {
+    final query = FirebaseFirestore.instance
+        .collection('avatars')
+        .doc(avatarId)
+        .collection('videos')
+        .where('url', isEqualTo: url)
+        .limit(1);
+    final snapshots = StreamIterator(query.snapshots());
+    try {
+      while (await snapshots.moveNext().timeout(
+        const Duration(seconds: 45),
+        onTimeout: () => false,
+      )) {
+        if (!mounted ||
+            _avatarData?.id != avatarId ||
+            !_videoUrls.contains(url)) {
+          return;
         }
-
-        // Entferne alle URLs, für die wir nun ein Thumb haben
-        remaining.removeWhere(
-          (u) => _mediaThumbUrls.containsKey(u),
-        );
-
-        if (changed && mounted) {
-          setState(() {});
+        final doc = snapshots.current.docs.firstOrNull;
+        final thumb = doc?.data()['thumbUrl'];
+        if (thumb is String && thumb.isNotEmpty) {
+          setState(() => _mediaThumbUrls[ProfileMedia.key(url)] = thumb);
+          return;
         }
-      } catch (_) {
-        // Fehler beim Polling ignorieren und im nächsten Versuch erneut probieren
       }
+    } on FirebaseException {
+      // The video player can display a frame even when no poster is available.
+    } finally {
+      await snapshots.cancel();
     }
   }
 
@@ -5061,1181 +5047,255 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // _thumbnailForLocal ungenutzt entfernt
   // _bigMediaButton entfällt im neuen Layout
 
-  Future<File?> _cropToPortrait916(File input) async {
-    try {
-      final bytes = await input.readAsBytes();
-      final cropController = cyi.CropController();
-      Uint8List? result;
-
-      if (!mounted) return null;
-      await showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => Dialog(
-          insetPadding: const EdgeInsets.symmetric(
-            horizontal: 16,
-            vertical: 16,
-          ),
-          backgroundColor: Colors.black,
-          clipBehavior: Clip.hardEdge,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: LayoutBuilder(
-            builder: (dCtx, _) {
-              final sz = MediaQuery.of(dCtx).size;
-              final double dlgW = (sz.width * 0.9).clamp(320.0, 900.0);
-              final double dlgH = (sz.height * 0.9).clamp(480.0, 1200.0);
-              return SizedBox(
-                width: dlgW,
-                height: dlgH,
-                child: Column(
-                  children: [
-                    Expanded(
-                      child: cyi.Crop(
-                        controller: cropController,
-                        image: bytes,
-                        aspectRatio: 9 / 16,
-                        withCircleUi: false,
-                        baseColor: Colors.black,
-                        maskColor: Colors.black38,
-                        onCropped: (cropped) {
-                          if (cropped is cyi.CropSuccess) {
-                            result = cropped.croppedImage;
-                          }
-                          Navigator.pop(ctx);
-                        },
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      width: double.infinity,
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: ElevatedButton(
-                              onPressed: () {
-                                result = null;
-                                Navigator.pop(ctx);
-                              },
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.transparent,
-                                shadowColor: Colors.transparent,
-                                padding: EdgeInsets.zero,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                              ),
-                              child: Ink(
-                                decoration: BoxDecoration(
-                                  color: Colors.grey.shade800,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
-                                  child: Center(
-                                    child: Text(
-                                      'Abbrechen',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: ElevatedButton(
-                              onPressed: () {
-                                cropController.crop();
-                              },
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.transparent,
-                                shadowColor: Colors.transparent,
-                                padding: EdgeInsets.zero,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                              ),
-                              child: Ink(
-                                decoration: BoxDecoration(
-                                  gradient: const LinearGradient(
-                                    colors: [
-                                      Color(0xFFE91E63),
-                                      AppColors.lightBlue,
-                                    ],
-                                  ),
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
-                                  child: Center(
-                                    child: Text(
-                                      'Zuschneiden',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
-        ),
-      );
-
-      if (result == null) return null;
-      final dir = await getTemporaryDirectory();
-      final tmp = await File(
-        '${dir.path}/crop_${DateTime.now().millisecondsSinceEpoch}.png',
-      ).create(recursive: true);
-      await tmp.writeAsBytes(result!, flush: true);
-      return tmp;
-    } catch (_) {
-      return null;
-    }
+  Future<Uint8List?> _cropPortrait(Uint8List input) async {
+    final prepared = await compute(ProfileImageCropDialog.prepare, input);
+    if (!mounted) return null;
+    final result = await showDialog<cyi.CropResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ProfileImageCropDialog(image: prepared),
+    );
+    if (result is cyi.CropFailure) throw result.cause;
+    return result is cyi.CropSuccess ? result.croppedImage : null;
   }
 
-  /// Gemeinsame Nachbearbeitung nach einem erfolgreichen Recrop‑Upload
-  Future<String> _handleRecropFinalize(String oldUrl, String newUrl) async {
-    // ERST: Altes thumbUrl aus Firestore holen UND alte Files aus Storage löschen
-    // (BEVOR Firestore geändert wird, wegen Storage Rules!)
-    String? oldThumbUrl;
-    String? savedOriginalFileName;
+  Future<void> _registerProfileUpload(
+    String avatarId,
+    String url,
+    String name, {
+    required bool video,
+  }) async {
+    final doc = FirebaseFirestore.instance
+        .collection('avatars')
+        .doc(avatarId)
+        .collection(video ? 'videos' : 'images')
+        .doc();
+    final media = AvatarMedia(
+      id: doc.id,
+      avatarId: avatarId,
+      type: video ? AvatarMediaType.video : AvatarMediaType.image,
+      url: url,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+      originalFileName: name,
+      aspectRatio: video ? null : 9 / 16,
+    );
     try {
-      final avatarId = _avatarData!.id;
-      final qs = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('images')
-          .where('url', isEqualTo: oldUrl)
-          .get();
-      debugPrint('RECROP: Query ergab ${qs.docs.length} Dokumente');
-      for (final d in qs.docs) {
-        final data = d.data();
-        debugPrint('RECROP: Dokument-Daten: ${data.keys.join(", ")}');
-        oldThumbUrl = (data['thumbUrl'] as String?);
-        savedOriginalFileName = (data['originalFileName'] as String?);
-      }
-
-      // Timeline-Daten vorbereiten (OHNE setState - kein UI rebuild!)
-      final oldDuration = _imageDurations[oldUrl];
-      final oldActive = _imageActive[oldUrl];
-      final oldExplorerVisible = _imageExplorerVisible[oldUrl];
-
-      if (oldDuration != null) {
-        _imageDurations[newUrl] = oldDuration;
-      }
-      if (oldActive != null) {
-        _imageActive[newUrl] = oldActive;
-      }
-      if (oldExplorerVisible != null) {
-        _imageExplorerVisible[newUrl] = oldExplorerVisible;
-      }
-
-      // Altes Image aus Storage löschen (inkl. Thumb)
-      final originalPath = FirebaseStorageService.pathFromUrl(oldUrl);
-      if (originalPath.isNotEmpty) {
-        await FirebaseStorageService.deleteFile(oldUrl);
-      }
-      if (oldThumbUrl != null && oldThumbUrl.isNotEmpty) {
-        await FirebaseStorageService.deleteFile(oldThumbUrl);
-      }
-
-      // Firestore updaten (neue URL + ggf. originalFileName beibehalten)
-      final qs2 = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_avatarData!.id)
-          .collection('images')
-          .where('url', isEqualTo: oldUrl)
-          .get();
-      for (final d in qs2.docs) {
-        await d.reference.update({
-          'url': newUrl,
-          if (savedOriginalFileName != null)
-            'originalFileName': savedOriginalFileName,
-        });
-      }
-
-      if (mounted) {
-        // Lokale Listen/State aktualisieren
-        _imageUrls.remove(oldUrl);
-        _imageUrls.add(newUrl);
-        if (_profileImageUrl == oldUrl) {
-          _profileImageUrl = newUrl;
-        }
-        // originalFileName-Mapping im UI aktualisieren
-        if (savedOriginalFileName != null &&
-            savedOriginalFileName.isNotEmpty) {
-          _mediaOriginalNames.remove(oldUrl);
-          _mediaOriginalNames[newUrl] = savedOriginalFileName;
-        }
-      }
-    } catch (e) {
-      debugPrint('RECROP: Fehler bei Finalisierung: $e');
-    }
-
-    // CRITICAL: imageUrls & Hero-Image auch im Avatar-Dokument speichern,
-    // damit nach erneutem Öffnen keine alten/broken URLs verwendet werden.
-    try {
-      await _saveHeroImageAndUrls();
-      debugPrint(
-        'RECROP: _saveHeroImageAndUrls nach Finalisierung ausgeführt (imageUrls persistent).',
+      await _writeProfileMedia(
+        avatarId: avatarId,
+        video: video,
+        retrain: true,
+        change: (state) => state.add(url),
+        writeDocuments: (tx) => tx.set(doc, media.toMap()),
       );
-      if (_avatarData != null) {
-        await _loadMediaOriginalNames(_avatarData!.id);
-        debugPrint(
-          'RECROP: _loadMediaOriginalNames nach Finalisierung ausgeführt (Mapping URL → originalFileName aktualisiert).',
-        );
+    } on FirebaseException catch (error) {
+      // With an unknown commit outcome, retain the file a committed avatar may reference.
+      if (error.code == 'permission-denied') {
+        await FirebaseStorageService.deleteFile(url);
       }
-    } catch (e) {
-      debugPrint('RECROP: Fehler bei Persistierung von Hero/imageUrls: $e');
+      rethrow;
+    } on StateError {
+      await FirebaseStorageService.deleteFile(url);
+      rethrow;
     }
-
-    return newUrl;
+    if (!mounted) return;
+    setState(() {
+      _mediaOriginalNames[ProfileMedia.key(url)] = name;
+      _mediaOriginalNamesLoaded = true;
+    });
+    if (video && kIsWeb) unawaited(_watchVideoThumb(avatarId, url));
   }
 
-  /// Web‑Variante: interaktives 9:16‑Cropping auf Basis von Bytes
-  Future<Uint8List?> _cropBytesToPortraitWeb(Uint8List input) async {
-    try {
-      // Versuche, das Bild vorab in ein kompatibles Format (JPEG) zu bringen.
-      // WICHTIG: HEIC u.ä. werden vom image-Package nicht unterstützt → dann abbrechen.
-      Uint8List effectiveBytes;
-      img.Image? decoded;
-      try {
-        decoded = img.decodeImage(input);
-      } catch (_) {
-        decoded = null;
-      }
-      if (decoded == null) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Dieses Bildformat wird im Web-Cropping nicht unterstützt (z.B. HEIC). '
-                'Bitte JPEG/PNG verwenden oder mobil zuschneiden.',
-              ),
-            ),
-          );
-        }
-        return null;
-      }
-
-      // Leicht verkleinern, damit der Crop-Dialog schneller reagiert
-      const int maxSize = 2048;
-      img.Image resized = decoded;
-      if (decoded.width > maxSize || decoded.height > maxSize) {
-        resized = img.copyResize(
-          decoded,
-          width: decoded.width > decoded.height ? maxSize : null,
-          height: decoded.height >= decoded.width ? maxSize : null,
-        );
-      }
-      effectiveBytes = Uint8List.fromList(
-        img.encodeJpg(resized, quality: 95),
-      );
-
-      final cropController = cyi.CropController();
-      Uint8List? result;
-
-      if (!mounted) return null;
-      await showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => Dialog(
-          insetPadding: const EdgeInsets.symmetric(
-            horizontal: 16,
-            vertical: 16,
-          ),
-          backgroundColor: Colors.black,
-          clipBehavior: Clip.hardEdge,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: LayoutBuilder(
-            builder: (dCtx, _) {
-              final sz = MediaQuery.of(dCtx).size;
-              final double dlgW = (sz.width * 0.9).clamp(320.0, 900.0);
-              final double dlgH = (sz.height * 0.9).clamp(480.0, 1200.0);
-              return SizedBox(
-                width: dlgW,
-                height: dlgH,
-                child: Column(
-                  children: [
-                    Expanded(
-                      child: cyi.Crop(
-                        controller: cropController,
-                        image: effectiveBytes,
-                        aspectRatio: 9 / 16,
-                        withCircleUi: false,
-                        baseColor: Colors.black,
-                        maskColor: Colors.black38,
-                        onCropped: (cropped) {
-                          if (cropped is cyi.CropSuccess) {
-                            result = cropped.croppedImage;
-                          }
-                          Navigator.pop(ctx);
-                        },
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      width: double.infinity,
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: ElevatedButton(
-                              onPressed: () {
-                                result = null;
-                                Navigator.pop(ctx);
-                              },
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.transparent,
-                                shadowColor: Colors.transparent,
-                                padding: EdgeInsets.zero,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                              ),
-                              child: Ink(
-                                decoration: BoxDecoration(
-                                  color: Colors.grey.shade800,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
-                                  child: Center(
-                                    child: Text(
-                                      'Abbrechen',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: ElevatedButton(
-                              onPressed: () {
-                                cropController.crop();
-                              },
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.transparent,
-                                shadowColor: Colors.transparent,
-                                padding: EdgeInsets.zero,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                              ),
-                              child: Ink(
-                                decoration: BoxDecoration(
-                                  gradient: Theme.of(dCtx)
-                                      .extension<AppGradients>()!
-                                      .magentaBlue,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: const Padding(
-                                  padding: EdgeInsets.symmetric(vertical: 14),
-                                  child: Center(
-                                    child: Text(
-                                      'Zuschneiden',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                ),
-              );
-            },
-          ),
-        ),
-      );
-
-      return result;
-    } catch (_) {
-      return null;
+  void _reportProfileUploads(int saved, List<String> failed) {
+    if (!mounted) return;
+    final loc = context.read<LocalizationService>();
+    final lines = [
+      if (saved > 0) "${loc.t('avatars.details.savedTitle')} ($saved)",
+      if (failed.isNotEmpty)
+        "${loc.t('errorUploadFailed')} · ${failed.join(', ')}",
+    ];
+    if (lines.isNotEmpty) {
+      ScaffoldMessenger.of(context).clearSnackBars();
+      _showSystemSnack(lines.join('\n'));
     }
   }
 
   Future<void> _onAddImages() async {
-    debugPrint('🖼️ _onAddImages START');
-
-    // Web: eigener Pfad mit FilePicker + Byte-Upload (kein dart:io / ImagePicker)
+    final avatarId = _avatarData!.id;
+    final List<XFile> files;
     if (kIsWeb) {
-      try {
-        if (_avatarData == null) {
-          debugPrint('🖼️ Web: _avatarData == null → Abbruch');
-          return;
-        }
-
-        debugPrint('🖼️ Web: Öffne FilePicker für Bilder (Mehrfachauswahl)');
-        final result = await FilePicker.platform.pickFiles(
-          type: FileType.image,
-          allowMultiple: true,
-          withData: true,
-        );
-
-        if (result == null || result.files.isEmpty) {
-          debugPrint('🖼️ Web: keine Bilder ausgewählt');
-          return;
-        }
-
-        setState(() => _isDirty = true);
-        final String avatarId = _avatarData!.id;
-        int uploadedCount = 0;
-
-        for (int i = 0; i < result.files.length; i++) {
-          final file = result.files[i];
-          final Uint8List? bytes = file.bytes;
-          if (bytes == null) {
-            debugPrint('🖼️ Web: Bild ${i + 1} ohne Bytes → skip');
-            continue;
-          }
-
-          final String originalName = file.name;
-          String ext = p.extension(originalName).toLowerCase();
-          if (ext.isEmpty ||
-              (ext != '.png' && ext != '.jpg' && ext != '.jpeg' && ext != '.webp')) {
-            ext = '.jpg';
-          }
-          final safeName =
-              originalName.isEmpty ? 'image_$i$ext' : originalName;
-
-          // Interaktives Cropping wie auf iPhone, aber auf Bytes‑Basis
-          Uint8List? uploadBytes = await _cropBytesToPortraitWeb(bytes);
-          if (uploadBytes == null) {
-            debugPrint('🖼️ Web: Cropping abgebrochen → Bild übersprungen');
-            continue;
-          }
-
-          final String path =
-              'avatars/$avatarId/images/${DateTime.now().millisecondsSinceEpoch}_web$i$ext';
-          debugPrint('🖼️ Web: Starte Upload Bild ${i + 1}: $path');
-
-          final url = await FirebaseStorageService.uploadImageBytes(
-            uploadBytes,
-            fileName: safeName,
-            customPath: path,
-          );
-          debugPrint('🖼️ Web: Upload Bild ${i + 1} Ergebnis: $url');
-
-          if (url != null) {
-            uploadedCount++;
-            if (!mounted) return;
-            setState(() {
-              _imageUrls.insert(0, url);
-              _imageDurations[url] = 60; // Default 1 Minute
-              _imageActive[url] = true; // Default: aktiv
-              if (_profileImageUrl == null || _profileImageUrl!.isEmpty) {
-                _setHeroImage(url);
-              }
-            });
-
-            // Sofort persistieren (Firestore aktualisieren)
-            await _persistTextFileUrls();
-            // Timeline-Daten speichern
-            await _saveTimelineData();
-            // Media-Doc anlegen → triggert Thumb-Generierung
-            await _addMediaDoc(
-              url,
-              AvatarMediaType.image,
-              originalFileName: originalName,
-            );
-          } else {
-            debugPrint('❌ Web: Bild ${i + 1} Upload fehlgeschlagen!');
-          }
-        }
-
-        // Nach allen Uploads: Hero-Image & imageUrls im Avatar-Dokument persistieren,
-        // damit Datawelt-Hero-Karten und Reloads sofort die korrekten URLs sehen.
-        if (uploadedCount > 0 && mounted) {
-          try {
-            await _saveHeroImageAndUrls();
-          } catch (e) {
-            debugPrint('❌ Web: _saveHeroImageAndUrls nach Upload fehlgeschlagen: $e');
-          }
-
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                '$uploadedCount Bilder erfolgreich hochgeladen',
+      final picked = await FilePicker.platform.pickFiles(
+        type: FileType.image,
+        allowMultiple: true,
+        withData: true,
+      );
+      files = picked?.xFiles ?? [];
+    } else {
+      final source = Platform.isMacOS || Platform.isWindows || Platform.isLinux
+          ? ImageSource.gallery
+          : await _chooseSource(
+              context.read<LocalizationService>().t(
+                'avatars.details.chooseImageSourceTitle',
               ),
-            ),
-          );
-        }
-      } catch (e, stack) {
-        debugPrint('❌ Web: Fehler in _onAddImages: $e');
-        debugPrint('Stack: $stack');
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Fehler beim Bild-Upload im Web: $e'),
-            ),
-          );
-        }
-      }
-      return;
-    }
-
-    ImageSource? source;
-    if (!kIsWeb &&
-        (Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
-      source = ImageSource.gallery; // Kamera nicht unterstützen auf Desktop
-      debugPrint('🖼️ Platform: Desktop → Galerie');
-    } else {
-      source = await _chooseSource(
-        context.read<LocalizationService>().t(
-          'avatars.details.chooseImageSourceTitle',
-        ),
-      );
-      debugPrint('🖼️ Mobile source gewählt: $source');
-      if (source == null) {
-        debugPrint('🖼️ Keine Quelle gewählt → Abbruch');
-        return;
-      }
-    }
-    if (source == ImageSource.gallery) {
-      debugPrint('🖼️ Öffne Galerie-Picker (Multi)...');
-      final files = await _picker.pickMultiImage(
-        maxWidth: 2048,
-        maxHeight: 2048,
-        imageQuality: 90,
-      );
-      debugPrint('🖼️ ${files.length} Bilder ausgewählt');
-
-      if (files.isNotEmpty && _avatarData != null) {
-        setState(() => _isDirty = true);
-        final String avatarId = _avatarData!.id;
-        debugPrint('🖼️ Starte Upload von ${files.length} Bildern...');
-
-        for (int i = 0; i < files.length; i++) {
-          debugPrint(
-            '🖼️ Verarbeite Bild ${i + 1}/${files.length}: ${files[i].path}',
-          );
-          File f = File(files[i].path);
-          // Interaktives Cropping 9:16
-          final cropped = await _cropToPortrait916(f);
-          if (cropped != null) {
-            // Nutzer hat zugeschnitten → diesen Crop übernehmen, KEIN Auto‑Crop mehr
-            f = cropped;
-          } else {
-            // Nur wenn kein manueller Crop erfolgte: Fallback 9:16‑Auto‑Crop
-            try {
-              final bytes = await f.readAsBytes();
-              final src = img.decodeImage(bytes);
-              if (src != null) {
-                final int w = src.width;
-                final int h = src.height;
-                final double targetRatio = 9 / 16; // Portrait 9:16
-                double curRatio = w / h;
-                int cw = w;
-                int ch = h;
-                if ((curRatio - targetRatio).abs() > 0.01) {
-                  if (curRatio > targetRatio) {
-                    // zu breit → links/rechts beschneiden
-                    cw = (h * targetRatio).round();
-                  } else {
-                    // zu hoch → oben/unten beschneiden
-                    ch = (w / targetRatio).round();
-                  }
-                  final int x = ((w - cw) / 2).round();
-                  final int y = ((h - ch) / 2).round();
-                  final croppedAuto = img.copyCrop(
-                    src,
-                    x: x,
-                    y: y,
-                    width: cw,
-                    height: ch,
-                  );
-                  final jpg = img.encodeJpg(croppedAuto, quality: 90);
-                  final tmp = await File(
-                    '${f.path}.portrait.jpg',
-                  ).create(recursive: true);
-                  await tmp.writeAsBytes(jpg, flush: true);
-                  f = tmp;
-                }
-              }
-            } catch (_) {}
-          }
-          // Vorschau sofort auf lokales, gecropptes Bild setzen
-          if (mounted) {
-            setState(() {
-              _profileLocalPath = f.path;
-            });
-          }
-
-          /// Liefert den exakten Options-Namen aus [_countryOptions],
-          /// wenn der übergebene Wert entweder Landesname oder ISO-Code ist.
-          // ignore: unused_element
-          String? normalizeCountryOption(String value) {
-            if (value.isEmpty) return null;
-            // Map: Name/Code vergleichen, korrekten Namen zurückgeben
-            for (final entry in countries) {
-              final name = (entry['name'] ?? '').toString().trim();
-              final code = (entry['code'] ?? '').toString().trim();
-              if (name.isEmpty) continue;
-              if (value.toLowerCase() == name.toLowerCase() ||
-                  value.toLowerCase() == code.toLowerCase()) {
-                return name;
-              }
-            }
-            // Falls kein direkter Treffer, aber Liste enthält den String exakt
-            if (_countryOptions.contains(value)) return value;
-            return null;
-          }
-
-          // Endung passend zur Datei wählen (png bei Cropping, sonst jpg)
-          String ext = p.extension(f.path).toLowerCase();
-          if (ext.isEmpty ||
-              (ext != '.png' && ext != '.jpg' && ext != '.jpeg')) {
-            ext = '.jpg';
-          }
-          final String path =
-              'avatars/$avatarId/images/${DateTime.now().millisecondsSinceEpoch}_$i$ext';
-          debugPrint('🖼️ Starte Upload Bild ${i + 1}: $path');
-          final url = await FirebaseStorageService.uploadImage(
-            f,
-            customPath: path,
-          );
-          debugPrint('🖼️ Upload Bild ${i + 1} Ergebnis: $url');
-
-          if (url != null) {
-            if (!mounted) return;
-            setState(() {
-              _imageUrls.insert(0, url);
-              _imageDurations[url] = 60; // Default 1 Minute
-              _imageActive[url] = true; // Default: aktiv
-              if (_profileImageUrl == null || _profileImageUrl!.isEmpty) {
-                _setHeroImage(url);
-              }
-              _profileLocalPath = null; // nach Upload auf Remote wechseln
-            });
-            debugPrint(
-              '🖼️ Bild ${i + 1} zu Liste hinzugefügt, persistiere...',
             );
-            // Sofort persistieren (Firestore aktualisieren)
-            await _persistTextFileUrls();
-            // WICHTIG: Timeline-Daten speichern (incl. Duration!)
-            await _saveTimelineData();
-            // Media-Doc anlegen → triggert Thumb-Generierung
-            final origName = files[i].name;
-            await _addMediaDoc(
-              url,
-              AvatarMediaType.image,
-              originalFileName: origName,
-            );
-            debugPrint('🖼️ Bild ${i + 1} erfolgreich gespeichert!');
-          } else {
-            debugPrint('❌ Bild ${i + 1} Upload fehlgeschlagen!');
-          }
-        }
-
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('${files.length} Bilder erfolgreich hochgeladen'),
-            ),
-          );
-        }
-      } else {
-        debugPrint('🖼️ Keine Bilder ausgewählt oder Avatar-Daten fehlen');
-      }
-    } else {
-      final x = await _picker.pickImage(
-        source: ImageSource.camera,
-        maxWidth: 2048,
-        maxHeight: 2048,
-        imageQuality: 90,
-      );
-      if (x != null && _avatarData != null) {
-        setState(() => _isDirty = true);
-        final String avatarId = _avatarData!.id;
-        File f = File(x.path);
-        final cropped = await _cropToPortrait916(f);
-        if (cropped != null) {
-          f = cropped;
-        }
-        // Sofort lokale Vorschau anzeigen
-        if (mounted) {
-          setState(() {
-            _profileLocalPath = f.path;
-          });
-        }
-        String ext = p.extension(f.path).toLowerCase();
-        if (ext.isEmpty || (ext != '.png' && ext != '.jpg' && ext != '.jpeg')) {
-          ext = '.jpg';
-        }
-        final String path =
-            'avatars/$avatarId/images/${DateTime.now().millisecondsSinceEpoch}_cam$ext';
-        final url = await FirebaseStorageService.uploadImage(
-          f,
-          customPath: path,
+      if (source == null) return;
+      if (source == ImageSource.camera) {
+        final file = await _picker.pickImage(
+          source: source,
+          maxHeight: 2048,
+          maxWidth: 2048,
+          imageQuality: 90,
         );
-        if (url != null) {
-          if (!mounted) return;
-          setState(() {
-            _imageUrls.insert(0, url);
-            _imageDurations[url] = 60; // Default 1 Minute
-            if (_profileImageUrl == null || _profileImageUrl!.isEmpty) {
-              _setHeroImage(url);
-            }
-            _profileLocalPath = null;
-          });
-          // Sofort persistieren (Firestore aktualisieren)
-          await _persistTextFileUrls();
-          // WICHTIG: Timeline-Daten speichern (incl. Duration!)
-          await _saveTimelineData();
-          // Media-Doc anlegen → triggert Thumb-Generierung
-          final origName = x.name;
-          await _addMediaDoc(
-            url,
-            AvatarMediaType.image,
-            originalFileName: origName,
-          );
-        }
+        files = [?file];
+      } else {
+        files = await _picker.pickMultiImage(
+          maxWidth: 2048,
+          maxHeight: 2048,
+          imageQuality: 90,
+        );
       }
     }
+    int saved = 0;
+    final failed = <String>[];
+    for (final file in files) {
+      if (!mounted) break;
+      if (_imageUrls.length >= ProfileMedia.imageLimit) {
+        failed.add('${file.name} (max. ${ProfileMedia.imageLimit})');
+        continue;
+      }
+      try {
+        final cropped = await _cropPortrait(await file.readAsBytes());
+        if (cropped == null) continue;
+        final suffix = cropped.first == 0x89 ? 'png' : 'jpg';
+        final id = FirebaseFirestore.instance.collection('avatars').doc().id;
+        final url = await FirebaseStorageService.uploadImageBytes(
+          cropped,
+          fileName: file.name,
+          customPath: 'avatars/$avatarId/images/$id.$suffix',
+        );
+        if (url == null) {
+          failed.add(file.name);
+          continue;
+        }
+        await _registerProfileUpload(avatarId, url, file.name, video: false);
+        saved++;
+      } catch (error) {
+        failed.add('${file.name} ($error)');
+      }
+    }
+    _reportProfileUploads(saved, failed);
   }
 
   Future<void> _onAddVideos() async {
-    debugPrint('🎬 _onAddVideos START');
-
-    try {
-      // Direkt FilePicker für Desktop & Web (Mehrfachauswahl)
-      if (kIsWeb ||
-          Platform.isMacOS ||
-          Platform.isWindows ||
-          Platform.isLinux) {
-        debugPrint('🎬 Platform: Desktop/Web → Galerie (Mehrfachauswahl)');
-        // Galerie: Mehrfachauswahl mit FilePicker
-        debugPrint('🎬 Öffne Galerie-Picker (Mehrfachauswahl)...');
-        final result = await FilePicker.platform.pickFiles(
-          type: FileType.video,
-          allowMultiple: true,
-          withData: kIsWeb,
-        );
-
-        if (result == null || result.files.isEmpty) {
-          debugPrint('🎬 Keine Videos ausgewählt');
-          return;
-        }
-
-        setState(() => _isDirty = true);
-        final String avatarId = _avatarData!.id;
-        int baseTimestamp = DateTime.now().millisecondsSinceEpoch;
-        int uploadedCount = 0;
-        final List<String> newlyUploadedUrls = [];
-
-        // 🔔 Dateigrößen-Check (nur Web/Desktop)
-        // Soft-Limit: 50 MB → Credits-Hinweis, Hard-Limit: 100 MB → Upload blocken
-        const double softLimitMb = 50.0;
-        const double hardLimitMb = 100.0;
-        const int creditsPerBlock = 5; // 5 Credits je 50 MB
-
-        // Prüfe alle gewählten Dateien anhand der bekannten Byte-Größe
-        final largeFiles = <PlatformFile>[];
-        final tooLargeFiles = <PlatformFile>[];
-        for (final f in result.files) {
-          final sizeMb = (f.size.toDouble() / (1024 * 1024));
-          if (sizeMb > hardLimitMb) {
-            tooLargeFiles.add(f);
-          } else if (sizeMb > softLimitMb) {
-            largeFiles.add(f);
-          }
-        }
-
-        if (tooLargeFiles.isNotEmpty) {
-          final names = tooLargeFiles.map((f) => f.name).join(', ');
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  'Einige Videos sind zu groß (> ${hardLimitMb.toInt()} MB) und können nicht hochgeladen werden: $names',
-                ),
-              ),
-            );
-          }
-          // Entferne diese Dateien komplett aus der Upload-Liste
-          result.files.removeWhere((f) => tooLargeFiles.contains(f));
-          if (result.files.isEmpty) return;
-        }
-
-        if (largeFiles.isNotEmpty && mounted) {
-          final totalMb = largeFiles
-              .map((f) => f.size.toDouble() / (1024 * 1024))
-              .fold<double>(0.0, (a, b) => a + b);
-          final blocks = (totalMb / softLimitMb).ceil();
-          final totalCredits = blocks * creditsPerBlock;
-
-          await showDialog<void>(
-            context: context,
-            builder: (ctx) => AlertDialog(
-              title: const Text('Große Videos'),
-              content: Text(
-                'Einige Videos sind größer als ${softLimitMb.toInt()} MB '
-                '(${totalMb.toStringAsFixed(1)} MB gesamt).\n\n'
-                'Richtwert: ca. $creditsPerBlock Credits je ${softLimitMb.toInt()} MB '
-                '→ ca. $totalCredits Credits für diesen Upload.',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('OK'),
-                ),
-              ],
-            ),
-          );
-        }
-
-        // WEB: Blockierender Progress-Dialog mit echtem Fortschritt (0–100 %)
-        if (kIsWeb) {
-          final locSvc = context.read<LocalizationService>();
-          final progress = ValueNotifier<double>(0.0);
-          await _showBlockingProgress<void>(
-            title: locSvc.t('avatars.details.uploadVideosTitle'),
-            message: locSvc.t(
-              'avatars.details.filesSavingMessage',
-              params: {'count': '${result.files.length}'},
-            ),
-            progress: progress,
-            task: () async {
-              for (int i = 0; i < result.files.length; i++) {
-                final file = result.files[i];
-
-                try {
-                  final String origName = file.name;
-                  final timestamp = baseTimestamp + i;
-                  final String path =
-                      'avatars/$avatarId/videos/${timestamp}_$origName';
-
-                  debugPrint(
-                    '🎬 Starte Upload ${i + 1}/${result.files.length}: $path',
-                  );
-
-                  final bytes = file.bytes;
-                  if (bytes == null) {
-                    debugPrint(
-                      '❌ Web: Video ${i + 1} ohne Bytes → skip',
-                    );
-                    continue;
-                  }
-                  final url = await FirebaseStorageService.uploadVideoBytes(
-                    bytes,
-                    fileName: origName,
-                    customPath: path,
-                    onProgress: (p) {
-                      final perFileWeight = 1.0 / result.files.length;
-                      final total =
-                          (i * perFileWeight) + (p * perFileWeight);
-                      progress.value = total.clamp(0.0, 1.0);
-                    },
-                  );
-
-                  if (url != null) {
-                    uploadedCount++;
-                    if (!mounted) return;
-                    final hasNoHeroVideo =
-                        _getHeroVideoUrl() == null || _getHeroVideoUrl()!.isEmpty;
-                    setState(() {
-                      _videoUrls.add(url);
-                    });
-                    newlyUploadedUrls.add(url);
-                    await _persistTextFileUrls();
-                    await _addMediaDoc(
-                      url,
-                      AvatarMediaType.video,
-                      originalFileName: origName,
-                    );
-                    // Nur wenn noch KEIN Hero-Video existiert → erstes Video als Hero setzen
-                    if (hasNoHeroVideo && _videoUrls.length == 1) {
-                      await _setHeroVideo(url);
-                    }
-                  } else {
-                    debugPrint(
-                      '❌ Upload ${i + 1} fehlgeschlagen: url ist null',
-                    );
-                  }
-                } catch (e) {
-                  debugPrint('❌ Fehler bei Video ${i + 1}: $e');
-                }
-              }
-
-              // Nach Abschluss aller Uploads auf Thumbnails warten,
-              // damit der Dialog erst schließt, wenn alle JPEGs da sind
-              if (newlyUploadedUrls.isNotEmpty) {
-                try {
-                  await _waitForVideoThumbs(avatarId, newlyUploadedUrls);
-                } catch (_) {
-                  // Ignorieren – Fallback ist normales Reload unten
-                }
-              }
-            },
-          );
-        } else {
-          // Desktop: bestehendes Verhalten beibehalten (kein Blocking-Dialog)
-          for (int i = 0; i < result.files.length; i++) {
-            final file = result.files[i];
-
-            try {
-              final String origName = file.name;
-              final timestamp = baseTimestamp + i;
-              final String path =
-                  'avatars/$avatarId/videos/${timestamp}_$origName';
-
-              debugPrint(
-                '🎬 Starte Upload ${i + 1}/${result.files.length}: $path',
-              );
-
-              String? url;
-              if (file.path == null) continue;
-              final File f = File(file.path!);
-              url = await FirebaseStorageService.uploadVideo(
-                f,
-                customPath: path,
-              );
-
-              if (url != null) {
-                uploadedCount++;
-                if (!mounted) return;
-                final hasNoHeroVideo =
-                    _getHeroVideoUrl() == null || _getHeroVideoUrl()!.isEmpty;
-                setState(() {
-                  _videoUrls.add(url!);
-                });
-                await _persistTextFileUrls();
-                await _addMediaDoc(
-                  url,
-                  AvatarMediaType.video,
-                  originalFileName: origName,
-                );
-                if (hasNoHeroVideo && _videoUrls.length == 1) {
-                  await _setHeroVideo(url);
-                }
-              } else {
-                debugPrint('❌ Upload ${i + 1} fehlgeschlagen: url ist null');
-              }
-            } catch (e) {
-              debugPrint('❌ Fehler bei Video ${i + 1}: $e');
-            }
-          }
-        }
-
-        if (mounted && uploadedCount > 0) {
-          final scaffoldMessenger = ScaffoldMessenger.of(context);
-          final avatarId = _avatarData!.id;
-
-          // Timeline neu laden für korrekte Anzeige
-          await _loadTimelineData(avatarId);
-          // Mapping URL -> thumbUrl initial laden
-          await _loadMediaOriginalNames(avatarId);
-          // Zusätzlich kurz auf neue thumbUrls warten (ohne UI zu blockieren)
-          if (newlyUploadedUrls.isNotEmpty) {
-            // bewusst NICHT awaited – läuft im Hintergrund und aktualisiert Map + setState
-            _waitForVideoThumbs(avatarId, newlyUploadedUrls);
-          }
-
-          if (mounted) {
-            setState(() {});
-          }
-
-          scaffoldMessenger.showSnackBar(
-            SnackBar(
-              content: Text(
-                '$uploadedCount Videos erfolgreich hochgeladen',
-              ),
-            ),
-          );
-        }
+    final avatarId = _avatarData!.id;
+    final loc = context.read<LocalizationService>();
+    final mobile = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+    final source = mobile
+        ? await _chooseSource(loc.t('avatars.details.uploadVideosTitle'))
+        : ImageSource.gallery;
+    if (source == null) return;
+    final List<PlatformFile> files;
+    if (source == ImageSource.camera) {
+      final file = await _picker.pickVideo(
+        source: source,
+        maxDuration: const Duration(minutes: 5),
+      );
+      if (file == null) return;
+      files = [
+        PlatformFile(
+          name: file.name,
+          path: file.path,
+          size: await file.length(),
+        ),
+      ];
+    } else {
+      final picked = await FilePicker.platform.pickFiles(
+        type: FileType.video,
+        allowMultiple: true,
+        withData: false,
+        withReadStream: kIsWeb,
+      );
+      files = picked?.files ?? [];
+    }
+    if (files.isEmpty || !mounted) return;
+    final failed = <String>[];
+    final accepted = <PlatformFile>[];
+    for (final file in files) {
+      if (file.size >= ProfileMedia.storageLimitBytes) {
+        failed.add('${file.name} (< 50 MiB)');
       } else {
-        // Mobile: Dialog für Kamera/Galerie
-        debugPrint('🎬 Mobile: Zeige Quellen-Dialog');
-        final source = await _chooseSource('Videoquelle wählen');
-        debugPrint('🎬 Mobile source gewählt: $source');
-
-        if (source == null) {
-          debugPrint('🎬 Keine Quelle gewählt → Abbruch');
-          return;
-        }
-
-        if (source == ImageSource.gallery) {
-          // Mobile Galerie: Mehrfachauswahl
-          debugPrint('🎬 Mobile Galerie: Mehrfachauswahl');
-          final result = await FilePicker.platform.pickFiles(
-            type: FileType.video,
-            allowMultiple: true,
-          );
-
-          if (result == null || result.files.isEmpty) {
-            debugPrint('🎬 Keine Videos ausgewählt');
-            return;
-          }
-
-          setState(() => _isDirty = true);
-          final String avatarId = _avatarData!.id;
-          int baseTimestamp = DateTime.now().millisecondsSinceEpoch;
-
-          for (int i = 0; i < result.files.length; i++) {
-            final file = result.files[i];
-            if (file.path == null) continue;
-
-            try {
-              final File f = File(file.path!);
-              final String origName = p.basename(file.path!);
-              final timestamp = baseTimestamp + i;
-              final String path =
-                  'avatars/$avatarId/videos/${timestamp}_$origName';
-
-              debugPrint(
-                '🎬 Mobile: Starte Upload ${i + 1}/${result.files.length}: $path',
-              );
-              final url = await FirebaseStorageService.uploadVideo(
-                f,
-                customPath: path,
-              );
-
-              if (url != null) {
-                if (!mounted) return;
-                final hasNoHeroVideo =
-                    _getHeroVideoUrl() == null || _getHeroVideoUrl()!.isEmpty;
-                setState(() {
-                  _videoUrls.add(url);
-                });
-                await _persistTextFileUrls();
-                await _addMediaDoc(
-                  url,
-                  AvatarMediaType.video,
-                  originalFileName: origName,
-                );
-                // Nur wenn noch KEIN Hero-Video existiert → erstes Video als Hero setzen
-                if (hasNoHeroVideo && _videoUrls.length == 1) {
-                  await _setHeroVideo(url);
-                }
-              }
-            } catch (e) {
-              debugPrint('❌ Mobile: Fehler bei Video ${i + 1}: $e');
-            }
-          }
-
-          if (mounted) {
-            final scaffoldMessenger = ScaffoldMessenger.of(context);
-            // Timeline neu laden für korrekte Anzeige
-            await _loadTimelineData(_avatarData!.id);
-
-            // UI aktualisieren, damit Hero-Stern angezeigt wird
-            setState(() {});
-
-            scaffoldMessenger.showSnackBar(
-              SnackBar(
-                content: Text(
-                  '${result.files.length} Videos erfolgreich hochgeladen',
-                ),
-              ),
-            );
-          }
-        } else {
-          // Mobile Kamera: Nur 1 Video
-          debugPrint('🎬 Öffne Kamera...');
-          final x = await _picker.pickVideo(
-            source: ImageSource.camera,
-            maxDuration: const Duration(minutes: 5),
-          );
-          debugPrint('🎬 Video aufgenommen: ${x?.path}');
-
-          if (x != null && _avatarData != null) {
-            setState(() => _isDirty = true);
-            final String avatarId = _avatarData!.id;
-            final File f = File(x.path);
-            final String path =
-                'avatars/$avatarId/videos/${DateTime.now().millisecondsSinceEpoch}_cam.mp4';
-
-            debugPrint('🎬 Starte Upload: $path');
-            final url = await FirebaseStorageService.uploadVideo(
-              f,
-              customPath: path,
-            );
-            debugPrint('🎬 Upload abgeschlossen: $url');
-
-            if (url != null) {
-              if (!mounted) return;
-              final hasNoHeroVideo =
-                  _getHeroVideoUrl() == null || _getHeroVideoUrl()!.isEmpty;
-              setState(() {
-                _videoUrls.add(url);
-              });
-              await _persistTextFileUrls();
-              final origName = x.name;
-              await _addMediaDoc(
-                url,
-                AvatarMediaType.video,
-                originalFileName: origName,
-              );
-              // Nur wenn noch KEIN Hero-Video existiert → erstes Video als Hero setzen
-              if (hasNoHeroVideo && _videoUrls.length == 1) {
-                await _setHeroVideo(url);
-              }
-
-              if (mounted) {
-                final scaffoldMessenger = ScaffoldMessenger.of(context);
-                // Timeline neu laden für korrekte Anzeige
-                await _loadTimelineData(_avatarData!.id);
-
-                // UI aktualisieren, damit Hero-Stern angezeigt wird
-                setState(() {});
-
-                scaffoldMessenger.showSnackBar(
-                  const SnackBar(
-                    content: Text('Video erfolgreich hochgeladen'),
-                  ),
-                );
-              }
-            } else {
-              debugPrint('❌ Upload fehlgeschlagen: url ist null');
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Video-Upload fehlgeschlagen')),
-                );
-              }
-            }
-          } else {
-            debugPrint('🎬 Kein Video aufgenommen oder Avatar-Daten fehlen');
-          }
-        }
-      }
-    } catch (e, stack) {
-      debugPrint('❌ FEHLER bei Video-Upload: $e');
-      debugPrint('Stack: $stack');
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Video-Upload: $e')));
+        accepted.add(file);
       }
     }
+    int saved = 0;
+    final progress = ValueNotifier<double>(0);
+    Future<void> upload() async {
+      for (int i = 0; i < accepted.length; i++) {
+        final file = accepted[i];
+        final id = FirebaseFirestore.instance.collection('avatars').doc().id;
+        final path = 'avatars/$avatarId/videos/${id}_${p.basename(file.name)}';
+        try {
+          String? url;
+          if (kIsWeb) {
+            final buffer = BytesBuilder(copy: false);
+            if (file.bytes != null) {
+              buffer.add(file.bytes!);
+            } else if (file.readStream != null) {
+              await for (final chunk in file.readStream!) {
+                buffer.add(chunk);
+              }
+            }
+            if (buffer.isEmpty) throw const FormatException();
+            url = await FirebaseStorageService.uploadVideoBytes(
+              buffer.takeBytes(),
+              fileName: file.name,
+              customPath: path,
+              onProgress: (part) =>
+                  progress.value = (i + part * 0.98) / accepted.length,
+            );
+          } else if (file.path != null) {
+            url = await FirebaseStorageService.uploadVideo(
+              File(file.path!),
+              customPath: path,
+              onProgress: (part) =>
+                  progress.value = (i + part * 0.98) / accepted.length,
+            );
+          }
+          if (url == null) {
+            failed.add(file.name);
+            continue;
+          }
+          await _registerProfileUpload(avatarId, url, file.name, video: true);
+          saved++;
+        } catch (error) {
+          failed.add('${file.name} ($error)');
+        }
+        if (!mounted) break;
+      }
+    }
+
+    try {
+      if (accepted.isNotEmpty) {
+        await _showBlockingProgress<void>(
+          title: loc.t('avatars.details.uploadVideosTitle'),
+          message: accepted.length == 1
+              ? loc.t(
+                  'avatars.details.fileSavingMessage',
+                  params: {'name': accepted.single.name},
+                )
+              : loc.t(
+                  'avatars.details.filesSavingMessage',
+                  params: {'count': '${accepted.length}'},
+                ),
+          progress: progress,
+          task: upload,
+        );
+      } else {
+        await upload();
+      }
+    } finally {
+      progress.dispose();
+    }
+    _reportProfileUploads(saved, failed);
   }
 
   Future<void> _onAddTexts() async {
@@ -6281,8 +5341,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           for (int i = 0; i < result.files.length; i++) {
             final sel = result.files[i];
             final String origName = sel.name;
-            final String base =
-                origName.isNotEmpty ? origName : 'audio_$i.mp3';
+            final String base = origName.isNotEmpty ? origName : 'audio_$i.mp3';
             final String audioPath =
                 'avatars/$avatarId/audio/${DateTime.now().millisecondsSinceEpoch}_$i$base';
 
@@ -6391,6 +5450,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       ),
     );
   }
+
   Widget _buildInputFields() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -6882,43 +5942,46 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         listTileTheme: const ListTileThemeData(iconColor: AppColors.magenta),
       ),
       child: ExpansionTile(
-      initiallyExpanded: false,
-      leading: const Icon(Icons.delete_forever, color: Colors.red),
-      title: const Text('Avatar löschen', style: TextStyle(color: Colors.red)),
-      subtitle: const Text(
-        'Den Avatar vollständig löschen – inklusive aller Verknüpfungen.',
-        style: TextStyle(color: Colors.white70),
-      ),
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              'Achtung: Dieser Vorgang entfernt alle Avatardaten, Medien, Playlists und Timeline‑Einträge. Deine gespeicherten Momente bleiben erhalten.',
-              style: TextStyle(color: Colors.white.withValues(alpha: 0.8)),
+        initiallyExpanded: false,
+        leading: const Icon(Icons.delete_forever, color: Colors.red),
+        title: const Text(
+          'Avatar löschen',
+          style: TextStyle(color: Colors.red),
+        ),
+        subtitle: const Text(
+          'Den Avatar vollständig löschen – inklusive aller Verknüpfungen.',
+          style: TextStyle(color: Colors.white70),
+        ),
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'Achtung: Dieser Vorgang entfernt alle Avatardaten, Medien, Playlists und Timeline‑Einträge. Deine gespeicherten Momente bleiben erhalten.',
+                style: TextStyle(color: Colors.white.withValues(alpha: 0.8)),
+              ),
             ),
           ),
-        ),
-        Padding(
-          padding: const EdgeInsets.only(left: 16, right: 16, bottom: 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: _confirmDeleteAvatar,
-                  style: OutlinedButton.styleFrom(
-                    side: const BorderSide(color: Colors.red),
-                    foregroundColor: Colors.red,
+          Padding(
+            padding: const EdgeInsets.only(left: 16, right: 16, bottom: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: _confirmDeleteAvatar,
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: Colors.red),
+                      foregroundColor: Colors.red,
+                    ),
+                    child: const Text('Avatar endgültig löschen'),
                   ),
-                  child: const Text('Avatar endgültig löschen'),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-      ],
-    ),
+        ],
+      ),
     );
   }
 
@@ -6927,10 +5990,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Avatar löschen?'),
-        content: const Text('Willst du diesen Avatar wirklich vollständig löschen?'),
+        content: const Text(
+          'Willst du diesen Avatar wirklich vollständig löschen?',
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Abbrechen')),
-          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Ja, löschen')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Abbrechen'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Ja, löschen'),
+          ),
         ],
       ),
     );
@@ -6940,10 +6011,21 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Wirklich endgültig löschen?'),
-        content: const Text('Dieser Vorgang kann nicht rückgängig gemacht werden.'),
+        content: const Text(
+          'Dieser Vorgang kann nicht rückgängig gemacht werden.',
+        ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Abbrechen')),
-          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Endgültig löschen', style: TextStyle(color: Colors.red))),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Abbrechen'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text(
+              'Endgültig löschen',
+              style: TextStyle(color: Colors.red),
+            ),
+          ),
         ],
       ),
     );
@@ -6955,14 +6037,24 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       final success = await AvatarService().deleteAvatar(id);
       if (!mounted) return;
       if (success) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Avatar gelöscht')));
-        Navigator.pushNamedAndRemoveUntil(context, '/avatar-list', (r) => false);
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Avatar gelöscht')));
+        Navigator.pushNamedAndRemoveUntil(
+          context,
+          '/avatar-list',
+          (r) => false,
+        );
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Löschen fehlgeschlagen')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Löschen fehlgeschlagen')));
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Fehler: $e')));
     }
   }
 
@@ -7003,6 +6095,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   String _formatDate(DateTime date) {
     return '${date.day.toString().padLeft(2, '0')}.${date.month.toString().padLeft(2, '0')}.${date.year}';
   }
+
   void _saveAvatarDetails() {
     if (!_formKey.currentState!.validate() || _avatarData == null) return;
     if (_isSaving) return;
@@ -7408,7 +6501,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 debugPrint('❌ Personendaten Pinecone-Fehler: $e');
                 debugPrint('Stack: $stack');
               }
-              
+
               // Optional: Freitext + neue Textdateien an Pinecone senden
               if (combinedText.trim().isNotEmpty) {
                 debugPrint('🟢 Sende Textdateien an Pinecone...');
@@ -7513,15 +6606,16 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              context
-                  .read<LocalizationService>()
-                  .t('avatars.details.savedGreeting'),
+              context.read<LocalizationService>().t(
+                'avatars.details.savedGreeting',
+              ),
             ),
             duration: const Duration(seconds: 2),
           ),
         );
       }
-    } catch (_) {} finally {
+    } catch (_) {
+    } finally {
       if (mounted) {
         setState(() {
           _isSaving = false;
@@ -7546,8 +6640,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final base = _pineconeApiBaseUrl();
     debugPrint('🔵 _pineconeApiBaseUrl(): "$base"');
     if (base.isEmpty) {
-      debugPrint('❌ PINECONE_API_BASE_URL ist leer - Memory Insert übersprungen!');
-      debugPrint('💡 Setze PINECONE_API_BASE_URL in .env oder nutze Fallback Cloud Functions');
+      debugPrint(
+        '❌ PINECONE_API_BASE_URL ist leer - Memory Insert übersprungen!',
+      );
+      debugPrint(
+        '💡 Setze PINECONE_API_BASE_URL in .env oder nutze Fallback Cloud Functions',
+      );
       return;
     }
     final uri = Uri.parse('$base/avatar/memory/insert');
@@ -7651,6 +6749,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       // Fehler beim Löschen ignorieren (lokal schon entfernt)
     }
   }
+
   Future<void> _confirmDeleteSelectedImages() async {
     final total =
         _selectedRemoteImages.length +
@@ -7774,211 +6873,64 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     );
     if (ok != true) return;
 
-    // Remote löschen (Bilder) + zugehörige Thumbs und evtl. Media-Dokumente
-    for (final url in _selectedRemoteImages) {
-      try {
-        debugPrint('DEL img start: $url');
-        final avatarId = _avatarData!.id;
-
-        // ALLE Thumbnails zum Bild löschen (nicht nur das eine aus Firestore!)
-        final originalPath = FirebaseStorageService.pathFromUrl(url);
-        if (originalPath.isNotEmpty) {
-          final dir = p.dirname(originalPath); // avatars/<id>/images
-          final base = p.basenameWithoutExtension(originalPath);
-          // Lösche ALLE thumbs die mit diesem Basename beginnen
-          final thumbsDir = '$dir/thumbs';
-          debugPrint(
-            'DEL: Suche alle Thumbnails in: $thumbsDir für Basis: $base',
-          );
-          try {
-            final ref = FirebaseStorage.instance.ref().child(thumbsDir);
-            final listResult = await ref.listAll();
-            for (final item in listResult.items) {
-              // Prüfe ob Dateiname mit base beginnt
-              if (item.name.startsWith(base)) {
-                debugPrint('DEL: Lösche Thumbnail: ${item.fullPath}');
-                try {
-                  await item.delete();
-                  debugPrint('DEL: Thumbnail gelöscht ✓');
-                } catch (e) {
-                  debugPrint('DEL: Fehler beim Löschen: $e');
-                }
-              }
+    final avatarId = _avatarData!.id;
+    for (final video in [false, true]) {
+      final selected = List.of(
+        video ? _selectedRemoteVideos : _selectedRemoteImages,
+      );
+      if (selected.isEmpty) continue;
+      final deletingVideoHero = video && selected.contains(_getHeroVideoUrl());
+      final confirmedDynamics = _dynamicsData['basic']?['video_url'] as String?;
+      if (deletingVideoHero && !await _confirmDynamicsChange()) return;
+      final documents = {
+        for (final url in selected)
+          url: await _profileMediaDocs(avatarId, url, video: video),
+      };
+      await _writeProfileMedia(
+        avatarId: avatarId,
+        video: video,
+        originals: documents.values.expand((docs) => docs),
+        invalidateDynamics: deletingVideoHero,
+        confirmedDynamicsUrl: confirmedDynamics,
+        change: (media) {
+          if (video && deletingVideoHero != selected.any(media.isHero)) {
+            throw StateError('Hero selection changed');
+          }
+          for (final url in selected) {
+            if (media.indexOf(url) < 0) throw StateError('Media has changed');
+            media.remove(url);
+          }
+        },
+        writeDocuments: (tx) {
+          for (final docs in documents.values) {
+            for (final doc in docs) {
+              tx.delete(doc.reference);
             }
-          } catch (e) {
-            debugPrint('DEL: Fehler beim Listen der Thumbnails: $e');
           }
-        }
-
-        // Original löschen
-        debugPrint('DEL: Lösche altes Original: $url');
-        try {
-          await FirebaseStorageService.deleteFile(url);
-          debugPrint('DEL: Altes Original gelöscht ✓');
-        } catch (e) {
-          debugPrint('DEL: Original-Fehler: $e');
-        }
-
-        // Firestore-Dokument löschen
-        try {
-          debugPrint('DEL images query for avatar=$avatarId');
-          final qs = await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(avatarId)
-              .collection('images')
-              .where('url', isEqualTo: url)
-              .get();
-          debugPrint('DEL images docs: ${qs.docs.length}');
-          for (final d in qs.docs) {
-            debugPrint('DEL: Lösche Firestore-Dokument: ${d.id}');
-            await d.reference.delete();
-            debugPrint('DEL: Firestore-Dokument gelöscht ✓');
-          }
-        } catch (e) {
-          debugPrint('DEL: Firestore-Fehler: $e');
-        }
-
-        debugPrint('DEL img storage OK');
-      } catch (e) {
-        debugPrint('DEL img ERROR: $e');
-      }
-
-      // URLs und Maps aufräumen
-      _imageUrls.remove(url);
-      _mediaOriginalNames.remove(url);
-      _imageDurations.remove(url);
-      _imageActive.remove(url);
-      _imageExplorerVisible.remove(url);
-
-      if (_profileImageUrl == url) {
-        if (_imageUrls.isNotEmpty) {
-          _setHeroImage(_imageUrls.first);
-        } else {
-          _profileImageUrl = null;
-        }
-      }
-    }
-    // Remote löschen (Videos) + Thumbs und Media-Dokumente
-    for (final url in _selectedRemoteVideos) {
-      try {
-        debugPrint('🗑️ Lösche Video: $url');
-        await FirebaseStorageService.deleteFile(url);
-        final originalPath = FirebaseStorageService.pathFromUrl(url);
-        if (originalPath.isNotEmpty) {
-          final dir = p.dirname(originalPath); // avatars/<id>/videos
-          final base = p.basenameWithoutExtension(originalPath);
-          final prefix = '$dir/thumbs/${base}_';
-          debugPrint('🗑️ Video-Thumbs gelöscht: $prefix');
-          try {
-            await FirebaseStorageService.deleteByPrefix(prefix);
-            debugPrint('🗑️ Video-Thumbs gelöscht: $prefix');
-          } catch (e) {
-            debugPrint('⚠️ Fehler beim Löschen der Video-Thumbs: $e');
-          }
-        }
-        try {
-          final avatarId = _avatarData!.id;
-          final qs = await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(avatarId)
-              .collection('videos')
-              .where('url', isEqualTo: url)
-              .get();
-          for (final d in qs.docs) {
-            await d.reference.delete();
-            debugPrint('🗑️ Firestore Video-Doc gelöscht: ${d.id}');
-          }
-        } catch (e) {
-          debugPrint('⚠️ Fehler beim Löschen des Video-Docs: $e');
-        }
-      } catch (e) {
-        debugPrint('❌ Fehler beim Löschen des Videos: $e');
-      }
-      // WICHTIG: Download-Token kann sich geändert haben → Vergleich ohne Query-Teil
-      String urlNoQuery(String u) {
-        final i = u.indexOf('?');
-        return i == -1 ? u : u.substring(0, i);
-      }
-
-      final beforeLen = _videoUrls.length;
-      _videoUrls.removeWhere(
-        (v) => urlNoQuery(v) == urlNoQuery(url),
+        },
       );
-      final removed = beforeLen != _videoUrls.length;
-      debugPrint(
-        '🗑️ Video aus Liste entfernt: $removed (verbleibend: ${_videoUrls.length})',
-      );
-    }
-    // Local entfernen (Bilder)
-    _newImageFiles.removeWhere((f) => _selectedLocalImages.contains(f.path));
-    // Local entfernen (Videos)
-    _newVideoFiles.removeWhere((f) => _selectedLocalVideos.contains(f.path));
-    _selectedRemoteImages.clear();
-    _selectedLocalImages.clear();
-    _selectedRemoteVideos.clear();
-    _selectedLocalVideos.clear();
-    // Hero-Video nach Delete neu bestimmen:
-    // - Wenn noch Videos vorhanden: erstes Video als neues Hero verwenden
-    // - Sonst: heroVideoUrl entfernen
-    final String? newHeroVideoUrl =
-        _videoUrls.isNotEmpty ? _videoUrls.first : null;
-
-    // Persistiere Änderungen sofort (Storage + Firestore)
-    // WICHTIG: imageUrls, videoUrls, heroVideoUrl UND textFileUrls müssen aktualisiert werden!
-    final tr = Map<String, dynamic>.from(_avatarData!.training ?? {});
-    if (newHeroVideoUrl != null && newHeroVideoUrl.isNotEmpty) {
-      tr['heroVideoUrl'] = newHeroVideoUrl;
-      debugPrint('🎬 Training: heroVideoUrl neu gesetzt: $newHeroVideoUrl');
-    } else {
-      tr.remove('heroVideoUrl');
-      debugPrint('🎬 Training: heroVideoUrl entfernt (keine Videos mehr)');
-    }
-
-    final updated = _avatarData!.copyWith(
-      imageUrls: [..._imageUrls],
-      videoUrls: [..._videoUrls],
-      textFileUrls: [..._textFileUrls],
-      avatarImageUrl: _profileImageUrl,
-      clearAvatarImageUrl: _profileImageUrl == null && _imageUrls.isEmpty,
-      training: tr,
-      updatedAt: DateTime.now(),
-    );
-    final success = await _avatarService.updateAvatar(updated);
-    if (success) {
-      // Wenn kein Hero mehr existiert, heroVideoUrl explizit in Firestore löschen.
-      if (newHeroVideoUrl == null || newHeroVideoUrl.isEmpty) {
-        try {
-          await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(_avatarData!.id)
-              .update({'training.heroVideoUrl': FieldValue.delete()});
-          debugPrint('🎬 Firestore: training.heroVideoUrl explizit gelöscht (keine Videos)');
-        } catch (e) {
-          debugPrint('⚠️ Fehler beim expliziten Löschen von heroVideoUrl: $e');
-        }
+      for (final url in selected) {
+        await _cleanProfileFiles(avatarId, url, documents[url]!, video: video);
+        (video ? _selectedRemoteVideos : _selectedRemoteImages).remove(url);
+        _recentlyTrimmedVideoUrls.remove(url);
       }
-
-      _applyAvatar(updated);
-      // Inline-Player immer aus dem aktuellen heroVideoUrl-Zustand neu initialisieren
-      // (setzt neues Hero-Video oder leert die Großansicht).
-      await _initInlineFromHero();
-      debugPrint(
-        '✅ Avatar nach Delete aktualisiert: ${_videoUrls.length} Videos, heroVideoUrl=${(_avatarData!.training?['heroVideoUrl'])}',
-      );
-      // Timeline-Daten persistieren (imageDurations, imageActive, imageExplorerVisible)
-      await _saveTimelineData();
-      debugPrint('✅ Timeline-Daten nach Delete gespeichert');
     }
-    _isDeleteMode = false;
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {
+      _newImageFiles.removeWhere((f) => _selectedLocalImages.contains(f.path));
+      _newVideoFiles.removeWhere((f) => _selectedLocalVideos.contains(f.path));
+      _selectedLocalImages.clear();
+      _selectedLocalVideos.clear();
+      _isDeleteMode = false;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final backgroundImage = _profileImageUrl ?? _avatarData?.avatarImageUrl;
     final isEmbed = ((ModalRoute.of(context)?.settings.arguments is Map)
-            ? ((ModalRoute.of(context)?.settings.arguments as Map)['embed'] == true)
-            : false);
+        ? ((ModalRoute.of(context)?.settings.arguments as Map)['embed'] == true)
+        : false);
 
     return Scaffold(
       appBar: AppBar(
@@ -8065,371 +7017,125 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     );
   }
 
-  Future<void> _onImageRecrop(String url, [String? tempPath]) async {
-    // Recropping-Status setzen → UI zeigt Loading Spinner
-    if (mounted) {
-      setState(() => _isRecropping[url] = true);
-    }
+  Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> _profileMediaDocs(
+    String avatarId,
+    String url, {
+    required bool video,
+  }) async {
+    final collection = FirebaseFirestore.instance
+        .collection('avatars')
+        .doc(avatarId)
+        .collection(video ? 'videos' : 'images');
+    final matches = await collection.where('url', isEqualTo: url).get();
+    if (matches.docs.isNotEmpty) return matches.docs;
+    // Older references can contain a different download token for the same file.
+    return (await collection.get()).docs.where((doc) {
+      final value = doc.data()['url'];
+      return value is String &&
+          ProfileMedia.key(value) == ProfileMedia.key(url);
+    }).toList();
+  }
 
+  Future<void> _onImageRecrop(String url) => _runProfileAction(() async {
+    final avatarId = _avatarData!.id;
+    final errorMessage = context.read<LocalizationService>().t(
+      'errorUploadFailed',
+    );
+    setState(() => _isRecropping[url] = true);
     try {
-      // WEB: Eigener Pfad – kein _downloadToTemp, nur HTTP + Byte-Cropping
-      if (kIsWeb) {
-        try {
-          final resp = await http.get(Uri.parse(url));
-          if (resp.statusCode != 200) {
-            throw Exception('HTTP ${resp.statusCode}');
-          }
-          final croppedBytes =
-              await _cropBytesToPortraitWeb(resp.bodyBytes);
-          if (croppedBytes == null) {
-            if (mounted) {
-              setState(() => _isRecropping.remove(url));
-            }
-            return;
-          }
-
-          final avatarIdNew = _avatarData!.id;
-          final ts = DateTime.now().millisecondsSinceEpoch;
-          const cropExt = '.jpg';
-          final newPath = 'avatars/$avatarIdNew/images/$ts$cropExt';
-
-          String newUrl;
-          try {
-            debugPrint('RECROP WEB: Starte Upload nach: $newPath');
-            final ref = FirebaseStorage.instance.ref().child(newPath);
-            await ref.putData(
-              croppedBytes,
-              SettableMetadata(contentType: 'image/jpeg'),
-            );
-            newUrl = await ref.getDownloadURL();
-            debugPrint('RECROP WEB: Upload erfolgreich! URL: $newUrl');
-          } catch (e) {
-            if (!mounted) return;
-            debugPrint('RECROP WEB: Upload FEHLER: $e');
-            ScaffoldMessenger.of(
-              context,
-            ).showSnackBar(
-              SnackBar(content: Text('Upload fehlgeschlagen: $e')),
-            );
-            return;
-          }
-
-          if (mounted) {
-            // Cache für alte URL leeren
-            PaintingBinding.instance.imageCache.evict(NetworkImage(url));
-          }
-
-          // Ab hier gleiche Logik wie unten (Timeline/Firestore‑Update) – deshalb
-          // in gemeinsamen Block springen:
-          url = await _handleRecropFinalize(url, newUrl);
-          return;
-        } finally {
-          if (mounted) {
-            setState(() => _isRecropping.remove(url));
-          }
-        }
+      final response = await http
+          .get(Uri.parse(url))
+          .timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) {
+        throw StateError('HTTP ${response.statusCode}');
       }
-
-      // NICHT Web: bestehender File-basierter Flow
-      File? source;
-      if (tempPath != null && tempPath.isNotEmpty) {
-        final f = File(tempPath);
-        if (await f.exists()) source = f;
+      final cropped = await _cropPortrait(response.bodyBytes);
+      if (cropped == null || !mounted) return;
+      final docs = await _profileMediaDocs(avatarId, url, video: false);
+      final imageDocs = FirebaseFirestore.instance
+          .collection('avatars')
+          .doc(avatarId)
+          .collection('images');
+      final revision = imageDocs.doc().id;
+      final suffix = cropped.first == 0x89 ? 'png' : 'jpg';
+      final newUrl = await FirebaseStorageService.uploadImageBytes(
+        cropped,
+        customPath: 'avatars/$avatarId/images/$revision.$suffix',
+      );
+      if (newUrl == null) {
+        throw StateError(errorMessage);
       }
-      source ??= await _downloadToTemp(url, suffix: '.png');
-      if (!mounted) return;
-      if (source == null) {
-        if (mounted) {
-          setState(() => _isRecropping.remove(url));
-        }
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Bild konnte nicht geladen werden.')),
-        );
-        return;
-      }
-
-      final newCrop = await _cropToPortrait916(source);
-      if (newCrop == null) {
-        if (mounted) {
-          setState(() => _isRecropping.remove(url));
-        }
-        return;
-      }
-      final bytes = await newCrop.readAsBytes();
-      final dir = await getTemporaryDirectory();
-      final cached = await File(
-        '${dir.path}/reCrop_${DateTime.now().millisecondsSinceEpoch}.png',
-      ).create(recursive: true);
-      await cached.writeAsBytes(bytes, flush: true);
-      // Gecropptes Bild NUR anzeigen, wenn es das Hero-Image ist!
-      if (mounted && _profileImageUrl == url) {
-        setState(() => _profileLocalPath = cached.path);
-      }
-
-      final originalPath = FirebaseStorageService.pathFromUrl(url);
-      if (originalPath.isEmpty) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Speicherpfad konnte nicht ermittelt werden.'),
-          ),
-        );
-        return;
-      }
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final origExt = p.extension(originalPath).isNotEmpty
-          ? p.extension(originalPath)
-          : '.jpg';
-      // Verwende die tatsächliche Extension des gecroppten Files, nicht zwingend die des Originals
-      final cropExt = p.extension(cached.path).isNotEmpty
-          ? p.extension(cached.path)
-          : origExt;
-      final avatarIdNew = _avatarData!.id;
-      final newPath = 'avatars/$avatarIdNew/images/$ts$cropExt';
-
-      // Upload recrop direkt mit korrektem Content-Type
-      String newUrl;
+      final name = _fileNameFromUrl(url);
+      // The cropped image itself is a valid immediate preview on web and mobile.
+      final fields = {'url': newUrl, 'thumbUrl': newUrl, 'aspectRatio': 9 / 16};
       try {
-        debugPrint('RECROP: Starte Upload nach: $newPath');
-        final ref = FirebaseStorage.instance.ref().child(newPath);
-        final bytesUp = await cached.readAsBytes();
-        debugPrint('RECROP: Bytes gelesen: ${bytesUp.length}');
-        final ct = cropExt.toLowerCase() == '.png' ? 'image/png' : 'image/jpeg';
-        await ref.putData(bytesUp, SettableMetadata(contentType: ct));
-        newUrl = await ref.getDownloadURL();
-        debugPrint('RECROP: Upload erfolgreich! URL: $newUrl');
-      } catch (e) {
-        if (!mounted) return;
-        debugPrint('RECROP: Upload FEHLER: $e');
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Upload fehlgeschlagen: $e')));
-        return;
+        await _writeProfileMedia(
+          avatarId: avatarId,
+          video: false,
+          originals: docs,
+          change: (media) => media.replace(url, newUrl),
+          writeDocuments: (tx) {
+            for (final doc in docs) {
+              tx.update(doc.reference, fields);
+            }
+            if (docs.isEmpty) {
+              tx.set(imageDocs.doc(revision), {
+                ...fields,
+                'id': revision,
+                'type': 'image',
+                'avatarId': avatarId,
+                'originalFileName': name,
+                'createdAt': DateTime.now().millisecondsSinceEpoch,
+              });
+            }
+          },
+        );
+      } on StateError {
+        await FirebaseStorageService.deleteFile(newUrl);
+        rethrow;
+      } on FirebaseException catch (error) {
+        if (error.code == 'permission-denied') {
+          await FirebaseStorageService.deleteFile(newUrl);
+        }
+        rethrow;
       }
       if (mounted) {
-        // Cache für alte URL leeren
-        PaintingBinding.instance.imageCache.evict(NetworkImage(url));
-
-        // ERST: Altes thumbUrl aus Firestore holen UND alte Files aus Storage löschen
-        // (BEVOR Firestore geändert wird, wegen Storage Rules!)
-        String? oldThumbUrl;
-        String? savedOriginalFileName;
-        try {
-          final avatarId = _avatarData!.id;
-          final qs = await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(avatarId)
-              .collection('images')
-              .where('url', isEqualTo: url)
-              .get();
-          debugPrint('RECROP: Query ergab ${qs.docs.length} Dokumente');
-          for (final d in qs.docs) {
-            final data = d.data();
-            debugPrint('RECROP: Dokument-Daten: ${data.keys.join(", ")}');
-            oldThumbUrl = (data['thumbUrl'] as String?);
-            savedOriginalFileName = (data['originalFileName'] as String?);
-            debugPrint('RECROP: Altes thumbUrl gefunden: $oldThumbUrl');
-            debugPrint(
-              'RECROP: originalFileName gefunden: $savedOriginalFileName',
-            );
-          }
-
-          // Timeline-Daten vorbereiten (OHNE setState - kein UI rebuild!)
-          final oldDuration = _imageDurations[url];
-          final oldActive = _imageActive[url];
-          final oldExplorerVisible = _imageExplorerVisible[url];
-
-          if (oldDuration != null) {
-            _imageDurations[newUrl] = oldDuration;
-          }
-          if (oldActive != null) {
-            _imageActive[newUrl] = oldActive;
-          }
-          if (oldExplorerVisible != null) {
-            _imageExplorerVisible[newUrl] = oldExplorerVisible;
-          }
-
-          // Alte Einträge aus Maps entfernen
-          _imageDurations.remove(url);
-          _imageActive.remove(url);
-          _imageExplorerVisible.remove(url);
-          _mediaOriginalNames.remove(url);
-
-          await _persistTextFileUrls();
-          await _saveTimelineData();
-
-          debugPrint('RECROP: Lösche ALTE Files JETZT (vor Firestore-Update)');
-          // ALLE Thumbnails zum alten Bild löschen (nicht nur das eine aus Firestore!)
-          final originalPath = FirebaseStorageService.pathFromUrl(url);
-          if (originalPath.isNotEmpty) {
-            final dir = p.dirname(originalPath); // avatars/<id>/images
-            final base = p.basenameWithoutExtension(originalPath);
-            // Lösche ALLE thumbs die mit diesem Basename beginnen
-            final thumbsDir = '$dir/thumbs';
-            debugPrint(
-              'RECROP: Suche alle Thumbnails in: $thumbsDir für Basis: $base',
-            );
-            try {
-              final ref = FirebaseStorage.instance.ref().child(thumbsDir);
-              final listResult = await ref.listAll();
-              for (final item in listResult.items) {
-                // Prüfe ob Dateiname mit base beginnt
-                if (item.name.startsWith(base)) {
-                  debugPrint('RECROP: Lösche Thumbnail: ${item.fullPath}');
-                  try {
-                    await item.delete();
-                    debugPrint('RECROP: Thumbnail gelöscht ✓');
-                  } catch (e) {
-                    debugPrint('RECROP: Fehler beim Löschen: $e');
-                  }
-                }
-              }
-            } catch (e) {
-              debugPrint('RECROP: Fehler beim Listen der Thumbnails: $e');
-            }
-          }
-          // Altes Original löschen
-          debugPrint('RECROP: Lösche altes Original: $url');
-          try {
-            await FirebaseStorageService.deleteFile(url);
-            debugPrint('RECROP: Altes Original gelöscht ✓');
-          } catch (e) {
-            debugPrint('RECROP: Original-Fehler: $e');
-          }
-          // ERST Thumbnail erstellen, DANN Firestore mit thumbUrl updaten
-          String? newThumbUrl;
-          try {
-            final thumbPath = 'avatars/$avatarIdNew/images/thumbs/$ts.jpg';
-            final imgBytes = await cached.readAsBytes();
-            final decoded = img.decodeImage(imgBytes);
-            if (decoded != null) {
-              final resized = img.copyResize(decoded, width: 360);
-              final jpg = img.encodeJpg(resized, quality: 70);
-              final dir2 = await getTemporaryDirectory();
-              final thumbFile = await File(
-                '${dir2.path}/thumb_$ts.jpg',
-              ).create();
-              await thumbFile.writeAsBytes(jpg, flush: true);
-              newThumbUrl = await FirebaseStorageService.uploadImage(
-                thumbFile,
-                customPath: thumbPath,
-              );
-              debugPrint('RECROP: Neues Thumbnail erstellt: $newThumbUrl');
-            }
-          } catch (e) {
-            debugPrint('RECROP: Fehler beim Thumbnail-Erstellen: $e');
-          }
-
-          // JETZT Firestore updaten MIT thumbUrl (verhindert auto-Generierung!)
-          double? ar;
-          try {
-            ar = await _calculateAspectRatio(File(cached.path));
-          } catch (_) {}
-          // Verwende den BEREITS in setState gesetzten originalFileName für NEUE URL!
-          final finalOriginalFileName =
-              _mediaOriginalNames[newUrl] ?? savedOriginalFileName;
-          debugPrint(
-            'RECROP: Firestore update mit originalFileName: $finalOriginalFileName (aus _mediaOriginalNames[newUrl])',
-          );
-
-          for (final d in qs.docs) {
-            final data = d.data();
-            final createdAt =
-                (data['createdAt'] as num?)?.toInt() ??
-                DateTime.now().millisecondsSinceEpoch;
-            final tags = (data['tags'] as List?)?.cast<String>();
-            final avatarIdField = (data['avatarId'] as String?) ?? avatarId;
-            debugPrint('RECROP: Lösche altes Firestore-Dokument: ${d.id}');
-            try {
-              await d.reference.delete();
-              debugPrint('RECROP: Altes Firestore-Dokument gelöscht ✓');
-            } catch (e) {
-              debugPrint('RECROP: Fehler beim Löschen des alten Dokuments: $e');
-            }
-            debugPrint(
-              'RECROP: Erstelle neues Firestore-Dokument mit newUrl: $newUrl, originalFileName: $finalOriginalFileName',
-            );
-            await d.reference.set({
-              'avatarId': avatarIdField,
-              'type': 'image',
-              'url': newUrl,
-              'thumbUrl': newThumbUrl, // Direkt das neue Thumbnail setzen!
-              'createdAt': createdAt,
-              if (ar != null) 'aspectRatio': ar,
-              if (tags != null) 'tags': tags,
-              if (finalOriginalFileName != null)
-                'originalFileName': finalOriginalFileName,
-            });
-            debugPrint(
-              'RECROP: Firestore-Dokument erstellt ✓ (ID: ${d.id}, url: $newUrl, originalFileName: $finalOriginalFileName)',
-            );
-          }
-
-          // originalFileName direkt setzen (OHNE extra setState!)
-          if (finalOriginalFileName != null) {
-            _mediaOriginalNames[newUrl] = finalOriginalFileName;
-          }
-          debugPrint(
-            'RECROP: _mediaOriginalNames[newUrl] = $finalOriginalFileName',
-          );
-
-          // Prüfen ob es das Hero-Image ist (BEVOR _setHeroImage aufgerufen wird)
-          final wasHeroImage = (_profileImageUrl == url);
-
-          // JETZT ERST URL wechseln → EIN EINZIGES setState() für ALLES!
-          if (mounted) {
-            setState(() {
-              final index = _imageUrls.indexOf(url);
-              if (index != -1) {
-                _imageUrls[index] = newUrl;
-              }
-              if (wasHeroImage) {
-                _setHeroImage(newUrl);
-                // _profileLocalPath BEHALTEN bis Bild geladen ist (kein Flicker!)
-                // ExtendedImage.network lädt im Hintergrund, dann ersetzt es cached
-              }
-              // Recropping-Status entfernen → UI zeigt wieder Namen
-              _isRecropping.remove(url);
-              debugPrint(
-                'RECROP: UI rebuild - URL + originalFileName gleichzeitig gesetzt, Loading Spinner aus',
-              );
-            });
-          }
-
-          // CRITICAL: Neue URL in Firestore speichern (für Hot Reload!)
-          await _saveHeroImageAndUrls();
-          debugPrint(
-            'RECROP: imageUrls mit neuer URL in Firestore gespeichert',
-          );
-
-          // Media-OriginalNames neu laden (um sicherzustellen dass newUrl → originalFileName mapping da ist)
-          await _loadMediaOriginalNames(avatarId);
-          debugPrint('RECROP: _mediaOriginalNames neu geladen aus Firestore');
-
-          // _profileLocalPath nach 2 Sekunden auf null setzen (Bild sollte geladen sein)
-          if (wasHeroImage && mounted) {
-            Future.delayed(const Duration(seconds: 2), () {
-              if (mounted) {
-                setState(() => _profileLocalPath = null);
-              }
-            });
-          }
-        } catch (_) {}
-
-        // Temp-Datei nach 3 Sekunden löschen (nach _profileLocalPath = null)
-        Future.delayed(const Duration(seconds: 3), () async {
-          try {
-            await cached.delete();
-          } catch (_) {}
+        setState(() {
+          _mediaOriginalNames.remove(ProfileMedia.key(url));
+          _mediaOriginalNames[ProfileMedia.key(newUrl)] = name;
+          _mediaThumbUrls.remove(ProfileMedia.key(url));
+          _mediaThumbUrls[ProfileMedia.key(newUrl)] = newUrl;
         });
       }
-    } catch (e) {
-      if (!mounted) return;
-      // Recropping-Status entfernen bei Fehler
-      setState(() => _isRecropping.remove(url));
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Zuschneiden fehlgeschlagen: $e')));
+      await _cleanProfileFiles(avatarId, url, docs, video: false);
+    } finally {
+      if (mounted) setState(() => _isRecropping.remove(url));
+    }
+  });
+
+  Future<void> _cleanProfileFiles(
+    String avatarId,
+    String url,
+    List<QueryDocumentSnapshot<Map<String, dynamic>>> docs, {
+    required bool video,
+  }) async {
+    final folder = 'avatars/$avatarId/${video ? 'videos' : 'images'}/';
+    final files = {
+      url,
+      for (final doc in docs)
+        if (doc.data()['thumbUrl'] is String) doc.data()['thumbUrl'] as String,
+    };
+    for (final file in files) {
+      // Older covers may be user assets outside this avatar's storage directory.
+      final path = FirebaseStorageService.pathFromUrl(file);
+      if (path.startsWith(folder) &&
+          (file == url || path.startsWith('${folder}thumbs/'))) {
+        try {
+          await FirebaseStorage.instance.ref(path).delete();
+        } on FirebaseException catch (error) {
+          if (error.code != 'object-not-found') rethrow;
+        }
+      }
     }
   }
 
@@ -8437,35 +7143,36 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     if (_refreshingImages.contains(url)) return;
     _refreshingImages.add(url);
     try {
+      final avatarId = _avatarData?.id;
+      if (avatarId == null) return;
       final fresh = await _refreshDownloadUrl(url);
-      if (fresh != null && fresh.isNotEmpty && fresh != url && mounted) {
-        setState(() {
-          final idx = _imageUrls.indexOf(url);
-          if (idx != -1) {
-            _imageUrls[idx] = fresh;
-          }
-          if (_profileImageUrl == url) _profileImageUrl = fresh;
-        });
-        await _persistTextFileUrls();
+      if (fresh == null ||
+          fresh == url ||
+          !mounted ||
+          _avatarData?.id != avatarId) {
+        return;
       }
+      final docs = await _profileMediaDocs(avatarId, url, video: false);
+      await _writeProfileMedia(
+        avatarId: avatarId,
+        video: false,
+        change: (media) {
+          if (!media.urls.contains(url)) throw StateError('Image has changed');
+          media.replace(url, fresh);
+        },
+        originals: docs,
+        writeDocuments: (tx) {
+          for (final doc in docs) {
+            tx.update(doc.reference, {
+              'url': fresh,
+              if (doc.data()['thumbUrl'] == url) 'thumbUrl': fresh,
+            });
+          }
+        },
+      );
     } catch (_) {
     } finally {
       _refreshingImages.remove(url);
-    }
-  }
-
-  // Berechnet das Seitenverhältnis (width/height) aus Bildbytes einer Datei
-  Future<double?> _calculateAspectRatio(File file) async {
-    try {
-      final bytes = await file.readAsBytes();
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      final image = frame.image;
-      final ar = image.width / image.height;
-      image.dispose();
-      return ar;
-    } catch (_) {
-      return null;
     }
   }
 
@@ -8494,6 +7201,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       hint: loc.t('avatars.details.countryDropdownHint'),
     );
   }
+
   // Liefert den exakten Optionsnamen aus _countryOptions für Eingaben wie
   // ISO-Code (DE), englischen Namen (Germany) oder deutsche Bezeichnung (Deutschland)
   String? _resolveCountryOptionName(String raw) {
@@ -8836,12 +7544,22 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
     try {
       // Versuche Video-Dauer auszulesen
-      final controller = VideoPlayerController.networkUrl(
-        Uri.parse(heroVideoUrl),
-      );
-      await controller.initialize();
-      final duration = controller.value.duration.inSeconds.toDouble();
-      controller.dispose();
+      Future<double> fetch() async {
+        final controller = VideoPlayerController.networkUrl(
+          Uri.parse(heroVideoUrl),
+        );
+        try {
+          await controller.initialize().timeout(const Duration(seconds: 15));
+          return controller.value.duration.inMilliseconds / 1000;
+        } finally {
+          await controller.dispose();
+        }
+      }
+
+      final visit = AvatarSectionSession.lookup(_avatarData?.id ?? '');
+      final duration =
+          await (visit?.value(('duration', heroVideoUrl), fetch) ?? fetch());
+      if (!mounted || _getHeroVideoUrl() != heroVideoUrl) return;
 
       setState(() {
         _heroVideoDuration = duration;
@@ -8850,6 +7568,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
       debugPrint('🎬 Hero-Video Dauer: ${duration}s (Max: 10s)');
     } catch (e) {
+      if (!mounted || _getHeroVideoUrl() != heroVideoUrl) return;
       debugPrint('❌ Fehler beim Auslesen der Video-Dauer: $e');
       setState(() {
         _heroVideoDuration = 0;
@@ -9035,39 +7754,44 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       return;
     }
 
-    // 🧮 LiveAvatar-Generierung kostet immer Credits
-    final ok = await CreditsService.trySpendCredits(
-      credits: _creditsPerLiveAvatarGeneration,
-      actionType: 'liveAvatar',
-      avatarId: _avatarData!.id,
-      metadata: {'model': model},
-    );
-    if (!ok) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: const Text('Zu wenig Credits für Live Avatar.'),
-            backgroundColor: Colors.redAccent,
-            duration: const Duration(seconds: 4),
-            action: SnackBarAction(
-              label: 'Credits kaufen',
-              textColor: Colors.white,
-              onPressed: () {
-                Navigator.of(context).pushNamed('/credits-shop');
-              },
-            ),
-          ),
-        );
-      }
-      return;
-    }
-
+    final avatarId = _avatarData!.id;
+    final firestore = FirebaseFirestore.instance;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
     setState(() => _isGeneratingLiveAvatar = true);
-
     try {
-      debugPrint('🚀 Starte bitHuman Agent Generierung...');
-      debugPrint('   Hero-Image: $heroImageUrl');
-      debugPrint('   Hero-Audio: $heroAudioUrl');
+      final prefs = await SharedPreferences.getInstance();
+      final key =
+          'bithuman-generation:${firestore.app.options.projectId}:$uid:$avatarId:$model';
+      final requestId =
+          prefs.getString(key) ?? firestore.collection('avatars').doc().id;
+      await prefs.setString(key, requestId);
+      final ok = await CreditsService.trySpendCredits(
+        credits: _creditsPerLiveAvatarGeneration,
+        actionType: 'liveAvatar',
+        avatarId: avatarId,
+        metadata: {'model': model},
+        generationRequestId: requestId,
+      );
+      if (!ok) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: const Text('Zu wenig Credits für Live Avatar.'),
+              backgroundColor: Colors.redAccent,
+              duration: const Duration(seconds: 4),
+              action: SnackBarAction(
+                label: 'Credits kaufen',
+                textColor: Colors.white,
+                onPressed: () {
+                  Navigator.of(context).pushNamed('/credits-shop');
+                },
+              ),
+            ),
+          );
+        }
+        return;
+      }
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -9082,46 +7806,37 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       // BitHuman Agent erstellen (mit gewähltem Model)
       debugPrint('🎬 Creating Agent with model: $model');
       final agentId = await BitHumanService.createAgent(
+        avatarId: avatarId,
+        requestId: requestId,
         imageUrl: heroImageUrl,
         audioUrl: heroAudioUrl,
-        prompt: 'Du bist ${_avatarData!.firstName} ${_avatarData!.lastName}. ' 
-                'Antworte in einem freundlichen und hilfsbereiten Ton.',
       );
 
-      if (agentId != null && agentId.isNotEmpty) {
-        debugPrint('✅ Live Avatar Agent erfolgreich erstellt: $agentId');
-
-        // Agent ID speichern
-        setState(() => _liveAvatarAgentId = agentId);
-
-        // Warte bis Agent ready & hole finales Model von API
-        await BitHumanService.waitForAgent(agentId);
-        final agentStatus = await BitHumanService.getAgentStatus(agentId);
-        final finalModel = model; // User-Auswahl nutzen (API gibt model zurück, ist aber optional)
-        
-        debugPrint('📝 Saving Agent: ID=$agentId, Model=$finalModel');
-
-        // In Firebase speichern
-        try {
-          await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(_avatarData!.id)
-              .update({
-                'liveAvatar': {
-                  'agentId': agentId,
-                  'model': finalModel, // ← Von UI gewähltes Model!
-                  'createdAt': FieldValue.serverTimestamp(),
-                },
-              });
-          debugPrint('✅ Agent ID in Firebase gespeichert (model=$finalModel)');
-        } catch (e) {
-          debugPrint('❌ Fehler beim Speichern der Agent ID: $e');
+      final status = await BitHumanService.waitForAgent(avatarId, requestId);
+      if (status == 'failed') await prefs.remove(key);
+      if (status == 'ready') {
+        if (mounted && _avatarData?.id == avatarId) {
+          setState(() => _liveAvatarAgentId = agentId);
         }
+
+        await FirebaseFirestore.instance
+            .collection('avatars')
+            .doc(avatarId)
+            .update({
+              'liveAvatar': {
+                'agentId': agentId,
+                'model': model,
+                'createdAt': FieldValue.serverTimestamp(),
+              },
+            });
+        await prefs.remove(key);
 
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('✅ Live Avatar erfolgreich erstellt!\nAgent ID: $agentId'),
+              content: Text(
+                '✅ Live Avatar erfolgreich erstellt!\nAgent ID: $agentId',
+              ),
               backgroundColor: Colors.green,
               duration: const Duration(seconds: 5),
             ),
@@ -9132,7 +7847,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-              content: Text('❌ Live Avatar Generierung fehlgeschlagen. Bitte erneut versuchen.'),
+              content: Text(
+                '❌ Live Avatar Generierung fehlgeschlagen. Bitte erneut versuchen.',
+              ),
               backgroundColor: Colors.red,
               duration: Duration(seconds: 5),
             ),
@@ -9157,6 +7874,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
     }
   }
+
   Future<void> _generateDynamics(String dynamicsId) async {
     if (_avatarData == null) return;
 
@@ -9306,26 +8024,28 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       http.Response response;
       try {
         response = await http
-          .post(
-            Uri.parse(
-              'https://romeo1971--sunriza-dynamics-api-generate-dynamics.modal.run',
-            ),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'avatar_id': _avatarData!.id,
-              'dynamics_id': dynamicsId,
-              'parameters': {
-                'driving_multiplier': _drivingMultipliers[dynamicsId] ?? 0.41,
-                'scale': _animationScales[dynamicsId] ?? 1.7,
-                'source_max_dim': _sourceMaxDims[dynamicsId] ?? 1600,
-                'animation_region': _animationRegions[dynamicsId] ?? 'all',
-              },
-            }),
-          )
+            .post(
+              Uri.parse(
+                'https://romeo1971--sunriza-dynamics-api-generate-dynamics.modal.run',
+              ),
+              headers: {'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'avatar_id': _avatarData!.id,
+                'dynamics_id': dynamicsId,
+                'parameters': {
+                  'driving_multiplier': _drivingMultipliers[dynamicsId] ?? 0.41,
+                  'scale': _animationScales[dynamicsId] ?? 1.7,
+                  'source_max_dim': _sourceMaxDims[dynamicsId] ?? 1600,
+                  'animation_region': _animationRegions[dynamicsId] ?? 'all',
+                },
+              }),
+            )
             .timeout(
               const Duration(seconds: 30),
               onTimeout: () {
-                throw Exception('Modal.com Timeout - Function schläft oder überlastet. Bitte nochmal versuchen.');
+                throw Exception(
+                  'Modal.com Timeout - Function schläft oder überlastet. Bitte nochmal versuchen.',
+                );
               },
             );
       } catch (e) {
@@ -9335,7 +8055,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('❌ Modal.com nicht erreichbar:\n$e\n\nBitte nochmal versuchen (Cold Start 10-15 Sek)'),
+              content: Text(
+                '❌ Modal.com nicht erreichbar:\n$e\n\nBitte nochmal versuchen (Cold Start 10-15 Sek)',
+              ),
               backgroundColor: Colors.red,
               duration: const Duration(seconds: 5),
             ),
@@ -9597,13 +8319,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     }
   }
 
-  Future<void> _loadDynamicsData(String avatarId) async {
+  Future<void> _loadDynamicsData(
+    String avatarId, {
+    DocumentSnapshot<Map<String, dynamic>>? snapshot,
+  }) async {
     // Lade Dynamics-Daten aus Firestore
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .get();
+      final doc =
+          snapshot ??
+          await FirebaseFirestore.instance
+              .collection('avatars')
+              .doc(avatarId)
+              .get();
 
       if (!doc.exists) return;
 
@@ -9658,398 +8385,112 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         .doc(avatarId)
         .snapshots()
         .listen((snap) {
-      final data = snap.data();
-      if (data == null) return;
-      final dynamics = data['dynamics'] as Map<String, dynamic>?;
-      if (dynamics == null) return;
-      final basic = dynamics['basic'] as Map<String, dynamic>?;
-      if (basic == null) return;
+          if (!mounted) return;
+          final data = snap.data();
+          if (data == null) return;
+          final dynamics = data['dynamics'] as Map<String, dynamic>?;
+          if (dynamics == null) return;
+          final basic = dynamics['basic'] as Map<String, dynamic>?;
+          if (basic == null) return;
 
-      final status = basic['status'] as String?;
-      if (status == 'ready') {
-        // Stoppe eventuell laufenden Timer und entferne aus Set
-        _dynamicsTimers['basic']?.cancel();
-        _generatingDynamics.remove('basic');
-        // Lade Daten neu, damit URLs/Chunks im UI erscheinen
-        _loadDynamicsData(avatarId);
-        setState(() {});
-      }
-    });
-  }
-
-  
-
-  // Alias für Widget-Callback (Hero-Video)
-  void _showTrimDialogForHeroVideo() {
-    _showVideoTrimDialog();
-  }
-
-  // Trim beliebiges Video aus der Galerie
-  Future<void> _showTrimDialogForVideo(String videoUrl) async {
-    if (_avatarData == null) return;
-
-    // Nutze VideoTrimService für Trim-Dialog + Trimming
-    final newVideoUrl = await VideoTrimService.showTrimDialogAndTrim(
-      context: context,
-      videoUrl: videoUrl,
-      avatarId: _avatarData!.id,
-    );
-
-    if (newVideoUrl != null) {
-      // Ersetze NUR das getrimmte Video – gleiche Position beibehalten
-      final oldIdx = _videoUrls.indexOf(videoUrl);
-      setState(() {
-        if (oldIdx >= 0) {
-          _videoUrls[oldIdx] = newVideoUrl;
-        } else {
-          // Fallback: falls nicht gefunden, vorn einfügen
-          _videoUrls.insert(0, newVideoUrl);
-        }
-        // Web: frisch getrimmtes Video für „Fertig stellen“-Kachel markieren
-        if (kIsWeb) {
-          _recentlyTrimmedVideoUrls
-            ..clear()
-            ..add(newVideoUrl);
-        }
-      });
-
-      // Altes Video in Storage löschen (best effort)
-      await VideoTrimService.deleteVideo(
-        avatarId: _avatarData!.id,
-        videoUrl: videoUrl,
-      );
-
-      // Persistiere atomar: altes raus, neues rein
-      try {
-        final ref = FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(_avatarData!.id);
-        final batch = FirebaseFirestore.instance.batch();
-        batch.update(ref, {
-          'videoUrls': FieldValue.arrayRemove([videoUrl]),
-        });
-        batch.update(ref, {
-          'videoUrls': FieldValue.arrayUnion([newVideoUrl]),
-          'updatedAt': DateTime.now().millisecondsSinceEpoch,
-        });
-        await batch.commit();
-        // Lokal spiegeln
-        setState(() {
-          _avatarData = _avatarData!.copyWith(
-            videoUrls: List<String>.from(_videoUrls),
-            updatedAt: DateTime.now(),
-          );
-        });
-
-        // Web: Thumbnails für das neue getrimmte Video im Hintergrund nachziehen,
-        // damit der Spinner in der Kachel automatisch verschwindet.
-        if (kIsWeb) {
-          _waitForVideoThumbs(_avatarData!.id, [newVideoUrl]);
-        }
-      } catch (e) {
-        debugPrint(
-          '❌ Firestore-Update videoUrls (normal trim) fehlgeschlagen: $e',
-        );
-      }
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('✅ Video getrimmt!'),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
-    }
-  }
-
-  Future<void> _showVideoTrimDialog() async {
-    final heroVideoUrl = _getHeroVideoUrl();
-    if (heroVideoUrl == null) return;
-
-    // Bereits getrimmtes Video (Dateiname enthält _trim/_trimmed) nicht erneut trimmen,
-    // um Fehler im Backend/Flow zu vermeiden.
-    final baseName = p.basename(heroVideoUrl);
-    if (baseName.contains('_trim') || baseName.contains('_trimmed')) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Dieses Video ist bereits getrimmt. Bitte ein Original-Video wählen.'),
-        ),
-      );
-      return;
-    }
-
-    double startTime = 0.0;
-    double endTime = 10.0; // Max 10 Sekunden
-    final maxDuration = _heroVideoDuration;
-
-    await showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF1A1A1A),
-          title: const Row(
-            children: [
-              Icon(Icons.content_cut, color: AppColors.magenta),
-              SizedBox(width: 8),
-              Text('Video trimmen', style: TextStyle(color: Colors.white)),
-            ],
-          ),
-          content: SizedBox(
-            width: 400,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Wähle 0-10 Sekunden aus dem ${maxDuration.toStringAsFixed(1)}s Video:',
-                  style: TextStyle(color: Colors.white.withValues(alpha: 0.8)),
-                ),
-                const SizedBox(height: 4),
-                const Text(
-                  'Hinweis: Bereits getrimmte Videos können nicht erneut getrimmt werden. '
-                  'Bitte dafür das Original-Video verwenden.',
-                  style: TextStyle(
-                    color: Colors.grey,
-                    fontSize: 11,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 20),
-
-                // Range Slider
-                RangeSlider(
-                  values: RangeValues(startTime, endTime),
-                  min: 0,
-                  max: maxDuration,
-                  divisions: (maxDuration * 10).round(),
-                  activeColor: AppColors.lightBlue,
-                  inactiveColor: Colors.white.withValues(alpha: 0.2),
-                  labels: RangeLabels(
-                    '${startTime.toStringAsFixed(1)}s',
-                    '${endTime.toStringAsFixed(1)}s',
-                  ),
-                  onChanged: (values) {
-                    setDialogState(() {
-                      startTime = values.start;
-                      endTime = values.end.clamp(startTime, startTime + 10);
-                      // Max 10 Sekunden Differenz
-                      if (endTime - startTime > 10) {
-                        endTime = startTime + 10;
-                      }
-                    });
-                  },
-                ),
-
-                const SizedBox(height: 8),
-
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      'Start: ${startTime.toStringAsFixed(1)}s',
-                      style: const TextStyle(
-                        color: AppColors.lightBlue,
-                        fontSize: 13,
-                      ),
-                    ),
-                    Text(
-                      'Ende: ${endTime.toStringAsFixed(1)}s',
-                      style: const TextStyle(
-                        color: AppColors.lightBlue,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ],
-                ),
-
-                const SizedBox(height: 8),
-
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Colors.green.withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    '✂️ Neue Länge: ${(endTime - startTime).toStringAsFixed(1)}s',
-                    style: const TextStyle(
-                      color: Colors.green,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Abbrechen'),
-            ),
-            ElevatedButton.icon(
-              onPressed: () async {
-                Navigator.pop(ctx);
-                await _trimAndSaveHeroVideo(heroVideoUrl, startTime, endTime);
-              },
-              icon: const Icon(Icons.check, size: 18),
-              label: const Text('Trimmen & Speichern'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppColors.magenta,
-                foregroundColor: Colors.white,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Future<void> _trimAndSaveHeroVideo(
-    String videoUrl,
-    double start,
-    double end,
-  ) async {
-    if (_avatarData == null) return;
-
-    // Nutze VideoTrimService
-    final newVideoUrl = await VideoTrimService.trimVideo(
-      context: context,
-      videoUrl: videoUrl,
-      avatarId: _avatarData!.id,
-      start: start,
-      end: end,
-    );
-
-    if (newVideoUrl == null) return; // Abbruch oder Fehler
-
-    try {
-      // Neues Video zu lokaler Liste hinzufügen
-      setState(() {
-        if (!_videoUrls.contains(newVideoUrl)) {
-          _videoUrls.insert(0, newVideoUrl);
-        }
-        // Web: frisch getrimmtes Hero-Video für „Fertig stellen“-Kachel markieren
-        if (kIsWeb) {
-          _recentlyTrimmedVideoUrls
-            ..clear()
-            ..add(newVideoUrl);
-        }
-      });
-
-      // Als Hero-Video setzen
-      await _setHeroVideo(newVideoUrl);
-
-      // Altes Video löschen (nach Success!)
-      await VideoTrimService.deleteVideo(
-        avatarId: _avatarData!.id,
-        videoUrl: videoUrl,
-      );
-
-      // Aus lokaler Liste entfernen
-      setState(() {
-        // Vergleich ohne Query-Parameter (Download-Token kann sich ändern)
-        String stripQuery(String u) {
-          final i = u.indexOf('?');
-          return i == -1 ? u : u.substring(0, i);
-        }
-        _videoUrls.removeWhere(
-          (v) => stripQuery(v) == stripQuery(videoUrl),
-        );
-      });
-
-      // Persistiere NUR videoUrls und heroVideoUrl gezielt (kein Whole-Object)
-      try {
-        await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(_avatarData!.id)
-            .update({
-              'videoUrls': _videoUrls,
-              'training.heroVideoUrl': newVideoUrl,
-              'updatedAt': DateTime.now().millisecondsSinceEpoch,
-            });
-        // Lokal in _avatarData widerspiegeln
-        setState(() {
-          final tr = Map<String, dynamic>.from(_avatarData!.training ?? {});
-          tr['heroVideoUrl'] = newVideoUrl;
-          _avatarData = _avatarData!.copyWith(
-            videoUrls: List<String>.from(_videoUrls),
-            training: tr,
-            updatedAt: DateTime.now(),
-          );
-        });
-
-        // Web: Thumbnails für das neue getrimmte Video im Hintergrund nachziehen,
-        // damit der Spinner in der Kachel automatisch verschwindet (kein User-Klick nötig).
-        if (kIsWeb) {
-          _waitForVideoThumbs(_avatarData!.id, [newVideoUrl]);
-        }
-
-        // NUR Web: alte Trim‑Versionen automatisch aufräumen, damit keine
-        // „überflüssigen“ Trim‑Kacheln in der Galerie stehen bleiben.
-        if (kIsWeb) {
-          final avatarId = _avatarData!.id;
-          // Kopie, damit wir während Iteration aus _videoUrls entfernen können
-          final existing = List<String>.from(_videoUrls);
-          for (final url in existing) {
-            if (url == newVideoUrl) continue;
-            final base = p.basename(url);
-            // Nur offensichtliche Trim‑Artefakte löschen
-            final isTrimmed =
-                base.contains('_trim') || base.contains('_trimmed');
-            if (!isTrimmed) continue;
-
-            try {
-              await VideoTrimService.deleteVideo(
-                avatarId: avatarId,
-                videoUrl: url,
-              );
-              _videoUrls.remove(url);
-            } catch (_) {
-              // „Best effort“ – Fehler hier sind fürs UI egal
-            }
-          }
-
-          // Firestore videoUrls nach Cleanup synchronisieren
-          try {
-            await FirebaseFirestore.instance
-                .collection('avatars')
-                .doc(avatarId)
-                .update({'videoUrls': _videoUrls});
-          } catch (_) {
-            // Ignore – UI ist trotzdem lokal korrekt
-          }
-          if (mounted) {
+          final status = basic['status'] as String?;
+          if (status == 'ready') {
+            // Stoppe eventuell laufenden Timer und entferne aus Set
+            _dynamicsTimers['basic']?.cancel();
+            _generatingDynamics.remove('basic');
+            // Lade Daten neu, damit URLs/Chunks im UI erscheinen
+            _loadDynamicsData(avatarId, snapshot: snap);
             setState(() {});
           }
-        }
-      } catch (e) {
-        debugPrint(
-          '❌ Firestore-Update videoUrls/heroVideoUrl fehlgeschlagen: $e',
-        );
-      }
+        });
+  }
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('✅ Video getrimmt und als Hero-Video gesetzt!'),
-            backgroundColor: Colors.green,
-          ),
-        );
+  // Alias für Widget-Callback (Hero-Video)
+  Future<void> _showTrimDialogForVideo(String url) =>
+      _trimProfileVideo(url, hero: false);
 
-        // Video-Dauer neu prüfen
-        await _checkHeroVideoDuration();
-      }
-    } catch (e) {
-      debugPrint('❌ Post-Trim Fehler: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('⚠️ Video getrimmt, aber Fehler bei Hero-Set: $e'),
-            backgroundColor: Colors.orange,
-          ),
+  Future<void> _showVideoTrimDialog() async {
+    final url = _getHeroVideoUrl();
+    if (url != null) await _trimProfileVideo(url, hero: true);
+  }
+
+  Future<void> _trimProfileVideo(String url, {required bool hero}) async {
+    final id = _avatarData!.id;
+    final docs = await _profileMediaDocs(id, url, video: true);
+    if (!mounted) return;
+    String? confirmedDynamics;
+    final newUrl = await VideoTrimService.showTrimDialogAndTrim(
+      context: context,
+      videoUrl: url,
+      avatarId: id,
+      maxDuration: hero ? 10 : null,
+      beforeTrim: hero
+          ? () {
+              confirmedDynamics =
+                  _dynamicsData['basic']?['video_url'] as String?;
+              return _confirmDynamicsChange();
+            }
+          : null,
+      persistResult: (replacement) async {
+        final fallback = FirebaseFirestore.instance
+            .collection('avatars')
+            .doc(id)
+            .collection('videos')
+            .doc();
+        await _writeProfileMedia(
+          avatarId: id,
+          video: true,
+          change: (media) {
+            if (hero != media.isHero(url)) {
+              throw StateError('Hero selection changed');
+            }
+            media.replace(url, replacement);
+          },
+          originals: docs,
+          invalidateDynamics: hero,
+          confirmedDynamicsUrl: confirmedDynamics,
+          writeDocuments: (tx) {
+            for (final doc in docs) {
+              tx.update(doc.reference, {
+                'url': replacement,
+                'thumbUrl': FieldValue.delete(),
+                'durationMs': FieldValue.delete(),
+              });
+            }
+            if (docs.isEmpty) {
+              tx.set(
+                fallback,
+                AvatarMedia(
+                  id: fallback.id,
+                  avatarId: id,
+                  type: AvatarMediaType.video,
+                  url: replacement,
+                  originalFileName: _fileNameFromUrl(url),
+                  createdAt: DateTime.now().millisecondsSinceEpoch,
+                ).toMap(),
+              );
+            }
+          },
         );
-      }
+      },
+    );
+    if (newUrl == null) return;
+    if (mounted) {
+      setState(() {
+        _mediaOriginalNames[ProfileMedia.key(newUrl)] = _fileNameFromUrl(url);
+        _mediaOriginalNames.remove(ProfileMedia.key(url));
+        _mediaThumbUrls.remove(ProfileMedia.key(url));
+      });
+    }
+    if (mounted && kIsWeb && !hero) {
+      setState(() => _recentlyTrimmedVideoUrls.add(newUrl));
+    }
+    if (kIsWeb) unawaited(_watchVideoThumb(id, newUrl));
+    await _cleanProfileFiles(id, url, docs, video: true);
+    if (mounted) {
+      _showSystemSnack(
+        context.read<LocalizationService>().t('avatars.details.savedTitle'),
+      );
     }
   }
 }

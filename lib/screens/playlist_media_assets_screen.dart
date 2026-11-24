@@ -4,6 +4,8 @@ import 'package:video_player/video_player.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../services/doc_thumb_service.dart';
+import '../services/avatar_section_session.dart';
+import '../widgets/media/gallery_video_poster.dart';
 import '../models/media_models.dart';
 import '../models/avatar_data.dart';
 import '../services/media_service.dart';
@@ -36,6 +38,8 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
   final TextEditingController _search = TextEditingController();
   String _term = '';
   final Map<String, VideoPlayerController> _videoCtrls = {};
+  final _thumbnailLookups =
+      <(String, AvatarMediaType, String, String), Future<String?>>{};
   final Map<String, VideoPlayerController> _audioCtrls = {};
   final Map<String, Duration> _audioDurations = {};
   String? _playingAudioUrl;
@@ -84,10 +88,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     // Hero-URLs laden (imageUrls/videoUrls aus AvatarData)
     Set<String> heroUrls = {};
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(widget.avatarId)
-          .get();
+      final doc = await AvatarSectionSession.avatar(widget.avatarId);
       if (doc.exists) {
         final data = AvatarData.fromMap({'id': doc.id, ...doc.data()!});
         heroUrls.addAll(data.imageUrls);
@@ -97,7 +98,11 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
       debugPrint('❌ Fehler beim Laden der Hero-URLs: $e');
     }
 
-    final list = await _mediaSvc.list(widget.avatarId);
+    final list = await _mediaSvc.list(
+      widget.avatarId,
+      visit: AvatarSectionSession.lookup(widget.avatarId),
+    );
+    if (!mounted) return;
     // Filtere Hero-Images/Videos und voiceClone-Audios heraus
     final filtered = list
         .where(
@@ -455,97 +460,60 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     );
   }
 
+  Widget _videoPreview(AvatarMedia media, String? thumbUrl) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Image(
+          image: GalleryVideoPoster(
+            avatarId: widget.avatarId,
+            mediaId: media.id,
+            videoUrl: media.url,
+            thumbnailUrl: thumbUrl,
+          ),
+          fit: BoxFit.cover,
+          errorBuilder: (context, error, stack) =>
+              FutureBuilder<VideoPlayerController>(
+                future: _videoControllerFor(media.url),
+                builder: (context, snapshot) {
+                  final controller = snapshot.data;
+                  if (controller == null) return const SizedBox.shrink();
+                  return FittedBox(
+                    fit: BoxFit.cover,
+                    child: SizedBox(
+                      width: controller.value.size.width,
+                      height: controller.value.size.height,
+                      child: VideoPlayer(controller),
+                    ),
+                  );
+                },
+              ),
+        ),
+        const Center(
+          child: Icon(
+            Icons.play_circle_outline,
+            size: 36,
+            color: Colors.white70,
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildMediaCard(AvatarMedia m) {
     switch (m.type) {
       case AvatarMediaType.image:
         return Image.network(m.thumbUrl ?? m.url, fit: BoxFit.cover);
       case AvatarMediaType.video:
-        // 1) Wenn thumbUrl vorhanden → verwenden
-        if ((m.thumbUrl ?? '').isNotEmpty) {
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              Image.network(
-                m.thumbUrl!,
-                fit: BoxFit.cover,
-                errorBuilder: (context, error, stackTrace) => const SizedBox(),
-              ),
-              const Align(
-                alignment: Alignment.center,
-                child: Icon(
-                  Icons.play_circle_outline,
-                  size: 36,
-                  color: Colors.white70,
-                ),
-              ),
-            ],
-          );
-        }
-        // 2) Thumb aus Storage versuchen und persistieren
+        if ((m.thumbUrl ?? '').isNotEmpty) return _videoPreview(m, m.thumbUrl);
         return FutureBuilder<String?>(
-          future: _findVideoThumbFromStorage(widget.avatarId, m.id),
-          builder: (ctx, snap) {
-            final url = snap.data;
-            if (url != null && url.isNotEmpty) {
-              return Stack(
-                fit: StackFit.expand,
-                children: [
-                  Image.network(
-                    url,
-                    fit: BoxFit.cover,
-                    errorBuilder: (context, error, stackTrace) =>
-                        const SizedBox(),
-                  ),
-                  const Align(
-                    alignment: Alignment.center,
-                    child: Icon(
-                      Icons.play_circle_outline,
-                      size: 36,
-                      color: Colors.white70,
-                    ),
-                  ),
-                ],
-              );
-            }
-            // 3) Fallback: ersten Frame via VideoPlayer anzeigen
-            return FutureBuilder<VideoPlayerController>(
-              future: _videoControllerFor(m.url),
-              builder: (ctx2, snap2) {
-                if (snap2.connectionState != ConnectionState.done ||
-                    !snap2.hasData) {
-                  return const Center(
-                    child: Icon(
-                      Icons.videocam,
-                      color: Colors.white70,
-                      size: 32,
-                    ),
-                  );
-                }
-                final ctrl = snap2.data!;
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    FittedBox(
-                      fit: BoxFit.cover,
-                      child: SizedBox(
-                        width: ctrl.value.size.width,
-                        height: ctrl.value.size.height,
-                        child: VideoPlayer(ctrl),
-                      ),
-                    ),
-                    const Align(
-                      alignment: Alignment.center,
-                      child: Icon(
-                        Icons.play_circle_outline,
-                        size: 36,
-                        color: Colors.white70,
-                      ),
-                    ),
-                  ],
-                );
-              },
-            );
-          },
+          future: _thumbnailLookups.putIfAbsent((
+            widget.avatarId,
+            m.type,
+            m.id,
+            m.url,
+          ), () => _findVideoThumbFromStorage(widget.avatarId, m.id)),
+          builder: (context, snapshot) => _videoPreview(m, snapshot.data),
         );
       case AvatarMediaType.document:
         if ((m.thumbUrl ?? '').isNotEmpty) {
@@ -557,7 +525,12 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
         }
         // Kein Thumb: Erzeuge live und speichere dauerhaft
         return FutureBuilder<String?>(
-          future: _generateAndStoreDocThumb(m),
+          future: _thumbnailLookups.putIfAbsent((
+            widget.avatarId,
+            m.type,
+            m.id,
+            m.url,
+          ), () => _generateAndStoreDocThumb(m)),
           builder: (ctx, snap) {
             final url = snap.data;
             if (url != null && url.isNotEmpty) {

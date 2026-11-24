@@ -11,11 +11,11 @@ import 'package:provider/provider.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'firebase_options_dev.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'config/public_client_settings.dart';
 import 'auth_gate.dart';
 import 'widgets/password_gate.dart';
 import 'widgets/responsive_content_wrapper.dart';
 import 'screens/auth_screen.dart';
-import 'services/bithuman_service.dart';
 import 'services/video_stream_service.dart';
 import 'services/auth_service.dart';
 import 'services/language_service.dart';
@@ -28,7 +28,6 @@ import 'screens/playlist_list_screen.dart';
 import 'screens/playlist_scheduler_screen.dart';
 import 'screens/playlist_timeline_screen.dart';
 import 'screens/bol_screen.dart';
-import 'screens/moments_screen.dart';
 import 'screens/avatar_review_facts_screen.dart';
 import 'screens/credits_shop_screen.dart';
 import 'screens/payment_overview_screen.dart';
@@ -72,22 +71,17 @@ class NoAnimationPageTransitionsBuilder extends PageTransitionsBuilder {
 }
 
 Future<void> bootstrapHauauApp({
-  required String envFileName,
   required FirebaseOptions firebaseOptions,
 }) async {
   WidgetsFlutterBinding.ensureInitialized();
   // Hinweis: Keyboard-Assertion ist ein Flutter-Desktop-Issue; kein App-Code-Fix nötig
 
-  // Env-Datei zwingend laden (fehlende Keys sollen hart fehlschlagen)
-  await dotenv.load(fileName: envFileName);
+  dotenv.loadFromString(mergeWith: publicClientSettings, isOptional: true);
 
   // Orientierung global auf Portrait fixieren (immer "Mobile View")
   await SystemChrome.setPreferredOrientations([
     DeviceOrientation.portraitUp,
   ]);
-
-  // Alle Keys in der geladenen Env-Datei sind Pflicht: leer/fehlend -> harter Fehler
-  _validateAllEnvStrict();
 
   // Firebase immer initialisieren (nur wenn noch nicht initialisiert)
   try {
@@ -105,9 +99,6 @@ Future<void> bootstrapHauauApp({
   } catch (_) {
     // still starten – falls Settings bereits gesetzt wurden
   }
-
-  // BitHuman Service initialisieren
-  await BitHumanService.initialize();
 
   // Google Sign-In initialisieren (7.x)
   await GoogleSignIn.instance.initialize();
@@ -127,31 +118,10 @@ Future<void> bootstrapHauauApp({
 Future<void> main() async {
   // Default-Einstieg nutzt DEV-Konfiguration; für Prod bitte `main_prod.dart` verwenden.
   await bootstrapHauauApp(
-    envFileName: '.env.dev',
     firebaseOptions: DefaultFirebaseOptions.currentPlatform,
   );
 }
 
-void _validateAllEnvStrict() {
-  final Map<String, String> env = dotenv.env;
-  final missing = <String>[];
-  env.forEach((k, v) {
-    // Erlaube Kommentare/Meta-Keys nicht; prüfe nur echte Einträge
-    final key = k.trim();
-    final val = v.trim();
-    if (key.isEmpty) return;
-    if (val.isEmpty) missing.add(key);
-  });
-  if (missing.isNotEmpty) {
-    // Nur loggen, App nicht stoppen (gewünschtes Verhalten)
-    // Hinweis: Kritische Fehler zeigen sich später im Feature selbst
-    // (z.B. Pinecone/ElevenLabs), aber der Start bleibt stabil.
-    // ignore: avoid_print
-    debugPrint(
-      '⚠️ Fehlende/leer Env-Keys (aktive Env-Datei): ${missing.join(', ')}',
-    );
-  }
-}
 
 class HauauApp extends StatelessWidget {
   const HauauApp({super.key});
@@ -492,10 +462,8 @@ class HauauApp extends StatelessWidget {
               final fromScreen = args?['fromScreen'] as String?;
               return BolScreen(avatarId: avatarId, fromScreen: fromScreen);
             },
-            // Neuer Moments-Screen (Bottom‑Nav rechts)
-            '/moments': (context) => const MomentsScreen(),
-            // Altpfad bleibt erhalten und zeigt nun auf den neuen Moments-Screen
-            '/shared-moments': (context) => const MomentsScreen(),
+            '/moments': (context) => const HomeNavigationScreen.moments(),
+            '/shared-moments': (context) => const HomeNavigationScreen.moments(),
             // Stripe-Return-Ziel – wichtig, damit Uri (inkl. session_id) NICHT verloren geht
             '/media/checkout': (context) => const _MediaCheckoutPage(),
             '/avatar-review-facts': (context) {

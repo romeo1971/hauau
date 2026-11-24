@@ -4,7 +4,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -21,6 +21,7 @@ import '../widgets/custom_currency_select.dart';
 import '../widgets/image_video_pricing_box.dart';
 import 'dart:ui' as ui;
 import '../services/media_service.dart';
+import '../services/avatar_section_session.dart';
 import '../services/firebase_storage_service.dart';
 import '../services/cloud_vision_service.dart';
 import '../services/video_trim_service.dart';
@@ -35,6 +36,7 @@ import 'package:archive/archive.dart' as zip;
 import 'package:audioplayers/audioplayers.dart';
 import '../theme/app_theme.dart';
 import '../widgets/video_player_widget.dart';
+import '../widgets/media/gallery_video_poster.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
 import '../services/avatar_service.dart';
 import '../web/web_helpers.dart' as web;
@@ -95,17 +97,23 @@ class MediaGalleryScreen extends StatefulWidget {
   State<MediaGalleryScreen> createState() => _MediaGalleryScreenState();
 }
 
-class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
+class _MediaGalleryScreenState extends State<MediaGalleryScreen>
+    with AutomaticKeepAliveClientMixin<MediaGalleryScreen> {
   final _mediaSvc = MediaService();
   final _playlistSvc = PlaylistService();
   final _visionSvc = CloudVisionService();
   final _picker = ImagePicker();
   final _searchController = TextEditingController();
 
-  // Einfacher globaler Cache pro Avatar, damit beim Screen-Wechsel nicht jedes Mal neu geladen wird
-  static String _lastAvatarCacheId = '';
-  static List<AvatarMedia> _lastAvatarCacheItems = [];
-  static Map<String, List<Playlist>> _lastAvatarCacheMediaToPlaylists = {};
+  int _loadGeneration = 0;
+  String? _galleryUid;
+  StreamSubscription<User?>? _authSubscription;
+  Future<Set<String>>? _heroUrls;
+  final _tabLoads = <AvatarMediaType, Future<void>>{};
+  final _finishedTabs = <AvatarMediaType>{};
+  bool _playlistLookupStarted = false;
+  final _coverLoads = <(String, String), Future<List<AudioCoverImage>>>{};
+  static (String, String)? _lastImageScope;
 
   // Effektive avatarId (aus Route oder SessionStorage)
   String _effectiveAvatarId = '';
@@ -130,6 +138,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
   bool _isDeleteMode = false;
   final Set<String> _selectedMediaIds = {};
   bool _showSearch = false;
+  final _pendingAspectRatios = <String>{};
   final Map<String, double> _imageAspectRatios =
       {}; // Cache für Bild-Aspekt-Verhältnisse
 
@@ -179,6 +188,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     _audioPlayer = null;
     _globalAudioPlayer = null;
   }
+
+  @override
+  bool get wantKeepAlive => true;
 
   // Globale Preise pro Medientyp (image, video, audio, document)
   Map<String, dynamic> _globalPricing = const {
@@ -383,7 +395,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       // 5) Upload Thumb
       final ts = DateTime.now().millisecondsSinceEpoch;
       final ref = FirebaseStorage.instance.ref().child(
-        'avatars/${_effectiveAvatarId}/documents/thumbs/${media.id}_$ts.png',
+        'avatars/$_effectiveAvatarId/documents/thumbs/${media.id}_$ts.png',
       );
       final task = await ref.putData(
         out,
@@ -566,13 +578,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     // WICHTIG: Stoppe evtl. laufenden Player (Hot-Restart)
     _stopAllPlayers();
 
-    // Web: Merke die aktuelle avatarId als "zuletzt verwendete Gallery" (nur wenn von Route übergeben)
-    if (kIsWeb && widget.avatarId.isNotEmpty) {
-      try {
-        web.setSessionStorage('last_media_gallery_avatar', widget.avatarId);
-      } catch (_) {}
-    }
-
+    _galleryUid = FirebaseAuth.instance.currentUser?.uid;
+    _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (!mounted || _galleryUid == user?.uid) return;
+      _galleryUid = user?.uid;
+      _load();
+    });
     _load();
     _searchController.addListener(() {
       setState(() {
@@ -580,10 +591,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         _currentPage = 0;
       });
     });
-    // Teste Vision API beim Start
-    _visionSvc.testVisionAPI();
-    // Aktualisiere Tags für bestehende Bilder
-    _updateExistingImageTags();
   }
 
   Future<void> _openGlobalPriceDialog() async {
@@ -1046,22 +1053,19 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       debugPrint('⚠️ Fehler beim Löschen des alten Videos: $e');
     }
 
-    // Reload Medienliste
-    await _load(force: true);
+    await _loadTab(AvatarMediaType.video, fresh: true);
   }
 
   @override
   void dispose() {
+    _authSubscription?.cancel();
     _searchController.dispose();
     // ValueNotifiers aufräumen
     _isUploadingNotifier.dispose();
     _uploadProgressNotifier.dispose();
     _uploadStatusNotifier.dispose();
     // Thumbnail-Controller aufräumen
-    for (final controller in _thumbControllers.values) {
-      controller.dispose();
-    }
-    _thumbControllers.clear();
+    _disposePreviewPlayers();
     // Preis-Controller aufräumen
     for (final controller in _priceControllers.values) {
       controller.dispose();
@@ -1072,254 +1076,297 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     super.dispose();
   }
 
-  Future<void> _load({bool force = false}) async {
-    // Audio-Player stoppen bei Screen-Refresh
+  @override
+  void didUpdateWidget(covariant MediaGalleryScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.avatarId != widget.avatarId) _load();
+  }
+
+  AvatarMediaType get _selectedType => switch (_mediaTab) {
+    'videos' => AvatarMediaType.video,
+    'documents' => AvatarMediaType.document,
+    'audio' => AvatarMediaType.audio,
+    _ => AvatarMediaType.image,
+  };
+
+  bool _currentLoad(int generation) =>
+      mounted &&
+      generation == _loadGeneration &&
+      FirebaseAuth.instance.currentUser?.uid == _galleryUid;
+
+  Future<void> _load() async {
+    if (!mounted) return;
+    final generation = ++_loadGeneration;
+    final previousAvatar = _effectiveAvatarId;
+    _disposePreviewPlayers();
     _disposeAudioPlayers();
-    if (mounted) {
-      setState(() {
-        _playingAudioUrl = null;
-        _currentAudioUrl = null;
-        _audioProgress.clear();
-        _audioCurrentTime.clear();
-        _audioTotalTime.clear();
-      });
-    }
-
-    // 1) Bevorzugt: avatarId aus Route
-    String effectiveAvatarId = _effectiveAvatarId;
-
-    // 2) Fallback: Wenn leer → versuche Avatar aus SessionStorage zu lesen
-    if (effectiveAvatarId.isEmpty && kIsWeb) {
-      try {
-        final raw = web.getSessionStorage('last_media_gallery_avatar');
-        if (raw != null && raw.isNotEmpty) {
-          effectiveAvatarId = raw;
-          debugPrint(
-            '🌐 MediaGallery Fallback: avatarId aus SessionStorage: $effectiveAvatarId',
-          );
-        }
-      } catch (_) {}
-    }
-
-    // 3) Letzter Fallback: nimm ersten Avatar des Users
-    if (effectiveAvatarId.isEmpty) {
-      try {
-        final user = FirebaseAuth.instance.currentUser;
-        if (user != null) {
-          final avatars = await AvatarService().getUserAvatars();
-          if (avatars.isNotEmpty) {
-            effectiveAvatarId = avatars.first.id;
-            debugPrint(
-              '🌐 MediaGallery Fallback: avatarId aus erstem Avatar des Users: $effectiveAvatarId',
-            );
-          }
-        }
-      } catch (_) {}
-    }
-
-    if (effectiveAvatarId.isEmpty) {
-      debugPrint('⚠️ MediaGallery: avatarId endgültig leer – keine Medien geladen');
-      setState(() {
-        _effectiveAvatarId = '';
-        _items = [];
-        _mediaToPlaylists.clear();
-        _loading = false;
-      });
-      return;
-    }
-
-    // Cache-Check: Nur laden wenn force=true, Daten leer oder avatarId geändert
-    final avatarIdChanged = _effectiveAvatarId.isNotEmpty && _effectiveAvatarId != effectiveAvatarId;
-    if (!force && _items.isNotEmpty && !avatarIdChanged) {
-      debugPrint('📦 MediaGallery: Cache-Hit (${_items.length} items) – skip reload');
-      // Setze trotzdem _effectiveAvatarId (falls vorher leer war)
-      if (_effectiveAvatarId.isEmpty) _effectiveAvatarId = effectiveAvatarId;
-      // WICHTIG: Setze _loading auf false, falls es noch true ist
-      if (_loading && mounted) {
-        setState(() => _loading = false);
-      }
-      return;
-    }
-
-    // NEU: Screen wurde neu gebaut (_items leer), aber wir haben noch einen globalen Cache
-    if (!force &&
-        _items.isEmpty &&
-        !avatarIdChanged &&
-        _lastAvatarCacheId == effectiveAvatarId &&
-        _lastAvatarCacheItems.isNotEmpty) {
-      debugPrint(
-        '📦 MediaGallery: Globaler Cache-Hit (${_lastAvatarCacheItems.length} items) – initial ohne Reload',
-      );
-      if (mounted) {
-        setState(() {
-          _effectiveAvatarId = effectiveAvatarId;
-          _items = List<AvatarMedia>.from(_lastAvatarCacheItems);
-          _mediaToPlaylists =
-              Map<String, List<Playlist>>.from(_lastAvatarCacheMediaToPlaylists);
-          _loading = false;
-        });
-      } else {
-        _effectiveAvatarId = effectiveAvatarId;
-      }
-      return;
-    }
-
-    // Setze _effectiveAvatarId für alle nachfolgenden Aufrufe
-    _effectiveAvatarId = effectiveAvatarId;
-
-    setState(() => _loading = true);
+    setState(() {
+      _playingAudioUrl = null;
+      _currentAudioUrl = null;
+      _audioProgress.clear();
+      _audioCurrentTime.clear();
+      _audioTotalTime.clear();
+      _loading = true;
+      _effectiveAvatarId = '';
+      _items = [];
+      _mediaToPlaylists = {};
+      _globalPricing = {};
+      _heroUrls = null;
+      _tabLoads.clear();
+      _finishedTabs.clear();
+      _coverLoads.clear();
+      _docPreviewTextFuture.clear();
+      _docPreviewImageFuture.clear();
+      _imageAspectRatios.clear();
+      _pendingAspectRatios.clear();
+      _playlistLookupStarted = false;
+      _selectedMediaIds.clear();
+      _isDeleteMode = false;
+      _currentPage = 0;
+    });
     try {
-      final list = await _mediaSvc.list(_effectiveAvatarId);
-
-      // Hero-URLs laden (imageUrls/videoUrls aus AvatarData) + Globale Preise
-      Set<String> heroUrls = {};
-      try {
-        final doc = await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(effectiveAvatarId)
-            .get();
-        final data = doc.data();
-        if (data != null) {
-          // Hero-URLs extrahieren (Details-Screen Images/Videos)
-          if (data.containsKey('imageUrls')) {
-            final imgs = data['imageUrls'] as List<dynamic>?;
-            if (imgs != null) heroUrls.addAll(imgs.map((e) => e.toString()));
+      if (_galleryUid == null) return;
+      var avatarId = widget.avatarId;
+      if (kIsWeb) {
+        try {
+          if (avatarId.isNotEmpty) {
+            web.setSessionStorage('last_media_gallery_avatar', avatarId);
+          } else {
+            avatarId = web.getSessionStorage('last_media_gallery_avatar') ?? '';
           }
-          if (data.containsKey('videoUrls')) {
-            final vids = data['videoUrls'] as List<dynamic>?;
-            if (vids != null) heroUrls.addAll(vids.map((e) => e.toString()));
-          }
-
-          // Globale Preise
-          if (data.containsKey('globalPricing')) {
-            final gp = data['globalPricing'] as Map<String, dynamic>;
-            _globalPricing = {
-              'image': {
-                'enabled': (gp['image']?['enabled'] as bool?) ?? false,
-                'price': (gp['image']?['price'] as num?)?.toDouble() ?? 0.0,
-                'currency': _normalizeCurrencyToSymbol(
-                  gp['image']?['currency'] as String?,
-                ),
-              },
-              'video': {
-                'enabled': (gp['video']?['enabled'] as bool?) ?? false,
-                'price': (gp['video']?['price'] as num?)?.toDouble() ?? 0.0,
-                'currency': _normalizeCurrencyToSymbol(
-                  gp['video']?['currency'] as String?,
-                ),
-              },
-              'audio': {
-                'enabled': (gp['audio']?['enabled'] as bool?) ?? false,
-                'price': (gp['audio']?['price'] as num?)?.toDouble() ?? 0.0,
-                'currency': _normalizeCurrencyToSymbol(
-                  gp['audio']?['currency'] as String?,
-                ),
-              },
-            };
-          }
-        }
-      } catch (_) {}
-
-      // Filtere Hero-Images/Videos und voiceClone-Audios heraus
-      final filtered = list
-          .where(
-            (m) =>
-                !heroUrls.contains(m.url) &&
-                m.voiceClone != true, // Filtere voiceClone-Audios
-          )
-          .toList();
-
-      // Nur für Debug: Aufschlüsselung, was gefiltert wurde
-      final heroCount = list.where((m) => heroUrls.contains(m.url)).length;
-      final voiceCloneCount =
-          list.where((m) => m.voiceClone == true).length;
-      debugPrint(
-        '📦 Medien geladen: ${filtered.length} Objekte '
-        '(${heroCount} Hero-Medien, ${voiceCloneCount} voiceClone-Audios gefiltert)',
-      );
-      debugPrint(
-        '  - Bilder: ${filtered.where((m) => m.type == AvatarMediaType.image).length}',
-      );
-      debugPrint(
-        '  - Videos: ${filtered.where((m) => m.type == AvatarMediaType.video).length}',
-      );
-      final pls = await _playlistSvc.list(_effectiveAvatarId);
-
-      // Für jedes Medium prüfen, in welchen Playlists es vorkommt
-      final Map<String, List<Playlist>> mediaToPlaylists = {};
-      for (final media in filtered) {
-        final usedInPlaylists = <Playlist>[];
-        for (final playlist in pls) {
-          final items = await _playlistSvc.listItems(
-            _effectiveAvatarId,
-            playlist.id,
-          );
-          if (items.any((item) => item.mediaId == media.id)) {
-            usedInPlaylists.add(playlist);
-          }
-        }
-        if (usedInPlaylists.isNotEmpty) {
-          mediaToPlaylists[media.id] = usedInPlaylists;
-        }
+        } catch (_) {}
       }
-
-      // Lade Cover Images für Audio-Dateien
-      final coverService = AudioCoverService();
-      final itemsWithCovers = <AvatarMedia>[];
-      for (final item in filtered) {
-        if (item.type == AvatarMediaType.audio) {
-          final covers = await coverService.getCoverImages(
-            avatarId: item.avatarId,
-            audioId: item.id,
-            audioUrl: item.url,
-          );
-          itemsWithCovers.add(AvatarMedia(
-            id: item.id,
-            avatarId: item.avatarId,
-            type: item.type,
-            url: item.url,
-            thumbUrl: item.thumbUrl,
-            createdAt: item.createdAt,
-            durationMs: item.durationMs,
-            aspectRatio: item.aspectRatio,
-            tags: item.tags,
-            originalFileName: item.originalFileName,
-            isFree: item.isFree,
-            price: item.price,
-            currency: item.currency,
-            platformFeePercent: item.platformFeePercent,
-            voiceClone: item.voiceClone,
-            coverImages: covers.isNotEmpty ? covers : null,
-          ));
-        } else {
-          itemsWithCovers.add(item);
-        }
+      if (avatarId.isEmpty) {
+        final avatars = await AvatarService().getUserAvatars();
+        if (!_currentLoad(generation) || avatars.isEmpty) return;
+        avatarId = avatars.first.id;
       }
-
-      if (!mounted) return;
-      setState(() {
-        _items = itemsWithCovers;
-        _mediaToPlaylists = mediaToPlaylists;
-      });
-
-      // Globalen Cache aktualisieren (pro Avatar)
-      _lastAvatarCacheId = _effectiveAvatarId;
-      _lastAvatarCacheItems = List<AvatarMedia>.from(itemsWithCovers);
-      _lastAvatarCacheMediaToPlaylists =
-          Map<String, List<Playlist>>.from(mediaToPlaylists);
-    } catch (e) {
-      if (!mounted) return;
-      final loc = context.read<LocalizationService>();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            loc.t('avatars.details.error', params: {'msg': e.toString()}),
-          ),
-        ),
-      );
+      _effectiveAvatarId = avatarId;
+      final visit = AvatarSectionSession.lookup(avatarId);
+      if (previousAvatar != avatarId && visit != null) {
+        _mediaTab = visit.galleryTab;
+        _portrait = visit.galleryPortrait;
+      }
+      if (visit != null) {
+        _imageAspectRatios.addAll(visit.imageAspectRatios);
+      }
+      final fields = visit?.avatarFields;
+      final warmMedia = fields == null
+          ? null
+          : _mediaSvc.loadedByType(visit!, _selectedType);
+      if (fields != null && warmMedia != null) {
+        final excluded = _applyGallerySettings(fields, generation);
+        _heroUrls = Future.value(excluded);
+        _acceptTab(
+          _selectedType,
+          avatarId,
+          generation,
+          warmMedia,
+          excluded,
+          false,
+        );
+        _tabLoads[_selectedType] = Future.value();
+      } else {
+        final settings = _readGallerySettings(
+          avatarId,
+          generation,
+          fresh: false,
+        );
+        // Direct links also acquire an owner-scoped session on the first read.
+        if (visit == null) await settings;
+        if (!_currentLoad(generation)) return;
+        _heroUrls = settings;
+        await _loadTab(_selectedType);
+      }
+      if (_currentLoad(generation) &&
+          previousAvatar.isEmpty &&
+          _selectedType == AvatarMediaType.image) {
+        final scope = (_galleryUid!, avatarId);
+        if (_lastImageScope == scope && !kIsWeb) unawaited(_updateExistingImageTags());
+        _lastImageScope = scope;
+      }
+    } catch (error) {
+      if (_currentLoad(generation)) _showGalleryLoadError(error);
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (_currentLoad(generation)) setState(() => _loading = false);
     }
+  }
+
+  /// Revalidate visited tabs without discarding their rows or decoded previews.
+  Future<void> _refreshGallery() async {
+    if (_effectiveAvatarId.isEmpty) return _load();
+    final generation = _loadGeneration;
+    final avatarId = _effectiveAvatarId;
+    _heroUrls = _readGallerySettings(avatarId, generation, fresh: true);
+    final visit = AvatarSectionSession.lookup(avatarId);
+    for (final key in _coverLoads.keys) {
+      visit?.invalidateValue(('covers', key));
+    }
+    _coverLoads.clear();
+    await Future.wait([
+      for (final type in {..._tabLoads.keys, ..._finishedTabs, _selectedType})
+        _loadTab(type, fresh: true),
+      if (_playlistLookupStarted)
+        _loadPlaylistMemberships(avatarId, generation, true),
+    ]);
+  }
+
+  Future<Set<String>> _readGallerySettings(
+    String avatarId,
+    int generation, {
+    required bool fresh,
+  }) async {
+    final doc = await AvatarSectionSession.avatar(avatarId, fresh: fresh);
+    return _applyGallerySettings(doc.data(), generation);
+  }
+
+  Set<String> _applyGallerySettings(
+    Map<String, dynamic>? data,
+    int generation,
+  ) {
+    final pricing = data?['globalPricing'];
+    if (_currentLoad(generation) && pricing is! Map<String, dynamic>) {
+      _globalPricing = {};
+    }
+    if (_currentLoad(generation) && pricing is Map<String, dynamic>) {
+      _globalPricing = {
+        for (final type in ['image', 'video', 'audio', 'document'])
+          type: {
+            'enabled': pricing[type]?['enabled'] == true,
+            'price': (pricing[type]?['price'] as num?)?.toDouble() ?? 0.0,
+            'currency': _normalizeCurrencyToSymbol(
+              pricing[type]?['currency'] as String?,
+            ),
+          },
+      };
+    }
+    return {
+      ...?(data?['imageUrls'] as List?)?.whereType<String>(),
+      ...?(data?['videoUrls'] as List?)?.whereType<String>(),
+    };
+  }
+
+  Future<void> _loadTab(AvatarMediaType type, {bool fresh = false}) {
+    final heroUrls = _heroUrls;
+    if (heroUrls == null) return Future.value();
+    final pending = _tabLoads[type];
+    if (!fresh && pending != null) return pending;
+    final generation = _loadGeneration;
+    final avatarId = _effectiveAvatarId;
+    // A write followed by a refresh must read after an earlier pending request.
+    Future<void> read() async {
+      if (pending != null) await pending;
+      if (!_currentLoad(generation)) return;
+      await _readMediaTab(type, avatarId, generation, heroUrls, fresh);
+    }
+
+    return _tabLoads[type] = read();
+  }
+
+  Future<void> _readMediaTab(
+    AvatarMediaType type,
+    String avatarId,
+    int generation,
+    Future<Set<String>> heroUrls,
+    bool fresh,
+  ) async {
+    try {
+      late List<AvatarMedia> media;
+      late Set<String> excluded;
+      await Future.wait<void>([
+        _mediaSvc
+            .listByType(
+              avatarId,
+              type,
+              visit: AvatarSectionSession.lookup(avatarId),
+              fresh: fresh,
+            )
+            .then((rows) => media = rows),
+        heroUrls.then((urls) => excluded = urls),
+      ]);
+      if (!_currentLoad(generation)) return;
+      _acceptTab(type, avatarId, generation, media, excluded, fresh);
+    } catch (error) {
+      if (!_currentLoad(generation)) return;
+      _tabLoads.remove(type);
+      setState(() {
+        _finishedTabs.add(type);
+        if (error is FirebaseException &&
+            (error.code == 'permission-denied' ||
+                error.code == 'unauthenticated')) {
+          _items.removeWhere((item) => item.type == type);
+        }
+      });
+      _showGalleryLoadError(error);
+    }
+  }
+
+  void _acceptTab(
+    AvatarMediaType type,
+    String avatarId,
+    int generation,
+    List<AvatarMedia> media,
+    Set<String> excluded,
+    bool fresh,
+  ) {
+    final visible = media
+        .where(
+          (item) => !excluded.contains(item.url) && item.voiceClone != true,
+        )
+        .toList();
+    setState(() {
+      _items.removeWhere((item) => item.type == type);
+      _items.addAll(visible);
+      _finishedTabs.add(type);
+    });
+    if (!_playlistLookupStarted && visible.isNotEmpty) {
+      _playlistLookupStarted = true;
+      unawaited(_loadPlaylistMemberships(avatarId, generation, fresh));
+    }
+  }
+
+  Future<void> _loadPlaylistMemberships(
+    String avatarId,
+    int generation,
+    bool fresh,
+  ) async {
+    try {
+      final visit = AvatarSectionSession.lookup(avatarId);
+      final playlists = await _playlistSvc.list(
+        avatarId,
+        visit: visit,
+        fresh: fresh,
+      );
+      final memberships = <String, List<Playlist>>{};
+      for (final playlist in playlists) {
+        if (!_currentLoad(generation)) return;
+        final entries = await _playlistSvc.listItems(
+          avatarId,
+          playlist.id,
+          visit: visit,
+          fresh: fresh,
+        );
+        for (final mediaId in entries.map((entry) => entry.mediaId).toSet()) {
+          (memberships[mediaId] ??= []).add(playlist);
+        }
+      }
+      if (_currentLoad(generation)) {
+        setState(() => _mediaToPlaylists = memberships);
+      }
+    } catch (error) {
+      if (_currentLoad(generation)) _showGalleryLoadError(error);
+    }
+  }
+
+  void _showGalleryLoadError(Object error) {
+    final loc = context.read<LocalizationService>();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          loc.t('avatars.details.error', params: {'msg': error.toString()}),
+        ),
+      ),
+    );
   }
 
   List<AvatarMedia> get _filteredItems {
@@ -1539,90 +1586,84 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     );
   }
 
-  /// Bestimmt, welche Cover Slots belegt sind (für Icon-Stack)
-  List<bool> _getCoverSlots(AvatarMedia media) {
-    final slots = List.filled(5, false);
-    if (media.coverImages != null) {
-      for (var img in media.coverImages!) {
-        if (img.index >= 0 && img.index < 5) {
-          slots[img.index] = true;
+  Widget _buildAudioCoverButton(AvatarMedia media) {
+    final key = (media.id, media.url);
+    final generation = _loadGeneration;
+    final visit = AvatarSectionSession.lookup(media.avatarId);
+    Future<List<AudioCoverImage>> fetch() => AudioCoverService().getCoverImages(
+      avatarId: media.avatarId,
+      audioId: media.id,
+      audioUrl: media.url,
+    );
+    final covers = _coverLoads.putIfAbsent(
+      key,
+      () => visit?.value(('covers', key), fetch) ?? fetch(),
+    );
+    return FutureBuilder<List<AudioCoverImage>>(
+      key: ValueKey((generation, key)),
+      future: covers,
+      builder: (context, snapshot) {
+        final slots = List.filled(5, false);
+        for (final cover
+            in snapshot.data ??
+                media.coverImages ??
+                const <AudioCoverImage>[]) {
+          if (cover.index >= 0 && cover.index < slots.length) {
+            slots[cover.index] = true;
+          }
         }
-      }
-    }
-    return slots;
+        return AudioCoverIconStack(
+          coverSlots: slots,
+          onTap: () async {
+            final currentCovers = await covers;
+            if (!_currentLoad(generation) || !context.mounted) return;
+            await showDialog<void>(
+              context: context,
+              builder: (_) => AudioCoverImagesOverlay(
+                audioMedia: _withCovers(media, currentCovers),
+                onImagesChanged: (updated) {
+                  if (!_currentLoad(generation)) return;
+                  final index = _items.indexWhere(
+                    (item) =>
+                        item.type == media.type &&
+                        item.id == media.id &&
+                        item.url == media.url,
+                  );
+                  if (index < 0) return;
+                  setState(() {
+                    final images = List<AudioCoverImage>.of(updated);
+                    _items[index] = _withCovers(_items[index], images);
+                    _coverLoads[key] = Future.value(images);
+                    visit?.invalidateValue(('covers', key));
+                  });
+                },
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
-  /// Zeigt Audio Cover Images Overlay
-  Future<void> _showAudioCoverImagesOverlay(AvatarMedia audioMedia) async {
-    await showDialog(
-      context: context,
-      builder: (ctx) => AudioCoverImagesOverlay(
-        audioMedia: audioMedia,
-        onImagesChanged: (updatedImages) async {
-          // Persistiere die geänderten Cover sofort lokal im Item und refreshe die Liste
-          debugPrint('📸 onImagesChanged callback: ${updatedImages.length} covers');
-          final idx = _items.indexWhere((m) => m.id == audioMedia.id);
-          if (idx != -1) {
-            final current = _items[idx];
-            _items[idx] = AvatarMedia(
-              id: current.id,
-              avatarId: current.avatarId,
-              type: current.type,
-              url: current.url,
-              thumbUrl: current.thumbUrl,
-              createdAt: current.createdAt,
-              durationMs: current.durationMs,
-              aspectRatio: current.aspectRatio,
-              tags: current.tags,
-              originalFileName: current.originalFileName,
-              isFree: current.isFree,
-              price: current.price,
-              currency: current.currency,
-              platformFeePercent: current.platformFeePercent,
-              voiceClone: current.voiceClone,
-              coverImages: updatedImages.isNotEmpty ? updatedImages : null, // null wenn leer
-            );
-            debugPrint('📸 Updated item at index $idx: coverImages=${updatedImages.length}');
-          }
-          if (mounted) setState(() {});
-        },
-      ),
-    );
-    
-    // Nach Dialog-Schließen: Cover Images aus Storage laden und in audioMedia aktualisieren
-    final coverService = AudioCoverService();
-    final freshCovers = await coverService.getCoverImages(
-      avatarId: audioMedia.avatarId,
-      audioId: audioMedia.id,
-      audioUrl: audioMedia.url,
-    );
-    
-    if (freshCovers.isNotEmpty) {
-      final idx = _items.indexWhere((m) => m.id == audioMedia.id);
-      if (idx != -1) {
-        final current = _items[idx];
-        _items[idx] = AvatarMedia(
-          id: current.id,
-          avatarId: current.avatarId,
-          type: current.type,
-          url: current.url,
-          thumbUrl: current.thumbUrl,
-          createdAt: current.createdAt,
-          durationMs: current.durationMs,
-          aspectRatio: current.aspectRatio,
-          tags: current.tags,
-          originalFileName: current.originalFileName,
-          isFree: current.isFree,
-          price: current.price,
-          currency: current.currency,
-          platformFeePercent: current.platformFeePercent,
-          voiceClone: current.voiceClone,
-          coverImages: freshCovers,
-        );
-        if (mounted) setState(() {});
-      }
-    }
-  }
+  AvatarMedia _withCovers(AvatarMedia media, List<AudioCoverImage> covers) =>
+      AvatarMedia(
+        id: media.id,
+        avatarId: media.avatarId,
+        type: media.type,
+        url: media.url,
+        thumbUrl: media.thumbUrl,
+        createdAt: media.createdAt,
+        durationMs: media.durationMs,
+        aspectRatio: media.aspectRatio,
+        tags: media.tags,
+        originalFileName: media.originalFileName,
+        isFree: media.isFree,
+        price: media.price,
+        currency: media.currency,
+        platformFeePercent: media.platformFeePercent,
+        voiceClone: media.voiceClone,
+        coverImages: covers,
+      );
 
   /// Multi-Upload: Mehrere Bilder auf einmal auswählen
   Future<void> _pickMultipleImages() async {
@@ -1697,7 +1738,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
           final safeBase = _sanitizeName(rawBase);
           final timestamp = baseTimestamp + i;
           final videoPath =
-              'avatars/${_effectiveAvatarId}/videos/${timestamp}_$safeBase';
+              'avatars/$_effectiveAvatarId/videos/${timestamp}_$safeBase';
 
           final url = await FirebaseStorageService.uploadVideoBytes(
             bytes,
@@ -1764,7 +1805,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         _uploadProgressNotifier.value = 0;
         _uploadStatusNotifier.value = '';
 
-        await _load(force: true);
+        await _loadTab(AvatarMediaType.video, fresh: true);
 
         if (mounted && uploadedCount > 0) {
           messenger.showSnackBar(
@@ -1843,7 +1884,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         // Upload
         final url = await FirebaseStorageService.uploadImage(
           file,
-          customPath: 'avatars/${_effectiveAvatarId}/images/$timestamp$ext',
+          customPath: 'avatars/$_effectiveAvatarId/images/$timestamp$ext',
         );
 
         if (url != null) {
@@ -1875,7 +1916,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     _uploadProgressNotifier.value = 0;
     _uploadStatusNotifier.value = '';
 
-    await _load(force: true);
+    await _loadTab(AvatarMediaType.image, fresh: true);
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1959,7 +2000,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       _uploadStatus = '';
     });
 
-    await _load(force: true);
+    await _loadTab(AvatarMediaType.image, fresh: true);
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2235,7 +2276,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
 
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final safeExt = (ext.isNotEmpty ? ext : '.jpg');
-    final storagePath = 'avatars/${_effectiveAvatarId}/images/$timestamp$safeExt';
+    final storagePath = 'avatars/$_effectiveAvatarId/images/$timestamp$safeExt';
 
     // Web: direkt Bytes hochladen (kein dart:io / temp File)
     if (kIsWeb) {
@@ -2372,7 +2413,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         // Upload mit Echtzeit-Progress
         final rawBase = p.basename(file.path);
         final videoPath =
-            'avatars/${_effectiveAvatarId}/videos/${timestamp}_${_sanitizeName(rawBase)}';
+            'avatars/$_effectiveAvatarId/videos/${timestamp}_${_sanitizeName(rawBase)}';
 
         final url = await FirebaseStorageService.uploadWithProgress(
           file,
@@ -2435,7 +2476,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     _uploadProgressNotifier.value = 0;
     _uploadStatusNotifier.value = '';
 
-    await _load(force: true);
+    await _loadTab(AvatarMediaType.video, fresh: true);
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2516,7 +2557,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     final rawBase = p.basename(x.path);
     final base = _sanitizeName(rawBase);
     final ref = FirebaseStorage.instance.ref().child(
-      'avatars/${_effectiveAvatarId}/videos/${timestamp}_$base',
+      'avatars/$_effectiveAvatarId/videos/${timestamp}_$base',
     );
     final task = await ref.putFile(
       File(x.path),
@@ -2537,7 +2578,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       originalFileName: rawBase, // Original, nicht sanitized
     );
     await _mediaSvc.add(_effectiveAvatarId, m);
-    await _load(force: true);
+    await _loadTab(AvatarMediaType.video, fresh: true);
 
     if (mounted) {
       ScaffoldMessenger.of(
@@ -2548,6 +2589,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
 
   void _handleBackNavigation(BuildContext context) async {
     final nav = Navigator.of(context);
+    final openedFromApp = ModalRoute.of(context)?.settings.arguments != null;
     // WICHTIG: Audio Player STOPPEN beim Verlassen des Screens
     await _disposeAudioPlayers();
     if (!mounted) return;
@@ -2559,8 +2601,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       _audioTotalTime.clear();
     });
 
-    if (widget.fromScreen == 'avatar-list') {
-      // Von "Meine Avatare" → zurück zu "Meine Avatare" (ALLE Screens schließen)
+    if (openedFromApp && nav.canPop()) {
+      nav.pop();
+    } else if (widget.fromScreen == 'avatar-list') {
       nav.pushNamedAndRemoveUntil('/avatar-list', (route) => false);
     } else {
       // Von anderen Screens → zurück zu Avatar Details
@@ -2744,7 +2787,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
 
         final timestamp = DateTime.now().millisecondsSinceEpoch;
         final audioPath =
-            'avatars/${_effectiveAvatarId}/audio/${timestamp}_$safeBase';
+            'avatars/$_effectiveAvatarId/audio/${timestamp}_$safeBase';
 
         // Upload mit Echtzeit-Progress – Web nutzt Bytes, Mobile/Desktop File
         String? url;
@@ -2813,7 +2856,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       _uploadProgressNotifier.value = 0;
       _uploadStatusNotifier.value = '';
 
-      await _load(force: true);
+      await _loadTab(AvatarMediaType.audio, fresh: true);
 
       if (mounted && uploaded > 0) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2840,6 +2883,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
   }
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final loc = context.read<LocalizationService>();
     return Scaffold(
       appBar: AppBar(
@@ -2879,7 +2923,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
           ),
           IconButton(
             tooltip: loc.t('avatars.refreshTooltip'),
-            onPressed: _load,
+            onPressed: _refreshGallery,
             icon: ShaderMask(
               shaderCallback: (bounds) => const LinearGradient(
                 colors: [AppColors.magenta, AppColors.lightBlue],
@@ -2954,8 +2998,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                       SizedBox(
                         height: 35,
                         child: TextButton(
-                          onPressed: () =>
-                              setState(() => _portrait = !_portrait),
+                          onPressed: () => setState(() {
+                            _portrait = !_portrait;
+                            AvatarSectionSession.lookup(
+                              _effectiveAvatarId,
+                            )?.galleryPortrait = _portrait;
+                          }),
                           style: ButtonStyle(
                             padding: const WidgetStatePropertyAll(
                               EdgeInsets.zero,
@@ -2994,7 +3042,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
           ),
         ),
       ),
-      body: _loading
+      body:
+          (_loading && _effectiveAvatarId.isEmpty) ||
+              (_heroUrls != null && !_finishedTabs.contains(_selectedType))
           ? const Center(
               child: CircularProgressIndicator(color: AppColors.lightBlue),
             )
@@ -3539,8 +3589,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         onPressed: () {
           setState(() {
             _mediaTab = tab;
+            AvatarSectionSession.lookup(_effectiveAvatarId)?.galleryTab = tab;
             _currentPage = 0;
           });
+          unawaited(_loadTab(_selectedType));
         },
         style: ButtonStyle(
           padding: const WidgetStatePropertyAll(EdgeInsets.zero),
@@ -3741,7 +3793,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       }
       final ts = DateTime.now().millisecondsSinceEpoch;
       final storageRef = FirebaseStorage.instance.ref().child(
-        'avatars/${_effectiveAvatarId}/documents/${ts}_$base',
+        'avatars/$_effectiveAvatarId/documents/${ts}_$base',
       );
       debugPrint('📤 Lade $base nach Storage hoch...');
 
@@ -3774,7 +3826,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
           .doc();
 
       debugPrint(
-        '💾 Speichere in Firestore: avatars/${_effectiveAvatarId}/documents/${doc.id}',
+        '💾 Speichere in Firestore: avatars/$_effectiveAvatarId/documents/${doc.id}',
       );
       await doc.set({
         'id': doc.id,
@@ -3870,7 +3922,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
 
       final ts = DateTime.now().millisecondsSinceEpoch;
       final storageRef = FirebaseStorage.instance.ref().child(
-        'avatars/${_effectiveAvatarId}/documents/${ts}_$base',
+        'avatars/$_effectiveAvatarId/documents/${ts}_$base',
       );
       debugPrint('📤 (Web) Lade $base nach Storage hoch...');
 
@@ -3975,47 +4027,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       );
     }
 
-    // Für Videos: Lade Controller und nutze ECHTE Dimensionen
-    if (it.type == AvatarMediaType.video) {
-      return FutureBuilder<VideoPlayerController?>(
-        future: _videoControllerForThumb(it.url),
-        builder: (ctx, snapshot) {
-          double videoAR = aspectRatio; // Fallback
-          if (snapshot.connectionState == ConnectionState.done &&
-              snapshot.hasData &&
-              snapshot.data != null &&
-              snapshot.data!.value.isInitialized) {
-            // Nutze ECHTE Video-Dimensionen
-            videoAR = snapshot.data!.value.aspectRatio;
-          }
-
-          // Validierung: Falls videoAR ungültig, nutze Fallback
-          if (videoAR <= 0 || videoAR.isNaN || videoAR.isInfinite) {
-            videoAR = 16 / 9; // Fallback
-          }
-
-          bool isPortrait = videoAR < 1.0;
-          double baseWidth = cardWidth;
-          if (!isPortrait) {
-            baseWidth = cardWidth * 2;
-          }
-          double actualHeight = baseWidth / videoAR;
-          double actualWidth = baseWidth;
-
-          return _buildMediaCardContent(
-            it,
-            actualWidth,
-            actualHeight,
-            isInPlaylist,
-            usedInPlaylists,
-            selected,
-            videoController: snapshot.data,
-          );
-        },
-      );
-    }
-
-    // Für Bilder/Dokumente: Nutze gespeichertes aspectRatio
+    // Die beim Upload gespeicherten Maße bestimmen auch die Videokachel.
     // Validierung: Falls aspectRatio ungültig, nutze Fallback
     if (aspectRatio <= 0 || aspectRatio.isNaN || aspectRatio.isInfinite) {
       aspectRatio = _portrait
@@ -4047,9 +4059,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     double actualHeight,
     bool isInPlaylist,
     List<Playlist> usedInPlaylists,
-    bool selected, {
-    VideoPlayerController? videoController,
-  }) {
+    bool selected,
+  ) {
     return GestureDetector(
       onTap: () {
         if (_isDeleteMode) {
@@ -4080,59 +4091,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
               ),
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: (it.type == AvatarMediaType.image)
-                    ? Image.network(
-                        _effectiveMediaUrl(it),
-                        key: ValueKey(it.url),
-                        fit: BoxFit.cover,
-                        errorBuilder: (context, error, stack) {
-                          return Container(
-                            color: Colors.black26,
-                            alignment: Alignment.center,
-                            child: const Icon(
-                              Icons.image_not_supported,
-                              color: Colors.white54,
-                            ),
-                          );
-                        },
-                      )
-                    : (it.type == AvatarMediaType.document)
-                        ? _buildDocumentPreviewBackground(it)
-                        : it.type == AvatarMediaType.video
-                            // Web: Zeige echten Video-Frame (wie im Hero/Delete-Dialog),
-                            // fallback auf Image.network, wenn Controller nicht da ist.
-                            ? (kIsWeb &&
-                                    videoController != null &&
-                                    videoController.value.isInitialized
-                                ? ClipRect(
-                                    child: FittedBox(
-                                      fit: BoxFit.cover,
-                                      alignment: Alignment.center,
-                                      child: SizedBox(
-                                        width:
-                                            videoController.value.size.width,
-                                        height:
-                                            videoController.value.size.height,
-                                        child: VideoPlayer(videoController),
-                                      ),
-                                    ),
-                                  )
-                                : Image.network(
-                                    _effectiveMediaUrl(it),
-                                    key: ValueKey(it.url),
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (context, error, stack) {
-                                      return Container(
-                                        color: Colors.black26,
-                                        child: const Icon(
-                                          Icons.play_circle_outline,
-                                          color: Colors.white54,
-                                          size: 32,
-                                        ),
-                                      );
-                                    },
-                                  ))
-                            : Stack(
+                child: it.type != AvatarMediaType.audio
+                    ? _buildStaticPreview(it)
+                    : Stack(
                         fit: StackFit.expand,
                         children: [
                           // Dark gradient background
@@ -4482,6 +4443,59 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     );
   }
 
+  Widget _buildStaticPreview(AvatarMedia media) {
+    if (media.type == AvatarMediaType.video) {
+      return _buildGalleryVideoPoster(media);
+    }
+    if (media.type == AvatarMediaType.document) {
+      return _buildDocumentPreviewBackground(media);
+    }
+    return Image.network(
+      _effectiveMediaUrl(media),
+      fit: BoxFit.cover,
+      errorBuilder: (context, error, stack) => const Center(
+        child: Icon(Icons.image_not_supported, color: Colors.white54),
+      ),
+    );
+  }
+
+  Widget _buildGalleryVideoPoster(AvatarMedia media) {
+    return Image(
+      image: GalleryVideoPoster(
+        avatarId: _effectiveAvatarId,
+        mediaId: media.id,
+        videoUrl: media.url,
+        thumbnailUrl: media.thumbUrl,
+      ),
+      fit: BoxFit.cover,
+      errorBuilder: (context, error, stack) =>
+          FutureBuilder<VideoPlayerController?>(
+            future: _videoControllerForThumb(media.url),
+            builder: (context, snapshot) {
+              final player = snapshot.data;
+              if (player == null || !player.value.isInitialized) {
+                return const Center(
+                  child: Icon(
+                    Icons.play_circle_outline,
+                    color: Colors.white54,
+                    size: 32,
+                  ),
+                );
+              }
+              return FittedBox(
+                fit: BoxFit.cover,
+                clipBehavior: Clip.hardEdge,
+                child: SizedBox(
+                  width: player.value.size.width,
+                  height: player.value.size.height,
+                  child: VideoPlayer(player),
+                ),
+              );
+            },
+          ),
+    );
+  }
+
   // Video Thumbnail Auswahl Dialog
   Future<void> _selectVideoThumbnail(AvatarMedia media) async {
     if (media.type != AvatarMediaType.video) return;
@@ -4494,17 +4508,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         avatarId: _effectiveAvatarId,
         mediaId: media.id,
         onComplete: () async {
-          // WICHTIG: Video-Controller clearen damit neue Thumbs geladen werden
-          for (final controller in _thumbControllers.values) {
-            controller.dispose();
-          }
-          _thumbControllers.clear();
-
-          // Reload nach erfolgreichem Thumbnail-Update
-          await _load(force: true);
-
-          // Extra: Force rebuild um neue Thumbs anzuzeigen
-          if (mounted) setState(() {});
+          await _loadTab(media.type, fresh: true);
         },
       ),
     );
@@ -4570,7 +4574,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                         pl.id,
                         itemToRemove.id,
                       );
-                      await _load(force: true);
+                      await _loadPlaylistMemberships(
+                        _effectiveAvatarId,
+                        _loadGeneration,
+                        true,
+                      );
                       if (!mounted) return;
                       nav.pop();
                       messenger.showSnackBar(
@@ -4656,40 +4664,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                                   ? (9 / 16)
                                   : (16 / 9)));
                           Widget thumb;
-                          if (m.type == AvatarMediaType.image) {
+                          if (m.type != AvatarMediaType.audio) {
                             thumb = SizedBox(
                               height: h,
                               child: AspectRatio(
                                 aspectRatio: ar,
-                                child: Image.network(m.url, fit: BoxFit.cover),
-                              ),
-                            );
-                          } else if (m.type == AvatarMediaType.video) {
-                            // Im Bestätigungs-Popup KEIN VideoPlayer – nur statisches Thumbnail/Platzhalter
-                            thumb = SizedBox(
-                              height: h,
-                              child: AspectRatio(
-                                aspectRatio: ar,
-                              child: Image.network(
-                                _effectiveMediaUrl(m),
-                                fit: BoxFit.cover,
-                                errorBuilder: (context, error, stack) =>
-                                    Container(
-                                      color: Colors.black26,
-                                      child: const Icon(
-                                        Icons.play_circle,
-                                        color: Colors.white54,
-                                      ),
-                                    ),
-                              ),
-                              ),
-                            );
-                          } else if (m.type == AvatarMediaType.document) {
-                            thumb = SizedBox(
-                              height: h,
-                              child: AspectRatio(
-                                aspectRatio: ar,
-                                child: _buildDocumentPreview(m),
+                                child: _buildStaticPreview(m),
                               ),
                             );
                           } else {
@@ -4711,7 +4691,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                                       borderRadius: BorderRadius.circular(4),
                                       child: (m.thumbUrl != null)
                                           ? Image.network(
-                                              m.thumbUrl!,
+                                              _effectiveMediaUrl(m),
                                               fit: BoxFit.cover,
                                               width: double.infinity,
                                               errorBuilder:
@@ -4974,7 +4954,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     final count = _selectedMediaIds.length;
     if (count == 0) return;
 
-    Future<void> _performDelete() async {
+    Future<void> performDelete() async {
       try {
         bool playerTouched = false;
         for (final mediaId in _selectedMediaIds.toList()) {
@@ -5071,7 +5051,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                         setStateDialog(() {
                           isDeleting = true;
                         });
-                        await _performDelete();
+                        await performDelete();
                         if (ctx.mounted) {
                           Navigator.pop(ctx);
                         }
@@ -5129,7 +5109,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
 
     final loc = context.read<LocalizationService>();
 
-    Future<void> _performDelete() async {
+    Future<void> performDelete() async {
       try {
         // Avatar-Daten laden
         final avatarService = AvatarService();
@@ -5148,7 +5128,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
             // ERST: thumbUrl aus Firestore holen und löschen
             String? thumbUrl;
             try {
-              debugPrint('DEL images query for avatar=${_effectiveAvatarId}');
+              debugPrint('DEL images query for avatar=$_effectiveAvatarId');
               final qs = await FirebaseFirestore.instance
                   .collection('avatars')
                   .doc(_effectiveAvatarId)
@@ -5388,91 +5368,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                       spacing: 8,
                       runSpacing: 8,
                       children: [
-                        // Bilder
-                        ...images.map(
-                          (media) => ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Image.network(
-                              _effectiveMediaUrl(media),
-                              width: 54,
-                              height: 96,
-                              fit: BoxFit.cover,
-                              errorBuilder:
-                                  (context, error, stackTrace) => Container(
-                                width: 54,
-                                height: 96,
-                                color: Colors.grey.shade800,
-                                child: const Icon(
-                                  Icons.image,
-                                  color: Colors.white54,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        // Videos
-                        ...videos.map(
-                          (media) => ClipRRect(
+                        for (final item in [...images, ...videos, ...documents])
+                          ClipRRect(
                             borderRadius: BorderRadius.circular(8),
                             child: SizedBox(
                               width: 54,
                               height: 96,
-                              child: Image.network(
-                                _effectiveMediaUrl(media),
-                                width: 54,
-                                height: 96,
-                                fit: BoxFit.cover,
-                                errorBuilder:
-                                    (context, error, stackTrace) => Container(
-                                  width: 54,
-                                  height: 96,
-                                  color: Colors.grey.shade800,
-                                  child: const Icon(
-                                    Icons.videocam,
-                                    color: Colors.white54,
-                                  ),
-                                ),
-                              ),
+                              child: _buildStaticPreview(item),
                             ),
                           ),
-                        ),
-                        // Dokumente
-                        ...documents.map(
-                          (media) => ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: SizedBox(
-                              width: 54,
-                              height: 96,
-                              child: media.thumbUrl != null
-                                  ? Image.network(
-                                      media.thumbUrl!,
-                                      width: 54,
-                                      height: 96,
-                                      fit: BoxFit.cover,
-                                      errorBuilder: (context, error,
-                                              stackTrace) =>
-                                          Container(
-                                            width: 54,
-                                            height: 96,
-                                            color: Colors.grey.shade800,
-                                            child: const Icon(
-                                              Icons.description,
-                                              color: Colors.white54,
-                                            ),
-                                          ),
-                                    )
-                                  : Container(
-                                      width: 54,
-                                      height: 96,
-                                      color: Colors.grey.shade800,
-                                      child: const Icon(
-                                        Icons.description,
-                                        color: Colors.white54,
-                                      ),
-                                    ),
-                            ),
-                          ),
-                        ),
                       ],
                     ),
                     if (isDeleting) ...[
@@ -5509,7 +5413,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                         setStateDialog(() {
                           isDeleting = true;
                         });
-                        await _performDelete();
+                        await performDelete();
                         if (ctx.mounted) {
                           Navigator.pop(ctx);
                         }
@@ -5577,31 +5481,40 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
   }
 
   Future<void> _loadImageAspectRatio(String url) async {
-    if (_imageAspectRatios.containsKey(url)) return;
-
+    if (_imageAspectRatios.containsKey(url) || !_pendingAspectRatios.add(url)) {
+      return;
+    }
+    final generation = _loadGeneration;
+    var ratio = 9 / 16;
     try {
-      // Lade das komplette Bild um echte Dimensionen zu ermitteln
-      final response = await http.get(Uri.parse(url));
-      if (response.statusCode == 200) {
-        final bytes = response.bodyBytes;
-        // Verwende dart:ui um echte Dimensionen zu ermitteln
-        final codec = await ui.instantiateImageCodec(bytes);
-        final frame = await codec.getNextFrame();
-        final image = frame.image;
-
-        final aspectRatio = image.width / image.height;
-        _imageAspectRatios[url] = aspectRatio;
-        image.dispose();
-        if (mounted) setState(() {}); // Trigger rebuild
+      final response = await http.get(Uri.parse(_resolveStorageUrl(url)));
+      if (response.statusCode == 200 && _currentLoad(generation)) {
+        final codec = await ui.instantiateImageCodec(response.bodyBytes);
+        try {
+          final frame = await codec.getNextFrame();
+          ratio = frame.image.width / frame.image.height;
+          frame.image.dispose();
+          if (_currentLoad(generation)) {
+            AvatarSectionSession.lookup(
+              _effectiveAvatarId,
+            )?.imageAspectRatios[url] = ratio;
+          }
+        } finally {
+          codec.dispose();
+        }
       }
-    } catch (e) {
-      // Bei Fehler: Default Portrait
-      _imageAspectRatios[url] = 9 / 16;
+    } catch (_) {
+      // Ohne Bildmaße bleibt der bisherige Standard Hochformat.
+    } finally {
+      if (_currentLoad(generation)) {
+        _pendingAspectRatios.remove(url);
+        setState(() => _imageAspectRatios[url] = ratio);
+      }
     }
   }
 
   // Cache für Thumbnail-Controller
-  final Map<String, VideoPlayerController> _thumbControllers = {};
+  final _thumbControllers = <String, Future<VideoPlayerController?>>{};
   // Caches für Dokument-Previews, um erneute Netzwerk-Loads zu vermeiden
   final Map<String, Future<Uint8List?>> _docPreviewImageFuture = {};
   final Map<String, Future<String?>> _docPreviewTextFuture = {};
@@ -5609,13 +5522,22 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
   // ignore: unused_field
   final Map<String, double> _docAspectRatios = {};
 
+  Future<Uint8List?> _documentImagePreview(
+    AvatarMedia media,
+    String format,
+    Future<Uint8List?> Function(String) read,
+  ) {
+    final visit = AvatarSectionSession.lookup(media.avatarId);
+    Future<Uint8List?> fetch() => read(media.url);
+    return _docPreviewImageFuture[media.url] ??=
+        visit?.value(('preview', format, media.url), fetch) ?? fetch();
+  }
+
   /// Dokument-Preview: PDF erste Seite als Bild; TXT/MD/RTF Snippet; PPTX/DOCX erste eingebettete Grafik
   Widget _buildDocumentPreview(AvatarMedia it) {
     final lower = (it.originalFileName ?? it.url).toLowerCase();
     if (lower.endsWith('.pdf')) {
-      final f = _docPreviewImageFuture[it.url] ??= _fetchPdfPreviewBytes(
-        it.url,
-      );
+      final f = _documentImagePreview(it, 'pdf', _fetchPdfPreviewBytes);
       return FutureBuilder<Uint8List?>(
         future: f,
         builder: (context, snap) {
@@ -5642,10 +5564,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         lower.endsWith('.md') ||
         lower.endsWith('.rtf') ||
         lower.endsWith('.csv')) {
-      final f = _docPreviewTextFuture[it.url] ??= _fetchTextSnippet(
-        it.url,
-        lower.endsWith('.rtf'),
-      );
+      final rtf = lower.endsWith('.rtf');
+      Future<String?> fetch() => _fetchTextSnippet(it.url, rtf);
+      final visit = AvatarSectionSession.lookup(it.avatarId);
+      final f = _docPreviewTextFuture[it.url] ??=
+          visit?.value(('text', rtf, it.url), fetch) ?? fetch();
       return FutureBuilder<String?>(
         future: f,
         builder: (context, snap) {
@@ -5677,9 +5600,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     }
     // PPTX: erste eingebettete Grafik als Vorschau
     if (lower.endsWith('.pptx')) {
-      final f = _docPreviewImageFuture[it.url] ??= _fetchPptxPreviewBytes(
-        it.url,
-      );
+      final f = _documentImagePreview(it, 'pptx', _fetchPptxPreviewBytes);
       return FutureBuilder<Uint8List?>(
         future: f,
         builder: (context, snap) {
@@ -5700,9 +5621,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     }
     // DOCX: erste eingebettete Grafik
     if (lower.endsWith('.docx')) {
-      final f = _docPreviewImageFuture[it.url] ??= _fetchDocxPreviewBytes(
-        it.url,
-      );
+      final f = _documentImagePreview(it, 'docx', _fetchDocxPreviewBytes);
       return FutureBuilder<Uint8List?>(
         future: f,
         builder: (context, snap) {
@@ -5732,14 +5651,21 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
   /// Dokument-Preview als Hintergrundbild (cover, centered) für PDF/PPTX/DOCX
   /// Fällt auf die normale Preview zurück, wenn keine Bildbytes verfügbar sind (z.B. TXT/RTF)
   Widget _buildDocumentPreviewBackground(AvatarMedia it) {
+    if ((it.thumbUrl ?? '').trim().isNotEmpty) {
+      return Image.network(
+        _effectiveMediaUrl(it),
+        fit: BoxFit.cover,
+        errorBuilder: (context, error, stack) => _buildDocumentPreview(it),
+      );
+    }
     final lower = (it.originalFileName ?? it.url).toLowerCase();
     Future<Uint8List?>? f;
     if (lower.endsWith('.pdf')) {
-      f = _docPreviewImageFuture[it.url] ??= _fetchPdfPreviewBytes(it.url);
+      f = _documentImagePreview(it, 'pdf', _fetchPdfPreviewBytes);
     } else if (lower.endsWith('.pptx')) {
-      f = _docPreviewImageFuture[it.url] ??= _fetchPptxPreviewBytes(it.url);
+      f = _documentImagePreview(it, 'pptx', _fetchPptxPreviewBytes);
     } else if (lower.endsWith('.docx')) {
-      f = _docPreviewImageFuture[it.url] ??= _fetchDocxPreviewBytes(it.url);
+      f = _documentImagePreview(it, 'docx', _fetchDocxPreviewBytes);
     }
 
     if (f == null) {
@@ -5773,67 +5699,33 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     );
   }
 
-  Future<VideoPlayerController?> _videoControllerForThumb(String url) async {
+  Future<VideoPlayerController?> _videoControllerForThumb(String url) =>
+      _thumbControllers.putIfAbsent(url, () => _openPreviewPlayer(url));
+
+  Future<VideoPlayerController?> _openPreviewPlayer(String url) async {
+    VideoPlayerController? controller;
     try {
-      // Cache-Check
-      if (_thumbControllers.containsKey(url)) {
-        final cached = _thumbControllers[url];
-        if (cached != null && cached.value.isInitialized) {
-          return cached;
-        }
-      }
-
-      // Frische Download-URL holen
-      final fresh = await _refreshDownloadUrl(url) ?? url;
-      debugPrint('🎬 _videoControllerForThumb url=$url | fresh=$fresh');
-
-      final controller = VideoPlayerController.networkUrl(Uri.parse(fresh));
+      final fresh = await GalleryVideoPoster.refreshStorageUrl(url) ?? url;
+      if (!mounted) return null;
+      controller = VideoPlayerController.networkUrl(Uri.parse(fresh));
       await controller.initialize();
-      await controller.setLooping(false);
-      // Nicht abspielen - nur erstes Frame zeigen
-
-      _thumbControllers[url] = controller;
       return controller;
-    } catch (e) {
-      debugPrint('🎬 _videoControllerForThumb error: $e');
+    } catch (_) {
+      await controller?.dispose();
       return null;
     }
   }
 
-  /// Video-Thumbnail generieren (1:1 aus avatar_details_screen)
-
-  /// Refresh Firebase Storage Download URL (1:1 aus avatar_details_screen)
-  Future<String?> _refreshDownloadUrl(String maybeExpiredUrl) async {
-    try {
-      final path = _storagePathFromUrl(maybeExpiredUrl);
-      if (path.isEmpty) return null;
-      final ref = FirebaseStorage.instance.ref().child(path);
-      final fresh = await ref.getDownloadURL();
-      return fresh;
-    } catch (_) {
-      return null;
+  void _disposePreviewPlayers() {
+    for (final pending in _thumbControllers.values) {
+      unawaited(pending.then((player) async => player?.dispose()));
     }
+    _thumbControllers.clear();
   }
 
-  /// Extrahiert Storage-Pfad aus Download-URL (1:1 aus avatar_details_screen)
-  String _storagePathFromUrl(String url) {
-    try {
-      final uri = Uri.parse(url);
-      final path = uri.path; // enthält ggf. /o/<ENCODED_PATH>
-      String enc;
-      if (path.contains('/o/')) {
-        enc = path.split('/o/').last;
-      } else {
-        enc = path.startsWith('/') ? path.substring(1) : path;
-      }
-      final decoded = Uri.decodeComponent(enc);
-      final clean = decoded.split('?').first;
-      return clean;
-    } catch (_) {
-      return url;
-    }
-  }
   Future<void> _reopenCrop(AvatarMedia media) async {
+    final generation = _loadGeneration;
+    final avatarId = _effectiveAvatarId;
     try {
       // Quelle beschaffen: Für Dokumente das generierte Preview-Bild verwenden
       Uint8List? bytes;
@@ -5854,7 +5746,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         if (kIsWeb) {
           // 🔹 Web: direkt Bytes über HTTP laden (kein dart:io / temp File)
           try {
-        final resp = await http.get(Uri.parse(_effectiveMediaUrl(media)));
+            final sourceUrl = media.type == AvatarMediaType.video ? _effectiveMediaUrl(media) : media.url;
+            final resp = await http.get(Uri.parse(sourceUrl));
             if (resp.statusCode == 200) {
               bytes = resp.bodyBytes;
             }
@@ -5864,7 +5757,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
           }
         } else {
           // Mobile/Desktop: bestehender Pfad über temporäre Datei
-          final source = await _downloadToTemp(media.url, suffix: '.png');
+          final sourceUrl = media.type == AvatarMediaType.video ? _effectiveMediaUrl(media) : media.url;
+          final source = await _downloadToTemp(sourceUrl, suffix: '.png');
           bytes = await source?.readAsBytes();
         }
       }
@@ -6125,347 +6019,63 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         },
       );
 
-      if (croppedBytes == null) return;
-
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-
-      if (media.type == AvatarMediaType.document) {
-        // Upload als Thumb speichern und in Firestore verknüpfen
-        final ref = FirebaseStorage.instance.ref().child(
-          'avatars/${_effectiveAvatarId}/documents/thumbs/${media.id}_$timestamp.jpg',
-        );
-        final task = await ref.putData(
-          croppedBytes!,
-          SettableMetadata(contentType: 'image/jpeg'),
-        );
-        final thumbUrl = await task.ref.getDownloadURL();
-
-        await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(_effectiveAvatarId)
-            .collection('documents')
-            .doc(media.id)
-            .set({
-              'thumbUrl': thumbUrl,
-              'aspectRatio': _cropAspect,
-            }, SetOptions(merge: true));
-
-        // lokal aktualisieren
-        final idx = _items.indexWhere((m) => m.id == media.id);
-        if (idx != -1) {
-          _items[idx] = AvatarMedia(
-            id: media.id,
-            avatarId: media.avatarId,
-            type: media.type,
-            url: media.url,
-            thumbUrl: thumbUrl,
-            createdAt: media.createdAt,
-            durationMs: media.durationMs,
-            aspectRatio: _cropAspect,
-            tags: media.tags,
-            originalFileName: media.originalFileName,
-            isFree: media.isFree,
-            price: media.price,
-            currency: media.currency,
-          );
-        }
-        if (mounted) setState(() {});
-        return;
-      }
-
-      // Bilder/Videos: vorhandenen bestehenden Re-Crop-Prozess beibehalten
-      final originalPath = FirebaseStorageService.pathFromUrl(media.url);
-      if (originalPath.isEmpty) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Speicherpfad konnte nicht ermittelt werden.'),
-            ),
-          );
-        }
-        return;
-      }
-
-      final baseDir = p.dirname(originalPath);
-      final ext = p.extension(originalPath).isNotEmpty
-          ? p.extension(originalPath)
-          : '.jpg';
-      final newPath = '$baseDir/recrop_$timestamp$ext';
-
-      // KI-Bildanalyse nur für Bilder (nicht für Videos)
+      final crop = croppedBytes;
+      if (crop == null || !_currentLoad(generation)) return;
+      final db = FirebaseFirestore.instance;
+      final avatarRef = db.collection('avatars').doc(avatarId);
+      final folder = switch (media.type) {
+        AvatarMediaType.image => 'images',
+        AvatarMediaType.video => 'videos',
+        AvatarMediaType.document => 'documents',
+        AvatarMediaType.audio => throw StateError('Unsupported crop'),
+      };
+      final collection = avatarRef.collection(folder);
+      final doc = collection.doc(media.id);
+      final version = collection.doc().id;
+      final decoded = img.decodeImage(crop);
+      if (decoded == null) throw const FormatException('Invalid crop');
+      final image = Uint8List.fromList(img.encodeJpg(decoded, quality: 95));
+      final thumbnail = Uint8List.fromList(img.encodeJpg(
+        img.copyResize(decoded, width: decoded.width > 360 ? 360 : decoded.width), quality: 75));
+      if (!_currentLoad(generation)) return;
+      final storageFolder = FirebaseStorage.instance.ref('avatars/$avatarId/$folder');
+      final thumb = storageFolder.child('thumbs/${media.id}_$version.jpg');
+      await thumb.putData(media.type == AvatarMediaType.document ? image : thumbnail, SettableMetadata(contentType: 'image/jpeg'));
+      final thumbnailUrl = await thumb.getDownloadURL();
+      String? replacement;
       List<String> newTags = [];
-
-      // ERST: Altes thumbUrl aus Firestore holen UND alte Files aus Storage löschen
-      // (BEVOR Firestore geändert wird, wegen Storage Rules!)
-      String? oldThumbUrl;
-      try {
-        debugPrint('RECROP: Hole altes thumbUrl aus Firestore');
-        final collectionName = media.type == AvatarMediaType.image
-            ? 'images'
-            : 'videos';
-        final doc = await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(_effectiveAvatarId)
-            .collection(collectionName)
-            .doc(media.id)
-            .get();
-        if (doc.exists) {
-          final data = doc.data();
-          oldThumbUrl = (data?['thumbUrl'] as String?);
-          debugPrint('RECROP: Altes thumbUrl gefunden: $oldThumbUrl');
-        }
-
-        debugPrint('RECROP: Lösche ALTE Files JETZT (vor Firestore-Update)');
-
-        // 1) Explizit altes thumbUrl löschen (wichtig für Storage Rules!)
-        if (oldThumbUrl != null && oldThumbUrl.isNotEmpty) {
-          debugPrint('RECROP: Lösche altes Thumbnail: $oldThumbUrl');
-          try {
-            await FirebaseStorageService.deleteFile(oldThumbUrl);
-            debugPrint('RECROP: Altes Thumbnail gelöscht ✓');
-          } catch (e) {
-            debugPrint('RECROP: Fehler beim Löschen: $e');
-          }
-        }
-
-        // 2) ALLE weiteren Thumbnails zum alten Bild/Video löschen (falls mehrere existieren)
-        final dir = p.dirname(originalPath); // avatars/<id>/images oder videos
-        final thumbsDir = '$dir/thumbs';
-
-        // Für Videos: media.id als Prefix (Cloud Function nutzt mediaId_timestamp.jpg)
-        // Für Bilder: Dateiname als Prefix
-        final searchPrefix = media.type == AvatarMediaType.video
-            ? '${media.id}_'
-            : p.basenameWithoutExtension(originalPath);
-
-        debugPrint(
-          'RECROP: Suche weitere Thumbnails in: $thumbsDir für Prefix: $searchPrefix',
-        );
-        try {
-          final ref = FirebaseStorage.instance.ref().child(thumbsDir);
-          final listResult = await ref.listAll();
-          for (final item in listResult.items) {
-            // Prüfe ob Dateiname mit searchPrefix beginnt
-            if (item.name.startsWith(searchPrefix)) {
-              debugPrint('RECROP: Lösche weiteres Thumbnail: ${item.fullPath}');
-              try {
-                await item.delete();
-                debugPrint('RECROP: Weiteres Thumbnail gelöscht ✓');
-              } catch (e) {
-                debugPrint('RECROP: Fehler beim Löschen: $e');
-              }
-            }
-          }
-        } catch (e) {
-          debugPrint('RECROP: Fehler beim Listen der Thumbnails: $e');
-        }
-
-        // Altes Original löschen
-        debugPrint('RECROP: Lösche altes Original: ${media.url}');
-        try {
-          await FirebaseStorageService.deleteFile(media.url);
-          debugPrint('RECROP: Altes Original gelöscht ✓');
-        } catch (e) {
-          debugPrint('RECROP: Original-Fehler: $e');
-        }
-      } catch (e) {
-        debugPrint('RECROP: Fehler beim Löschen alter Dateien: $e');
+      if (media.type == AvatarMediaType.image) {
+        final original = storageFolder.child('recrop_$version.jpg');
+        await original.putData(image, SettableMetadata(contentType: 'image/jpeg'));
+        replacement = await original.getDownloadURL();
+        if (!kIsWeb) newTags = await _visionSvc.analyzeImageBytes(image);
       }
-
-      // Upload neues recrop Image
-      String? upload;
-      String? newThumbUrl;
-
-      if (kIsWeb) {
-        // 🔹 Web: komplett Bytes-basiert (kein getTemporaryDirectory / File)
-        upload = await FirebaseStorageService.uploadImageBytes(
-          croppedBytes!,
-          fileName: media.originalFileName ?? 'recrop_$timestamp$ext',
-          customPath: newPath,
-        );
-
-        if (upload != null) {
-          try {
-            final mediaFolder =
-                media.type == AvatarMediaType.image ? 'images' : 'videos';
-            final thumbPath =
-                'avatars/${_effectiveAvatarId}/$mediaFolder/thumbs/recrop_$timestamp.jpg';
-
-            final decoded = img.decodeImage(croppedBytes!);
-            if (decoded != null) {
-              final resized = img.copyResize(decoded, width: 360);
-              final jpg = Uint8List.fromList(
-                img.encodeJpg(resized, quality: 70),
-              );
-              newThumbUrl = await FirebaseStorageService.uploadImageBytes(
-                jpg,
-                fileName: 'thumb_$timestamp.jpg',
-                customPath: thumbPath,
-              );
-              debugPrint('RECROP: Neues Thumbnail (Web) erstellt: $newThumbUrl');
-            }
-          } catch (e) {
-            debugPrint('RECROP: Fehler beim Thumbnail-Erstellen (Web): $e');
+      await db.runTransaction((tx) async {
+        final latest = await tx.get(doc);
+        final row = latest.data();
+        if (row == null || row['url'] != media.url || row['thumbUrl'] != media.thumbUrl) {
+          throw StateError('Medium wurde inzwischen geändert.');
+        }
+        if (replacement != null) {
+          final avatar = await tx.get(avatarRef);
+          final urls = avatar.data()?['imageUrls'];
+          if (urls is List && urls.contains(media.url)) {
+            tx.update(avatarRef, {'imageUrls': [for (final url in urls) url == media.url ? replacement : url]});
           }
         }
-      } else {
-        // 🔹 Mobile / Desktop: bestehender Pfad mit temporärer Datei
-        final dir = await getTemporaryDirectory();
-        final tempFile = File('${dir.path}/recrop_$timestamp$ext');
-        await tempFile.writeAsBytes(croppedBytes!, flush: true);
-
-        if (media.type == AvatarMediaType.image) {
-          try {
-            newTags = await _visionSvc.analyzeImage(tempFile.path);
-          } catch (_) {}
-        }
-
-        upload = await FirebaseStorageService.uploadImage(
-          tempFile,
-          customPath: newPath,
-        );
-
-        if (upload != null) {
-          // ERST neues Thumbnail erstellen, DANN Firestore updaten
-          try {
-            final mediaFolder =
-                media.type == AvatarMediaType.image ? 'images' : 'videos';
-            final thumbPath =
-                'avatars/${_effectiveAvatarId}/$mediaFolder/thumbs/recrop_$timestamp.jpg';
-            final imgBytes = await tempFile.readAsBytes();
-            final decoded = img.decodeImage(imgBytes);
-            if (decoded != null) {
-              final resized = img.copyResize(decoded, width: 360);
-              final jpg = img.encodeJpg(resized, quality: 70);
-              final dir2 = await getTemporaryDirectory();
-              final thumbFile = await File(
-                '${dir2.path}/thumb_$timestamp.jpg',
-              ).create();
-              await thumbFile.writeAsBytes(jpg, flush: true);
-              newThumbUrl = await FirebaseStorageService.uploadImage(
-                thumbFile,
-                customPath: thumbPath,
-              );
-              debugPrint('RECROP: Neues Thumbnail erstellt: $newThumbUrl');
-            }
-          } catch (e) {
-            debugPrint('RECROP: Fehler beim Thumbnail-Erstellen: $e');
-          }
-        }
-      }
-
-      if (upload != null && mounted) {
-
-        // 1) Firestore: Media-Dokument DELETE + SET MIT thumbUrl (verhindert Cloud Function onCreate!)
-        try {
-          final collectionName = media.type == AvatarMediaType.image
-              ? 'images'
-              : 'videos';
-          final docRef = FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(_effectiveAvatarId)
-              .collection(collectionName)
-              .doc(media.id);
-
-          // Alte Daten für Neuanlage sichern
-          final oldDoc = await docRef.get();
-          final oldData = oldDoc.data() ?? {};
-          final createdAt =
-              (oldData['createdAt'] as num?)?.toInt() ??
-              DateTime.now().millisecondsSinceEpoch;
-          final existingTags = (oldData['tags'] as List?)?.cast<String>() ?? [];
-          final finalTags = newTags.isNotEmpty ? newTags : existingTags;
-
-          // Für Bilder: neues Crop-Aspect-Ratio verwenden
-          // Für Videos: Original-Aspect-Ratio beibehalten (nur Thumbnail wird gecroppt)
-          final newAspectRatio = media.type == AvatarMediaType.image
-              ? _cropAspect
-              : media.aspectRatio;
-
-          // DELETE + SET (verhindert onCreate-Trigger!)
-          try {
-            await docRef.delete();
-          } catch (_) {}
-
-          await docRef.set({
-            'avatarId': _effectiveAvatarId,
-            'type': media.type == AvatarMediaType.image ? 'image' : 'video',
-            'url': upload,
-            'thumbUrl': newThumbUrl, // Direkt das neue Thumbnail setzen!
-            'createdAt': createdAt,
-            'id': media.id,
-            if (newAspectRatio != null) 'aspectRatio': newAspectRatio,
-            if (finalTags.isNotEmpty) 'tags': finalTags,
-            if (media.originalFileName != null)
-              'originalFileName': media.originalFileName,
-            if (media.durationMs != null) 'durationMs': media.durationMs,
-            if (media.isFree != null) 'isFree': media.isFree,
-            if (media.price != null) 'price': media.price,
-            if (media.currency != null) 'currency': media.currency,
-          });
-          debugPrint(
-            'RECROP: Firestore-Dokument ($collectionName) DELETE+SET mit thumbUrl',
-          );
-        } catch (e) {
-          debugPrint('RECROP: Firestore-Update-Fehler: $e');
-        }
-
-        // 2) Firestore Avatar: imageUrls/videoUrls-Eintrag (falls vorhanden) von alt→neu ersetzen
-        try {
-          final avatarRef = FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(_effectiveAvatarId);
-          final snap = await avatarRef.get();
-          final data = snap.data();
-
-          if (media.type == AvatarMediaType.image) {
-            final List<dynamic>? arr = data != null
-                ? data['imageUrls'] as List<dynamic>?
-                : null;
-            if (arr != null && arr.isNotEmpty) {
-              final List<String> updated = arr
-                  .map((e) => e.toString())
-                  .toList();
-              final idx = updated.indexOf(media.url);
-              if (idx != -1) {
-                updated[idx] = upload;
-                await avatarRef.set({
-                  'imageUrls': updated,
-                }, SetOptions(merge: true));
-                debugPrint('RECROP: Avatar imageUrls aktualisiert');
-              }
-            }
-          } else if (media.type == AvatarMediaType.video) {
-            final List<dynamic>? arr = data != null
-                ? data['videoUrls'] as List<dynamic>?
-                : null;
-            if (arr != null && arr.isNotEmpty) {
-              final List<String> updated = arr
-                  .map((e) => e.toString())
-                  .toList();
-              final idx = updated.indexOf(media.url);
-              if (idx != -1) {
-                updated[idx] = upload;
-                await avatarRef.set({
-                  'videoUrls': updated,
-                }, SetOptions(merge: true));
-                debugPrint('RECROP: Avatar videoUrls aktualisiert');
-              }
-            }
-          }
-        } catch (e) {
-          debugPrint('RECROP: Avatar-Update-Fehler: $e');
-        }
-
-        await _load(force: true);
-        if (!mounted) return;
-        final mediaTypeName = media.type == AvatarMediaType.image
-            ? 'Bild'
-            : 'Video';
-        ScaffoldMessenger.of(context).showSnackBar(
-          buildSuccessSnackBar('$mediaTypeName erfolgreich neu zugeschnitten'),
-        );
-      }
+        tx.update(doc, {
+          'thumbUrl': thumbnailUrl,
+          if (replacement != null) 'url': replacement,
+          if (media.type != AvatarMediaType.video) 'aspectRatio': currentAspect,
+          if (newTags.isNotEmpty && listEquals((row['tags'] as List?)?.cast<String>(), media.tags)) 'tags': newTags,
+        });
+      });
+      if (!_currentLoad(generation)) return;
+      if (replacement != null) _heroUrls = _readGallerySettings(avatarId, generation, fresh: true);
+      await _loadTab(media.type, fresh: true);
+      if (!mounted || media.type == AvatarMediaType.document) return;
+      final mediaTypeName = media.type == AvatarMediaType.image ? 'Bild' : 'Video';
+      ScaffoldMessenger.of(context).showSnackBar(buildSuccessSnackBar('$mediaTypeName erfolgreich neu zugeschnitten'));
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -6514,7 +6124,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
           );
           refreshInViewer(updated);
         },
-        buildDocBackground: _buildDocumentPreviewBackground,
+        buildPreview: _buildStaticPreview,
       ),
     );
   }
@@ -6544,26 +6154,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
     return _resolveStorageUrl(raw);
   }
 
-  /// Konvertiert gs://- oder alte Storage-URLs in direkt abrufbare HTTPS-URLs.
-  String _resolveStorageUrl(String rawUrl) {
-    try {
-      if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
-        return rawUrl;
-      }
-      if (rawUrl.startsWith('gs://')) {
-        final withoutScheme = rawUrl.substring('gs://'.length);
-        final firstSlash = withoutScheme.indexOf('/');
-        if (firstSlash == -1) return rawUrl;
-        final bucket = withoutScheme.substring(0, firstSlash);
-        final objectPath = withoutScheme.substring(firstSlash + 1);
-        final encodedPath = Uri.encodeComponent(objectPath);
-        return 'https://firebasestorage.googleapis.com/v0/b/$bucket/o/$encodedPath?alt=media';
-      }
-      return rawUrl;
-    } catch (_) {
-      return rawUrl;
-    }
-  }
+  String _resolveStorageUrl(String url) =>
+      GalleryVideoPoster.resolveStorageUrl(url);
+
   /// Preis-Setup Container: Klickbar, zeigt Input-Ansicht
   Widget _buildPriceSetupContainer(AvatarMedia media) {
     final isEditing = _editingPriceMediaIds.contains(media.id);
@@ -7153,41 +6746,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                       final mediaAR = currentMedia.aspectRatio ?? (9 / 16);
                       final isLandscape = mediaAR >= 1.0;
 
-                      Widget imageWidget;
-                      if (currentMedia.type == AvatarMediaType.image) {
-                        imageWidget = Image.network(
-                          currentMedia.url,
-                          fit: BoxFit.cover,
-                        );
-                      } else {
-                        imageWidget = FutureBuilder<VideoPlayerController?>(
-                          future: _videoControllerForThumb(currentMedia.url),
-                          builder: (context, snapshot) {
-                            if (snapshot.connectionState ==
-                                    ConnectionState.done &&
-                                snapshot.hasData &&
-                                snapshot.data != null &&
-                                snapshot.data!.value.isInitialized) {
-                              final controller = snapshot.data!;
-                              return FittedBox(
-                                fit: BoxFit.cover,
-                                child: SizedBox(
-                                  width: controller.value.size.width,
-                                  height: controller.value.size.height,
-                                  child: VideoPlayer(controller),
-                                ),
-                              );
-                            }
-                            return const Center(
-                              child: Icon(
-                                Icons.play_circle_outline,
-                                size: 64,
-                                color: Colors.white,
-                              ),
-                            );
-                          },
-                        );
-                      }
+                      final imageWidget = _buildStaticPreview(currentMedia);
 
                       // Für Landscape: volle Breite (328), 16:9-Höhe
                       if (isLandscape) {
@@ -7603,7 +7162,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                   child: Opacity(
                     opacity: 0.5,
                     child: Image.network(
-                      media.thumbUrl!,
+                      _effectiveMediaUrl(media),
                       fit: BoxFit.contain,
                       errorBuilder: (context, error, stackTrace) => Container(
                         color: Colors.black26,
@@ -7867,6 +7426,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
 
     // State für Vorschläge/Verwerfen Toggle
     bool showingSuggestions = false;
+    bool saving = false;
     String? savedText; // Text vor dem Wechsel zu Vorschlägen
 
     // Timer für Live-Update des Play/Pause Icons
@@ -7879,15 +7439,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         return StatefulBuilder(
           builder: (context, setDialogState) {
             // Timer starten für kontinuierliche Updates (mit setDialogState)
-            updateTimer?.cancel();
-            updateTimer = Timer.periodic(const Duration(milliseconds: 100), (
+            if (media.type == AvatarMediaType.audio) updateTimer ??= Timer.periodic(const Duration(milliseconds: 100), (
               _,
             ) {
               if (context.mounted) {
                 setDialogState(() {});
               }
             });
-            final hasChanged = controller.text != initialText;
+            final hasChanged = controller.text != initialText && !saving;
 
             return Align(
               alignment: Alignment.topCenter,
@@ -7923,7 +7482,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                                 MouseRegion(
                                   cursor: SystemMouseCursors.click,
                                   child: TextButton(
-                                    onPressed: () => Navigator.pop(ctx),
+                                    onPressed: saving ? null : () => Navigator.pop(ctx),
                                     style: TextButton.styleFrom(
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 8,
@@ -7943,6 +7502,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                                 TextButton(
                                   onPressed: hasChanged
                                       ? () async {
+                                          if (saving) return;
+                                          setDialogState(() => saving = true);
                                           final nav = Navigator.of(ctx);
                                           final messenger =
                                               ScaffoldMessenger.of(context);
@@ -7952,14 +7513,34 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                                               .where((tag) => tag.isNotEmpty)
                                               .toList();
 
-                                          await _mediaSvc.update(
-                                            _effectiveAvatarId,
-                                            media.id,
-                                            media.type,
-                                            tags: newTags,
+                                          final generation = _loadGeneration;
+                                          try {
+                                            await _mediaSvc.update(_effectiveAvatarId, media.id, media.type, tags: newTags);
+                                          } catch (error) {
+                                            if (context.mounted) {
+                                              setDialogState(() => saving = false);
+                                              messenger.showSnackBar(buildErrorSnackBar(context.read<LocalizationService>().t('avatars.details.saveError', params: {'msg': error.toString()})));
+                                            }
+                                            return;
+                                          }
+                                          if (!_currentLoad(generation) ||
+                                              !ctx.mounted) {
+                                            return;
+                                          }
+                                          final index = _items.indexWhere(
+                                            (item) =>
+                                                item.id == media.id &&
+                                                item.type == media.type,
                                           );
-                                          await _load(force: true);
-                                          if (!mounted) return;
+                                          if (index >= 0) {
+                                            setState(() {
+                                              _items[index] =
+                                                  AvatarMedia.fromMap({
+                                                    ..._items[index].toMap(),
+                                                    'tags': newTags,
+                                                  });
+                                            });
+                                          }
                                           nav.pop();
                                           messenger.showSnackBar(
                                             buildSuccessSnackBar(
@@ -8009,115 +7590,19 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                             else
                               Center(
                                 child: SizedBox(
-                                  child: media.type == AvatarMediaType.video
-                                      ? (media.thumbUrl != null
-                                            ? ClipRRect(
-                                                borderRadius:
-                                                    BorderRadius.circular(8),
-                                                child: Image.network(
-                                                  media.thumbUrl!,
-                                                  fit: BoxFit.cover,
-                                                  errorBuilder: (context, error, stack) {
-                                                    // Fallback zu VideoPlayer
-                                                    return FutureBuilder<
-                                                      VideoPlayerController?
-                                                    >(
-                                                      future:
-                                                          _videoControllerForThumb(
-                                                            media.url,
-                                                          ),
-                                                      builder: (context, snapshot) {
-                                                        if (snapshot.connectionState ==
-                                                                ConnectionState
-                                                                    .done &&
-                                                            snapshot.hasData &&
-                                                            snapshot.data !=
-                                                                null) {
-                                                          final controller =
-                                                              snapshot.data!;
-                                                          if (controller
-                                                              .value
-                                                              .isInitialized) {
-                                                            return AspectRatio(
-                                                              aspectRatio:
-                                                                  controller
-                                                                      .value
-                                                                      .aspectRatio,
-                                                              child:
-                                                                  VideoPlayer(
-                                                                    controller,
-                                                                  ),
-                                                            );
-                                                          }
-                                                        }
-                                                        return Container(
-                                                          color: Colors.black26,
-                                                        );
-                                                      },
-                                                    );
-                                                  },
-                                                ),
-                                              )
-                                            : FutureBuilder<
-                                                VideoPlayerController?
-                                              >(
-                                                future:
-                                                    _videoControllerForThumb(
-                                                      media.url,
-                                                    ),
-                                                builder: (context, snapshot) {
-                                                  if (snapshot.connectionState ==
-                                                          ConnectionState
-                                                              .done &&
-                                                      snapshot.hasData &&
-                                                      snapshot.data != null) {
-                                                    final controller =
-                                                        snapshot.data!;
-                                                    if (controller
-                                                        .value
-                                                        .isInitialized) {
-                                                      return AspectRatio(
-                                                        aspectRatio: controller
-                                                            .value
-                                                            .aspectRatio,
-                                                        child: VideoPlayer(
-                                                          controller,
-                                                        ),
-                                                      );
-                                                    }
-                                                  }
-                                                  return Container(
-                                                    color: Colors.black26,
-                                                  );
-                                                },
-                                              ))
-                                      : LayoutBuilder(
-                                          builder: (context, cons) {
-                                            final ar =
-                                                media.aspectRatio ?? (9 / 16);
-                                            final maxH = ar < 1.0
-                                                ? 294.0
-                                                : 224.0; // Portrait höher als Landscape (30% kleiner)
-                                            return ConstrainedBox(
-                                              constraints: BoxConstraints(
-                                                maxHeight: maxH,
-                                              ),
-                                              child: AspectRatio(
-                                                aspectRatio: ar,
-                                                child:
-                                                    media.type ==
-                                                        AvatarMediaType.document
-                                                    ? _buildDocumentPreviewBackground(
-                                                        media,
-                                                      )
-                                                    : Image.network(
-                                                        media.url,
-                                                        fit: BoxFit.cover,
-                                                      ),
-                                              ),
-                                            );
-                                          },
-                                        ),
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxHeight:
+                                          (media.aspectRatio ?? 9 / 16) < 1
+                                          ? 294
+                                          : 224,
+                                    ),
+                                    child: AspectRatio(
+                                      aspectRatio:
+                                          media.aspectRatio ?? (9 / 16),
+                                      child: _buildStaticPreview(media),
+                                    ),
+                                  ),
                                 ),
                               ),
                             const SizedBox(height: 16),
@@ -8509,10 +7994,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
                           ),
                         ),
                         const SizedBox(width: 8),
-                        AudioCoverIconStack(
-                          coverSlots: _getCoverSlots(it),
-                          onTap: () => _showAudioCoverImagesOverlay(it),
-                        ),
+                        _buildAudioCoverButton(it),
                       ],
                     ),
                     const SizedBox(height: 2),
@@ -8827,7 +8309,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
 
   /// Aktualisiert Tags für bestehende Bilder ohne Tags
   Future<void> _updateExistingImageTags() async {
+    final generation = _loadGeneration;
+    final avatarId = _effectiveAvatarId;
+    if (avatarId.isEmpty) return;
     try {
+      await _loadTab(AvatarMediaType.image);
+      if (!_currentLoad(generation)) return;
+      final visit = AvatarSectionSession.lookup(avatarId);
+      final updatedTags = <(String, String), List<String>>{};
       // Finde Bilder ohne Tags
       final imagesWithoutTags = _items
           .where(
@@ -8847,38 +8336,41 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
       );
 
       for (int i = 0; i < imagesWithoutTags.length; i++) {
+        if (!_currentLoad(generation)) return;
         final image = imagesWithoutTags[i];
         try {
           debugPrint(
             '📸 Analysiere Bild ${i + 1}/${imagesWithoutTags.length}...',
           );
 
-          // Lade Bild herunter für Analyse
-          final tempFile = await _downloadToTemp(image.url, suffix: '.jpg');
-          if (tempFile == null) {
-            debugPrint('❌ Konnte Bild ${image.id} nicht herunterladen');
-            continue;
+          Future<List<String>> analyze() async {
+            if (kIsWeb) {
+              final response = await http.get(Uri.parse(_resolveStorageUrl(image.url)));
+              if (response.statusCode != 200) return [];
+              return _visionSvc.analyzeImageBytes(response.bodyBytes);
+            }
+            final file = await _downloadToTemp(image.url, suffix: '.jpg');
+            if (file == null) return [];
+            try {
+              return await _visionSvc.analyzeImage(file.path);
+            } finally {
+              await file.delete();
+            }
           }
 
-          // Analysiere mit Vision API
-          final tags = await _visionSvc.analyzeImage(tempFile.path);
+          final tags =
+              await (visit?.value(('tags', image.id, image.url), analyze) ??
+                  analyze());
           debugPrint('🔍 Gefundene Tags: $tags');
 
-          if (tags.isNotEmpty) {
+          if (tags.isNotEmpty && _currentLoad(generation)) {
             // Aktualisiere in Firestore
-            await _mediaSvc.update(
-              _effectiveAvatarId,
-              image.id,
-              image.type,
-              tags: tags,
-            );
+            await _mediaSvc.update(avatarId, image.id, image.type, tags: tags);
+            updatedTags[(image.id, image.url)] = tags;
             debugPrint('✅ Tags für Bild ${image.id} gespeichert: $tags');
           } else {
             debugPrint('⚠️ Keine Tags für Bild ${image.id} gefunden');
           }
-
-          // Lösche temporäre Datei
-          await tempFile.delete();
 
           // Kurze Pause zwischen den Bildern
           await Future.delayed(const Duration(milliseconds: 500));
@@ -8887,8 +8379,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen> {
         }
       }
 
-      // Lade Daten neu
-      await _load(force: true);
+      if (updatedTags.isNotEmpty && _currentLoad(generation)) {
+        setState(() {
+          _items = _items.map((item) {
+            final tags = updatedTags[(item.id, item.url)];
+            return tags == null
+                ? item
+                : AvatarMedia.fromMap({...item.toMap(), 'tags': tags});
+          }).toList();
+        });
+      }
       debugPrint(
         '🎉 Tag-Update abgeschlossen! ${_items.where((i) => i.tags != null && i.tags!.isNotEmpty).length} Bilder haben jetzt Tags',
       );
@@ -8907,7 +8407,7 @@ class _MediaViewerDialog extends StatefulWidget {
   final Map<String, dynamic> globalPricing;
   final Future<void> Function(AvatarMedia, void Function(AvatarMedia))
   onPricingRequest;
-  final Widget Function(AvatarMedia)? buildDocBackground;
+  final Widget Function(AvatarMedia) buildPreview;
 
   const _MediaViewerDialog({
     required this.initialMedia,
@@ -8916,7 +8416,7 @@ class _MediaViewerDialog extends StatefulWidget {
     required this.onCropRequest,
     required this.globalPricing,
     required this.onPricingRequest,
-    this.buildDocBackground,
+    required this.buildPreview,
   });
 
   @override
@@ -8997,14 +8497,14 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
           else if (_currentMedia.type == AvatarMediaType.document)
             AspectRatio(
               aspectRatio: _currentMedia.aspectRatio ?? (9 / 16),
-              child: (widget.buildDocBackground != null)
-                  ? widget.buildDocBackground!(_currentMedia)
-                  : Image.network(_currentMedia.url, fit: BoxFit.contain),
+              child: widget.buildPreview(_currentMedia),
             )
           else
             _VideoDialog(
-              key: ValueKey(_currentMedia.id), // Key für Rebuild bei Navigation
+              key: ValueKey((_currentMedia.id, _currentMedia.url)),
               url: _currentMedia.url,
+              aspectRatio: _currentMedia.aspectRatio ?? 16 / 9,
+              poster: widget.buildPreview(_currentMedia),
             ),
 
           // Preis-Badge unten mittig (nur Bild/Video)
@@ -9176,7 +8676,14 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
 
 class _VideoDialog extends StatefulWidget {
   final String url;
-  const _VideoDialog({super.key, required this.url});
+  final double aspectRatio;
+  final Widget poster;
+  const _VideoDialog({
+    super.key,
+    required this.url,
+    required this.aspectRatio,
+    required this.poster,
+  });
   @override
   State<_VideoDialog> createState() => _VideoDialogState();
 }
@@ -9264,11 +8771,12 @@ class _VideoDialogState extends State<_VideoDialog> {
         child: AspectRatio(
           aspectRatio: _ready && _ctrl != null
               ? _ctrl!.value.aspectRatio
-              : 16 / 9,
+              : widget.aspectRatio,
           child: Stack(
             children: [
               if (_ready && _ctrl != null)
                 Positioned.fill(child: VideoPlayerWidget(controller: _ctrl!)),
+              if (!_ready) Positioned.fill(child: widget.poster),
               if (!_ready)
                 const Center(
                   child: CircularProgressIndicator(color: Colors.white),
@@ -9320,6 +8828,7 @@ class _VideoThumbnailSelectorDialogState
         Uri.parse(widget.videoUrl),
       );
       await _controller!.initialize();
+      if (!mounted) return;
       setState(() {
         _isLoading = false;
       });
@@ -9337,6 +8846,7 @@ class _VideoThumbnailSelectorDialogState
         }
       });
     } catch (e) {
+      if (!mounted) return;
       debugPrint('❌ Video-Initialisierung fehlgeschlagen: $e');
       setState(() {
         _isLoading = false;
@@ -9351,43 +8861,28 @@ class _VideoThumbnailSelectorDialogState
   }
 
   Future<void> _generateThumbnail() async {
-    if (_controller == null || !_controller!.value.isInitialized) return;
+    if (_isGenerating ||
+        _controller == null ||
+        !_controller!.value.isInitialized) {
+      return;
+    }
 
     setState(() {
       _isGenerating = true;
     });
 
     try {
-      final timeInSeconds = _controller!.value.position.inSeconds;
-
-      // ERST: Alte Thumbnails löschen (BEVOR Cloud Function neues erstellt!)
-      try {
-        debugPrint('🗑️ Lösche alte Video-Thumbnails für: ${widget.mediaId}');
-        final thumbsPath = 'avatars/${widget.avatarId}/videos/thumbs';
-        final ref = FirebaseStorage.instance.ref().child(thumbsPath);
-        final listResult = await ref.listAll();
-        for (final item in listResult.items) {
-          // Lösche alle Thumbnails mit mediaId-Prefix
-          if (item.name.startsWith('${widget.mediaId}_')) {
-            debugPrint('🗑️ Lösche: ${item.fullPath}');
-            try {
-              await item.delete();
-              debugPrint('🗑️ Gelöscht ✓');
-            } catch (e) {
-              debugPrint('⚠️ Fehler beim Löschen: $e');
-            }
-          }
-        }
-      } catch (e) {
-        debugPrint('⚠️ Fehler beim Listen/Löschen der Thumbnails: $e');
-      }
-
-      // Call Cloud Function
+      final timeInSeconds = _controller!.value.position.inMilliseconds / 1000;
+      final token = await FirebaseAuth.instance.currentUser?.getIdToken();
+      if (token == null) throw StateError('Anmeldung erforderlich.');
       final response = await http.post(
         Uri.parse(
           '${EnvService.cloudFunctionsBaseUrl()}/extractVideoFrameAtPosition',
         ),
-        headers: {'Content-Type': 'application/json'},
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        },
         body: jsonEncode({
           'avatarId': widget.avatarId,
           'mediaId': widget.mediaId,

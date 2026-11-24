@@ -166,6 +166,15 @@ class PineconeService {
             throw error;
         }
     }
+    async deleteFactVector(index, namespace, id) {
+        try {
+            await this.pinecone.index(index).namespace(namespace).deleteOne(id);
+        }
+        catch (error) {
+            if (!(error instanceof pinecone_1.Errors.PineconeNotFoundError))
+                throw error;
+        }
+    }
     /// Speichert Dokument im Pinecone Index (nutzt this.indexName)
     async storeDocument(documentId, content, metadata, namespace) {
         return this.storeDocumentWithIndex(this.indexName, documentId, content, metadata, namespace);

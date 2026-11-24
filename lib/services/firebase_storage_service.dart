@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -8,6 +7,37 @@ import 'package:path/path.dart' as path;
 class FirebaseStorageService {
   static final FirebaseStorage _storage = FirebaseStorage.instance;
   static final FirebaseAuth _auth = FirebaseAuth.instance;
+
+  static Future<TaskSnapshot> _finishUpload(
+    UploadTask task,
+    void Function(double)? onProgress,
+  ) async {
+    if (onProgress == null) return await task;
+    final subscription = task.snapshotEvents.listen((snapshot) {
+      if (snapshot.totalBytes > 0) {
+        onProgress(
+          (snapshot.bytesTransferred / snapshot.totalBytes).clamp(0.0, 1.0),
+        );
+      }
+    }, onError: (Object _) {}); // The awaited task reports the upload error.
+    try {
+      return await task;
+    } finally {
+      await subscription.cancel();
+    }
+  }
+
+  static String _videoType(String filePath) =>
+      switch (path.extension(filePath).toLowerCase()) {
+        '.mov' => 'video/quicktime',
+        '.m4v' => 'video/x-m4v',
+        '.webm' => 'video/webm',
+        '.mkv' => 'video/x-matroska',
+        '.avi' => 'video/x-msvideo',
+        '.mpg' || '.mpeg' => 'video/mpeg',
+        '.3gp' => 'video/3gpp',
+        _ => 'video/mp4',
+      };
 
   /// Upload ein Bild zu Firebase Storage
   static Future<String?> uploadImage(
@@ -54,18 +84,10 @@ class FirebaseStorageService {
         SettableMetadata(contentType: contentType),
       );
 
-      // Progress Monitoring
-      uploadTask.snapshotEvents.listen((snapshot) {
-        final progress = (snapshot.bytesTransferred / snapshot.totalBytes * 100)
-            .toStringAsFixed(1);
-        debugPrint('📊 Upload-Fortschritt: $progress%');
-      });
-
       final snapshot = await uploadTask;
       debugPrint('✅ Upload abgeschlossen, hole Download-URL...');
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
-      debugPrint('✅ uploadImage OK → $downloadUrl');
       return downloadUrl;
     } catch (e, stack) {
       debugPrint('❌ FEHLER beim Upload des Bildes: $e');
@@ -82,7 +104,9 @@ class FirebaseStorageService {
     void Function(double progress)? onProgress,
   }) async {
     try {
-      debugPrint('📤 uploadImageBytes START (size=${bytes.lengthInBytes} bytes)');
+      debugPrint(
+        '📤 uploadImageBytes START (size=${bytes.lengthInBytes} bytes)',
+      );
 
       final user = _auth.currentUser;
       if (user == null) {
@@ -111,23 +135,12 @@ class FirebaseStorageService {
         SettableMetadata(contentType: contentType),
       );
 
-      uploadTask.snapshotEvents.listen((snapshot) {
-        final total = snapshot.totalBytes > 0
-            ? snapshot.totalBytes.toDouble()
-            : bytes.lengthInBytes.toDouble();
-        if (total > 0) {
-          final p = (snapshot.bytesTransferred / total).clamp(0.0, 1.0);
-          onProgress?.call(p);
-          final percent = (p * 100).toStringAsFixed(1);
-          debugPrint('📊 uploadImageBytes Fortschritt: $percent%');
-        }
-      });
-
-      final snapshot = await uploadTask;
-      debugPrint('✅ uploadImageBytes Upload abgeschlossen, hole Download-URL...');
+      final snapshot = await _finishUpload(uploadTask, onProgress);
+      debugPrint(
+        '✅ uploadImageBytes Upload abgeschlossen, hole Download-URL...',
+      );
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
-      debugPrint('✅ uploadImageBytes OK → $downloadUrl');
       return downloadUrl;
     } catch (e, stack) {
       debugPrint('❌ FEHLER beim Upload (Bytes): $e');
@@ -137,9 +150,33 @@ class FirebaseStorageService {
   }
 
   static String pathFromUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return '';
+    final bucket = _storage.ref().bucket;
+    final parts = uri.pathSegments;
+    if (uri.scheme == 'gs' && uri.host == bucket) return parts.join('/');
+    if (uri.scheme == 'https' &&
+        uri.host == 'storage.googleapis.com' &&
+        parts.length > 1 &&
+        parts.first == bucket) {
+      return parts.skip(1).join('/');
+    }
+    final emulator =
+        uri.scheme == 'http' &&
+        {'localhost', '127.0.0.1', '10.0.2.2', '::1'}.contains(uri.host);
+    if ((emulator ||
+            (uri.scheme == 'https' &&
+                uri.host == 'firebasestorage.googleapis.com')) &&
+        parts.length >= 5 &&
+        parts[0] == 'v0' &&
+        parts[1] == 'b' &&
+        parts[2] == bucket &&
+        parts[3] == 'o') {
+      return parts.skip(4).join('/');
+    }
     try {
       final ref = _storage.refFromURL(url);
-      return ref.fullPath;
+      return ref.bucket == bucket ? ref.fullPath : '';
     } catch (_) {
       return '';
     }
@@ -149,6 +186,7 @@ class FirebaseStorageService {
   static Future<String?> uploadVideo(
     File videoFile, {
     String? customPath,
+    void Function(double progress)? onProgress,
   }) async {
     try {
       debugPrint('📤 uploadVideo START: ${videoFile.path}');
@@ -180,11 +218,7 @@ class FirebaseStorageService {
 
       final ref = _storage.ref().child(filePath);
       // Content-Type setzen, wichtig für mp4-Abspielbarkeit
-      final String ext = path.extension(videoFile.path).toLowerCase();
-      String contentType = 'video/mp4';
-      if (ext == '.mov') contentType = 'video/quicktime';
-      if (ext == '.m4v') contentType = 'video/x-m4v';
-      debugPrint('📹 Content-Type: $contentType (Extension: $ext)');
+      final contentType = _videoType(filePath);
 
       debugPrint('⏳ Starte Firebase Upload...');
       final uploadTask = ref.putFile(
@@ -192,18 +226,10 @@ class FirebaseStorageService {
         SettableMetadata(contentType: contentType),
       );
 
-      // Progress Monitoring
-      uploadTask.snapshotEvents.listen((snapshot) {
-        final progress = (snapshot.bytesTransferred / snapshot.totalBytes * 100)
-            .toStringAsFixed(1);
-        debugPrint('📊 Upload-Fortschritt: $progress%');
-      });
-
-      final snapshot = await uploadTask;
+      final snapshot = await _finishUpload(uploadTask, onProgress);
       debugPrint('✅ Upload abgeschlossen, hole Download-URL...');
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
-      debugPrint('✅ uploadVideo OK → $downloadUrl');
       return downloadUrl;
     } catch (e, stack) {
       debugPrint('❌ FEHLER beim Upload des Videos: $e');
@@ -241,32 +267,19 @@ class FirebaseStorageService {
       final ref = _storage.ref().child(filePath);
 
       // Content-Type anhand Dateiendung setzen
-      final String ext = path.extension(filePath).toLowerCase();
-      String contentType = 'video/mp4';
-      if (ext == '.mov') contentType = 'video/quicktime';
-      if (ext == '.m4v') contentType = 'video/x-m4v';
+      final contentType = _videoType(filePath);
 
       final uploadTask = ref.putData(
         bytes,
         SettableMetadata(contentType: contentType),
       );
 
-      uploadTask.snapshotEvents.listen((snapshot) {
-        final progress = (snapshot.bytesTransferred / snapshot.totalBytes * 100)
-            .toStringAsFixed(1);
-        debugPrint('📊 uploadVideoBytes Fortschritt: $progress%');
-        if (onProgress != null && snapshot.totalBytes > 0) {
-          onProgress(snapshot.bytesTransferred / snapshot.totalBytes);
-        }
-      });
-
-      final snapshot = await uploadTask;
+      final snapshot = await _finishUpload(uploadTask, onProgress);
       debugPrint(
         '✅ uploadVideoBytes Upload abgeschlossen, hole Download-URL...',
       );
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
-      debugPrint('✅ uploadVideoBytes OK → $downloadUrl');
       return downloadUrl;
     } catch (e, stack) {
       debugPrint('❌ FEHLER beim Upload des Videos (Bytes): $e');
@@ -416,8 +429,8 @@ class FirebaseStorageService {
       if (user == null) throw Exception('Benutzer nicht angemeldet');
 
       final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final filePath = customPath ??
-          'users/${user.uid}/uploads/texts/${timestamp}_text.txt';
+      final filePath =
+          customPath ?? 'users/${user.uid}/uploads/texts/${timestamp}_text.txt';
 
       final ref = _storage.ref().child(filePath);
       final uploadTask = ref.putData(

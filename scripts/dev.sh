@@ -19,6 +19,7 @@ Commands (häufig):
   outdated                 flutter pub outdated --no-transitive
 
 Start/Build:
+  run:web                  Lokales Hauau in Chrome mit automatischem Dart-Reload (Port 53722)
   run:macos                flutter run -d macos
   run:ios                  flutter run -d ios
   build:ios                flutter build ios --release
@@ -48,6 +49,8 @@ case "$cmd" in
     (cd "$ROOT_DIR" && flutter clean && rm -rf build/ || true) ;;
   outdated)
     (cd "$ROOT_DIR" && flutter pub outdated --no-transitive) ;;
+  run:web)
+    exec python3 "$ROOT_DIR/scripts/dev_web.py" ;;
   run:macos)
     (cd "$ROOT_DIR" && flutter run -d macos) ;;
   run:ios)

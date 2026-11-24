@@ -1,7 +1,17 @@
 /// Pinecone Service für RAG-System
 /// Stand: 04.09.2025 - Vektordatenbank für KI-Avatar Training
 
-import { Pinecone } from '@pinecone-database/pinecone';
+import { Errors, Pinecone } from '@pinecone-database/pinecone';
+
+interface ApprovedFactMetadata {
+  type: 'approved_fact';
+  fact_id: string;
+  user_id: string;
+  avatar_id: string;
+  text: string;
+  created_at: number;
+  source: 'fact_review';
+}
 
 export interface DocumentMetadata {
   type: 'image' | 'video' | 'text' | 'audio';
@@ -161,7 +171,7 @@ export class PineconeService {
     indexName: string,
     documentId: string,
     content: string,
-    metadata: DocumentMetadata,
+    metadata: DocumentMetadata | ApprovedFactMetadata,
     namespace?: string
   ): Promise<void> {
     try {
@@ -205,6 +215,14 @@ export class PineconeService {
     } catch (error) {
       console.error('Error storing document in Pinecone:', error);
       throw error;
+    }
+  }
+
+  async deleteFactVector(index: string, namespace: string, id: string): Promise<void> {
+    try {
+      await this.pinecone.index(index).namespace(namespace).deleteOne(id);
+    } catch (error) {
+      if (!(error instanceof Errors.PineconeNotFoundError)) throw error;
     }
   }
 

@@ -26,8 +26,7 @@ class AuthScreen extends StatefulWidget {
   State<AuthScreen> createState() => _AuthScreenState();
 }
 
-class _AuthScreenState extends State<AuthScreen>
-    with TickerProviderStateMixin {
+class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   var _enteredEmail = '';
@@ -70,30 +69,38 @@ class _AuthScreenState extends State<AuthScreen>
       duration: const Duration(milliseconds: 10000),
     );
     // Logo startet IM Content (richtige Breite), fährt hoch in farbige Position
-    _logoSlide = Tween<Offset>(
-      begin: Offset.zero, // startet an Content-Position
-      end: const Offset(0, -0.5), // fährt nach oben
-    ).animate(
-      CurvedAnimation(
-        parent: _logoAnimController,
-        curve: const Interval(0.0, 0.3, curve: Curves.easeInOutCubic),
-      ),
-    );
+    _logoSlide =
+        Tween<Offset>(
+          begin: Offset.zero, // startet an Content-Position
+          end: const Offset(0, -0.5), // fährt nach oben
+        ).animate(
+          CurvedAnimation(
+            parent: _logoAnimController,
+            curve: const Interval(0.0, 0.3, curve: Curves.easeInOutCubic),
+          ),
+        );
     _logoOpacity = TweenSequence<double>([
       TweenSequenceItem(
-        tween: Tween<double>(begin: 0.1, end: 1.0).chain(CurveTween(curve: Curves.easeIn)),
+        tween: Tween<double>(
+          begin: 0.1,
+          end: 1.0,
+        ).chain(CurveTween(curve: Curves.easeIn)),
         weight: 95.0, // 95% der Zeit: fade in und halten
       ),
       TweenSequenceItem(
-        tween: Tween<double>(begin: 1.0, end: 0.0).chain(CurveTween(curve: Curves.easeOut)),
+        tween: Tween<double>(
+          begin: 1.0,
+          end: 0.0,
+        ).chain(CurveTween(curve: Curves.easeOut)),
         weight: 5.0, // 5% der Zeit: fade out (nur letzte 500ms)
       ),
     ]).animate(_logoAnimController);
     _initializeLanguage();
     _initIntroVideoIfNeeded();
     // Schließt jedes offene Auth-Dialog-Fenster sofort, sobald ein User eingeloggt ist
-    _authSubscription =
-        FirebaseAuth.instance.authStateChanges().listen((User? user) {
+    _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
+      User? user,
+    ) {
       if (!mounted) return;
       if (user != null) {
         // Alle offenen Dialoge schließen und Auth-UI blockieren
@@ -182,7 +189,10 @@ class _AuthScreenState extends State<AuthScreen>
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(20),
             ),
-            insetPadding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 32,
+              vertical: 24,
+            ),
             child: Padding(
               padding: const EdgeInsets.all(20),
               child: Column(
@@ -191,10 +201,7 @@ class _AuthScreenState extends State<AuthScreen>
                 children: [
                   const Text(
                     'Besser als im Browser',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                    ),
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 8),
                   const Text(
@@ -250,23 +257,56 @@ class _AuthScreenState extends State<AuthScreen>
         defaultTargetPlatform == TargetPlatform.linux;
   }
 
+  bool get _isMobileWeb => kIsWeb && !_isDesktopWeb;
+
+  void _scheduleIntroContentFade() {
+    // Content-Fade von 2s bis 10s (linear)
+    Future.delayed(const Duration(seconds: 2), () {
+      if (!mounted || _showContent) return;
+      debugPrint('[INTRO] 2s vorbei → Content-Fade starten');
+      setState(() {
+        _showContent = true;
+      });
+      _contentFadeController.forward(from: 0.0);
+    });
+  }
+
   Future<void> _initIntroVideoIfNeeded() async {
-    if (!_isDesktopWeb) {
-      debugPrint('[INTRO] Nicht Desktop-Web, kein Intro');
+    // Intro-Video nur im Web (Mobile + Desktop). Native bleibt wie bisher ohne Intro-Video.
+    if (!kIsWeb) {
+      // Wichtig: Buttons/Content dürfen nicht "für immer" hidden bleiben.
+      if (mounted) {
+        setState(() {
+          _showIntro = false;
+          _showContent = true;
+        });
+      }
       return;
     }
+
     _showIntro = true;
-    debugPrint('[INTRO] Start: Desktop-Web, _showIntro=true');
+    debugPrint(
+      '[INTRO] Start: Web(${_isMobileWeb ? "mobile" : "desktop"}), _showIntro=true',
+    );
+    _scheduleIntroContentFade();
+
+    // Logo-Animation unabhängig vom Video starten (damit Mobile bei Autoplay-Block trotzdem "gleich" wirkt)
+    _logoAnimController.forward(from: 0.0);
     try {
       debugPrint('[INTRO] Lade Video: assets/universalVideo/kling_hauau1.mp4');
       final controller = VideoPlayerController.asset(
         'assets/universalVideo/kling_hauau1.mp4',
-        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false, allowBackgroundPlayback: false),
+        videoPlayerOptions: VideoPlayerOptions(
+          mixWithOthers: false,
+          allowBackgroundPlayback: false,
+        ),
       );
       _introVideoController = controller;
       debugPrint('[INTRO] Controller erstellt, initialisiere...');
       await controller.initialize();
-      debugPrint('[INTRO] Video initialized: ${controller.value.isInitialized}, Dauer: ${controller.value.duration.inSeconds}s, Size: ${controller.value.size}');
+      debugPrint(
+        '[INTRO] Video initialized: ${controller.value.isInitialized}, Dauer: ${controller.value.duration.inSeconds}s, Size: ${controller.value.size}',
+      );
       await controller.setLooping(true);
       // Lautstärke initial muted für Autoplay-Compliance
       await controller.setVolume(0.0);
@@ -285,29 +325,31 @@ class _AuthScreenState extends State<AuthScreen>
           controller.play();
         }
       });
-      // Content-Fade von 2s bis 10s (linear)
-      Future.delayed(const Duration(seconds: 2), () {
-        if (!mounted || _showContent) return;
-        debugPrint('[INTRO] 2s vorbei → Content-Fade starten');
-              setState(() {
-                _showContent = true;
-              });
-        _contentFadeController.forward(from: 0.0);
-      });
-      // Play starten
-      await controller.play();
-      debugPrint('[INTRO] play() aufgerufen, isPlaying=${controller.value.isPlaying}');
-      // Fallback: wenn nach 500ms immer noch nicht playing, nochmal triggern
-      await Future.delayed(const Duration(milliseconds: 500));
-      if (!controller.value.isPlaying) {
-        debugPrint('[INTRO] FALLBACK: Video spielt nicht, triggere erneut...');
-        await controller.seekTo(Duration.zero);
+      // Play starten (iOS/Safari kann Autoplay blocken → dann als "Screenshot" stehen lassen)
+      try {
         await controller.play();
+        debugPrint(
+          '[INTRO] play() aufgerufen, isPlaying=${controller.value.isPlaying}',
+        );
+        // Fallback: wenn nach 500ms immer noch nicht playing, nochmal triggern
+        await Future.delayed(const Duration(milliseconds: 500));
+        if (!controller.value.isPlaying) {
+          debugPrint(
+            '[INTRO] Autoplay vermutlich blockiert → lasse Video als Standbild (seekTo(0), pause)',
+          );
+          await controller.seekTo(Duration.zero);
+          await controller.pause();
+        }
+      } catch (e) {
+        debugPrint(
+          '[INTRO] play() fehlgeschlagen (Autoplay block?) → Standbild-Fallback: $e',
+        );
+        try {
+          await controller.seekTo(Duration.zero);
+          await controller.pause();
+        } catch (_) {}
       }
-      debugPrint('[INTRO] Nach Fallback: isPlaying=${controller.value.isPlaying}');
-      // Logo-Animation starten
-      _logoAnimController.forward(from: 0.0);
-      debugPrint('[INTRO] Logo-Animation gestartet');
+
       if (mounted) {
         setState(() {});
       }
@@ -315,7 +357,10 @@ class _AuthScreenState extends State<AuthScreen>
       debugPrint('[INTRO] FEHLER beim Video-Load: $e\n$stack');
       if (mounted) {
         setState(() {
+          // Video kaputt → dennoch Content anzeigen (Buttons etc.)
+          _introVideoController = null;
           _showIntro = false;
+          _showContent = true;
         });
       }
     }
@@ -380,7 +425,7 @@ class _AuthScreenState extends State<AuthScreen>
     if (FirebaseAuth.instance.currentUser != null || _isAuthenticating) {
       return;
     }
-    
+
     final gradients = Theme.of(context).extension<AppGradients>()!;
     final loc = Provider.of<LocalizationService>(context, listen: false);
     final formKey = GlobalKey<FormState>();
@@ -558,7 +603,9 @@ class _AuthScreenState extends State<AuthScreen>
                                                   if (currentIsLogin) {
                                                     _submitLogin(dialogContext);
                                                   } else {
-                                                    _submitRegistration(dialogContext);
+                                                    _submitRegistration(
+                                                      dialogContext,
+                                                    );
                                                   }
                                                 }
                                               }
@@ -699,7 +746,9 @@ class _AuthScreenState extends State<AuthScreen>
                                           ),
                                           onPressed: _isLoading
                                               ? null
-                                              : () => _handleGoogleSignIn(dialogContext),
+                                              : () => _handleGoogleSignIn(
+                                                  dialogContext,
+                                                ),
                                           style: ElevatedButton.styleFrom(
                                             backgroundColor: Colors.transparent,
                                             shadowColor: Colors.transparent,
@@ -954,9 +1003,7 @@ class _AuthScreenState extends State<AuthScreen>
       if (kIsWeb) {
         // Web: immer Popup nutzen, Redirect macht auf iOS/Safari Probleme
         final provider = GoogleAuthProvider()
-          ..setCustomParameters({
-            'prompt': 'select_account',
-          });
+          ..setCustomParameters({'prompt': 'select_account'});
         final result = await FirebaseAuth.instance.signInWithPopup(provider);
         if (result.user != null) {
           await _authService.createUserProfile(result.user!);
@@ -1069,294 +1116,337 @@ class _AuthScreenState extends State<AuthScreen>
     }
 
     final mainContent = Column(
-          children: [
-            // Top Navigation - Sprache + Login/Register
-            if (_showContent)
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 12,
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    // Landesflagge (aktuelle Sprache) - größerer Touch-Bereich
-                    InkWell(
-                      onTap: () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (context) => const LanguageScreen(),
-                          ),
-                        );
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.all(8.0),
-                        child: Text(
-                          currentFlag,
-                          style: const TextStyle(fontSize: 28),
+      children: [
+        // Top Navigation - Sprache + Login/Register
+        if (_showContent)
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  // Landesflagge (aktuelle Sprache) - größerer Touch-Bereich
+                  InkWell(
+                    onTap: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (context) => const LanguageScreen(),
                         ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    // Textlinks für Login/Register - größere Touch-Bereiche
-                    TextButton(
-                      onPressed: _isAuthenticating ? null : () => _showAuthDialog(isLogin: true),
-                      style: TextButton.styleFrom(
-                        overlayColor: Colors.transparent,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        minimumSize: const Size(80, 44),
-                      ),
+                      );
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(8.0),
                       child: Text(
-                        loc.t('auth.login'),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 16,
-                        ),
+                        currentFlag,
+                        style: const TextStyle(fontSize: 28),
                       ),
                     ),
-                    const Text(
-                      '/',
-                      style: TextStyle(color: Color(0xFF444444), fontSize: 16),
-                    ),
-                    TextButton(
-                      onPressed: _isAuthenticating ? null : () => _showAuthDialog(isLogin: false),
-                      style: TextButton.styleFrom(
-                        overlayColor: Colors.transparent,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        minimumSize: const Size(100, 44),
+                  ),
+                  const SizedBox(width: 12),
+                  // Textlinks für Login/Register - größere Touch-Bereiche
+                  TextButton(
+                    onPressed: _isAuthenticating
+                        ? null
+                        : () => _showAuthDialog(isLogin: true),
+                    style: TextButton.styleFrom(
+                      overlayColor: Colors.transparent,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
                       ),
-                      child: Text(
-                        loc.t('auth.register'),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 16,
-                        ),
+                      minimumSize: const Size(80, 44),
+                    ),
+                    child: Text(
+                      loc.t('auth.login'),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 16,
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  const Text(
+                    '/',
+                    style: TextStyle(color: Color(0xFF444444), fontSize: 16),
+                  ),
+                  TextButton(
+                    onPressed: _isAuthenticating
+                        ? null
+                        : () => _showAuthDialog(isLogin: false),
+                    style: TextButton.styleFrom(
+                      overlayColor: Colors.transparent,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      minimumSize: const Size(100, 44),
+                    ),
+                    child: Text(
+                      loc.t('auth.register'),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 16,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-            // Main Content - scrollable
-            Expanded(
-              child: Center(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(horizontal: 24.0),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.start,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      const SizedBox(height: 20),
-                      // Logo - 70vw Breite (entweder weißes animiertes oder farbiges statisches)
-                      Center(
-                        child: _showIntro && !_showContent
-                            ? SlideTransition(
-                                position: _logoSlide,
-                                child: FadeTransition(
-                                  opacity: _logoOpacity,
-                        child: Image.asset(
-                                    'assets/logo/logo_hauau.png',
-                                    width: MediaQuery.of(context).size.width * 0.7,
-                                    fit: BoxFit.contain,
-                                    color: Colors.white,
-                                    colorBlendMode: BlendMode.srcIn,
-                                  ),
-                                ),
-                              )
-                            : Image.asset(
-                          'assets/logo/logo_hauau.png',
-                          width: MediaQuery.of(context).size.width * 0.7,
-                          fit: BoxFit.contain,
+          ),
+        // Main Content - scrollable
+        Expanded(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24.0),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  const SizedBox(height: 20),
+                  // Logo - 70vw Breite (entweder weißes animiertes oder farbiges statisches)
+                  Center(
+                    child: _showIntro && !_showContent
+                        ? SlideTransition(
+                            position: _logoSlide,
+                            child: FadeTransition(
+                              opacity: _logoOpacity,
+                              child: Image.asset(
+                                'assets/logo/logo_hauau.png',
+                                width: MediaQuery.of(context).size.width * 0.7,
+                                fit: BoxFit.contain,
+                                color: Colors.white,
+                                colorBlendMode: BlendMode.srcIn,
+                              ),
+                            ),
+                          )
+                        : Image.asset(
+                            'assets/logo/logo_hauau.png',
+                            width: MediaQuery.of(context).size.width * 0.7,
+                            fit: BoxFit.contain,
+                          ),
+                  ),
+                  const SizedBox(height: 32),
+
+                  // Claim 1 - Hauptslogan (70vw, auto-resize)
+                  Center(
+                    child: SizedBox(
+                      width: MediaQuery.of(context).size.width * 0.7,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: const Text(
+                          'DEIN AVATAR IN 2 MINUTEN LIVE',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w300,
+                            fontSize: 24,
+                            height: 1,
+                            fontFamily: 'Roboto',
+                            letterSpacing: 0.5,
+                          ),
                         ),
                       ),
-                      const SizedBox(height: 32),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
 
-                      // Claim 1 - Hauptslogan (70vw, auto-resize)
-                      Center(
-                        child: SizedBox(
-                          width: MediaQuery.of(context).size.width * 0.7,
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
+                  // Sub-Text unter Claim 1
+                  Center(
+                    child: SizedBox(
+                      width: MediaQuery.of(context).size.width * 0.7,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: const Text(
+                          'Uploade Dein Foto und Deine Stimmprobe und los geht\'s',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: Color(0xFFBBBBBB),
+                            fontWeight: FontWeight.w300,
+                            fontSize: 18,
+                            height: 1,
+                            fontFamily: 'Roboto',
+                            letterSpacing: 0.3,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 32),
+
+                  // Claim 2 - Beschreibung (responsive fontSize, center)
+                  Center(
+                    child: SizedBox(
+                      width: MediaQuery.of(context).size.width * 0.7,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final double responsiveFontSize =
+                              constraints.maxWidth > 300 ? 15 : 13;
+                          return Text(
+                            'Im privaten 1:1 Chat antwortet Dein Avatar 24/7 weltweit mit Deiner Stimme. Sieht aus wie du und klingt und antwortet wie du.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: const Color(0xFFBBBBBB),
+                              fontSize: responsiveFontSize,
+                              fontWeight: FontWeight.w300,
+                              height: 1.4,
+                              fontFamily: 'Roboto',
+                              letterSpacing: 0.2,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 32),
+
+                  // Claim 3 - Use Cases
+                  Center(
+                    child: SizedBox(
+                      width: MediaQuery.of(context).size.width * 0.7,
+                      child: Column(
+                        children: [
+                          ShaderMask(
+                            shaderCallback: (bounds) =>
+                                gradients.magentaBlue.createShader(bounds),
                             child: const Text(
-                              'DEIN AVATAR IN 2 MINUTEN LIVE',
+                              'Wer erreicht wen?',
                               textAlign: TextAlign.center,
                               style: TextStyle(
                                 color: Colors.white,
-                                fontWeight: FontWeight.w300,
-                                fontSize: 24,
-                                height: 1,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
                                 fontFamily: 'Roboto',
-                                letterSpacing: 0.5,
                               ),
                             ),
                           ),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-
-                      // Sub-Text unter Claim 1
-                      Center(
-                        child: SizedBox(
-                          width: MediaQuery.of(context).size.width * 0.7,
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: const Text(
-                              'Uploade Dein Foto und Deine Stimmprobe und los geht\'s',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Color(0xFFBBBBBB),
-                                fontWeight: FontWeight.w300,
-                                fontSize: 18,
-                                height: 1,
-                                fontFamily: 'Roboto',
-                                letterSpacing: 0.3,
-                              ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            'Artists → Fans, Marketer → Kunden, Coaches → Schüler',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w400,
+                              height: 1.5,
+                              fontFamily: 'Roboto',
                             ),
                           ),
-                        ),
-                      ),
-                      const SizedBox(height: 32),
-
-                      // Claim 2 - Beschreibung (responsive fontSize, center)
-                      Center(
-                        child: SizedBox(
-                          width: MediaQuery.of(context).size.width * 0.7,
-                          child: LayoutBuilder(
-                            builder: (context, constraints) {
-                              final double responsiveFontSize =
-                                  constraints.maxWidth > 300 ? 15 : 13;
-                              return Text(
-                                'Im privaten 1:1 Chat antwortet Dein Avatar 24/7 weltweit mit Deiner Stimme. Sieht aus wie du und klingt und antwortet wie du.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: const Color(0xFFBBBBBB),
-                                  fontSize: responsiveFontSize,
-                                  fontWeight: FontWeight.w300,
-                                  height: 1.4,
-                                  fontFamily: 'Roboto',
-                                  letterSpacing: 0.2,
-                                ),
-                              );
-                            },
+                          const SizedBox(height: 12),
+                          const Text(
+                            'Sei erreichbar und antworte, wenn Du grad kein Zeit hast.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w400,
+                              height: 1.5,
+                              fontFamily: 'Roboto',
+                            ),
                           ),
-                        ),
-                      ),
-                      const SizedBox(height: 32),
-
-                      // Claim 3 - Use Cases
-                      Center(
-                        child: SizedBox(
-                          width: MediaQuery.of(context).size.width * 0.7,
-                          child: Column(
-                            children: [
-                              ShaderMask(
-                                shaderCallback: (bounds) =>
-                                    gradients.magentaBlue.createShader(bounds),
-                                child: const Text(
-                                  'Wer erreicht wen?',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w700,
-                                    fontFamily: 'Roboto',
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              const Text(
-                                'Artists → Fans, Marketer → Kunden, Coaches → Schüler',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w400,
-                                  height: 1.5,
-                                  fontFamily: 'Roboto',
-                                ),
-                              ),
-                              const SizedBox(height: 12),
-                              const Text(
-                                'Sei erreichbar und antworte, wenn Du grad kein Zeit hast.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w400,
-                                  height: 1.5,
-                                  fontFamily: 'Roboto',
-                                ),
-                              ),
-                              const SizedBox(height: 16),
-                              const Text(
-                                'Menschen bleiben unvergessen - lege z.B. einen Avatar für geliebte Menschen an, die nicht mehr da sind und halte sie und ihre Geschichten am Leben.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w300,
-                                  height: 1.6,
-                                  fontFamily: 'Roboto',
-                                  fontStyle: FontStyle.italic,
-                                ),
-                              ),
-                            ],
+                          const SizedBox(height: 16),
+                          const Text(
+                            'Menschen bleiben unvergessen - lege z.B. einen Avatar für geliebte Menschen an, die nicht mehr da sind und halte sie und ihre Geschichten am Leben.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w300,
+                              height: 1.6,
+                              fontFamily: 'Roboto',
+                              fontStyle: FontStyle.italic,
+                            ),
                           ),
-                        ),
+                        ],
                       ),
-                      const SizedBox(height: 60),
-                    ],
+                    ),
+                  ),
+                  const SizedBox(height: 60),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+
+    if (!_isDesktopWeb) {
+      // Mobile/Native: mindestens Content sichtbar machen (ansonsten fehlen Sprache/Login/Register).
+      if (!_showContent) {
+        // kein setState im build; wir nutzen addPostFrameCallback
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _showContent) return;
+          setState(() {
+            _showContent = true;
+          });
+          _contentFadeController.forward(from: 0.0);
+        });
+      }
+
+      // Mobile-Web soll das gleiche Rendering wie Desktop bekommen (Video oder Standbild-Fallback).
+      if (!kIsWeb) {
+        return Scaffold(
+          backgroundColor: const Color(0xFF000000),
+          body: Stack(
+            fit: StackFit.expand,
+            children: [
+              // Mobile Native: Poster als Fallback-Hintergrund (Landscape zentriert + cover)
+              Positioned.fill(
+                child: Image.asset(
+                  'assets/universalVideo/kling_hauau1.png',
+                  fit: BoxFit.cover,
+                  alignment: Alignment.center,
+                ),
+              ),
+              // Optional leichtes Abdunkeln für Lesbarkeit
+              const Positioned.fill(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0xAA000000), Color(0xCC111111)],
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
-        );
-
-    if (!_isDesktopWeb) {
-      return Scaffold(
-        backgroundColor: const Color(0xFF000000),
-        body: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Color(0xFF000000), Color(0xFF111111)],
-            ),
+              mainContent,
+            ],
           ),
-          child: mainContent,
-        ),
-      );
+        );
+      }
     }
 
-    // Desktop-Web: Intro-Video im Hintergrund, Content blendet weich darüber ein
-    debugPrint('[INTRO] build() Desktop: _showIntro=$_showIntro, _showContent=$_showContent, videoController=${_introVideoController != null ? "exists" : "null"}, videoInit=${_introVideoController?.value.isInitialized}');
+    // Web (Desktop + Mobile): Intro-Video/Standbild im Hintergrund, Content blendet weich darüber ein
+    debugPrint(
+      '[INTRO] build() Web: _showIntro=$_showIntro, _showContent=$_showContent, videoController=${_introVideoController != null ? "exists" : "null"}, videoInit=${_introVideoController?.value.isInitialized}',
+    );
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // Intro-Video (immer sichtbar während Intro, auch nach Ende)
+          // Intro-Hintergrund: Video (wenn verfügbar) sonst schwarzer Gradient
           if (_showIntro &&
               _introVideoController != null &&
               _introVideoController!.value.isInitialized)
             Positioned.fill(
               child: FittedBox(
-                fit: BoxFit.cover,
+                fit: BoxFit.cover, // landscape → zentriert, cropped
+                alignment: Alignment.center,
                 child: SizedBox(
                   width: _introVideoController!.value.size.width,
                   height: _introVideoController!.value.size.height,
                   child: VideoPlayer(_introVideoController!),
                 ),
+              ),
+            )
+          else
+            Positioned.fill(
+              child: Image.asset(
+                'assets/universalVideo/kling_hauau1.png',
+                fit: BoxFit.cover,
+                alignment: Alignment.center,
               ),
             ),
           // Schwarzer Overlay-Hintergrund für Content (über Video, unter Text) – linear einblenden
@@ -1367,24 +1457,36 @@ class _AuthScreenState extends State<AuthScreen>
                 builder: (context, _) {
                   return Opacity(
                     opacity: 0.3 * _contentOpacity.value,
-                    child: Container(
-                      color: Colors.black,
-                      ),
+                    child: Container(color: Colors.black),
                   );
                 },
               ),
             ),
-          // Lautsprecher-Icon rechts unten während Intro
+          // Inhalt wird von 2s bis 10s linear eingeblendet
+          if (_showContent)
+            FadeTransition(opacity: _contentOpacity, child: mainContent),
+          // Lautsprecher-Icon rechts unten während Intro (muss ÜBER mainContent liegen, sonst nicht klickbar)
           if (_showIntro)
             Positioned(
               right: 24,
               bottom: 24,
               child: GestureDetector(
-                onTap: () {
+                behavior: HitTestBehavior.opaque,
+                onTap: () async {
                   setState(() {
                     _introMuted = !_introMuted;
                   });
-                  _introVideoController?.setVolume(_introMuted ? 0.0 : 1.0);
+                  try {
+                    // iOS/Safari: Audio/Playback oft erst nach User-Interaktion erlaubt
+                    if (!_introMuted) {
+                      await _introVideoController?.play();
+                    }
+                    await _introVideoController?.setVolume(
+                      _introMuted ? 0.0 : 1.0,
+                    );
+                  } catch (_) {
+                    // ignorieren (Autoplay/Audio kann trotzdem geblockt sein)
+                  }
                 },
                 child: Container(
                   padding: const EdgeInsets.all(12),
@@ -1402,12 +1504,6 @@ class _AuthScreenState extends State<AuthScreen>
                 ),
               ),
             ),
-          // Inhalt wird von 2s bis 10s linear eingeblendet
-          if (_showContent)
-            FadeTransition(
-              opacity: _contentOpacity,
-            child: mainContent,
-          ),
         ],
       ),
     );
@@ -1536,5 +1632,4 @@ class _AuthScreenState extends State<AuthScreen>
       ),
     );
   }
-
 }

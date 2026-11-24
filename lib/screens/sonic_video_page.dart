@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
+import '../services/env_service.dart';
 
 class SonicVideoPage extends StatefulWidget {
   final File imageFile;
@@ -21,13 +22,6 @@ class SonicVideoPage extends StatefulWidget {
 class _SonicVideoPageState extends State<SonicVideoPage> {
   VideoPlayerController? _controller;
   bool _loading = false;
-  String backendUrl =
-      const String.fromEnvironment(
-        'MEMORY_API_BASE_URL',
-        defaultValue: '',
-      ).isNotEmpty
-      ? "${const String.fromEnvironment('MEMORY_API_BASE_URL')}/generate"
-      : "";
 
   Future<void> _uploadAndGenerate() async {
     setState(() {
@@ -35,7 +29,11 @@ class _SonicVideoPageState extends State<SonicVideoPage> {
     });
 
     try {
-      var request = http.MultipartRequest("POST", Uri.parse(backendUrl));
+      final base = EnvService.configuredBase([
+        const String.fromEnvironment('MEMORY_API_BASE_URL'),
+      ]);
+      if (base.isEmpty) throw StateError('Sonic backend unavailable');
+      var request = http.MultipartRequest("POST", Uri.parse('$base/generate'));
       request.files.add(
         await http.MultipartFile.fromPath("image", widget.imageFile.path),
       );

@@ -4,7 +4,6 @@ import 'package:just_audio/just_audio.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -14,7 +13,7 @@ import '../services/env_service.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:record/record.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:http_parser/http_parser.dart';
+import '../services/stt_service.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
 import '../services/livekit_service.dart';
@@ -42,7 +41,6 @@ import 'hero_chat_screen.dart';
 import '../services/audio_cover_service.dart';
 import '../widgets/purchase_success_dialog.dart';
 import '../helpers/web_audio_recorder.dart';
-import '../services/stt_service.dart';
 
 // GLOBAL: Legacy MuseTalk Guard entfernt – MuseTalk wurde ausgebaut
 final Map<String, DateTime> _globalActiveMuseTalkRooms = {};
@@ -183,7 +181,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   int _voiceCloneTotalChars = 0;
 
   // Web STT (Speech-to-Text) Tracking
-  DateTime? _webSttStartTime;
   final int _totalSttSeconds = 0; // kumulierte Sprechzeit in Sekunden
 
   Future<void> _loadUserCredits() async {
@@ -2778,7 +2775,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           _showSystemSnack('Mikrofon-Start fehlgeschlagen');
           return;
         }
-        _webSttStartTime = DateTime.now();
         if (mounted) setState(() => _isRecording = true);
         debugPrint('🎤 Web STT Recording gestartet');
       } catch (e) {
@@ -2887,6 +2883,13 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
   Future<void> _stopRecording() async {
     try {
+      if (kIsWeb) {
+        final bytes = await WebAudioRecorder.stop();
+        if (!mounted) return;
+        setState(() => _isRecording = false);
+        if (bytes != null) await _sendTranscription(await SttService.transcribeWebBlob(bytes));
+        return;
+      }
       _ampSub?.cancel();
       final path = await _recorder.stop();
       setState(() => _isRecording = false);
@@ -2916,19 +2919,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           'Hinweis: Aufnahme evtl. leise – wird trotzdem gesendet',
         );
       }
-      final txt = await _transcribeWithWhisper(f);
-      if (txt != null && txt.trim().isNotEmpty) {
-        // Text automatisch senden (LiveKit + ElevenLabs/Whisper Flow)
-        _messageController.text = txt.trim();
-        _showSystemSnack('Spracheingabe erkannt: "${txt.trim()}"');
-        
-        // Automatisch senden nach Transkription
-        await Future.delayed(const Duration(milliseconds: 300));
-        if (mounted) {
-          _sendMessage();
-          _messageController.clear();
-        }
-      }
+      await _sendTranscription(await _transcribeWithWhisper(f));
       _segmentStartAt = null;
       _silenceMs = 0;
     } catch (e) {
@@ -2936,37 +2927,20 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     }
   }
 
+  Future<void> _sendTranscription(String? text) async {
+    if (!mounted || text == null || text.trim().isEmpty) return;
+    _messageController.text = text.trim();
+    _showSystemSnack('Spracheingabe erkannt: "${text.trim()}"');
+    await Future.delayed(const Duration(milliseconds: 300));
+    if (!mounted) return;
+    _sendMessage();
+    _messageController.clear();
+  }
+
   Future<String?> _transcribeWithWhisper(File audioFile) async {
+    _sttBusy = true;
     try {
-      final key = dotenv.env['OPENAI_API_KEY']?.trim();
-      if (key == null || key.isEmpty) {
-        _showSystemSnack('OPENAI_API_KEY fehlt (.env)');
-        return null;
-      }
-      _sttBusy = true;
-      final uri = Uri.parse('https://api.openai.com/v1/audio/transcriptions');
-      final req = http.MultipartRequest('POST', uri)
-        ..headers['Authorization'] = 'Bearer $key'
-        ..fields['model'] = 'whisper-1'
-        ..files.add(
-          await http.MultipartFile.fromPath(
-            'file',
-            audioFile.path,
-            contentType: MediaType('audio', 'wav'),
-          ),
-        );
-      final resp = await req.send().timeout(const Duration(seconds: 30));
-      final body = await resp.stream.bytesToString();
-      if (resp.statusCode >= 200 && resp.statusCode < 300) {
-        final data = jsonDecode(body) as Map<String, dynamic>;
-        return (data['text'] as String?)?.trim();
-      } else {
-        _showSystemSnack('Whisper-Fehler: ${resp.statusCode}');
-        return null;
-      }
-    } catch (e) {
-      _showSystemSnack('STT Fehler: $e');
-      return null;
+      return await SttService.transcribeFile(audioFile);
     } finally {
       _sttBusy = false;
     }

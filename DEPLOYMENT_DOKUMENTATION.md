@@ -354,7 +354,7 @@ if (ffmpegPath) {
 cd functions
 npm install
 npm run build
-firebase deploy --only functions
+firebase deploy --only functions --project hauau-prod
 ```
 
 **Deployed Function URL (Prod Hauau):**
@@ -636,11 +636,11 @@ modal deploy modal_dynamics.py
 # 2. Firebase Functions Deploy
 cd functions
 npm run build
-firebase deploy --only functions
+firebase deploy --only functions --project hauau-prod
 
 # 3. Flutter App Build
-flutter build apk --release  # Android
-flutter build ios --release  # iOS
+flutter build apk --release -t lib/main_prod.dart  # Android
+flutter build ios --release -t lib/main_prod.dart  # iOS
 ```
 
 ---

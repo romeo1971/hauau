@@ -2,6 +2,7 @@
 /// Stand: 04.09.2025 - Retrieval-Augmented Generation mit Pinecone
 
 import { PineconeService, DocumentMetadata } from './pinecone_service';
+import { activeProjectId } from './config';
 
 export interface RAGRequest {
   userId: string;
@@ -273,11 +274,12 @@ ${context}`;
     try {
       const { SecretManagerServiceClient } = await import('@google-cloud/secret-manager');
       const client = new SecretManagerServiceClient();
+      const project = activeProjectId();
       const [keyV] = await client.accessSecretVersion({
-        name: `projects/sunriza26/secrets/GOOGLE_CSE_API_KEY/versions/latest`,
+        name: `projects/${project}/secrets/GOOGLE_CSE_API_KEY/versions/latest`,
       });
       const [cxV] = await client.accessSecretVersion({
-        name: `projects/sunriza26/secrets/GOOGLE_CSE_CX/versions/latest`,
+        name: `projects/${project}/secrets/GOOGLE_CSE_CX/versions/latest`,
       });
       const apiKey = keyV.payload?.data?.toString();
       const cx = cxV.payload?.data?.toString();

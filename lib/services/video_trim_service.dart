@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'dart:math' as math;
+import '../widgets/media/media_progress_dialog.dart';
+import '../models/profile_media.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -13,6 +16,7 @@ class VideoTrimService {
   static String _firebaseFunctionUrl() {
     return '${EnvService.cloudFunctionsBaseUrl()}/trimVideo';
   }
+
   // Globaler Fortschritt für Trim+Upload (0–100), für alle Plattformen
   static final ValueNotifier<int> trimProgress = ValueNotifier<int>(0);
 
@@ -23,12 +27,14 @@ class VideoTrimService {
     required String videoUrl,
     required String avatarId,
     double? maxDuration,
+    Future<bool> Function()? beforeTrim,
+    Future<void> Function(String url)? persistResult,
   }) async {
     // Verwende lokalen Messenger statt BuildContext nach async Gaps
     final messenger = ScaffoldMessenger.maybeOf(context);
 
     // Bereits getrimmte Videos (Dateiname enthält _trim) nur einmal erlauben
-    if (videoUrl.contains('_trim')) {
+    if (ProfileMedia.isTrimmedVideo(videoUrl)) {
       messenger?.showSnackBar(
         const SnackBar(
           content: Text(
@@ -42,9 +48,13 @@ class VideoTrimService {
     double videoDuration = 0;
     try {
       final controller = VideoPlayerController.networkUrl(Uri.parse(videoUrl));
-      await controller.initialize();
-      videoDuration = controller.value.duration.inSeconds.toDouble();
-      controller.dispose();
+      try {
+        await controller.initialize().timeout(const Duration(seconds: 15));
+        videoDuration = controller.value.duration.inMilliseconds / 1000;
+        if (videoDuration <= 0) throw const FormatException('Video');
+      } finally {
+        await controller.dispose();
+      }
     } catch (e) {
       messenger?.showSnackBar(
         SnackBar(
@@ -71,6 +81,8 @@ class VideoTrimService {
     final start = result['start']!;
     final end = result['end']!;
 
+    if (beforeTrim != null && !await beforeTrim()) return null;
+    if (!context.mounted) return null;
     // 3. Trimme Video
     return await trimVideo(
       context: context,
@@ -78,6 +90,7 @@ class VideoTrimService {
       avatarId: avatarId,
       start: start,
       end: end,
+      persistResult: persistResult,
     );
   }
 
@@ -88,19 +101,19 @@ class VideoTrimService {
     required String avatarId,
     required double start,
     required double end,
+    Future<void> Function(String url)? persistResult,
   }) async {
     String? newVideoUrl;
     // BuildContext nicht über async Gaps verwenden → vorab Handles sichern
-    final navigator = Navigator.of(context);
+
     final messenger = ScaffoldMessenger.maybeOf(context);
 
     try {
       // Progress zurücksetzen und Loading Dialog anzeigen
       trimProgress.value = 0;
-      showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => AlertDialog(
+      return await withMediaDialog<String?>(
+        context,
+        (ctx) => AlertDialog(
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -125,8 +138,10 @@ class VideoTrimService {
                       const SizedBox(height: 8),
                       Text(
                         '$safe %',
-                        style:
-                            const TextStyle(fontSize: 11, color: Colors.grey),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.grey,
+                        ),
                       ),
                     ],
                   );
@@ -135,159 +150,143 @@ class VideoTrimService {
             ],
           ),
         ),
-      );
+        () async {
+          // Firebase Function aufrufen
+          final trimResponse = await http
+              .post(
+                Uri.parse(_firebaseFunctionUrl()),
+                headers: {'Content-Type': 'application/json'},
+                body: jsonEncode({
+                  'video_url': videoUrl,
+                  'start_time': start,
+                  'end_time': end,
+                }),
+              )
+              .timeout(const Duration(seconds: 240));
 
-      // Firebase Function aufrufen
-      final trimResponse = await http
-          .post(
-            Uri.parse(_firebaseFunctionUrl()),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'video_url': videoUrl,
-              'start_time': start,
-              'end_time': end,
-            }),
-          )
-          .timeout(const Duration(seconds: 240));
+          if (trimResponse.statusCode != 200) {
+            String errorMessage = 'Backend-Fehler';
+            try {
+              final errorData = jsonDecode(trimResponse.body);
+              errorMessage = errorData['detail'] ?? 'Backend-Fehler';
+            } catch (e) {
+              errorMessage = 'Backend-Fehler: ${trimResponse.statusCode}';
+            }
+            throw Exception(errorMessage);
+          }
 
-      if (trimResponse.statusCode != 200) {
-        String errorMessage = 'Backend-Fehler';
-        try {
-          final errorData = jsonDecode(trimResponse.body);
-          errorMessage = errorData['detail'] ?? 'Backend-Fehler';
-        } catch (e) {
-          errorMessage = 'Backend-Fehler: ${trimResponse.statusCode}';
-        }
-        throw Exception(errorMessage);
-      }
+          debugPrint('✅ Video getrimmt, speichere...');
 
-      debugPrint('✅ Video getrimmt, speichere...');
+          // Getrimmtes Video direkt aus Bytes zu Firebase hochladen (plattformunabhängig, auch Web)
+          final trimmedBytes = trimResponse.bodyBytes;
+          debugPrint(
+            '💾 Getrimmtes Video-Bytes erhalten: ${trimmedBytes.lengthInBytes} bytes',
+          );
 
-      // Getrimmtes Video direkt aus Bytes zu Firebase hochladen (plattformunabhängig, auch Web)
-      final trimmedBytes = trimResponse.bodyBytes;
-      debugPrint(
-        '💾 Getrimmtes Video-Bytes erhalten: ${trimmedBytes.lengthInBytes} bytes',
-      );
+          final timestamp = DateTime.now().millisecondsSinceEpoch;
+          final storagePath =
+              'avatars/$avatarId/videos/${timestamp}_trimmed.mp4';
 
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final storagePath = 'avatars/$avatarId/videos/${timestamp}_trimmed.mp4';
+          // Upload-Fortschritt an globalen Trim-Dialog melden
+          newVideoUrl = await FirebaseStorageService.uploadVideoBytes(
+            trimmedBytes,
+            fileName: 'trimmed_$timestamp.mp4',
+            customPath: storagePath,
+            onProgress: (p) {
+              VideoTrimService.trimProgress.value = (p * 100)
+                  .clamp(0, 100)
+                  .round();
+            },
+          );
 
-      // Upload-Fortschritt an globalen Trim-Dialog melden
-      newVideoUrl = await FirebaseStorageService.uploadVideoBytes(
-        trimmedBytes,
-        fileName: 'trimmed_$timestamp.mp4',
-        customPath: storagePath,
-        onProgress: (p) {
-          VideoTrimService.trimProgress.value =
-              (p * 100).clamp(0, 100).round();
+          if (newVideoUrl == null) {
+            throw Exception('Upload fehlgeschlagen');
+          }
+
+          if (persistResult != null) {
+            await persistResult(newVideoUrl!);
+            return newVideoUrl;
+          }
+          {
+            final mediaId = 'trimmed_${DateTime.now().millisecondsSinceEpoch}';
+
+            // Versuche Original-Video-Dokument zu finden, um originalFileName zu übernehmen
+            String? trimmedOriginalFileName;
+            double? originalAspectRatio;
+            try {
+              final qs = await FirebaseFirestore.instance
+                  .collection('avatars')
+                  .doc(avatarId)
+                  .collection('videos')
+                  .where('url', isEqualTo: videoUrl)
+                  .limit(1)
+                  .get();
+              if (qs.docs.isNotEmpty) {
+                final data = qs.docs.first.data();
+                final origName = (data['originalFileName'] as String?) ?? '';
+                originalAspectRatio = (data['aspectRatio'] as num?)?.toDouble();
+                if (origName.isNotEmpty) {
+                  final dot = origName.lastIndexOf('.');
+                  if (dot > 0) {
+                    final base = origName.substring(0, dot);
+                    final ext = origName.substring(dot);
+                    trimmedOriginalFileName = '${base}_trimmed$ext';
+                  } else {
+                    trimmedOriginalFileName = '${origName}_trimmed';
+                  }
+                }
+              }
+            } catch (e) {
+              debugPrint(
+                '⚠️ Konnte originalFileName für Trim nicht ermitteln: $e',
+              );
+            }
+
+            final Map<String, dynamic> docData = {
+              'id': mediaId,
+              'avatarId': avatarId,
+              'url': newVideoUrl,
+              'type': 'video',
+              'createdAt': FieldValue.serverTimestamp(),
+              // Übernimm Aspect Ratio des Originalvideos, damit Portrait/Landscape erhalten bleibt
+              'aspectRatio': originalAspectRatio ?? 16 / 9,
+              'durationMs': null,
+            };
+            if (trimmedOriginalFileName != null) {
+              docData['originalFileName'] = trimmedOriginalFileName;
+            }
+
+            final docRef = FirebaseFirestore.instance
+                .collection('avatars')
+                .doc(avatarId)
+                .collection('videos')
+                .doc(mediaId);
+            await docRef.set(docData);
+            debugPrint(
+              '✅ Firestore Video-Dokument erstellt für Thumbnail-Generierung',
+            );
+          }
+          messenger?.showSnackBar(
+            const SnackBar(
+              content: Text('✅ Video getrimmt!'),
+              backgroundColor: Colors.green,
+            ),
+          );
+
+          return newVideoUrl;
         },
       );
-
-      if (newVideoUrl == null) {
-        throw Exception('Upload fehlgeschlagen');
-      }
-
-      // Erstelle Firestore Video-Dokument für Thumbnail-Generierung
-      try {
-        final mediaId = 'trimmed_${DateTime.now().millisecondsSinceEpoch}';
-
-        // Versuche Original-Video-Dokument zu finden, um originalFileName zu übernehmen
-        String? trimmedOriginalFileName;
-        double? originalAspectRatio;
-        try {
-          final qs = await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(avatarId)
-              .collection('videos')
-              .where('url', isEqualTo: videoUrl)
-              .limit(1)
-              .get();
-          if (qs.docs.isNotEmpty) {
-            final data = qs.docs.first.data();
-            final origName = (data['originalFileName'] as String?) ?? '';
-            originalAspectRatio =
-                (data['aspectRatio'] as num?)?.toDouble();
-            if (origName.isNotEmpty) {
-              final dot = origName.lastIndexOf('.');
-              if (dot > 0) {
-                final base = origName.substring(0, dot);
-                final ext = origName.substring(dot);
-                trimmedOriginalFileName = '${base}_trimmed$ext';
-              } else {
-                trimmedOriginalFileName = '${origName}_trimmed';
-              }
-            }
-          }
-        } catch (e) {
-          debugPrint('⚠️ Konnte originalFileName für Trim nicht ermitteln: $e');
-        }
-
-        final Map<String, dynamic> docData = {
-          'id': mediaId,
-          'avatarId': avatarId,
-          'url': newVideoUrl,
-          'type': 'video',
-          'createdAt': FieldValue.serverTimestamp(),
-          // Übernimm Aspect Ratio des Originalvideos, damit Portrait/Landscape erhalten bleibt
-          'aspectRatio': originalAspectRatio ?? 16 / 9,
-          'durationMs': null,
-        };
-        if (trimmedOriginalFileName != null) {
-          docData['originalFileName'] = trimmedOriginalFileName;
-        }
-
-        final docRef = FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(avatarId)
-            .collection('videos')
-            .doc(mediaId);
-        await docRef.set(docData);
-        debugPrint(
-          '✅ Firestore Video-Dokument erstellt für Thumbnail-Generierung',
-        );
-
-        // Warte (max. ~30s) darauf, dass die Cloud Function thumbUrl gesetzt hat,
-        // damit der „Video wird getrimmt…“-Dialog erst verschwindet, wenn die Kachel fertig ist.
-        try {
-          const maxTries = 60;
-          for (var i = 0; i < maxTries; i++) {
-            await Future.delayed(const Duration(milliseconds: 500));
-            final snap = await docRef.get();
-            final data = snap.data();
-            final thumb = (data?['thumbUrl'] as String?) ?? '';
-            if (thumb.isNotEmpty) {
-              debugPrint(
-                '🎬 trimVideo: thumbUrl gefunden, Dialog kann geschlossen werden.',
-              );
-              break;
-            }
-          }
-        } catch (e) {
-          debugPrint('⚠️ trimVideo: Fehler beim Warten auf thumbUrl (ignoriert): $e');
-        }
-      } catch (e) {
-        debugPrint('⚠️ Fehler beim Erstellen Video-Dokument: $e');
-      }
-
-      // Close loading dialog
-      navigator.pop();
-
-      messenger?.showSnackBar(
-        const SnackBar(
-          content: Text('✅ Video getrimmt!'),
-          backgroundColor: Colors.green,
-        ),
-      );
-
-      return newVideoUrl;
     } catch (e) {
       debugPrint('❌ Trim Fehler: $e');
 
       // CLEANUP bei Fehler
-      if (newVideoUrl != null) {
+      if (newVideoUrl != null &&
+          (persistResult == null ||
+              e is StateError ||
+              (e is FirebaseException && e.code == 'permission-denied'))) {
         try {
           debugPrint('🧹 ROLLBACK: Lösche neues Video wegen Fehler');
-          await FirebaseStorageService.deleteFile(newVideoUrl);
+          await FirebaseStorageService.deleteFile(newVideoUrl!);
 
           // Lösche Firestore Video-Dokument falls erstellt
           final qs = await FirebaseFirestore.instance
@@ -306,9 +305,6 @@ class VideoTrimService {
           debugPrint('⚠️ ROLLBACK Fehler: $cleanupError');
         }
       }
-
-      // Close loading dialog
-      navigator.maybePop();
 
       messenger?.showSnackBar(
         SnackBar(
@@ -380,12 +376,14 @@ class _TrimDialogState extends State<_TrimDialog> {
   void initState() {
     super.initState();
     _start = 0;
-    _end = widget.videoDuration;
+    _end = math.min(widget.maxDuration, widget.videoDuration);
   }
 
   @override
   Widget build(BuildContext context) {
     final duration = _end - _start;
+    final step = math.min(0.1, widget.videoDuration);
+    final divisions = math.max(1, (widget.videoDuration * 10).round());
 
     return AlertDialog(
       title: const Text('⏱️ Video trimmen'),
@@ -408,14 +406,15 @@ class _TrimDialogState extends State<_TrimDialog> {
           Slider(
             value: _start,
             min: 0,
-            max: widget.videoDuration - 0.1,
-            divisions: (widget.videoDuration * 10).toInt(),
+            max: widget.videoDuration - step,
+            divisions: divisions,
             onChanged: (value) {
               setState(() {
                 _start = value;
-                if (_end <= _start) {
-                  _end = (_start + 0.1).clamp(0, widget.videoDuration);
-                }
+                _end = _end.clamp(
+                  math.min(_start + step, widget.videoDuration),
+                  math.min(_start + widget.maxDuration, widget.videoDuration),
+                );
               });
             },
           ),
@@ -423,15 +422,16 @@ class _TrimDialogState extends State<_TrimDialog> {
           Text('Ende: ${_end.toStringAsFixed(1)}s'),
           Slider(
             value: _end,
-            min: 0.1,
+            min: step,
             max: widget.videoDuration,
-            divisions: (widget.videoDuration * 10).toInt(),
+            divisions: divisions,
             onChanged: (value) {
               setState(() {
                 _end = value;
-                if (_end <= _start) {
-                  _start = (_end - 0.1).clamp(0, widget.videoDuration);
-                }
+                _start = _start.clamp(
+                  math.max(0.0, _end - widget.maxDuration),
+                  math.max(0.0, _end - step),
+                );
               });
             },
           ),

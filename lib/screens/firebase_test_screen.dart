@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
-import 'package:firebase_database/firebase_database.dart';
+// RTDB wird in hauau nicht genutzt; Test entfernt, um false positives zu vermeiden.
 
 class FirebaseTestScreen extends StatefulWidget {
   const FirebaseTestScreen({super.key});
@@ -115,9 +115,6 @@ class _FirebaseTestScreenState extends State<FirebaseTestScreen> {
     // Test 3: Firebase Storage
     await _testFirebaseStorage();
 
-    // Test 4: Realtime Database
-    await _testRealtimeDatabase();
-
     _addResult('🏁 Alle Tests abgeschlossen!');
 
     setState(() {
@@ -185,21 +182,6 @@ class _FirebaseTestScreenState extends State<FirebaseTestScreen> {
       _addResult('✅ Firebase Storage Referenz getestet');
     } catch (e) {
       _addResult('❌ Firebase Storage Fehler: $e');
-    }
-  }
-
-  Future<void> _testRealtimeDatabase() async {
-    try {
-      _addResult('🔄 Teste Realtime Database...');
-
-      final database = FirebaseDatabase.instance;
-      _addResult('✅ Realtime Database initialisiert');
-
-      // Teste eine einfache Leseoperation (nur Referenzzugriff)
-      await database.ref('test/connection').get().then((_) {}, onError: (_) {});
-      _addResult('✅ Realtime Database Referenz getestet');
-    } catch (e) {
-      _addResult('❌ Realtime Database Fehler: $e');
     }
   }
 

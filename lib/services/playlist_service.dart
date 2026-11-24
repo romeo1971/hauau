@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dart:async';
 import './firebase_storage_service.dart';
 import '../models/playlist_models.dart';
+import 'avatar_section_session.dart';
 
 class PlaylistService {
   final FirebaseFirestore _fs = FirebaseFirestore.instance;
@@ -31,19 +32,27 @@ class PlaylistService {
     }
   }
 
-  Future<List<Playlist>> list(String avatarId) async {
+  Future<List<Playlist>> list(
+    String avatarId, {
+    AvatarSectionSession? visit,
+    bool fresh = false,
+  }) async {
     QuerySnapshot<Map<String, dynamic>> qs;
     try {
-      qs = await _col(avatarId)
-          .orderBy('createdAt', descending: true)
-          .limit(200) // defensive: keine unendliche Liste in den Speicher laden
-          .get()
-          .timeout(const Duration(seconds: 8));
+      final query = _col(
+        avatarId,
+      ).orderBy('createdAt', descending: true).limit(200);
+      qs =
+          await (visit?.rows('playlists/ordered', query, fresh: fresh) ??
+                  query.get())
+              .timeout(const Duration(seconds: 8));
     } catch (_) {
       // Fallback: ohne Sortierung laden (z. B. wenn Feldtypen inkonsistent sind)
-      qs = await _col(
-        avatarId,
-      ).limit(200).get().timeout(const Duration(seconds: 8));
+      final query = _col(avatarId).limit(200);
+      qs =
+          await (visit?.rows('playlists/unordered', query, fresh: fresh) ??
+                  query.get())
+              .timeout(const Duration(seconds: 8));
     }
 
     final List<Playlist> out = [];
@@ -688,14 +697,26 @@ class PlaylistService {
 
   Future<List<PlaylistItem>> listItems(
     String avatarId,
-    String playlistId,
-  ) async {
+    String playlistId, {
+    AvatarSectionSession? visit,
+    bool fresh = false,
+  }) async {
     QuerySnapshot<Map<String, dynamic>> qs;
+    final collection = _itemsCol(avatarId, playlistId);
     try {
-      qs = await _itemsCol(avatarId, playlistId).orderBy('order').get();
+      final query = collection.orderBy('order');
+      qs =
+          await (visit?.rows(
+                '${collection.path}/ordered',
+                query,
+                fresh: fresh,
+              ) ??
+              query.get());
     } catch (_) {
       // Fallback: unsortiert laden, falls Feldtypen inkonsistent sind
-      qs = await _itemsCol(avatarId, playlistId).get();
+      qs =
+          await (visit?.rows(collection.path, collection, fresh: fresh) ??
+              collection.get());
     }
     final List<PlaylistItem> out = [];
     for (final d in qs.docs) {

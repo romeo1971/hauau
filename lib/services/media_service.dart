@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/media_models.dart';
+import 'avatar_section_session.dart';
 
 class MediaService {
   final FirebaseFirestore _fs = FirebaseFirestore.instance;
@@ -26,15 +27,51 @@ class MediaService {
     }
   }
 
-  Future<List<AvatarMedia>> list(String avatarId) async {
-    final List<AvatarMedia> all = [];
-    // Alle Typen durchlaufen
+  Future<List<AvatarMedia>> listByType(
+    String avatarId,
+    AvatarMediaType type, {
+    AvatarSectionSession? visit,
+    bool fresh = false,
+  }) async {
+    // Sort locally so legacy documents without createdAt are included.
+    final collection = _col(avatarId, type);
+    final snapshot =
+        await (visit?.rows(collection.path, collection, fresh: fresh) ??
+            collection.get());
+    return _decode(snapshot, avatarId, type);
+  }
+
+  List<AvatarMedia>? loadedByType(
+    AvatarSectionSession visit,
+    AvatarMediaType type,
+  ) {
+    final snapshot = visit.loadedRows(_col(visit.avatarId, type).path);
+    return snapshot == null ? null : _decode(snapshot, visit.avatarId, type);
+  }
+
+  List<AvatarMedia> _decode(
+    QuerySnapshot<Map<String, dynamic>> snapshot,
+    String avatarId,
+    AvatarMediaType type,
+  ) {
+    return snapshot.docs.map((doc) {
+      final data = doc.data();
+      return AvatarMedia.fromMap({
+        ...data,
+        'id': data['id'] ?? doc.id,
+        'type': data['type'] ?? type.name,
+        'avatarId': data['avatarId'] ?? avatarId,
+      });
+    }).toList()..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+  }
+
+  Future<List<AvatarMedia>> list(
+    String avatarId, {
+    AvatarSectionSession? visit,
+  }) async {
+    final all = <AvatarMedia>[];
     for (final type in AvatarMediaType.values) {
-      // Robust: ohne orderBy abfragen (einige ältere Docs könnten createdAt fehlen)
-      final qs = await _col(avatarId, type).get();
-      all.addAll(
-        qs.docs.map((d) => AvatarMedia.fromMap({'id': d.id, ...d.data()})),
-      );
+      all.addAll(await listByType(avatarId, type, visit: visit));
     }
     // Nach createdAt sortieren
     all.sort((a, b) => b.createdAt.compareTo(a.createdAt));

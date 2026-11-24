@@ -1,0 +1,138 @@
+/// Ordered profile media and their URL-keyed settings from one avatar snapshot.
+class ProfileMedia {
+  static const imageLimit = 15;
+  static const storageLimitBytes = 50 * 1024 * 1024;
+
+  final bool video;
+  final List<String> urls;
+  String? hero;
+  final Map<String, dynamic> timeline;
+  final Map<String, dynamic> audio;
+  final Map<String, dynamic> durations;
+  final Map<String, dynamic> active;
+  final Map<String, dynamic> visible;
+
+  ProfileMedia.fromAvatar(Map<String, dynamic> data, {required this.video})
+    : urls = List<String>.from(
+        data[video ? 'videoUrls' : 'imageUrls'] ?? const [],
+      ),
+      hero =
+          (video ? (data['training']?['heroVideoUrl']) : data['avatarImageUrl'])
+              as String?,
+      timeline = Map.of(
+        data['imageTimeline'] as Map<String, dynamic>? ?? const {},
+      ),
+      audio = Map.of(
+        data['videoAudioEnabled'] as Map<String, dynamic>? ?? const {},
+      ),
+      durations = Map.of(
+        data['imageTimeline']?['durations'] as Map<String, dynamic>? ??
+            const {},
+      ),
+      active = Map.of(
+        data['imageTimeline']?['active'] as Map<String, dynamic>? ?? const {},
+      ),
+      visible = Map.of(
+        data['imageTimeline']?['explorerVisible'] as Map<String, dynamic>? ??
+            const {},
+      ) {
+    final paths = <String>{};
+    urls.removeWhere((url) => url.isEmpty || !paths.add(key(url)));
+    if (hero?.isEmpty == true) hero = null;
+    if (!video) hero ??= urls.firstOrNull;
+    // Older avatars can have a separate cover or a rotated download token.
+    final selected = hero;
+    if (selected != null && (!video || urls.isNotEmpty)) {
+      final index = indexOf(selected);
+      if (index >= 0) {
+        hero = urls.removeAt(index);
+        urls.insert(0, hero!);
+      } else {
+        urls.insert(0, selected);
+      }
+    } else if (urls.isEmpty && video) {
+      hero = null;
+    }
+  }
+
+  static String key(String url) => url.split('?').first;
+  static bool isTrimmedVideo(String url) {
+    final path = Uri.tryParse(url)?.pathSegments.lastOrNull ?? url;
+    return RegExp(
+      r'^\d+_trim(?:med)?\.mp4$',
+      caseSensitive: false,
+    ).hasMatch(path.split('/').last);
+  }
+
+  int indexOf(String url) => urls.indexWhere((item) => key(item) == key(url));
+  bool isHero(String url) => hero != null && key(hero!) == key(url);
+
+  void add(String url) {
+    if (indexOf(url) >= 0) return;
+    if (!video && urls.length >= imageLimit) throw StateError('15');
+    final firstUpload = urls.isEmpty;
+    if (video) {
+      urls.add(url);
+    } else {
+      urls.insert(
+        hero != null && urls.isNotEmpty && isHero(urls.first) ? 1 : 0,
+        url,
+      );
+      durations[url] = 60;
+      active[url] = true;
+    }
+    if (firstUpload) hero ??= urls.first;
+  }
+
+  void select(String url) {
+    final index = indexOf(url);
+    if (index < 0) throw StateError('Media no longer present');
+    hero = urls.removeAt(index);
+    urls.insert(0, hero!);
+  }
+
+  void reorder(String url, String? before) {
+    final index = indexOf(url);
+    if (index < 0) throw StateError('Media no longer present');
+    final item = urls.removeAt(index);
+    final destination = before == null ? urls.length : indexOf(before);
+    if (destination < 0) throw StateError('Media order changed');
+    urls.insert(destination, item);
+    if (destination == 0 || isHero(item)) hero = urls.first;
+  }
+
+  void replace(String oldUrl, String newUrl) {
+    final index = indexOf(oldUrl);
+    if (index < 0) throw StateError('Media no longer present');
+    final old = urls[index];
+    if (old == newUrl) return;
+    urls[index] = newUrl;
+    if (isHero(old)) hero = newUrl;
+    for (final settings in video ? [audio] : [durations, active, visible]) {
+      if (settings.containsKey(old)) settings[newUrl] = settings.remove(old);
+    }
+  }
+
+  void remove(String url) {
+    final index = indexOf(url);
+    if (index < 0) return;
+    final old = urls.removeAt(index);
+    for (final settings in video ? [audio] : [durations, active, visible]) {
+      settings.remove(old);
+    }
+    if (isHero(old)) hero = urls.firstOrNull;
+  }
+
+  Map<String, dynamic> get imageTimeline {
+    if (hero != null) {
+      active[hero!] = true;
+      visible[hero!] = true;
+    }
+    return {
+      ...timeline,
+      'durations': durations,
+      'active': active,
+      'explorerVisible': visible,
+    };
+  }
+}

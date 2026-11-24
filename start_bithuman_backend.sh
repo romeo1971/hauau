@@ -6,8 +6,8 @@
 echo "🚀 Starte BitHuman Backend..."
 
 # Projektwurzel setzen
-PROJECT_ROOT="/Users/hhsw/Desktop/sunriza26"
-cd "$PROJECT_ROOT"
+PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)" || exit 1
+cd "$PROJECT_ROOT" || exit 1
 
 # .env laden, falls vorhanden
 if [ -f .env ]; then

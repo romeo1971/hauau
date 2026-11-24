@@ -1,13 +1,10 @@
-import 'dart:math';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
-import 'package:firebase_database/firebase_database.dart';
 
 class FirebaseDiagnostics {
   static final _auth = FirebaseAuth.instance;
   static final _fs = FirebaseFirestore.instance;
-  static final _rt = FirebaseDatabase.instance;
   static final _st = FirebaseStorage.instance;
 
   static Future<Map<String, dynamic>> runAll() async {
@@ -37,16 +34,7 @@ class FirebaseDiagnostics {
       result['firestore'] = {'ok': false, 'error': e.toString()};
     }
 
-    // Realtime DB write/read (/diagnostics/uid)
-    try {
-      final key = _rt.ref('diagnostics/${user?.uid ?? 'anon'}');
-      final num = Random().nextInt(100000);
-      await key.set({'ts': ServerValue.timestamp, 'rand': num});
-      final snap = await key.get();
-      result['rtdb'] = {'ok': snap.exists, 'rand': snap.child('rand').value};
-    } catch (e) {
-      result['rtdb'] = {'ok': false, 'error': e.toString()};
-    }
+    // RTDB wird in hauau nicht genutzt → keine Diagnostics dafür, um false positives zu vermeiden.
 
     // Storage list - zählt ALLE Avatare des Users (Legacy-Path-Struktur)
     // HINWEIS: Neue Architektur verwendet avatars/{avatarId}/..., nicht avatars/{userId}/

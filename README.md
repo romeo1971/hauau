@@ -1,4 +1,4 @@
-# Sunriza26 - Live AI Assistant
+# Hauau - Live AI Assistant
 
 Eine revolutionäre Flutter-App mit Live AI-Assistenten, geklonter Stimme und Echtzeit-Video-Lippensynchronisation.
 
@@ -27,7 +27,7 @@ Eine revolutionäre Flutter-App mit Live AI-Assistenten, geklonter Stimme und Ec
 ## 📋 Voraussetzungen
 
 ### Google Cloud Setup
-1. **Firebase Projekt**: `tomorrow-3e1c8` auf Blaze-Plan
+1. **Firebase-Projekte**: `hauau-dev` (Dev) und `hauau-prod` (Prod)
 2. **APIs aktivieren**:
    - Cloud Text-to-Speech API
    - Vertex AI API
@@ -66,30 +66,32 @@ npm install -g firebase-tools
 # Firebase Login
 firebase login
 
-# Projekt auswählen
-firebase use tomorrow-3e1c8
+# Dev-/Prod-Projekt und zugehörige Build-Einstiegspunkte auswählen
+# Siehe brain/launchSetup/05_prod_dev/README.md
 ```
 
 ### 3. Secrets konfigurieren
 
 ```bash
 # Secrets in Firebase Secret Manager setzen
-firebase functions:secrets:set GOOGLE_CLOUD_PROJECT_ID
-firebase functions:secrets:set GOOGLE_CLOUD_LOCATION
-firebase functions:secrets:set CUSTOM_VOICE_NAME
-firebase functions:secrets:set REFERENCE_VIDEO_URL
+firebase functions:secrets:set GOOGLE_CLOUD_PROJECT_ID --project hauau-dev
+firebase functions:secrets:set GOOGLE_CLOUD_LOCATION --project hauau-dev
+firebase functions:secrets:set CUSTOM_VOICE_NAME --project hauau-dev
+firebase functions:secrets:set REFERENCE_VIDEO_URL --project hauau-dev
 ```
 
 ### 4. Deployment
 
-```bash
-# Cloud Functions deployen
-firebase deploy --only functions
+Verwende die aktuellen Hauau-Dev/Prod-Schritte in [brain/launchSetup/05_prod_dev/README.md](brain/launchSetup/05_prod_dev/README.md). Für den vollständigen Deploy müssen Projekt und Flutter-Einstiegspunkt zusammenpassen.
 
-# Flutter App builden und deployen
-flutter build web
-firebase deploy --only hosting
+Das abgesicherte Sammelskript verlangt ein explizites Projekt und wählt den passenden Flutter-Einstieg:
+
+```bash
+./scripts/firebase_deploy_all.sh -p hauau-dev
+./scripts/firebase_deploy_all.sh -p hauau-prod
 ```
+
+Für reine Functions-Deploys aus `functions/` nutze `npm run deploy:dev` oder `npm run deploy:prod`; beide setzen das Firebase-Projekt ausdrücklich.
 
 ## 🎯 Verwendung
 
@@ -116,10 +118,10 @@ flutter run
 ### Environment Variables
 ```bash
 # In functions/.env (für lokale Entwicklung)
-GOOGLE_CLOUD_PROJECT_ID=tomorrow-3e1c8
+GOOGLE_CLOUD_PROJECT_ID=hauau-dev
 GOOGLE_CLOUD_LOCATION=us-central1
-CUSTOM_VOICE_NAME=projects/tomorrow-3e1c8/locations/us-central1/voices/your-voice
-REFERENCE_VIDEO_URL=gs://tomorrow-3e1c8.appspot.com/reference-video.mp4
+CUSTOM_VOICE_NAME=projects/hauau-dev/locations/us-central1/voices/your-voice
+REFERENCE_VIDEO_URL=<URL-des-Referenzvideos-im-ausgewählten-Hauau-Storage>
 ```
 
 ### Firebase-Konfiguration

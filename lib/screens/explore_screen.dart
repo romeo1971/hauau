@@ -2139,8 +2139,7 @@ class _TikTokFullscreenViewer extends StatefulWidget {
   final int? initialIndex;
   const _TikTokFullscreenViewer({
     required this.urls,
-    this.initialIndex,
-  });
+  }) : initialIndex = null;
 
   @override
   State<_TikTokFullscreenViewer> createState() => _TikTokFullscreenViewerState();

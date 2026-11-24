@@ -37,6 +37,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.RAGService = void 0;
 const pinecone_service_1 = require("./pinecone_service");
+const config_1 = require("./config");
 class RAGService {
     constructor() {
         this.pineconeService = new pinecone_service_1.PineconeService();
@@ -262,11 +263,12 @@ ${context}`;
         try {
             const { SecretManagerServiceClient } = await Promise.resolve().then(() => __importStar(require('@google-cloud/secret-manager')));
             const client = new SecretManagerServiceClient();
+            const project = (0, config_1.activeProjectId)();
             const [keyV] = await client.accessSecretVersion({
-                name: `projects/sunriza26/secrets/GOOGLE_CSE_API_KEY/versions/latest`,
+                name: `projects/${project}/secrets/GOOGLE_CSE_API_KEY/versions/latest`,
             });
             const [cxV] = await client.accessSecretVersion({
-                name: `projects/sunriza26/secrets/GOOGLE_CSE_CX/versions/latest`,
+                name: `projects/${project}/secrets/GOOGLE_CSE_CX/versions/latest`,
             });
             const apiKey = (_d = (_c = keyV.payload) === null || _c === void 0 ? void 0 : _c.data) === null || _d === void 0 ? void 0 : _d.toString();
             const cx = (_f = (_e = cxV.payload) === null || _e === void 0 ? void 0 : _e.data) === null || _f === void 0 ? void 0 : _f.toString();

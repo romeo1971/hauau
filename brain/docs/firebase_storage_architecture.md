@@ -2,7 +2,7 @@
 
 ## Übersicht
 
-Dieses Dokument definiert die **offizielle Pfad-Struktur** für alle Firebase Storage Uploads in der Sunriza26-App. Diese Struktur muss **konsistent** in allen Services, Screens und Storage Rules verwendet werden.
+Dieses Dokument definiert die **offizielle Pfad-Struktur** für alle Firebase Storage Uploads in der Hauau-App. Diese Struktur muss **konsistent** in allen Services, Screens und Storage Rules verwendet werden.
 
 ---
 

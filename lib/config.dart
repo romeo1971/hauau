@@ -1,3 +1,5 @@
+import 'package:firebase_core/firebase_core.dart';
+
 import 'services/lipsync/lipsync_factory.dart';
 
 class AppConfig {
@@ -5,9 +7,8 @@ class AppConfig {
   static const lipsyncMode =
       LipsyncMode.streaming; // Live Lipsync via Orchestrator
 
-  // Backend URLs (Prod Hauau – Dev wird über .env.dev/.env.prod via EnvService konfiguriert)
-  static const backendUrl = 'https://us-central1-hauau-prod.cloudfunctions.net';
-  static const memoryApiBaseUrl = backendUrl; // Memory API als Cloud Function (Fallback)
+  static String get backendUrl =>
+      'https://us-central1-${Firebase.app().options.projectId}.cloudfunctions.net';
   static const orchestratorUrl =
       'wss://romeo1971--lipsync-orchestrator-asgi.modal.run/';
   // LivePortrait Streaming WS (Modal)

@@ -37,13 +37,12 @@
 ## 🚀 **Dein Go-Live ist so einfach:**
 
 ```bash
-# Für Web:
-flutter build web --release
-firebase deploy
+# Prod-Web und Firebase-Ressourcen mit explizitem Projekt/Einstiegspunkt:
+./scripts/firebase_deploy_all.sh -p hauau-prod
 
 # Für iOS/Android:
-flutter build ios --release
-flutter build appbundle --release
+flutter build ios --release -t lib/main_prod.dart
+flutter build appbundle --release -t lib/main_prod.dart
 # → Dann in Stores hochladen
 ```
 

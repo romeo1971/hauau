@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show kDoubleTapTimeout;
 import '../../theme/app_theme.dart';
 
 /// Live Avatar Tile für bitHuman Agent Generation
 class LiveAvatarTile extends StatefulWidget {
   final String? heroImageUrl;
   final String? heroAudioUrl;
-  final Function(String model)? onGenerate; // ← Jetzt mit Model parameter!
+  final Future<void> Function(String model)? onGenerate;
   final bool isGenerating;
   final String? agentId;
   final int? costCredits;
@@ -25,21 +26,38 @@ class LiveAvatarTile extends StatefulWidget {
 }
 
 class _LiveAvatarTileState extends State<LiveAvatarTile> {
-  String _selectedModel = 'essence'; // default: essence
+  String _selectedModel = 'essence';
+  bool _submitting = false;
+  bool get _busy => _submitting || widget.isGenerating;
+
+  Future<void> _generate() async {
+    final generate = widget.onGenerate;
+    if (_busy || generate == null) return;
+    setState(() => _submitting = true);
+    try {
+      await Future.wait<void>([
+        Future<void>.delayed(kDoubleTapTimeout),
+        Future<void>.sync(() => generate(_selectedModel)),
+      ]);
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final hasHeroImage = widget.heroImageUrl != null && widget.heroImageUrl!.isNotEmpty;
-    final hasHeroAudio = widget.heroAudioUrl != null && widget.heroAudioUrl!.isNotEmpty;
-    final canGenerate = hasHeroImage && hasHeroAudio && !widget.isGenerating;
+    final hasHeroImage =
+        widget.heroImageUrl != null && widget.heroImageUrl!.isNotEmpty;
+    final hasHeroAudio =
+        widget.heroAudioUrl != null && widget.heroAudioUrl!.isNotEmpty;
+    final canGenerate =
+        hasHeroImage && hasHeroAudio && !_busy && widget.onGenerate != null;
 
     return Container(
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.05),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: 0.1),
-        ),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
       ),
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -77,7 +95,9 @@ class _LiveAvatarTileState extends State<LiveAvatarTile> {
                   decoration: BoxDecoration(
                     color: Colors.green.withValues(alpha: 0.2),
                     borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.green.withValues(alpha: 0.5)),
+                    border: Border.all(
+                      color: Colors.green.withValues(alpha: 0.5),
+                    ),
                   ),
                   child: const Row(
                     mainAxisSize: MainAxisSize.min,
@@ -106,16 +126,23 @@ class _LiveAvatarTileState extends State<LiveAvatarTile> {
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.info_outline, color: Colors.orange, size: 20),
+                  const Icon(
+                    Icons.info_outline,
+                    color: Colors.orange,
+                    size: 20,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       !hasHeroImage && !hasHeroAudio
                           ? 'Bitte Hero-Image und Hero-Audio hochladen'
                           : !hasHeroImage
-                              ? 'Bitte Hero-Image hochladen'
-                              : 'Bitte Hero-Audio hochladen',
-                      style: const TextStyle(color: Colors.orange, fontSize: 13),
+                          ? 'Bitte Hero-Image hochladen'
+                          : 'Bitte Hero-Audio hochladen',
+                      style: const TextStyle(
+                        color: Colors.orange,
+                        fontSize: 13,
+                      ),
                     ),
                   ),
                 ],
@@ -150,10 +177,7 @@ class _LiveAvatarTileState extends State<LiveAvatarTile> {
             children: [
               const Text(
                 'Model:',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: 14,
-                ),
+                style: TextStyle(color: Colors.white70, fontSize: 14),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -174,8 +198,8 @@ class _LiveAvatarTileState extends State<LiveAvatarTile> {
           SizedBox(
             width: double.infinity,
             child: ElevatedButton.icon(
-              onPressed: canGenerate ? () => widget.onGenerate?.call(_selectedModel) : null,
-              icon: widget.isGenerating
+              onPressed: canGenerate ? _generate : null,
+              icon: _busy
                   ? const SizedBox(
                       width: 18,
                       height: 18,
@@ -186,11 +210,11 @@ class _LiveAvatarTileState extends State<LiveAvatarTile> {
                     )
                   : const Icon(Icons.rocket_launch, size: 18),
               label: Text(
-                widget.isGenerating
+                _busy
                     ? 'Generiere Agent...'
                     : widget.agentId != null
-                        ? 'Agent neu generieren'
-                        : 'Generieren',
+                    ? 'Agent neu generieren'
+                    : 'Generieren',
               ),
               style: ElevatedButton.styleFrom(
                 backgroundColor: canGenerate
@@ -229,7 +253,11 @@ class _LiveAvatarTileState extends State<LiveAvatarTile> {
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.fingerprint, color: Colors.white54, size: 16),
+                  const Icon(
+                    Icons.fingerprint,
+                    color: Colors.white54,
+                    size: 16,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -257,7 +285,7 @@ class _LiveAvatarTileState extends State<LiveAvatarTile> {
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
-          onTap: () => setState(() => _selectedModel = model),
+          onTap: _busy ? null : () => setState(() => _selectedModel = model),
           child: Container(
             padding: const EdgeInsets.symmetric(vertical: 10),
             decoration: BoxDecoration(
@@ -290,4 +318,3 @@ class _LiveAvatarTileState extends State<LiveAvatarTile> {
     );
   }
 }
-

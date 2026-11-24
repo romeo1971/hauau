@@ -14,7 +14,7 @@ class DynamicsExpansionTile extends StatelessWidget {
   // Live Avatar State
   final String? heroImageUrl;
   final String? heroAudioUrl;
-  final Function(String model)? onGenerateLiveAvatar; // ← Mit Model parameter
+  final Future<void> Function(String model)? onGenerateLiveAvatar;
   final bool isGeneratingLiveAvatar;
   final String? liveAvatarAgentId;
 

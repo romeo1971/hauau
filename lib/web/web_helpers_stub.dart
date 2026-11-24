@@ -1,4 +1,6 @@
+import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
+import 'package:video_thumbnail/video_thumbnail.dart' as vt;
 import 'package:url_launcher/url_launcher.dart';
 
 String? getSessionStorage(String key) => null;
@@ -28,6 +30,17 @@ dynamic createIFrame(String src) => null;
 
 Widget buildIframeView(String viewType) => const SizedBox.shrink();
 
+Future<Uint8List?> readVideoPoster(String url) async {
+  try {
+    return await vt.VideoThumbnail.thumbnailData(
+      video: url,
+      imageFormat: vt.ImageFormat.JPEG,
+      maxWidth: 360,
+      quality: 80,
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
 bool get isWeb => false;
-
-

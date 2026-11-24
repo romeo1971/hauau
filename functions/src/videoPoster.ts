@@ -1,0 +1,136 @@
+import * as admin from 'firebase-admin';
+import * as functions from 'firebase-functions/v1';
+import cors from 'cors';
+import ffmpegPath from 'ffmpeg-static';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
+const allowCors = cors({ origin: true });
+
+class PosterError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+function validId(id: unknown): id is string {
+  return typeof id === 'string' && !!id && id !== '.' && id !== '..' && !id.includes('/');
+}
+
+function videoPath(raw: string, bucket: string, avatarId: string, uid: string): string {
+  const url = new URL(raw);
+  let object = '';
+  if (url.protocol === 'gs:' && url.host === bucket) {
+    object = decodeURIComponent(url.pathname.slice(1));
+  } else if (url.protocol === 'https:') {
+    const prefix = url.host === 'firebasestorage.googleapis.com' ? '/v0/b/' + bucket + '/o/' :
+      url.host === 'storage.googleapis.com' ? '/' + bucket + '/' :
+      url.host === bucket + '.storage.googleapis.com' ? '/' : null;
+    if (prefix && url.pathname.startsWith(prefix)) object = decodeURIComponent(url.pathname.slice(prefix.length));
+  }
+  if (!object.startsWith('avatars/' + avatarId + '/videos/') &&
+      !object.startsWith('users/' + uid + '/uploads/videos/')) {
+    throw new PosterError(422, 'Videoquelle ist nicht verfügbar.');
+  }
+  return object;
+}
+
+async function currentVideo(tx: FirebaseFirestore.Transaction, avatarId: string, mediaId: string, uid: string) {
+  const db = admin.firestore();
+  const avatar = db.collection('avatars').doc(avatarId);
+  const owner = await tx.get(avatar);
+  if (owner.exists ? owner.get('userId') !== uid :
+      !(await tx.get(db.collection('users').doc(uid).collection('avatars').doc(avatarId))).exists) {
+    throw new PosterError(403, 'Kein Zugriff auf diesen Avatar.');
+  }
+  const video = await tx.get(avatar.collection('videos').doc(mediaId));
+  if (!video.exists) throw new PosterError(404, 'Video nicht gefunden.');
+  return video;
+}
+
+async function extractFrame(input: string, output: string, seconds: number) {
+  if (!ffmpegPath) throw new Error('FFmpeg unavailable');
+  const common = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y'];
+  await run(ffmpegPath, [...common, '-ss', String(seconds), '-i', input, '-an', '-frames:v', '1', output]);
+  if (!(await fs.stat(output).catch(() => null))?.size) {
+    // The slider may point beyond the last encoded frame, exactly at the file duration.
+    await run(ffmpegPath, [...common, '-sseof', '-1', '-i', input, '-an', '-update', '1', output]);
+  }
+  if (!(await fs.stat(output).catch(() => null))?.size) throw new PosterError(422, 'Videobild nicht lesbar.');
+}
+
+export const extractVideoFrameAtPosition = functions
+  .region('us-central1')
+  .runWith({ timeoutSeconds: 180, memory: '2GB' })
+  .https.onRequest((req, res) => allowCors(req, res, async () => {
+    let work: string | undefined;
+    let step = 'authorize';
+    try {
+      if (req.method !== 'POST') throw new PosterError(405, 'POST erforderlich.');
+      const token = /^Bearer (\S+)$/.exec(req.get('Authorization') ?? '')?.[1];
+      if (!token) throw new PosterError(401, 'Anmeldung erforderlich.');
+      const user = await admin.auth().verifyIdToken(token).catch(() => {
+        throw new PosterError(401, 'Anmeldung abgelaufen.');
+      });
+      const { avatarId, mediaId, videoUrl, timeInSeconds } = req.body ?? {};
+      if (!validId(avatarId) || !validId(mediaId) || !Number.isFinite(timeInSeconds) || timeInSeconds < 0) {
+        throw new PosterError(400, 'Ungültige Frame-Auswahl.');
+      }
+      const db = admin.firestore();
+      const video = await db.runTransaction(tx => currentVideo(tx, avatarId, mediaId, user.uid));
+      const source = video.get('url');
+      if (typeof source !== 'string' || (videoUrl && videoUrl !== source)) {
+        throw new PosterError(409, 'Video wurde inzwischen geändert.');
+      }
+      const bucket = admin.storage().bucket();
+      const object = videoPath(source, bucket.name, avatarId, user.uid);
+      work = await fs.mkdtemp(join(tmpdir(), 'hauau-frame-'));
+      const input = join(work, 'source');
+      const output = join(work, 'frame.jpg');
+      step = 'download-video';
+      await bucket.file(object).download({ destination: input });
+      step = 'extract-frame';
+      await extractFrame(input, output, timeInSeconds);
+      const destination = `avatars/${avatarId}/videos/thumbs/${mediaId}_custom_${randomUUID()}.jpg`;
+      const downloadToken = randomUUID();
+      step = 'upload-frame';
+      const [file] = await bucket.upload(output, {
+        destination,
+        metadata: {
+          contentType: 'image/jpeg',
+          cacheControl: 'private,max-age=31536000,immutable',
+          metadata: { firebaseStorageDownloadTokens: downloadToken },
+        },
+      });
+      const storageOrigin = process.env.FIREBASE_STORAGE_EMULATOR_HOST
+        ? 'http://' + process.env.FIREBASE_STORAGE_EMULATOR_HOST : 'https://firebasestorage.googleapis.com';
+      const download = new URL('/v0/b/' + bucket.name + '/o/' + encodeURIComponent(file.name), storageOrigin);
+      download.searchParams.set('alt', 'media');
+      download.searchParams.set('token', downloadToken);
+      const thumbUrl = download.toString();
+      step = 'publish-frame';
+      await db.runTransaction(async tx => {
+        const latest = await currentVideo(tx, avatarId, mediaId, user.uid);
+        if (latest.get('url') !== source || latest.get('thumbUrl') !== video.get('thumbUrl')) {
+          throw new PosterError(409, 'Video oder Vorschau wurde inzwischen geändert.');
+        }
+        tx.update(latest.ref, { thumbUrl });
+      }).catch(async error => {
+        if (error instanceof PosterError) await file.delete({ ignoreNotFound: true }).catch(() => {});
+        throw error;
+      });
+      res.json({ success: true, thumbUrl });
+    } catch (error) {
+      const status = error instanceof PosterError ? error.status : 500;
+      if (status === 500) functions.logger.error('Video poster could not be saved', {
+        step, code: (error as NodeJS.ErrnoException)?.code ?? 'internal',
+      });
+      res.status(status).json({ error: error instanceof PosterError ? error.message : 'Vorschaubild konnte nicht gespeichert werden.' });
+    } finally {
+      if (work) await fs.rm(work, { recursive: true, force: true }).catch(() => {});
+    }
+  }));
+

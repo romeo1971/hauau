@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:video_player/video_player.dart';
 import '../../../theme/app_theme.dart';
+import '../gallery_video_poster.dart';
+import '../../../models/profile_media.dart';
 
 /// Video Media Section für Details Screen
 ///
@@ -40,6 +42,7 @@ import '../../../theme/app_theme.dart';
 /// ```
 class DetailsVideoMediaSection extends StatelessWidget {
   // Videos
+  final String avatarId;
   final List<String> videoUrls;
   final VideoPlayerController? inlineVideoController;
 
@@ -72,13 +75,14 @@ class DetailsVideoMediaSection extends StatelessWidget {
 
   // Video Controller Helper
   final Future<VideoPlayerController?> Function(String url)
-      videoControllerForThumb;
+  videoControllerForThumb;
 
   // Optional: Mapping URL -> thumbUrl aus Media-Dokumenten (Backend-Thumbs)
   final String? Function(String url)? thumbUrlForMedia;
 
   const DetailsVideoMediaSection({
     super.key,
+    required this.avatarId,
     required this.videoUrls,
     required this.inlineVideoController,
     required this.videoAudioEnabled,
@@ -104,8 +108,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Duplikate vermeiden (z.B. wenn dieselbe Video-URL mehrfach in videoUrls landet)
-    final List<String> remoteFour =
-        videoUrls.toSet().toList().take(15).toList();
+    final List<String> videos = videoUrls.toSet().toList();
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: LayoutBuilder(
@@ -201,34 +204,34 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                                   inlineVideoController!,
                                               builder:
                                                   (
-                                                context,
-                                                VideoPlayerValue value,
-                                                child,
-                                              ) {
-                                                return MouseRegion(
-                                                  cursor: SystemMouseCursors
-                                                      .click,
-                                                  child: Container(
-                                                    width: 24,
-                                                    height: 24,
-                                                    decoration:
-                                                        BoxDecoration(
-                                                      color: Colors
-                                                          .black54,
-                                                      shape: BoxShape
-                                                          .circle,
-                                                    ),
-                                                    child: Icon(
-                                                      value.isPlaying
-                                                          ? Icons.pause
-                                                          : Icons
-                                                              .play_arrow,
-                                                      color: Colors.white,
-                                                      size: 16,
-                                                    ),
-                                                  ),
-                                                );
-                                              },
+                                                    context,
+                                                    VideoPlayerValue value,
+                                                    child,
+                                                  ) {
+                                                    return MouseRegion(
+                                                      cursor: SystemMouseCursors
+                                                          .click,
+                                                      child: Container(
+                                                        width: 24,
+                                                        height: 24,
+                                                        decoration:
+                                                            BoxDecoration(
+                                                              color: Colors
+                                                                  .black54,
+                                                              shape: BoxShape
+                                                                  .circle,
+                                                            ),
+                                                        child: Icon(
+                                                          value.isPlaying
+                                                              ? Icons.pause
+                                                              : Icons
+                                                                    .play_arrow,
+                                                          color: Colors.white,
+                                                          size: 16,
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
                                             ),
                                           ),
                                           // Zeitanzeige unten rechts (läuft hoch)
@@ -240,40 +243,40 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                                   inlineVideoController!,
                                               builder:
                                                   (
-                                                context,
-                                                VideoPlayerValue value,
-                                                child,
-                                              ) {
-                                                return Container(
-                                                  width: 50,
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                    horizontal: 6,
-                                                    vertical: 4,
-                                                  ),
-                                                  decoration: BoxDecoration(
-                                                    color: Colors.black54,
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                      4,
-                                                    ),
-                                                  ),
-                                                  child: Center(
-                                                    child: Text(
-                                                      _formatDuration(
-                                                        value.position,
+                                                    context,
+                                                    VideoPlayerValue value,
+                                                    child,
+                                                  ) {
+                                                    return Container(
+                                                      width: 50,
+                                                      padding:
+                                                          const EdgeInsets.symmetric(
+                                                            horizontal: 6,
+                                                            vertical: 4,
+                                                          ),
+                                                      decoration: BoxDecoration(
+                                                        color: Colors.black54,
+                                                        borderRadius:
+                                                            BorderRadius.circular(
+                                                              4,
+                                                            ),
                                                       ),
-                                                      style: const TextStyle(
-                                                        color: Colors.white,
-                                                        fontSize: 11,
-                                                        fontFeatures: [
-                                                          FontFeature.tabularFigures(),
-                                                        ],
+                                                      child: Center(
+                                                        child: Text(
+                                                          _formatDuration(
+                                                            value.position,
+                                                          ),
+                                                          style: const TextStyle(
+                                                            color: Colors.white,
+                                                            fontSize: 11,
+                                                            fontFeatures: [
+                                                              FontFeature.tabularFigures(),
+                                                            ],
+                                                          ),
+                                                        ),
                                                       ),
-                                                    ),
-                                                  ),
-                                                );
-                                              },
+                                                    );
+                                                  },
                                             ),
                                           ),
                                         ],
@@ -306,17 +309,14 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                                 aspectRatio: 9 / 16,
                                                 child: kIsWeb
                                                     ? _buildWebThumbnail(hero)
-                                                    : FutureBuilder<
-                                                        Uint8List?>(
+                                                    : FutureBuilder<Uint8List?>(
                                                         future:
                                                             thumbnailForRemote(
-                                                          hero,
-                                                        ),
-                                                        builder: (
-                                                          context,
-                                                          snapshot,
-                                                        ) {
-                                                          if (snapshot.hasData &&
+                                                              hero,
+                                                            ),
+                                                        builder: (context, snapshot) {
+                                                          if (snapshot
+                                                                  .hasData &&
                                                               snapshot.data !=
                                                                   null) {
                                                             return Image.memory(
@@ -350,7 +350,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(width: spacing),
-                // Galerie (max. 15) - EXAKT wie bei Images
+                // Galerie
                 Expanded(
                   child: Stack(
                     clipBehavior: Clip.none,
@@ -363,9 +363,9 @@ class DetailsVideoMediaSection extends StatelessWidget {
                           height: totalH,
                           child: ListView.builder(
                             scrollDirection: Axis.horizontal,
-                            itemCount: remoteFour.length.clamp(0, 15),
+                            itemCount: videos.length,
                             itemBuilder: (context, index) {
-                              final url = remoteFour[index];
+                              final url = videos[index];
 
                               // Dynamische Größe EXAKT wie bei Images
                               const double nameHeight = 30.0;
@@ -383,7 +383,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                 width: tileWidth,
                                 height: leftH,
                                 margin: EdgeInsets.only(
-                                  right: index < remoteFour.length - 1
+                                  right: index < videos.length - 1
                                       ? gridSpacing
                                       : 0,
                                 ),
@@ -480,21 +480,12 @@ class DetailsVideoMediaSection extends StatelessWidget {
         ? false
         : (videoAudioEnabled[url] ?? false); // Hero = IMMER OFF
     // Prüfe, ob es ein Trim-Video ist (für Icon-Ausblendung)
-    final isTrimmed = url.contains('_trim') || url.contains('_trimmed');
-    // Web: Solange eine frisch getrimmte Kachel existiert, sind alle anderen Videos gesperrt
-    final bool lockOtherInteractions = kIsWeb &&
-        recentlyTrimmedVideoUrls.isNotEmpty &&
-        !recentlyTrimmedVideoUrls.contains(url);
-    
+    final isTrimmed = ProfileMedia.isTrimmedVideo(url);
+
     return Stack(
       children: [
         Positioned.fill(
-          child: _buildVideoThumbNetwork(
-            context,
-            url,
-            isHero: isHero,
-            hideTrash: kIsWeb && recentlyTrimmedVideoUrls.contains(url),
-          ),
+          child: _buildVideoThumbNetwork(context, url, isHero: isHero),
         ),
         // Hero-Video-Overlay (star)
         if (isHero)
@@ -513,6 +504,45 @@ class DetailsVideoMediaSection extends StatelessWidget {
               ),
             ),
           ),
+        if (!isHero && !isDeleteMode)
+          Positioned(
+            top: 2,
+            left: 2,
+            child: IconButton(
+              tooltip: '★ ${fileNameFromUrl(url)}',
+              constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+              padding: EdgeInsets.zero,
+              icon: const Icon(
+                Icons.star_border,
+                size: 23,
+                color: Colors.white,
+                shadows: [Shadow(blurRadius: 3)],
+              ),
+              onPressed: () => setHeroVideo(url),
+            ),
+          ),
+        if (!isHero && !isDeleteMode && !isTrimmed && onTrimVideo != null)
+          Positioned(
+            left: 6,
+            bottom: 6,
+            child: IconButton(
+              constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+              padding: EdgeInsets.zero,
+              style: IconButton.styleFrom(
+                backgroundColor: const Color(0x50000000),
+                side: const BorderSide(color: Colors.white38),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              icon: const Icon(
+                Icons.content_cut,
+                size: 16,
+                color: Colors.white,
+              ),
+              onPressed: () => onTrimVideo!(url),
+            ),
+          ),
         // Audio ON/OFF Toggle (oben rechts) - nur auf Mobile/Desktop, nicht im Web
         // und nur wenn kein Trim-Video
         if (!kIsWeb && !isTrimmed)
@@ -520,13 +550,11 @@ class DetailsVideoMediaSection extends StatelessWidget {
             top: 4,
             right: 6,
             child: MouseRegion(
-              cursor: (isHero || lockOtherInteractions)
+              cursor: isHero
                   ? SystemMouseCursors.basic
                   : SystemMouseCursors.click,
               child: GestureDetector(
-                onTap: (isHero || lockOtherInteractions)
-                    ? null
-                    : () => toggleVideoAudio(url),
+                onTap: isHero ? null : () => toggleVideoAudio(url),
                 child: Container(
                   width: 40,
                   height: 40,
@@ -537,11 +565,19 @@ class DetailsVideoMediaSection extends StatelessWidget {
                           blendMode: BlendMode.srcIn,
                           shaderCallback: (bounds) =>
                               const LinearGradient(
-                                colors: [AppColors.magenta, AppColors.lightBlue],
+                                colors: [
+                                  AppColors.magenta,
+                                  AppColors.lightBlue,
+                                ],
                                 begin: Alignment.topCenter,
                                 end: Alignment.bottomCenter,
                               ).createShader(
-                                Rect.fromLTWH(0, 0, bounds.width, bounds.height),
+                                Rect.fromLTWH(
+                                  0,
+                                  0,
+                                  bounds.width,
+                                  bounds.height,
+                                ),
                               ),
                           child: const Icon(
                             Icons.volume_up,
@@ -567,15 +603,11 @@ class DetailsVideoMediaSection extends StatelessWidget {
     BuildContext context,
     String url, {
     required bool isHero,
-    bool hideTrash = false,
   }) {
     final selected = selectedRemoteVideos.contains(url);
 
     // Hero-Video bekommt GMBC Gradient Border
     if (isHero) {
-      final bool lockHeroInteractions = kIsWeb &&
-          recentlyTrimmedVideoUrls.isNotEmpty &&
-          !recentlyTrimmedVideoUrls.contains(url);
       return AspectRatio(
         aspectRatio: 9 / 16,
         child: Container(
@@ -613,10 +645,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
                       if (snapshot.hasData &&
                           snapshot.data != null &&
                           snapshot.data!.isNotEmpty) {
-                        return Image.memory(
-                          snapshot.data!,
-                          fit: BoxFit.cover,
-                        );
+                        return Image.memory(snapshot.data!, fit: BoxFit.cover);
                       }
                       return Container(color: Colors.black26);
                     },
@@ -626,13 +655,9 @@ class DetailsVideoMediaSection extends StatelessWidget {
                   right: 6,
                   bottom: 6,
                   child: MouseRegion(
-                    cursor: lockHeroInteractions
-                        ? SystemMouseCursors.basic
-                        : SystemMouseCursors.click,
+                    cursor: SystemMouseCursors.click,
                     child: GestureDetector(
-                      onTap: lockHeroInteractions
-                          ? null
-                          : () => onTrashIconTap(url),
+                      onTap: () => onTrashIconTap(url),
                       child: Container(
                         width: 32,
                         height: 32,
@@ -660,19 +685,21 @@ class DetailsVideoMediaSection extends StatelessWidget {
                     ),
                   ),
                 ),
-                // Trim Icon (unten links) - nur für Hero-Video in Galerie,
-                // solange kein frisch getrimmtes Video auf „Fertig stellen" wartet.
-                if (onTrimVideo != null &&
-                    recentlyTrimmedVideoUrls.isEmpty &&
-                    !url.contains('_trim') &&
-                    !url.contains('_trimmed'))
+                // Trim Icon (unten links) - Hero: nutzt onTrimHeroVideo (setzt training.heroVideoUrl korrekt),
+                // sonst onTrimVideo. Nur solange kein frisch getrimmtes Video auf „Fertig stellen" wartet.
+                if (!isDeleteMode &&
+                    ((isHero && onTrimHeroVideo != null) ||
+                        (!isHero && onTrimVideo != null)) &&
+                    !ProfileMedia.isTrimmedVideo(url))
                   Positioned(
                     left: 6,
                     bottom: 6,
                     child: MouseRegion(
                       cursor: SystemMouseCursors.click,
                       child: GestureDetector(
-                        onTap: () => onTrimVideo!(url),
+                        onTap: isHero
+                            ? onTrimHeroVideo
+                            : () => onTrimVideo!(url),
                         child: Container(
                           padding: const EdgeInsets.all(6),
                           decoration: BoxDecoration(
@@ -689,27 +716,26 @@ class DetailsVideoMediaSection extends StatelessWidget {
                       ),
                     ),
                   ),
-                // Bereits getrimmte Videos: zeige Schere in GMBC-Gradient,
-                // Tipp: bei Tap wird derselbe Trim-Flow aufgerufen,
-                // der den Hinweis-Snackbar "Original erneut hochladen" zeigt.
-                if (url.contains('_trim') || url.contains('_trimmed'))
+                // Bereits getrimmte Videos: zeige Schere in GMBC-Gradient.
+                // Bei Tap: Hero nutzt onTrimHeroVideo (zeigt Hinweis), sonst onTrimVideo (zeigt Hinweis).
+                if (ProfileMedia.isTrimmedVideo(url))
                   Positioned(
                     left: 6,
                     bottom: 6,
                     child: MouseRegion(
                       cursor: SystemMouseCursors.click,
                       child: GestureDetector(
-                        onTap: onTrimVideo == null
-                            ? null
-                            : () => onTrimVideo!(url),
+                        onTap: isHero
+                            ? onTrimHeroVideo
+                            : (onTrimVideo == null
+                                  ? null
+                                  : () => onTrimVideo!(url)),
                         child: Container(
                           padding: const EdgeInsets.all(6),
                           decoration: BoxDecoration(
                             color: const Color(0x30000000),
                             borderRadius: BorderRadius.circular(8),
-                            border: Border.all(
-                              color: const Color(0x66FFFFFF),
-                            ),
+                            border: Border.all(color: const Color(0x66FFFFFF)),
                           ),
                           child: ShaderMask(
                             shaderCallback: (bounds) => const LinearGradient(
@@ -756,97 +782,57 @@ class DetailsVideoMediaSection extends StatelessWidget {
                   if (snapshot.hasData &&
                       snapshot.data != null &&
                       snapshot.data!.isNotEmpty) {
-                    return Image.memory(
-                      snapshot.data!,
-                      fit: BoxFit.cover,
-                    );
+                    return Image.memory(snapshot.data!, fit: BoxFit.cover);
                   }
                   return Container(color: Colors.black26);
                 },
               ),
-            // Tap: setzt Hero-Video (nur wenn nicht bereits Hero)
-            // Web: Kachel erst klickbar, wenn JPEG-Thumbnail vorhanden ist
-            // UND keine andere frisch getrimmte Kachel gerade auf „Fertig stellen" wartet
-            if (!isHero &&
-                (!kIsWeb ||
-                    !(kIsWeb &&
-                        recentlyTrimmedVideoUrls.isNotEmpty &&
-                        !recentlyTrimmedVideoUrls.contains(url))))
-              Positioned.fill(
-                child: MouseRegion(
-                  cursor: (kIsWeb &&
-                          recentlyTrimmedVideoUrls.isNotEmpty &&
-                          !recentlyTrimmedVideoUrls.contains(url))
-                      ? SystemMouseCursors.basic
-                      : SystemMouseCursors.click,
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      onTap: (kIsWeb &&
-                              recentlyTrimmedVideoUrls.isNotEmpty &&
-                              !recentlyTrimmedVideoUrls.contains(url))
-                          ? null
-                          : () => setHeroVideo(url),
+            Positioned.fill(
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  onTap: () =>
+                      isDeleteMode ? onTrashIconTap(url) : setHeroVideo(url),
+                ),
+              ),
+            ),
+            Positioned(
+              right: 6,
+              bottom: 6,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  onTap: () => onTrashIconTap(url),
+                  child: Container(
+                    width: 32,
+                    height: 32,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: selected ? null : const Color(0x30000000),
+                      gradient: selected
+                          ? Theme.of(
+                              context,
+                            ).extension<AppGradients>()!.magentaBlue
+                          : null,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: selected
+                            ? AppColors.lightBlue.withValues(alpha: 0.7)
+                            : const Color(0x66FFFFFF),
+                      ),
+                    ),
+                    child: const Icon(
+                      Icons.delete_outline,
+                      color: Colors.white,
+                      size: 16,
                     ),
                   ),
                 ),
               ),
-            // Trash Icon (unten rechts) mit Cursor Pointer
-            // Web: bleibt sichtbar, außer auf der einen „Fertig stellen"-Kachel (hideTrash=true)
-            if (!hideTrash)
-              Positioned(
-                right: 6,
-                bottom: 6,
-                child: MouseRegion(
-                  cursor: (kIsWeb &&
-                          recentlyTrimmedVideoUrls.isNotEmpty &&
-                          !recentlyTrimmedVideoUrls.contains(url))
-                      ? SystemMouseCursors.basic
-                      : SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: (kIsWeb &&
-                            recentlyTrimmedVideoUrls.isNotEmpty &&
-                            !recentlyTrimmedVideoUrls.contains(url))
-                        ? null
-                        : () => onTrashIconTap(url),
-                    child: Container(
-                      width: 32,
-                      height: 32,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: selected ? null : const Color(0x30000000),
-                        gradient: selected
-                            ? Theme.of(
-                                context,
-                              ).extension<AppGradients>()!.magentaBlue
-                            : null,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: selected
-                              ? AppColors.lightBlue.withValues(alpha: 0.7)
-                              : const Color(0x66FFFFFF),
-                        ),
-                      ),
-                      child: const Icon(
-                        Icons.delete_outline,
-                        color: Colors.white,
-                        size: 16,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            // Web-Only: kleiner "Fertig stellen"-Button auf der Kachel,
-            // der exakt denselben Tap auslöst wie ein Klick auf die ganze Kachel.
-            // Variante A: nur auf der „hängenden" Trim-Kachel anzeigen:
-            //  - Web
-            //  - nicht Hero
-            //  - URL ist als „frisch getrimmt" markiert (recentlyTrimmedVideoUrls)
-            //  - JPEG-Thumbnail ist bereits vorhanden
-            if (!isHero &&
+            ),
+            if (!isDeleteMode &&
                 kIsWeb &&
-                recentlyTrimmedVideoUrls.contains(url) &&
-                (thumbUrlForMedia?.call(url)?.isNotEmpty ?? false))
+                recentlyTrimmedVideoUrls.contains(url))
               Positioned(
                 left: 6,
                 bottom: 6,
@@ -861,9 +847,9 @@ class DetailsVideoMediaSection extends StatelessWidget {
                       ),
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(6),
-                        gradient: Theme.of(context)
-                            .extension<AppGradients>()!
-                            .magentaBlue,
+                        gradient: Theme.of(
+                          context,
+                        ).extension<AppGradients>()!.magentaBlue,
                         border: Border.all(color: const Color(0x66FFFFFF)),
                       ),
                       child: const Text(
@@ -893,26 +879,19 @@ class DetailsVideoMediaSection extends StatelessWidget {
   }
 
   Widget _buildWebThumbnail(String url) {
-    final thumbUrl = thumbUrlForMedia?.call(url);
-    // 1) Bevorzugt: JPEG-Thumb aus Firestore (Backend)
-    if (thumbUrl != null && thumbUrl.isNotEmpty) {
-      return Image.network(
-        thumbUrl,
-        fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) {
-          return Container(
-            color: Colors.black26,
-            child: const Icon(
-              Icons.play_circle_outline,
-              color: Colors.white70,
-              size: 48,
-            ),
-          );
-        },
-      );
-    }
+    return Image(
+      image: GalleryVideoPoster(
+        avatarId: avatarId,
+        mediaId: url,
+        videoUrl: url,
+        thumbnailUrl: thumbUrlForMedia?.call(url),
+      ),
+      fit: BoxFit.cover,
+      errorBuilder: (context, error, stack) => _buildPlayerFallback(url),
+    );
+  }
 
-    // 2) Fallback: wie im Delete-Dialog – echten Video-Frame über VideoPlayer zeigen
+  Widget _buildPlayerFallback(String url) {
     return FutureBuilder<VideoPlayerController?>(
       future: videoControllerForThumb(url),
       builder: (context, snapshot) {
@@ -933,11 +912,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
         // 3) Letzter Fallback: neutrale Placeholder-Kachel
         return Container(
           color: Colors.black26,
-          child: const Icon(
-            Icons.videocam,
-            color: Colors.white70,
-            size: 48,
-          ),
+          child: const Icon(Icons.videocam, color: Colors.white70, size: 48),
         );
       },
     );

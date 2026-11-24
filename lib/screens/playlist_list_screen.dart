@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../services/playlist_service.dart';
+import '../services/avatar_section_session.dart';
 import '../models/playlist_models.dart';
 import '../services/localization_service.dart';
 import 'package:provider/provider.dart';
@@ -166,19 +167,14 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
       return;
     }
 
-    // Cache-Check: Nur laden wenn force=true oder Daten leer
-    if (!force && _items.isNotEmpty) {
-      debugPrint('📦 PlaylistList: Cache-Hit (${_items.length} items) – skip reload');
-      // WICHTIG: Setze _loading auf false, falls es noch true ist
-      if (_loading && mounted) {
-        setState(() => _loading = false);
-      }
-      return;
-    }
-
-    if (mounted) setState(() => _loading = true);
+    if (!mounted) return;
+    if (_items.isEmpty) setState(() => _loading = true);
     try {
-      final items = await _svc.list(effectiveAvatarId);
+      final items = await _svc.list(
+        effectiveAvatarId,
+        visit: AvatarSectionSession.lookup(effectiveAvatarId),
+        fresh: force,
+      );
       if (!mounted) return;
       setState(() {
         _items = items;
@@ -286,7 +282,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
       arguments: p,
     );
     if (result == true) {
-      _load(); // Reload list after edit
+      _load(force: true); // Reload list after edit
     }
   }
 
@@ -962,6 +958,11 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
   }
 
   void _handleBackNavigation(BuildContext context) async {
+    if (ModalRoute.of(context)?.settings.arguments != null &&
+        Navigator.canPop(context)) {
+      Navigator.pop(context);
+      return;
+    }
     if (widget.fromScreen == 'avatar-list') {
       // Von "Meine Avatare" → zurück zu "Meine Avatare" (ALLE Screens schließen)
       Navigator.pushNamedAndRemoveUntil(
@@ -1243,7 +1244,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
           ),
           IconButton(
             tooltip: loc.t('avatars.refreshTooltip'),
-            onPressed: _load,
+            onPressed: () => _load(force: true),
             icon: Builder(
               builder: (context) {
                 final grad = Theme.of(
@@ -1303,7 +1304,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                 const SizedBox.shrink(),
                 Expanded(
                   child: RefreshIndicator(
-                    onRefresh: _load,
+                    onRefresh: () => _load(force: true),
                     child: _items.isEmpty
                         ? ListView(
                             physics: const AlwaysScrollableScrollPhysics(),

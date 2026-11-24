@@ -145,9 +145,9 @@
 ### 1. Stripe Keys setzen
 ```bash
 cd functions
-firebase functions:config:set stripe.secret_key="sk_test_..."
-firebase functions:config:set stripe.webhook_secret="whsec_..."
-firebase functions:config:set app.url="http://localhost:4202"
+firebase functions:config:set stripe.secret_key="sk_test_..." --project hauau-dev
+firebase functions:config:set stripe.webhook_secret="whsec_..." --project hauau-dev
+firebase functions:config:set app.url="http://localhost:4202" --project hauau-dev
 ```
 
 ### 2. NPM Dependencies
@@ -158,7 +158,7 @@ npm install stripe pdfkit @google-cloud/storage @types/pdfkit
 
 ### 3. Functions deployen
 ```bash
-firebase deploy --only functions
+firebase deploy --only functions --project hauau-dev
 ```
 
 ### 4. Stripe Webhook konfigurieren

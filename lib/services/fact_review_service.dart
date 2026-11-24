@@ -1,8 +1,6 @@
 import 'dart:convert';
 
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:http/http.dart' as http;
-import 'package:sunriza26/services/env_service.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 
 class FactHistoryEntry {
   final String action;
@@ -79,7 +77,7 @@ class FactItem {
 class FactListResponse {
   final List<FactItem> items;
   final bool hasMore;
-  final int? nextCursor;
+  final String? nextCursor;
 
   FactListResponse({
     required this.items,
@@ -96,47 +94,26 @@ class FactListResponse {
                 .toList() ??
             const [],
         hasMore: json['has_more'] == true,
-        nextCursor: (json['next_cursor'] as num?)?.toInt(),
+        nextCursor: json['next_cursor'] as String?,
       );
 }
 
 class FactReviewService {
-  final FirebaseAuth _auth = FirebaseAuth.instance;
+  final _functions = FirebaseFunctions.instanceFor(region: 'us-central1');
 
   Future<FactListResponse> fetchFacts(
     String avatarId, {
     String status = 'pending',
     int limit = 20,
-    int? cursor,
+    String? cursor,
   }) async {
-    final user = _auth.currentUser;
-    if (user == null) throw Exception('Nicht angemeldet');
-    final base = EnvService.pineconeApiBaseUrl();
-    if (base.isEmpty) throw Exception('PINECONE_API_BASE_URL fehlt');
-
-    final uri = Uri.parse('$base/avatar/facts/list');
-    final body = <String, dynamic>{
-      'user_id': user.uid,
+    final result = await _functions.httpsCallable('listAvatarFacts').call({
       'avatar_id': avatarId,
       'status': status,
       'limit': limit,
-    };
-    if (cursor != null) body['cursor'] = cursor;
-
-    final res = await http
-        .post(
-          uri,
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 15));
-
-    if (res.statusCode >= 200 && res.statusCode < 300) {
-      final Map<String, dynamic> json =
-          jsonDecode(res.body) as Map<String, dynamic>;
-      return FactListResponse.fromJson(json);
-    }
-    throw Exception('HTTP ${res.statusCode}: ${res.body}');
+      'cursor': ?cursor,
+    });
+    return FactListResponse.fromJson(_response(result.data));
   }
 
   Future<FactItem> updateFact(
@@ -145,35 +122,18 @@ class FactReviewService {
     required String newStatus,
     String? note,
   }) async {
-    final user = _auth.currentUser;
-    if (user == null) throw Exception('Nicht angemeldet');
-    final base = EnvService.pineconeApiBaseUrl();
-    if (base.isEmpty) throw Exception('PINECONE_API_BASE_URL fehlt');
-
-    final uri = Uri.parse('$base/avatar/facts/update');
-    final body = <String, dynamic>{
-      'user_id': user.uid,
+    final result = await _functions.httpsCallable('updateAvatarFact').call({
       'avatar_id': avatarId,
       'fact_id': factId,
       'new_status': newStatus,
-      'note': note,
-    };
-
-    final res = await http
-        .post(
-          uri,
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 15));
-
-    if (res.statusCode >= 200 && res.statusCode < 300) {
-      final Map<String, dynamic> json =
-          jsonDecode(res.body) as Map<String, dynamic>;
-      final factJson = json['fact'] as Map<String, dynamic>?;
-      if (factJson == null) throw Exception('Antwort ohne Fakt');
-      return FactItem.fromJson(factJson);
-    }
-    throw Exception('HTTP ${res.statusCode}: ${res.body}');
+      'note': ?note,
+    });
+    return FactItem.fromJson(
+      _response(result.data)['fact'] as Map<String, dynamic>,
+    );
   }
+
+  // Callable results can contain nested platform maps on Android and iOS.
+  Map<String, dynamic> _response(dynamic value) =>
+      jsonDecode(jsonEncode(value)) as Map<String, dynamic>;
 }

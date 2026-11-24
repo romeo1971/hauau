@@ -13,7 +13,8 @@ Alle Production-Services laufen jetzt auf:
 ### Cloud Functions (Firebase):
 - `functions/src/memoryApi.ts` → `avatarMemoryInsert` 
 - `functions/src/avatarChat.ts` → `avatarChat`
-- URL: `https://us-central1-hauau-prod.cloudfunctions.net/`
+- `functions/src/factReview.ts` → `listAvatarFacts`, `updateAvatarFact` und `syncReviewedFact`
+- Flutter verwendet für die Faktenfreigabe das Firebase-Projekt des Einstiegspunkts. Lokal und in Dev ist das standardmäßig `hauau-dev`, im Prod-Build `hauau-prod`. Die Funktionen laufen in `us-central1`.
 
 ### Modal Apps:
 - Dynamics → `modal_dynamics.py`

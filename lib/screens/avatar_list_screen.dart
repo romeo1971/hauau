@@ -1,18 +1,21 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import '../theme/app_theme.dart';
-import 'package:firebase_core/firebase_core.dart';
 import '../models/avatar_data.dart' as model;
 import '../widgets/app_drawer.dart';
 import '../services/avatar_service.dart';
 import '../services/localization_service.dart';
 // import '../services/fact_review_service.dart';
-import 'avatar_review_facts_screen.dart';
+import '../services/avatar_section_session.dart';
 import 'package:provider/provider.dart';
 import '../widgets/custom_text_field.dart';
 import 'package:flutter/services.dart';
 
 class AvatarListScreen extends StatefulWidget {
-  const AvatarListScreen({super.key});
+  final VoidCallback? onOpenMoments;
+
+  const AvatarListScreen({super.key, this.onOpenMoments});
 
   @override
   State<AvatarListScreen> createState() => _AvatarListScreenState();
@@ -21,6 +24,8 @@ class AvatarListScreen extends StatefulWidget {
 class _AvatarListScreenState extends State<AvatarListScreen>
     with AutomaticKeepAliveClientMixin {
   final AvatarService _avatarService = AvatarService();
+  StreamSubscription<User?>? _accounts;
+  StreamSubscription<List<model.AvatarData>>? _updates;
   List<model.AvatarData> _avatars = [];
   List<model.AvatarData> _filteredAvatars = [];
   bool _isLoading = true;
@@ -104,22 +109,69 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   @override
   void initState() {
     super.initState();
-    _loadAvatars();
+    _accounts = FirebaseAuth.instance.authStateChanges().listen((user) {
+      _updates?.cancel();
+      if (!mounted) return;
+      setState(() {
+        _avatars = [];
+        _filteredAvatars = [];
+        _currentPage = 0;
+        _isLoading = user != null;
+      });
+      if (user == null) return;
+      _updates = _avatarService.getUserAvatarsStream().listen(
+        (avatars) {
+          if (!mounted || user.uid != FirebaseAuth.instance.currentUser?.uid) {
+            return;
+          }
+          _avatars = avatars;
+          _isLoading = false;
+          _applyFilter();
+        },
+        onError: (Object error) {
+          if (!mounted || user.uid != FirebaseAuth.instance.currentUser?.uid) {
+            return;
+          }
+          _avatars = [];
+          _isLoading = false;
+          _applyFilter();
+          final loc = context.read<LocalizationService>();
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                loc.t('avatars.errorLoad', params: {'msg': error.toString()}),
+              ),
+            ),
+          );
+        },
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _accounts?.cancel();
+    _updates?.cancel();
+    _searchController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadAvatars() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
     setState(() {
       _isLoading = true;
     });
 
     try {
       final avatars = await _avatarService.getUserAvatars();
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
       setState(() {
         _avatars = avatars;
         _isLoading = false;
       });
       if (mounted) _applyFilter(resetPage: true);
     } on FirebaseException catch (e) {
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
       if (mounted) {
         final loc = context.read<LocalizationService>();
         final msg = e.code == 'failed-precondition'
@@ -135,6 +187,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         _isLoading = false;
       });
     } catch (e) {
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
       setState(() {
         _isLoading = false;
       });
@@ -574,14 +627,14 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           color: Colors.white,
                         ),
                         onPressed: () async {
-                          await Navigator.push(
+                          AvatarSectionSession.open(avatar);
+                          await Navigator.pushNamed(
                             context,
-                            MaterialPageRoute(
-                              builder: (_) => AvatarReviewFactsScreen(
-                                avatarId: avatar.id,
-                                fromScreen: 'avatar-list',
-                              ),
-                            ),
+                            '/avatar-review-facts',
+                            arguments: {
+                              'avatarId': avatar.id,
+                              'fromScreen': 'avatar-list',
+                            },
                           );
                         },
                       ),
@@ -596,6 +649,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           color: Colors.white,
                         ),
                         onPressed: () async {
+                          AvatarSectionSession.open(avatar);
                           await Navigator.pushNamed(
                             context,
                             '/media-gallery',
@@ -617,6 +671,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           color: Colors.white,
                         ),
                         onPressed: () async {
+                          AvatarSectionSession.open(avatar);
                           await Navigator.pushNamed(
                             context,
                             '/playlist-list',
@@ -637,7 +692,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           size: 18,
                           color: Colors.white,
                         ),
-                        onPressed: () async {
+                        onPressed: widget.onOpenMoments ?? () async {
                           await Navigator.pushNamed(
                             context,
                             '/moments',
@@ -659,13 +714,12 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           color: Colors.white,
                         ),
                         onPressed: () async {
+                          AvatarSectionSession.open(avatar);
                           await Navigator.pushNamed(
                             context,
                             '/avatar-details',
                             arguments: avatar,
                           );
-                          if (!mounted) return;
-                          await _loadAvatars();
                         },
                       ),
                     ],

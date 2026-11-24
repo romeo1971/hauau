@@ -16,9 +16,11 @@ import '../widgets/purchase_success_dialog.dart';
 
 /// Home Navigation mit TikTok-Style Bottom Bar
 class HomeNavigationScreen extends StatefulWidget {
-  final int initialIndex; // Startseite (0 = Explore, 1 = Meine Avatare)
+  static const int _momentsIndex = 3;
+  final int initialIndex;
 
   const HomeNavigationScreen({super.key, this.initialIndex = 0});
+  const HomeNavigationScreen.moments({super.key}) : initialIndex = _momentsIndex;
 
   @override
   State<HomeNavigationScreen> createState() => HomeNavigationScreenState();
@@ -43,7 +45,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
     // Screens einmalig initialisieren
     _exploreScreen = ExploreScreen(key: _exploreKey);
-    _avatarListScreen = const AvatarListScreen();
+    _avatarListScreen = AvatarListScreen(
+      onOpenMoments: () => _selectTab(HomeNavigationScreen._momentsIndex),
+    );
     _favoritesScreen = const FavoritesScreen();
     _momentsScreen = const MomentsScreen();
 
@@ -191,6 +195,13 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     setState(() => _activeChatAvatarId = null);
   }
 
+  void _selectTab(int index) {
+    setState(() {
+      _activeChatAvatarId = null;
+      _currentIndex = index;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -259,7 +270,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                       iconFilled: Icons.bookmarks,
                       iconOutlined: Icons.bookmarks_outlined,
                       label: 'Momente',
-                      index: 3,
+                      index: HomeNavigationScreen._momentsIndex,
                     ),
                   ],
                 ),
@@ -280,12 +291,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
     return Expanded(
       child: GestureDetector(
-        onTap: () {
-          if (_activeChatAvatarId != null) {
-            closeChat(); // Chat schließen
-          }
-          setState(() => _currentIndex = index);
-        },
+        onTap: () => _selectTab(index),
         behavior: HitTestBehavior.opaque, // WICHTIG: Gesamter Bereich klickbar
         child: Container(
           color: Colors.transparent, // Touch-Target vergrößern

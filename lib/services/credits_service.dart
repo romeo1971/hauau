@@ -41,10 +41,9 @@ class CreditsService {
     final uid = _auth.currentUser?.uid;
     if (uid == null) return;
     try {
-      await _fs
-          .collection('users')
-          .doc(uid)
-          .set({'voiceCloneChatChars': chars}, SetOptions(merge: true));
+      await _fs.collection('users').doc(uid).set({
+        'voiceCloneChatChars': chars,
+      }, SetOptions(merge: true));
     } catch (_) {}
   }
 
@@ -56,6 +55,7 @@ class CreditsService {
     required String actionType, // z.B. 'dynamics', 'liveAvatar', 'voiceClone'
     String? avatarId,
     Map<String, dynamic>? metadata,
+    String? generationRequestId,
   }) async {
     try {
       final fn = _functions.httpsCallable('spendServiceCredits');
@@ -64,6 +64,8 @@ class CreditsService {
         'service': actionType,
         if (avatarId != null) 'avatarId': avatarId,
         if (metadata != null) 'metadata': metadata,
+        if (generationRequestId != null)
+          'generationRequestId': generationRequestId,
       });
       final data = result.data as Map?;
       return data?['ok'] == true;

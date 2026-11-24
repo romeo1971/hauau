@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../models/shared_moment.dart';
+import 'avatar_section_session.dart';
 
 class SharedMomentsService {
   final _fs = FirebaseFirestore.instance;
@@ -50,13 +51,15 @@ class SharedMomentsService {
     return mediaDecision;
   }
 
-  Future<List<SharedMoment>> list(String avatarId) async {
+  Future<List<SharedMoment>> list(
+    String avatarId, {
+    AvatarSectionSession? visit,
+  }) async {
     final uid = _auth.currentUser?.uid;
     if (uid == null) return [];
-    final qs = await _col(
-      uid,
-      avatarId,
-    ).orderBy('decidedAt', descending: true).limit(500).get();
+    final collection = _col(uid, avatarId);
+    final query = collection.orderBy('decidedAt', descending: true).limit(500);
+    final qs = await (visit?.rows(collection.path, query) ?? query.get());
     return qs.docs.map((d) => SharedMoment.fromMap(d.data())).toList();
   }
 }
