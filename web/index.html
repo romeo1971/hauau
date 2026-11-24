@@ -17,6 +17,11 @@
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
+  <script>
+    if (location.hash.split('?')[0] === '#/media-gallery') {
+      document.documentElement.style.backgroundColor = '#000';
+    }
+  </script>
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="hauau - HOW•ARE•U - Your AI Assistant.">
 

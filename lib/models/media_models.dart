@@ -1,5 +1,13 @@
 enum AvatarMediaType { image, video, audio, document }
 
+enum MediaPriceSource { free, individual, global, unset }
+
+typedef ResolvedMediaPrice = ({
+  double amount,
+  String currency,
+  MediaPriceSource source,
+});
+
 /// Audio Cover Image (max 5 pro Audio Asset)
 class AudioCoverImage {
   final String url;          // Full-size Cover URL
@@ -46,8 +54,14 @@ class AvatarMedia {
   final List<String>? tags; // KI-generierte Tags für Bilderkennung
   final String? originalFileName; // Originaler Dateiname für Anzeige
   final bool? isFree; // true = kostenlos, false = kostenpflichtig
-  final double? price; // Preis (null wenn isFree oder kostenlos)
-  final String? currency; // Währung (€ oder $), Default: €
+  final double? _individualPrice;
+  final String? _individualCurrency;
+  final ResolvedMediaPrice? resolvedPrice;
+  double? get price => resolvedPrice?.source == MediaPriceSource.unset
+      ? null
+      : resolvedPrice?.amount ?? _individualPrice;
+  String? get currency => resolvedPrice?.currency ?? _individualCurrency;
+  final bool useGlobalPrice;
   final double? platformFeePercent; // Platform-Provision (0-100), Default: 20%
   final bool? voiceClone; // true = Voice Clone Audio für ElevenLabs
   final List<AudioCoverImage>? coverImages; // Audio Cover Images (max 5), nur für Audio
@@ -64,20 +78,70 @@ class AvatarMedia {
     this.tags,
     this.originalFileName,
     this.isFree,
-    this.price,
-    this.currency,
+    double? price,
+    this.useGlobalPrice = false,
+    String? currency,
+    this.resolvedPrice,
     this.platformFeePercent,
     this.voiceClone,
     this.coverImages,
-  });
+  }) : _individualPrice = price,
+       _individualCurrency = currency;
 
   bool get isPortrait => aspectRatio != null && aspectRatio! < 1.0;
   bool get isLandscape => aspectRatio != null && aspectRatio! > 1.0;
 
+  bool isSameItem(AvatarMedia other) =>
+      avatarId == other.avatarId && type == other.type && id == other.id;
+
+  ResolvedMediaPrice resolvePrice(Map? standard) => _resolvePrice(
+    isFree,
+    _individualPrice,
+    _individualCurrency,
+    useGlobalPrice,
+    standard,
+  );
+
+  static ResolvedMediaPrice _resolvePrice(
+    bool? isFree,
+    double? price,
+    String? currency,
+    bool useGlobalPrice,
+    Map? standard,
+  ) {
+    final globalCurrency = standard?['currency'] as String? ?? 'EUR';
+    if (isFree == true) {
+      return (
+        amount: 0,
+        currency: currency ?? globalCurrency,
+        source: MediaPriceSource.free,
+      );
+    }
+    if (standard?['enabled'] == true && (useGlobalPrice || price == null)) {
+      return (
+        amount: (standard?['price'] as num?)?.toDouble() ?? 0,
+        currency: globalCurrency,
+        source: MediaPriceSource.global,
+      );
+    }
+    if (price != null) {
+      return (
+        amount: price,
+        currency: currency ?? 'EUR',
+        source: MediaPriceSource.individual,
+      );
+    }
+    return (
+      amount: 0,
+      currency: globalCurrency,
+      source: MediaPriceSource.unset,
+    );
+  }
+
   // Ist Media kostenlos? (isFree=true ODER price=0 ODER price=null)
   bool get isFreeMedia => isFree == true || price == null || price == 0.0;
 
-  factory AvatarMedia.fromMap(Map<String, dynamic> map) {
+  factory AvatarMedia.fromMap(Map<String, dynamic> map, {Map? globalPricing}) {
     int toMillis(dynamic v) {
       if (v == null) return 0;
       if (v is num) return v.toInt();
@@ -135,7 +199,20 @@ class AvatarMedia {
         mediaType = AvatarMediaType.image;
     }
 
+    final price = (map['price'] as num?)?.toDouble();
+    final currency = map['currency'] as String?;
+    final isFree = map['isFree'] as bool?;
+    final useGlobalPrice = map['useGlobalPrice'] == true;
     return AvatarMedia(
+      resolvedPrice: globalPricing == null
+          ? null
+          : _resolvePrice(
+              isFree,
+              price,
+              currency,
+              useGlobalPrice,
+              globalPricing[mediaType.name] as Map?,
+            ),
       id: (map['id'] as String?) ?? '',
       avatarId: (map['avatarId'] as String?) ?? '',
       type: mediaType,
@@ -146,9 +223,10 @@ class AvatarMedia {
       aspectRatio: (map['aspectRatio'] as num?)?.toDouble(),
       tags: (map['tags'] as List<dynamic>?)?.cast<String>(),
       originalFileName: map['originalFileName'] as String?,
-      isFree: map['isFree'] as bool?,
-      price: (map['price'] as num?)?.toDouble(),
-      currency: map['currency'] as String?,
+      isFree: isFree,
+      price: price,
+      useGlobalPrice: useGlobalPrice,
+      currency: currency,
       platformFeePercent: (map['platformFeePercent'] as num?)?.toDouble(),
       voiceClone: map['voiceClone'] as bool?,
       coverImages: (map['coverImages'] as List<dynamic>?)
@@ -186,8 +264,9 @@ class AvatarMedia {
       if (tags != null) 'tags': tags,
       if (originalFileName != null) 'originalFileName': originalFileName,
       if (isFree != null) 'isFree': isFree,
-      if (price != null) 'price': price,
-      if (currency != null) 'currency': currency,
+      if (_individualPrice != null) 'price': _individualPrice,
+      if (useGlobalPrice) 'useGlobalPrice': true,
+      if (_individualCurrency != null) 'currency': _individualCurrency,
       if (platformFeePercent != null) 'platformFeePercent': platformFeePercent,
       if (voiceClone != null) 'voiceClone': voiceClone,
       if (coverImages != null && coverImages!.isNotEmpty)

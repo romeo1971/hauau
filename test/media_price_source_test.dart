@@ -1,0 +1,60 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sunriza26/models/media_models.dart';
+
+void main() {
+  const individual = {'price': 2, 'currency': 'USD'};
+  const global = {'price': 7, 'currency': 'EUR', 'enabled': true};
+  final disabled = {...global, 'enabled': false};
+
+  for (final type in AvatarMediaType.values) {
+    test(
+      '${type.name} retains the individual amount and currency when switching sources',
+      () {
+        final data = {'type': type.name, ...individual, 'useGlobalPrice': true};
+        final active = AvatarMedia.fromMap(
+          data,
+          globalPricing: {type.name: global},
+        );
+        expect(active.price, 7);
+        expect(active.currency, 'EUR');
+        expect(active.resolvedPrice?.source, MediaPriceSource.global);
+        final stored = active.toMap();
+        expect(stored['price'], 2);
+        expect(stored['currency'], 'USD');
+        final inactive = AvatarMedia.fromMap(
+          stored,
+          globalPricing: {type.name: disabled},
+        );
+        expect(inactive.price, 2);
+        expect(inactive.currency, 'USD');
+        expect(inactive.resolvedPrice?.source, MediaPriceSource.individual);
+        expect(inactive.resolvePrice(global), active.resolvedPrice);
+      },
+    );
+  }
+
+  test('legacy, equal and zero individual prices keep their source', () {
+    for (final amount in [0, 2, 7]) {
+      final media = AvatarMedia.fromMap({'type': 'audio', 'price': amount});
+      expect(media.resolvePrice(global).source, MediaPriceSource.individual);
+      expect(media.resolvePrice(disabled).amount, amount);
+    }
+  });
+
+  test('an unpriced file inherits only an active standard', () {
+    final media = AvatarMedia.fromMap({'type': 'audio'});
+    expect(media.resolvePrice(global).amount, 7);
+    expect(media.resolvePrice(disabled).source, MediaPriceSource.unset);
+    expect(media.resolvePrice(null).source, MediaPriceSource.unset);
+  });
+
+  test('explicitly free files stay free with either selection', () {
+    final media = AvatarMedia.fromMap({
+      ...individual,
+      'isFree': true,
+      'useGlobalPrice': true,
+    });
+    expect(media.resolvePrice(global).source, MediaPriceSource.free);
+    expect(media.resolvePrice(disabled).amount, 0);
+  });
+}

@@ -223,6 +223,7 @@ class DocThumbService {
         if (oldData['originalFileName'] != null)
           'originalFileName': oldData['originalFileName'],
         if (oldData['isFree'] != null) 'isFree': oldData['isFree'],
+        if (oldData['useGlobalPrice'] == true) 'useGlobalPrice': true,
         if (oldData['price'] != null) 'price': oldData['price'],
         if (oldData['currency'] != null) 'currency': oldData['currency'],
       });

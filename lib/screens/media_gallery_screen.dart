@@ -19,6 +19,7 @@ import 'package:image/image.dart' as img;
 import '../widgets/custom_price_field.dart';
 import '../widgets/custom_currency_select.dart';
 import '../widgets/image_video_pricing_box.dart';
+import '../widgets/media_price_amount.dart';
 import 'dart:ui' as ui;
 import '../services/media_service.dart';
 import '../services/avatar_section_session.dart';
@@ -30,6 +31,7 @@ import '../services/playlist_service.dart';
 import '../models/playlist_models.dart';
 import '../services/localization_service.dart';
 import 'package:provider/provider.dart';
+import 'package:intl/intl.dart' show NumberFormat;
 import 'package:video_player/video_player.dart';
 import 'package:pdfx/pdfx.dart';
 import 'package:archive/archive.dart' as zip;
@@ -37,6 +39,7 @@ import 'package:audioplayers/audioplayers.dart';
 import '../theme/app_theme.dart';
 import '../widgets/video_player_widget.dart';
 import '../widgets/media/gallery_video_poster.dart';
+import '../widgets/media/gallery_network_thumbnail.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
 import '../services/avatar_service.dart';
 import '../web/web_helpers.dart' as web;
@@ -97,6 +100,29 @@ class MediaGalleryScreen extends StatefulWidget {
   State<MediaGalleryScreen> createState() => _MediaGalleryScreenState();
 }
 
+class _AudioPriceDraft {
+  _AudioPriceDraft({
+    required this.useGlobal,
+    required this.ownText,
+    required this.ownCurrency,
+  });
+
+  bool useGlobal;
+  String? ownText;
+  String ownCurrency;
+
+  double? get ownAmount =>
+      double.tryParse((ownText ?? '').replaceAll(',', '.'));
+
+  bool showsGlobal(Map? standard) => useGlobal && standard?['enabled'] == true;
+
+  String fieldText(Map? standard) => showsGlobal(standard)
+      ? ((standard?['price'] as num?) ?? 0)
+            .toStringAsFixed(2)
+            .replaceAll('.', ',')
+      : ownText ?? '';
+}
+
 class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     with AutomaticKeepAliveClientMixin<MediaGalleryScreen> {
   final _mediaSvc = MediaService();
@@ -108,11 +134,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   int _loadGeneration = 0;
   String? _galleryUid;
   StreamSubscription<User?>? _authSubscription;
+  StreamSubscription<void>? _visitClosed;
+  StreamSubscription<AvatarMediaType>? _galleryChanges;
   Future<Set<String>>? _heroUrls;
   final _tabLoads = <AvatarMediaType, Future<void>>{};
   final _finishedTabs = <AvatarMediaType>{};
   bool _playlistLookupStarted = false;
-  final _coverLoads = <(String, String), Future<List<AudioCoverImage>>>{};
+  final _coverLoads = <(String, String), Future<int?>>{};
+  int? _refreshGeneration;
+  final _tabsToRevalidate = <AvatarMediaType>{};
   static (String, String)? _lastImageScope;
 
   // Effektive avatarId (aus Route oder SessionStorage)
@@ -154,11 +184,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   StreamSubscription? _completeSubscription;
   StreamSubscription? _durationSubscription;
   bool _audioBusy = false; // Busy-Guard für Audio-Operationen
-  final Set<String> _editingPriceMediaIds =
-      {}; // IDs der Medien mit offenen Price-Inputs
+  final _pendingPrices = <(String, AvatarMediaType, String)>{};
+  final _audioPriceDrafts = <String, _AudioPriceDraft>{};
   final Map<String, TextEditingController> _priceControllers =
       {}; // Controllers für Preis-Inputs
-  final Map<String, String> _tempCurrency = {}; // Temporäre Currency pro Media
 
   // Statische Referenz um Player über Hot-Reload hinweg zu tracken
   static AudioPlayer? _globalAudioPlayer;
@@ -426,6 +455,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           tags: media.tags,
           originalFileName: media.originalFileName,
           isFree: media.isFree,
+          useGlobalPrice: media.useGlobalPrice,
           price: media.price,
           currency: media.currency,
         );
@@ -579,12 +609,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     _stopAllPlayers();
 
     _galleryUid = FirebaseAuth.instance.currentUser?.uid;
+    var awaitingInitialUser = _galleryUid == null;
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) {
-      if (!mounted || _galleryUid == user?.uid) return;
+      if (!mounted || (!awaitingInitialUser && _galleryUid == user?.uid)) {
+        return;
+      }
+      awaitingInitialUser = false;
       _galleryUid = user?.uid;
       _load();
     });
-    _load();
+    if (!awaitingInitialUser) _load();
     _searchController.addListener(() {
       setState(() {
         _searchTerm = _searchController.text.toLowerCase();
@@ -594,49 +628,35 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   Future<void> _openGlobalPriceDialog() async {
-    final imageEnabled =
-        (_globalPricing['image']?['enabled'] as bool?) ?? false;
-    final videoEnabled =
-        (_globalPricing['video']?['enabled'] as bool?) ?? false;
-    final audioEnabled =
-        (_globalPricing['audio']?['enabled'] as bool?) ?? false;
-
-    final imagePrice =
-        (_globalPricing['image']?['price'] as num?)?.toDouble() ?? 0.0;
-    final videoPrice =
-        (_globalPricing['video']?['price'] as num?)?.toDouble() ?? 0.0;
-    final audioPrice =
-        (_globalPricing['audio']?['price'] as num?)?.toDouble() ?? 0.0;
-
-    final imageCurrency = _normalizeCurrencyToSymbol(
-      _globalPricing['image']?['currency'] as String?,
-    );
-    final videoCurrency = _normalizeCurrencyToSymbol(
-      _globalPricing['video']?['currency'] as String?,
-    );
-    final audioCurrency = _normalizeCurrencyToSymbol(
-      _globalPricing['audio']?['currency'] as String?,
-    );
-
-    final imageCtrl = TextEditingController(
-      text: imagePrice.toStringAsFixed(2).replaceAll('.', ','),
-    );
-    final videoCtrl = TextEditingController(
-      text: videoPrice.toStringAsFixed(2).replaceAll('.', ','),
-    );
-    final audioCtrl = TextEditingController(
-      text: audioPrice.toStringAsFixed(2).replaceAll('.', ','),
-    );
-
-    bool imgEnabled = imageEnabled;
-    bool vidEnabled = videoEnabled;
-    bool audEnabled = audioEnabled;
-
-    String imgCur = imageCurrency;
-    String vidCur = videoCurrency;
-    String audCur = audioCurrency;
-
-    await showDialog(
+    ScaffoldMessenger.of(context).removeCurrentSnackBar();
+    const types = {
+      'image': ('Bilder', Icons.image_outlined),
+      'video': ('Videos', Icons.videocam_outlined),
+      'document': ('Dokumente', Icons.description_outlined),
+      'audio': ('Audio', Icons.audiotrack),
+    };
+    final avatarId = _effectiveAvatarId;
+    final generation = _loadGeneration;
+    final previous = _globalPricing;
+    final enabled = {
+      for (final type in types.keys) type: previous[type]?['enabled'] == true,
+    };
+    final currencies = {
+      for (final type in types.keys)
+        type: _normalizeCurrencyToSymbol(
+          previous[type]?['currency'] as String?,
+        ),
+    };
+    final controllers = {
+      for (final type in types.keys)
+        type: TextEditingController(
+          text: ((previous[type]?['price'] as num?) ?? 0)
+              .toStringAsFixed(2)
+              .replaceAll('.', ','),
+        ),
+    };
+    var saving = false;
+    final route = DialogRoute<void>(
       context: context,
       builder: (ctx) {
         return StatefulBuilder(
@@ -694,92 +714,44 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  _buildGlobalPriceRow(
-                    label: 'Bilder',
-                    enabled: imgEnabled,
-                    onToggle: (v) => setLocal(() => imgEnabled = v),
-                    controller: imageCtrl,
-                    currency: imgCur,
-                    onCurrency: (v) => setLocal(() => imgCur = v ?? imgCur),
-                    icon: Icons.image_outlined,
-                  ),
-                  const SizedBox(height: 14),
-                  _buildGlobalPriceRow(
-                    label: 'Videos',
-                    enabled: vidEnabled,
-                    onToggle: (v) => setLocal(() => vidEnabled = v),
-                    controller: videoCtrl,
-                    currency: vidCur,
-                    onCurrency: (v) => setLocal(() => vidCur = v ?? vidCur),
-                    icon: Icons.videocam_outlined,
-                  ),
-                  const SizedBox(height: 14),
-                  _buildGlobalPriceRow(
-                    label: 'Dokumente',
-                    enabled:
-                        (_globalPricing['document']?['enabled'] as bool?) ??
-                        false,
-                    onToggle: (v) => setLocal(() {
-                      final cur =
-                          _globalPricing['document']?['currency'] as String? ??
-                          imgCur;
-                      _globalPricing['document'] = {
-                        'enabled': v,
-                        'price':
-                            double.tryParse(
-                              (_globalPricing['document']?['price']
-                                          ?.toString() ??
-                                      '0')
-                                  .toString(),
-                            ) ??
-                            0.0,
-                        'currency': cur,
-                      };
-                    }),
-                    controller: TextEditingController(
-                      text:
-                          ((_globalPricing['document']?['price'] as num?)
-                                      ?.toDouble() ??
-                                  0.0)
-                              .toStringAsFixed(2)
-                              .replaceAll('.', ','),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: SizedBox(
+                      width: 232,
+                      child: Text(
+                        ctx.watch<LocalizationService>().t(
+                          'gallery.price.enableHint',
+                        ),
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                        ),
+                      ),
                     ),
-                    currency:
-                        (_globalPricing['document']?['currency'] as String?) ??
-                        imgCur,
-                    onCurrency: (v) => setLocal(() {
-                      final cur = v ?? imgCur;
-                      final enabled =
-                          (_globalPricing['document']?['enabled'] as bool?) ??
-                          false;
-                      final price =
-                          (_globalPricing['document']?['price'] as num?)
-                              ?.toDouble() ??
-                          0.0;
-                      _globalPricing['document'] = {
-                        'enabled': enabled,
-                        'price': price,
-                        'currency': cur,
-                      };
-                    }),
-                    icon: Icons.description_outlined,
                   ),
-                  const SizedBox(height: 14),
-                  _buildGlobalPriceRow(
-                    label: 'Audio',
-                    enabled: audEnabled,
-                    onToggle: (v) => setLocal(() => audEnabled = v),
-                    controller: audioCtrl,
-                    currency: audCur,
-                    onCurrency: (v) => setLocal(() => audCur = v ?? audCur),
-                    icon: Icons.audiotrack,
-                  ),
+                  for (final entry in types.entries) ...[
+                    if (entry.key != types.keys.first)
+                      const SizedBox(height: 14),
+                    _buildGlobalPriceRow(
+                      label: entry.value.$1,
+                      icon: entry.value.$2,
+                      controller: controllers[entry.key]!,
+                      enabled: enabled[entry.key]!,
+                      onToggle: (v) => setLocal(() => enabled[entry.key] = v),
+                      currency: currencies[entry.key]!,
+                      onCurrency: (v) {
+                        if (v != null) {
+                          setLocal(() => currencies[entry.key] = v);
+                        }
+                      },
+                    ),
+                  ],
                 ],
               ),
             ),
             actions: [
               GmbcTextButton(
-                onPressed: () => Navigator.pop(ctx),
+                onPressed: saving ? null : () => Navigator.pop(ctx),
                 text: 'X',
                 width: 40,
                 height: 32,
@@ -790,49 +762,69 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 borderColor: Colors.white24,
               ),
               ElevatedButton(
-                onPressed: () async {
-                  // Parse Preise
-                  final imgPrice =
-                      double.tryParse(imageCtrl.text.replaceAll(',', '.')) ??
-                      0.0;
-                  final vidPrice =
-                      double.tryParse(videoCtrl.text.replaceAll(',', '.')) ??
-                      0.0;
-                  final audPrice =
-                      double.tryParse(audioCtrl.text.replaceAll(',', '.')) ??
-                      0.0;
-
-                  final payload = {
-                    'globalPricing': {
-                      'image': {
-                        'enabled': imgEnabled,
-                        'price': imgPrice,
-                        'currency': imgCur,
+                onPressed: saving
+                    ? null
+                    : () async {
+                        if (saving || !_currentLoad(generation)) return;
+                        final changes = <String, Map<String, dynamic>>{};
+                        for (final type in types.keys) {
+                          final amount =
+                              double.tryParse(
+                                controllers[type]!.text.replaceAll(',', '.'),
+                              ) ??
+                              0.0;
+                          final old = previous[type];
+                          if (enabled[type] == (old?['enabled'] == true) &&
+                              amount == (old?['price'] ?? 0) &&
+                              currencies[type] ==
+                                  _normalizeCurrencyToSymbol(
+                                    old?['currency'] as String?,
+                                  )) {
+                            continue;
+                          }
+                          changes[type] = {
+                            'enabled': enabled[type],
+                            'price': amount,
+                            'currency': currencies[type],
+                          };
+                        }
+                        if (changes.isEmpty) {
+                          Navigator.pop(ctx);
+                          return;
+                        }
+                        setLocal(() => saving = true);
+                        try {
+                          await FirebaseFirestore.instance
+                              .collection('avatars')
+                              .doc(avatarId)
+                              .update({
+                                for (final entry in changes.entries)
+                                  'globalPricing.${entry.key}': entry.value,
+                              });
+                          if (_currentLoad(generation)) {
+                            setState(() {
+                              _globalPricing = {..._globalPricing, ...changes};
+                              if (changes.containsKey('audio')) {
+                                _refreshAudioPriceFields();
+                              }
+                            });
+                          }
+                          if (ctx.mounted &&
+                              ModalRoute.of(ctx)?.isCurrent == true) {
+                            Navigator.pop(ctx);
+                          }
+                        } on FirebaseException {
+                          if (!ctx.mounted) return;
+                          setLocal(() => saving = false);
+                          ScaffoldMessenger.of(ctx).showSnackBar(
+                            buildErrorSnackBar(
+                              ctx.read<LocalizationService>().t(
+                                'avatars.details.saveFailed',
+                              ),
+                            ),
+                          );
+                        }
                       },
-                      'video': {
-                        'enabled': vidEnabled,
-                        'price': vidPrice,
-                        'currency': vidCur,
-                      },
-                      'audio': {
-                        'enabled': audEnabled,
-                        'price': audPrice,
-                        'currency': audCur,
-                      },
-                    },
-                  };
-
-                  await FirebaseFirestore.instance
-                      .collection('avatars')
-                      .doc(_effectiveAvatarId)
-                      .set(payload, SetOptions(merge: true));
-
-                  setState(() {
-                    _globalPricing =
-                        payload['globalPricing'] as Map<String, dynamic>;
-                  });
-                  if (context.mounted) Navigator.pop(ctx);
-                },
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.white,
                   foregroundColor: Colors.black,
@@ -860,7 +852,21 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         );
       },
     );
+    await Navigator.of(context, rootNavigator: true).push(route);
+    await route.completed;
+    for (final controller in controllers.values) {
+      controller.dispose();
+    }
   }
+
+  void _refreshAudioPriceFields() {
+    for (final entry in _audioPriceDrafts.entries) {
+      final controller = _priceControllers[entry.key]!;
+      final text = entry.value.fieldText(_globalPricing['audio']);
+      if (controller.text != text) controller.text = text;
+    }
+  }
+
   Widget _buildGlobalPriceRow({
     required String label,
     required bool enabled,
@@ -937,15 +943,18 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             Container(
               height: 40,
               width: double.infinity,
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    Color(0xFFE91E63),
-                    AppColors.lightBlue,
-                    Color(0xFF00E5FF),
-                  ],
-                ),
-                borderRadius: BorderRadius.only(
+              decoration: BoxDecoration(
+                color: const Color(0xFF393939),
+                gradient: enabled
+                    ? const LinearGradient(
+                        colors: [
+                          Color(0xFFE91E63),
+                          AppColors.lightBlue,
+                          Color(0xFF00E5FF),
+                        ],
+                      )
+                    : null,
+                borderRadius: const BorderRadius.only(
                   bottomLeft: Radius.circular(12),
                   bottomRight: Radius.circular(12),
                 ),
@@ -1059,6 +1068,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   @override
   void dispose() {
     _authSubscription?.cancel();
+    _visitClosed?.cancel();
+    _galleryChanges?.cancel();
     _searchController.dispose();
     // ValueNotifiers aufräumen
     _isUploadingNotifier.dispose();
@@ -1098,6 +1109,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     if (!mounted) return;
     final generation = ++_loadGeneration;
     final previousAvatar = _effectiveAvatarId;
+    _visitClosed?.cancel();
+    _galleryChanges?.cancel();
     _disposePreviewPlayers();
     _disposeAudioPlayers();
     setState(() {
@@ -1111,8 +1124,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       _items = [];
       _mediaToPlaylists = {};
       _globalPricing = {};
+      _audioPriceDrafts.clear();
       _heroUrls = null;
       _tabLoads.clear();
+      _tabsToRevalidate.clear();
       _finishedTabs.clear();
       _coverLoads.clear();
       _docPreviewTextFuture.clear();
@@ -1142,7 +1157,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         avatarId = avatars.first.id;
       }
       _effectiveAvatarId = avatarId;
-      final visit = AvatarSectionSession.lookup(avatarId);
+      final visit = AvatarSectionSession.resumeGallery(avatarId);
+      _watchGalleryVisit(visit, generation);
       if (previousAvatar != avatarId && visit != null) {
         _mediaTab = visit.galleryTab;
         _portrait = visit.galleryPortrait;
@@ -1167,13 +1183,24 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         );
         _tabLoads[_selectedType] = Future.value();
       } else {
+        _restoreGalleryTab(visit, _selectedType, generation);
         final settings = _readGallerySettings(
           avatarId,
           generation,
           fresh: false,
         );
         // Direct links also acquire an owner-scoped session on the first read.
-        if (visit == null) await settings;
+        if (visit == null) {
+          await settings;
+          if (!_currentLoad(generation)) return;
+          final opened = AvatarSectionSession.lookup(avatarId);
+          _watchGalleryVisit(opened, generation);
+          if (opened != null && previousAvatar != avatarId) {
+            _mediaTab = opened.galleryTab;
+            _portrait = opened.galleryPortrait;
+          }
+          _restoreGalleryTab(opened, _selectedType, generation);
+        }
         if (!_currentLoad(generation)) return;
         _heroUrls = settings;
         await _loadTab(_selectedType);
@@ -1192,23 +1219,87 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
-  /// Revalidate visited tabs without discarding their rows or decoded previews.
+  void _watchGalleryVisit(AvatarSectionSession? visit, int generation) {
+    _galleryChanges?.cancel();
+    _visitClosed?.cancel();
+    if (visit == null) return;
+    _galleryChanges = visit.galleryChanges.listen((type) {
+      if (!_currentLoad(generation) || !_finishedTabs.contains(type)) return;
+      final rows = _mediaSvc.loadedByType(visit, type);
+      if (rows != null) {
+        _showTab(
+          type,
+          rows,
+          _applyGallerySettings(visit.avatarFields, generation),
+        );
+      }
+    });
+    _visitClosed = visit.closed.listen((_) {
+      if (!_currentLoad(generation)) return;
+      setState(() {
+        ++_loadGeneration;
+        _stopAllPlayers();
+        _disposePreviewPlayers();
+        _items.clear();
+        _selectedMediaIds.clear();
+        _mediaToPlaylists.clear();
+        _globalPricing.clear();
+        _tabLoads.clear();
+        _finishedTabs.clear();
+        _coverLoads.clear();
+        _docPreviewTextFuture.clear();
+        _docPreviewImageFuture.clear();
+        _audioPriceDrafts.clear();
+        _effectiveAvatarId = '';
+        _heroUrls = null;
+        _loading = false;
+      });
+    });
+  }
+
+  void _restoreGalleryTab(
+    AvatarSectionSession? visit,
+    AvatarMediaType type,
+    int generation,
+  ) {
+    if (!kIsWeb || visit == null || _finishedTabs.contains(type)) return;
+    final fields = visit.gallerySettings;
+    if (fields == null) return;
+    final media =
+        _mediaSvc.loadedByType(visit, type) ?? visit.galleryCache.media(type);
+    if (media == null) return;
+    _showTab(type, media, _applyGallerySettings(fields, generation));
+  }
+
+  /// Refresh the visible tab now and revalidate the others when opened.
   Future<void> _refreshGallery() async {
-    if (_effectiveAvatarId.isEmpty) return _load();
+    if (_effectiveAvatarId.isEmpty || _refreshGeneration == _loadGeneration) {
+      return;
+    }
     final generation = _loadGeneration;
     final avatarId = _effectiveAvatarId;
-    _heroUrls = _readGallerySettings(avatarId, generation, fresh: true);
-    final visit = AvatarSectionSession.lookup(avatarId);
-    for (final key in _coverLoads.keys) {
-      visit?.invalidateValue(('covers', key));
+    _refreshGeneration = generation;
+    try {
+      final visit = AvatarSectionSession.lookup(avatarId);
+      _heroUrls = _readGallerySettings(
+        avatarId,
+        generation,
+        fresh: visit?.hasLiveOwner != true,
+      );
+      _tabsToRevalidate.addAll([..._tabLoads.keys, _selectedType]);
+      _coverLoads.clear();
+      await Future.wait([
+        _loadTab(_selectedType),
+        if (_playlistLookupStarted)
+          _loadPlaylistMemberships(
+            avatarId,
+            generation,
+            visit?.hasLiveOwner != true,
+          ),
+      ]);
+    } finally {
+      if (_refreshGeneration == generation) _refreshGeneration = null;
     }
-    _coverLoads.clear();
-    await Future.wait([
-      for (final type in {..._tabLoads.keys, ..._finishedTabs, _selectedType})
-        _loadTab(type, fresh: true),
-      if (_playlistLookupStarted)
-        _loadPlaylistMemberships(avatarId, generation, true),
-    ]);
   }
 
   Future<Set<String>> _readGallerySettings(
@@ -1240,6 +1331,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           },
       };
     }
+    if (_currentLoad(generation)) _refreshAudioPriceFields();
     return {
       ...?(data?['imageUrls'] as List?)?.whereType<String>(),
       ...?(data?['videoUrls'] as List?)?.whereType<String>(),
@@ -1249,8 +1341,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   Future<void> _loadTab(AvatarMediaType type, {bool fresh = false}) {
     final heroUrls = _heroUrls;
     if (heroUrls == null) return Future.value();
+    final revalidate = _tabsToRevalidate.remove(type);
+    if (revalidate &&
+        !_mediaSvc.hasLiveType(
+          AvatarSectionSession.lookup(_effectiveAvatarId),
+          type,
+        )) {
+      fresh = true;
+    }
     final pending = _tabLoads[type];
-    if (!fresh && pending != null) return pending;
+    if (!fresh && !revalidate && pending != null) return pending;
     final generation = _loadGeneration;
     final avatarId = _effectiveAvatarId;
     // A write followed by a refresh must read after an earlier pending request.
@@ -1294,6 +1394,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         if (error is FirebaseException &&
             (error.code == 'permission-denied' ||
                 error.code == 'unauthenticated')) {
+          AvatarSectionSession.lookup(avatarId)?.galleryCache.forget(type);
           _items.removeWhere((item) => item.type == type);
         }
       });
@@ -1309,6 +1410,18 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     Set<String> excluded,
     bool fresh,
   ) {
+    _showTab(type, media, excluded);
+    if (!_playlistLookupStarted && _items.any((item) => item.type == type)) {
+      _playlistLookupStarted = true;
+      unawaited(_loadPlaylistMemberships(avatarId, generation, fresh));
+    }
+  }
+
+  void _showTab(
+    AvatarMediaType type,
+    List<AvatarMedia> media,
+    Set<String> excluded,
+  ) {
     final visible = media
         .where(
           (item) => !excluded.contains(item.url) && item.voiceClone != true,
@@ -1319,10 +1432,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       _items.addAll(visible);
       _finishedTabs.add(type);
     });
-    if (!_playlistLookupStarted && visible.isNotEmpty) {
-      _playlistLookupStarted = true;
-      unawaited(_loadPlaylistMemberships(avatarId, generation, fresh));
-    }
   }
 
   Future<void> _loadPlaylistMemberships(
@@ -1401,7 +1510,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             itemIsLandscape = cachedAspectRatio > 1.0;
           } else {
             // Asynchron Aspect Ratio ermitteln (lädt im Hintergrund)
-            _loadImageAspectRatio(it.url);
+            _loadImageAspectRatio(it);
             // Default: Portrait für unbekannte Bilder (wird später korrigiert)
             itemIsPortrait = true;
             itemIsLandscape = false;
@@ -1586,41 +1695,53 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
   }
 
+  int _coverSlots(List<AudioCoverImage> covers) {
+    var mask = 0;
+    for (final cover in covers) {
+      if (cover.index >= 0 && cover.index < 5) mask |= 1 << cover.index;
+    }
+    return mask;
+  }
+
   Widget _buildAudioCoverButton(AvatarMedia media) {
     final key = (media.id, media.url);
     final generation = _loadGeneration;
     final visit = AvatarSectionSession.lookup(media.avatarId);
-    Future<List<AudioCoverImage>> fetch() => AudioCoverService().getCoverImages(
-      avatarId: media.avatarId,
-      audioId: media.id,
-      audioUrl: media.url,
+    final source = ['audio', media.id, 'cover-slots', media.url];
+    Future<int> fetch() async => _coverSlots(
+      await AudioCoverService().getCoverImages(
+        avatarId: media.avatarId,
+        audioId: media.id,
+        audioUrl: media.url,
+      ),
     );
     final covers = _coverLoads.putIfAbsent(
       key,
-      () => visit?.value(('covers', key), fetch) ?? fetch(),
+      () =>
+          visit?.value(
+            ('covers', key),
+            () => visit.preview<int>(
+              source,
+              fetch,
+              maxAge: const Duration(minutes: 2),
+            ),
+          ) ??
+          fetch(),
     );
-    return FutureBuilder<List<AudioCoverImage>>(
+    return FutureBuilder<int?>(
       key: ValueKey((generation, key)),
       future: covers,
       builder: (context, snapshot) {
-        final slots = List.filled(5, false);
-        for (final cover
-            in snapshot.data ??
-                media.coverImages ??
-                const <AudioCoverImage>[]) {
-          if (cover.index >= 0 && cover.index < slots.length) {
-            slots[cover.index] = true;
-          }
-        }
+        final mask =
+            snapshot.data ?? _coverSlots(media.coverImages ?? const []);
         return AudioCoverIconStack(
-          coverSlots: slots,
+          coverSlots: List.generate(5, (index) => (mask & (1 << index)) != 0),
           onTap: () async {
-            final currentCovers = await covers;
             if (!_currentLoad(generation) || !context.mounted) return;
             await showDialog<void>(
               context: context,
               builder: (_) => AudioCoverImagesOverlay(
-                audioMedia: _withCovers(media, currentCovers),
+                audioMedia: media,
                 onImagesChanged: (updated) {
                   if (!_currentLoad(generation)) return;
                   final index = _items.indexWhere(
@@ -1633,7 +1754,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   setState(() {
                     final images = List<AudioCoverImage>.of(updated);
                     _items[index] = _withCovers(_items[index], images);
-                    _coverLoads[key] = Future.value(images);
+                    final mask = _coverSlots(images);
+                    _coverLoads[key] = Future.value(mask);
+                    unawaited(visit?.storePreview(source, mask));
                     visit?.invalidateValue(('covers', key));
                   });
                 },
@@ -1658,6 +1781,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         tags: media.tags,
         originalFileName: media.originalFileName,
         isFree: media.isFree,
+        useGlobalPrice: media.useGlobalPrice,
         price: media.price,
         currency: media.currency,
         platformFeePercent: media.platformFeePercent,
@@ -2895,7 +3019,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         actions: [
           IconButton(
             tooltip: 'Globaler Preis',
-            onPressed: () => _openGlobalPriceDialog(),
+            onPressed: _loading || _effectiveAvatarId.isEmpty
+                ? null
+                : _openGlobalPriceDialog,
             icon: ShaderMask(
               shaderCallback: (bounds) => const LinearGradient(
                 colors: [AppColors.magenta, AppColors.lightBlue],
@@ -3042,13 +3168,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           ),
         ),
       ),
-      body:
-          (_loading && _effectiveAvatarId.isEmpty) ||
-              (_heroUrls != null && !_finishedTabs.contains(_selectedType))
-          ? const Center(
-              child: CircularProgressIndicator(color: AppColors.lightBlue),
-            )
-          : Column(
+      body: Column(
               children: [
                 // Info-Text/Suchfeld (centered) + Lupe (fixed right) ODER Delete-Buttons
                 Padding(
@@ -3474,7 +3594,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
                 // Responsive Grid wie in avatar_details_screen
                 Expanded(
-                  child: _pageItems.isEmpty
+                  child: !_finishedTabs.contains(_selectedType) &&
+                          (_loading || _tabLoads.containsKey(_selectedType))
+                      ? (_galleryUid == null
+                          ? const SizedBox.shrink()
+                          : const Center(child: CircularProgressIndicator(color: AppColors.lightBlue)))
+                      : _pageItems.isEmpty
                       ? Center(
                           child: Text(
                             'Keine Medien gefunden',
@@ -3592,6 +3717,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             AvatarSectionSession.lookup(_effectiveAvatarId)?.galleryTab = tab;
             _currentPage = 0;
           });
+          _restoreGalleryTab(
+            AvatarSectionSession.lookup(_effectiveAvatarId),
+            _selectedType,
+            _loadGeneration,
+          );
           unawaited(_loadTab(_selectedType));
         },
         style: ButtonStyle(
@@ -4043,13 +4173,24 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     double actualHeight = baseWidth / aspectRatio;
     double actualWidth = baseWidth;
 
-    return _buildMediaCardContent(
+    Widget card(Widget preview) => _buildMediaCardContent(
       it,
       actualWidth,
       actualHeight,
       isInPlaylist,
       usedInPlaylists,
       selected,
+      preview,
+    );
+    if (it.type == AvatarMediaType.document) {
+      return card(_buildStaticPreview(it));
+    }
+    // Show the controls and the first decoded frame together, also on a disk-cache hit.
+    return SizedBox(
+      key: ValueKey((it.avatarId, it.type, it.id, it.url, it.thumbUrl)),
+      width: actualWidth,
+      height: actualHeight,
+      child: _buildStaticPreview(it, cardBuilder: card),
     );
   }
 
@@ -4060,6 +4201,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     bool isInPlaylist,
     List<Playlist> usedInPlaylists,
     bool selected,
+    Widget preview,
   ) {
     return GestureDetector(
       onTap: () {
@@ -4092,7 +4234,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: it.type != AvatarMediaType.audio
-                    ? _buildStaticPreview(it)
+                    ? preview
                     : Stack(
                         fit: StackFit.expand,
                         children: [
@@ -4203,31 +4345,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                           final isFree = it.isFree ?? false;
                           if (isFree) return 'Kostenlos';
 
-                          final typeKey = it.type == AvatarMediaType.image
-                              ? 'image'
-                              : (it.type == AvatarMediaType.video
-                                    ? 'video'
-                                    : 'document');
-                          final overridePrice = it.price;
-                          final overrideCur = _normalizeCurrencyToSymbol(
-                            it.currency,
-                          );
-                          final gp =
-                              _globalPricing[typeKey] as Map<String, dynamic>?;
-                          final gpEnabled = (gp?['enabled'] as bool?) ?? false;
-                          final gpPrice =
-                              (gp?['price'] as num?)?.toDouble() ?? 0.0;
-                          final gpCur = _normalizeCurrencyToSymbol(
-                            gp?['currency'] as String?,
-                          );
-
-                          final effectivePrice =
-                              overridePrice ?? (gpEnabled ? gpPrice : 0.0);
-                          final symbol =
-                              (overridePrice != null ? overrideCur : gpCur) ==
-                                  '\$'
-                              ? '\$'
-                              : '€';
+                          final price = _priceFor(it);
+                          final effectivePrice = price.amount;
+                          final symbol = _normalizeCurrencyToSymbol(price.currency);
                           return '$symbol${effectivePrice.toStringAsFixed(2).replaceAll('.', ',')}';
                         })(),
                         style: const TextStyle(
@@ -4443,56 +4563,81 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
   }
 
-  Widget _buildStaticPreview(AvatarMedia media) {
-    if (media.type == AvatarMediaType.video) {
-      return _buildGalleryVideoPoster(media);
-    }
+  ImageProvider _thumbnailProvider(
+    AvatarMedia media, {
+    String? originalUrl,
+    bool compact = false,
+  }) {
+    final url = originalUrl ?? _effectiveMediaUrl(media);
+    final visit = kIsWeb ? AvatarSectionSession.lookup(media.avatarId) : null;
+    return visit == null
+        ? NetworkImage(url)
+        : GalleryNetworkThumbnail(
+            visit,
+            media.type.name,
+            media.id,
+            url,
+            compact: compact,
+          );
+  }
+
+  Widget _buildStaticPreview(
+    AvatarMedia media, {
+    Widget Function(Widget)? cardBuilder,
+  }) {
     if (media.type == AvatarMediaType.document) {
       return _buildDocumentPreviewBackground(media);
     }
-    return Image.network(
-      _effectiveMediaUrl(media),
+    final video = media.type == AvatarMediaType.video;
+    return Image(
+      image: video
+          ? GalleryVideoPoster(
+              avatarId: _effectiveAvatarId,
+              mediaId: media.id,
+              videoUrl: media.url,
+              thumbnailUrl: media.thumbUrl,
+            )
+          : _thumbnailProvider(media, compact: cardBuilder != null),
       fit: BoxFit.cover,
-      errorBuilder: (context, error, stack) => const Center(
-        child: Icon(Icons.image_not_supported, color: Colors.white54),
-      ),
+      frameBuilder: cardBuilder == null
+          ? null
+          : (context, child, frame, synchronous) =>
+                frame == null ? const SizedBox.shrink() : cardBuilder(child),
+      errorBuilder: (context, error, stack) {
+        final fallback = video
+            ? _buildVideoPosterFallback(media)
+            : const Center(
+                child: Icon(Icons.image_not_supported, color: Colors.white54),
+              );
+        return cardBuilder?.call(fallback) ?? fallback;
+      },
     );
   }
 
-  Widget _buildGalleryVideoPoster(AvatarMedia media) {
-    return Image(
-      image: GalleryVideoPoster(
-        avatarId: _effectiveAvatarId,
-        mediaId: media.id,
-        videoUrl: media.url,
-        thumbnailUrl: media.thumbUrl,
-      ),
-      fit: BoxFit.cover,
-      errorBuilder: (context, error, stack) =>
-          FutureBuilder<VideoPlayerController?>(
-            future: _videoControllerForThumb(media.url),
-            builder: (context, snapshot) {
-              final player = snapshot.data;
-              if (player == null || !player.value.isInitialized) {
-                return const Center(
-                  child: Icon(
-                    Icons.play_circle_outline,
-                    color: Colors.white54,
-                    size: 32,
-                  ),
-                );
-              }
-              return FittedBox(
-                fit: BoxFit.cover,
-                clipBehavior: Clip.hardEdge,
-                child: SizedBox(
-                  width: player.value.size.width,
-                  height: player.value.size.height,
-                  child: VideoPlayer(player),
-                ),
-              );
-            },
+  Widget _buildVideoPosterFallback(AvatarMedia media) {
+    return FutureBuilder<VideoPlayerController?>(
+      future: _videoControllerForThumb(media.url),
+      builder: (context, snapshot) {
+        final player = snapshot.data;
+        if (player == null || !player.value.isInitialized) {
+          return const Center(
+            child: Icon(
+              Icons.play_circle_outline,
+              color: Colors.white54,
+              size: 32,
+            ),
+          );
+        }
+        return FittedBox(
+          fit: BoxFit.cover,
+          clipBehavior: Clip.hardEdge,
+          child: SizedBox(
+            width: player.value.size.width,
+            height: player.value.size.height,
+            child: VideoPlayer(player),
           ),
+        );
+      },
     );
   }
 
@@ -5480,28 +5625,52 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
-  Future<void> _loadImageAspectRatio(String url) async {
+  Future<void> _loadImageAspectRatio(AvatarMedia media) async {
+    final url = media.url;
     if (_imageAspectRatios.containsKey(url) || !_pendingAspectRatios.add(url)) {
       return;
     }
     final generation = _loadGeneration;
     var ratio = 9 / 16;
-    try {
-      final response = await http.get(Uri.parse(_resolveStorageUrl(url)));
-      if (response.statusCode == 200 && _currentLoad(generation)) {
-        final codec = await ui.instantiateImageCodec(response.bodyBytes);
-        try {
-          final frame = await codec.getNextFrame();
-          ratio = frame.image.width / frame.image.height;
-          frame.image.dispose();
-          if (_currentLoad(generation)) {
-            AvatarSectionSession.lookup(
-              _effectiveAvatarId,
-            )?.imageAspectRatios[url] = ratio;
+    final visit = AvatarSectionSession.lookup(media.avatarId);
+    Future<double> measure() async {
+      final stream = _thumbnailProvider(
+        media,
+        originalUrl: _resolveStorageUrl(url),
+        compact: true,
+      ).resolve(ImageConfiguration.empty);
+      final result = Completer<double>();
+      final listener = ImageStreamListener(
+        (info, _) {
+          if (!result.isCompleted) {
+            result.complete(info.image.width / info.image.height);
           }
-        } finally {
-          codec.dispose();
-        }
+          info.dispose();
+        },
+        onError: (Object error, StackTrace? stack) {
+          if (!result.isCompleted) result.completeError(error, stack);
+        },
+      );
+      stream.addListener(listener);
+      try {
+        return await result.future;
+      } finally {
+        stream.removeListener(listener);
+      }
+    }
+
+    try {
+      final measured =
+          await (visit?.preview<double>([
+                'image',
+                media.id,
+                'ratio',
+                url,
+              ], measure) ??
+              measure());
+      if (measured != null && _currentLoad(generation)) {
+        ratio = measured;
+        visit?.imageAspectRatios[url] = ratio;
       }
     } catch (_) {
       // Ohne Bildmaße bleibt der bisherige Standard Hochformat.
@@ -5528,7 +5697,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     Future<Uint8List?> Function(String) read,
   ) {
     final visit = AvatarSectionSession.lookup(media.avatarId);
-    Future<Uint8List?> fetch() => read(media.url);
+    Future<Uint8List?> fetch() =>
+        visit?.preview<Uint8List>([
+          media.type.name,
+          media.id,
+          format,
+          media.url,
+        ], () => read(media.url)) ??
+        read(media.url);
     return _docPreviewImageFuture[media.url] ??=
         visit?.value(('preview', format, media.url), fetch) ?? fetch();
   }
@@ -5565,8 +5741,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         lower.endsWith('.rtf') ||
         lower.endsWith('.csv')) {
       final rtf = lower.endsWith('.rtf');
-      Future<String?> fetch() => _fetchTextSnippet(it.url, rtf);
       final visit = AvatarSectionSession.lookup(it.avatarId);
+      Future<String?> fetch() =>
+          visit?.preview<String>(
+            [it.type.name, it.id, rtf ? 'rtf' : 'text', it.url],
+            () async {
+              final snippet = await _fetchTextSnippet(it.url, rtf);
+              return snippet == null || snippet.isEmpty ? null : snippet;
+            },
+          ) ??
+          _fetchTextSnippet(it.url, rtf);
       final f = _docPreviewTextFuture[it.url] ??=
           visit?.value(('text', rtf, it.url), fetch) ?? fetch();
       return FutureBuilder<String?>(
@@ -5652,8 +5836,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   /// Fällt auf die normale Preview zurück, wenn keine Bildbytes verfügbar sind (z.B. TXT/RTF)
   Widget _buildDocumentPreviewBackground(AvatarMedia it) {
     if ((it.thumbUrl ?? '').trim().isNotEmpty) {
-      return Image.network(
-        _effectiveMediaUrl(it),
+      return Image(
+        image: _thumbnailProvider(it),
         fit: BoxFit.cover,
         errorBuilder: (context, error, stack) => _buildDocumentPreview(it),
       );
@@ -6119,7 +6303,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           await _openMediaPricingDialog(m);
           // Nach dem Dialog den aktualisierten Datensatz aus _items holen
           final updated = _items.firstWhere(
-            (x) => x.id == m.id,
+            m.isSameItem,
             orElse: () => m,
           );
           refreshInViewer(updated);
@@ -6157,13 +6341,100 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   String _resolveStorageUrl(String url) =>
       GalleryVideoPoster.resolveStorageUrl(url);
 
+  ResolvedMediaPrice _priceFor(AvatarMedia media) =>
+      media.resolvePrice(_globalPricing[media.type.name]);
+
+  String _formatPrice(num amount, String? currency, LocalizationService loc) {
+    return NumberFormat.currency(
+      locale: NumberFormat.localeExists(loc.activeCode) ? loc.activeCode : 'en',
+      symbol: _normalizeCurrencyToSymbol(currency),
+      decimalDigits: 2,
+    ).format(amount);
+  }
+
+  String _describePrice(ResolvedMediaPrice price) {
+    final loc = context.read<LocalizationService>();
+    final key = switch (price.source) {
+      MediaPriceSource.global => 'gallery.audioPrice.usingGlobal',
+      MediaPriceSource.individual => 'gallery.audioPrice.ownActive',
+      _ => 'gallery.audioPrice.unset',
+    };
+    return loc.t(
+      key,
+      params: {'price': _formatPrice(price.amount, price.currency, loc)},
+    );
+  }
+
+  Future<bool> _savePriceSelection(
+    AvatarMedia media, {
+    double? amount,
+    String? currency,
+  }) async {
+    if (amount == null && _globalPricing[media.type.name]?['enabled'] != true) {
+      return false;
+    }
+    final key = (media.avatarId, media.type, media.id);
+    if (!_pendingPrices.add(key)) return false;
+    setState(() {});
+    final generation = _loadGeneration;
+    final updates = <String, dynamic>{
+      'useGlobalPrice': amount == null,
+      'price': ?amount,
+      if (amount != null) 'currency': currency,
+    };
+    try {
+      await FirebaseFirestore.instance
+          .collection('avatars')
+          .doc(_effectiveAvatarId)
+          .collection(_getCollectionNameForMediaType(media.type))
+          .doc(media.id)
+          .update(updates);
+      if (!mounted || !_currentLoad(generation)) return false;
+      final index = _items.indexWhere(media.isSameItem);
+      if (index < 0) return false;
+      final saved = AvatarMedia.fromMap({..._items[index].toMap(), ...updates});
+      setState(() {
+        _items[index] = saved;
+        if (media.type == AvatarMediaType.audio) {
+          _audioPriceDrafts.remove(media.id);
+        }
+      });
+      ScaffoldMessenger.of(context)
+        ..removeCurrentSnackBar()
+        ..showSnackBar(buildSuccessSnackBar(_describePrice(_priceFor(saved))));
+      return true;
+    } on FirebaseException {
+      if (mounted && _currentLoad(generation)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          buildErrorSnackBar(
+            context.read<LocalizationService>().t('avatars.details.saveFailed'),
+          ),
+        );
+      }
+      return false;
+    } finally {
+      _pendingPrices.remove(key);
+      if (mounted) setState(() {});
+    }
+  }
+
   /// Preis-Setup Container: Klickbar, zeigt Input-Ansicht
   Widget _buildPriceSetupContainer(AvatarMedia media) {
-    final isEditing = _editingPriceMediaIds.contains(media.id);
+    final draft = _audioPriceDrafts[media.id];
+    final resolved = _priceFor(media);
     final isFree = media.isFree ?? false;
 
     // Wenn EDITING: Zeige Input-Container mit GMBC-Gradient
-    if (isEditing) {
+    if (draft != null) {
+      final standard = _globalPricing[media.type.name];
+      final loc = context.watch<LocalizationService>();
+      final showsGlobal = draft.showsGlobal(standard);
+      final globalCurrency = _normalizeCurrencyToSymbol(
+        standard?['currency'] as String?,
+      );
+      final ownAmount = draft.ownAmount;
+      final ownLabel = loc.t('gallery.price.myPrice');
+      final globalLabel = loc.t('gallery.price.global');
       return Container(
         height: 40,
         decoration: const BoxDecoration(
@@ -6184,75 +6455,55 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         ),
         padding: EdgeInsets.zero,
         child: Row(
+          textDirection: TextDirection.ltr,
           children: [
             // LINKS: Input-Feld für Preis-Bearbeitung
-            Expanded(child: _buildPriceField(media, isEditing)),
-            // MITTE: "Zurück zu Global" Button (wenn individueller Preis gesetzt)
-            if (media.price != null)
-              MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: GestureDetector(
-                  onTap: () async {
-                    // Zurück zu Global: price auf null setzen
-                    try {
-                      await FirebaseFirestore.instance
-                          .collection('avatars')
-                          .doc(_effectiveAvatarId)
-                          .collection(
-                            _getCollectionNameForMediaType(media.type),
-                          )
-                          .doc(media.id)
-                          .update({
-                            'price': FieldValue.delete(),
-                            'currency': FieldValue.delete(),
-                          });
-
-                      // Lokale Liste aktualisieren
-                      final index = _items.indexWhere((m) => m.id == media.id);
-                      if (index != -1) {
-                        _items[index] = AvatarMedia(
-                          id: media.id,
-                          avatarId: media.avatarId,
-                          type: media.type,
-                          url: media.url,
-                          thumbUrl: media.thumbUrl,
-                          createdAt: media.createdAt,
-                          durationMs: media.durationMs,
-                          aspectRatio: media.aspectRatio,
-                          tags: media.tags,
-                          originalFileName: media.originalFileName,
-                          isFree: media.isFree,
-                          price: null,
-                          currency: null,
-                          platformFeePercent: media.platformFeePercent,
-                          voiceClone: media.voiceClone,
-                          coverImages: media.coverImages,
-                        );
-                      }
-
-                      // Input schließen
-                      _editingPriceMediaIds.remove(media.id);
-                      setState(() {});
-                    } catch (e) {
-                      debugPrint('Fehler beim Zurücksetzen auf Global: $e');
-                    }
-                  },
+            Expanded(
+              child: _buildPriceField(
+                media.id,
+                draft,
+                showsGlobal ? globalLabel : ownLabel,
+                showsGlobal ? globalCurrency : draft.ownCurrency,
+              ),
+            ),
+            if (standard?['enabled'] == true)
+              Semantics(
+                button: true,
+                child: InkWell(
+                  onTap: () => setState(() {
+                    draft.useGlobal = !showsGlobal;
+                    _priceControllers[media.id]!.text = draft.fieldText(
+                      standard,
+                    );
+                  }),
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     height: 40,
                     alignment: Alignment.center,
-                    child: const Row(
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.refresh, size: 16, color: Colors.white70),
-                        SizedBox(width: 4),
-                        Text(
-                          'Global',
-                          style: TextStyle(
-                            color: Colors.white70,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                          ),
+                        const Icon(
+                          Icons.swap_horiz,
+                          size: 16,
+                          color: Colors.white70,
+                        ),
+                        const SizedBox(width: 4),
+                        _AudioPriceComparison(
+                          label: showsGlobal ? ownLabel : globalLabel,
+                          value: showsGlobal
+                              ? (ownAmount == null
+                                    ? '—'
+                                    : _formatPrice(
+                                        ownAmount,
+                                        draft.ownCurrency,
+                                        loc,
+                                      ))
+                              : _formatPrice(
+                                  (standard?['price'] as num?) ?? 0,
+                                  globalCurrency,
+                                  loc,
+                                ),
                         ),
                       ],
                     ),
@@ -6268,25 +6519,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   cursor: SystemMouseCursors.click,
                   child: GestureDetector(
                     onTap: () {
-                      // Abbrechen ohne Speichern - alte Werte wiederherstellen
-                      // Falls kein individueller Preis: Globalen Preis verwenden
-                      final mediaTypeKey = media.type == AvatarMediaType.audio
-                          ? 'audio'
-                          : media.type == AvatarMediaType.image
-                          ? 'image'
-                          : media.type == AvatarMediaType.video
-                          ? 'video'
-                          : 'document';
-                      final gp =
-                          _globalPricing[mediaTypeKey] as Map<String, dynamic>?;
-                      final gpPrice = (gp?['price'] as num?)?.toDouble() ?? 0.0;
-                      final price = media.price ?? gpPrice;
-                      final priceText = price
-                          .toStringAsFixed(2)
-                          .replaceAll('.', ',');
-                      _priceControllers[media.id]?.text = priceText;
-                      _tempCurrency[media.id] = media.currency ?? '\$';
-                      _editingPriceMediaIds.remove(media.id);
+                      _audioPriceDrafts.remove(media.id);
                       setState(() {});
                     },
                     child: Container(
@@ -6308,60 +6541,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 MouseRegion(
                   cursor: SystemMouseCursors.click,
                   child: GestureDetector(
-                    onTap: () async {
-                      // Preis aus Input parsen
-                      final inputText =
-                          _priceControllers[media.id]?.text ?? '0,00';
-                      final cleanText = inputText.replaceAll(',', '.');
-                      final newPrice = double.tryParse(cleanText) ?? 0.0;
-                      final newCurrency = _tempCurrency[media.id] ?? '\$';
-
-                      // Firestore Update
-                      try {
-                        await FirebaseFirestore.instance
-                            .collection('avatars')
-                            .doc(_effectiveAvatarId)
-                            .collection(
-                              _getCollectionNameForMediaType(media.type),
-                            )
-                            .doc(media.id)
-                            .update({
-                              'price': newPrice,
-                              'currency': newCurrency,
-                            });
-
-                        // Lokale Liste aktualisieren
-                        final index = _items.indexWhere(
-                          (m) => m.id == media.id,
-                        );
-                        if (index != -1) {
-                          _items[index] = AvatarMedia(
-                            id: media.id,
-                            avatarId: media.avatarId,
-                            type: media.type,
-                            url: media.url,
-                            thumbUrl: media.thumbUrl,
-                            createdAt: media.createdAt,
-                            durationMs: media.durationMs,
-                            aspectRatio: media.aspectRatio,
-                            tags: media.tags,
-                            originalFileName: media.originalFileName,
-                            isFree: media.isFree,
-                            price: newPrice,
-                            currency: newCurrency,
-                            platformFeePercent: media.platformFeePercent,
-                            voiceClone: media.voiceClone,
-                            coverImages: media.coverImages,
-                          );
-                        }
-
-                        // Input schließen
-                        _editingPriceMediaIds.remove(media.id);
-                        setState(() {});
-                      } catch (e) {
-                        debugPrint('Fehler beim Speichern des Preises: $e');
-                      }
-                    },
+                    onTap: () => _savePriceSelection(
+                      media,
+                      amount: showsGlobal ? null : draft.ownAmount ?? 0,
+                      currency: showsGlobal ? null : draft.ownCurrency,
+                    ),
                     child: Container(
                       width: 40,
                       height: 40,
@@ -6395,34 +6579,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
 
     // STANDARD-ANSICHT: Preis + "Kostenpflichtig/Kostenlos" Toggle + Credits + Edit-Stift
-    // Berechne effektiven Preis (individuelle Überschreibung oder global)
-    final mediaTypeKey = media.type == AvatarMediaType.audio
-        ? 'audio'
-        : media.type == AvatarMediaType.image
-        ? 'image'
-        : media.type == AvatarMediaType.video
-        ? 'video'
-        : 'document';
-    final gp = _globalPricing[mediaTypeKey] as Map<String, dynamic>?;
-    final gpEnabled = (gp?['enabled'] as bool?) ?? false;
-    final gpPrice = (gp?['price'] as num?)?.toDouble() ?? 0.0;
-    final gpCur = _normalizeCurrencyToSymbol(gp?['currency'] as String?);
-
-    final overridePrice = media.price;
-    final overrideCur = _normalizeCurrencyToSymbol(media.currency);
-
-    // Wenn isFree: Preis ist immer 0,00
-    final effectivePrice = isFree
-        ? 0.0
-        : (overridePrice ?? (gpEnabled ? gpPrice : 0.0));
-    final effectiveCurrency = (overridePrice != null ? overrideCur : gpCur);
-    final symbol = effectiveCurrency == '\$' ? '\$' : '€';
-
-    // Credits berechnen (10 Cent = 1 Credit)
-    final credits = isFree ? 0 : (effectivePrice * 10).ceil();
-
-    // Ob individueller Preis gesetzt ist (für farbigen Punkt am Edit-Stift)
-    final hasIndividualPrice = media.price != null;
+    final effectivePrice = resolved.amount;
+    final effectiveCurrency = _normalizeCurrencyToSymbol(resolved.currency);
+    final symbol = effectiveCurrency;
+    final credits = (effectivePrice * 10).ceil();
+    final hasIndividualPrice = resolved.source == MediaPriceSource.individual;
 
     return Container(
       height: 40,
@@ -6453,7 +6614,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         .update({'isFree': newIsFree});
 
                     // Lokale Liste aktualisieren
-                    final index = _items.indexWhere((m) => m.id == media.id);
+                    final index = _items.indexWhere(media.isSameItem);
                     if (index != -1) {
                       _items[index] = AvatarMedia(
                         id: media.id,
@@ -6467,6 +6628,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         tags: media.tags,
                         originalFileName: media.originalFileName,
                         isFree: newIsFree,
+                        useGlobalPrice: media.useGlobalPrice,
                         price: media.price,
                         currency: media.currency,
                         platformFeePercent: media.platformFeePercent,
@@ -6520,13 +6682,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             child: IgnorePointer(
               child: Align(
                 alignment: Alignment.centerLeft,
-                child: Text(
-                  '$symbol${effectivePrice.toStringAsFixed(2).replaceAll('.', ',')}',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
+                child: MediaPriceAmount(
+                  amount: effectivePrice,
+                  symbol: symbol,
+                  isGlobal: resolved.source == MediaPriceSource.global,
                 ),
               ),
             ),
@@ -6541,7 +6700,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   // Credits mit GMBC-Farbe und Diamant
-                  if (gpEnabled || overridePrice != null) ...[
+                  if (resolved.source != MediaPriceSource.unset) ...[
                     IgnorePointer(
                       child: ShaderMask(
                         shaderCallback: (bounds) => const LinearGradient(
@@ -6579,22 +6738,30 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                     cursor: SystemMouseCursors.click,
                     child: GestureDetector(
                       onTap: () {
+                        ScaffoldMessenger.of(context).removeCurrentSnackBar();
                         setState(() {
-                          // Controller initialisieren beim Öffnen
-                          if (!_priceControllers.containsKey(media.id)) {
-                            final price = media.price ?? gpPrice;
-                            final priceText = price
-                                .toStringAsFixed(2)
-                                .replaceAll('.', ',');
-                            _priceControllers[media.id] = TextEditingController(
-                              text: priceText,
-                            );
-                          }
-                          // Temp-Currency setzen
-                          _tempCurrency[media.id] =
-                              media.currency ??
-                              (gpCur.isNotEmpty ? gpCur : '\$');
-                          _editingPriceMediaIds.add(media.id);
+                          final controller = _priceControllers.putIfAbsent(
+                            media.id,
+                            TextEditingController.new,
+                          );
+                          final own = media.resolvePrice(null);
+                          final hasOwn =
+                              own.source == MediaPriceSource.individual;
+                          final draft = _AudioPriceDraft(
+                            useGlobal: media.useGlobalPrice || !hasOwn,
+                            ownText: hasOwn
+                                ? own.amount
+                                      .toStringAsFixed(2)
+                                      .replaceAll('.', ',')
+                                : null,
+                            ownCurrency: _normalizeCurrencyToSymbol(
+                              own.currency,
+                            ),
+                          );
+                          _audioPriceDrafts[media.id] = draft;
+                          controller.text = draft.fieldText(
+                            _globalPricing['audio'],
+                          );
                         });
                       },
                       child: Stack(
@@ -6636,64 +6803,70 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       ),
     );
   }
+
   /// Öffnet Pricing-Dialog für Bild/Video
   Future<void> _openMediaPricingDialog(AvatarMedia media) async {
     // Edit-Mode State
     bool isEditing = false;
-    TextEditingController? priceController;
+    final priceController = TextEditingController();
+    Future<void>? dialogClosed;
+    bool saving = false;
     String? tempCurrency;
 
     await showDialog(
       context: context,
       builder: (ctx) {
+        dialogClosed = ModalRoute.of(ctx)?.completed;
         return StatefulBuilder(
           builder: (context, setDialogState) {
             // WICHTIG: Aktuelles media aus _items holen (wegen Updates)
             final currentMedia = _items.firstWhere(
-              (m) => m.id == media.id,
+              media.isSameItem,
               orElse: () => media,
             );
 
-            final String typeKey = currentMedia.type == AvatarMediaType.image
-                ? 'image'
-                : (currentMedia.type == AvatarMediaType.video
-                      ? 'video'
-                      : 'document');
-            final gp = _globalPricing[typeKey] as Map<String, dynamic>?;
-            final gpEnabled = (gp?['enabled'] as bool?) ?? false;
-            final gpPrice = (gp?['price'] as num?)?.toDouble() ?? 0.0;
-            final gpCur = _normalizeCurrencyToSymbol(
-              gp?['currency'] as String?,
-            );
-
-            final overridePrice = currentMedia.price;
-            final overrideCur = _normalizeCurrencyToSymbol(
-              currentMedia.currency,
-            );
+            final resolved = _priceFor(currentMedia);
+            final gpEnabled =
+                _globalPricing[currentMedia.type.name]?['enabled'] == true;
             final isFree = currentMedia.isFree ?? false;
+            final effectivePrice = resolved.amount;
+            final effectiveCurrency = _normalizeCurrencyToSymbol(
+              resolved.currency,
+            );
+            final symbol = effectiveCurrency;
+            final credits = (effectivePrice * 10).ceil();
+            final hasIndividualPrice =
+                resolved.source == MediaPriceSource.individual;
+            final draftChanged =
+                isEditing &&
+                (double.tryParse(priceController.text.replaceAll(',', '.')) !=
+                        effectivePrice ||
+                    tempCurrency != effectiveCurrency);
+            final showGlobal =
+                gpEnabled && (hasIndividualPrice || draftChanged);
 
-            final effectivePrice = isFree
-                ? 0.0
-                : (overridePrice ?? (gpEnabled ? gpPrice : 0.0));
-            final effectiveCurrency = (overridePrice != null
-                ? overrideCur
-                : gpCur);
-            final symbol = effectiveCurrency == '\$' ? '\$' : '€';
-
-            final credits = isFree ? 0 : (effectivePrice * 10).ceil();
-            final hasIndividualPrice = currentMedia.price != null;
-
-            // Global Button sichtbar wenn: Edit-Mode UND Input != Global-Preis
-            bool showGlobal = false;
-            if (isEditing && priceController != null) {
-              final inputText = priceController!.text;
-              final cleanInput = inputText.replaceAll(',', '.');
-              final inputPrice = double.tryParse(cleanInput) ?? 0.0;
-              final inputCur = tempCurrency ?? '\$';
-
-              showGlobal = (inputPrice != gpPrice) || (inputCur != gpCur);
-            } else {
-              showGlobal = overridePrice != null;
+            Future<void> commit({double? amount, String? currency}) async {
+              if (saving) return;
+              setDialogState(() => saving = true);
+              try {
+                final saved = await _savePriceSelection(
+                  currentMedia,
+                  amount: amount,
+                  currency: currency,
+                );
+                if (!saved ||
+                    !context.mounted ||
+                    ModalRoute.of(context)?.isCurrent != true) {
+                  return;
+                }
+                if (amount == null) {
+                  setDialogState(() => isEditing = false);
+                } else {
+                  Navigator.of(context).pop();
+                }
+              } finally {
+                if (context.mounted) setDialogState(() => saving = false);
+              }
             }
 
             // Vorschauhöhe: wenn Global unten erscheint, 30px weniger
@@ -6717,9 +6890,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         children: [
                           Expanded(
                             child: Text(
-                              currentMedia.type == AvatarMediaType.image
-                                  ? 'Bildpreis'
-                                  : 'Videopreis',
+                              switch (currentMedia.type) {
+                                AvatarMediaType.image => 'Bildpreis',
+                                AvatarMediaType.document =>
+                                  context.read<LocalizationService>().t(
+                                    'gallery.price.documentTitle',
+                                  ),
+                                _ => 'Videopreis',
+                              },
                               style: const TextStyle(
                                 color: Colors.white,
                                 fontSize: 18,
@@ -6775,252 +6953,105 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                       );
                     })(),
                     // Pricing Box
-                    ImageVideoPricingBox(
-                      isFree: isFree,
-                      effectivePrice: effectivePrice,
-                      symbol: symbol,
-                      credits: credits,
-                      hasIndividualPrice: hasIndividualPrice,
-                      showCredits: gpEnabled || overridePrice != null,
-                      isEditing: isEditing,
-                      priceController: priceController,
-                      tempCurrency: tempCurrency,
-                      showGlobalButton: showGlobal,
-                      onToggleFree: () async {
-                        // Toggle isFree
-                        final newIsFree = !isFree;
-                        try {
-                          await FirebaseFirestore.instance
-                              .collection('avatars')
-                              .doc(_effectiveAvatarId)
-                              .collection(
-                                _getCollectionNameForMediaType(
-                                  currentMedia.type,
-                                ),
-                              )
-                              .doc(currentMedia.id)
-                              .update({'isFree': newIsFree});
+                    AbsorbPointer(
+                      absorbing: saving,
+                      child: ImageVideoPricingBox(
+                        isFree: isFree,
+                        effectivePrice: effectivePrice,
+                        symbol: symbol,
+                        credits: credits,
+                        hasIndividualPrice: hasIndividualPrice,
+                        globalPriceEnabled: gpEnabled,
+                        isEditing: isEditing,
+                        priceController: priceController,
+                        tempCurrency: tempCurrency,
+                        showGlobalButton: showGlobal,
+                        onToggleFree: () async {
+                          // Toggle isFree
+                          final newIsFree = !isFree;
+                          try {
+                            await FirebaseFirestore.instance
+                                .collection('avatars')
+                                .doc(_effectiveAvatarId)
+                                .collection(
+                                  _getCollectionNameForMediaType(
+                                    currentMedia.type,
+                                  ),
+                                )
+                                .doc(currentMedia.id)
+                                .update({'isFree': newIsFree});
 
-                          // Lokale Liste aktualisieren
-                          final index = _items.indexWhere(
-                            (m) => m.id == currentMedia.id,
-                          );
-                          if (index != -1) {
-                            _items[index] = AvatarMedia(
-                              id: currentMedia.id,
-                              avatarId: currentMedia.avatarId,
-                              type: currentMedia.type,
-                              url: currentMedia.url,
-                              thumbUrl: currentMedia.thumbUrl,
-                              createdAt: currentMedia.createdAt,
-                              durationMs: currentMedia.durationMs,
-                              aspectRatio: currentMedia.aspectRatio,
-                              tags: currentMedia.tags,
-                              originalFileName: currentMedia.originalFileName,
-                              isFree: newIsFree,
-                              price: currentMedia.price,
-                              currency: currentMedia.currency,
-                              platformFeePercent: currentMedia.platformFeePercent,
-                              voiceClone: currentMedia.voiceClone,
-                              coverImages: currentMedia.coverImages,
+                            // Lokale Liste aktualisieren
+                            final index = _items.indexWhere(
+                              currentMedia.isSameItem,
                             );
+                            if (index != -1) {
+                              _items[index] = AvatarMedia(
+                                id: currentMedia.id,
+                                avatarId: currentMedia.avatarId,
+                                type: currentMedia.type,
+                                url: currentMedia.url,
+                                thumbUrl: currentMedia.thumbUrl,
+                                createdAt: currentMedia.createdAt,
+                                durationMs: currentMedia.durationMs,
+                                aspectRatio: currentMedia.aspectRatio,
+                                tags: currentMedia.tags,
+                                originalFileName: currentMedia.originalFileName,
+                                isFree: newIsFree,
+                                useGlobalPrice: currentMedia.useGlobalPrice,
+                                price: currentMedia.price,
+                                currency: currentMedia.currency,
+                                platformFeePercent:
+                                    currentMedia.platformFeePercent,
+                                voiceClone: currentMedia.voiceClone,
+                                coverImages: currentMedia.coverImages,
+                              );
+                            }
+                            setState(() {});
+                            setDialogState(() {});
+                          } catch (e) {
+                            debugPrint('Fehler beim Toggle isFree: $e');
                           }
-                          setState(() {});
-                          setDialogState(() {});
-                        } catch (e) {
-                          debugPrint('Fehler beim Toggle isFree: $e');
-                        }
-                      },
-                      onEdit: () {
-                        // Edit-Mode aktivieren
-                        setDialogState(() {
-                          isEditing = true;
-                          // Controller initialisieren wenn nicht vorhanden
-                          if (priceController == null) {
-                            final price = currentMedia.price ?? gpPrice;
-                            final priceText = price
+                        },
+                        onEdit: () {
+                          // Edit-Mode aktivieren
+                          setDialogState(() {
+                            isEditing = true;
+                            priceController.text = effectivePrice
                                 .toStringAsFixed(2)
                                 .replaceAll('.', ',');
-                            priceController = TextEditingController(
-                              text: priceText,
-                            );
-                          }
-                          tempCurrency =
-                              currentMedia.currency ??
-                              (gpCur.isNotEmpty ? gpCur : '\$');
-                        });
-                      },
-                      onCancel: () {
-                        // Abbrechen - zurück zu Standard-Mode
-                        setDialogState(() {
-                          isEditing = false;
-                          priceController?.dispose();
-                          priceController = null;
-                        });
-                      },
-                      onSave: () async {
-                        final nav = Navigator.of(context);
-                        final messenger = ScaffoldMessenger.of(context);
-                        // Preis speichern
-                        debugPrint('💰 SAVE PRICE START');
-                        final inputText = priceController?.text ?? '0,00';
-                        final cleanText = inputText.replaceAll(',', '.');
-                        final newPrice = double.tryParse(cleanText) ?? 0.0;
-                        final newCurrency = tempCurrency ?? '\$';
-
-                        debugPrint(
-                          '💰 Input: $inputText → Price: $newPrice, Currency: $newCurrency',
-                        );
-                        debugPrint(
-                          '💰 Media: ${currentMedia.id}, Type: ${currentMedia.type}',
-                        );
-                        final collectionName = _getCollectionNameForMediaType(
-                          currentMedia.type,
-                        );
-                        debugPrint('💰 Collection: $collectionName');
-
-                        try {
-                          debugPrint('💰 Firestore update STARTING...');
-                          await FirebaseFirestore.instance
-                              .collection('avatars')
-                              .doc(_effectiveAvatarId)
-                              .collection(collectionName)
-                              .doc(currentMedia.id)
-                              .update({
-                                'price': newPrice,
-                                'currency': newCurrency,
-                              });
-                          debugPrint('💰 Firestore update SUCCESS');
-
-                          // Lokale Liste aktualisieren
-                          final index = _items.indexWhere(
-                            (m) => m.id == currentMedia.id,
-                          );
-                          if (index != -1) {
-                            _items[index] = AvatarMedia(
-                              id: currentMedia.id,
-                              avatarId: currentMedia.avatarId,
-                              type: currentMedia.type,
-                              url: currentMedia.url,
-                              thumbUrl: currentMedia.thumbUrl,
-                              createdAt: currentMedia.createdAt,
-                              durationMs: currentMedia.durationMs,
-                              aspectRatio: currentMedia.aspectRatio,
-                              tags: currentMedia.tags,
-                              originalFileName: currentMedia.originalFileName,
-                              isFree: currentMedia.isFree,
-                              price: newPrice,
-                              currency: newCurrency,
-                              platformFeePercent: currentMedia.platformFeePercent,
-                              voiceClone: currentMedia.voiceClone,
-                              coverImages: currentMedia.coverImages,
-                            );
-                          }
-
-                          setState(() {});
+                            tempCurrency = effectiveCurrency;
+                          });
+                        },
+                        onCancel: () {
+                          // Abbrechen - zurück zu Standard-Mode
                           setDialogState(() {
                             isEditing = false;
-                            priceController?.dispose();
-                            priceController = null;
                           });
-
-                          debugPrint('💰 About to pop dialog...');
-                          // Schließe nur Pricing-Dialog (Viewer bleibt offen)
-                          nav.pop();
-                          debugPrint('💰 Dialog popped!');
-
-                          // Erfolgs-Snackbar
-                          if (!mounted) return;
-                          messenger.showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                '✅ Preis gespeichert: $newCurrency${newPrice.toStringAsFixed(2)}',
-                                style: const TextStyle(color: Colors.white),
-                              ),
-                              backgroundColor: Colors.green,
-                              duration: const Duration(seconds: 2),
-                            ),
+                        },
+                        onSave: () async {
+                          final value =
+                              double.tryParse(
+                                priceController.text.replaceAll(',', '.'),
+                              ) ??
+                              0.0;
+                          await commit(
+                            amount: value,
+                            currency: tempCurrency ?? effectiveCurrency,
                           );
-                        } catch (e, stackTrace) {
-                          debugPrint('❌ FEHLER beim Speichern: $e');
-                          debugPrint('❌ StackTrace: $stackTrace');
-
-                          // Fehler-Snackbar anzeigen
-                          if (!mounted) return;
-                          messenger.showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                '❌ FEHLER: $e',
-                                style: const TextStyle(color: Colors.white),
-                              ),
-                              backgroundColor: Colors.red,
-                              duration: const Duration(seconds: 5),
-                            ),
-                          );
-                        }
-                      },
-                      onCurrencyChanged: (newCur) {
-                        setDialogState(() {
-                          tempCurrency = newCur;
-                        });
-                      },
-                      onPriceChanged: () {
-                        setDialogState(() {
-                          // Trigger rebuild um showGlobal neu zu berechnen
-                        });
-                      },
-                      onGlobal: () async {
-                        // Zurück zu Global-Preis
-                        try {
-                          await FirebaseFirestore.instance
-                              .collection('avatars')
-                              .doc(_effectiveAvatarId)
-                              .collection(
-                                _getCollectionNameForMediaType(
-                                  currentMedia.type,
-                                ),
-                              )
-                              .doc(currentMedia.id)
-                              .update({
-                                'price': FieldValue.delete(),
-                                'currency': FieldValue.delete(),
-                              });
-
-                          // Lokale Liste aktualisieren
-                          final index = _items.indexWhere(
-                            (m) => m.id == currentMedia.id,
-                          );
-                          if (index != -1) {
-                            _items[index] = AvatarMedia(
-                              id: currentMedia.id,
-                              avatarId: currentMedia.avatarId,
-                              type: currentMedia.type,
-                              url: currentMedia.url,
-                              thumbUrl: currentMedia.thumbUrl,
-                              createdAt: currentMedia.createdAt,
-                              durationMs: currentMedia.durationMs,
-                              aspectRatio: currentMedia.aspectRatio,
-                              tags: currentMedia.tags,
-                              originalFileName: currentMedia.originalFileName,
-                              isFree: currentMedia.isFree,
-                              price: null,
-                              currency: null,
-                              platformFeePercent: currentMedia.platformFeePercent,
-                              voiceClone: currentMedia.voiceClone,
-                              coverImages: currentMedia.coverImages,
-                            );
-                          }
-
-                          setState(() {});
+                        },
+                        onCurrencyChanged: (newCur) {
                           setDialogState(() {
-                            isEditing = false;
-                            priceController?.dispose();
-                            priceController = null;
+                            tempCurrency = newCur;
                           });
-                        } catch (e) {
-                          debugPrint('Fehler beim Zurücksetzen: $e');
-                        }
-                      },
+                        },
+                        onPriceChanged: () {
+                          setDialogState(() {
+                            // Trigger rebuild um showGlobal neu zu berechnen
+                          });
+                        },
+                        onGlobal: () => commit(),
+                      ),
                     ),
                   ],
                 ),
@@ -7030,99 +7061,72 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         );
       },
     );
+    await dialogClosed;
+    priceController.dispose();
   }
 
   /// Preis-Feld: Zeigt Preis + Credits oder Input
-  Widget _buildPriceField(AvatarMedia media, bool isEditing) {
-    // Falls kein individueller Preis: Globalen Preis verwenden
-    final mediaTypeKey = media.type == AvatarMediaType.audio
-        ? 'audio'
-        : media.type == AvatarMediaType.image
-        ? 'image'
-        : media.type == AvatarMediaType.video
-        ? 'video'
-        : 'document';
-    final gp = _globalPricing[mediaTypeKey] as Map<String, dynamic>?;
-    final gpPrice = (gp?['price'] as num?)?.toDouble() ?? 0.0;
-    final price = media.price ?? gpPrice;
-    final priceText = price.toStringAsFixed(2).replaceAll('.', ',');
-    final credits = (price / 0.1).round(); // 10 Cent = 1 Credit
-    final currency = media.currency ?? '\$';
-
-    return Container(
-      height: 40,
-      padding: EdgeInsets.zero,
-      alignment: Alignment.centerLeft,
-      child: Padding(
-        padding: const EdgeInsets.only(left: 12),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // Preis-Feld (Display + Input in EINEM Widget)
-            // Preis-Feld (Display + Input) - KEINE width, auto
-            CustomPriceField(
-              isEditing: isEditing,
-              displayText: priceText,
-              hintText: '0,00',
-              autofocus: true,
-              controller: isEditing ? _priceControllers[media.id] : null,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-              ),
-              onChanged: (value) {
-                // Nur State neu bauen, kein Firestore-Update
-                setState(() {});
-              },
-            ),
-            const SizedBox(width: 8),
-            // Währungs-Select (immer) - vertikal mittig
-            SizedBox(
-              height: 40,
-              child: Align(
-                alignment: Alignment.center,
-                child: CustomCurrencySelect(
-                  value: isEditing
-                      ? (_tempCurrency[media.id] ?? currency)
-                      : currency,
-                  onChanged: (value) {
-                    if (isEditing && value != null) {
-                      setState(() {
-                        _tempCurrency[media.id] = value;
-                      });
-                    }
-                  },
-                ),
-              ),
-            ),
-            if (!isEditing) ...[
-              const SizedBox(width: 10),
-              // Credits-Anzeige mit GMBC Diamant
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ShaderMask(
-                    shaderCallback: (bounds) => const LinearGradient(
-                      colors: [
-                        Color(0xFFE91E63),
-                        AppColors.lightBlue,
-                        Color(0xFF00E5FF),
-                      ],
-                    ).createShader(bounds),
-                    child: const Icon(Icons.diamond, size: 12, color: Colors.white),
-                  ),
-                  const SizedBox(width: 3),
-                  Text(
-                    '$credits',
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.7),
-                      fontSize: 13,
+  Widget _buildPriceField(
+    String mediaId,
+    _AudioPriceDraft draft,
+    String sourceLabel,
+    String currency,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 12),
+      child: Row(
+        children: [
+          Flexible(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  height: 22,
+                  child: CustomPriceField(
+                    isEditing: true,
+                    hintText: '0,00',
+                    autofocus: true,
+                    controller: _priceControllers[mediaId],
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
                     ),
+                    onChanged: (text) {
+                      draft.ownText = text;
+                      if (draft.useGlobal) {
+                        setState(() {
+                          draft.useGlobal = false;
+                          draft.ownCurrency = currency;
+                        });
+                      }
+                    },
                   ),
-                ],
-              ),
-            ],
-          ],
-        ),
+                ),
+                Text(
+                  sourceLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.black87,
+                    fontSize: 8,
+                    height: 1,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          CustomCurrencySelect(
+            value: currency,
+            onChanged: (value) {
+              if (value == null || value == currency) return;
+              setState(() {
+                draft.useGlobal = false;
+                draft.ownText = _priceControllers[mediaId]!.text;
+                draft.ownCurrency = value;
+              });
+            },
+          ),
+        ],
       ),
     );
   }
@@ -7770,8 +7774,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                             borderRadius: BorderRadius.circular(4),
                             child: Opacity(
                               opacity: 0.5,
-                              child: Image.network(
-                                _resolveStorageUrl(it.thumbUrl!),
+                              child: Image(
+                                image: _thumbnailProvider(it),
                                 fit: BoxFit.contain,
                                 errorBuilder: (context, error, stackTrace) =>
                                     Container(
@@ -8037,7 +8041,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 ),
               ),
               const SizedBox(height: 15),
-              _buildPriceSetupContainer(it),
+              AbsorbPointer(
+                absorbing: _pendingPrices.contains((it.avatarId, it.type, it.id)),
+                child: _buildPriceSetupContainer(it),
+              ),
+              if (_audioPriceDrafts.containsKey(it.id))
+                _AudioPriceHelp(
+                  status: _describePrice(_priceFor(it)),
+                  globalEnabled: _globalPricing['audio']?['enabled'] == true,
+                ),
             ],
           ),
         ),
@@ -8297,7 +8309,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
       // Aktualisiere Liste
       setState(() {
-        final index = _items.indexWhere((m) => m.id == media.id);
+        final index = _items.indexWhere(media.isSameItem);
         if (index != -1) {
           _items[index] = updatedMedia;
         }
@@ -8395,6 +8407,93 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     } catch (e) {
       debugPrint('❌ Fehler beim Tag-Update: $e');
     }
+  }
+}
+
+class _AudioPriceComparison extends StatelessWidget {
+  const _AudioPriceComparison({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => ConstrainedBox(
+    constraints: const BoxConstraints(maxWidth: 64),
+    child: FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          Text(
+            value,
+            style: const TextStyle(
+              color: Colors.black87,
+              fontSize: 9,
+              height: 1.1,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _AudioPriceHelp extends StatelessWidget {
+  const _AudioPriceHelp({required this.status, required this.globalEnabled});
+
+  final String status;
+  final bool globalEnabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+
+    Widget line(IconData icon, String text) => Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, size: 16, color: Colors.white70),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 12,
+              height: 1.35,
+            ),
+          ),
+        ),
+      ],
+    );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!globalEnabled)
+            line(
+              Icons.visibility_off,
+              '$status ${loc.t('gallery.price.enableHint')}',
+            )
+          else
+            line(Icons.swap_horiz, loc.t('gallery.audioPrice.switch')),
+          const SizedBox(height: 4),
+          line(Icons.close, loc.t('gallery.audioPrice.discard')),
+          const SizedBox(height: 4),
+          line(Icons.check, loc.t('gallery.audioPrice.save')),
+        ],
+      ),
+    );
   }
 }
 
@@ -8608,20 +8707,10 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
   }
 
   Widget _buildViewerPriceBadge(AvatarMedia it) {
-    final typeKey = it.type == AvatarMediaType.image
-        ? 'image'
-        : (it.type == AvatarMediaType.video ? 'video' : 'document');
-    final gp = widget.globalPricing[typeKey] as Map<String, dynamic>?;
-    final gpEnabled = (gp?['enabled'] as bool?) ?? false;
-    final gpPrice = (gp?['price'] as num?)?.toDouble() ?? 0.0;
-    final gpCur = (gp?['currency'] as String?) ?? 'EUR';
-
-    final overridePrice = it.price;
-    final overrideCur = it.currency ?? 'EUR';
-    final isFree = it.isFree ?? false;
-
-    final effectivePrice = overridePrice ?? (gpEnabled ? gpPrice : null);
-    if (effectivePrice == null && !isFree) return const SizedBox.shrink();
+    final price = it.resolvePrice(widget.globalPricing[it.type.name]);
+    final isFree = price.source == MediaPriceSource.free;
+    if (price.source == MediaPriceSource.unset) return const SizedBox.shrink();
+    final effectivePrice = price.amount;
 
     String sym(String c) {
       final u = c.toUpperCase();
@@ -8630,14 +8719,14 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
           : String.fromCharCode(0x20AC);
     }
 
-    final symbol = sym(overridePrice != null ? overrideCur : gpCur);
+    final symbol = sym(price.currency);
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
         onTap: () => widget.onPricingRequest(it, (updated) {
           // Refresh in Viewer: ersetze _currentMedia, falls gleiche ID
-          if (updated.id == _currentMedia.id) {
+          if (mounted && updated.isSameItem(_currentMedia)) {
             setState(() {
               _currentMedia = updated;
             });
@@ -8659,7 +8748,7 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
           child: Text(
             isFree
                 ? 'Kostenlos'
-                : '$symbol${effectivePrice!.toStringAsFixed(2).replaceAll('.', ',')}',
+                : '$symbol${effectivePrice.toStringAsFixed(2).replaceAll('.', ',')}',
             style: const TextStyle(
               color: Colors.white,
               fontSize: 12,

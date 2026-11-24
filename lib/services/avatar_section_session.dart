@@ -1,8 +1,16 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import '../models/avatar_data.dart';
+import '../models/media_models.dart';
+import 'gallery_session_cache.dart';
+import '../web/web_helpers.dart' as web;
+import '../web/gallery_preview_store_stub.dart'
+    if (dart.library.html) '../web/gallery_preview_store_web.dart'
+    as preview_store;
 
 typedef _Doc = DocumentSnapshot<Map<String, dynamic>>;
 typedef _Rows = QuerySnapshot<Map<String, dynamic>>;
@@ -16,6 +24,26 @@ class AvatarSectionSession {
     _openOwned(avatar.id, avatar.userId);
   }
 
+  static GallerySessionCache _galleryCache(String id, User user) =>
+      GallerySessionCache(
+        FirebaseFirestore.instance.app.options.projectId,
+        user.uid,
+        id,
+        user.metadata.lastSignInTime?.millisecondsSinceEpoch,
+      );
+
+  static AvatarSectionSession? resumeGallery(String id) {
+    final active = lookup(id);
+    final user = FirebaseAuth.instance.currentUser;
+    if (!kIsWeb || user == null || active?._avatar != null) return active;
+    final saved = _galleryCache(id, user).settings;
+    if (saved == null) return active;
+    if (active == null) _openOwned(id, user.uid);
+    final session = lookup(id);
+    session?._restoredGallery = saved;
+    return session;
+  }
+
   static void _openOwned(String id, String owner) {
     final auth = FirebaseAuth.instance;
     if (auth.currentUser?.uid != owner || id.isEmpty) return;
@@ -27,7 +55,11 @@ class AvatarSectionSession {
     if (lookup(id) != null) return;
     _sessions[id]?._close();
     if (_sessions.length >= 4) _sessions.values.first._close();
-    final session = AvatarSectionSession._(id, owner);
+    final session = AvatarSectionSession._(
+      id,
+      owner,
+      _galleryCache(id, auth.currentUser!),
+    );
     _sessions[id] = session;
     session._owner = session._ref
         .snapshots(includeMetadataChanges: true)
@@ -36,7 +68,7 @@ class AvatarSectionSession {
           if (doc.data()?['userId'] != session.uid) {
             session._close();
           } else {
-            session._avatar = doc;
+            session._acceptOwner(doc);
           }
         }, onError: (Object error) => session._close());
   }
@@ -57,23 +89,132 @@ class AvatarSectionSession {
 
   final String uid;
   final String avatarId;
-  String galleryTab = 'images';
-  bool galleryPortrait = true;
+  String _galleryTab = 'images';
+  bool _galleryPortrait = true;
+  String get galleryTab => _galleryTab;
+  bool get galleryPortrait => _galleryPortrait;
+
+  set galleryTab(String value) {
+    _galleryTab = value;
+    web.setSessionStorage(
+      _galleryViewKey,
+      jsonEncode([value, _galleryPortrait]),
+    );
+  }
+
+  set galleryPortrait(bool value) {
+    _galleryPortrait = value;
+    web.setSessionStorage(_galleryViewKey, jsonEncode([_galleryTab, value]));
+  }
+
   final imageAspectRatios = <String, double>{};
   final DocumentReference<Map<String, dynamic>> _ref;
   StreamSubscription<_Doc>? _owner;
   _Doc? _avatar;
+  Completer<_Doc>? _confirmingOwner;
+  final GallerySessionCache galleryCache;
+  Map<String, dynamic>? _restoredGallery;
+  Map<String, dynamic>? get gallerySettings => avatarFields ?? _restoredGallery;
+  final _closed = StreamController<void>.broadcast(sync: true);
+  Stream<void> get closed => _closed.stream;
+  final _galleryChanges = StreamController<AvatarMediaType>.broadcast();
+  Stream<AvatarMediaType> get galleryChanges => _galleryChanges.stream;
+
+  void recordGalleryMedia(AvatarMediaType type, List<AvatarMedia> rows) {
+    galleryCache.saveMedia(type, rows);
+    _galleryChanges.add(type);
+  }
+
+  void _acceptOwner(_Doc doc) {
+    _avatar = doc;
+    if (!doc.metadata.isFromCache && !doc.metadata.hasPendingWrites) {
+      _restoredGallery = null;
+      _confirmingOwner?.complete(doc);
+      _confirmingOwner = null;
+      if (!kIsWeb) return;
+      galleryCache.saveSettings(doc.data()!);
+    }
+  }
+
   final _queries = <String, _SectionQuery>{};
   final _values = <Object, (DateTime, Future<Object?>)>{};
 
-  AvatarSectionSession._(this.avatarId, this.uid)
-    : _ref = FirebaseFirestore.instance.collection('avatars').doc(avatarId);
+  AvatarSectionSession._(this.avatarId, this.uid, this.galleryCache)
+    : _ref = FirebaseFirestore.instance.collection('avatars').doc(avatarId) {
+    final saved = web.getSessionStorage(_galleryViewKey);
+    if (saved == null) return;
+    try {
+      final view = jsonDecode(saved);
+      if (view is List &&
+          view.length == 2 &&
+          const {'images', 'videos', 'documents', 'audio'}.contains(view[0]) &&
+          view[1] is bool) {
+        _galleryTab = view[0] as String;
+        _galleryPortrait = view[1] as bool;
+      }
+    } on FormatException {
+      web.removeSessionStorage(_galleryViewKey);
+    }
+  }
+
+  String get _galleryViewKey => 'gallery.view.${jsonEncode(_previewScope)}';
 
   Map<String, dynamic>? get avatarFields => _avatar?.data();
+  bool get hasLiveOwner =>
+      _avatar != null &&
+      !_avatar!.metadata.isFromCache &&
+      !_avatar!.metadata.hasPendingWrites;
+  bool hasLiveRows(String path) => _queries[path]?.live == true;
+  List<String> get _previewScope => [
+    _ref.firestore.app.options.projectId,
+    uid,
+    avatarId,
+  ];
+  bool get _ownsPreviews =>
+      identical(lookup(avatarId), this) && _avatar?.data()?['userId'] == uid;
+
+  Future<T?> preview<T extends Object>(
+    List<String> source,
+    Future<T?> Function() fetch, {
+    Duration maxAge = const Duration(days: 1),
+  }) async {
+    if (!kIsWeb) return fetch();
+    if (!identical(lookup(avatarId), this)) return null;
+    final key = [..._previewScope, ...source];
+    if (_avatar == null && _restoredGallery == null) await avatar(avatarId);
+    if (!_ownsPreviews && _restoredGallery == null) return null;
+    final stored = await preview_store.read(key, maxAge);
+    if (!identical(lookup(avatarId), this)) return null;
+    if (stored is T && (_ownsPreviews || _restoredGallery != null)) {
+      return stored;
+    }
+    if (_avatar == null) await avatar(avatarId);
+    if (!_ownsPreviews) return null;
+    final result = await fetch();
+    if (!_ownsPreviews) return null;
+    if (result != null) await preview_store.write(key, result);
+    return result;
+  }
+
+  Future<void> storePreview(List<String> source, Object data) async {
+    if (kIsWeb && _ownsPreviews) {
+      await preview_store.write([..._previewScope, ...source], data);
+    }
+  }
+
   QuerySnapshot<Map<String, dynamic>>? loadedRows(String path) =>
       _queries[path]?._latest;
 
   void _close() {
+    if (_closed.isClosed) return;
+    _confirmingOwner?.completeError(StateError('Gallery session closed'));
+    _confirmingOwner = null;
+    _restoredGallery = null;
+    galleryCache.clear();
+    _closed.add(null);
+    unawaited(_closed.close());
+    unawaited(_galleryChanges.close());
+    unawaited(preview_store.clearScope(_previewScope));
     if (identical(_sessions[avatarId], this)) _sessions.remove(avatarId);
     _owner?.cancel();
     _avatar = null;
@@ -91,6 +232,12 @@ class AvatarSectionSession {
   }) {
     final session = lookup(id);
     final doc = session?._avatar;
+    if (session != null &&
+        session._restoredGallery != null &&
+        !session.hasLiveOwner) {
+      // The live owner subscription is already checking this document.
+      return (session._confirmingOwner ??= Completer<_Doc>()).future;
+    }
     if (!fresh && doc != null) return Future.value(doc);
     return FirebaseFirestore.instance.collection('avatars').doc(id).get().then((
       snapshot,
@@ -100,11 +247,11 @@ class AvatarSectionSession {
         if (owner is String) {
           _openOwned(id, owner);
           final opened = lookup(id);
-          if (opened?.uid == owner) opened?._avatar = snapshot;
+          if (opened?.uid == owner) opened?._acceptOwner(snapshot);
         }
       } else if (session != null && identical(lookup(id), session)) {
         if (snapshot.data()?['userId'] == session.uid) {
-          session._avatar = snapshot;
+          session._acceptOwner(snapshot);
         } else {
           session._close();
         }
@@ -117,9 +264,23 @@ class AvatarSectionSession {
     String key,
     Query<Map<String, dynamic>> query, {
     bool fresh = false,
+    void Function(QuerySnapshot<Map<String, dynamic>>)? onConfirmed,
   }) {
     if (!identical(lookup(avatarId), this)) return query.get();
     final entry = _queries.putIfAbsent(key, () => _SectionQuery(query));
+    if (onConfirmed != null) {
+      entry.onConfirmed = (rows) async {
+        // On reload, the list and the ownership check can finish in either order.
+        if (_restoredGallery != null && !hasLiveOwner) {
+          try {
+            await avatar(avatarId);
+          } catch (_) {
+            return;
+          }
+        }
+        if (_ownsPreviews && identical(entry._latest, rows)) onConfirmed(rows);
+      };
+    }
     return entry.read(fresh: fresh);
   }
 
@@ -160,10 +321,12 @@ class AvatarSectionSession {
 /// Löschungen aktualisieren auch den Stand einer gerade geschlossenen Ansicht.
 class _SectionQuery {
   final Query<Map<String, dynamic>> query;
+  void Function(_Rows)? onConfirmed;
   StreamSubscription<_Rows>? _changes;
   Future<_Rows>? _pending;
   _Rows? _latest;
   bool _closed = false;
+  bool live = false;
 
   _SectionQuery(this.query);
 
@@ -181,9 +344,17 @@ class _SectionQuery {
         .snapshots(includeMetadataChanges: true)
         .listen(
           (rows) {
-            if (!_closed && !rows.metadata.isFromCache) _latest = rows;
+            live =
+                !_closed &&
+                !rows.metadata.isFromCache &&
+                !rows.metadata.hasPendingWrites;
+            if (!_closed && !rows.metadata.isFromCache) {
+              _latest = rows;
+              if (!rows.metadata.hasPendingWrites) onConfirmed?.call(rows);
+            }
           },
           onError: (Object error) {
+            live = false;
             _latest = null;
             _changes?.cancel();
             _changes = null;
@@ -191,7 +362,7 @@ class _SectionQuery {
         );
     try {
       final rows = await query.get();
-      if (!_closed) _latest = rows;
+      if (!_closed && !live) _latest = rows;
       return rows;
     } catch (_) {
       _latest = null;

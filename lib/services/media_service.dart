@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import '../models/media_models.dart';
 import 'avatar_section_session.dart';
 
@@ -27,18 +28,37 @@ class MediaService {
     }
   }
 
+  static Future<Map<String, dynamic>> globalPrices(String avatarId) async {
+    final doc = await FirebaseFirestore.instance
+        .collection('avatars')
+        .doc(avatarId)
+        .get();
+    return doc.data()?['globalPricing'] as Map<String, dynamic>? ?? const {};
+  }
+
   Future<List<AvatarMedia>> listByType(
     String avatarId,
     AvatarMediaType type, {
     AvatarSectionSession? visit,
     bool fresh = false,
+    Map? globalPricing,
   }) async {
     // Sort locally so legacy documents without createdAt are included.
     final collection = _col(avatarId, type);
     final snapshot =
-        await (visit?.rows(collection.path, collection, fresh: fresh) ??
+        await (visit?.rows(
+              collection.path,
+              collection,
+              fresh: fresh,
+              onConfirmed: !kIsWeb
+                  ? null
+                  : (rows) => visit.recordGalleryMedia(
+                      type,
+                      _decode(rows, avatarId, type),
+                    ),
+            ) ??
             collection.get());
-    return _decode(snapshot, avatarId, type);
+    return _decode(snapshot, avatarId, type, globalPricing: globalPricing);
   }
 
   List<AvatarMedia>? loadedByType(
@@ -49,11 +69,15 @@ class MediaService {
     return snapshot == null ? null : _decode(snapshot, visit.avatarId, type);
   }
 
+  bool hasLiveType(AvatarSectionSession? visit, AvatarMediaType type) =>
+      visit != null && visit.hasLiveRows(_col(visit.avatarId, type).path);
+
   List<AvatarMedia> _decode(
     QuerySnapshot<Map<String, dynamic>> snapshot,
     String avatarId,
-    AvatarMediaType type,
-  ) {
+    AvatarMediaType type, {
+    Map? globalPricing,
+  }) {
     return snapshot.docs.map((doc) {
       final data = doc.data();
       return AvatarMedia.fromMap({
@@ -61,7 +85,7 @@ class MediaService {
         'id': data['id'] ?? doc.id,
         'type': data['type'] ?? type.name,
         'avatarId': data['avatarId'] ?? avatarId,
-      });
+      }, globalPricing: globalPricing);
     }).toList()..sort((a, b) => b.createdAt.compareTo(a.createdAt));
   }
 
@@ -70,8 +94,11 @@ class MediaService {
     AvatarSectionSession? visit,
   }) async {
     final all = <AvatarMedia>[];
+    final pricing = await globalPrices(avatarId);
     for (final type in AvatarMediaType.values) {
-      all.addAll(await listByType(avatarId, type, visit: visit));
+      all.addAll(
+        await listByType(avatarId, type, visit: visit, globalPricing: pricing),
+      );
     }
     // Nach createdAt sortieren
     all.sort((a, b) => b.createdAt.compareTo(a.createdAt));

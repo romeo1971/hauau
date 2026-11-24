@@ -1,3 +1,4 @@
+import '../services/media_service.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -317,6 +318,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
       // 7) Auflösen: assetId -> mediaId -> AvatarMedia
       final List<_TimelineVm> built = <_TimelineVm>[];
       int lastUiFlushCount = 0;
+      late final pricing = MediaService.globalPrices(widget.avatarId);
       for (final item in allItems) {
         final assetId = item['assetId'] as String?;
         if (assetId == null) continue;
@@ -359,7 +361,10 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
         if (data == null) continue;
 
         final map = {'id': mediaId, ...data};
-        AvatarMedia media = AvatarMedia.fromMap(map);
+        AvatarMedia media = AvatarMedia.fromMap(
+          map,
+          globalPricing: await pricing,
+        );
         if (confirmedIds.contains(media.id)) continue;
         // Filter: bereits in Moments vorhanden (nach mediaId)
         if (existingMediaIds.contains(media.id)) {
@@ -513,6 +518,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
 
       final List<_TimelineVm> built = <_TimelineVm>[];
       int lastUiFlushCount = 0;
+      late final pricing = MediaService.globalPrices(widget.avatarId);
       for (final item in allItems) {
         final assetId = item['assetId'] as String?;
         if (assetId == null) continue;
@@ -551,7 +557,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
         } catch (_) {}
         if (data == null) continue;
         final map = {'id': mediaId, ...data};
-        var media = AvatarMedia.fromMap(map);
+        var media = AvatarMedia.fromMap(map, globalPricing: await pricing);
         if (confirmedIds.contains(media.id)) continue;
         if (existingMediaIds.contains(media.id)) continue;
         if (media.type == AvatarMediaType.audio) {

@@ -1,3 +1,4 @@
+import 'services/media_service.dart';
 
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -616,7 +617,10 @@ class _MediaCheckoutPageState extends State<_MediaCheckoutPage> {
             .collection(folder).doc(mediaId).get();
         if (snap.exists) {
           final map = {'id': snap.id, ...snap.data()!};
-          media = AvatarMedia.fromMap(map);
+          media = AvatarMedia.fromMap(
+            map,
+            globalPricing: await MediaService.globalPrices(avatarId),
+          );
         }
       }
 

@@ -4596,6 +4596,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       final List<AvatarMedia> mediaItems = [];
       final List<Map<String, dynamic>> itemMetadata = [];
 
+      late final pricing = MediaService.globalPrices(_avatarData!.id);
       for (final item in allItems) {
         final assetId = item['assetId'] as String?;
         if (assetId == null) continue;
@@ -4642,8 +4643,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
         if (data != null) {
           final map = {'id': mediaIdFromAsset, ...data};
-          final media = AvatarMedia.fromMap(map);
-          if (!confirmedIds.contains(media.id) && !existingMediaIds.contains(media.id)) {
+          final media = AvatarMedia.fromMap(map, globalPricing: await pricing);
+          if (!confirmedIds.contains(media.id) &&
+              !existingMediaIds.contains(media.id)) {
             // Für Audio: Cover aus Storage laden
             if (media.type == AvatarMediaType.audio) {
               try {

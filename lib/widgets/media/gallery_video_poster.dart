@@ -8,6 +8,7 @@ import 'package:flutter/painting.dart';
 import 'package:http/http.dart' as http;
 
 import '../../web/web_helpers.dart' as web;
+import '../../services/avatar_section_session.dart';
 
 /// Keys both the stored poster and the fallback frame in Flutter's image cache.
 typedef GalleryVideoPosterKey = ({
@@ -97,30 +98,22 @@ class GalleryVideoPoster extends ImageProvider<GalleryVideoPosterKey> {
     ImageDecoderCallback decode,
   ) => MultiFrameImageStreamCompleter(codec: _load(key, decode), scale: 1);
 
-  Future<ui.Codec?> _storedImage(
-    String url,
+  Future<ui.Codec> _decodePoster(
+    Uint8List bytes,
     ImageDecoderCallback decode,
   ) async {
-    try {
-      final response = await http
-          .get(Uri.parse(url))
-          .timeout(const Duration(seconds: 10));
-      if (response.statusCode != 200) return null;
-      return await decode(
-        await ui.ImmutableBuffer.fromUint8List(response.bodyBytes),
-        getTargetSize: (width, height) {
-          const limit = 768;
-          if (width <= limit && height <= limit) {
-            return const ui.TargetImageSize();
-          }
-          return width > height
-              ? const ui.TargetImageSize(width: limit)
-              : const ui.TargetImageSize(height: limit);
-        },
-      );
-    } catch (_) {
-      return null;
-    }
+    return await decode(
+      await ui.ImmutableBuffer.fromUint8List(bytes),
+      getTargetSize: (width, height) {
+        const limit = 768;
+        if (width <= limit && height <= limit) {
+          return const ui.TargetImageSize();
+        }
+        return width > height
+            ? const ui.TargetImageSize(width: limit)
+            : const ui.TargetImageSize(height: limit);
+      },
+    );
   }
 
   Future<ui.Codec> _load(
@@ -129,24 +122,53 @@ class GalleryVideoPoster extends ImageProvider<GalleryVideoPosterKey> {
   ) async {
     try {
       final thumbnail = key.thumbnailUrl;
-      if (thumbnail != null) {
-        final poster = await _storedImage(thumbnail, decode);
-        if (poster != null) return poster;
-        final renewed = await refreshStorageUrl(thumbnail);
-        if (renewed != null && renewed != thumbnail) {
-          final recovered = await _storedImage(renewed, decode);
-          if (recovered != null) return recovered;
+      ui.Codec? decoded;
+      Future<Uint8List?> poster(String url) async {
+        try {
+          final response = await http
+              .get(Uri.parse(url))
+              .timeout(const Duration(seconds: 10));
+          if (response.statusCode != 200) return null;
+          decoded = await _decodePoster(response.bodyBytes, decode);
+          return response.bodyBytes;
+        } catch (_) {
+          return null;
         }
       }
-      var bytes = await web.readVideoPoster(key.videoUrl);
-      if (bytes == null) {
+
+      Future<Uint8List?> fetch() async {
+        if (thumbnail != null) {
+          final stored = await poster(thumbnail);
+          if (stored != null) return stored;
+          final renewed = await refreshStorageUrl(thumbnail);
+          if (renewed != null && renewed != thumbnail) {
+            final recovered = await poster(renewed);
+            if (recovered != null) return recovered;
+          }
+        }
+        final frame = await web.readVideoPoster(key.videoUrl);
+        if (frame != null) return frame;
         final fresh = await refreshStorageUrl(key.videoUrl);
-        if (fresh != null && fresh != key.videoUrl) {
-          bytes = await web.readVideoPoster(fresh);
-        }
+        return fresh != null && fresh != key.videoUrl
+            ? web.readVideoPoster(fresh)
+            : null;
       }
-      if (bytes == null) throw StateError('Video preview unavailable');
-      return await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+
+      final visit = AvatarSectionSession.lookup(key.avatar);
+      final bytes =
+          await (visit?.preview<Uint8List>([
+                'video',
+                key.media,
+                'poster',
+                key.videoUrl,
+                thumbnail ?? '',
+              ], fetch) ??
+              fetch());
+      if (bytes == null) {
+        decoded?.dispose();
+        throw StateError('Video preview unavailable');
+      }
+      return decoded ?? await _decodePoster(bytes, decode);
     } catch (_) {
       scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
       rethrow;

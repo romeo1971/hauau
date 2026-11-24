@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../theme/app_theme.dart';
 import 'custom_currency_select.dart';
+import 'media_price_amount.dart';
 
 /// Image/Video Pricing Box (für Popup)
 /// Zeigt Preis, Kostenpflichtig/Kostenlos Toggle, Credits, Edit-Stift
@@ -48,7 +49,7 @@ class ImageVideoPricingBox extends StatelessWidget {
   final String symbol;
   final int credits;
   final bool hasIndividualPrice;
-  final bool showCredits;
+  final bool globalPriceEnabled;
   final VoidCallback onToggleFree;
   final VoidCallback onEdit;
 
@@ -70,7 +71,7 @@ class ImageVideoPricingBox extends StatelessWidget {
     required this.symbol,
     required this.credits,
     required this.hasIndividualPrice,
-    required this.showCredits,
+    required this.globalPriceEnabled,
     required this.onToggleFree,
     required this.onEdit,
     this.isEditing = false,
@@ -361,6 +362,12 @@ class ImageVideoPricingBox extends StatelessWidget {
     }
 
     // STANDARD-MODE
+    final showCredits = globalPriceEnabled || hasIndividualPrice;
+    final priceAmount = MediaPriceAmount(
+      amount: effectivePrice,
+      symbol: symbol,
+      isGlobal: !isFree && !hasIndividualPrice && globalPriceEnabled,
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
         // Breakpoint: Wenn zu schmal → 2 Zeilen
@@ -383,14 +390,7 @@ class ImageVideoPricingBox extends StatelessWidget {
                   Row(
                     children: [
                       // Preis
-                      Text(
-                        '$symbol${effectivePrice.toStringAsFixed(2).replaceAll('.', ',')}',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+                      priceAmount,
                       const Spacer(),
                       // Credits + Edit (nur wenn NICHT kostenlos)
                       if (!isFree) ...[
@@ -519,14 +519,7 @@ class ImageVideoPricingBox extends StatelessWidget {
             child: Row(
               children: [
                 // LINKS: Preis
-                Text(
-                  '$symbol${effectivePrice.toStringAsFixed(2).replaceAll('.', ',')}',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
+                priceAmount,
                 const Spacer(),
                 // MITTE: Kostenpflichtig/Kostenlos Toggle
                 MouseRegion(
