@@ -25,12 +25,14 @@ class AvatarData {
   final Map<String, dynamic>? training;
   final String? greetingText;
   final String? role;
+  final int publicationEpoch;
   final bool? isPublic; // Öffentlich sichtbar im Explore-Feed
   final bool? firstNamePublic; // Vorname öffentlich
   final bool? nicknamePublic; // Nickname öffentlich
   final bool? lastNamePublic; // Nachname öffentlich
   final Map<String, dynamic>? dynamics; // Dynamics (idle.mp4, chunks, etc.)
-  final Map<String, dynamic>? liveAvatar; // BitHuman Live Avatar (agentId, etc.)
+  final Map<String, dynamic>?
+  liveAvatar; // BitHuman Live Avatar (agentId, etc.)
   final String? slug; // Öffentliche Avatar-URL (schreibgeschützt nach Vergabe)
 
   AvatarData({
@@ -58,6 +60,7 @@ class AvatarData {
     this.training,
     this.greetingText,
     this.role,
+    this.publicationEpoch = 0,
     this.isPublic,
     this.firstNamePublic,
     this.nicknamePublic,
@@ -108,6 +111,7 @@ class AvatarData {
       greetingText: map['greetingText'],
       role: map['role'],
       isPublic: map['isPublic'],
+      publicationEpoch: map['publicationEpoch'] as int? ?? 0,
       firstNamePublic: map['firstNamePublic'],
       nicknamePublic: map['nicknamePublic'],
       lastNamePublic: map['lastNamePublic'],
@@ -157,6 +161,7 @@ class AvatarData {
     if (country != null && country!.isNotEmpty) map['country'] = country;
     if (role != null && role!.isNotEmpty) map['role'] = role;
     if (isPublic != null) map['isPublic'] = isPublic;
+    if (publicationEpoch != 0) map['publicationEpoch'] = publicationEpoch;
     if (firstNamePublic != null) map['firstNamePublic'] = firstNamePublic;
     if (nicknamePublic != null) map['nicknamePublic'] = nicknamePublic;
     if (lastNamePublic != null) map['lastNamePublic'] = lastNamePublic;
@@ -194,6 +199,7 @@ class AvatarData {
     String? greetingText,
     String? role,
     bool? isPublic,
+    int? publicationEpoch,
     bool? firstNamePublic,
     bool? nicknamePublic,
     bool? lastNamePublic,
@@ -230,6 +236,7 @@ class AvatarData {
       greetingText: greetingText ?? this.greetingText,
       role: role ?? this.role,
       isPublic: isPublic ?? this.isPublic,
+      publicationEpoch: publicationEpoch ?? this.publicationEpoch,
       firstNamePublic: firstNamePublic ?? this.firstNamePublic,
       nicknamePublic: nicknamePublic ?? this.nicknamePublic,
       lastNamePublic: lastNamePublic ?? this.lastNamePublic,
@@ -275,6 +282,43 @@ class AvatarData {
       return age - 1;
     }
     return age;
+  }
+
+  String? get setupPhotoUrl {
+    final photo = avatarImageUrl;
+    if (photo != null && photo.isNotEmpty) return photo;
+    return imageUrls.where((url) => url.isNotEmpty).firstOrNull;
+  }
+
+  List<String?> get setupMediaUrls {
+    final voice = training?['voice']?['activeUrl'] as String?;
+    return [
+      setupPhotoUrl,
+      videoUrls.isEmpty ? null : training?['heroVideoUrl'] as String?,
+      voice ?? audioUrls.firstOrNull,
+    ].map((url) => url == null || url.isEmpty ? null : url).toList();
+  }
+
+  bool get needsMediaSetup => setupPhotoUrl == null;
+
+  bool get hasSetupVoice {
+    final voice = training?['voice'];
+    if (voice is! Map) return false;
+    final clone = (voice['cloneVoiceId'] as String?)?.trim() ?? '';
+    final selected = (voice['elevenVoiceId'] as String?)?.trim() ?? '';
+    return switch (voice['useOwnVoice']) {
+      true => clone.isNotEmpty,
+      false => selected.isNotEmpty && selected != clone,
+      _ => selected.isNotEmpty || clone.isNotEmpty,
+    };
+  }
+
+  // A saved sample is the input to cloning. Owners can resume here even
+  // after an older guide already released the required onboarding slot.
+  int? get openOptionalGuideStep {
+    if (needsMediaSetup) return null;
+    if (!hasSetupVoice) return 2;
+    return setupMediaUrls[1] == null ? 1 : null;
   }
 
   // Check if avatar has content

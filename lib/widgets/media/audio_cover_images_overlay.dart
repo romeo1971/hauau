@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import '../../services/localization_service.dart';
+import 'package:provider/provider.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:image_picker/image_picker.dart';
 import 'package:crop_your_image/crop_your_image.dart' as cyi;
@@ -7,6 +9,7 @@ import 'package:image/image.dart' as img;
 import '../../models/media_models.dart';
 import '../../theme/app_theme.dart';
 import '../../services/audio_cover_service.dart';
+import '../../services/audio_cover_draft.dart';
 
 /// Audio Cover Images Overlay - zeigt 5 Platzhalter für Cover Images
 /// Click auf Platzhalter → Upload + Crop (9:16 oder 16:9)
@@ -22,16 +25,16 @@ class AudioCoverImagesOverlay extends StatefulWidget {
   });
 
   @override
-  State<AudioCoverImagesOverlay> createState() => _AudioCoverImagesOverlayState();
+  State<AudioCoverImagesOverlay> createState() =>
+      _AudioCoverImagesOverlayState();
 }
 
 class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
-  late List<AudioCoverImage?> _coverImages;
-  late List<AudioCoverImage?> _originalCoverImages; // Original state für Abbrechen
-  final Set<int> _pendingDeletes = {}; // Slots die gelöscht werden sollen
+  AudioCoverDraft? _draft;
   final _picker = ImagePicker();
   final _coverService = AudioCoverService();
   bool _isUploading = false;
+  String? _error;
 
   @override
   void initState() {
@@ -39,102 +42,106 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
     _loadCoverImages();
   }
 
-  /// Lädt Cover Images aus Firestore
   Future<void> _loadCoverImages() async {
-    _coverImages = List.filled(5, null);
-    
-    // 1. Erst aus audioMedia laden (falls vorhanden)
-    if (widget.audioMedia.coverImages != null) {
-      debugPrint('📸 Loading ${widget.audioMedia.coverImages!.length} covers from audioMedia');
-      for (var img in widget.audioMedia.coverImages!) {
-        if (img.index >= 0 && img.index < 5) {
-          _coverImages[img.index] = img;
-          debugPrint('  ✓ Slot ${img.index}: ${img.thumbUrl}');
-        }
-      }
-    } else {
-      debugPrint('📸 No covers in audioMedia');
-    }
-    
-    // 2. Dann aus Storage nachladen (aktuellster Stand)
-    debugPrint('📸 Fetching fresh covers from Storage...');
-    final freshImages = await _coverService.getCoverImages(
-      avatarId: widget.audioMedia.avatarId,
-      audioId: widget.audioMedia.id,
-      audioUrl: widget.audioMedia.url, // URL für Timestamp-Extraktion
-    );
-    
-    debugPrint('📸 Loaded ${freshImages.length} fresh covers from Firestore');
-    
-    if (freshImages.isNotEmpty && mounted) {
+    try {
+      final covers = await _coverService.getCoverImages(
+        widget.audioMedia,
+        readDocument: true,
+      );
+      if (!mounted) return;
       setState(() {
-        for (var img in freshImages) {
-          if (img.index >= 0 && img.index < 5) {
-            _coverImages[img.index] = img;
-            debugPrint('  ✓ Slot ${img.index}: ${img.thumbUrl}');
-          }
-        }
+        _draft = AudioCoverDraft(covers);
+        _error = null;
       });
+    } catch (e) {
+      if (!mounted) return;
+      setState(
+        () => _error = e is AudioCoverConflict
+            ? e.toString()
+            : 'Cover konnten nicht geladen werden.',
+      );
     }
-    
-    // Original-State sichern
-    _originalCoverImages = List.from(_coverImages);
   }
 
   @override
   Widget build(BuildContext context) {
-    final coverCount = _coverImages.where((e) => e != null).length;
-    
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      child: Stack(
-        children: [
-          Container(
-            width: MediaQuery.of(context).size.width * 0.8,
-            height: MediaQuery.of(context).size.height * 0.7,
-            decoration: BoxDecoration(
-              color: const Color(0xFF1E1E1E),
-              borderRadius: BorderRadius.circular(16),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.5),
-                  blurRadius: 20,
-                ),
-              ],
-            ),
-            child: Column(
-              children: [
-                // Header
-                _buildHeader(coverCount),
-                
-                // Grid mit 5 Platzhaltern
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: _buildCoverGrid(),
+    final coverCount = List.generate(
+      5,
+      (index) => _draft?.at(index),
+    ).whereType<AudioCoverImage>().length;
+
+    return PopScope(
+      canPop: !_isUploading,
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        child: Stack(
+          children: [
+            Container(
+              width: MediaQuery.of(context).size.width * 0.8,
+              height: MediaQuery.of(context).size.height * 0.7,
+              decoration: BoxDecoration(
+                color: const Color(0xFF1E1E1E),
+                borderRadius: BorderRadius.circular(16),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.5),
+                    blurRadius: 20,
                   ),
-                ),
-                
-                // Footer Buttons
-                _buildFooter(),
-              ],
+                ],
+              ),
+              child: Column(
+                children: [
+                  // Header
+                  _buildHeader(coverCount),
+
+                  // Grid mit 5 Platzhaltern
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: _draft != null
+                          ? _buildCoverGrid()
+                          : Center(
+                              child: _error == null
+                                  ? const CircularProgressIndicator()
+                                  : TextButton(
+                                      onPressed: _loadCoverImages,
+                                      child: Text('$_error Erneut laden'),
+                                    ),
+                            ),
+                    ),
+                  ),
+
+                  // Footer Buttons
+                  if (_draft != null && _error != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Text(
+                        _error!,
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                    ),
+                  _buildFooter(),
+                ],
+              ),
             ),
-          ),
-          if (_isUploading)
-            Positioned.fill(
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.4),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: const Center(
-                  child: CircularProgressIndicator(
-                    valueColor: AlwaysStoppedAnimation<Color>(AppColors.magenta),
+            if (_isUploading)
+              Positioned.fill(
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: const Center(
+                    child: CircularProgressIndicator(
+                      valueColor: AlwaysStoppedAnimation<Color>(
+                        AppColors.magenta,
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -161,7 +168,7 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
             child: const Icon(Icons.image, color: Colors.white, size: 20),
           ),
           const SizedBox(width: 12),
-          
+
           // Titel
           Expanded(
             child: Column(
@@ -186,11 +193,11 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
               ],
             ),
           ),
-          
+
           // Close Button
           IconButton(
             icon: const Icon(Icons.close, color: Colors.white),
-            onPressed: () => Navigator.pop(context),
+            onPressed: _isUploading ? null : () => Navigator.pop(context),
           ),
         ],
       ),
@@ -202,14 +209,12 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final availableWidth = constraints.maxWidth;
-        
+
         return ListView.builder(
           itemCount: 5,
           itemBuilder: (context, index) {
             return Padding(
-              padding: EdgeInsets.only(
-                bottom: index == 4 ? 0 : 16,
-              ),
+              padding: EdgeInsets.only(bottom: index == 4 ? 0 : 16),
               child: _buildCoverPlaceholder(index, availableWidth),
             );
           },
@@ -219,13 +224,12 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
   }
 
   Widget _buildCoverPlaceholder(int index, double availableWidth) {
-    final coverImage = _coverImages[index];
+    final coverImage = _draft!.at(index);
     final isEmpty = coverImage == null;
-    
+
     // Portrait (9:16): halbe Breite, Landscape (16:9): volle Breite
-    final bool isPortrait =
-        isEmpty || coverImage.aspectRatio < 1.0;
-    
+    final bool isPortrait = isEmpty || coverImage.aspectRatio < 1.0;
+
     if (isPortrait) {
       // Portrait: halbe Breite, AspectRatio 9:16
       return Center(
@@ -236,7 +240,8 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
             child: MouseRegion(
               cursor: SystemMouseCursors.click,
               child: GestureDetector(
-                onTap: () => isEmpty ? _addCoverImage(index) : _showImageOptions(index),
+                onTap: () =>
+                    isEmpty ? _addCoverImage(index) : _showImageOptions(index),
                 child: Container(
                   decoration: BoxDecoration(
                     color: Colors.white.withValues(alpha: 0.05),
@@ -264,7 +269,8 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
-            onTap: () => isEmpty ? _addCoverImage(index) : _showImageOptions(index),
+            onTap: () =>
+                isEmpty ? _addCoverImage(index) : _showImageOptions(index),
             child: Container(
               decoration: BoxDecoration(
                 color: Colors.white.withValues(alpha: 0.05),
@@ -319,11 +325,7 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
                     shape: BoxShape.circle,
                     border: Border.all(color: Colors.white, width: 1.5),
                   ),
-                  child: const Icon(
-                    Icons.add,
-                    color: Colors.white,
-                    size: 12,
-                  ),
+                  child: const Icon(Icons.add, color: Colors.white, size: 12),
                 ),
               ),
             ],
@@ -354,67 +356,70 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
 
   Widget _buildCoverPreview(AudioCoverImage coverImage) {
     final isPortrait = coverImage.aspectRatio < 1.0;
+    final bytes = _draft!.bytesAt(coverImage.index);
     return ClipRRect(
       borderRadius: BorderRadius.circular(10),
       child: Stack(
         fit: StackFit.expand,
         children: [
           // Cover Image Thumbnail mit korrekter Orientierung (9:16 oder 16:9)
-          Image.network(
-            coverImage.url, // Full image für hohe Qualität
+          Image(
+            image: bytes != null
+                ? MemoryImage(bytes)
+                : NetworkImage(coverImage.url),
             fit: BoxFit.cover,
             errorBuilder: (context, error, stack) => Container(
               color: Colors.grey.shade800,
               child: const Icon(Icons.broken_image, color: Colors.white54),
             ),
           ),
-        
-        // Aspect Ratio Badge
-        Positioned(
-          top: 8,
-          right: 8,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.7),
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: Text(
-              coverImage.aspectRatio > 1 ? '16:9' : '9:16',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
+
+          // Aspect Ratio Badge
+          Positioned(
+            top: 8,
+            right: 8,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.7),
+                borderRadius: BorderRadius.circular(4),
               ),
-            ),
-          ),
-        ),
-        
-        // Index Badge + Maße
-        Positioned(
-          top: 8,
-          left: 8,
-          child: Container(
-            width: 24,
-            height: 24,
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [AppColors.magenta, AppColors.lightBlue],
-              ),
-              shape: BoxShape.circle,
-            ),
-            child: Center(
               child: Text(
-                '${coverImage.index + 1}',
+                coverImage.aspectRatio > 1 ? '16:9' : '9:16',
                 style: const TextStyle(
                   color: Colors.white,
-                  fontSize: 12,
+                  fontSize: 10,
                   fontWeight: FontWeight.bold,
                 ),
               ),
             ),
           ),
-        ),
+
+          // Index Badge + Maße
+          Positioned(
+            top: 8,
+            left: 8,
+            child: Container(
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [AppColors.magenta, AppColors.lightBlue],
+                ),
+                shape: BoxShape.circle,
+              ),
+              child: Center(
+                child: Text(
+                  '${coverImage.index + 1}',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+          ),
           // Aspect Ratio Badge unten links
           Positioned(
             bottom: 8,
@@ -456,85 +461,52 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
               ),
             ),
           ),
-          
+
           // Abbrechen
           TextButton(
-            onPressed: _onCancel,
+            onPressed: _isUploading ? null : () => Navigator.pop(context),
             child: const Text('Abbrechen'),
           ),
           const SizedBox(width: 12),
-          
+
           // Fertig
           ElevatedButton(
-            onPressed: _onFinish,
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppColors.magenta,
-            ),
+            onPressed: _draft == null || _isUploading ? null : _onFinish,
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.magenta),
             child: const Text('Sichern'),
           ),
         ],
       ),
     );
   }
-  
-  /// Abbrechen: Restore original state
-  void _onCancel() {
-    setState(() {
-      _coverImages = List.from(_originalCoverImages);
-      _pendingDeletes.clear();
-    });
-    Navigator.pop(context);
-  }
-  
-  /// Fertig: Commit pending deletes
+
   Future<void> _onFinish() async {
-    setState(() => _isUploading = true);
-    
+    final draft = _draft;
+    if (draft == null || _isUploading) return;
+    if (!draft.isChanged) {
+      Navigator.pop(context);
+      return;
+    }
+    setState(() {
+      _isUploading = true;
+      _error = null;
+    });
     try {
-      final avatarId = widget.audioMedia.avatarId;
-      final audioId = widget.audioMedia.id;
-      
-      // 1) Lösche alle markierten Slots in Storage
-      if (_pendingDeletes.isNotEmpty) {
-        for (final index in _pendingDeletes) {
-          try {
-            await _coverService.deleteCoverImage(
-              avatarId: avatarId,
-              audioId: audioId,
-              index: index,
-              audioUrl: widget.audioMedia.url,
-            );
-            debugPrint('✅ Deleted slot $index');
-          } catch (e) {
-            debugPrint('⚠️ Delete failed for slot $index (may already be deleted): $e');
-          }
-        }
-        _pendingDeletes.clear();
-      }
-      
-      // 2) Aktualisiere lokale Liste
-      final updatedImages = _coverImages.whereType<AudioCoverImage>().toList();
-      
-      // 3) Firestore updaten (kann fehlschlagen, ist ok)
-      await _coverService.updateAudioCoverImages(
-        avatarId: avatarId,
-        audioId: audioId,
-        coverImages: updatedImages,
+      final updated = await _coverService.save(widget.audioMedia, draft);
+      if (!mounted) return;
+      widget.onImagesChanged(updated);
+      Navigator.pop(context);
+    } catch (error) {
+      if (!mounted) return;
+      setState(
+        () => _error = error is AudioCoverConflict
+            ? '$error Bitte den Dialog schließen und erneut öffnen.'
+            : context.read<LocalizationService>().t(
+                'avatars.details.saveFailed',
+              ),
       );
-      
-      // 4) Callback → Icon update im Parent (MediaGallery)
-      widget.onImagesChanged(updatedImages);
-      
-      debugPrint('✅ _onFinish complete: ${updatedImages.length} covers remaining');
-      
-    } catch (e) {
-      debugPrint('❌ Error in _onFinish: $e');
     } finally {
-      // IMMER schließen, auch bei Fehler
-      if (mounted) {
-        setState(() => _isUploading = false);
-        Navigator.pop(context);
-      }
+      if (mounted) setState(() => _isUploading = false);
     }
   }
 
@@ -592,9 +564,9 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
     } catch (e) {
       debugPrint('Error picking image: $e');
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Fehler beim Auswählen: $e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Fehler beim Auswählen: $e')));
       }
     }
   }
@@ -637,32 +609,24 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
                         ),
                         const Spacer(),
                         // Aspect Ratio Buttons
-                        _buildAspectButton(
-                          '9:16',
-                          9 / 16,
-                          currentAspect,
-                          () {
-                            setLocal(() => currentAspect = 9 / 16);
-                            cropController.aspectRatio = 9 / 16;
-                          },
-                        ),
+                        _buildAspectButton('9:16', 9 / 16, currentAspect, () {
+                          setLocal(() => currentAspect = 9 / 16);
+                          cropController.aspectRatio = 9 / 16;
+                        }),
                         const SizedBox(width: 8),
-                        _buildAspectButton(
-                          '16:9',
-                          16 / 9,
-                          currentAspect,
-                          () {
-                            setLocal(() => currentAspect = 16 / 9);
-                            cropController.aspectRatio = 16 / 9;
-                          },
-                        ),
+                        _buildAspectButton('16:9', 16 / 9, currentAspect, () {
+                          setLocal(() => currentAspect = 16 / 9);
+                          cropController.aspectRatio = 16 / 9;
+                        }),
                       ],
                     ),
                   ),
                   // Crop Area
                   Expanded(
                     child: cyi.Crop(
-                      key: ValueKey(currentAspect), // Force rebuild on aspect change
+                      key: ValueKey(
+                        currentAspect,
+                      ), // Force rebuild on aspect change
                       image: imageBytes,
                       controller: cropController,
                       aspectRatio: currentAspect,
@@ -677,11 +641,25 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
                           shape: BoxShape.circle,
                         ),
                       ),
-                      onCropped: (result) async {
-                        if (!isCropping) return;
+                      onCropped: (result) {
+                        if (!isCropping || !ctx.mounted) return;
                         if (result is cyi.CropSuccess) {
                           Navigator.pop(ctx);
-                          await _uploadCoverImage(result.croppedImage, index, currentAspect);
+                          if (!mounted) return;
+                          setState(
+                            () => _draft!.replace(
+                              index,
+                              result.croppedImage,
+                              currentAspect,
+                            ),
+                          );
+                        } else {
+                          setLocal(() => isCropping = false);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Zuschnitt fehlgeschlagen.'),
+                            ),
+                          );
                         }
                       },
                     ),
@@ -694,7 +672,9 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
                       mainAxisAlignment: MainAxisAlignment.end,
                       children: [
                         TextButton(
-                          onPressed: isCropping ? null : () => Navigator.pop(ctx),
+                          onPressed: isCropping
+                              ? null
+                              : () => Navigator.pop(ctx),
                           child: const Text('Abbrechen'),
                         ),
                         const SizedBox(width: 8),
@@ -717,7 +697,7 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
                                     color: Colors.white,
                                   ),
                                 )
-                              : const Text('Hochladen'),
+                              : const Text('Übernehmen'),
                         ),
                       ],
                     ),
@@ -763,61 +743,6 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
     );
   }
 
-  /// Upload Cover Image mit AudioCoverService
-  Future<void> _uploadCoverImage(
-    Uint8List croppedBytes,
-    int index,
-    double aspectRatio,
-  ) async {
-    setState(() => _isUploading = true);
-
-    try {
-      // Extract avatarId from audioMedia
-      final avatarId = widget.audioMedia.avatarId;
-      final audioId = widget.audioMedia.id;
-
-      // Upload mit Service
-      final coverImage = await _coverService.uploadCoverImage(
-        avatarId: avatarId,
-        audioId: audioId,
-        imageBytes: croppedBytes,
-        index: index,
-        aspectRatio: aspectRatio,
-      );
-
-      // Update local state
-      setState(() {
-        _coverImages[index] = coverImage;
-      });
-
-      // Update Firestore
-      final updatedImages = _coverImages.whereType<AudioCoverImage>().toList();
-      await _coverService.updateAudioCoverImages(
-        avatarId: avatarId,
-        audioId: audioId,
-        coverImages: updatedImages,
-      );
-
-      // Callback
-      widget.onImagesChanged(updatedImages);
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Cover Image hochgeladen!')),
-        );
-      }
-    } catch (e) {
-      debugPrint('Error uploading cover: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Fehler beim Upload: $e')),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _isUploading = false);
-    }
-  }
-
   /// Delete / Update Dialog
   Future<void> _showImageOptions(int index) async {
     await showDialog(
@@ -829,18 +754,14 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
-              // Nur UI-Update: Markiere als gelöscht
-              setState(() {
-                _pendingDeletes.add(index);
-                _coverImages[index] = null;
-              });
+              setState(() => _draft!.remove(index));
             },
             child: const Text('Löschen', style: TextStyle(color: Colors.red)),
           ),
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
-              _addCoverImage(index); // Replace = direkter Upload
+              _addCoverImage(index);
             },
             child: const Text('Ersetzen'),
           ),
@@ -856,4 +777,3 @@ class _AudioCoverImagesOverlayState extends State<AudioCoverImagesOverlay> {
   /// Delete Cover Image
   // Diese Methode wird nicht mehr direkt aufgerufen, da Deletes erst bei "Fertig" committet werden
 }
-

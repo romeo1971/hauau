@@ -2,6 +2,9 @@
 class ProfileMedia {
   static const imageLimit = 15;
   static const storageLimitBytes = 50 * 1024 * 1024;
+  static const guideVideoLimitBytes = 50 * 1000 * 1000;
+  static bool acceptsGuideVideo(int bytes) =>
+      bytes > 0 && bytes <= guideVideoLimitBytes;
 
   final bool video;
   final List<String> urls;
@@ -56,6 +59,60 @@ class ProfileMedia {
   }
 
   static String key(String url) => url.split('?').first;
+  static String galleryKey(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return url;
+    final parts = uri.pathSegments;
+    String? bucket;
+    String? object;
+    if (uri.scheme == 'gs') {
+      bucket = uri.host;
+      object = parts.join('/');
+    } else if (uri.host == 'storage.googleapis.com' && parts.length > 1) {
+      bucket = parts.first;
+      object = parts.skip(1).join('/');
+    } else if (uri.host.endsWith('.storage.googleapis.com')) {
+      bucket = uri.host.substring(
+        0,
+        uri.host.length - '.storage.googleapis.com'.length,
+      );
+      object = parts.join('/');
+    } else if ((uri.host == 'firebasestorage.googleapis.com' ||
+            (uri.scheme == 'http' &&
+                const {
+                  'localhost',
+                  '127.0.0.1',
+                  '::1',
+                  '10.0.2.2',
+                }.contains(uri.host))) &&
+        parts.length >= 5 &&
+        parts[0] == 'v0' &&
+        parts[1] == 'b' &&
+        parts[3] == 'o') {
+      bucket = parts[2];
+      object = parts.skip(4).join('/');
+    }
+    return bucket != null &&
+            bucket.isNotEmpty &&
+            object != null &&
+            object.isNotEmpty
+        ? 'gs://$bucket/$object'
+        : url;
+  }
+
+  static Set<String> galleryExclusions(Map<String, dynamic>? profile) {
+    final training = profile?['training'];
+    return {
+      for (final url in [
+        ...?(profile?['imageUrls'] as List?),
+        ...?(profile?['videoUrls'] as List?),
+        profile?['avatarImageUrl'],
+        if (training is Map) training['heroVideoUrl'],
+      ].whereType<String>())
+        if (url.isNotEmpty) galleryKey(url),
+    };
+  }
+
   static bool isTrimmedVideo(String url) {
     final path = Uri.tryParse(url)?.pathSegments.lastOrNull ?? url;
     return RegExp(

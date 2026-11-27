@@ -28,7 +28,7 @@
 		33CC10F62044A3C60003C045 /* MainMenu.xib in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F42044A3C60003C045 /* MainMenu.xib */; };
 		33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC11122044BFA00003C045 /* MainFlutterWindow.swift */; };
 		54E4511CE9E1E555B8C63A13 /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7436998957129FA612B13B76 /* Pods_Runner.framework */; };
-		6392ED83AAAD223526859DD0 /* GoogleService-Info.plist in Resources */ = {isa = PBXBuildFile; fileRef = 0F862F598ECBB475DC741CD1 /* GoogleService-Info.plist */; };
+
 		DB5E421FEF6A53DD57C3E50E /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AFD2E1930AE04E5DD8724765 /* Pods_RunnerTests.framework */; };
 /* End PBXBuildFile section */
 
@@ -244,6 +244,7 @@
 				3399D490228B24CF009A79C7 /* ShellScript */,
 				2E761205F20228015DA5D323 /* [CP] Embed Pods Frameworks */,
 				B423B3BA9C4763EE6240CF71 /* [CP] Copy Pods Resources */,
+				9112E3EA04B34D36980D7210 /* Select Firebase registration */,
 			);
 			buildRules = (
 			);
@@ -319,13 +320,25 @@
 			files = (
 				33CC10F32044A3C60003C045 /* Assets.xcassets in Resources */,
 				33CC10F62044A3C60003C045 /* MainMenu.xib in Resources */,
-				6392ED83AAAD223526859DD0 /* GoogleService-Info.plist in Resources */,
+
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		9112E3EA04B34D36980D7210 /* Select Firebase registration */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)", "$(SRCROOT)/../scripts/apple_firebase_config.py");
+			name = "Select Firebase registration";
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/GoogleService-Info.plist");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/usr/bin/python3 \"$SRCROOT/../scripts/apple_firebase_config.py\" macos\n";
+		};
 		2E761205F20228015DA5D323 /* [CP] Embed Pods Frameworks */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;

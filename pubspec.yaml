@@ -48,7 +48,7 @@ dependencies:
   video_player: ^2.9.2
   chewie: ^1.8.5
   pdfx: ^2.7.0
-  archive: ^3.6.1
+  archive: ^4.0.7
   
   # HTTP und WebSocket für Streaming
   http: ^1.5.0
@@ -58,15 +58,14 @@ dependencies:
   
   # UI und State Management
   provider: ^6.1.2
-  google_fonts: ^6.2.1
   flutter_localizations:
     sdk: flutter
   intl: ^0.20.2
-  flutter_localized_locales: ^2.0.5
   
   # Utilities
   path_provider: ^2.1.4
   path: ^1.9.1
+  crypto: ^3.0.8
   permission_handler: ^12.0.1
   record: ^6.1.1
   just_audio: ^0.10.5
@@ -98,6 +97,7 @@ dependencies:
   # Google Cloud Vision API für umfassende KI-Bilderkennung
   googleapis: ^15.0.0
   googleapis_auth: ^2.0.0
+  video_trimmer: 6.0.0
 
 dependency_overrides:
 
@@ -116,17 +116,29 @@ dev_dependencies:
 # following page: https://dart.dev/tools/pub/pubspec
 
 # The following section is specific to Flutter packages.
+  cloud_functions_platform_interface: any
+  firebase_auth_platform_interface: any
+  firebase_core_platform_interface: any
+  plugin_platform_interface: any
 flutter:
 
   # The following line ensures that the Material Icons font is
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+  fonts:
+    - family: Plus Jakarta Sans
+      fonts:
+        - asset: assets/fonts/PlusJakartaSans.ttf
+        - asset: assets/fonts/PlusJakartaSans-Italic.ttf
+          style: italic
 
   # To add assets to your application, add an assets section, like this:
   assets:
+    - assets/fonts/OFL.txt
     - assets/logo/logo_hauau.png
-    - assets/universalVideo/
+    - assets/universalVideo/kling_hauau1.mp4
+    - assets/universalVideo/kling_hauau1.png
     - assets/screenshots/
     - assets/scraped/data/
     - assets/lang/

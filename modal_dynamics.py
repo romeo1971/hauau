@@ -14,6 +14,9 @@ from pathlib import Path
 from datetime import datetime
 from typing import List
 import uuid
+import threading
+
+_firebase_lock = threading.Lock()
 
 # FFmpeg-/FFprobe-Pfade robust bestimmen (nutze /usr/local wenn vorhanden, sonst PATH)
 FFMPEG_BIN = '/usr/local/bin/ffmpeg' if os.path.exists('/usr/local/bin/ffmpeg') else 'ffmpeg'
@@ -59,6 +62,26 @@ image = (
     )
 )
 
+def _firebase(project):
+    import firebase_admin
+    from firebase_admin import credentials, firestore, storage
+
+    with _firebase_lock:
+        try:
+            current = firebase_admin.get_app(project)
+        except ValueError:
+            data = os.getenv("FIREBASE_CREDENTIALS")
+            cred = credentials.Certificate(json.loads(data)) if data else None
+            current = firebase_admin.initialize_app(
+                cred, {"projectId": project, "storageBucket": project + ".firebasestorage.app"}, name=project
+            )
+    return firestore.client(current), storage.bucket(app=current)
+
+
+def _order(db, uid, request_id):
+    return db.collection("avatarTrainingPayments").document(uid).collection("requests").document(request_id)
+
+
 @app.function(
     image=image,
     gpu="T4",
@@ -68,7 +91,30 @@ image = (
     secrets=[modal.Secret.from_name("firebase-credentials")],
     volumes={"/tensorrt_cache": tensorrt_cache},  # TensorRT Cache persistent mounten
 )
-def generate_dynamics(avatar_id: str, dynamics_id: str, parameters: dict):
+def generate_dynamics(project: str, uid: str, request_id: str, avatar_id: str, dynamics_id: str, parameters: dict):
+    from firebase_admin import firestore
+
+    db, bucket = _firebase(project)
+    receipt = _order(db, uid, request_id)
+
+    @firestore.transactional
+    def start(tx):
+        order = receipt.get(transaction=tx).to_dict() or {}
+        if order.get("state") != "trainingRunning" or order.get("workerStarted"):
+            return False
+        tx.update(receipt, {"workerStarted": firestore.SERVER_TIMESTAMP})
+        return True
+
+    if not start(db.transaction()):
+        return
+    try:
+        return _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameters)
+    except Exception:
+        receipt.update({"providerStatus": "failed"})
+        raise
+
+
+def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameters):
     """
     1:1 KOPIE von backend/generate_dynamics_endpoint.py
     Generiere Dynamics für einen Avatar
@@ -78,9 +124,7 @@ def generate_dynamics(avatar_id: str, dynamics_id: str, parameters: dict):
         dynamics_id: Name der Dynamics (z.B. 'basic', 'lachen')
         parameters: Dict mit driving_multiplier, scale, source_max_dim
     """
-    import firebase_admin
-    from firebase_admin import credentials, storage, firestore
-    import requests
+    from firebase_admin import firestore
     from huggingface_hub import snapshot_download
     # Sicherstellen, dass die LivePortrait-Weights vollständig vorhanden sind
     def _ensure_lp_weights(force: bool = False) -> None:
@@ -102,22 +146,7 @@ def generate_dynamics(avatar_id: str, dynamics_id: str, parameters: dict):
         except Exception as e:
             print(f"⚠️ Konnte Weights nicht verifizieren/laden: {e}")
     
-    # Firebase initialisieren (Modal: aus Secret, lokal: aus File)
-    if not firebase_admin._apps:
-        cred_json = os.getenv("FIREBASE_CREDENTIALS")
-        if cred_json:
-            cred_dict = json.loads(cred_json)
-            cred = credentials.Certificate(cred_dict)
-        else:
-            cred = None
-        
-        # Hauau-Prod Bucket verwenden (neues Firebase-Projekt)
-        firebase_admin.initialize_app(cred, {
-            'storageBucket': 'hauau-prod.firebasestorage.app'
-        })
-    
-    bucket = storage.bucket()
-    db = firestore.client()
+    # The caller selects the Firebase project of the confirmed reservation.
     
     print(f"🎭 Generiere Dynamics '{dynamics_id}' für Avatar {avatar_id}")
     
@@ -128,7 +157,8 @@ def generate_dynamics(avatar_id: str, dynamics_id: str, parameters: dict):
     if not avatar_doc.exists:
         raise Exception(f"Avatar {avatar_id} nicht gefunden")
     
-    avatar_data = avatar_doc.to_dict()
+    if avatar_doc.get("userId") != uid or avatar_doc.to_dict().get("deleting"):
+        raise RuntimeError("Avatar unavailable")
     
     # Hilfsfunktion: Parameter normalisieren (camelCase ➜ snake_case) und Defaults setzen
     def _norm_params(p: dict) -> dict:
@@ -156,30 +186,13 @@ def generate_dynamics(avatar_id: str, dynamics_id: str, parameters: dict):
         out.setdefault('scale', 2.0)
         return out
 
-    # 2. Hero-Image & Hero-Video laden
-    hero_image_url = avatar_data.get('avatarImageUrl')
-    hero_video_url = avatar_data.get('training', {}).get('heroVideoUrl')
-    
-    if not hero_image_url or not hero_video_url:
-        raise Exception("Hero-Image oder Hero-Video fehlt")
-    
-    # 3. Assets herunterladen
+    # Use the owned objects selected when this order was booked.
+    order = receipt.get().to_dict()
     hero_image_path = f'/tmp/{avatar_id}_hero.jpg'
     hero_video_path = f'/tmp/{avatar_id}_hero_video.mp4'
-    
-    print(f"📥 Lade Hero-Image...")
-    resp = requests.get(hero_image_url, stream=True, timeout=60)
-    resp.raise_for_status()
-    with open(hero_image_path, 'wb') as f:
-        for chunk in resp.iter_content(chunk_size=8192):
-            f.write(chunk)
-    
-    print(f"📥 Lade Hero-Video...")
-    resp = requests.get(hero_video_url, stream=True, timeout=60)
-    resp.raise_for_status()
-    with open(hero_video_path, 'wb') as f:
-        for chunk in resp.iter_content(chunk_size=8192):
-            f.write(chunk)
+    bucket.blob(order['imagePath']).download_to_filename(hero_image_path)
+    bucket.blob(order['videoPath']).download_to_filename(hero_video_path)
+
     
     # 4. Video trimmen (10 Sekunden) - EXAKT wie lokal!
     trimmed_video_path = f'/tmp/{avatar_id}_trimmed.mp4'
@@ -576,7 +589,7 @@ def generate_dynamics(avatar_id: str, dynamics_id: str, parameters: dict):
         l_blob.upload_from_filename(latents_path, content_type='application/octet-stream')
         l_blob.patch()
         latents_url = f"https://firebasestorage.googleapis.com/v0/b/{bucket.name}/o/{l_blob.name.replace('/', '%2F')}?alt=media&token={l_token}"
-        print(f"✅ Latents uploaded: {latents_url}")
+        print("✅ Latents uploaded")
 
     # (keine Uploads von atlas/mask/roi)
     
@@ -595,14 +608,26 @@ def generate_dynamics(avatar_id: str, dynamics_id: str, parameters: dict):
         'status': 'ready'
     }
     
-    avatar_ref.update({
-        f'dynamics.{dynamics_id}': dynamics_data
-    })
+    @firestore.transactional
+    def publish(tx):
+        current = avatar_ref.get(transaction=tx).to_dict() or {}
+        order = receipt.get(transaction=tx).to_dict() or {}
+        if current.get("userId") != uid or current.get("deleting") or order.get("state") != "trainingRunning":
+            raise RuntimeError("Training reservation is no longer active")
+        from google.cloud.firestore_v1.field_path import FieldPath
+        field = FieldPath("dynamics", dynamics_id).to_api_repr()
+        tx.update(avatar_ref, {field: dynamics_data})
+        tx.update(receipt, {"providerStatus": "ready"})
+
+    publish(db.transaction())
     
     print(f"🎉 Dynamics '{dynamics_id}' erfolgreich generiert!")
     
     # TensorRT Cache persistent speichern
-    tensorrt_cache.commit()
+    try:
+        tensorrt_cache.commit()
+    except Exception:
+        print('Cache commit unavailable after publishing the result')
     
     return {
         'status': 'success',  # Flutter erwartet 'success'!
@@ -613,7 +638,7 @@ def generate_dynamics(avatar_id: str, dynamics_id: str, parameters: dict):
     }
 
 
-@app.function(image=image, min_containers=0, scaledown_window=20)
+@app.function(image=image, min_containers=0, scaledown_window=20, secrets=[modal.Secret.from_name('firebase-credentials')])
 @modal.asgi_app()
 def api_generate_dynamics():
     """REST API Endpoint für Flutter App"""
@@ -638,11 +663,36 @@ def api_generate_dynamics():
         dynamics_id = data.get("dynamics_id", "basic")
         parameters = data.get("parameters", {})
         
-        if not avatar_id:
-            raise HTTPException(status_code=400, detail="avatar_id required")
+        project, uid, request_id, ticket = (data.get(k) for k in ("project", "user_id", "request_id", "ticket"))
+        if project not in ("hauau-dev", "hauau-prod") or not all(
+            isinstance(value, str) and value and "/" not in value
+            for value in (uid, avatar_id, request_id, dynamics_id, ticket)
+        ):
+            raise HTTPException(status_code=403, detail="Paid training request required")
 
-        # Job asynchron starten (Cold Start erlaubt). Sofort antworten.
-        generate_dynamics.spawn(avatar_id, dynamics_id, parameters)
+        # Only the booking function knows this single-use ticket. Validate it
+        # in the originating project before starting any GPU container.
+        import hashlib
+        import hmac
+        from firebase_admin import firestore
+        digest = hashlib.sha256(json.dumps([ticket], separators=(",", ":")).encode()).hexdigest()
+        db, _ = _firebase(project)
+        receipt = _order(db, uid, request_id)
+
+        @firestore.transactional
+        def accept(tx):
+            order = receipt.get(transaction=tx).to_dict() or {}
+            if (order.get("state") != "trainingRunning" or order.get("service") != "dynamics" or
+                order.get("avatarId") != avatar_id or order.get("dynamicsId") != dynamics_id or
+                not hmac.compare_digest(order.get("ticketHash", ""), digest)):
+                raise HTTPException(status_code=403, detail="Invalid training reservation")
+            if order.get("dispatchAccepted"):
+                return False
+            tx.update(receipt, {"dispatchAccepted": firestore.SERVER_TIMESTAMP})
+            return True
+
+        if accept(db.transaction()):
+            generate_dynamics.spawn(project, uid, request_id, avatar_id, dynamics_id, parameters)
         # Client zeigt Countdown und pollt Firestore auf Fertigstellung
         return {
             "status": "generating",

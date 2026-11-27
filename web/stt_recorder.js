@@ -4,14 +4,22 @@
 let mediaRecorder = null;
 let audioChunks = [];
 let audioStream = null;
+let starting = false;
+
+function releaseRecording() {
+  audioStream?.getTracks().forEach(track => track.stop());
+  audioStream = null;
+  mediaRecorder = null;
+  audioChunks = [];
+}
 
 // Startet Audio-Aufnahme (Web getUserMedia)
-window.startWebAudioRecording = async function() {
+export async function startWebAudioRecording() {
+  if (starting || mediaRecorder) {
+    return { success: false, error: 'Already recording' };
+  }
+  starting = true;
   try {
-    if (mediaRecorder && mediaRecorder.state === 'recording') {
-      console.warn('[STT] Aufnahme läuft bereits');
-      return { success: false, error: 'Already recording' };
-    }
     audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioChunks = [];
     
@@ -32,13 +40,16 @@ window.startWebAudioRecording = async function() {
     console.log('[STT] Aufnahme gestartet');
     return { success: true };
   } catch (error) {
+    releaseRecording();
     console.error('[STT] Start-Fehler:', error);
     return { success: false, error: error.message };
+  } finally {
+    starting = false;
   }
-};
+}
 
 // Stoppt Audio-Aufnahme und gibt Uint8Array zurück
-window.stopWebAudioRecording = async function() {
+export function stopWebAudioRecording() {
   return new Promise((resolve, reject) => {
     if (!mediaRecorder || mediaRecorder.state === 'inactive') {
       console.warn('[STT] Keine aktive Aufnahme');
@@ -52,28 +63,17 @@ window.stopWebAudioRecording = async function() {
         const arrayBuffer = await audioBlob.arrayBuffer();
         const uint8Array = new Uint8Array(arrayBuffer);
         
-        // Cleanup
-        if (audioStream) {
-          audioStream.getTracks().forEach(track => track.stop());
-          audioStream = null;
-        }
-        mediaRecorder = null;
-        audioChunks = [];
-        
         console.log(`[STT] Aufnahme gestoppt, ${uint8Array.length} bytes`);
         resolve({ success: true, data: uint8Array, mimeType: audioBlob.type });
       } catch (error) {
         console.error('[STT] Stop-Fehler:', error);
         reject({ success: false, error: error.message });
+      } finally {
+        releaseRecording();
       }
     };
     
     mediaRecorder.stop();
   });
-};
-
-// Prüft, ob Browser MediaRecorder unterstützt
-window.isWebAudioRecordingSupported = function() {
-  return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
-};
+}
 

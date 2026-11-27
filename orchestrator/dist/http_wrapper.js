@@ -20,6 +20,10 @@ const server = createServer((req, res) => {
 // WebSocket Server auf gleichem Port
 const wss = new WebSocketServer({ server });
 wss.on("connection", (clientWs) => {
+    if (process.env.LIVE_VOICE_CHAT !== '1') {
+        clientWs.close(1008);
+        return;
+    }
     console.log("🎤 Lipsync client connected");
     let elevenWs = null;
     let idleTimer = null;
@@ -44,12 +48,10 @@ wss.on("connection", (clientWs) => {
     clientWs.on("message", async (data) => {
         try {
             const msg = JSON.parse(data.toString());
-            console.log("📨 Client msg:", JSON.stringify(msg));
             if (msg.type === "speak") {
                 const voiceId = msg.voice_id;
                 const text = msg.text;
                 const apiKey = process.env.ELEVENLABS_API_KEY;
-                console.log("🗣️ SPEAK:", { voiceId, text: text?.substring(0, 50) });
                 if (!apiKey) {
                     clientWs.send(JSON.stringify({ type: "error", message: "ELEVENLABS_API_KEY missing" }));
                     return;
@@ -107,7 +109,7 @@ wss.on("connection", (clientWs) => {
             }
         }
         catch (e) {
-            console.error("❌ Lipsync handler error:", e);
+            console.error("Lipsync request failed");
         }
     });
     clientWs.on("close", () => {

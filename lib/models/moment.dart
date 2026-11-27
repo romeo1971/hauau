@@ -2,6 +2,8 @@
 /// Speichert die ORIGINALDATEI (nicht nur Link) unter users/{userId}/moments/
 class Moment {
   final String id;
+  final bool fromPurchaseReceipt;
+  (String, bool, String) get libraryKey => (userId, fromPurchaseReceipt, id);
   final String userId;
   final String avatarId;
   final String type; // 'image', 'video', 'audio', 'document'
@@ -20,6 +22,7 @@ class Moment {
 
   const Moment({
     required this.id,
+    this.fromPurchaseReceipt = false,
     required this.userId,
     required this.avatarId,
     required this.type,
@@ -40,6 +43,7 @@ class Moment {
   factory Moment.fromMap(Map<String, dynamic> map) {
     return Moment(
       id: (map['id'] as String?) ?? '',
+      fromPurchaseReceipt: map['_purchaseReceipt'] == true,
       userId: (map['userId'] as String?) ?? '',
       avatarId: (map['avatarId'] as String?) ?? '',
       type: (map['type'] as String?) ?? 'image',

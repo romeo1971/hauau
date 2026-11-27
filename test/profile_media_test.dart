@@ -1,13 +1,163 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'package:crop_your_image/crop_your_image.dart' as cyi;
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
+import 'package:provider/provider.dart';
+import 'package:sunriza26/screens/avatar_media_setup_screen.dart';
+import 'package:sunriza26/services/localization_service.dart';
+import 'package:sunriza26/theme/app_theme.dart';
+import 'package:sunriza26/web/web_helpers.dart' as web;
 import 'package:sunriza26/models/profile_media.dart';
+import 'package:sunriza26/services/profile_media_update.dart';
+import 'package:sunriza26/services/profile_video_export.dart';
 import 'package:sunriza26/widgets/media/media_progress_dialog.dart';
 import 'package:sunriza26/widgets/media/profile_image_crop_dialog.dart';
 
 void main() {
+  test('guide accepts exactly 50 MB and rejects one extra byte', () {
+    expect(ProfileMedia.acceptsGuideVideo(31000000), isTrue);
+    expect(ProfileMedia.acceptsGuideVideo(50000000), isTrue);
+    expect(ProfileMedia.acceptsGuideVideo(50000001), isFalse);
+  });
+
+  test(
+    'movie duration includes muxer padding at a nonzero trim start',
+    () async {
+      final ends = <int>[];
+      final result = await ProfileVideoExport.cut(
+        startMs: 3000,
+        endMs: 13000,
+        encode: (end) async {
+          ends.add(end);
+          final movie = ByteData(36)
+            ..setUint32(0, 36)
+            ..setUint32(4, 0x6d6f6f76)
+            ..setUint32(8, 28)
+            ..setUint32(12, 0x6d766864)
+            ..setUint32(28, 1000)
+            ..setUint32(32, end - 3000 + 120);
+          return movie.buffer.asUint8List();
+        },
+      );
+      expect(ends, [13000, 12879]);
+      expect(result.durationMs, 9999);
+      await expectLater(
+        ProfileVideoExport.cut(
+          startMs: 1000,
+          endMs: 11001,
+          encode: (_) => throw StateError('must reject before encoding'),
+        ),
+        throwsFormatException,
+      );
+    },
+  );
+  test(
+    'export rejects missing frames beyond display precision, including short selections',
+    () async {
+      for (final (target, actual) in [(10000, 9500), (80, 2), (5000, 1)]) {
+        final movie = ByteData(36)
+          ..setUint32(0, 36)
+          ..setUint32(4, 0x6d6f6f76)
+          ..setUint32(8, 28)
+          ..setUint32(12, 0x6d766864)
+          ..setUint32(28, 1000)
+          ..setUint32(32, actual);
+        await expectLater(
+          ProfileVideoExport.cut(
+            startMs: 1300,
+            endMs: 1300 + target,
+            encode: (_) async => movie.buffer.asUint8List(),
+          ),
+          throwsFormatException,
+        );
+      }
+    },
+  );
+  test(
+    'a resumed profile upload merges the latest hero, slots and training',
+    () {
+      final data = {
+        'imageUrls': ['hero-image', 'second'],
+        'avatarImageUrl': 'hero-image',
+        'videoUrls': ['hero-video'],
+        'videoAudioEnabled': {'hero-video': false},
+        'training': {'heroVideoUrl': 'hero-video', 'voice': 'keep'},
+        'globalPricing': {
+          'image': {'price': 3},
+        },
+      };
+      for (final video in [false, true]) {
+        final update = profileMediaUpdate(
+          data,
+          video: video,
+          retrain: true,
+          change: (state) => state.add('recovered'),
+        );
+        expect(update.media.hero, video ? 'hero-video' : 'hero-image');
+        expect(
+          update.media.urls,
+          video
+              ? ['hero-video', 'recovered']
+              : ['hero-image', 'recovered', 'second'],
+        );
+        expect(update.training['voice'], 'keep');
+        expect(update.fields.containsKey('globalPricing'), isFalse);
+      }
+      final active = profileMediaUpdate(
+        {
+          'dynamics': {
+            'basic': {'video_url': 'generated'},
+          },
+        },
+        video: true,
+        retrain: true,
+        change: (state) => state.add('first-video'),
+      );
+      expect(active.media.urls, ['first-video']);
+      expect(active.media.hero, isNull);
+      expect(active.resetDynamics, isFalse);
+    },
+  );
+  test(
+    'gallery excludes independent hero files and alternate Storage download tokens',
+    () {
+      const hero =
+          'https://firebasestorage.googleapis.com/v0/b/example/o/avatars%2Fa%2Fprofile.jpg?alt=media&token=old';
+      final excludes = ProfileMedia.galleryExclusions({
+        'imageUrls': ['https://example.com/image?id=1'],
+        'avatarImageUrl': hero,
+        'training': {'heroVideoUrl': 'gs://example/avatars/a/video.mp4'},
+      });
+      expect(
+        excludes,
+        contains(ProfileMedia.galleryKey(hero.replaceFirst('old', 'rotated'))),
+      );
+      expect(
+        excludes,
+        contains(
+          ProfileMedia.galleryKey(
+            'https://storage.googleapis.com/example/avatars/a/video.mp4',
+          ),
+        ),
+      );
+      expect(
+        excludes,
+        isNot(
+          contains(ProfileMedia.galleryKey('https://example.com/image?id=2')),
+        ),
+      );
+      expect(
+        excludes,
+        isNot(
+          contains(ProfileMedia.galleryKey('gs://other/avatars/a/video.mp4')),
+        ),
+      );
+    },
+  );
+
   test('first upload selects a hero independently for images and videos', () {
     for (final video in [false, true]) {
       final media = ProfileMedia.fromAvatar({}, video: video)
@@ -163,6 +313,192 @@ void main() {
       expect(
         () => ProfileImageCropDialog.prepare(Uint8List.fromList([1, 2, 3])),
         throwsFormatException,
+      );
+    },
+  );
+
+  test(
+    'browser crop uses selected pixels, dimensions and source format',
+    () async {
+      final source = img.Image(width: 8, height: 12, numChannels: 4);
+      source.setPixelRgba(3, 4, 255, 0, 0, 255);
+      const area = Rect.fromLTWH(3, 4, 3, 6);
+      final png = (await web.cropProfileImage(img.encodePng(source), area))!;
+      final result = img.decodePng(png)!;
+      expect([result.width, result.height], [3, 6]);
+      expect(result.getPixel(0, 0).r, 255);
+      expect(result.getPixel(0, 0).a, 255);
+      expect(result.getPixel(1, 0).a, 0);
+      final jpg = (await web.cropProfileImage(img.encodeJpg(source), area))!;
+      expect(img.decodeJpg(jpg)!.width, 3);
+    },
+    skip: !kIsWeb,
+  );
+
+  testWidgets('confirming the crop shows its preview on the first frame', (
+    tester,
+  ) async {
+    final photo = img.encodePng(img.Image(width: 90, height: 160));
+    await tester.pumpWidget(
+      ChangeNotifierProvider(
+        create: (_) => LocalizationService(),
+        child: MaterialApp(
+          theme: ThemeData.dark().copyWith(
+            extensions: [AppGradients.defaultDark()],
+          ),
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showDialog<cyi.CropResult>(
+                context: context,
+                builder: (_) => ProfileImageCropDialog(image: photo),
+              ),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    final confirm = find.widgetWithText(
+      TextButton,
+      'avatars.details.cropImage',
+    );
+    expect(tester.widget<TextButton>(confirm).onPressed, isNotNull);
+    await tester.tap(confirm);
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(FittedBox), matching: find.byType(Image)),
+      findsOneWidget,
+    );
+  }, skip: !kIsWeb);
+
+  testWidgets(
+    'guide shows local crop and real progress until the photo is saved',
+    (tester) async {
+      final photo = img.encodePng(img.Image(width: 9, height: 16));
+      final loc = LocalizationService();
+      Future<void> show(double? fraction, {bool saved = false}) =>
+          tester.pumpWidget(
+            ChangeNotifierProvider.value(
+              value: loc,
+              child: MaterialApp(
+                theme: ThemeData.dark().copyWith(
+                  extensions: [AppGradients.defaultDark()],
+                ),
+                home: AvatarMediaSetupScreen(
+                  urls: [saved ? 'stored-photo' : null, null, null],
+                  busy: !saved,
+                  photoPreview: photo,
+                  photoUploading: !saved,
+                  photoProgress: fraction,
+                  onUpload: (_) {},
+                  onFinish: () {},
+                ),
+              ),
+            ),
+          );
+      await show(null);
+      expect(
+        tester.widget<Image>(find.byType(Image)).image,
+        isA<MemoryImage>(),
+      );
+      final next = find.widgetWithText(TextButton, 'avatars.setup.next');
+      expect(tester.widget<TextButton>(next).onPressed, isNull);
+      for (final fraction in [0.25, 0.75, 1.0]) {
+        await show(fraction);
+        final value = tester
+            .widget<LinearProgressIndicator>(
+              find.byType(LinearProgressIndicator),
+            )
+            .value;
+        expect(value, fraction == 1.0 ? null : fraction);
+        expect(
+          find.textContaining('${(fraction * 100).floor()} %'),
+          findsOneWidget,
+        );
+      }
+      expect(find.textContaining('avatars.details.savingData'), findsOneWidget);
+      expect(tester.widget<TextButton>(next).onPressed, isNull);
+      await show(null, saved: true);
+      expect(find.byType(PhotoUploadStatus), findsNothing);
+      expect(tester.widget<TextButton>(next).onPressed, isNotNull);
+      expect(
+        tester.widget<Image>(find.byType(Image)).image,
+        isA<MemoryImage>(),
+      );
+    },
+  );
+
+  testWidgets(
+    'replacing a photo keeps preparation and transfer visible on black',
+    (tester) async {
+      final oldPhoto = img.encodePng(img.Image(width: 9, height: 16));
+      final newPhoto = img.encodePng(img.Image(width: 18, height: 32));
+      final loc = LocalizationService();
+      final theme = ThemeData.dark().copyWith(
+        colorScheme: const ColorScheme.dark(
+          primary: AppColors.black,
+          secondary: AppColors.black,
+        ),
+        extensions: [AppGradients.defaultDark()],
+      );
+      Future<void> show({required bool busy, bool uploading = false}) =>
+          tester.pumpWidget(
+            ChangeNotifierProvider.value(
+              value: loc,
+              child: MaterialApp(
+                theme: theme,
+                home: AvatarMediaSetupScreen(
+                  urls: const ['existing-photo', null, null],
+                  busy: busy,
+                  photoPreview: uploading ? newPhoto : oldPhoto,
+                  photoUploading: uploading,
+                  photoProgress: uploading ? 0.4 : null,
+                  onUpload: (_) {},
+                  onFinish: () {},
+                ),
+              ),
+            ),
+          );
+      await show(busy: false);
+      await tester.tap(find.text('avatars.setup.back'));
+      await tester.pump();
+      await show(busy: true);
+      expect(find.text('avatars.setup.preparingPhoto'), findsOneWidget);
+      final bar = tester.widget<LinearProgressIndicator>(
+        find.byType(LinearProgressIndicator),
+      );
+      expect(bar.color, AppColors.lightBlue);
+      expect(bar.value, isNull);
+      expect(
+        tester
+            .widget<CircularProgressIndicator>(
+              find.byType(CircularProgressIndicator),
+            )
+            .color,
+        Colors.white,
+      );
+      expect(
+        (tester.widget<Image>(find.byType(Image)).image as MemoryImage).bytes,
+        same(oldPhoto),
+      );
+      await show(busy: true, uploading: true);
+      expect(find.textContaining('40 %'), findsOneWidget);
+      expect(
+        (tester.widget<Image>(find.byType(Image)).image as MemoryImage).bytes,
+        same(newPhoto),
+      );
+      await show(busy: false);
+      expect(find.byType(PhotoUploadStatus), findsNothing);
+      expect(
+        tester
+            .widget<TextButton>(
+              find.widgetWithText(TextButton, 'avatars.setup.next'),
+            )
+            .onPressed,
+        isNotNull,
       );
     },
   );

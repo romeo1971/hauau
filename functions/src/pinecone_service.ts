@@ -1,7 +1,11 @@
+import {publicationDeadline} from './avatarPublication';
+import {AnswerScope, readableScope, scopeKey} from './preparedContent';
+import * as preparedAdmin from 'firebase-admin';
 /// Pinecone Service für RAG-System
 /// Stand: 04.09.2025 - Vektordatenbank für KI-Avatar Training
 
 import { Errors, Pinecone } from '@pinecone-database/pinecone';
+import {visibleAvatarMemory} from './memorySourceVisibility';
 
 interface ApprovedFactMetadata {
   type: 'approved_fact';
@@ -26,6 +30,7 @@ export interface DocumentMetadata {
 
 export interface DocumentVector {
   id: string;
+  score?: number;
   values: number[];
   metadata: DocumentMetadata;
 }
@@ -48,35 +53,7 @@ export class PineconeService {
 
   /// Initialisiert den Pinecone Index
   async initializeIndex(): Promise<void> {
-    try {
-      const indexes = await this.pinecone.listIndexes();
-      const indexExists = indexes.indexes?.some(
-        (index) => index.name === this.indexName,
-      );
-
-      if (!indexExists) {
-        console.log(`Creating Pinecone index: ${this.indexName}`);
-        await this.pinecone.createIndex({
-          name: this.indexName,
-          dimension: 1536, // OpenAI text-embedding-3-small dimension
-          metric: 'cosine',
-          spec: {
-            serverless: {
-              cloud: 'aws',
-              region: 'us-east-1',
-            },
-          },
-        });
-
-        // Warten bis Index bereit ist
-        await this.waitForIndexReady(this.indexName);
-      }
-
-      console.log(`Pinecone index ${this.indexName} is ready`);
-    } catch (error) {
-      console.error('Error initializing Pinecone index:', error);
-      throw error;
-    }
+    await this.ensureIndexExists(this.indexName);
   }
 
   /// Wartet bis ein Index bereit ist
@@ -106,6 +83,10 @@ export class PineconeService {
 
   /// Generiert Embeddings für Text
   async generateTextEmbedding(text: string): Promise<number[]> {
+    return (await this.generateTextEmbeddings([text]))[0];
+  }
+
+  async generateTextEmbeddings(texts: string[]): Promise<number[][]> {
     try {
       const apiKey = process.env.MISTRAL_API_KEY?.trim();
       const model = process.env.MISTRAL_EMBED_MODEL || 'mistral-embed';
@@ -123,33 +104,33 @@ export class PineconeService {
           },
           body: JSON.stringify({
             model,
-            input: text,
+            input: texts,
           }),
         },
       );
 
       if (!(r as any).ok) {
-        const body = await (r as any).text();
-        throw new Error(`Mistral embeddings failed: ${body}`);
+        throw new Error(`Mistral embeddings failed (HTTP ${r.status})`);
       }
 
       const j = await (r as any).json();
-      let vec: number[] = (j.data?.[0]?.embedding as number[]) || [];
-      // Auf Index-Dimension bringen (Padding/Truncation), damit bestehende
-      // Pinecone-Indizes mit 1536 Dimension weiterverwendet werden können.
-      if (vec.length !== this.embeddingDim) {
-        if (vec.length > this.embeddingDim) {
-          vec = vec.slice(0, this.embeddingDim);
-        } else {
-          vec = [
-            ...vec,
-            ...new Array(this.embeddingDim - vec.length).fill(0),
-          ];
-        }
+      if (!Array.isArray(j.data) || j.data.length !== texts.length) {
+        throw new Error('Incomplete embedding response');
       }
-      return vec;
+      const ordered: number[][] = [];
+      for (const row of j.data) {
+        const index = row.index ?? (texts.length === 1 ? 0 : -1);
+        const vec = row.embedding;
+        if (!Number.isInteger(index) || index < 0 || index >= texts.length || ordered[index] ||
+            !Array.isArray(vec) || !vec.length || !vec.every(Number.isFinite) || !vec.some(value => value !== 0)) {
+          throw new Error('Invalid text embedding');
+        }
+        const values = vec.slice(0, this.embeddingDim);
+        ordered[index] = values.concat(Array(this.embeddingDim - values.length).fill(0));
+      }
+      return ordered;
     } catch (error) {
-      console.error('Error generating text embedding:', error);
+      console.warn('Embedding request failed');
       throw error;
     }
   }
@@ -237,12 +218,10 @@ export class PineconeService {
   }
 
   /// Stellt sicher dass ein Index existiert (idempotent)
-  private async ensureIndexExists(indexName: string): Promise<void> {
+  private async ensureIndexExists(indexName: string, names?: Set<string>): Promise<void> {
     try {
-      const indexes = await this.pinecone.listIndexes();
-      const indexExists = indexes.indexes?.some(
-        (index) => index.name === indexName,
-      );
+      const available = names ?? await this.indexNames();
+      const indexExists = available.has(indexName);
 
       if (!indexExists) {
         console.log(`Creating Pinecone index: ${indexName}`);
@@ -265,89 +244,91 @@ export class PineconeService {
     }
   }
 
-  /// Sucht ähnliche Dokumente (user-spezifisch, avatars-index)
-  async searchSimilarDocuments(
-    query: string,
-    userId: string,
-    topK: number = 5,
-    filter?: Partial<DocumentMetadata>,
-    avatarId?: string
-  ): Promise<DocumentVector[]> {
+  private async indexNames(): Promise<Set<string>> {
+    const list = await this.pinecone.listIndexes();
+    return new Set(list.indexes?.map(index => index.name));
+  }
+
+  private async queryNamespace(indexName: string, namespace: string, vector: number[], topK: number): Promise<DocumentVector[]> {
+    const result = await this.pinecone.index(indexName).namespace(namespace).query({
+      vector, topK, includeMetadata: true,
+    });
+    return (result.matches ?? []).map(match => ({
+      id: match.id, score: match.score, values: match.values ?? [], metadata: match.metadata as unknown as DocumentMetadata,
+    }));
+  }
+
+  async memoryNamespace(uid:string, avatarId:string) {
+    await this.ensureIndexExists(this.indexName);
+    return this.pinecone.index(this.indexName).namespace(uid+'_'+avatarId);
+  }
+
+  private async personalMemory(names:Set<string>, uid:string, avatar:string|undefined, vector:number[], topK:number) {
+    if (!avatar) return this.queryNamespace(this.indexName, uid, vector, topK);
+    const part = (s:string) => s.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 24);
+    const historical = [this.indexName,part(uid),part(avatar)].join('-').slice(0,45);
+    const indexes = new Set([this.indexName,historical,process.env.PINECONE_INDEX || 'sunriza',
+      process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data']);
+    const pages = await Promise.allSettled([...indexes].filter(name => names.has(name)).map(name =>
+      this.queryNamespace(name, uid+'_'+avatar, vector, topK)));
+    const rows = pages.flatMap(page => page.status === 'fulfilled' ? page.value : []);
+    const visible = await visibleAvatarMemory(uid, avatar, rows);
+    const ids = new Set<string>();
+    return visible.sort((a,b) => (b.score || 0) - (a.score || 0))
+      .filter(row => !ids.has(row.id) && !!ids.add(row.id)).slice(0,topK);
+  }
+
+  async preparedMatches(avatarId: string, uid: string, vector: number[], scope: AnswerScope | null = null, offset = 0): Promise<DocumentVector[]> {
+    const db = preparedAdmin.firestore(), ref = db.collection('avatars').doc(avatarId);
+    const ns = this.pinecone.index(this.indexName).namespace('prepared/v1/'+avatarId);
+    // The timeline supplies context, but a fan can also ask about another offer.
+    const result = await ns.query({vector,topK:8,includeMetadata:true});
+    const preferred = scope ? scopeKey(scope) : null;
+    const rank = (match: typeof result.matches[number]) =>
+      (match.score ?? 0) + (preferred && match.metadata?.scopeKey === preferred ? 0.02 : 0);
+    const matches = [...result.matches].sort((a,b) => rank(b) - rank(a));
+    if (!matches.length) return [];
+    return db.runTransaction(async tx => {
+      const profile = await tx.get(ref);
+      if (!profile.exists || profile.get('deleting') || (profile.get('userId') !== uid && !(await publicationDeadline(profile,tx)))) return [];
+      const docs = await tx.getAll(...matches.map(r => ref.collection('preparedAnswers').doc(r.id)));
+      const access = new Map<string, Awaited<ReturnType<typeof readableScope>>>();
+      const rows:DocumentVector[] = [];
+      for (let i=0;i<docs.length;i++) {
+        const entry = docs[i].data(), hit = matches[i];
+        if (!entry || entry.ownerId !== profile.get('userId') || hit.metadata?.revision !== entry.revision) continue;
+        if (!access.has(entry.scopeKey)) access.set(entry.scopeKey, await readableScope(tx,profile,uid,entry.scope,offset).catch(()=>null));
+        const source = access.get(entry.scopeKey);
+        if (source && source.version === entry.sourceVersion) rows.push({id:hit.id,values:[],score:hit.score,metadata:{
+          type:'text',userId:entry.ownerId,uploadDate:'',originalFileName:hit.id,contentType:'text/plain',
+          size:entry.answer.length,description:[source.name,entry.question,entry.answer,entry.attachment?.name].filter(Boolean).join('\n')}});
+      }
+      return rows;
+    },{readOnly:true});
+  }
+
+  async searchChatContext(query: string, userId: string, avatarId?: string, scope: AnswerScope | null = null, offset = 0): Promise<[DocumentVector[], DocumentVector[]]> {
+    const global = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
     try {
-      await this.initializeIndex();
-
-      const index = this.pinecone.index(this.indexName);
-      
-      // Query-Embedding generieren
-      const queryEmbedding = await this.generateTextEmbedding(query);
-
-      // KOMPATIBILITÄT: Nutze Python-Backend-Logik (namespace statt Filter)
-      const namespace = avatarId ? `${userId}_${avatarId}` : userId;
-      
-      // Ähnliche Vektoren suchen (namespace statt Filter → Python-Kompatibilität)
-      const searchResponse = await index.namespace(namespace).query({
-        vector: queryEmbedding,
-        topK,
-        includeMetadata: true,
-      });
-
-      // Ergebnisse in DocumentVector-Format konvertieren
-      const results: DocumentVector[] = searchResponse.matches?.map(match => ({
-        id: match.id,
-        values: match.values || [],
-        metadata: match.metadata as unknown as DocumentMetadata,
-      })) || [];
-
-      return results;
-    } catch (error) {
-      console.error('Error searching similar documents:', error);
-      return [];
+      const [names, vector] = await Promise.all([this.indexNames(), this.generateTextEmbedding(query)]);
+      const personal = this.personalMemory(names, userId, avatarId, vector, 8);
+      const shared = names.has(global) ? this.queryNamespace(global, 'global', vector, 6) : Promise.resolve([]);
+      const prepared = avatarId && names.has(this.indexName) ? this.preparedMatches(avatarId,userId,vector,scope,offset) : Promise.resolve([]);
+      const [a, b, c] = await Promise.allSettled([personal, shared, prepared]);
+      return [[...(c.status === 'fulfilled' ? c.value : []), ...(a.status === 'fulfilled' ? a.value : [])], b.status === 'fulfilled' ? b.value : []];
+    } catch {
+      console.warn('Chat retrieval unavailable');
+      return [[], []];
     }
   }
 
-  /// Sucht ähnliche Dokumente (global, bestehender Pinecone-Index)
-  async searchSimilarDocumentsGlobal(
-    query: string,
-    topK: number = 5
-  ): Promise<DocumentVector[]> {
+  async searchSimilarDocuments(query: string, userId: string, topK = 5,
+    _filter?: Partial<DocumentMetadata>, avatarId?: string): Promise<DocumentVector[]> {
     try {
-      const globalIndexName =
-        process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
-
-      // Prüfe, ob Index existiert – wenn nicht, still überspringen (kein Auto-Create)
-      const indexes = await this.pinecone.listIndexes();
-      const indexExists = indexes.indexes?.some(
-        (index) => index.name === globalIndexName,
-      );
-      if (!indexExists) {
-        console.log(
-          `Global index ${globalIndexName} does not exist, skipping global search`,
-        );
-        return [];
-      }
-
-      const index = this.pinecone.index(globalIndexName);
-      
-      // Query-Embedding generieren
-      const queryEmbedding = await this.generateTextEmbedding(query);
-      
-      // Ähnliche Vektoren suchen (namespace 'global')
-      const searchResponse = await index.namespace('global').query({
-        vector: queryEmbedding,
-        topK,
-        includeMetadata: true,
-      });
-
-      // Ergebnisse in DocumentVector-Format konvertieren
-      const results: DocumentVector[] = searchResponse.matches?.map(match => ({
-        id: match.id,
-        values: match.values || [],
-        metadata: match.metadata as unknown as DocumentMetadata,
-      })) || [];
-
-      return results;
-    } catch (error) {
-      console.error('Error searching global documents:', error);
+      const [names, vector] = await Promise.all([this.indexNames(), this.generateTextEmbedding(query)]);
+      return await this.personalMemory(names, userId, avatarId, vector, topK);
+    } catch {
+      console.warn('Personal retrieval unavailable');
       return [];
     }
   }

@@ -1,7 +1,10 @@
+import {walletChanges, walletAmount, normalizeWallet} from './centWallet';
+import {debitWallet, earnedBalance} from './marketWallet';
+import {liveVoiceChat} from './chatCapabilities';
 import * as admin from 'firebase-admin';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 
-export const liveAvatarCost = 25;
+export const liveAvatarCost = 250;
 
 export function generationRef(uid: string, id: unknown) {
   if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
@@ -16,8 +19,45 @@ export async function ownedAvatar(tx: FirebaseFirestore.Transaction, uid: string
   }
   const avatar = await tx.get(admin.firestore().collection('avatars').doc(avatarId));
   if (avatar.get('userId') !== uid) throw new HttpsError('permission-denied', 'Avatar access denied.');
+  if (avatar.get('deleting')) throw new HttpsError('failed-precondition', 'Avatar unavailable.');
   return avatar;
 }
+
+// The provider has no lookup by our request ID. The original debit and its
+// compensating entry share a transaction with the terminal payment state.
+export async function refundLiveAvatar(tx: FirebaseFirestore.Transaction,
+    receipt: FirebaseFirestore.DocumentSnapshot, reason: string) {
+  const uid = receipt.ref.parent.parent!.id;
+  const user = admin.firestore().collection('users').doc(uid);
+  const debitId = receipt.get('transactionId');
+  if (typeof debitId !== 'string' || !debitId || debitId.includes('/') || (receipt.get('creditUnit')==='cent'?receipt.get('credits'):receipt.get('credits')*10) !== liveAvatarCost) {
+    throw new Error('Live avatar payment has no matching debit');
+  }
+  const debit = await tx.get(user.collection('transactions').doc(debitId));
+  if (debit.get('userId') !== uid || debit.get('type') !== 'service_spent' || debit.get('service') !== 'liveAvatar' ||
+      debit.get('avatarId') !== receipt.get('avatarId') || (debit.get('creditUnit')==='cent'?debit.get('credits'):debit.get('credits')*10) !== liveAvatarCost || debit.get('status') !== 'completed') {
+    throw new Error('Live avatar debit does not match payment');
+  }
+  const profile=(await tx.get(user)).data();
+  const amount=debit.get('creditUnit')==='cent'?debit.get('credits'):debit.get('credits')*10;
+  const refund = user.collection('transactions').doc();
+  const now = admin.firestore.FieldValue.serverTimestamp();
+  tx.create(refund, {type:'service_refund', userId:uid, service:'liveAvatar', credits:amount,creditUnit:'cent',
+    avatarId:receipt.get('avatarId'), generationRequestId:receipt.id, originalTransactionId:debitId,
+    status:'completed', createdAt:now, reason});
+  tx.update(debit.ref, {status:'refunded', refundTransactionId:refund.id});
+  tx.update(user, {redeemableCredits:admin.firestore.FieldValue.increment(debit.get('earnedUsed')??0),...walletChanges(profile,{credits:amount,creditsSpent:-amount})});
+  tx.update(receipt.ref, {state:'refunded', refundTransactionId:refund.id, refundedAt:now, reason});
+  return {status:'refunded'};
+}
+
+export const normalizeCreditWallet=onCall({region:'us-central1'},async req=>{
+  if(!req.auth)throw new HttpsError('unauthenticated','Anmeldung erforderlich.');
+  const ref=admin.firestore().collection('users').doc(req.auth.uid);
+  const result = await normalizeWallet(ref);
+  if (!result) throw new HttpsError('not-found','Profil fehlt.');
+  return result;
+});
 
 export const spendServiceCredits = onCall({ region: 'us-central1' }, async (req) => {
   const uid = req.auth?.uid;
@@ -27,8 +67,15 @@ export const spendServiceCredits = onCall({ region: 'us-central1' }, async (req)
 
   const { credits, service, avatarId, metadata } = req.data || {};
 
-  const creditNum = parseInt(String(credits), 10);
-  if (!creditNum || creditNum <= 0) {
+  if (!liveVoiceChat() && (service === 'voiceCloneChat' || service === 'liveAvatar')) {
+    throw new HttpsError('unavailable','Live voice unavailable.');
+  }
+  // Cloning and dynamics reserve their fee inside the validated generation request.
+  if (service === 'voiceClone' || service === 'dynamics' || service === 'voiceClonePreview') {
+    throw new HttpsError('failed-precondition', 'Submit the training request with the current app.');
+  }
+  const cost=req.data.creditUnit==='cent'?credits:credits*10;
+  if (!Number.isSafeInteger(credits) || !Number.isSafeInteger(cost) || cost <= 0) {
     throw new HttpsError('invalid-argument', 'credits must be a positive integer');
   }
   if (!service || typeof service !== 'string') {
@@ -38,9 +85,9 @@ export const spendServiceCredits = onCall({ region: 'us-central1' }, async (req)
   const db = admin.firestore();
   const userRef = db.collection('users').doc(uid);
 
-  const payment = service === 'liveAvatar' && req.data.generationRequestId !== undefined
+  const payment = service === 'liveAvatar'
     ? generationRef(uid, req.data.generationRequestId) : null;
-  if (payment && (credits !== liveAvatarCost || typeof metadata?.model !== 'string')) {
+  if (payment && (cost !== liveAvatarCost || typeof metadata?.model !== 'string')) {
     throw new HttpsError('invalid-argument', 'Invalid live avatar payment.');
   }
   return await db.runTransaction(async (tx) => {
@@ -56,17 +103,16 @@ export const spendServiceCredits = onCall({ region: 'us-central1' }, async (req)
     }
     const snap = await tx.get(userRef);
     const data = snap.data() || {};
-    const current = (data.credits as number | undefined) ?? 0;
+    const current = walletAmount(data);
 
-    if (current < creditNum) {
+    if (current < cost) {
       throw new HttpsError('failed-precondition', 'NOT_ENOUGH_CREDITS');
     }
 
     tx.set(
       userRef,
       {
-        credits: admin.firestore.FieldValue.increment(-creditNum),
-        creditsSpent: admin.firestore.FieldValue.increment(creditNum),
+        ...debitWallet(data,cost),
       },
       { merge: true },
     );
@@ -75,8 +121,9 @@ export const spendServiceCredits = onCall({ region: 'us-central1' }, async (req)
     tx.set(txRef, {
       userId: uid,
       type: 'service_spent',
+      ...(payment && {generationRequestId:payment.id,earnedUsed: Math.max(0,earnedBalance(data)-(current-cost))}),
       service,
-      credits: creditNum,
+      credits: cost,creditUnit:'cent',
       avatarId: avatarId || null,
       metadata: metadata || null,
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -85,10 +132,10 @@ export const spendServiceCredits = onCall({ region: 'us-central1' }, async (req)
 
     if (payment) {
       tx.create(payment, {
-        avatarId, model: metadata.model, credits: creditNum, transactionId: txRef.id,
-        remaining: current - creditNum, state: 'paid', createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        avatarId, model: metadata.model, credits: cost, creditUnit:'cent', transactionId: txRef.id,
+        remaining: current - cost, state: 'paid', createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });
     }
-    return { ok: true, remaining: current - creditNum };
+    return { ok: true, remaining: current - cost };
   });
 });

@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
+import 'dart:async';
 import '../theme/app_theme.dart';
 import '../services/language_service.dart';
 import 'package:provider/provider.dart';
@@ -15,6 +14,8 @@ class LanguageScreen extends StatefulWidget {
 
 class _LanguageScreenState extends State<LanguageScreen> {
   String? _pendingLang;
+  String? _selectionUid;
+  final _preview = LocalizationService();
 
   // Übersetzte Bezeichnungen der Sprachen je UI‑Sprache
   static const Map<String, String> _deNames = {
@@ -233,34 +234,37 @@ class _LanguageScreenState extends State<LanguageScreen> {
     ['zh-Hant', '正體中文 (Chinese Traditional)', '🇨🇳'],
   ];
 
-  Future<String?> _userLang() async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return null;
-    final doc = await FirebaseFirestore.instance
-        .collection('users')
-        .doc(uid)
-        .get();
-    return doc.data()?['language'] as String?;
-  }
-
-  Future<void> _save(String code) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
-    await FirebaseFirestore.instance.collection('users').doc(uid).set({
-      'language': code,
-    }, SetOptions(merge: true));
-  }
-
   @override
   Widget build(BuildContext context) {
-    // AppBar-Titel abhängig von aktuell ausgewählter Sprache
-    final loc = context.watch<LocalizationService>();
-    // Vorschau auf die aktuell ausgewählte Sprache (noch nicht gespeichert)
-    if (_pendingLang != null && _pendingLang!.isNotEmpty) {
-      loc.setPreviewLanguage(_pendingLang!);
-    } else {
-      loc.clearPreview();
-    }
+    final languages = context.watch<LanguageService>();
+    final saved = context.watch<LocalizationService>();
+    final loc = _preview.hasLoaded(_pendingLang) ? _preview : saved;
+    final messenger = ScaffoldMessenger.of(context);
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        final code = _pendingLang;
+        if (!didPop || code == null || languages.accountUid != _selectionUid) {
+          return;
+        }
+        _pendingLang = null;
+        unawaited(
+          languages.setLanguage(
+            code,
+            onSaveError: () {
+              if (messenger.mounted) {
+                messenger.showSnackBar(
+                  SnackBar(content: Text(loc.t('avatars.details.saveFailed'))),
+                );
+              }
+            },
+          ),
+        );
+      },
+      child: _page(loc, languages.languageCode),
+    );
+  }
+
+  Widget _page(LocalizationService loc, String? current) {
     return Scaffold(
       appBar: AppBar(
         title: Text(loc.t('language.chooseTitle')),
@@ -268,28 +272,12 @@ class _LanguageScreenState extends State<LanguageScreen> {
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
           color: Colors.white,
-          onPressed: () async {
-            final langService = context.read<LanguageService>();
-            final nav = Navigator.of(context);
-            if ((_pendingLang ?? '').isNotEmpty) {
-              final code = _pendingLang!;
-              await _save(code);
-              if (!mounted) return;
-              langService.setLanguage(code);
-            }
-            nav.pop();
-          },
+          onPressed: () => Navigator.of(context).maybePop(),
         ),
       ),
       backgroundColor: Colors.black,
-      body: FutureBuilder<String?>(
-        future: _userLang(),
-        builder: (context, snap) {
-          final svcCode = context.read<LanguageService>().languageCode;
-          final current =
-              (snap.data != null && (snap.data as String).isNotEmpty)
-              ? snap.data
-              : svcCode;
+      body: Builder(
+        builder: (context) {
           // Anzeige der aktuell/neu gewählten Sprache oberhalb des Grids
           String? selCode = _pendingLang ?? current;
           String? currentLabel;
@@ -301,9 +289,7 @@ class _LanguageScreenState extends State<LanguageScreen> {
               currentLabel = (found[1]).split('(').first.trim();
             } catch (_) {}
           }
-          final uiLang = (context.read<LanguageService>().languageCode ?? 'de')
-              .split('-')
-              .first;
+          final uiLang = (current ?? 'de').split('-').first;
           final badgeLang = (selCode ?? uiLang).split('-').first;
           // Badge-Übersetzungen kommen aus LocalizationService → keine Locale-Override mehr nötig
           final headerTextRaw = loc.t('language.header');
@@ -410,7 +396,12 @@ class _LanguageScreenState extends State<LanguageScreen> {
                       }
                       return InkWell(
                         onTap: () async {
+                          _selectionUid = context
+                              .read<LanguageService>()
+                              .accountUid;
                           setState(() => _pendingLang = code);
+                          await _preview.useLanguageCode(code);
+                          if (mounted && _pendingLang == code) setState(() {});
                         },
                         child: Stack(
                           children: [

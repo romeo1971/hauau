@@ -1,0 +1,309 @@
+import {el,node,invoke} from './promotion-client.js';
+
+let messages,labels={};
+export function curationLabels(){
+  messages??=fetch('assets/assets/lang/'+encodeURIComponent(document.documentElement.lang)+'.json')
+    .then(response=>response.ok?response.json():{}).catch(()=>({})).then(result=>(labels=result));
+  return messages;
+}
+
+const decodeBytes=encoded=>Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+
+// Both parts belong to the same encoded track. The player keeps its timeline
+// and buffered first frames when the rest of the selected preview arrives.
+function startVideo(media,clip){
+  const source=new MediaSource(),url=URL.createObjectURL(source);
+  function append(buffer,bytes){
+    return new Promise((resolve,reject)=>{
+      const clear=()=>{buffer.removeEventListener('updateend',done);buffer.removeEventListener('error',fail);buffer.removeEventListener('abort',fail);};
+      const done=()=>{clear();resolve();},fail=()=>{clear();reject(Error('MP4'));};
+      buffer.addEventListener('updateend',done);buffer.addEventListener('error',fail);buffer.addEventListener('abort',fail);
+      try{buffer.appendBuffer(bytes);}catch(error){clear();reject(error);}
+    });
+  }
+  const ready=new Promise((resolve,reject)=>{
+    source.addEventListener('sourceopen',async()=>{
+      URL.revokeObjectURL(url);
+      try{
+        const buffer=source.addSourceBuffer(clip.mime);
+        source.duration=clip.duration;
+        await append(buffer,decodeBytes(clip.head));
+        resolve(buffer);
+      }catch(error){reject(error);}
+    },{once:true});
+  });
+  ready.catch(()=>{});
+  media.src=url;
+  async function appendTail(encoded){
+    const buffer=await ready;
+    if(encoded)await append(buffer,decodeBytes(encoded));
+    source.endOfStream();
+  }
+  return {appendTail,releaseUrl:()=>URL.revokeObjectURL(url)};
+}
+
+export function mediaViewer(){
+  const dialog=el('mediaDialog'),body=el('mediaView'),retry=el('retryMedia');
+  // DOM nodes keep decoded images, buffered clips and playback position for this login.
+  const recent=new Map(),pending=new Map(),imageRows=new WeakMap(),videoRows=new WeakMap();
+  // Reuse delivered previews only inside this foreground list. On expiry the
+  // server checks current access and object generation before we display them.
+  const reuseMs=30_000;
+  let active,turn=0,session=0,scope=0,closing=false,pressedOutside=false;
+  const visibility=new IntersectionObserver(entries=>{
+    for(const {target,isIntersecting} of entries){
+      const row=videoRows.get(target);
+      if(isIntersecting)row?.prime();else row?.release();
+    }
+  });
+  function dispose(entry){
+    entry.releaseUrl?.();
+    if(entry.media && entry.media.tagName!=='IMG'){
+      entry.media.pause();entry.media.removeAttribute('src');entry.media.load();
+    }
+  }
+  function clearRecent(){
+    for(const entry of recent.values())dispose(entry);
+    recent.clear();
+  }
+
+  function leaveList(){
+    visibility.disconnect();
+    scope++;
+    pending.clear();
+    close();
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden){
+      scope++;pending.clear();
+      if(dialog.open){detach();body.textContent=loading();}
+    }else if(dialog.open){active?.();}
+  });
+
+  function detach(){
+    turn++;
+    body.querySelector('video,audio')?.pause();
+    body.replaceChildren();
+  }
+  function close(){
+    pressedOutside=false;
+    if(dialog.open){closing=true;detach();dialog.close();closing=false;}
+  }
+  function reset(){
+    visibility.disconnect();scope++;session++;close();active=null;clearRecent();pending.clear();
+  }
+  function failure(message){
+    body.replaceChildren(node('p',message));retry.hidden=false;
+  }
+  const loading=()=>labels['campaignAdmin.previewLoading']||'Vorschau wird geladen …';
+  const unavailable=()=>labels['campaignAdmin.previewUnavailable']||'Vorschau nicht verfügbar.';
+
+  function fresh(id){
+    const entry=recent.get(id);
+    if(entry?.scope===scope && performance.now()-entry.checkedAt<reuseMs &&
+        (entry.details||entry.expires>Date.now()) && !entry.media?.error)return entry;
+  }
+  function remember(id,item,result,prior,view,checkedAt){
+    let entry;
+    if(result.details){entry={details:true};}
+    else if(result.unchanged && prior){entry=prior;}
+    else {
+      if(!result.url&&!result.head)throw Error(unavailable());
+      const tag=['audio','video'].includes(item.mediaType)?item.mediaType:'img';
+      const media=node(tag);
+      if(tag==='img'){media.alt=item.name;media.decoding='async';}
+      else {media.controls=true;media.preload='metadata';media.playsInline=true;}
+      entry={media,version:result.version,expires:result.head||result.url.startsWith('data:')?Infinity:Date.now()+5*60000};
+      media.onerror=()=>{
+        if(recent.get(id)===entry)recent.delete(id);
+        if(entry.onStartError){entry.onStartError();return;}
+        if(dialog.open&&body.contains(media))failure(unavailable());
+      };
+      if(result.head){media.preload='auto';Object.assign(entry,startVideo(media,result));}
+      else media.src=result.url;
+      if(tag==='img')media.decode().catch(()=>{});
+    }
+    entry.checkedAt=checkedAt;entry.scope=view;
+    recent.delete(id);recent.set(id,entry);
+    for(const [key,value] of recent){
+      if(recent.size<=4)break;
+      if(key!==id && !body.contains(value.media??null) && (value.media?.tagName!=='VIDEO'||value.scope!==scope)){
+        recent.delete(key);dispose(value);
+      }
+    }
+    return entry;
+  }
+  function request(id,item,ref){
+    if(pending.has(id))return pending.get(id);
+    const generation=session,view=scope,prior=recent.get(id);
+    const known=prior?.expires>Date.now()?prior.version:null;
+    const job=invoke('getMediaOfferPreview',{...ref,version:item.version??null,adminPreview:true,adminMediaView:true,knownVersion:known})
+      .then(result=>{
+        if(session!==generation||pending.get(id)!==job)return null;
+        return remember(id,item,result,known?prior:null,view,performance.now());
+      }).catch(error=>{
+        if(generation===session && pending.get(id)===job){
+          recent.delete(id);
+          if(error.code==='functions/permission-denied'||error.code==='functions/unauthenticated'){
+            scope++;clearRecent();pending.clear();
+            if(dialog.open){detach();failure(error.message);}
+          }
+        }
+        throw error;
+      }).finally(()=>{if(pending.get(id)===job)pending.delete(id);});
+    pending.set(id,job);
+    return job;
+  }
+
+  function bind(trigger,item,ref,label,prepared,listScope,requestedAt){
+    const id=JSON.stringify([ref.avatarId,ref.mediaType,ref.documentId,ref.mediaId,item.version]);
+    const canWarmVideo=item.mediaType==='video';
+    if(prepared?.head&&!globalThis.MediaSource?.isTypeSupported(prepared.mime))prepared=null;
+    function hasStart(){
+      return prepared && listScope===scope && !document.hidden && performance.now()-requestedAt<reuseMs;
+    }
+    function initial(){
+      const cached=fresh(id);
+      if(cached)return cached;
+      if(!hasStart())return;
+      const prior=recent.get(id);
+      if(prior?.version===prepared.version && !prior.media?.error){
+        prior.scope=scope;prior.checkedAt=requestedAt;return prior;
+      }
+      const entry=remember(id,item,prepared,null,scope,requestedAt);
+      if(entry.appendTail)entry.onStartError=()=>{
+        prepared=null;
+        if(dialog.open&&body.contains(entry.media))show();
+      };
+      return entry;
+    }
+    function complete(entry){
+      if(!entry.appendTail||entry.completing)return;
+      const login=session,view=scope;
+      const valid=()=>login===session && scope===view && recent.get(id)===entry;
+      entry.completing=invoke('getMediaOfferPreview',{...ref,version:item.version,adminPreview:true,adminMediaView:true,continueVersion:entry.version})
+        .then(async result=>{
+          if(!valid())return;
+          if(result.version===entry.version && typeof result.tail==='string'){
+            await entry.appendTail(result.tail);entry.appendTail=null;
+          }else if(result.url){
+            const next=remember(id,item,result,null,view,performance.now());
+            if(dialog.open&&body.contains(entry.media)){entry.media.pause();body.replaceChildren(next.media);}
+          }else throw Error(unavailable());
+        }).catch(error=>{
+          if(!valid())return;
+          const showing=dialog.open&&body.contains(entry.media);
+          prepared=null;recent.delete(id);
+          if(error.code==='functions/permission-denied'||error.code==='functions/unauthenticated'){
+            scope++;clearRecent();pending.clear();if(dialog.open){detach();failure(error.message);}
+          }else if(showing){show();}
+        }).finally(()=>{
+          entry.completing=null;
+          if(view!==scope && entry.scope===scope && recent.get(id)===entry && dialog.open &&
+              body.contains(entry.media) && !document.hidden)complete(entry);
+        });
+    }
+    function prime(){
+      if(!dialog.open && !navigator.connection?.saveData && hasStart())initial();
+    }
+    function release(){
+      const entry=recent.get(id);
+      if(entry?.appendTail && !entry.opened && !body.contains(entry.media)){
+        recent.delete(id);dispose(entry);
+      }
+    }
+    let dwell;
+    function prepare(){
+      if(closing||dialog.open||document.hidden||!trigger.getClientRects().length||fresh(id)||hasStart())return;
+      return request(id,item,ref).catch(()=>{});
+    }
+    function leave(){
+      clearTimeout(dwell);
+    }
+    // Missing prepared clips use the on-demand path when selected.
+    function anticipate(){
+      clearTimeout(dwell);
+      if(!closing && !dialog.open && !navigator.connection?.saveData &&
+          (item.mediaType==='image'||canWarmVideo||recent.has(id)))dwell=setTimeout(prepare,100);
+    }
+    if(item.mediaType==='image')imageRows.set(trigger,prepare);
+    if(canWarmVideo)videoRows.set(trigger,{prepare,prime,release});
+    trigger.onpointerenter=event=>{if(event.pointerType==='mouse')anticipate();};
+    trigger.onfocus=event=>{
+      if(trigger.matches(':focus-visible') && !dialog.contains(event.relatedTarget))anticipate();
+    };
+    trigger.onpointerleave=leave;
+    trigger.onpointercancel=leave;
+    trigger.onblur=leave;
+    trigger.onpointerdown=event=>{if(event.pointerType==='mouse'&&event.isPrimary&&event.button===0)prepare();};
+    trigger.onkeydown=event=>{if(event.key==='Enter'||event.key===' ')prepare();};
+    async function show(){
+      clearTimeout(dwell);
+      detach();const token=turn;
+      active=show;
+      el('mediaTitle').textContent=item.name;
+      el('mediaContext').textContent=item.owner+' · '+label;
+      retry.hidden=true;
+      const cached=initial();
+      if(cached?.media)body.replaceChildren(cached.media);
+      else body.textContent=loading();
+      if(!dialog.open)dialog.showModal();
+      if(cached){cached.opened=true;complete(cached);}
+      // Start a conditional check on reuse without holding the decoded frame
+      // behind the round trip. Rapid close/open shares the last check.
+      const validate=cached && !cached.completing && performance.now()-cached.checkedAt>1200;
+      if(cached?.media&&!validate)return;
+      try{
+        const entry=validate||!cached?await request(id,item,ref):cached;
+        if(!entry||turn!==token||!dialog.open)return;
+        if(entry.details){
+          const info=[item.category,...(item.tags||[])].filter(Boolean).join(' · ');
+          body.replaceChildren(...(info?[node('p',info)]:[]),node('p',labels['campaignAdmin.documentNoPreview']||'Für dieses Dokument ist kein Vorschaubild hinterlegt.'));
+        }else if(entry.media.error || (entry.media.tagName==='IMG' && entry.media.complete && !entry.media.naturalWidth)){
+          recent.delete(id);failure(unavailable());
+        }else{
+          if(!body.contains(entry.media)){body.querySelector('video,audio')?.pause();body.replaceChildren(entry.media);}
+          complete(entry);
+        }
+      }catch(error){
+        if(turn===token&&dialog.open){detach();failure(error.code==='functions/internal'?unavailable():error.message);}
+      }
+    }
+    trigger.onclick=show;
+  }
+  retry.onclick=()=>active?.();
+  el('closeMedia').onclick=close;
+  function onBackdrop(event){
+    if(event.target!==dialog)return false;
+    const box=dialog.getBoundingClientRect();
+    return event.clientX<box.left||event.clientX>=box.right||event.clientY<box.top||event.clientY>=box.bottom;
+  }
+  dialog.addEventListener('pointerdown',event=>{pressedOutside=event.isPrimary&&event.button===0&&onBackdrop(event);});
+  dialog.addEventListener('pointercancel',()=>{pressedOutside=false;});
+  dialog.addEventListener('click',event=>{
+    if(pressedOutside&&onBackdrop(event))close();
+    pressedOutside=false;
+  });
+  dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
+  dialog.addEventListener('close',()=>{if(!dialog.open){detach();active=null;}});
+  async function warmVisible(pane){
+    if(document.hidden||dialog.open||navigator.connection?.saveData||!pane.getClientRects().length)return;
+    const visible=[];
+    for(const trigger of pane.querySelectorAll('.medium-name')){
+      const video=videoRows.get(trigger);
+      if(video)visibility.observe(trigger);
+      const box=trigger.getBoundingClientRect();
+      if(!box.height||box.bottom<=0||box.top>=innerHeight)continue;
+      if(video){video.prime();visible.push(video.prepare);}
+      const image=imageRows.get(trigger);
+      if(image&&visible.length<3)visible.push(image);
+    }
+    const view=scope;
+    // Let the first free slot start the next image, even if a HEIC is still decoding.
+    async function worker(){
+      while(view===scope && visible.length)await visible.shift()();
+    }
+    await Promise.all([worker(),worker()]);
+  }
+  return {bind,leaveList,reset,warmVisible,get scope(){return scope;}};
+}

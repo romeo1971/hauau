@@ -13,14 +13,10 @@ import '../services/avatar_service.dart';
 import '../widgets/custom_text_field.dart';
 import '../theme/app_theme.dart';
 import '../web/web_helpers.dart' as web;
-import 'package:firebase_storage/firebase_storage.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:crop_your_image/crop_your_image.dart' as cyi;
-import 'package:path_provider/path_provider.dart';
-import 'package:path/path.dart' as p;
 import 'dart:io';
-import '../services/firebase_storage_service.dart';
 import 'package:image/image.dart' as img;
 import 'dart:async';
 
@@ -41,6 +37,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
   final _svc = PlaylistService();
   List<Playlist> _items = [];
   bool _loading = true;
+  final _busyCovers = <(String, String)>{};
 
   /// Gibt die effektive avatarId zurück (Route-Argument oder SessionStorage-Fallback)
   String _getEffectiveAvatarId() {
@@ -95,7 +92,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
         ],
       ),
     );
-    if (first != true) return;
+    if (first != true || !mounted) return;
 
     final second = await showDialog<bool>(
       context: context,
@@ -137,13 +134,11 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
         ],
       ),
     );
-    if (second != true) return;
+    if (second != true || !mounted) return;
 
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final avatarId = _getEffectiveAvatarId();
-      if (avatarId.isEmpty) return;
-      await _svc.deleteDeep(avatarId, p.id);
+      await _svc.deleteDeep(p.avatarId, p.id);
       if (!mounted) return;
       messenger.showSnackBar(
         const SnackBar(content: Text('Playlist gelöscht.')),
@@ -198,10 +193,10 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
   Future<void> _create() async {
     final name = await _promptName();
     if (name == null || name.trim().isEmpty) return;
-    
+
     final avatarId = _getEffectiveAvatarId();
     if (avatarId.isEmpty) return;
-    
+
     await _svc.create(avatarId, name: name.trim(), showAfterSec: 0);
     await _load(force: true);
   }
@@ -291,7 +286,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     _load(); // Reload list after timeline
   }
 
-  Future<File?> _cropToPortrait916(File input) async {
+  Future<Uint8List?> _cropToPortrait916(File input) async {
     try {
       final bytes = await input.readAsBytes();
       if (!mounted) return null;
@@ -426,13 +421,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
         ),
       );
 
-      if (result == null) return null;
-      final dir = await getTemporaryDirectory();
-      final tmp = await File(
-        '${dir.path}/crop_${DateTime.now().millisecondsSinceEpoch}.png',
-      ).create(recursive: true);
-      await tmp.writeAsBytes(result!, flush: true);
-      return tmp;
+      return result;
     } catch (_) {
       return null;
     }
@@ -472,9 +461,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
           height: decoded.height >= decoded.width ? maxSize : null,
         );
       }
-      effectiveBytes = Uint8List.fromList(
-        img.encodeJpg(resized, quality: 95),
-      );
+      effectiveBytes = Uint8List.fromList(img.encodeJpg(resized, quality: 95));
 
       final cropController = cyi.CropController();
       Uint8List? result;
@@ -615,252 +602,27 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     }
   }
 
-  Future<void> _uploadCoverImage(Playlist playlist) async {
-    // Web: wie Profilbild-Flow → FilePicker + Byte-Upload (kein dart:io/ImagePicker)
+  Future<({Uint8List bytes, String name})?> _pickCover() async {
     if (kIsWeb) {
-      try {
-        final result = await FilePicker.platform.pickFiles(
-          type: FileType.image,
-          allowMultiple: false,
-        );
-        if (result == null || result.files.isEmpty) return;
-
-        final file = result.files.first;
-        final bytes = file.bytes;
-        if (bytes == null) return;
-
-        final originalFileName = file.name;
-
-        // Interaktives 9:16-Cropping wie beim Profilbild (Web)
-        final croppedBytes = await _cropCoverBytesToPortraitWeb(bytes);
-        if (croppedBytes == null) {
-          debugPrint('Web-Cropping abgebrochen → kein Cover-Upload');
-          return;
-        }
-
-        if (!mounted) return;
-        showDialog(
-          context: context,
-          barrierDismissible: false,
-          builder: (ctx) => const Center(child: CircularProgressIndicator()),
-        );
-
-        // Altes Cover + Thumbs löschen (wie im bestehenden Flow)
-        try {
-          if (playlist.coverImageUrl != null &&
-              playlist.coverImageUrl!.isNotEmpty) {
-            try {
-              await FirebaseStorageService.deleteFile(playlist.coverImageUrl!);
-              debugPrint('Altes Cover gelöscht');
-            } catch (_) {}
-
-            final thumbsPath =
-                'avatars/${playlist.avatarId}/playlists/${playlist.id}/thumbs';
-            debugPrint('Lösche ALLE Thumbnails in: $thumbsPath');
-            final ref = FirebaseStorage.instance.ref().child(thumbsPath);
-            final listResult = await ref.listAll();
-            for (final item in listResult.items) {
-              await item.delete();
-              debugPrint('Thumbnail gelöscht: ${item.name}');
-            }
-          }
-        } catch (e) {
-          debugPrint('Fehler beim Löschen der alten Cover/Thumbs (Web): $e');
-        }
-
-        final ts = DateTime.now().millisecondsSinceEpoch;
-
-        // Cover hochladen (Bytes)
-        final coverRef = FirebaseStorage.instance.ref().child(
-          'avatars/${playlist.avatarId}/playlists/${playlist.id}/cover_$ts.jpg',
-        );
-        await coverRef.putData(
-          croppedBytes,
-          SettableMetadata(contentType: 'image/jpeg'),
-        );
-        final url = await coverRef.getDownloadURL();
-
-        // Thumbnail aus gecropptem Bild erzeugen (360px Breite)
-        String? thumbUrl;
-        try {
-          final decoded = img.decodeImage(croppedBytes);
-          if (decoded != null) {
-            final resized = img.copyResize(decoded, width: 360);
-            final jpg = img.encodeJpg(resized, quality: 70);
-            final thumbRef = FirebaseStorage.instance.ref().child(
-              'avatars/${playlist.avatarId}/playlists/${playlist.id}/thumbs/cover_$ts.jpg',
-            );
-            await thumbRef.putData(
-              Uint8List.fromList(jpg),
-              SettableMetadata(contentType: 'image/jpeg'),
-            );
-            thumbUrl = await thumbRef.getDownloadURL();
-            debugPrint('Cover-Thumbnail erstellt (Web): $thumbUrl');
-          }
-        } catch (e) {
-          debugPrint('Fehler bei Thumbnail-Erstellung (Web): $e');
-        }
-
-        final updated = Playlist(
-          id: playlist.id,
-          avatarId: playlist.avatarId,
-          name: playlist.name,
-          showAfterSec: playlist.showAfterSec,
-          highlightTag: playlist.highlightTag,
-          coverImageUrl: url,
-          coverThumbUrl: thumbUrl,
-          coverOriginalFileName: originalFileName,
-          weeklySchedules: playlist.weeklySchedules,
-          specialSchedules: playlist.specialSchedules,
-          targeting: playlist.targeting,
-          priority: playlist.priority,
-          scheduleMode: playlist.scheduleMode,
-          createdAt: playlist.createdAt,
-          updatedAt: DateTime.now().millisecondsSinceEpoch,
-        );
-
-        await _svc.update(updated);
-        await _load(force: true);
-
-        if (mounted) Navigator.pop(context);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Cover-Bild hochgeladen')),
-          );
-        }
-      } catch (e) {
-        if (mounted) Navigator.pop(context);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Fehler beim Upload: $e')),
-          );
-        }
-      }
-      return;
-    }
-
-    // Mobile/Desktop: bestehender Flow mit ImagePicker + interaktivem 9:16-Cropping
-    final picker = ImagePicker();
-    final pickedFile = await picker.pickImage(source: ImageSource.gallery);
-    if (pickedFile == null) return;
-
-    File f = File(pickedFile.path);
-    final originalFileName = p.basename(pickedFile.path);
-
-    final cropped = await _cropToPortrait916(f);
-    if (cropped == null) return;
-
-    f = cropped;
-
-    // Loading-Dialog anzeigen
-    if (!mounted) return;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => const Center(child: CircularProgressIndicator()),
-    );
-
-    try {
-      // ERST: Altes Cover + ALLE Thumbnails löschen
-      if (playlist.coverImageUrl != null &&
-          playlist.coverImageUrl!.isNotEmpty) {
-        try {
-          await FirebaseStorageService.deleteFile(playlist.coverImageUrl!);
-          debugPrint('Altes Cover gelöscht');
-        } catch (_) {}
-        // ALLE Thumbnails im thumbs-Ordner für diese Playlist löschen
-        try {
-          final thumbsPath =
-              'avatars/${playlist.avatarId}/playlists/${playlist.id}/thumbs';
-          debugPrint('Lösche ALLE Thumbnails in: $thumbsPath');
-          final ref = FirebaseStorage.instance.ref().child(thumbsPath);
-          final listResult = await ref.listAll();
-          for (final item in listResult.items) {
-            await item.delete();
-            debugPrint('Thumbnail gelöscht: ${item.name}');
-          }
-        } catch (e) {
-          debugPrint('Fehler beim Löschen der Thumbnails: $e');
-        }
-      }
-
-      final ts = DateTime.now().millisecondsSinceEpoch;
-
-      // Cover hochladen
-      final ref = FirebaseStorage.instance.ref().child(
-        'avatars/${playlist.avatarId}/playlists/${playlist.id}/cover_$ts.jpg',
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.image,
+        allowMultiple: false,
       );
-      await ref.putFile(f);
-      final url = await ref.getDownloadURL();
-
-      // Thumbnail erstellen und hochladen
-      String? thumbUrl;
-      try {
-        final imgBytes = await f.readAsBytes();
-        final decoded = img.decodeImage(imgBytes);
-        if (decoded != null) {
-          final resized = img.copyResize(decoded, width: 360);
-          final jpg = img.encodeJpg(resized, quality: 70);
-          final dir = await getTemporaryDirectory();
-          final thumbFile = await File('${dir.path}/thumb_$ts.jpg').create();
-          await thumbFile.writeAsBytes(jpg, flush: true);
-
-          final thumbRef = FirebaseStorage.instance.ref().child(
-            'avatars/${playlist.avatarId}/playlists/${playlist.id}/thumbs/cover_$ts.jpg',
-          );
-          await thumbRef.putFile(thumbFile);
-          thumbUrl = await thumbRef.getDownloadURL();
-          debugPrint('Cover-Thumbnail erstellt: $thumbUrl');
-        }
-      } catch (e) {
-        debugPrint('Fehler bei Thumbnail-Erstellung: $e');
-      }
-
-      // Update playlist mit Cover + Thumbnail
-      final updated = Playlist(
-        id: playlist.id,
-        avatarId: playlist.avatarId,
-        name: playlist.name,
-        showAfterSec: playlist.showAfterSec,
-        highlightTag: playlist.highlightTag,
-        coverImageUrl: url,
-        coverThumbUrl: thumbUrl,
-        coverOriginalFileName: originalFileName,
-        weeklySchedules: playlist.weeklySchedules,
-        specialSchedules: playlist.specialSchedules,
-        targeting: playlist.targeting,
-        priority: playlist.priority,
-        scheduleMode: playlist.scheduleMode,
-        createdAt: playlist.createdAt,
-        updatedAt: DateTime.now().millisecondsSinceEpoch,
-      );
-
-      await _svc.update(updated);
-      await _load(force: true); // Reload list
-
-      // Loading-Dialog schließen
-      if (mounted) Navigator.pop(context);
-
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Cover-Bild hochgeladen')));
-      }
-    } catch (e) {
-      // Loading-Dialog schließen
-      if (mounted) Navigator.pop(context);
-
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Upload: $e')));
-      }
+      if (result == null || result.files.isEmpty || !mounted) return null;
+      final file = result.files.first;
+      final source = file.bytes;
+      if (source == null) return null;
+      final bytes = await _cropCoverBytesToPortraitWeb(source);
+      return bytes == null ? null : (bytes: bytes, name: file.name);
     }
+    final file = await ImagePicker().pickImage(source: ImageSource.gallery);
+    if (file == null || !mounted) return null;
+    final bytes = await _cropToPortrait916(File(file.path));
+    return bytes == null ? null : (bytes: bytes, name: file.name);
   }
 
-  Future<void> _deleteCoverImage(Playlist playlist) async {
-    // Bestätigung
-    final confirm = await showDialog<bool>(
+  Future<bool?> _confirmCoverRemoval() {
+    return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Cover löschen?'),
@@ -877,68 +639,59 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
         ],
       ),
     );
-    if (confirm != true) return;
-
-    try {
-      // Cover aus Storage löschen
-      if (playlist.coverImageUrl != null &&
-          playlist.coverImageUrl!.isNotEmpty) {
-        try {
-          await FirebaseStorageService.deleteFile(playlist.coverImageUrl!);
-          debugPrint('Cover gelöscht');
-        } catch (_) {}
-      }
-      // ALLE Thumbnails aus thumbs-Ordner löschen
-      try {
-        final thumbsPath =
-            'avatars/${playlist.avatarId}/playlists/${playlist.id}/thumbs';
-        debugPrint('Lösche ALLE Thumbnails in: $thumbsPath');
-        final ref = FirebaseStorage.instance.ref().child(thumbsPath);
-        final listResult = await ref.listAll();
-        for (final item in listResult.items) {
-          await item.delete();
-          debugPrint('Thumbnail gelöscht: ${item.name}');
-        }
-      } catch (e) {
-        debugPrint('Fehler beim Löschen der Thumbnails: $e');
-      }
-
-      // Update playlist ohne Cover (zurück zu default)
-      final updated = Playlist(
-        id: playlist.id,
-        avatarId: playlist.avatarId,
-        name: playlist.name,
-        showAfterSec: playlist.showAfterSec,
-        highlightTag: playlist.highlightTag,
-        coverImageUrl: null,
-        coverThumbUrl: null,
-        coverOriginalFileName: null,
-        weeklySchedules: playlist.weeklySchedules,
-        specialSchedules: playlist.specialSchedules,
-        targeting: playlist.targeting,
-        priority: playlist.priority,
-        scheduleMode: playlist.scheduleMode,
-        createdAt: playlist.createdAt,
-        updatedAt: DateTime.now().millisecondsSinceEpoch,
-      );
-
-      await _svc.update(updated);
-      await _load(force: true); // Reload list
-
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Cover-Bild gelöscht')));
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Löschen: $e')));
-      }
-    }
   }
 
+  Future<void> _editCover(Playlist playlist, {bool remove = false}) async {
+    final key = (playlist.avatarId, playlist.id);
+    if (!_busyCovers.add(key)) return;
+    setState(() {});
+    DialogRoute<void>? progress;
+    try {
+      if (remove) {
+        if (await _confirmCoverRemoval() != true || !mounted) return;
+        await _svc.removeCover(playlist);
+      } else {
+        final picked = await _pickCover();
+        if (picked == null || !mounted) return;
+        progress = DialogRoute<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => const PopScope(
+            canPop: false,
+            child: Center(child: CircularProgressIndicator()),
+          ),
+        );
+        unawaited(Navigator.of(context, rootNavigator: true).push(progress));
+        await _svc.replaceCover(playlist, picked.bytes, picked.name);
+      }
+      if (!mounted) return;
+      await _load(force: true);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            remove ? 'Cover-Bild gelöscht' : 'Cover-Bild hochgeladen',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            remove ? 'Fehler beim Löschen: $e' : 'Fehler beim Upload: $e',
+          ),
+        ),
+      );
+      await _load(force: true);
+    } finally {
+      if (progress != null && progress.isActive) {
+        progress.navigator?.removeRoute(progress);
+      }
+      _busyCovers.remove(key);
+      if (mounted) setState(() {});
+    }
+  }
 
   Widget _buildScheduleSummary(Playlist p) {
     return PlaylistScheduleSummary(playlist: p);
@@ -1027,7 +780,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: issues.map((e) {
                             final id = e['id'];
-                            final docId = e['docId'] ?? id;
+                            final docId = e['docId'] as String;
                             final List problems =
                                 (e['problems'] as List?) ?? [];
                             return Padding(
@@ -1061,17 +814,20 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                               ScaffoldMessenger.of(context);
                                           final nav = Navigator.of(ctx);
                                           try {
-                                            final avatarId = _getEffectiveAvatarId();
-                                            if (avatarId.isEmpty) return;
                                             final res = await _svc.repair(
                                               avatarId,
                                               docId,
                                             );
                                             if (!mounted) return;
+                                            final remaining =
+                                                res['problems'] as List?;
                                             messenger.showSnackBar(
                                               SnackBar(
                                                 content: Text(
-                                                  'Repariert: ${res['status']}',
+                                                  remaining != null &&
+                                                          remaining.isNotEmpty
+                                                      ? remaining.join('\n')
+                                                      : 'Repariert: ${res['status']}',
                                                 ),
                                               ),
                                             );
@@ -1163,8 +919,6 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                           );
                                           if (confirm == true) {
                                             try {
-                                              final avatarId = _getEffectiveAvatarId();
-                                              if (avatarId.isEmpty) return;
                                               await _svc.delete(
                                                 avatarId,
                                                 docId,
@@ -1420,10 +1174,17 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                                             SystemMouseCursors
                                                                 .click,
                                                         child: GestureDetector(
-                                                          onTap: () =>
-                                                              _uploadCoverImage(
-                                                                p,
-                                                              ),
+                                                          onTap:
+                                                              _busyCovers
+                                                                  .contains((
+                                                                    p.avatarId,
+                                                                    p.id,
+                                                                  ))
+                                                              ? null
+                                                              : () =>
+                                                                    _editCover(
+                                                                      p,
+                                                                    ),
                                                           child: Container(
                                                             width: 28,
                                                             height: 28,
@@ -1485,10 +1246,19 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                                               color:
                                                                   Colors.white,
                                                             ),
-                                                            onPressed: () =>
-                                                                _deleteCoverImage(
-                                                                  p,
-                                                                ),
+                                                            onPressed:
+                                                                _busyCovers
+                                                                    .contains((
+                                                                      p.avatarId,
+                                                                      p.id,
+                                                                    ))
+                                                                ? null
+                                                                : () =>
+                                                                      _editCover(
+                                                                        p,
+                                                                        remove:
+                                                                            true,
+                                                                      ),
                                                           ),
                                                         ),
                                                       ),

@@ -1,307 +1,182 @@
-import 'dart:typed_data';
-import 'package:firebase_storage/firebase_storage.dart';
+import 'owner_storage.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
 import 'package:image/image.dart' as img;
 import '../models/media_models.dart';
+import 'audio_cover_draft.dart';
+import 'media_service.dart';
 
-/// Service für Audio Cover Images Management
-/// - Upload mit Crop (9:16 oder 16:9)
-/// - Thumbnail Generation
-/// - Firebase Storage: audio/{audioId}/coverImages/cover_{index}.jpg
 class AudioCoverService {
-  final FirebaseStorage _storage = FirebaseStorage.instance;
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  Reference get _root => FirebaseStorage.instance.ref();
 
-  /// Upload Cover Image für Audio Asset
-  Future<AudioCoverImage> uploadCoverImage({
-    required String avatarId,
-    required String audioId,
-    required Uint8List imageBytes,
-    required int index, // 0-4
-    required double aspectRatio, // 9:16 oder 16:9
-  }) async {
-    if (index < 0 || index > 4) {
-      throw ArgumentError('Index must be between 0 and 4');
-    }
-
-    // 1. Thumbnail generieren (200x300 für 9:16 oder 300x200 für 16:9)
-    final thumbBytes = await _generateThumbnail(imageBytes, aspectRatio);
-
-    // 2. Storage Paths (neues Schema)
-    final oneBased = index + 1; // 1..5
-    final storagePath = 'avatars/$avatarId/audio/$audioId/coverImages/image$oneBased.jpg';
-    final thumbStoragePath = 'avatars/$avatarId/audio/$audioId/coverImages/thumbs/thumb$oneBased.jpg';
-
-    // 3. Upload Full Image (direkt aus Bytes)
-    final ref = _storage.ref().child(storagePath);
-    await ref.putData(
-      imageBytes,
-      SettableMetadata(
-        contentType: 'image/jpeg',
-        contentDisposition: 'attachment; filename="image$oneBased.jpg"',
-        customMetadata: {
-          'aspectRatio': aspectRatio.toString(),
-        },
-      ),
-    );
-    final url = await ref.getDownloadURL();
-
-    // 4. Upload Thumbnail (direkt aus Bytes)
-    final thumbRef = _storage.ref().child(thumbStoragePath);
-    await thumbRef.putData(
-      thumbBytes,
-      SettableMetadata(
-        contentType: 'image/jpeg',
-        contentDisposition: 'attachment; filename="thumb$oneBased.jpg"',
-        customMetadata: {
-          'aspectRatio': aspectRatio.toString(),
-        },
-      ),
-    );
-    final thumbUrl = await thumbRef.getDownloadURL();
-
-    // 5. Return AudioCoverImage Object
-    return AudioCoverImage(
-      url: url,
-      thumbUrl: thumbUrl,
-      aspectRatio: aspectRatio,
-      index: index,
-    );
+  /// Older originals used "timestamp_filename" or an audio/timestamp/
+  /// directory. A new "timestamp-autoId_filename" belongs only to that ID.
+  static String? legacyTimestamp(String? url) {
+    if (url == null) return null;
+    final parts = Uri.tryParse(
+      url,
+    )?.pathSegments.expand((part) => part.split('/')).toList();
+    if (parts == null) return null;
+    final index = parts.lastIndexOf('audio');
+    if (index < 0 || index + 1 >= parts.length) return null;
+    return RegExp(r'^(\d+)(?:_|$)').firstMatch(parts[index + 1])?.group(1);
   }
 
-  /// Thumbnail generieren (200x300 oder 300x200)
-  Future<Uint8List> _generateThumbnail(Uint8List imageBytes, double aspectRatio) async {
-    final image = img.decodeImage(imageBytes);
-    if (image == null) throw Exception('Invalid image data');
+  DocumentReference<Map<String, dynamic>> _document(
+    AvatarMedia media,
+    String avatarId,
+  ) => MediaService()
+      .collection(avatarId, AvatarMediaType.audio)
+      .doc(media.documentId);
 
-    final isPortrait = aspectRatio < 1.0; // 9:16
-    final targetWidth = isPortrait ? 200 : 300;
-    final targetHeight = isPortrait ? 300 : 200;
-
-    final thumbnail = img.copyResize(
-      image,
-      width: targetWidth,
-      height: targetHeight,
-      interpolation: img.Interpolation.linear,
-    );
-
-    return Uint8List.fromList(img.encodeJpg(thumbnail, quality: 85));
-  }
-
-  /// Delete Cover Image
-  Future<void> deleteCoverImage({
-    required String avatarId,
-    required String audioId,
-    required int index,
-    String? audioUrl, // optional für Timestamp-Pfad
+  Future<List<AudioCoverImage>> getCoverImages(
+    AvatarMedia media, {
+    String? avatarId,
+    bool readDocument = false,
   }) async {
-    final oneBased = index + 1;
-
-    // Versuche in drei Varianten zu löschen: Timestamp, audioId, Old-Path
-    // 1) Timestamp (aus URL extrahieren)
-    String? timestamp;
-    if (audioUrl != null) {
-      final m = RegExp(r'/audio/(\d+)').firstMatch(audioUrl);
-      if (m != null) timestamp = m.group(1);
-    }
-
-    Future<void> tryDelete(String path) async {
-      final ref = _storage.ref().child(path);
-      try {
-        await ref.delete();
-      } catch (_) {}
-    }
-
-    if (timestamp != null) {
-      await tryDelete('avatars/$avatarId/audio/$timestamp/coverImages/image$oneBased.jpg');
-      await tryDelete('avatars/$avatarId/audio/$timestamp/coverImages/thumbs/thumb$oneBased.jpg');
-    }
-
-    // 2) Neuer Pfad (audioId)
-    await tryDelete('avatars/$avatarId/audio/$audioId/coverImages/image$oneBased.jpg');
-    await tryDelete('avatars/$avatarId/audio/$audioId/coverImages/thumbs/thumb$oneBased.jpg');
-
-    // 3) Alter Pfad ohne avatarId
-    await tryDelete('audio/$audioId/coverImages/image$oneBased.jpg');
-    await tryDelete('audio/$audioId/coverImages/thumbs/thumb$oneBased.jpg');
-  }
-
-  /// Lädt Cover Images aus Firebase Storage
-  /// Sucht in mehreren möglichen Pfaden (neues Schema, altes Schema, timestamp-basiert)
-  Future<List<AudioCoverImage>> getCoverImages({
-    required String avatarId,
-    required String audioId,
-    String? audioUrl, // Optional: Audio-URL um Timestamp zu extrahieren
-  }) async {
-    final List<AudioCoverImage> coverImages = [];
-    
-    try {
-      debugPrint('🔍 getCoverImages from Storage: avatarId=$avatarId, audioId=$audioId');
-      if (audioUrl != null) debugPrint('🔍 audioUrl: $audioUrl');
-      
-      // Extrahiere Timestamp aus Audio-URL (falls vorhanden)
-      String? timestamp;
-      if (audioUrl != null) {
-        final match = RegExp(r'/audio/(\d+)').firstMatch(audioUrl);
-        if (match != null) {
-          timestamp = match.group(1);
-          debugPrint('🔍 Extracted timestamp from audioUrl: $timestamp');
-        }
+    final owner = avatarId ?? media.avatarId;
+    if (readDocument) {
+      final snapshot = await _document(
+        media,
+        owner,
+      ).get(const GetOptions(source: Source.server));
+      final data = snapshot.data();
+      if (data == null || data['url'] != media.url) {
+        throw const AudioCoverConflict();
       }
-      
-      // Prüfe alle 5 möglichen Slots (1-5)
-      for (int i = 1; i <= 5; i++) {
-        try {
-          String? imageUrl;
-          String? thumbUrl;
-          Reference? imageRef;
-          
-          // Versuch 1: Timestamp-basierter Pfad (aus audioUrl extrahiert)
-          if (timestamp != null) {
-            try {
-              final imagePath = 'avatars/$avatarId/audio/$timestamp/coverImages/image$i.jpg';
-              final thumbPath = 'avatars/$avatarId/audio/$timestamp/coverImages/thumbs/thumb$i.jpg';
-              
-              imageRef = _storage.ref().child(imagePath);
-              final thumbRef = _storage.ref().child(thumbPath);
-              
-              imageUrl = await imageRef.getDownloadURL();
-              thumbUrl = await thumbRef.getDownloadURL();
-              debugPrint('✅ Found at TIMESTAMP path: $imagePath');
-            } catch (e) {
-              debugPrint('⚠️ Not found at timestamp path ($timestamp)');
+      final stored = data['coverImages'];
+      if (stored != null && stored is! List) throw const AudioCoverConflict();
+      if (stored is List) return AudioCoverImage.readList(stored)!;
+    } else if (media.coverImages != null) {
+      return media.coverImages!;
+    }
+    if (media.url.isEmpty) return [];
+    final timestamp = legacyTimestamp(media.url);
+    final directories = {
+      if (timestamp != null) 'avatars/$owner/audio/$timestamp/coverImages',
+      'avatars/$owner/audio/${media.id}/coverImages',
+      if (media.documentId != media.id)
+        'avatars/$owner/audio/${media.documentId}/coverImages',
+      'audio/${media.id}/coverImages',
+    };
+    final images = await Future.wait(
+      List.generate(5, (index) async {
+        final number = index + 1;
+        for (final directory in directories) {
+          final image = _root.child('$directory/image$number.jpg');
+          String url;
+          try {
+            url = await image.getDownloadURL();
+          } on FirebaseException catch (error) {
+            if (error.code == 'object-not-found' ||
+                (directory.startsWith('audio/') &&
+                    error.code == 'unauthorized')) {
+              continue;
             }
+            rethrow;
           }
-          
-          // Versuch 2: Neuer Pfad mit audioId
-          if (imageUrl == null) {
-            try {
-              final imagePath = 'avatars/$avatarId/audio/$audioId/coverImages/image$i.jpg';
-              final thumbPath = 'avatars/$avatarId/audio/$audioId/coverImages/thumbs/thumb$i.jpg';
-              
-              imageRef = _storage.ref().child(imagePath);
-              final thumbRef = _storage.ref().child(thumbPath);
-              
-              imageUrl = await imageRef.getDownloadURL();
-              thumbUrl = await thumbRef.getDownloadURL();
-              debugPrint('✅ Found at AUDIO_ID path: $imagePath');
-            } catch (e) {
-              debugPrint('⚠️ Not found at audioId path');
-            }
+          final metadata = await image.getMetadata();
+          String preview;
+          try {
+            preview = await _root
+                .child('$directory/thumbs/thumb$number.jpg')
+                .getDownloadURL();
+          } on FirebaseException catch (error) {
+            if (error.code != 'object-not-found') rethrow;
+            preview = url;
           }
-          
-          // Versuch 3: Alter Pfad ohne avatarId
-          if (imageUrl == null) {
-            try {
-              final imagePath = 'audio/$audioId/coverImages/image$i.jpg';
-              final thumbPath = 'audio/$audioId/coverImages/thumbs/thumb$i.jpg';
-              
-              imageRef = _storage.ref().child(imagePath);
-              final thumbRef = _storage.ref().child(thumbPath);
-              
-              imageUrl = await imageRef.getDownloadURL();
-              thumbUrl = await thumbRef.getDownloadURL();
-              debugPrint('✅ Found at OLD path: $imagePath');
-            } catch (e) {
-              debugPrint('⚪ Not found at any path for slot $i');
-            }
-          }
-          
-          // Wenn gefunden, füge zur Liste hinzu
-          if (imageUrl != null && thumbUrl != null && imageRef != null) {
-            // Hole Metadata für Aspect Ratio (falls gespeichert)
-            final metadata = await imageRef.getMetadata();
-            double aspectRatio = 16 / 9; // Default
-            
-            if (metadata.customMetadata != null && metadata.customMetadata!.containsKey('aspectRatio')) {
-              aspectRatio = double.tryParse(metadata.customMetadata!['aspectRatio'] ?? '1.777') ?? 16 / 9;
-            }
-            
-            coverImages.add(AudioCoverImage(
-              url: imageUrl,
-              thumbUrl: thumbUrl,
-              aspectRatio: aspectRatio,
-              index: i - 1, // 0-based index
-            ));
-            
-            debugPrint('✅ Loaded cover image at slot $i (index ${i - 1})');
-          }
-        } catch (e) {
-          debugPrint('❌ Error loading slot $i: $e');
+          return AudioCoverImage(
+            index: index,
+            url: url,
+            thumbUrl: preview,
+            aspectRatio:
+                double.tryParse(
+                  metadata.customMetadata?['aspectRatio'] ?? '',
+                ) ??
+                16 / 9,
+          );
         }
-      }
-      
-      debugPrint('📸 Loaded ${coverImages.length} cover images from Storage');
-      return coverImages;
-    } catch (e) {
-      debugPrint('❌ Error loading cover images from Storage: $e');
-      return [];
-    }
-  }
-
-  /// Update Audio Media mit Cover Images Array
-  Future<void> updateAudioCoverImages({
-    required String avatarId,
-    required String audioId,
-    required List<AudioCoverImage> coverImages,
-  }) async {
-    try {
-      await _firestore
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('media')
-          .doc(audioId)
-          .set({
-        'coverImages': coverImages.map((e) => e.toMap()).toList(),
-      }, SetOptions(merge: true));
-    } catch (e) {
-      print('⚠️ Firestore update failed (permission or doc missing): $e');
-      // Ignoriere Firestore-Fehler, Storage ist die Source of Truth
-    }
-  }
-
-  /// Entferne Cover Image aus Array und lösche aus Storage
-  Future<void> removeCoverImage({
-    required String avatarId,
-    required String audioId,
-    required AvatarMedia audioMedia,
-    required int index,
-  }) async {
-    // 1. Delete from Storage
-    await deleteCoverImage(
-      avatarId: avatarId,
-      audioId: audioId,
-      index: index,
+        return null;
+      }),
     );
+    return images.whereType<AudioCoverImage>().toList();
+  }
 
-    // 2. Remove from Array und reindex
-    final updatedImages = <AudioCoverImage>[];
-    if (audioMedia.coverImages != null) {
-      for (var img in audioMedia.coverImages!) {
-        if (img.index != index) {
-          // Reindex: Wenn index > removed index, dann index--
-          final newIndex = img.index > index ? img.index - 1 : img.index;
-          updatedImages.add(AudioCoverImage(
-            url: img.url,
-            thumbUrl: img.thumbUrl,
-            aspectRatio: img.aspectRatio,
-            index: newIndex,
-          ));
+  Future<List<AudioCoverImage>> save(AvatarMedia media, AudioCoverDraft draft) {
+    final doc = _document(media, media.avatarId);
+    return draft.save(
+      upload: (index, change) async {
+        final revision = change.revision ??= doc.parent.doc().id;
+        final prefix = _root.child(
+          'avatars/${media.avatarId}/audio/${doc.id}/coverImages/revisions/$revision',
+        );
+        final full = prefix.child('image${index + 1}.jpg');
+        final thumb = prefix.child('thumb${index + 1}.jpg');
+        if (!change.imageTransferred || !change.thumbTransferred) {
+          final decoded = img.decodeImage(change.bytes);
+          if (decoded == null) {
+            throw const FormatException('Ungültiges Coverbild');
+          }
+          final metadata = SettableMetadata(
+            contentType: 'image/jpeg',
+            customMetadata: {
+              'aspectRatio': change.aspectRatio.toString(),
+              'mediaDocumentId': doc.id,
+              'revision': revision,
+            },
+          );
+          if (!change.imageTransferred) {
+            await full.putOwnerData(
+              img.encodeJpg(decoded, quality: 95),
+              metadata,
+            );
+            change.imageTransferred = true;
+          }
+          if (!change.thumbTransferred) {
+            final resized = img.copyResize(
+              decoded,
+              width: change.aspectRatio >= 1 ? 300 : null,
+              height: change.aspectRatio < 1 ? 300 : null,
+              interpolation: img.Interpolation.linear,
+            );
+            await thumb.putOwnerData(
+              img.encodeJpg(resized, quality: 85),
+              metadata,
+            );
+            change.thumbTransferred = true;
+          }
         }
-      }
-    }
-
-    // 3. Update Firestore
-    await updateAudioCoverImages(
-      avatarId: avatarId,
-      audioId: audioId,
-      coverImages: updatedImages,
+        return AudioCoverImage(
+          index: index,
+          aspectRatio: change.aspectRatio,
+          url: await full.getDownloadURL(),
+          thumbUrl: await thumb.getDownloadURL(),
+        );
+      },
+      commit: (edits) async {
+        final outcome = await doc.firestore
+            .runTransaction<
+              ({List<AudioCoverImage>? images, AudioCoverConflict? conflict})
+            >((transaction) async {
+              final current = (await transaction.get(doc)).data();
+              if (current == null || current['url'] != media.url) {
+                return (images: null, conflict: const AudioCoverConflict());
+              }
+              // FlutterFire Web wraps errors thrown inside a transaction. Return a
+              // read-only conflict result so the dialog can name the affected slot.
+              try {
+                final rows = draft.merge(current['coverImages'], edits);
+                if (!identical(current['coverImages'], rows)) {
+                  transaction.update(doc, {'coverImages': rows});
+                }
+                return (images: AudioCoverImage.readList(rows), conflict: null);
+              } on AudioCoverConflict catch (error) {
+                return (images: null, conflict: error);
+              }
+            });
+        if (outcome.conflict case final conflict?) throw conflict;
+        return outcome.images!;
+      },
     );
-  }
-
-  void debugPrint(String message) {
-    // ignore: avoid_print
-    print(message);
   }
 }
-

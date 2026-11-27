@@ -1,3 +1,7 @@
+import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
+
+import 'media_money.dart';
+
 enum AvatarMediaType { image, video, audio, document }
 
 enum MediaPriceSource { free, individual, global, unset }
@@ -10,10 +14,10 @@ typedef ResolvedMediaPrice = ({
 
 /// Audio Cover Image (max 5 pro Audio Asset)
 class AudioCoverImage {
-  final String url;          // Full-size Cover URL
-  final String thumbUrl;     // Thumbnail URL
-  final double aspectRatio;  // 9:16 oder 16:9
-  final int index;           // Position (0-4)
+  final String url; // Full-size Cover URL
+  final String thumbUrl; // Thumbnail URL
+  final double aspectRatio; // 9:16 oder 16:9
+  final int index; // Position (0-4)
 
   const AudioCoverImage({
     required this.url,
@@ -31,6 +35,15 @@ class AudioCoverImage {
     );
   }
 
+  static List<AudioCoverImage>? readList(List<dynamic>? raw) {
+    if (raw == null) return null;
+    return raw
+        .whereType<Map>()
+        .map((e) => AudioCoverImage.fromMap(Map<String, dynamic>.from(e)))
+        .toList()
+      ..sort((a, b) => a.index.compareTo(b.index));
+  }
+
   Map<String, dynamic> toMap() {
     return {
       'url': url,
@@ -43,11 +56,21 @@ class AudioCoverImage {
 
 class AvatarMedia {
   final String id;
+
+  /// Snapshot key for legacy rows whose stored ID differs from their path.
+  final String? firestoreDocumentId;
+  String get documentId => firestoreDocumentId ?? id;
+  (String, AvatarMediaType, String) get identity =>
+      (avatarId, type, documentId);
+
   final String avatarId;
   final AvatarMediaType type;
   final String url;
   final String? thumbUrl;
   final int createdAt;
+
+  /// Immutable server time of this incarnation. Historical rows have no stamp.
+  final Timestamp? mediaCreatedAt;
   final int? durationMs;
   final double?
   aspectRatio; // width / height (z.B. 9/16 für Portrait, 16/9 für Landscape)
@@ -56,6 +79,12 @@ class AvatarMedia {
   final bool? isFree; // true = kostenlos, false = kostenpflichtig
   final double? _individualPrice;
   final String? _individualCurrency;
+  final int? creditPriceEurCents;
+  int? get priceInCredits => mediaPriceCredits(
+    isFreeMedia ? 0 : price!,
+    currency,
+    creditPriceEurCents,
+  );
   final ResolvedMediaPrice? resolvedPrice;
   double? get price => resolvedPrice?.source == MediaPriceSource.unset
       ? null
@@ -64,15 +93,18 @@ class AvatarMedia {
   final bool useGlobalPrice;
   final double? platformFeePercent; // Platform-Provision (0-100), Default: 20%
   final bool? voiceClone; // true = Voice Clone Audio für ElevenLabs
-  final List<AudioCoverImage>? coverImages; // Audio Cover Images (max 5), nur für Audio
+  final List<AudioCoverImage>?
+  coverImages; // Audio Cover Images (max 5), nur für Audio
 
   const AvatarMedia({
     required this.id,
     required this.avatarId,
+    this.firestoreDocumentId,
     required this.type,
     required this.url,
     this.thumbUrl,
     required this.createdAt,
+    this.mediaCreatedAt,
     this.durationMs,
     this.aspectRatio,
     this.tags,
@@ -82,17 +114,52 @@ class AvatarMedia {
     this.useGlobalPrice = false,
     String? currency,
     this.resolvedPrice,
+    this.creditPriceEurCents,
     this.platformFeePercent,
     this.voiceClone,
     this.coverImages,
   }) : _individualPrice = price,
        _individualCurrency = currency;
 
+  AvatarMedia withCovers(List<AudioCoverImage> covers) => AvatarMedia(
+    id: id,
+    firestoreDocumentId: firestoreDocumentId,
+    avatarId: avatarId,
+    type: type,
+    url: url,
+    thumbUrl: thumbUrl,
+    createdAt: createdAt,
+    mediaCreatedAt: mediaCreatedAt,
+    durationMs: durationMs,
+    aspectRatio: aspectRatio,
+    tags: tags,
+    originalFileName: originalFileName,
+    isFree: isFree,
+    price: _individualPrice,
+    useGlobalPrice: useGlobalPrice,
+    currency: _individualCurrency,
+    resolvedPrice: resolvedPrice,
+    creditPriceEurCents: creditPriceEurCents,
+    platformFeePercent: platformFeePercent,
+    voiceClone: voiceClone,
+    coverImages: covers,
+  );
+
+  String get fileName {
+    final name = originalFileName;
+    if (name != null && name.isNotEmpty) return name;
+    final path = Uri.tryParse(url)?.pathSegments.lastOrNull;
+    return path == null || path.isEmpty ? id : path.split('/').last;
+  }
+
   bool get isPortrait => aspectRatio != null && aspectRatio! < 1.0;
   bool get isLandscape => aspectRatio != null && aspectRatio! > 1.0;
 
-  bool isSameItem(AvatarMedia other) =>
-      avatarId == other.avatarId && type == other.type && id == other.id;
+  bool isSameItem(AvatarMedia other) => identity == other.identity;
+
+  Object get priceSourceVersion => mediaCreatedAt ?? (id, createdAt, url);
+  bool isSamePriceSource(AvatarMedia other) =>
+      isSameItem(other) && priceSourceVersion == other.priceSourceVersion;
 
   ResolvedMediaPrice resolvePrice(Map? standard) => _resolvePrice(
     isFree,
@@ -141,7 +208,11 @@ class AvatarMedia {
   // Ist Media kostenlos? (isFree=true ODER price=0 ODER price=null)
   bool get isFreeMedia => isFree == true || price == null || price == 0.0;
 
-  factory AvatarMedia.fromMap(Map<String, dynamic> map, {Map? globalPricing}) {
+  factory AvatarMedia.fromMap(
+    Map<String, dynamic> map, {
+    Map? globalPricing,
+    String? documentId,
+  }) {
     int toMillis(dynamic v) {
       if (v == null) return 0;
       if (v is num) return v.toInt();
@@ -213,25 +284,28 @@ class AvatarMedia {
               useGlobalPrice,
               globalPricing[mediaType.name] as Map?,
             ),
-      id: (map['id'] as String?) ?? '',
+      id: (map['id'] as String?) ?? documentId ?? '',
+      firestoreDocumentId: documentId,
       avatarId: (map['avatarId'] as String?) ?? '',
       type: mediaType,
       url: (map['url'] as String?) ?? '',
       thumbUrl: map['thumbUrl'] as String?,
       createdAt: toMillis(map['createdAt']),
+      mediaCreatedAt: map['mediaCreatedAt'] as Timestamp?,
       durationMs: toMillisNullable(map['durationMs']),
       aspectRatio: (map['aspectRatio'] as num?)?.toDouble(),
       tags: (map['tags'] as List<dynamic>?)?.cast<String>(),
       originalFileName: map['originalFileName'] as String?,
       isFree: isFree,
       price: price,
+      creditPriceEurCents: readCreditPriceEurCents(map['creditPriceEurCents']),
       useGlobalPrice: useGlobalPrice,
       currency: currency,
       platformFeePercent: (map['platformFeePercent'] as num?)?.toDouble(),
       voiceClone: map['voiceClone'] as bool?,
-      coverImages: (map['coverImages'] as List<dynamic>?)
-          ?.map((e) => AudioCoverImage.fromMap(e as Map<String, dynamic>))
-          .toList(),
+      coverImages: AudioCoverImage.readList(
+        map['coverImages'] as List<dynamic>?,
+      ),
     );
   }
 
@@ -259,17 +333,20 @@ class AvatarMedia {
       'url': url,
       'thumbUrl': thumbUrl,
       'createdAt': createdAt,
+      if (mediaCreatedAt != null) 'mediaCreatedAt': mediaCreatedAt,
       'durationMs': durationMs,
       if (aspectRatio != null) 'aspectRatio': aspectRatio,
       if (tags != null) 'tags': tags,
       if (originalFileName != null) 'originalFileName': originalFileName,
       if (isFree != null) 'isFree': isFree,
       if (_individualPrice != null) 'price': _individualPrice,
+      if (creditPriceEurCents != null)
+        'creditPriceEurCents': creditPriceEurCents,
       if (useGlobalPrice) 'useGlobalPrice': true,
       if (_individualCurrency != null) 'currency': _individualCurrency,
       if (platformFeePercent != null) 'platformFeePercent': platformFeePercent,
       if (voiceClone != null) 'voiceClone': voiceClone,
-      if (coverImages != null && coverImages!.isNotEmpty)
+      if (coverImages != null)
         'coverImages': coverImages!.map((e) => e.toMap()).toList(),
     };
   }

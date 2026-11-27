@@ -9,14 +9,14 @@ app.use((req, res, next) => {
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') {
-    return res.status(204).send('');
+    res.status(204).end();
+    return;
   }
   next();
 });
 
 // MINIMAL TEST - nur Echo
 app.post('/', async (req, res) => {
-  console.log('Request received:', req.body);
   console.log('Memory usage:', process.memoryUsage());
   
   res.status(200).json({

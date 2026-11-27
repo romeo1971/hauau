@@ -1,12 +1,9 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
-import 'package:cloud_functions/cloud_functions.dart';
-import 'package:http/http.dart' as http;
-import 'package:path/path.dart' as p;
 import 'package:flutter/foundation.dart';
 import '../models/moment.dart';
-import '../models/media_models.dart';
 
 /// Moments Service - Speichert gekaufte/angenommene Timeline Items als Originaldateien
 class MomentsService {
@@ -22,322 +19,81 @@ class MomentsService {
     return _fs.collection('users').doc(userId).collection('moments');
   }
 
-  /// Speichert Timeline Item als Moment (kopiert Originaldatei)
-  Future<Moment> saveMoment({
-    required AvatarMedia media,
-    required double price,
-    required String paymentMethod, // 'free', 'credits', 'stripe'
-    String? stripePaymentIntentId,
-  }) async {
-    debugPrint('🔵 [MomentsService] START saveMoment: mediaId=${media.id}, price=$price, method=$paymentMethod');
-    
-    final uid = _auth.currentUser?.uid;
-    if (uid == null) {
-      debugPrint('🔴 [MomentsService] User nicht authentifiziert');
-      throw Exception('User not authenticated');
+  /// Verbraucht vor dem Öffnen einen Abruf und liefert das Restkontingent.
+  Future<int> reserveDownload(Moment moment) async {
+    if (_auth.currentUser?.uid != moment.userId) {
+      throw StateError('Account changed');
     }
-    debugPrint('🔵 [MomentsService] User ID: $uid');
-
-    // 1-3. Versuche Kopie ins Nutzer-Moments-Storage, fallback auf Original-URL
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
-    String storedUrl;
-    try {
-      debugPrint('🔵 [MomentsService] Download File von: ${media.url}');
-      // 1. Download Original File
-      final fileBytes = await _downloadFile(media.url);
-      debugPrint('✅ [MomentsService] File geladen: ${fileBytes.length} bytes');
-
-      // 2. Determine File Extension
-      final ext = _getExtensionFromUrl(media.url) ?? _getExtensionFromType(media.type);
-      debugPrint('🔵 [MomentsService] Extension: $ext');
-
-      // 3. Upload to Moments Storage
-      final storagePath = 'users/$uid/moments/${media.avatarId}/$timestamp$ext';
-      debugPrint('🔵 [MomentsService] Upload zu: $storagePath');
-      final ref = _storage.ref().child(storagePath);
-
-      await ref.putData(
-        fileBytes,
-        SettableMetadata(
-          contentType: _getContentType(media.type),
-          contentDisposition: 'attachment; filename="${media.originalFileName ?? 'moment$ext'}"',
-        ),
-      );
-
-      storedUrl = await ref.getDownloadURL();
-      debugPrint('✅ [MomentsService] Upload erfolgreich: $storedUrl');
-    } catch (e, stackTrace) {
-      // Versuche serverseitige Kopie per Cloud Function (robust, kein CORS)
-      debugPrint('⚠️ [MomentsService] Client copy failed, try server copy: $e');
-      debugPrint('⚠️ [MomentsService] StackTrace: $stackTrace');
-      try {
-        final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
-        final fn = fns.httpsCallable('copyMediaToMoments');
-        final res = await fn.call({
-          'mediaUrl': media.url,
-          'avatarId': media.avatarId,
-          'fileName': media.originalFileName,
+    final result = await FirebaseFunctions.instance
+        .httpsCallable('recordMomentDownload')
+        .call({
+          'userId': moment.userId,
+          'collection': moment.fromPurchaseReceipt
+              ? 'purchased_media'
+              : 'moments',
+          'id': moment.id,
+          'avatarId': moment.avatarId,
+          'mediaType': moment.type,
+          'mediaId': moment.mediaId,
         });
-        final data = Map<String, dynamic>.from(res.data as Map);
-        final url = data['downloadUrl'] as String?;
-        if (url != null && url.isNotEmpty) {
-          storedUrl = url;
-          debugPrint('✅ [MomentsService] Server copy success');
-        } else {
-          storedUrl = media.url; // letzter Fallback
-        }
-      } catch (e) {
-        debugPrint('⚠️ [MomentsService] Server copy failed: $e');
-        storedUrl = media.url; // letzter Fallback
+    if (_auth.currentUser?.uid != moment.userId) {
+      throw StateError('Account changed');
+    }
+    return (result.data['remaining'] as num).toInt();
+  }
+
+  MomentArchive openArchive(String uid, {String? avatarId}) =>
+      MomentArchive(_fs, uid, avatarId);
+
+
+  static bool needsRecovery(Map<String, dynamic> row) =>
+      ((row['storedUrl'] ?? '') == '' && (row['originalUrl'] ?? '') == '') ||
+      (row['copyPending'] == true && row['paymentMethod'] != 'stripe');
+
+  Future<Moment> resolveMoment(String uid, Map<String, dynamic> row) async {
+    if (_auth.currentUser?.uid == uid && needsRecovery(row)) {
+      final receipt = row['_purchaseReceipt'] == true;
+      final url = await _recoverUrl(
+        row['avatarId'],
+        row['type'],
+        row['mediaId'],
+        row['documentId'],
+        receiptId: receipt ? row['id'] : row['receiptId'],
+        momentId: receipt ? null : row['id'],
+      );
+      if (url != null && _auth.currentUser?.uid == uid) {
+        return Moment.fromMap({...row, 'storedUrl': url});
       }
     }
+    return Moment.fromMap(row);
+  }
 
-    // 4. Optional: Copy Thumbnail
-    String? storedThumbUrl;
-    if (media.thumbUrl != null && media.thumbUrl!.isNotEmpty) {
-      try {
-        final thumbBytes = await _downloadFile(media.thumbUrl!);
-        final thumbPath = 'users/$uid/moments/${media.avatarId}/${timestamp}_thumb.jpg';
-        final thumbRef = _storage.ref().child(thumbPath);
-        await thumbRef.putData(
-          thumbBytes,
-          SettableMetadata(contentType: 'image/jpeg'),
-        );
-        storedThumbUrl = await thumbRef.getDownloadURL();
-      } catch (e) {
-        // Thumbnail optional - Fehler ignorieren
-        debugPrint('⚠️ Thumbnail copy failed: $e');
-      }
-    }
-
-    // 5. Create Moment
-    final momentId = _momentsCol(uid).doc().id;
-    debugPrint('🔵 [MomentsService] Create Moment: mediaId=${media.id}');
-    final moment = Moment(
-      id: momentId,
-      userId: uid,
-      avatarId: media.avatarId,
-      type: _typeToString(media.type),
-      mediaId: media.id,
-      originalUrl: media.url,
-      storedUrl: storedUrl,
-      thumbUrl: storedThumbUrl,
-      originalFileName: media.originalFileName,
-      acquiredAt: timestamp,
-      price: price,
-      currency: media.currency ?? '€',
-      paymentMethod: paymentMethod,
-      tags: media.tags,
-      downloadCount: 0,
-      maxDownloads: 5,
-    );
-
-    // 6. Save to Firestore
-    debugPrint('🔵 [MomentsService] Save Moment to Firestore...');
+  Future<String?> _recoverUrl(
+    dynamic avatarId,
+    dynamic type,
+    dynamic mediaId,
+    dynamic documentId, {
+    dynamic receiptId,
+    dynamic momentId,
+  }) async {
     try {
-      final momentMap = moment.toMap();
-      debugPrint('🔵 [MomentsService] Moment Map: $momentMap');
-      await _momentsCol(uid).doc(momentId).set(momentMap);
-      debugPrint('🔵 [MomentsService] Moment saved to Firestore');
-    } catch (e, stack) {
-      debugPrint('❌ [MomentsService] FIRESTORE WRITE FAILED: $e');
-      debugPrint('❌ [MomentsService] Stack: $stack');
-      rethrow;
-    }
-
-    // 7. Moment ist fertig gespeichert
-    if (price > 0.0) {
-      debugPrint('✅ [MomentsService] Gekaufter Moment angelegt (Transaktion wird separat erstellt)');
-    }
-
-    // Zusätzlich: Transaktions-Dokument für UI (users/{uid}/transactions) – IMMER anlegen
-    try {
-      final transactionsCol = _fs.collection('users').doc(uid).collection('transactions');
-      final txRef = transactionsCol.doc();
-      final rawCurrency = (media.currency ?? 'eur').toLowerCase();
-      final currencyCode = (rawCurrency.contains('usd') || rawCurrency.contains('\$') || rawCurrency.contains('\u000024'))
-          ? 'usd'
-          : 'eur';
-      await txRef.set({
-        'userId': uid,
-        'type': 'media_purchase',
-        'amount': (price * 100).round(), // 0 bei kostenlos
-        'currency': currencyCode,
-        'status': 'completed',
-        'createdAt': FieldValue.serverTimestamp(),
-        'mediaId': media.id,
-        'mediaType': _typeToString(media.type),
-        'mediaUrl': media.url,
-        'mediaName': media.originalFileName ?? 'Media',
-        'avatarId': media.avatarId,
-        if (stripePaymentIntentId != null) 'stripeSessionId': stripePaymentIntentId,
-      });
-      debugPrint('✅ [MomentsService] UI-Transaction gespeichert: ${txRef.id}');
-
-      // Versuche direkt Rechnung/PDF zu erzeugen, damit die UI einen Download-Link hat
-      try {
-        final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
-        final ensure = fns.httpsCallable('ensureInvoiceFiles');
-        final res = await ensure.call({ 'transactionId': txRef.id });
-        final data = Map<String, dynamic>.from(res.data as Map? ?? {});
-        final pdf = data['invoicePdfUrl'] as String?;
-        final nr = data['invoiceNumber'] as String?;
-        if ((pdf != null && pdf.isNotEmpty) || (nr != null && nr.isNotEmpty)) {
-          await txRef.set({
-            if (pdf != null && pdf.isNotEmpty) 'invoicePdfUrl': pdf,
-            if (nr != null && nr.isNotEmpty) 'invoiceNumber': nr,
-          }, SetOptions(merge: true));
-          debugPrint('✅ [MomentsService] Rechnung gespeichert (nr=${nr ?? '-'}).');
-        }
-      } catch (e) {
-        debugPrint('⚠️ [MomentsService] ensureInvoiceFiles fehlgeschlagen: $e');
-      }
-    } catch (e) {
-      debugPrint('⚠️ Transaction create failed: $e');
-    }
-
-    debugPrint('✅ Moment saved: $momentId ($storedUrl)');
-    // UI benachrichtigen
-    try { refreshTicker.value = refreshTicker.value + 1; } catch (_) {}
-    return moment;
-  }
-
-  /// Inkrementiert den Download-Zähler für einen Moment (max bis `maxDownloads`).
-  /// Gibt die verbleibenden Downloads zurück.
-  Future<int> incrementDownloadCount(String momentId) async {
-    final uid = _auth.currentUser?.uid;
-    if (uid == null) return 0;
-    final docRef = _momentsCol(uid).doc(momentId);
-    return await _fs.runTransaction<int>((tx) async {
-      final snap = await tx.get(docRef);
-      if (!snap.exists) return 0;
-      final data = snap.data() as Map<String, dynamic>;
-      final current = (data['downloadCount'] as num?)?.toInt() ?? 0;
-      final max = (data['maxDownloads'] as num?)?.toInt() ?? 5;
-      if (current >= max) {
-        return 0;
-      }
-      final next = current + 1;
-      tx.update(docRef, {'downloadCount': next});
-      return (max - next);
-    });
-  }
-
-
-  /// Download File from URL
-  Future<Uint8List> _downloadFile(String url) async {
-    final response = await http.get(Uri.parse(url)).timeout(
-      const Duration(seconds: 30),
-    );
-    if (response.statusCode != 200) {
-      throw Exception('Failed to download file: ${response.statusCode}');
-    }
-    return response.bodyBytes;
-  }
-
-  /// Get File Extension from URL
-  String? _getExtensionFromUrl(String url) {
-    try {
-      final uri = Uri.parse(url);
-      final path = uri.path;
-      final ext = p.extension(path);
-      if (ext.isNotEmpty) return ext;
-    } catch (_) {}
-    return null;
-  }
-
-  /// Get File Extension from Media Type
-  String _getExtensionFromType(AvatarMediaType type) {
-    switch (type) {
-      case AvatarMediaType.image:
-        return '.jpg';
-      case AvatarMediaType.video:
-        return '.mp4';
-      case AvatarMediaType.audio:
-        return '.mp3';
-      case AvatarMediaType.document:
-        return '.pdf';
+      final result = await FirebaseFunctions.instance
+          .httpsCallable('purchaseMediaWithCredits')
+          .call({
+            'avatarId': avatarId,
+            'mediaType': type,
+            'mediaId': mediaId,
+            'documentId': documentId,
+            'deliveryOnly': true,
+            if (receiptId is String) 'receiptId': receiptId,
+            if (momentId is String) 'momentId': momentId,
+          });
+      final url = result.data['downloadUrl'];
+      return url is String && url.isNotEmpty ? url : null;
+    } on FirebaseFunctionsException {
+      return null;
     }
   }
-
-  /// Get Content Type from Media Type
-  String _getContentType(AvatarMediaType type) {
-    switch (type) {
-      case AvatarMediaType.image:
-        return 'image/jpeg';
-      case AvatarMediaType.video:
-        return 'video/mp4';
-      case AvatarMediaType.audio:
-        return 'audio/mpeg';
-      case AvatarMediaType.document:
-        return 'application/pdf';
-    }
-  }
-
-  /// Convert Media Type to String
-  String _typeToString(AvatarMediaType type) {
-    switch (type) {
-      case AvatarMediaType.image:
-        return 'image';
-      case AvatarMediaType.video:
-        return 'video';
-      case AvatarMediaType.audio:
-        return 'audio';
-      case AvatarMediaType.document:
-        return 'document';
-    }
-  }
-
-  /// Liste alle Moments für User
-  Future<List<Moment>> listMoments({String? avatarId}) async {
-    final uid = _auth.currentUser?.uid;
-    if (uid == null) return [];
-
-    Query<Map<String, dynamic>> query = _momentsCol(uid);
-    
-    if (avatarId != null) {
-      query = query.where('avatarId', isEqualTo: avatarId);
-    }
-
-    final snapshot = await query
-        .orderBy('acquiredAt', descending: true)
-        .limit(500)
-        .get();
-
-    List<Moment> items = snapshot.docs.map((d) => Moment.fromMap(d.data())).toList();
-    // Fallback: Falls (noch) keine Moments vorhanden, versuche aus purchased_media
-    if (items.isEmpty) {
-      try {
-        Query<Map<String, dynamic>> p = _fs.collection('users').doc(uid).collection('purchased_media');
-        if (avatarId != null) p = p.where('avatarId', isEqualTo: avatarId);
-        final ps = await p.orderBy('purchasedAt', descending: true).limit(500).get();
-        if (ps.docs.isNotEmpty) {
-          items = ps.docs.map((d) {
-            final m = d.data();
-            final type = (m['type'] as String?) ?? 'image';
-            return Moment(
-              id: d.id,
-              userId: uid,
-              avatarId: (m['avatarId'] as String?) ?? '',
-              type: type,
-              mediaId: (m['mediaId'] as String?),
-              originalUrl: (m['mediaUrl'] as String?) ?? '',
-              storedUrl: (m['mediaUrl'] as String?) ?? '',
-              thumbUrl: null,
-              originalFileName: (m['mediaName'] as String?) ?? 'Media',
-              acquiredAt: ((m['purchasedAt'] as Timestamp?)?.millisecondsSinceEpoch) ?? DateTime.now().millisecondsSinceEpoch,
-              price: (m['price'] as num?)?.toDouble(),
-              currency: (m['currency'] as String?) ?? '€',
-              tags: const [],
-            );
-          }).toList();
-        }
-      } catch (_) {}
-    }
-    debugPrint('🔵 [MomentsService] listMoments: ${items.length} items');
-    return items;
-  }
-
 
   /// Lösche Moment
   Future<void> deleteMoment(String momentId) async {
@@ -353,7 +109,7 @@ class MomentsService {
     // Lösche Storage File
     try {
       final ref = _storage.refFromURL(moment.storedUrl);
-      await ref.delete();
+      if (ref.fullPath.startsWith('users/$uid/moments/')) await ref.delete();
     } catch (e) {
       debugPrint('⚠️ Storage delete failed: $e');
     }
@@ -362,7 +118,9 @@ class MomentsService {
     if (moment.thumbUrl != null) {
       try {
         final thumbRef = _storage.refFromURL(moment.thumbUrl!);
-        await thumbRef.delete();
+        if (thumbRef.fullPath.startsWith('users/$uid/moments/')) {
+          await thumbRef.delete();
+        }
       } catch (e) {
         debugPrint('⚠️ Thumbnail delete failed: $e');
       }
@@ -372,7 +130,9 @@ class MomentsService {
     await _momentsCol(uid).doc(momentId).delete();
     debugPrint('✅ Moment deleted: $momentId');
     // UI benachrichtigen
-    try { refreshTicker.value = refreshTicker.value + 1; } catch (_) {}
+    try {
+      refreshTicker.value = refreshTicker.value + 1;
+    } catch (_) {}
   }
 
   void debugPrint(String message) {
@@ -381,3 +141,228 @@ class MomentsService {
   }
 }
 
+/// Firestore sorts timestamps and epoch numbers as different types. Advance the
+/// newest unfinished cursor first so both representations share a chronological page.
+class MomentArchive {
+  final String uid;
+  final bool Function() _authorized;
+  final _sources = <_MomentSource>[];
+  final _saved = <String, Map<String, dynamic>>{};
+  final _receipts = <String, Map<String, dynamic>>{};
+  List<Map<String, dynamic>> rows = [];
+  bool get hasMore => _sources.any((source) => !source.done);
+  MomentArchive(
+    FirebaseFirestore db,
+    this.uid,
+    String? avatarId, {
+    bool Function()? authorized,
+  }) : _authorized =
+           authorized ?? (() => FirebaseAuth.instance.currentUser?.uid == uid) {
+    final user = db.collection('users').doc(uid);
+    for (final receipt in [false, true]) {
+      final field = receipt ? 'purchasedAt' : 'acquiredAt';
+      Query<Map<String, dynamic>> base = user.collection(
+        receipt ? 'purchased_media' : 'moments',
+      );
+      if (avatarId != null) base = base.where('avatarId', isEqualTo: avatarId);
+      for (final timestamps in [false, true]) {
+        final minimum = timestamps ? Timestamp(0, 0) : 0;
+        final maximum = timestamps
+            ? Timestamp(253402300799, 999999999)
+            : 8640000000000000;
+        final query = base
+            .where(field, isGreaterThanOrEqualTo: minimum)
+            .where(field, isLessThanOrEqualTo: maximum)
+            .orderBy(field, descending: true);
+        _sources.add(_MomentSource(query, field, receipt));
+      }
+    }
+  }
+
+  Future<void>? _reading;
+
+  /// An explicit search may touch at most two cursor batches. Each batch is
+  /// bounded by the four source/type ranges. The next action reuses the cursors.
+  Future<void> scanPage({
+    required bool Function() current,
+    required bool Function() needsMore,
+    required void Function() onBatch,
+  }) async {
+    for (
+      var batch = 0;
+      batch < 2 && hasMore && current() && needsMore();
+      batch++
+    ) {
+      await advance();
+      if (!current()) return;
+      onBatch();
+    }
+  }
+
+  Future<void> advance() => _reading ??= _readNext().whenComplete(() {
+    _reading = null;
+  });
+
+  Future<void> _readNext() async {
+    final active = _sources.where((s) => !s.done).toList();
+    if (active.isEmpty || !_authorized()) return;
+    final boundary = active
+        .map((s) => s.boundary)
+        .reduce((a, b) => a > b ? a : b);
+    final next = active.where((s) => s.boundary == boundary).toList();
+    const size = 16;
+    final snapshots = await Future.wait(
+      next.map((s) {
+        final query = s.last == null
+            ? s.query
+            : s.query.startAfterDocument(s.last!);
+        return query.limit(size).get();
+      }),
+    );
+    if (!_authorized()) return;
+    for (var i = 0; i < next.length; i++) {
+      final docs = snapshots[i].docs;
+      final source = next[i];
+      source.done = docs.length < size;
+      if (docs.isEmpty) continue;
+      source.last = docs.last;
+      final time = docs.last.data()[source.field];
+      source.boundary = time is Timestamp
+          ? time.millisecondsSinceEpoch
+          : (time as num).toInt();
+      final target = source.receipt ? _receipts : _saved;
+      for (final doc in docs) {
+        target[doc.id] = doc.data();
+      }
+    }
+    final pending = _sources.where((s) => !s.done);
+    final cutoff = pending.isEmpty
+        ? null
+        : pending.map((s) => s.boundary).reduce((a, b) => a > b ? a : b);
+    rows = mergeMomentLibrary(uid, _saved, _receipts)
+        .where((row) => cutoff == null || (row['acquiredAt'] as int) > cutoff)
+        .toList();
+  }
+}
+
+class _MomentSource {
+  final Query<Map<String, dynamic>> query;
+  final String field;
+  final bool receipt;
+  QueryDocumentSnapshot<Map<String, dynamic>>? last;
+  bool done = false;
+  int boundary = 8640000000000001;
+  _MomentSource(this.query, this.field, this.receipt);
+}
+
+/// Joins old purchase-only entries to the buyer's actual saved Moments.
+/// Library actions always use the Firestore Moment ID where one exists.
+List<Map<String, dynamic>> mergeMomentLibrary(
+  String uid,
+  Map<String, Map<String, dynamic>> saved,
+  Map<String, Map<String, dynamic>> receipts,
+) {
+  int millis(dynamic value) => value is Timestamp
+      ? value.millisecondsSinceEpoch
+      : value is num
+      ? value.toInt()
+      : 0;
+  final rows = [
+    for (final entry in saved.entries)
+      {
+        ...entry.value,
+        'userId': uid,
+        '_purchaseReceipt': false,
+        'id': entry.key,
+        'acquiredAt': millis(entry.value['acquiredAt']),
+      },
+  ];
+  final candidates =
+      <(Object?, Object?, Object?), List<Map<String, dynamic>>>{};
+  for (final row in rows) {
+    (candidates[(row['avatarId'], row['type'], row['mediaId'])] ??= []).add(
+      row,
+    );
+  }
+  for (final entry in receipts.entries) {
+    final receipt = entry.value;
+    final linked = receipt['momentId'];
+    // All modern purchases create the linked Moment atomically. Its absence
+    // means the buyer deleted it or it is outside this library page.
+    if (linked is String && receipt['delivery'] is Map) continue;
+    final mediaId = receipt['mediaId'] ?? entry.key;
+    final original = receipt['mediaUrl'] ?? receipt['originalUrl'];
+    final type = receipt['type'] ?? 'image';
+    final possible = [
+      ...?candidates[(receipt['avatarId'], type, mediaId)],
+      ...?candidates[(receipt['avatarId'], type, null)],
+    ];
+    final matched = possible.where((row) {
+      if (row['documentId'] != null &&
+          receipt['documentId'] != null &&
+          row['documentId'] != receipt['documentId']) {
+        return false;
+      }
+      final sourceCreated = row['sourceCreatedAt'];
+      final purchaseDate = receipt['purchasedAt'];
+      if (sourceCreated is Timestamp && purchaseDate != null) {
+        if (purchaseDate is Timestamp &&
+            purchaseDate.compareTo(sourceCreated) < 0) {
+          return false;
+        }
+        if (purchaseDate is num &&
+            purchaseDate < sourceCreated.millisecondsSinceEpoch) {
+          return false;
+        }
+      }
+      if (row['receiptId'] != null && row['receiptId'] != entry.key) {
+        return false;
+      }
+      if (row['mediaId'] != null && row['mediaId'] != mediaId) return false;
+      if (original is String &&
+          original.isNotEmpty &&
+          row['originalUrl'] is String &&
+          row['originalUrl'] != '') {
+        return row['originalUrl'] == original;
+      }
+      return row['id'] == linked || row['mediaId'] == mediaId;
+    }).toList();
+    if (matched.length == 1) {
+      if (receipt['storedUrl'] is String &&
+          receipt['storedUrl'] != '' &&
+          (matched.single['storedUrl'] == '' ||
+              matched.single['storedUrl'] == matched.single['originalUrl'])) {
+        matched.single['storedUrl'] = receipt['storedUrl'];
+      }
+      continue;
+    }
+    rows.add({
+      '_purchaseReceipt': true,
+      'downloadCount': receipt['downloadCount'],
+      'maxDownloads': receipt['maxDownloads'],
+      'id': entry.key,
+      'userId': uid,
+      'avatarId': receipt['avatarId'],
+      'type': type,
+      'documentId': receipt['documentId'],
+      'mediaId': mediaId,
+      'originalUrl': original ?? '',
+      'storedUrl': receipt['storedUrl'] ?? original ?? '',
+      'thumbUrl': receipt['thumbUrl'],
+      'originalFileName': receipt['mediaName'] ?? 'Media',
+      'acquiredAt': millis(receipt['purchasedAt']),
+      'price': receipt['price'],
+      'currency': receipt['currency'],
+      'paymentMethod': receipt['paymentMethod'],
+    });
+  }
+  rows.sort((a, b) {
+    final time = (b['acquiredAt'] as int).compareTo(a['acquiredAt'] as int);
+    if (time != 0) return time;
+    if (a['_purchaseReceipt'] != b['_purchaseReceipt']) {
+      return a['_purchaseReceipt'] == true ? 1 : -1;
+    }
+    return (a['id'] as String).compareTo(b['id'] as String);
+  });
+  return rows;
+}

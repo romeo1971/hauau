@@ -1,3 +1,4 @@
+import '../../services/chat_capabilities.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:video_player/video_player.dart';
@@ -249,12 +250,12 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
                                 : ColorFiltered(
                                     colorFilter: const ColorFilter.matrix(
                                       <double>[
-                                            0.2126, 0.7152, 0.0722, 0,
-                                            0, // Rot
-                                            0.2126, 0.7152, 0.0722, 0,
-                                            0, // Grün
-                                            0.2126, 0.7152, 0.0722, 0,
-                                            0, // Blau
+                                        0.2126, 0.7152, 0.0722, 0,
+                                        0, // Rot
+                                        0.2126, 0.7152, 0.0722, 0,
+                                        0, // Grün
+                                        0.2126, 0.7152, 0.0722, 0,
+                                        0, // Blau
                                         0, 0, 0, 1, 0, // Alpha
                                       ],
                                     ),
@@ -326,7 +327,10 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
                   SizedBox(
                     width: double.infinity,
                     child: ElevatedButton(
-                      onPressed: (hasVideo && !widget.heroVideoTooLong)
+                      onPressed:
+                          (hasVideo &&
+                              !widget.heroVideoTooLong &&
+                              !widget.isGenerating)
                           ? widget.onGenerate
                           : null,
                       style: ElevatedButton.styleFrom(
@@ -356,7 +360,7 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
                   ),
                   const SizedBox(height: 10),
                   // Lipsync Toggle unter Generieren
-                  if (widget.dynamicsEnabled)
+                  if (liveVoiceChat && widget.dynamicsEnabled)
                     Row(
                       children: [
                         Container(
@@ -456,11 +460,8 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
       if (hasVideo && !widget.heroVideoTooLong) ...[
         const SizedBox(height: 8),
         const Text(
-          '1x kostenlos, danach 5 Credits pro Dynamics‑Generierung',
-          style: TextStyle(
-            color: Colors.white70,
-            fontSize: 11,
-          ),
+          '1x kostenlos, danach 50 Credits pro Dynamics‑Generierung',
+          style: TextStyle(color: Colors.white70, fontSize: 11),
         ),
       ],
 

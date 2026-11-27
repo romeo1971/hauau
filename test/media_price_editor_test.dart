@@ -1,0 +1,363 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:sunriza26/models/media_models.dart';
+import 'package:sunriza26/services/localization_service.dart';
+import 'package:sunriza26/widgets/media_price_editor.dart';
+import 'package:sunriza26/widgets/custom_price_field.dart';
+
+const standard = {'enabled': true, 'price': 4.0, 'currency': 'EUR'};
+const own = {'price': 2.0, 'currency': 'USD'};
+
+// Short, stable labels keep the interaction tests independent of platform assets.
+class _TestLabels extends LocalizationService {
+  @override
+  String t(String key, {Map<String, String>? params}) => key.split('.').last;
+}
+
+// The badge opens the production dialog. Audio mounts the same inline editor.
+class Fixture {
+  Fixture(this.type, this.data, {this.global = standard});
+
+  final AvatarMediaType type;
+  final Map<String, dynamic> data;
+  final Map<String, dynamic> global;
+  final writes = <Map<String, dynamic>>[];
+  final draft = MediaPriceDraft();
+  Future<bool> Function()? result;
+
+  Future<void> mount(WidgetTester tester, {LocalizationService? labels}) async {
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: labels ?? _TestLabels(),
+        child: MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, refreshGallery) {
+                AvatarMedia current() =>
+                    AvatarMedia.fromMap({'type': type.name, ...data});
+                Future<bool> save(Map<String, dynamic> changes) async {
+                  writes.add(changes);
+                  if (result != null && !await result!()) return false;
+                  refreshGallery(() => data.addAll(changes));
+                  return true;
+                }
+
+                if (type == AvatarMediaType.audio) {
+                  return Center(
+                    child: SizedBox(
+                      width: 328,
+                      child: MediaPriceEditor(
+                        media: current(),
+                        standard: global,
+                        draft: draft,
+                        onSave: save,
+                      ),
+                    ),
+                  );
+                }
+                return Center(
+                  child: MediaPriceBadge(
+                    price: current().resolvePrice(global),
+                    onPressed: () {
+                      showDialog<void>(
+                        context: context,
+                        builder: (context) => StatefulBuilder(
+                          builder: (context, refreshDialog) => MediaPriceDialog(
+                            media: current(),
+                            standard: global,
+                            draft: draft,
+                            preview: const ColoredBox(color: Colors.blueGrey),
+                            onSave: (changes) async {
+                              final ok = await save(changes);
+                              if (ok) refreshDialog(() {});
+                              return ok;
+                            },
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    if (type != AvatarMediaType.audio) {
+      await tester.tap(find.byType(MediaPriceBadge));
+      await tester.pumpAndSettle();
+    }
+  }
+}
+
+Future<void> edit(WidgetTester tester) async {
+  await tester.tap(find.byIcon(Icons.edit_outlined));
+  await tester.pumpAndSettle();
+}
+
+Future<void> tap(WidgetTester tester, Finder finder) async {
+  await tester.ensureVisible(finder);
+  await tester.tap(finder);
+  await tester.pumpAndSettle();
+}
+
+Finder get cashPriceField => find.descendant(
+  of: find.byType(CustomPriceField),
+  matching: find.byType(TextField),
+);
+
+String field(WidgetTester tester) =>
+    tester.widget<TextField>(cashPriceField).controller!.text;
+
+Finder get switchPrice => find.descendant(
+  of: find.byType(InkWell),
+  matching: find.byIcon(Icons.swap_horiz),
+);
+
+void main() {
+  testWidgets(
+    'owner sets, reopens and removes the credit price of a Yen offer',
+    (tester) async {
+      final fixture = Fixture(AvatarMediaType.audio, {
+        'price': 3.0,
+        'currency': '¥',
+      });
+      await fixture.mount(tester);
+      await edit(tester);
+      final alternate = find.descendant(
+        of: find.byType(TextFormField),
+        matching: find.byType(TextField),
+      );
+      final confirm = find.byTooltip('saveTooltip');
+      await tester.enterText(alternate, '0');
+      await tester.pump();
+      expect(
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.check))
+            .onPressed,
+        isNull,
+      );
+      await tester.enterText(alternate, '4');
+      await tester.pump();
+      await tap(tester, confirm);
+      expect(fixture.data['creditPriceEurCents'], 4);
+      expect(fixture.data['price'], 3);
+      await edit(tester);
+      expect(tester.widget<TextField>(alternate).controller!.text, '4');
+      await tester.enterText(alternate, '');
+      await tester.pump();
+      await tap(tester, confirm);
+      expect(fixture.data['creditPriceEurCents'], isNull);
+      expect(fixture.data['price'], 3);
+    },
+  );
+
+  for (final type in AvatarMediaType.values) {
+    testWidgets(
+      '${type.name} rejects overflow and saves all zero forms as an editable zero',
+      (tester) async {
+        final fixture = Fixture(type, {...own});
+        await fixture.mount(tester);
+        await edit(tester);
+        final confirm = find.widgetWithIcon(IconButton, Icons.check);
+        final input = cashPriceField;
+        await tester.enterText(input, '90071992547410');
+        await tester.pump();
+        expect(tester.widget<IconButton>(confirm).onPressed, isNull);
+        expect(find.text('enterAmount'), findsOneWidget);
+        await tap(tester, confirm);
+        expect(fixture.writes, isEmpty);
+        await tap(tester, switchPrice);
+        expect(field(tester), '4,00');
+        expect(tester.widget<IconButton>(confirm).onPressed, isNotNull);
+        expect(find.text('enterAmount'), findsNothing);
+        await tap(tester, switchPrice);
+        expect(tester.widget<IconButton>(confirm).onPressed, isNull);
+        await tap(tester, find.byTooltip('cancel'));
+        expect(fixture.writes, isEmpty);
+        expect(fixture.data, own);
+
+        for (final zero in ['', ',', '.', '0', '0,00']) {
+          await edit(tester);
+          expect(field(tester), fixture.writes.isEmpty ? '2,00' : '0,00');
+          await tester.enterText(input, zero);
+          await tester.pump();
+          expect(find.text('enterAmount'), findsNothing);
+          expect(tester.widget<IconButton>(confirm).onPressed, isNotNull);
+          await tap(tester, confirm);
+          expect(fixture.writes.last, {
+            'useGlobalPrice': false,
+            'price': 0.0,
+            'currency': r'$',
+          });
+          expect(find.text('free'), findsOneWidget);
+          expect(find.text('paid'), findsNothing);
+        }
+        await edit(tester);
+        expect(field(tester), '0,00');
+        await tap(tester, find.byTooltip('cancel'));
+        expect(fixture.writes, hasLength(5));
+      },
+    );
+
+    testWidgets(
+      '${type.name} compares both sources, cancels and saves the selected source',
+      (tester) async {
+        final fixture = Fixture(type, {...own, 'useGlobalPrice': true});
+        await fixture.mount(tester);
+        await edit(tester);
+        expect(field(tester), '4,00');
+        expect(find.text('switch'), findsOneWidget);
+        expect(find.text('discard'), findsOneWidget);
+        expect(find.text('save'), findsOneWidget);
+        await tap(tester, switchPrice);
+        expect(field(tester), '2,00');
+        await tester.enterText(cashPriceField, '3.259');
+        expect(field(tester), '3,25');
+        await tap(tester, find.byTooltip('cancel'));
+        expect(fixture.writes, isEmpty);
+        await edit(tester);
+        await tap(tester, switchPrice);
+        expect(field(tester), '2,00');
+        await tester.enterText(cashPriceField, '3,25');
+        await tap(tester, find.byTooltip('saveTooltip'));
+        expect(fixture.writes.single, {
+          'price': 3.25,
+          'currency': r'$',
+          'useGlobalPrice': false,
+        });
+        await edit(tester);
+        await tap(tester, switchPrice);
+        expect(field(tester), '4,00');
+        await tap(tester, find.byTooltip('saveTooltip'));
+        expect(fixture.writes.last, {'useGlobalPrice': true});
+        expect(fixture.data['price'], 3.25);
+        expect(fixture.data['currency'], r'$');
+        await tap(tester, find.text('paid'));
+        expect(fixture.writes.last, {'isFree': true});
+        await tap(
+          tester,
+          find.descendant(
+            of: find.byType(MediaPriceEditor),
+            matching: find.text('free'),
+          ),
+        );
+        expect(fixture.writes.last, {'isFree': false});
+        expect(fixture.data['useGlobalPrice'], true);
+      },
+    );
+  }
+
+  testWidgets(
+    'first document price on a narrow screen with disabled global price',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 420);
+      addTearDown(tester.view.reset);
+      final fixture = Fixture(
+        AvatarMediaType.document,
+        {},
+        global: {...standard, 'enabled': false},
+      );
+      await fixture.mount(tester);
+      await edit(tester);
+      expect(field(tester), isEmpty);
+      expect(find.byIcon(Icons.swap_horiz), findsNothing);
+      expect(find.textContaining('enableHint'), findsOneWidget);
+      expect(find.text('enterAmount'), findsNothing);
+      await tester.enterText(cashPriceField, '0');
+      await tester.pump();
+      expect(find.text('enterAmount'), findsNothing);
+      await tap(tester, find.byTooltip('saveTooltip'));
+      expect(fixture.writes.single, {
+        'price': 0.0,
+        'currency': '€',
+        'useGlobalPrice': false,
+      });
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'changing only the currency turns the displayed global price into an individual price',
+    (tester) async {
+      final fixture = Fixture(AvatarMediaType.video, {});
+      await fixture.mount(tester);
+      await edit(tester);
+      await tap(tester, find.byType(DropdownButton<String>));
+      await tap(tester, find.text(r'$').last);
+      expect(field(tester), '4,00');
+      await tap(tester, find.byTooltip('saveTooltip'));
+      expect(fixture.writes.single, {
+        'useGlobalPrice': false,
+        'price': 4.0,
+        'currency': r'$',
+      });
+    },
+  );
+
+  testWidgets('a zero global price can be selected with no individual amount', (
+    tester,
+  ) async {
+    final fixture = Fixture(
+      AvatarMediaType.audio,
+      {},
+      global: {...standard, 'price': 0.0},
+    );
+    await fixture.mount(tester);
+    await edit(tester);
+    await tap(tester, switchPrice);
+    expect(field(tester), isEmpty);
+    expect(find.text('enterAmount'), findsNothing);
+    await tap(tester, switchPrice);
+    await tap(tester, find.byTooltip('saveTooltip'));
+    expect(fixture.writes.single, {'useGlobalPrice': true});
+    expect(find.text('free'), findsOneWidget);
+    expect(find.byIcon(Icons.edit_outlined), findsOneWidget);
+  });
+
+  testWidgets(
+    'editing an inherited amount creates an override and failed writes can retry',
+    (tester) async {
+      final fixture = Fixture(AvatarMediaType.image, {});
+      await fixture.mount(tester);
+      await edit(tester);
+      await tester.enterText(cashPriceField, '1,20');
+      final completion = Completer<bool>();
+      fixture.result = () => completion.future;
+      final confirm = find.byTooltip('saveTooltip');
+      await tester.tap(confirm);
+      await tester.tap(confirm);
+      await tester.pump();
+      expect(fixture.writes, hasLength(1));
+      expect(tester.widget<TextField>(cashPriceField).readOnly, isTrue);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.widgetWithIcon(IconButton, Icons.close).first,
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(find.byType(MediaPriceDialog), findsOneWidget);
+      completion.complete(false);
+      await tester.pumpAndSettle();
+      expect(field(tester), '1,20');
+      fixture.result = null;
+      await tap(tester, confirm);
+      expect(fixture.writes, hasLength(2));
+      expect(fixture.writes.last, {
+        'price': 1.2,
+        'currency': '€',
+        'useGlobalPrice': false,
+      });
+    },
+  );
+}

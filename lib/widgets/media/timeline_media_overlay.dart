@@ -1,3 +1,6 @@
+import '../../models/media_money.dart';
+import '../prepared_answers.dart';
+import '../../services/prepared_content.dart';
 import 'package:flutter/material.dart';
 import 'dart:async';
 import 'dart:math';
@@ -7,20 +10,39 @@ import '../../models/media_models.dart';
 import '../../theme/app_theme.dart';
 import 'blur_pixelation_filter.dart';
 import '../../services/audio_cover_service.dart';
+import '../../services/media_purchase_service.dart';
+
+class MediaOfferPreviewButton extends StatelessWidget {
+  const MediaOfferPreviewButton({super.key, required this.media, required this.occurrence});
+  final AvatarMedia media;
+  final Map<String, dynamic> occurrence;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: 'Vorschau öffnen',
+    icon: Icon(media.type == AvatarMediaType.audio || media.type == AvatarMediaType.video
+        ? Icons.play_circle_outline : Icons.visibility_outlined),
+    onPressed: () => showDialog<void>(context: context, builder: (_) => TimelineMediaOverlay(
+      media: media, occurrence: occurrence, isPurchased: false,
+    )),
+  );
+}
 
 /// Fullsize Overlay für Timeline Media Items
 /// Zeigt das Medium in voller Größe mit Kauf-/Annahme-Optionen
 class TimelineMediaOverlay extends StatefulWidget {
   final AvatarMedia media;
   final bool isPurchased; // true = bereits gekauft
-  final VoidCallback onPurchase; // Callback für Kauf/Annahme
+  final VoidCallback? onPurchase;
+  final Map<String, dynamic>? occurrence;
   final String? avatarId; // für lazy Cover-Load bei Audio
 
   const TimelineMediaOverlay({
     super.key,
     required this.media,
     required this.isPurchased,
-    required this.onPurchase,
+    this.onPurchase,
+    this.occurrence,
     this.avatarId,
   });
 
@@ -42,20 +64,36 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   int _coverIndex = 0;
   bool _hasCompleted = false;
   bool _audioBusy = false;
+  String? _previewUrl;
+  bool _previewLoading = false;
+  bool _previewFailed = false;
+  String get _playUrl => _previewUrl ?? widget.media.url;
+
+  Future<void> _loadOfferPreview() async {
+    final occurrence = widget.occurrence;
+    if (occurrence == null || _previewLoading) return;
+    setState(() { _previewLoading = true; _previewFailed = false; });
+    try {
+      final url = await MediaPurchaseService().preview(widget.media, occurrence);
+      if (mounted) setState(() => _previewUrl = url);
+    } catch (_) {
+      if (mounted) setState(() => _previewFailed = true);
+    } finally {
+      if (mounted) setState(() => _previewLoading = false);
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    if (widget.media.url.isEmpty && (widget.media.price ?? 0) > 0 &&
+        widget.media.type != AvatarMediaType.document) _loadOfferPreview();
     // Lazy Cover Load für Audio, falls nötig
     if (widget.media.type == AvatarMediaType.audio) {
       final existing = widget.media.coverImages;
-      if ((existing == null || existing.isEmpty) && widget.avatarId != null) {
+      if (existing == null && widget.avatarId != null && widget.media.url.isNotEmpty) {
         AudioCoverService()
-            .getCoverImages(
-              avatarId: widget.avatarId!,
-              audioId: widget.media.id,
-              audioUrl: widget.media.url,
-            )
+            .getCoverImages(widget.media, avatarId: widget.avatarId)
             .then((list) {
           if (!mounted) return;
           setState(() => _covers = list);
@@ -129,6 +167,11 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
               child: _buildMediaContent(),
             ),
             
+            FanQuestions(
+              key: ValueKey(widget.media.identity),
+              avatarId: widget.media.avatarId,
+              scope: preparedMediaScope(widget.media),
+            ),
             // Footer mit Preis und Buttons
             _buildFooter(),
           ],
@@ -182,6 +225,18 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   }
 
   Widget _buildMediaContent() {
+    if (_playUrl.isEmpty) {
+      if (widget.media.type == AvatarMediaType.document) return _buildDocumentContent();
+      if (_previewLoading) return const Center(child: CircularProgressIndicator());
+      final cover = widget.media.coverImages?.firstOrNull;
+      final thumb = widget.media.thumbUrl ?? cover?.thumbUrl ?? cover?.url;
+      if (_previewFailed) return Center(child: TextButton.icon(onPressed: _loadOfferPreview,
+        icon: const Icon(Icons.replay), label: const Text('Vorschau erneut laden')));
+      if (thumb != null && thumb.isNotEmpty) {
+        return Center(child: Image.network(thumb, fit: BoxFit.contain, errorBuilder: (_, __, ___) => _buildErrorWidget()));
+      }
+      return const Center(child: Icon(Icons.lock_outline, color: Colors.white70));
+    }
     Widget content;
 
     switch (widget.media.type) {
@@ -205,8 +260,8 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     final isPreview = !widget.isPurchased && !isFree;
 
     if (isPreview) {
-      if (widget.media.type == AvatarMediaType.image ||
-          widget.media.type == AvatarMediaType.document) {
+      if (_previewUrl == null && (widget.media.type == AvatarMediaType.image ||
+          widget.media.type == AvatarMediaType.document)) {
         // Bilder/Dokumente stark blurren, kein Schloss
         content = BlurPixelationFilter(
           isBlurred: true,
@@ -230,7 +285,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   Widget _buildImageContent() {
     return Center(
       child: Image.network(
-        widget.media.url,
+        _playUrl,
         fit: BoxFit.contain,
         errorBuilder: (context, error, stack) => _buildErrorWidget(),
         loadingBuilder: (context, child, progress) {
@@ -248,20 +303,10 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     );
   }
 
-  Widget _buildVideoContent() {
-    return Column(
-      children: [
-        Expanded(
-          child: _VideoPlayerWidget(
-            url: widget.media.url,
-            preview: (!widget.isPurchased && (widget.media.price ?? 0.0) > 0.0),
-          ),
-        ),
-        const SizedBox(height: 8),
-        _buildControlsRow(isVideo: true),
-      ],
-    );
-  }
+  Widget _buildVideoContent() => _VideoPlayerWidget(
+    url: _playUrl, clipped: _previewUrl != null,
+    preview: !widget.isPurchased && (widget.media.price ?? 0) > 0,
+  );
 
   Widget _buildAudioContent() {
     // Audio-Ansicht: große Cover-Slideshow + kompakte Waveform + Controls
@@ -368,8 +413,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                                 var player = _audioPlayer;
                                 if (player == null) {
                                   await _ensureAudio();
-                                  player = _audioPlayer;
-                                  if (player == null) return;
+                                  return; // _ensureAudio starts playback on the first tap.
                                 }
 
                                 // Liegen wir am Preview‑Limit? → immer harter Replay
@@ -391,7 +435,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                                     _position = Duration.zero;
                                   });
                                   // Frisch starten ohne release/Neuinstanz
-                                  await player.play(UrlSource(widget.media.url));
+                                  await player.play(UrlSource(_playUrl));
                                   return;
                                 }
 
@@ -454,7 +498,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                                   try {
                                     await player.seek(Duration.zero).timeout(const Duration(seconds: 5));
                                   } catch (_) {}
-                                  await player.play(UrlSource(widget.media.url));
+                                  await player.play(UrlSource(_playUrl));
                                 } finally {
                                   _audioBusy = false;
                                 }
@@ -562,28 +606,6 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     );
   }
 
-  Widget _buildControlsRow({required bool isVideo}) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        IconButton(
-          icon: const Icon(Icons.replay, color: Colors.white),
-          onPressed: () => Navigator.of(context).pop(), // simple close+resume
-        ),
-        const SizedBox(width: 8),
-        IconButton(
-          icon: const Icon(Icons.pause, color: Colors.white),
-          onPressed: () {},
-        ),
-        const SizedBox(width: 8),
-        IconButton(
-          icon: const Icon(Icons.play_arrow, color: Colors.white),
-          onPressed: () {},
-        ),
-      ],
-    );
-  }
-
   String _formatTime(Duration d) {
     final m = d.inMinutes.toString().padLeft(2, '0');
     final s = (d.inSeconds % 60).toString().padLeft(2, '0');
@@ -598,12 +620,12 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     p.onDurationChanged.listen((d) {
       if (!mounted) return;
       setState(() => _duration = d);
-      // Preview-Cap berechnen: 15% der Länge, min 5s, max 45s
+      // The server already clipped a paid visitor sample to the exact length.
       final isPreview = !widget.isPurchased && (widget.media.price ?? 0.0) > 0.0;
       if (isPreview && d.inMilliseconds > 0) {
         final secs = d.inSeconds;
         final cap = (secs * 0.15).clamp(5, 25);
-        _audioPreviewCap = Duration(seconds: cap.toInt());
+        _audioPreviewCap = _previewUrl != null ? d : Duration(seconds: cap.toInt());
       } else {
         _audioPreviewCap = null;
       }
@@ -628,7 +650,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       // Natürliches Ende → ebenfalls loopen
       _loopAudioToStart();
     });
-    await p.play(UrlSource(widget.media.url));
+    await p.play(UrlSource(_playUrl));
   }
 
   void _loopAudioToStart() {
@@ -700,40 +722,21 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   }
 
   Widget _buildDocumentContent() {
-    // Document Preview (Thumbnail oder Icon)
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          // Thumbnail (falls vorhanden)
-          if (widget.media.thumbUrl != null && widget.media.thumbUrl!.isNotEmpty)
-            ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: Image.network(
-                widget.media.thumbUrl!,
-                width: 300,
-                height: 400,
-                fit: BoxFit.cover,
-                errorBuilder: (context, error, stack) => _buildDocumentIcon(),
-              ),
-            )
-          else
-            _buildDocumentIcon(),
-          
-          const SizedBox(height: 24),
-          
-          // Document Info
-          Text(
-            widget.media.originalFileName ?? 'Document',
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 18,
-              fontWeight: FontWeight.w600,
-            ),
-            textAlign: TextAlign.center,
-          ),
-        ],
-      ),
+    final thumb = widget.media.thumbUrl;
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Flexible(
+          child: thumb != null && thumb.isNotEmpty
+              ? Image.network(thumb, fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => _buildDocumentIcon())
+              : _buildDocumentIcon(),
+        ),
+        const SizedBox(height: 12),
+        Text(widget.media.originalFileName ?? 'Dokument',
+          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+          maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center),
+      ],
     );
   }
 
@@ -830,7 +833,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
               children: [
                 // Cash-Preis
                 Text(
-                  '${price.toStringAsFixed(2)} €',
+                  '${price.toStringAsFixed(2)} ${mediaCurrencySymbol(widget.media.currency)}',
                   style: TextStyle(
                     color: Colors.white.withValues(alpha: 0.7),
                     fontSize: 14,
@@ -857,7 +860,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                     ),
                     const SizedBox(width: 4),
                     Text(
-                      '${(price / 0.1).round()}',
+                      widget.media.priceInCredits?.toString() ?? '—',
                       style: TextStyle(
                         color: Colors.white.withValues(alpha: 0.7),
                         fontSize: 14,
@@ -883,7 +886,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
               const Spacer(),
               
               // Annehmen mit GMBC Gradient Text
-              if (!widget.isPurchased)
+              if (!widget.isPurchased && widget.onPurchase != null)
                 ElevatedButton(
                   onPressed: widget.onPurchase,
                   style: ElevatedButton.styleFrom(
@@ -939,8 +942,9 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
 class _VideoPlayerWidget extends StatefulWidget {
   final String url;
   final bool preview; // true = auf Vorschaudauer begrenzen
+  final bool clipped;
 
-  const _VideoPlayerWidget({required this.url, this.preview = false});
+  const _VideoPlayerWidget({required this.url, this.preview = false, this.clipped = false});
 
   @override
   State<_VideoPlayerWidget> createState() => _VideoPlayerWidgetState();
@@ -949,6 +953,7 @@ class _VideoPlayerWidget extends StatefulWidget {
 class _VideoPlayerWidgetState extends State<_VideoPlayerWidget> {
   late VideoPlayerController _controller;
   bool _isInitialized = false;
+  bool _failed = false;
   Duration? _previewCap;
 
   @override
@@ -958,8 +963,10 @@ class _VideoPlayerWidgetState extends State<_VideoPlayerWidget> {
       ..initialize().then((_) {
         if (mounted) {
           setState(() => _isInitialized = true);
-          _controller.play();
-          if (widget.preview) {
+          if (widget.clipped) _controller.setLooping(true);
+          // Browsers may require a fresh play gesture after the preview was generated.
+          _controller.play().catchError((_) {});
+          if (widget.preview && !widget.clipped) {
             final d = _controller.value.duration;
             if (d.inMilliseconds > 0) {
               final secs = d.inSeconds;
@@ -969,7 +976,7 @@ class _VideoPlayerWidgetState extends State<_VideoPlayerWidget> {
             }
           }
         }
-      });
+      }).catchError((_) { if (mounted) setState(() => _failed = true); });
   }
 
   @override
@@ -1000,18 +1007,25 @@ class _VideoPlayerWidgetState extends State<_VideoPlayerWidget> {
 
   @override
   Widget build(BuildContext context) {
+    if (_failed) return const Center(child: Text('Video konnte nicht geladen werden'));
     if (!_isInitialized) {
       return const Center(
         child: CircularProgressIndicator(color: AppColors.lightBlue),
       );
     }
 
-    return Center(
-      child: AspectRatio(
+    return Column(children: [
+      Expanded(child: Center(child: AspectRatio(
         aspectRatio: _controller.value.aspectRatio,
         child: VideoPlayer(_controller),
-      ),
-    );
+      ))),
+      Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+        IconButton(tooltip: 'Von Anfang an', icon: const Icon(Icons.replay),
+          onPressed: () async { await _controller.seekTo(Duration.zero); if (mounted) await _controller.play(); }),
+        IconButton(tooltip: 'Pause', icon: const Icon(Icons.pause), onPressed: _controller.pause),
+        IconButton(tooltip: 'Abspielen', icon: const Icon(Icons.play_arrow), onPressed: _controller.play),
+      ]),
+    ]);
   }
 }
 

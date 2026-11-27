@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
 import '../screens/explore_screen.dart';
+import '../services/public_avatar_service.dart';
 
 /// Öffentlicher Einstiegspunkt für Avatar-URLs wie:
 /// https://www.hauau.de/#/avatar/<slug>
@@ -28,13 +29,7 @@ class PublicAvatarEntryScreen extends StatelessWidget {
       }
 
       // 2) Fallback: direkt im Avatar-Dokument (falls slug dort gespeichert ist)
-      final snap = await FirebaseFirestore.instance
-          .collection('avatars')
-          .where('slug', isEqualTo: slug)
-          .limit(1)
-          .get();
-      if (snap.docs.isEmpty) return null;
-      return snap.docs.first.id;
+      return await PublicAvatarService.resolveSlug(slug);
     } catch (_) {
       return null;
     }
@@ -66,14 +61,9 @@ class PublicAvatarEntryScreen extends StatelessWidget {
 
           final avatarId = snapshot.data!;
           // Explore-View für GENAU diesen Avatar, ohne Scrollen
-          return ExploreScreen(
-            initialAvatarId: avatarId,
-            publicEntry: true,
-          );
+          return ExploreScreen(initialAvatarId: avatarId, publicEntry: true);
         },
       ),
     );
   }
 }
-
-

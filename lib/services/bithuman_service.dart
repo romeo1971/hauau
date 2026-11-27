@@ -1,7 +1,25 @@
 import 'package:cloud_functions/cloud_functions.dart';
 
+class LiveAvatarGeneration {
+  final String status;
+  final String? agentId;
+
+  const LiveAvatarGeneration(this.status, this.agentId);
+
+  factory LiveAvatarGeneration.fromResponse(
+    dynamic data, {
+    String? fallbackId,
+  }) {
+    final id = data['agentId'] as String? ?? fallbackId;
+    return LiveAvatarGeneration(data['status'] as String? ?? 'submitted', id);
+  }
+
+  bool get terminal =>
+      status == 'ready' || status == 'failed' || status == 'refunded';
+}
+
 class BitHumanService {
-  static Future<String> createAgent({
+  static Future<LiveAvatarGeneration> createAgent({
     required String avatarId,
     required String requestId,
     required String imageUrl,
@@ -18,10 +36,15 @@ class BitHumanService {
           'imageUrl': imageUrl,
           'audioUrl': audioUrl,
         });
-    return result.data['agentId'] as String;
+    return LiveAvatarGeneration.fromResponse(result.data);
   }
 
-  static Future<String> waitForAgent(String avatarId, String requestId) async {
+  static Future<LiveAvatarGeneration> waitForAgent(
+    String avatarId,
+    String requestId,
+    LiveAvatarGeneration generation,
+  ) async {
+    if (generation.terminal) return generation;
     final deadline = DateTime.now().add(const Duration(minutes: 5));
     final status = FirebaseFunctions.instance.httpsCallable(
       'getPaidLiveAvatarStatus',
@@ -31,10 +54,13 @@ class BitHumanService {
         'avatarId': avatarId,
         'requestId': requestId,
       });
-      final state = result.data['status'];
-      if (state == 'ready' || state == 'failed') return state as String;
+      generation = LiveAvatarGeneration.fromResponse(
+        result.data,
+        fallbackId: generation.agentId,
+      );
+      if (generation.terminal) return generation;
       await Future.delayed(const Duration(seconds: 5));
     }
-    return 'pending';
+    return generation;
   }
 }

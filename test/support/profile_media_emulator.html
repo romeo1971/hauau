@@ -10,6 +10,8 @@
     window.__FIREBASE_DEFAULTS__ = {emulatorHosts: {
       auth: '127.0.0.1:19102', firestore: '127.0.0.1:18102', storage: '127.0.0.1:19192'
     }};
+    window.hauauDecodeProfileHeif = async (bytes, maxEdge) =>
+      (await import('./profile-heif.js')).decodeProfileHeif(bytes, maxEdge);
   </script>
 </head>
 <body><script src="flutter_bootstrap.js" async></script></body>

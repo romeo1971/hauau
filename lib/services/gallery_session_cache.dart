@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import '../models/media_models.dart';
@@ -7,7 +8,7 @@ import '../web/web_helpers.dart' as web;
 /// Last confirmed gallery data for this signed-in owner in this browser tab.
 class GallerySessionCache {
   GallerySessionCache(String project, String uid, this.avatarId, this.login)
-    : _prefix = 'gallery.rows.v1.${jsonEncode([project, uid, avatarId])}';
+    : _prefix = 'gallery.rows.v3.${jsonEncode([project, uid, avatarId])}';
 
   final String _prefix;
   final String avatarId;
@@ -55,8 +56,16 @@ class GallerySessionCache {
   }
 
   void saveSettings(Map<String, dynamic> fields) => _write('settings', {
-    for (final key in ['globalPricing', 'imageUrls', 'videoUrls'])
+    for (final key in [
+      'globalPricing',
+      'imageUrls',
+      'videoUrls',
+      'avatarImageUrl',
+    ])
       if (fields.containsKey(key)) key: fields[key],
+    if (fields['training'] is Map &&
+        fields['training']['heroVideoUrl'] is String)
+      'training': {'heroVideoUrl': fields['training']['heroVideoUrl']},
   });
 
   List<AvatarMedia>? media(AvatarMediaType type) {
@@ -64,7 +73,15 @@ class GallerySessionCache {
     if (rows is! List) return null;
     try {
       return rows.map((raw) {
-        final row = AvatarMedia.fromMap(raw as Map<String, dynamic>);
+        final data = raw as Map<String, dynamic>;
+        final stamp = data['mediaCreatedAt'] as List?;
+        if (stamp != null) {
+          data['mediaCreatedAt'] = Timestamp(stamp[0] as int, stamp[1] as int);
+        }
+        final row = AvatarMedia.fromMap(
+          data,
+          documentId: data['documentId'] as String?,
+        );
         if (row.avatarId != avatarId || row.type != type) {
           throw const FormatException();
         }
@@ -76,8 +93,19 @@ class GallerySessionCache {
     }
   }
 
-  void saveMedia(AvatarMediaType type, List<AvatarMedia> rows) =>
-      _write(type.name, rows.map((media) => media.toMap()).toList());
+  void saveMedia(AvatarMediaType type, List<AvatarMedia> rows) => _write(
+    type.name,
+    rows
+        .map(
+          (media) => {
+            ...media.toMap(),
+            'documentId': media.documentId,
+            if (media.mediaCreatedAt case final stamp?)
+              'mediaCreatedAt': [stamp.seconds, stamp.nanoseconds],
+          },
+        )
+        .toList(),
+  );
 
   void forget(AvatarMediaType type) =>
       web.removeSessionStorage('$_prefix.${type.name}');

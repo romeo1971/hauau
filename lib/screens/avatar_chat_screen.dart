@@ -1,10 +1,22 @@
+import '../services/firebase_http_headers.dart';
+import '../services/avatar_chat_turn.dart';
+import '../services/chat_capabilities.dart';
+import '../widgets/chat_hero_video.dart';
+import '../widgets/prepared_answers.dart';
+import '../widgets/prepared_voice_button.dart';
+import '../services/prepared_content.dart';
+import '../services/public_avatar_service.dart';
 import 'package:flutter/material.dart';
+import '../widgets/seller_disclosure.dart';
+import '../widgets/campaign_entry.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
+import 'package:crypto/crypto.dart' show sha256;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:path_provider/path_provider.dart';
@@ -26,9 +38,11 @@ import 'package:video_player/video_player.dart';
 import '../services/playlist_service.dart';
 import '../services/media_service.dart';
 import '../services/shared_moments_service.dart';
-import '../services/moments_service.dart';
+import '../services/media_checkout_return.dart';
 import '../services/media_purchase_service.dart';
+import '../widgets/immediate_delivery_consent.dart';
 import '../models/media_models.dart';
+import '../models/media_money.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/credits_service.dart';
 import '../widgets/liveportrait_canvas.dart';
@@ -60,7 +74,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   final TextEditingController _messageController = TextEditingController();
   bool _inputFocused = false;
   bool _firstValidSend = false; // vermeidet Kosten vor erstem echten Senden
-  bool _stripeSuccessShown = false; // Flag damit Dialog nur 1x erscheint
+  bool _routingCheckout = false;
   final ScrollController _scrollController = ScrollController();
   final List<ChatMessage> _messages = [];
   final Map<String, Timer> _deleteTimers = {}; // Hero Chat Lösch-Timer
@@ -70,39 +84,47 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   Timer? _publisherIdleTimer; // Stoppt MuseTalk bei Inaktivität (Kostenbremse)
   bool _isRecording = false;
   bool _isTyping = false;
-  bool _isProcessingResponse = false; // Gesamter Response-Zyklus (bis TTS/Streaming fertig)
+  bool _sendingTurn = false;
+  ({String uid, String avatar, String text, String id})? _retryTurn;
+  bool _isProcessingResponse =
+      false; // Gesamter Response-Zyklus (bis TTS/Streaming fertig)
   double _chatHeight = 200.0; // Resizable Chat-Höhe
   bool _chatHandleHovered = false;
   bool _isStreamingSpeaking = false; // steuert LivePortrait Canvas
   bool _isFileSpeaking = false; // steuert Datei‑Replay
-  bool _isGreetingInProgress = true; // START gesperrt! Wird freigegeben nach Greeting
+  bool _isGreetingInProgress =
+      true; // START gesperrt! Wird freigegeben nach Greeting
   // ignore: unused_field
   final bool _isMuted =
       false; // UI Mute (wirkt auf TTS-Player; LiveKit bleibt unverändert)
   bool _isStoppingPlayback = false;
-  bool _historyLoaded = false; // History vorhanden, aber initial nicht eingeblendet
+  bool _historyLoaded =
+      false; // History vorhanden, aber initial nicht eingeblendet
   // Multi-Delete-Modus (WhatsApp-Style)
   bool _isMultiDeleteMode = false;
   final Set<String> _selectedMessageIds = {};
-  
+
   // Timeline Integration (Playlist-basiert)
   AvatarMedia? _activeTimelineItem;
   Timer? _timelineTimer;
   bool _timelineSliderVisible = false;
   List<AvatarMedia> _timelineItems = []; // Media Assets
-  List<Map<String, dynamic>> _timelineItemsMetadata = []; // Playlist Metadata (minutes, delaySec, startSec)
+  List<Map<String, dynamic>> _timelineItemsMetadata =
+      []; // Playlist Metadata (minutes, delaySec, startSec)
   int _timelineCurrentIndex = 0; // Aktueller Index
   final Stopwatch _chatStopwatch = Stopwatch(); // Chat-Zeit (00:00 bei Start)
   bool _timelineLoop = false; // Loop am Ende?
   bool _timelineShowAsDuration = false; // Anzeige: Dauer/Position
-  OverlayEntry? _timelineOverlay; // Overlay für Timeline-Slider (immer top-most)
+  OverlayEntry?
+  _timelineOverlay; // Overlay für Timeline-Slider (immer top-most)
   List<int> _timelineStartAtSec = []; // Startzeiten je Item (ab Chat-Start)
-  List<int> _timelineItemsScheduledStartSeconds = []; // Absolute Startzeiten (Chat-Zeit)
+  List<int> _timelineItemsScheduledStartSeconds =
+      []; // Absolute Startzeiten (Chat-Zeit)
   List<bool> _timelineShown = []; // bereits angezeigt
   int? _activeTimelineIndex; // aktuell sichtbarer Index
   Timer? _timelineScheduleTicker; // 1s-Ticker für Startzeiten
   Timer? _timelineHideTimer; // Timeout je Item
-  
+
   StreamSubscription<PlayerState>? _playerStateSub;
   StreamSubscription<Duration>? _playerPositionSub;
   StreamSubscription<VisemeEvent>? _visemeSub;
@@ -141,6 +163,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   String? _partnerRole;
 
   AvatarData? _avatarData;
+  String? _greetingToPlay;
   String? _cachedVoiceId; // Cache für schnellen Zugriff!
   final AudioPlayer _player = AudioPlayer();
   late LipsyncStrategy _lipsync;
@@ -205,16 +228,18 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   }
 
   // Timeline-Daten aus Firebase laden und Timer starten
-  Future<void> _loadAndStartImageTimeline(String avatarId) async {
+  Future<void> _loadAndStartImageTimeline(
+    String avatarId, [
+    Map<String, dynamic>? snapshot,
+  ]) async {
     try {
-      final doc = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .get()
-          .timeout(const Duration(seconds: 5));
-      if (!doc.exists || doc.data() == null) return;
-
-      final data = doc.data()!;
+      final data = snapshot ?? await PublicAvatarService.readable(avatarId);
+      if (data == null || !mounted || _avatarData?.id != avatarId) return;
+      _imageUrls = [];
+      _imageActive = {};
+      _imageDurations = {};
+      _currentBackgroundImage = null;
+      _stopImageTimer();
 
       // ImageUrls laden
       final images = data['imageUrls'] as List<dynamic>?;
@@ -292,7 +317,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         debugPrint('⏱️ Erste Bild-Duration: $firstDuration Sekunden');
       }
     } catch (e) {
-      debugPrint('❌ Fehler beim Laden der Image Timeline: $e');
+      debugPrint('❌ Fehler beim Laden der Image Timeline: ${e.runtimeType}');
     }
   }
 
@@ -365,12 +390,10 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   Timer? _chatTicker; // UI-Ticker für Chatzeit
 
   Future<void> _maybeJoinLiveKit() async {
+    if (!liveVoiceChat) return;
     try {
       // GUARD: Wenn bereits connected, skip!
       if (LiveKitService().isConnected && LiveKitService().roomName != null) {
-        debugPrint(
-          '⏭️ LiveKit bereits connected (room: ${LiveKitService().roomName})',
-        );
         return;
       }
 
@@ -381,7 +404,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       // LiveKit/Orchestrator Token-Endpoint getrennt konfigurierbar
       final base = EnvService.livekitApiBaseUrl();
       final tokenUrlEnv = (dotenv.env['LIVEKIT_TOKEN_URL'] ?? '').trim();
-      debugPrint('🔑 LiveKit Token URL: $tokenUrlEnv');
       Uri? tokenUri;
 
       if (tokenUrlEnv.isNotEmpty) {
@@ -410,18 +432,16 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           LiveKitService().roomName ?? _persistentRoomName ?? '';
       if (roomCandidate.isEmpty) {
         final uid = user.uid;
-        final short = uid.length >= 8 ? uid.substring(0, 8) : uid;
-        roomCandidate = 'mt-$short-${DateTime.now().millisecondsSinceEpoch}';
+        roomCandidate = 'mt-$uid-${DateTime.now().millisecondsSinceEpoch}';
         _persistentRoomName = roomCandidate;
-        debugPrint('🆕 Pre-generated room candidate: $roomCandidate');
       }
       // Avatar-Info optional senden (fire-and-forget, mit kurzem Timeout)
       unawaited(() async {
         try {
           final infoRes = await http
               .post(
-                Uri.parse('$base/avatar/info'),
-                headers: {'Content-Type': 'application/json'},
+                Uri.parse('${EnvService.memoryApiBaseUrl()}/avatar/info'),
+                headers: await firebaseJsonHeaders(),
                 body: jsonEncode({
                   'user_id': user.uid,
                   'avatar_id': _avatarData!.id,
@@ -438,14 +458,17 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         } catch (_) {}
       }());
       final uri = tokenUri;
-      debugPrint('🌐 Requesting LiveKit token from: $uri');
       final res = await http
           .post(
             uri,
-            headers: {'Content-Type': 'application/json'},
+            headers:
+                uri.origin == Uri.parse(EnvService.memoryApiBaseUrl()).origin
+                ? await firebaseJsonHeaders()
+                : {'Content-Type': 'application/json'},
             body: jsonEncode({
               'user_id': user.uid,
               'avatar_id': _avatarData!.id,
+              'room': roomCandidate,
               'name': user.displayName,
               'avatar_image_url': _avatarData?.avatarImageUrl,
             }),
@@ -455,7 +478,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       Map<String, dynamic>? data;
       if (res.statusCode >= 200 && res.statusCode < 300) {
         data = jsonDecode(res.body) as Map<String, dynamic>;
-        debugPrint('🔍 Token data keys: ${data.keys.toList()}');
       } else {
         debugPrint('⚠️ Token POST failed (${res.statusCode}) – trying GET...');
         try {
@@ -470,7 +492,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             data = jsonDecode(getRes.body) as Map<String, dynamic>;
           }
         } catch (e) {
-          debugPrint('⚠️ Token GET exception: $e');
+          debugPrint('⚠️ Token GET exception: ${e.runtimeType}');
         }
 
         if (data == null) {
@@ -494,7 +516,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       final token = (data['token'] as String?)?.trim();
       String? room = (data['room'] as String?)?.trim();
       final lkUrl = (data['url'] as String?)?.trim();
-      debugPrint('🔍 Parsed: token=${token?.substring(0, 20)}..., room=$room, url=$lkUrl');
+
       // Dynamischer Raum, falls Backend keinen liefert ODER statischen Default liefert
       const knownStaticRooms = {'sunriza26', 'sunriza'};
       if (room == null || room.isEmpty || knownStaticRooms.contains(room)) {
@@ -506,15 +528,11 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             existingRoom.startsWith('mt-')) {
           room = existingRoom;
           _persistentRoomName = existingRoom;
-          debugPrint(
-            '♻️ Wiederverwendeter Room: $room (LiveKit noch connected!)',
-          );
         } else if (_persistentRoomName == null ||
             _persistentRoomName!.isEmpty) {
           // 2. Ansonsten: vorab generierten Room verwenden
           _persistentRoomName = roomCandidate;
           room = _persistentRoomName!;
-          debugPrint('🆕 Using pre-generated room: $_persistentRoomName');
         } else {
           // 3. Fallback: persistentRoomName aus dieser Widget-Instanz
           room = _persistentRoomName!;
@@ -568,7 +586,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         // Falls gewünscht, könnte man einen kleinen TokenCache-Service ergänzen.
       } catch (_) {}
       // Mapping wie im PDF: NEXT_PUBLIC_LIVEKIT_URL == LIVEKIT_URL → vom Backend geliefert
-      debugPrint('✅ Joining LiveKit: room=$room, url=$lkUrl');
       try {
         await Future.any([
           LiveKitService().join(room: room, token: token, urlOverride: lkUrl),
@@ -578,34 +595,29 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           ),
         ]);
         debugPrint('✅ LiveKit connected successfully!');
-        
+
         // Bithuman Agent sofort starten
         if (_avatarData != null) {
           try {
-            final doc = await FirebaseFirestore.instance
-                .collection('avatars')
-                .doc(_avatarData!.id)
-                .get();
-            if (doc.exists) {
-              final liveAvatar = doc.data()?['liveAvatar'] as Map<String, dynamic>?;
-              final agentId = (liveAvatar?['agentId'] as String?)?.trim();
-              if (agentId != null && agentId.isNotEmpty) {
-                debugPrint('🤖 Starting Bithuman Agent: $agentId for room: $room');
-                final agentUrl = AppConfig.bithumanAgentUrl;
-                final agentRes = await http.post(
-                  Uri.parse(agentUrl),
-                  headers: {'Content-Type': 'application/json'},
-                  body: jsonEncode({'room': room, 'agent_id': agentId}),
-                ).timeout(const Duration(seconds: 10));
-                debugPrint('✅ Bithuman Agent join requested (${agentRes.statusCode})');
-              }
+            final agentId = (_avatarData?.liveAvatar?['agentId'] as String?)
+                ?.trim();
+            if (agentId != null && agentId.isNotEmpty) {
+              await http
+                  .post(
+                    Uri.parse(AppConfig.bithumanAgentUrl),
+                    headers: {'Content-Type': 'application/json'},
+                    body: jsonEncode({'room': room, 'agent_id': agentId}),
+                  )
+                  .timeout(const Duration(seconds: 10));
             }
           } catch (e) {
-            debugPrint('⚠️ Bithuman Agent start failed: $e');
+            debugPrint('⚠️ Bithuman Agent start failed: ${e.runtimeType}');
           }
         }
       } catch (joinError) {
-        debugPrint('❌ LiveKit join failed (attempt 1/2): $joinError');
+        debugPrint(
+          '❌ LiveKit join failed (attempt 1/2): ${joinError.runtimeType}',
+        );
         // Retry nach 2s (Network glitch, etc.)
         await Future.delayed(const Duration(seconds: 2));
         try {
@@ -619,12 +631,14 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           ]);
           debugPrint('✅ LiveKit connected on retry!');
         } catch (retryError) {
-          debugPrint('❌ LiveKit join failed permanently: $retryError');
+          debugPrint(
+            '❌ LiveKit join failed permanently: ${retryError.runtimeType}',
+          );
           // User kann trotzdem chatten (ohne Video/Audio)
         }
       }
     } catch (e) {
-      debugPrint('❌ LiveKit setup failed: $e');
+      debugPrint('❌ LiveKit setup failed: ${e.runtimeType}');
     }
   }
 
@@ -636,40 +650,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     // MuseTalk entfernt: keine Guard-Logik mehr nötig
 
     try {
-      // Get idle video URL + frames.zip URL + latents URL from Firestore
-      String? idleVideoUrl;
-      String? framesZipUrl;
-      String? latentsUrl;
-      String? agentId;
-      if (_avatarData != null) {
-        final doc = await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(_avatarData!.id)
-            .get()
-            .timeout(const Duration(seconds: 5));
-
-      if (doc.exists) {
-          final data = doc.data();
-          final dynamics = data?['dynamics'] as Map<String, dynamic>?;
-          final basicDynamics = dynamics?['basic'] as Map<String, dynamic>?;
-          idleVideoUrl = basicDynamics?['idleVideoUrl'] as String?;
-          framesZipUrl = basicDynamics?['framesZipUrl'] as String?;
-          latentsUrl = basicDynamics?['latentsUrl'] as String?;
-        final liveAvatar = data?['liveAvatar'] as Map<String, dynamic>?;
-        final liveAgentId = (liveAvatar?['agentId'] as String?)?.trim();
-        debugPrint('🤖 Bithuman liveAvatar data: $liveAvatar');
-        debugPrint('🤖 Bithuman agentId: $liveAgentId');
-        if (liveAgentId != null && liveAgentId.isNotEmpty) {
-          agentId = liveAgentId;
-          debugPrint('✅ Bithuman agentId gesetzt: $agentId');
-        }
-        }
-      }
-
-      // Ohne idle.mp4 fahren wir LiveKit-only weiter
-      if (idleVideoUrl == null || idleVideoUrl.isEmpty) {
-        debugPrint('ℹ️ Kein idle.mp4 – Lipsync läuft LiveKit-only');
-      }
+      final basic = _avatarData?.dynamics?['basic'] as Map<String, dynamic>?;
+      final idleVideoUrl = basic?['idleVideoUrl'] as String?;
+      final agentId = _avatarData?.liveAvatar?['agentId'] as String?;
 
       final orchUrl = AppConfig.orchestratorUrl
           .replaceFirst('wss://', 'https://')
@@ -677,27 +660,19 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       final url = orchUrl.endsWith('/')
           ? '${orchUrl}publisher/start'
           : '$orchUrl/publisher/start';
-      debugPrint('🎬 Starting LiveKit publisher: $url');
-      if (idleVideoUrl != null && idleVideoUrl.isNotEmpty) {
-        debugPrint('📹 Idle video: $idleVideoUrl');
-      }
-      if (framesZipUrl != null && framesZipUrl.isNotEmpty) {
-        debugPrint('🖼️ Frames zip: $framesZipUrl');
-      }
-
-      // BitHuman Agent wird bereits in _joinRoom() gestartet - hier nicht mehr nötig
-
-      final res = await http.post(
-        Uri.parse(url),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'room': room,
-          'avatar_id': avatarId,
-          // MuseTalk entfernt – idle_video_url wird serverseitig ignoriert
-          'idle_video_url': idleVideoUrl,
-          if (agentId != null) 'agent_id': agentId,
-        }),
-      ).timeout(const Duration(seconds: 10));
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'room': room,
+              'avatar_id': avatarId,
+              // MuseTalk entfernt – idle_video_url wird serverseitig ignoriert
+              'idle_video_url': idleVideoUrl,
+              if (agentId != null) 'agent_id': agentId,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
 
       if (res.statusCode >= 200 && res.statusCode < 300) {
         debugPrint('✅ LiveKit publisher started');
@@ -705,7 +680,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         debugPrint('⚠️ Publisher start failed: ${res.statusCode}');
       }
     } catch (e) {
-      debugPrint('❌ Publisher start error: $e');
+      debugPrint('❌ Publisher start error: ${e.runtimeType}');
       // MuseTalk entfernt – keine Guard-Pflege nötig
     }
   }
@@ -718,7 +693,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     final lipsyncEnabled =
         (_avatarData?.training?['lipsyncEnabled'] as bool?) ?? true;
     if (!lipsyncEnabled) return;
-    debugPrint('🎬 Lazy-start LiveKit publisher for room=$roomName');
     unawaited(
       _startLiveKitPublisher(roomName, _avatarData!.id, _cachedVoiceId!),
     );
@@ -735,7 +709,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       final url = orchUrl.endsWith('/')
           ? '${orchUrl}publisher/stop'
           : '$orchUrl/publisher/stop';
-      debugPrint('🛑 Stopping LiveKit publisher: $url');
 
       final res = await http
           .post(
@@ -743,10 +716,12 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({'room': room}),
           )
-          .timeout(const Duration(seconds: 20), onTimeout: () {
-        debugPrint('⚠️ publisher/stop timeout (room=$room) – fahre fort.');
-        return http.Response('', 204); // best-effort success
-      });
+          .timeout(
+            const Duration(seconds: 20),
+            onTimeout: () {
+              return http.Response('', 204); // best-effort success
+            },
+          );
 
       if (res.statusCode >= 200 && res.statusCode < 300) {
         debugPrint('✅ LiveKit publisher stopped');
@@ -754,7 +729,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
       // MuseTalk entfernt – keine Session-Stop-Calls mehr
     } catch (e) {
-      debugPrint('❌ Publisher stop error: $e');
+      debugPrint('❌ Publisher stop error: ${e.runtimeType}');
     }
   }
 
@@ -766,31 +741,54 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     return '$url${sep}v=${DateTime.now().millisecondsSinceEpoch}';
   }
 
-  StreamSubscription<DocumentSnapshot>? _avatarSub;
+  StreamSubscription<Map<String, dynamic>?>? _avatarSub;
 
   void _startAvatarListener(String avatarId) {
     _avatarSub?.cancel();
+    void clearProfile() {
+      if (!mounted) return;
+      _stopImageTimer();
+      if (_avatarData != null) {
+        unawaited(_lipsync.stop());
+        if (LiveKitService().roomName != null)
+          unawaited(LiveKitService().leave());
+        for (final controller in [
+          _idleController,
+          _chunk1Controller,
+          _chunk2Controller,
+          _chunk3Controller,
+        ]) {
+          if (controller != null) unawaited(controller.pause());
+        }
+      }
+      setState(() {
+        _avatarData = null;
+        _isProcessingResponse = false;
+        _liveAvatarEnabled = false;
+        _hasIdleDynamics = false;
+        _cachedHeroChunkUrl = null;
+        _cachedVoiceId = null;
+        _currentBackgroundImage = null;
+        _imageUrls = [];
+        _activeImageUrls = [];
+      });
+    }
 
-    // GLOBAL Collection (hat dynamics!)
-    _avatarSub = FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .snapshots()
-        .listen((snapshot) {
-          if (snapshot.exists && mounted) {
-            final data = AvatarData.fromMap(snapshot.data()!);
-            final bool chatVoiceEnabled =
-                (data.training?['voiceCloneChatEnabled'] as bool?) ?? true;
-            setState(() {
-              _avatarData = data;
-              _voiceCloneEnabled = chatVoiceEnabled;
-            });
-            // WICHTIG: Timeline NEU LADEN bei Änderungen (Bilder gelöscht/verschoben/etc.)
-            _loadAndStartImageTimeline(avatarId);
+    _avatarSub = PublicAvatarService.watchReadable(avatarId, playback: true)
+        .listen((profile) {
+          if (!mounted) return;
+          if (profile == null) {
+            clearProfile();
+            return;
           }
-        });
-    // Starte Image Timeline (initial)
-    _loadAndStartImageTimeline(avatarId);
+          final data = AvatarData.fromMap(profile);
+          setState(() {
+            _avatarData = data;
+            _voiceCloneEnabled =
+                (data.training?['voiceCloneChatEnabled'] as bool?) ?? true;
+          });
+          _loadAndStartImageTimeline(avatarId, profile);
+        }, onError: (Object _) => clearProfile());
   }
 
   @override
@@ -799,10 +797,10 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     WidgetsBinding.instance.addObserver(this);
     // Credits & VoiceClone-Nutzung für Anzeige laden
     unawaited(_loadUserCredits());
-    unawaited(_loadVoiceCloneUsage());
+    if (liveVoiceChat) unawaited(_loadVoiceCloneUsage());
 
     // Initialize Lipsync Strategy (Streaming bevorzugt; fallback per Flag)
-    final useOrch = EnvService.orchestratorEnabled();
+    final useOrch = liveVoiceChat && EnvService.orchestratorEnabled();
     final mode = useOrch ? AppConfig.lipsyncMode : LipsyncMode.fileBased;
     _lipsync = LipsyncFactory.create(
       mode: mode,
@@ -813,11 +811,11 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     // Prüfe sofort beim Laden ob Stripe-Success vorliegt
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkForStripeSuccess();
-      
+
       try {
-        _lipsync.warmUp();
+        if (liveVoiceChat) _lipsync.warmUp();
       } catch (e) {
-        debugPrint('⚠️ Lipsync warmUp error: $e');
+        debugPrint('⚠️ Lipsync warmUp error: ${e.runtimeType}');
       }
     });
 
@@ -850,7 +848,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           _publisherIdleTimer = Timer(const Duration(seconds: 20), () async {
             try {
               if (!mounted) return;
-              debugPrint('⏹️ Auto-stop publisher+session (idle 20s) → Modal.com Kosten sparen');
+              debugPrint(
+                '⏹️ Auto-stop publisher+session (idle 20s) → Modal.com Kosten sparen',
+              );
               await _stopLiveKitPublisher(roomName, stopSession: true);
             } catch (_) {}
           });
@@ -867,7 +867,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       if (mounted && _isFileSpeaking != speaking) {
         debugPrint('🔊 _isFileSpeaking: $speaking');
         setState(() => _isFileSpeaking = speaking);
-        
+
         // WICHTIG: Eingabe freigeben, wenn Datei-Playback fertig
         if (!speaking && _isProcessingResponse) {
           debugPrint('✅ File playback finished → unlock input');
@@ -885,12 +885,11 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           if (mounted && !_isStreamingSpeaking) {
             setState(() => _isStreamingSpeaking = true);
           }
-          debugPrint('👄 Viseme: ${ev.viseme} @ ${ev.ptsMs}ms');
           // Viseme an LivePortrait-Canvas weiterleiten (falls vorhanden)
           _lpKey.currentState?.sendViseme(ev.viseme, ev.ptsMs, ev.durationMs);
         },
         onError: (e) {
-          debugPrint('⚠️ Viseme stream error: $e');
+          debugPrint('⚠️ Viseme stream error: ${e.runtimeType}');
         },
       );
     }
@@ -903,7 +902,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           _lpKey.currentState?.sendAudioChunk(bytes, chunk.ptsMs);
         },
         onError: (e) {
-          debugPrint('⚠️ PCM stream error: $e');
+          debugPrint('⚠️ PCM stream error: ${e.runtimeType}');
         },
       );
     }
@@ -914,50 +913,28 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       if (!mounted) return;
       setState(() {});
     });
-    
+
     // Empfange AvatarData SOFORT (synchron) von der vorherigen Seite
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final args = ModalRoute.of(context)?.settings.arguments;
 
       // SOFORT setzen, wenn als Argument übergeben (KEIN await!)
-      if (args is AvatarData && _avatarData == null) {
-        // WICHTIG: Neu laden aus globaler Collection (für dynamics!)
-        final doc = await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(args.id)
-            .get()
-            .timeout(const Duration(seconds: 5));
-        if (doc.exists && mounted) {
-          final data = AvatarData.fromMap(doc.data()!);
-          final bool chatVoiceEnabled =
-              (data.training?['voiceCloneChatEnabled'] as bool?) ?? true;
+      final avatarId = args is AvatarData ? args.id : widget.avatarId;
+      if (avatarId != null && _avatarData == null) {
+        final profile = await PublicAvatarService.readable(
+          avatarId,
+          playback: true,
+        );
+        if (!mounted) return;
+        if (profile != null) {
+          final data = AvatarData.fromMap(profile);
           setState(() {
             _avatarData = data;
-            _voiceCloneEnabled = chatVoiceEnabled;
+            _voiceCloneEnabled =
+                (data.training?['voiceCloneChatEnabled'] as bool?) ?? true;
           });
         }
-        // Starte Firestore-Listener für Live-Updates
-        _startAvatarListener(args.id);
-      }
-
-      // Priorisiere widget.avatarId (Overlay-Chat) - nur wenn noch nicht gesetzt
-      if (widget.avatarId != null && _avatarData == null) {
-        final doc = await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(widget.avatarId)
-            .get()
-            .timeout(const Duration(seconds: 5));
-        if (doc.exists && mounted) {
-          final data = AvatarData.fromMap(doc.data()!);
-          final bool chatVoiceEnabled =
-              (data.training?['voiceCloneChatEnabled'] as bool?) ?? true;
-          setState(() {
-            _avatarData = data;
-            _voiceCloneEnabled = chatVoiceEnabled;
-          });
-          // Starte Firestore-Listener für Live-Updates
-          _startAvatarListener(widget.avatarId!);
-        }
+        _startAvatarListener(avatarId);
       }
 
       // Weiter mit Loading + Greeting
@@ -968,29 +945,31 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             (_avatarData?.training?['voice']?['cloneVoiceId'] as String?) ??
             (_avatarData?.training?['elevenVoiceId'] as String?) ??
             (_avatarData?.training?['cloneVoiceId'] as String?);
-        debugPrint(
-          '✅ VoiceId from _avatarData: ${_cachedVoiceId?.substring(0, 8) ?? "NULL"}...',
-        );
-        
+        debugPrint('Voice settings loaded');
+
         // Prüfe ob Input gesperrt bleiben soll (NUR bei BitHuman/ElevenLabs)
-        final willHaveTTS = _cachedVoiceId != null && _cachedVoiceId!.isNotEmpty;
-        final dynamicsCheck = _avatarData?.dynamics?['basic'] as Map<String, dynamic>?;
-        final willHaveBitHuman = (dynamicsCheck?['idleVideoUrl'] as String?)?.trim().isNotEmpty == true;
-        
+        final willHaveTTS =
+            _cachedVoiceId != null && _cachedVoiceId!.isNotEmpty;
+        final dynamicsCheck =
+            _avatarData?.dynamics?['basic'] as Map<String, dynamic>?;
+        final willHaveBitHuman =
+            (dynamicsCheck?['idleVideoUrl'] as String?)?.trim().isNotEmpty ==
+            true;
+
         // Sofort freigeben wenn KEINE TTS
         if (!willHaveTTS && !willHaveBitHuman) {
           debugPrint('🔓 Kein TTS/BitHuman → Input sofort freigegeben');
           setState(() => _isGreetingInProgress = false);
         } else {
-          debugPrint('🔒 TTS/BitHuman detected → Input bleibt gesperrt bis Greeting fertig');
+          debugPrint(
+            '🔒 TTS/BitHuman detected → Input bleibt gesperrt bis Greeting fertig',
+          );
         }
 
         // Falls noch NULL: sofort aus User-Firestore nachladen
         if (_cachedVoiceId == null || _cachedVoiceId!.isEmpty) {
           _cachedVoiceId = await _reloadVoiceIdFromFirestore();
-          debugPrint(
-            '🔁 VoiceId reloaded: ${_cachedVoiceId?.substring(0, 8) ?? "NULL"}...',
-          );
+          debugPrint('Voice settings refreshed');
         }
 
         // Precache Hero-Image für nahtlosen Übergang
@@ -1002,7 +981,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         await _loadPartnerName();
         // Lipsync warm-up: WS vor der Begrüßung initialisieren (verhindert Stille bei 1. Audio)
         try {
-          await _lipsync.warmUp();
+          if (liveVoiceChat) await _lipsync.warmUp();
         } catch (_) {}
         final manual = (dotenv.env['LIVEKIT_MANUAL_START'] ?? '').trim() == '1';
 
@@ -1022,37 +1001,55 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         // Video laden; danach Greeting abspielen
         _initLiveAvatar(_avatarData!.id).then((_) async {
           if (!mounted) return; // Screen disposed? → STOP
-          
+
           final lipsyncEnabled =
               (_avatarData?.training?['lipsyncEnabled'] as bool?) ?? true;
-          if (!manual && _hasIdleDynamics && lipsyncEnabled) {
+          final hasAgent =
+              (_avatarData?.liveAvatar?['agentId'] as String?)?.isNotEmpty ==
+              true;
+          if (liveVoiceChat &&
+              !manual &&
+              (_hasIdleDynamics || hasAgent) &&
+              lipsyncEnabled) {
             await _maybeJoinLiveKit();
-            
+
             // Auf BitHuman Agent warten - Backend braucht Zeit!
             final lkService = LiveKitService();
             if (lkService.isConnected && lkService.room != null) {
               debugPrint('⏳ Warte auf BitHuman Agent (max 10s)...');
-              final agentConnected = await _waitForBithumanAgent(timeout: const Duration(seconds: 10));
+              final agentConnected = await _waitForBithumanAgent(
+                timeout: const Duration(seconds: 10),
+              );
               if (agentConnected) {
                 debugPrint('✅ BitHuman Agent READY!');
               } else {
-                debugPrint('⚠️ Agent timeout nach 10s - sende Greeting trotzdem');
+                debugPrint(
+                  '⚠️ Agent timeout nach 10s - sende Greeting trotzdem',
+                );
               }
             }
           }
-          
+
           if (!mounted) return; // Screen disposed? → STOP
-          
+
           // WICHTIG: Prüfe nochmal ob _avatarData noch gesetzt ist!
           if (_avatarData == null) {
             debugPrint('❌ FEHLER: _avatarData ist null beim Greeting!');
             return;
           }
-          
-          debugPrint('🎙️ Auto‑Greeting START (_avatarData.id=${_avatarData!.id})');
-          await _botSay(greet); // AWAIT damit Message garantiert gespeichert wird!
+
+          if (liveVoiceChat) {
+            await _botSay(greet);
+          } else {
+            final id = FirebaseFirestore.instance
+                .collection('avatarUserChats')
+                .doc()
+                .id;
+            _greetingToPlay = id;
+            await _addMessage(greet, false, id: id);
+          }
           debugPrint('🎙️ Auto‑Greeting DONE');
-          
+
           // Input freigeben (war initial gesperrt)
           if (mounted) {
             debugPrint('🔓 Input wird jetzt FREIGEGEBEN');
@@ -1066,26 +1063,26 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   }
 
   /// Wartet auf BitHuman Agent (agent-*)
-  Future<bool> _waitForBithumanAgent({Duration timeout = const Duration(seconds: 10)}) async {
+  Future<bool> _waitForBithumanAgent({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
     final lkService = LiveKitService();
     final room = lkService.room;
     if (room == null) return false;
-    
+
     // Prüfe ob Agent bereits da ist
     final remoteParticipants = room.remoteParticipants.values.toList();
     for (final p in remoteParticipants) {
       if (p.identity.toLowerCase().startsWith('agent-')) {
-        debugPrint('✅ Agent bereits verbunden: ${p.identity}');
         return true;
       }
     }
-    
+
     // Warte auf ParticipantConnectedEvent
     try {
       await for (final event in lkService.events.timeout(timeout)) {
         if (event is lk.ParticipantConnectedEvent) {
           if (event.participant.identity.toLowerCase().startsWith('agent-')) {
-            debugPrint('✅ Agent joined: ${event.participant.identity}');
             await Future.delayed(const Duration(milliseconds: 300));
             return true;
           }
@@ -1100,6 +1097,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   }
 
   Future<void> _initLiveAvatar(String avatarId) async {
+    if (!liveVoiceChat) return;
     try {
       if (_avatarData == null) {
         debugPrint('⚠️ _avatarData noch nicht geladen');
@@ -1114,19 +1112,20 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       final basicDynamics = dynamics?['basic'] as Map<String, dynamic>?;
 
       // URLs RAW vorab lesen, damit wir nicht fälschlich am Status scheitern
-      final String rawIdle = (basicDynamics?['idleVideoUrl'] as String?)?.trim() ?? '';
-      final String rawC1 = (basicDynamics?['idleChunk1Url'] as String?)?.trim() ?? '';
-      final String rawC2 = (basicDynamics?['idleChunk2Url'] as String?)?.trim() ?? '';
-      final String rawC3 = (basicDynamics?['idleChunk3Url'] as String?)?.trim() ?? '';
+      final String rawIdle =
+          (basicDynamics?['idleVideoUrl'] as String?)?.trim() ?? '';
+      final String rawC1 =
+          (basicDynamics?['idleChunk1Url'] as String?)?.trim() ?? '';
+      final String rawC2 =
+          (basicDynamics?['idleChunk2Url'] as String?)?.trim() ?? '';
+      final String rawC3 =
+          (basicDynamics?['idleChunk3Url'] as String?)?.trim() ?? '';
       final bool hasIdleUrl = rawIdle.isNotEmpty;
-      final bool hasAllChunks = rawC1.isNotEmpty && rawC2.isNotEmpty && rawC3.isNotEmpty;
+      final bool hasAllChunks =
+          rawC1.isNotEmpty && rawC2.isNotEmpty && rawC3.isNotEmpty;
 
       // Gate: Nur wenn Dynamics global AUS oder KEIN idle vorhanden → Fallback
       if (!dynamicsEnabled || basicDynamics == null || !hasIdleUrl) {
-        debugPrint(
-          '⚠️ Dynamics-Video deaktiviert ODER kein idleVideoUrl für $avatarId\n'
-          '→ Fallback: Nur Hero-Image wird angezeigt',
-        );
         if (!mounted) return;
         setState(() {
           _liveAvatarEnabled = false;
@@ -1142,7 +1141,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       }
 
       // URLs mit Cache-Buster vorbereiten (Status wird NICHT mehr erzwungen)
-      debugPrint('⚡ Lade Videos INSTANT aus _avatarData.dynamics (0ms)! URLs vorhanden, Status ignoriert.');
+      debugPrint(
+        '⚡ Lade Videos INSTANT aus _avatarData.dynamics (0ms)! URLs vorhanden, Status ignoriert.',
+      );
       final idleUrl = _addCacheBuster(rawIdle);
       final chunk1Url = _addCacheBuster(rawC1);
       final chunk2Url = _addCacheBuster(rawC2);
@@ -1165,10 +1166,14 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
       // CHUNKED LOADING: Sofortiger Start mit Chunk1 (2s), dann Chunk2, Chunk3, dann idle.mp4 Loop!
       if (hasAllChunks) {
-        debugPrint('⚡ Sequential Chunked Loading: Chunk1 → Chunk2 → Chunk3 → idle.mp4');
+        debugPrint(
+          '⚡ Sequential Chunked Loading: Chunk1 → Chunk2 → Chunk3 → idle.mp4',
+        );
 
         // 1. Chunk1 SOFORT starten (ohne await - lädt während Playback!)
-        final chunk1Ctrl = VideoPlayerController.networkUrl(Uri.parse(chunk1Url));
+        final chunk1Ctrl = VideoPlayerController.networkUrl(
+          Uri.parse(chunk1Url),
+        );
         chunk1Ctrl.initialize().then((_) {
           if (!mounted) return;
           chunk1Ctrl.play();
@@ -1182,7 +1187,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
         if (!mounted) return;
         setState(() => _liveAvatarEnabled = true);
-        debugPrint('⚡ Chunk1 startet (lädt parallel)! Preload Chunk2+3+idle.mp4...');
+        debugPrint(
+          '⚡ Chunk1 startet (lädt parallel)! Preload Chunk2+3+idle.mp4...',
+        );
 
         if (LiveKitService().connected.value) {
           unawaited(_preloadChunks(chunk2Url, chunk3Url, idleUrl));
@@ -1196,7 +1203,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           };
           LiveKitService().connected.addListener(onLkJoin);
           Future.delayed(const Duration(seconds: 2), () {
-            try { LiveKitService().connected.removeListener(onLkJoin!); } catch (_) {}
+            try {
+              LiveKitService().connected.removeListener(onLkJoin!);
+            } catch (_) {}
             unawaited(_preloadChunks(chunk2Url, chunk3Url, idleUrl));
           });
         }
@@ -1206,7 +1215,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           if (!mounted) return;
           final pos = chunk1Ctrl.value.position;
           final dur = chunk1Ctrl.value.duration;
-          if (_currentChunk == 1 && pos.inMilliseconds >= (dur.inMilliseconds - 100) && pos.inMilliseconds > 0) {
+          if (_currentChunk == 1 &&
+              pos.inMilliseconds >= (dur.inMilliseconds - 100) &&
+              pos.inMilliseconds > 0) {
             debugPrint('🔄 Chunk1 fast fertig → Switch zu Chunk2');
             chunk1Ctrl.removeListener(chunk1Listener!);
             _playChunk2();
@@ -1230,19 +1241,24 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
         if (!mounted) return;
         setState(() => _liveAvatarEnabled = true);
-        debugPrint('✅ Idle-Video initialisiert (swap): $idleUrl');
+        debugPrint('Idle video initialized');
       }
 
       // Optionales Prestarten deaktiviert (Kostenbremse)
       if (_kPrestartMuseTalk) {
         final roomName = LiveKitService().roomName;
-        if (roomName != null && roomName.isNotEmpty && _avatarData?.id != null && _cachedVoiceId != null && !_globalActiveMuseTalkRooms.containsKey(roomName)) {
-          debugPrint('🎬 Preparing MuseTalk session (once) for room=$roomName');
-          unawaited(_startLiveKitPublisher(roomName, _avatarData!.id, _cachedVoiceId!));
+        if (roomName != null &&
+            roomName.isNotEmpty &&
+            _avatarData?.id != null &&
+            _cachedVoiceId != null &&
+            !_globalActiveMuseTalkRooms.containsKey(roomName)) {
+          unawaited(
+            _startLiveKitPublisher(roomName, _avatarData!.id, _cachedVoiceId!),
+          );
         }
       }
     } catch (e) {
-      debugPrint('❌ Idle-Video Init Fehler: $e');
+      debugPrint('❌ Idle-Video Init Fehler: ${e.runtimeType}');
       if (!mounted) return;
       setState(() {
         _liveAvatarEnabled = false;
@@ -1403,7 +1419,13 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
                 ),
               ),
 
-              // AppBar ist nun direkt im Scaffold eingebunden (siehe oben)
+              if (_avatarData?.id case final String avatarId)
+                Positioned(
+                  top: MediaQuery.paddingOf(context).top + kToolbarHeight,
+                  left: 0,
+                  right: 0,
+                  child: ChatSponsor(avatarId: avatarId),
+                ),
 
               // Content unten
               Positioned(
@@ -1418,14 +1440,19 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
                       // Resize-Handle
                       MouseRegion(
                         cursor: SystemMouseCursors.resizeUpDown,
-                        onEnter: (_) => setState(() => _chatHandleHovered = true),
-                        onExit: (_) => setState(() => _chatHandleHovered = false),
+                        onEnter: (_) =>
+                            setState(() => _chatHandleHovered = true),
+                        onExit: (_) =>
+                            setState(() => _chatHandleHovered = false),
                         child: GestureDetector(
                           behavior: HitTestBehavior.translucent,
                           onVerticalDragUpdate: (details) {
                             setState(() {
-                              final maxHeight = MediaQuery.of(context).size.height - 200; // Bildschirmhöhe - Header/Input
-                              _chatHeight = (_chatHeight - details.delta.dy).clamp(150.0, maxHeight);
+                              final maxHeight =
+                                  MediaQuery.of(context).size.height -
+                                  200; // Bildschirmhöhe - Header/Input
+                              _chatHeight = (_chatHeight - details.delta.dy)
+                                  .clamp(150.0, maxHeight);
                             });
                           },
                           child: Container(
@@ -1433,7 +1460,10 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
                             decoration: _chatHandleHovered
                                 ? const BoxDecoration(
                                     gradient: LinearGradient(
-                                      colors: [AppColors.magenta, AppColors.lightBlue],
+                                      colors: [
+                                        AppColors.magenta,
+                                        AppColors.lightBlue,
+                                      ],
                                     ),
                                   )
                                 : null,
@@ -1450,10 +1480,21 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
                           ),
                         ),
                       ),
-                      
-                      // Chat-Nachrichten (resizable)
-                      SizedBox(height: _chatHeight, child: _buildChatMessages()),
 
+                      // Chat-Nachrichten (resizable)
+                      SizedBox(
+                        height: _chatHeight,
+                        child: _buildChatMessages(),
+                      ),
+
+                      if (_avatarData case final avatar?)
+                        FanQuestions(
+                          key: ValueKey((
+                            avatar.id,
+                            FirebaseAuth.instance.currentUser?.uid,
+                          )),
+                          avatarId: avatar.id,
+                        ),
                       // Input-Bereich
                       _buildInputArea(),
 
@@ -1674,16 +1715,16 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         children: [
           // Zurück-Pfeil IMMER anzeigen (zu Explorer)
           IconButton(
-              icon: const Icon(Icons.arrow_back, color: Colors.white),
-              onPressed: () {
-                // IMMER zu Explorer (Avatar-List)
-                Navigator.pushNamedAndRemoveUntil(
-                  context,
-                  '/avatar-list',
-                  (route) => false,
-                );
-              },
-            ),
+            icon: const Icon(Icons.arrow_back, color: Colors.white),
+            onPressed: () {
+              // IMMER zu Explorer (Avatar-List)
+              Navigator.pushNamedAndRemoveUntil(
+                context,
+                '/avatar-list',
+                (route) => false,
+              );
+            },
+          ),
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
@@ -1915,22 +1956,36 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
   /// Video-Display mit direktem Room-Zugriff (bithumanProd Pattern)
   Widget _buildVideoOrFallback(String? backgroundImage) {
+    if (!liveVoiceChat) {
+      final url = _avatarData?.training?['heroVideoUrl'] as String?;
+      final image = backgroundImage == null
+          ? const SizedBox.shrink()
+          : Image.network(backgroundImage, fit: BoxFit.cover);
+      return url == null || url.isEmpty
+          ? image
+          : ChatHeroVideo(
+              key: ValueKey((_avatarData?.id, url)),
+              url: url,
+              fallback: image,
+            );
+    }
+    if (_avatarData == null) return const SizedBox.expand();
     final lkService = LiveKitService();
     final room = lkService.room;
-    
+
     // Event-Listener setup (einmalig)
     if (_roomEventSub == null && room != null) {
       _roomEventSub = lkService.events.listen((event) {
         // Bei TrackPublished: Sofort subscriben!
         if (event is lk.TrackPublishedEvent) {
-          if (event.publication.kind == lk.TrackType.VIDEO && !event.publication.subscribed) {
-            debugPrint('📥 Auto-subscribing to video from ${event.participant.identity}');
+          if (event.publication.kind == lk.TrackType.VIDEO &&
+              !event.publication.subscribed) {
             event.publication.subscribe().catchError((e) {
-              debugPrint('❌ Subscribe error: $e');
+              debugPrint('❌ Subscribe error: ${e.runtimeType}');
             });
           }
         }
-        
+
         if (event is lk.ParticipantConnectedEvent ||
             event is lk.ParticipantDisconnectedEvent ||
             event is lk.TrackPublishedEvent ||
@@ -1941,37 +1996,45 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         }
       });
     }
-    
+
     // PRIORITÄT 1: LiveKit Video-Track (direkt aus Room-Participants)
     if (room != null) {
       final remoteParticipants = room.remoteParticipants.values.toList();
-      debugPrint('🔍 Room: ${room.name}, Participants: ${remoteParticipants.length}');
-      
+
       for (final participant in remoteParticipants) {
         final videoPublications = participant.videoTrackPublications.toList();
-        debugPrint('🔍 ${participant.identity}: ${videoPublications.length} video pubs, ${participant.audioTrackPublications.length} audio pubs');
-        
+
         for (final pub in videoPublications) {
-          debugPrint('   📹 Track: sid=${pub.sid}, subscribed=${pub.subscribed}, track=${pub.track != null ? "EXISTS" : "NULL"}');
           if (pub.track != null) {
             final videoTrack = pub.track as lk.VideoTrack;
             debugPrint('✅ FOUND VIDEO TRACK → RENDERING NOW');
-            return lk.VideoTrackRenderer(videoTrack, fit: lk.VideoViewFit.cover);
+            return lk.VideoTrackRenderer(
+              videoTrack,
+              fit: lk.VideoViewFit.cover,
+            );
           }
         }
       }
     } else {
       // Room is NULL - expected if not in LiveKit call
     }
-    
+
     // PRIORITÄT 2: Sequential Chunked Video
     if (_liveAvatarEnabled) {
       VideoPlayerController? activeCtrl;
       switch (_currentChunk) {
-        case 1: activeCtrl = _chunk1Controller; break;
-        case 2: activeCtrl = _chunk2Controller; break;
-        case 3: activeCtrl = _chunk3Controller; break;
-        case 4: activeCtrl = _idleController; break;
+        case 1:
+          activeCtrl = _chunk1Controller;
+          break;
+        case 2:
+          activeCtrl = _chunk2Controller;
+          break;
+        case 3:
+          activeCtrl = _chunk3Controller;
+          break;
+        case 4:
+          activeCtrl = _idleController;
+          break;
       }
       if (activeCtrl != null && activeCtrl.value.isInitialized) {
         return FittedBox(
@@ -1984,7 +2047,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         );
       }
     }
-    
+
     // PRIORITÄT 3: Statisches Hero-Image
     if (backgroundImage != null && backgroundImage.isNotEmpty) {
       return Image.network(
@@ -1996,7 +2059,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         },
       );
     }
-    
+
     // FALLBACK
     return Container(color: Colors.black);
   }
@@ -2020,9 +2083,11 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
                 padding: const EdgeInsets.only(top: 6, bottom: 2),
                 child: Center(
                   child: Text(
-                    _isLoadingMore ? 'Lade ältere Nachrichten…' : 'Ältere Nachrichten anzeigen',
+                    _isLoadingMore
+                        ? 'Lade ältere Nachrichten…'
+                        : 'Ältere Nachrichten anzeigen',
                     style: const TextStyle(
-                  color: Colors.white70,
+                      color: Colors.white70,
                       fontSize: 12,
                       decoration: TextDecoration.underline,
                     ),
@@ -2045,7 +2110,11 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     final items = <Widget>[];
     DateTime? lastDate;
     for (final m in _messages) {
-      final day = DateTime(m.timestamp.year, m.timestamp.month, m.timestamp.day);
+      final day = DateTime(
+        m.timestamp.year,
+        m.timestamp.month,
+        m.timestamp.day,
+      );
       if (lastDate == null || day.isAfter(lastDate)) {
         items.add(_buildDateSeparator(day));
         lastDate = day;
@@ -2068,7 +2137,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         children: [
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
+            decoration: BoxDecoration(
               color: Colors.white.withValues(alpha: 0.15),
               borderRadius: BorderRadius.circular(12),
             ),
@@ -2098,7 +2167,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   }
 
   Widget _buildMessageBubble(ChatMessage message) {
-    return message.isUser
+    final bubble = message.isUser
         ? UserMessageBubble(
             message: message,
             onIconChanged: _handleIconChanged,
@@ -2118,22 +2187,46 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             onSelectionToggle: _toggleMessageSelection,
             onMultiDeleteStart: _startMultiDeleteMode,
           );
+    final avatar = _avatarData;
+    if (message.isUser ||
+        avatar == null ||
+        message.text.trim() != avatar.greetingText?.trim())
+      return bubble;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        bubble,
+        PreparedVoiceButton(
+          key: ValueKey((
+            FirebaseAuth.instance.currentUser?.uid,
+            avatar.id,
+            message.messageId,
+            message.text,
+          )),
+          avatarId: avatar.id,
+          text: message.text,
+          takeAutoplay: () {
+            if (_greetingToPlay != message.messageId) return false;
+            _greetingToPlay = null;
+            return true;
+          },
+        ),
+      ],
+    );
   }
 
   void _handleIconChanged(ChatMessage message, String? icon) {
-    debugPrint('🎯 _handleIconChanged CALLED: messageId=${message.messageId}, text="${message.text.substring(0, message.text.length > 20 ? 20 : message.text.length)}", icon=$icon');
-    
     // WICHTIG: Finde Message in lokaler Liste über messageId
     final localMessage = _messages.firstWhere(
       (m) => m.messageId == message.messageId,
       orElse: () {
-        debugPrint('⚠️ Message nicht in _messages gefunden! Verwende Original.');
+        debugPrint(
+          '⚠️ Message nicht in _messages gefunden! Verwende Original.',
+        );
         return message;
       },
     );
-    
-    debugPrint('🎯 localMessage.messageId=${localMessage.messageId}');
-    
+
     setState(() {
       if (icon != null) {
         // Icon setzen (neu markiert)
@@ -2145,10 +2238,13 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         debugPrint('🎯 State updated: Icon entfernt');
       }
     });
-    
+
     // Firebase: Update highlightIcon Feld direkt in avatarUserChats/messages
     debugPrint('🎯 Calling _updateMessageIcon with AWAIT...');
-    _updateMessageIcon(localMessage.messageId, icon); // Fire-and-forget OK (nicht blockieren)
+    _updateMessageIcon(
+      localMessage.messageId,
+      icon,
+    ); // Fire-and-forget OK (nicht blockieren)
     debugPrint('🎯 _updateMessageIcon triggered (async)');
   }
 
@@ -2210,12 +2306,15 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     // Delete all selected messages
     final idsToDelete = List<String>.from(_selectedMessageIds);
     for (final messageId in idsToDelete) {
-      final msg = _messages.firstWhere((m) => m.messageId == messageId, orElse: () => ChatMessage(
-        messageId: messageId,
-        text: '',
-        isUser: false,
-        timestamp: DateTime.now(),
-      ));
+      final msg = _messages.firstWhere(
+        (m) => m.messageId == messageId,
+        orElse: () => ChatMessage(
+          messageId: messageId,
+          text: '',
+          isUser: false,
+          timestamp: DateTime.now(),
+        ),
+      );
       await _deleteMessageById(msg);
     }
 
@@ -2228,7 +2327,8 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         _hasMoreMessages = true; // Reset
       });
       _loadInitialMessages(); // Neu prüfen ob Messages in Firebase
-    }  }
+    }
+  }
 
   Future<void> _deleteMessageById(ChatMessage message) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -2249,18 +2349,13 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           .doc(message.messageId)
           .delete()
           .timeout(const Duration(seconds: 5));
-      
-      debugPrint('✅ Multi-Delete: Message gelöscht: ${message.messageId}');
     } catch (e) {
-      debugPrint('❌ Multi-Delete Error: $e');
+      debugPrint('❌ Multi-Delete Error: ${e.runtimeType}');
     }
   }
 
-
   // Update highlightIcon direkt in avatarUserChats/messages
   Future<void> _updateMessageIcon(String messageId, String? icon) async {
-    debugPrint('🔧 _updateMessageIcon CALLED: messageId=$messageId, icon=$icon');
-    
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) {
       debugPrint('❌ _updateMessageIcon: uid is null!');
@@ -2273,9 +2368,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
     try {
       final chatId = '${uid}_${_avatarData!.id}';
-      debugPrint('🔧 chatId=$chatId');
-      debugPrint('🔧 Firebase path: avatarUserChats/$chatId/messages/$messageId');
-      
+
       if (icon != null) {
         debugPrint('🔧 Setze Icon: $icon');
         // Icon setzen (set mit merge: true statt update!)
@@ -2286,7 +2379,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             .doc(messageId)
             .set({'highlightIcon': icon}, SetOptions(merge: true))
             .timeout(const Duration(seconds: 5));
-        debugPrint('✅ Icon ERFOLGREICH gesetzt: $messageId → $icon');
       } else {
         debugPrint('🔧 Entferne Icon');
         // Icon entfernen
@@ -2295,12 +2387,13 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             .doc(chatId)
             .collection('messages')
             .doc(messageId)
-            .set({'highlightIcon': FieldValue.delete()}, SetOptions(merge: true))
+            .set({
+              'highlightIcon': FieldValue.delete(),
+            }, SetOptions(merge: true))
             .timeout(const Duration(seconds: 5));
-        debugPrint('✅ Icon ERFOLGREICH entfernt: $messageId');
       }
     } catch (e, stackTrace) {
-      debugPrint('❌ Icon Update fehlgeschlagen: $e');
+      debugPrint('❌ Icon Update fehlgeschlagen: ${e.runtimeType}');
       debugPrint('❌ StackTrace: $stackTrace');
     }
   }
@@ -2324,14 +2417,10 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           .collection('messages')
           .doc(message.messageId)
           .delete();
-      
-      debugPrint('✅ Message gelöscht: ${message.messageId}');
     } catch (e) {
-      debugPrint('❌ Message löschen fehlgeschlagen: $e');
+      debugPrint('❌ Message löschen fehlgeschlagen: ${e.runtimeType}');
     }
   }
-
-
 
   Widget _buildMultiDeleteBar() {
     final isEmpty = _selectedMessageIds.isEmpty;
@@ -2358,7 +2447,10 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             child: GestureDetector(
               onTap: _cancelMultiDelete,
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 8,
+                ),
                 decoration: BoxDecoration(
                   color: Colors.white.withValues(alpha: 0.15),
                 ),
@@ -2378,14 +2470,17 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           Opacity(
             opacity: isEmpty ? 0.4 : 1.0,
             child: MouseRegion(
-              cursor: isEmpty ? SystemMouseCursors.basic : SystemMouseCursors.click,
+              cursor: isEmpty
+                  ? SystemMouseCursors.basic
+                  : SystemMouseCursors.click,
               child: GestureDetector(
                 onTap: isEmpty ? null : _confirmMultiDelete,
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 8,
                   ),
+                  decoration: const BoxDecoration(color: Colors.white),
                   child: ShaderMask(
                     shaderCallback: (bounds) => const LinearGradient(
                       colors: [
@@ -2410,6 +2505,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       ),
     );
   }
+
   Widget _buildInputArea() {
     return SafeArea(
       top: false,
@@ -2418,158 +2514,159 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         children: [
           // Input Field Container
           Container(
-        padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
-        decoration: BoxDecoration(
-          // gesamte Leiste leicht weiß, ohne Farbstich
-          color: Colors.white.withValues(alpha: 0.3),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ValueListenableBuilder<TextEditingValue>(
-          valueListenable: _messageController,
-          builder: (context, value, _) {
-            final hasText = value.text.trim().isNotEmpty;
-            return Row(
-              children: [
-                // Plus-Button (Anhänge)
-                GestureDetector(
-                  onTap: () {},
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: Container(
-                      width: 36,
-                      height: 36,
-                      alignment: Alignment.center,
-                      child: const Icon(
-                        Icons.add,
-                        color: Colors.black54,
-                        size: 22,
-                      ),
-                    ),
-                  ),
-                ),
-
-                const SizedBox(width: 8),
-
-                // Text-Eingabe (ohne Rahmenlinien)
-                Expanded(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 36),
-                    child: AnimatedContainer(
-                      decoration: BoxDecoration(
-                        // Weiß-transparenter Feld-Background
-                        color: _inputFocused
-                            ? Colors.white.withValues(alpha: 0.4)
-                            : Colors.white.withValues(alpha: 0.3),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.white54), // light grey
-                      ),
-                      clipBehavior: Clip.hardEdge,
-                      duration: const Duration(milliseconds: 120),
-                      child: _ChatInputField(key: ValueKey(_isGreetingInProgress)),
-                    ),
-                  ),
-                ),
-
-                const SizedBox(width: 6),
-
-                // Rechts: Voice Recording Mic (Voice Messages + LiveKit Spracheingabe) UND Send
-                Row(
-                  children: [
-                    // Voice Recording Mic (für Voice Messages UND LiveKit Spracheingabe)
-                    IgnorePointer(
-                      ignoring: _isGreetingInProgress,
-                      child: Opacity(
-                        opacity: _isGreetingInProgress ? 0.3 : 1.0,
-                        child: GestureDetector(
-                          onTap: _toggleRecording,
-                          child: MouseRegion(
-                            cursor: SystemMouseCursors.click,
-                            child: SizedBox(
-                              width: 36,
-                              height: 36,
-                              child: _isRecording
-                                  ? ShaderMask(
-                                      shaderCallback: (bounds) =>
-                                          const LinearGradient(
-                                            colors: [
-                                              AppColors.magenta,
-                                              AppColors.lightBlue,
-                                            ],
-                                          ).createShader(bounds),
-                                      blendMode: BlendMode.srcIn,
-                                      child: const Icon(
-                                        Icons.stop,
-                                        color: Colors.white,
-                                        size: 22,
-                                      ),
-                                    )
-                                  : const Icon(
-                                      Icons.mic,
-                                      color: Colors.black54,
-                                      size: 22,
-                                    ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    IgnorePointer(
-                      ignoring: _isGreetingInProgress,
-                      child: Opacity(
-                        opacity: _isGreetingInProgress ? 0.3 : 1.0,
-                        child: GestureDetector(
-                          onTap: () {
-                            if (!_isGreetingInProgress) {
-                              _sendMessage();
-                              _messageController.clear();
-                              setState(() {}); // Box schrumpft
-                            }
-                          },
-                          child: MouseRegion(
-                            cursor: SystemMouseCursors.click,
-                            child: SizedBox(
-                              width: 36,
-                              height: 36,
-                              child: hasText
-                                  ? ShaderMask(
-                                      shaderCallback: (bounds) =>
-                                          const LinearGradient(
-                                            colors: [
-                                              AppColors.magenta,
-                                              AppColors.lightBlue,
-                                            ],
-                                          ).createShader(bounds),
-                                      blendMode: BlendMode.srcIn,
-                                      child: const Icon(
-                                        Icons.send,
-                                        color: Colors.white,
-                                        size: 20,
-                                      ),
-                                    )
-                                  : const Icon(
-                                      Icons.send,
-                                      color: Colors.black45,
-                                      size: 20,
-                                    ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            );
-          },
+            padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+            decoration: BoxDecoration(
+              // gesamte Leiste leicht weiß, ohne Farbstich
+              color: Colors.white.withValues(alpha: 0.3),
             ),
-            const SizedBox(height: 6),
-            _buildMtRoomFooter(),
-          ],
-        ),
-      ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _messageController,
+                  builder: (context, value, _) {
+                    final hasText = value.text.trim().isNotEmpty;
+                    return Row(
+                      children: [
+                        // Plus-Button (Anhänge)
+                        GestureDetector(
+                          onTap: () {},
+                          child: MouseRegion(
+                            cursor: SystemMouseCursors.click,
+                            child: Container(
+                              width: 36,
+                              height: 36,
+                              alignment: Alignment.center,
+                              child: const Icon(
+                                Icons.add,
+                                color: Colors.black54,
+                                size: 22,
+                              ),
+                            ),
+                          ),
+                        ),
+
+                        const SizedBox(width: 8),
+
+                        // Text-Eingabe (ohne Rahmenlinien)
+                        Expanded(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 36),
+                            child: AnimatedContainer(
+                              decoration: BoxDecoration(
+                                // Weiß-transparenter Feld-Background
+                                color: _inputFocused
+                                    ? Colors.white.withValues(alpha: 0.4)
+                                    : Colors.white.withValues(alpha: 0.3),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: Colors.white54,
+                                ), // light grey
+                              ),
+                              clipBehavior: Clip.hardEdge,
+                              duration: const Duration(milliseconds: 120),
+                              child: _ChatInputField(
+                                key: ValueKey(_isGreetingInProgress),
+                              ),
+                            ),
+                          ),
+                        ),
+
+                        const SizedBox(width: 6),
+
+                        // Rechts: Voice Recording Mic (Voice Messages + LiveKit Spracheingabe) UND Send
+                        Row(
+                          children: [
+                            // Voice Recording Mic (für Voice Messages UND LiveKit Spracheingabe)
+                            if (liveVoiceChat)
+                              IgnorePointer(
+                                ignoring: _isGreetingInProgress,
+                                child: Opacity(
+                                  opacity: _isGreetingInProgress ? 0.3 : 1.0,
+                                  child: GestureDetector(
+                                    onTap: _toggleRecording,
+                                    child: MouseRegion(
+                                      cursor: SystemMouseCursors.click,
+                                      child: SizedBox(
+                                        width: 36,
+                                        height: 36,
+                                        child: _isRecording
+                                            ? ShaderMask(
+                                                shaderCallback: (bounds) =>
+                                                    const LinearGradient(
+                                                      colors: [
+                                                        AppColors.magenta,
+                                                        AppColors.lightBlue,
+                                                      ],
+                                                    ).createShader(bounds),
+                                                blendMode: BlendMode.srcIn,
+                                                child: const Icon(
+                                                  Icons.stop,
+                                                  color: Colors.white,
+                                                  size: 22,
+                                                ),
+                                              )
+                                            : const Icon(
+                                                Icons.mic,
+                                                color: Colors.black54,
+                                                size: 22,
+                                              ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            const SizedBox(width: 6),
+                            IgnorePointer(
+                              ignoring: _isGreetingInProgress,
+                              child: Opacity(
+                                opacity: _isGreetingInProgress ? 0.3 : 1.0,
+                                child: GestureDetector(
+                                  onTap: _isGreetingInProgress || _sendingTurn
+                                      ? null
+                                      : _sendMessage,
+                                  child: MouseRegion(
+                                    cursor: SystemMouseCursors.click,
+                                    child: SizedBox(
+                                      width: 36,
+                                      height: 36,
+                                      child: hasText
+                                          ? ShaderMask(
+                                              shaderCallback: (bounds) =>
+                                                  const LinearGradient(
+                                                    colors: [
+                                                      AppColors.magenta,
+                                                      AppColors.lightBlue,
+                                                    ],
+                                                  ).createShader(bounds),
+                                              blendMode: BlendMode.srcIn,
+                                              child: const Icon(
+                                                Icons.send,
+                                                color: Colors.white,
+                                                size: 20,
+                                              ),
+                                            )
+                                          : const Icon(
+                                              Icons.send,
+                                              color: Colors.black45,
+                                              size: 20,
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    );
+                  },
+                ),
+                const SizedBox(height: 6),
+                if (liveVoiceChat) _buildMtRoomFooter(),
+              ],
+            ),
+          ),
           // Multi-Delete-Bar Overlay
           if (_isMultiDeleteMode)
             Positioned(
@@ -2622,8 +2719,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           children: [
             if (_userCredits > 0 || _lastVoiceChars > 0) ...[
               Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 margin: const EdgeInsets.only(right: 8),
                 decoration: BoxDecoration(
                   color: Colors.black.withValues(alpha: 0.7),
@@ -2633,20 +2729,14 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
                   children: [
                     Text(
                       '${_lastVoiceChars > 0 ? _lastVoiceChars : 0}/250',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 11,
-                      ),
+                      style: const TextStyle(color: Colors.white, fontSize: 11),
                     ),
                     const SizedBox(width: 6),
                     const Icon(Icons.diamond, size: 11, color: Colors.white),
                     const SizedBox(width: 2),
                     Text(
                       '$_userCredits',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 11,
-                      ),
+                      style: const TextStyle(color: Colors.white, fontSize: 11),
                     ),
                   ],
                 ),
@@ -2666,14 +2756,17 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
                           .collection('avatars')
                           .doc(avatarId)
                           .update({
-                        'training.voiceCloneChatEnabled': _voiceCloneEnabled,
-                      });
+                            'training.voiceCloneChatEnabled':
+                                _voiceCloneEnabled,
+                          });
                     } catch (_) {}
                   }
                 },
                 child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
                   decoration: BoxDecoration(
                     color: _voiceCloneEnabled
                         ? Colors.purple
@@ -2701,23 +2794,25 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
               ),
             ),
             const SizedBox(width: 8),
-        ValueListenableBuilder<bool>(
-          valueListenable: LiveKitService().connected,
-          builder: (context, connected, _) {
-            if (!connected) return const SizedBox.shrink();
-            return Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: Colors.green, // verbunden = grün
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: const Text(
-                'LKC',
-                style: TextStyle(color: Colors.white, fontSize: 11),
-              ),
-            );
-          },
+            ValueListenableBuilder<bool>(
+              valueListenable: LiveKitService().connected,
+              builder: (context, connected, _) {
+                if (!connected) return const SizedBox.shrink();
+                return Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.green, // verbunden = grün
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Text(
+                    'LKC',
+                    style: TextStyle(color: Colors.white, fontSize: 11),
+                  ),
+                );
+              },
             ),
           ],
         ),
@@ -2782,7 +2877,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       }
       return;
     }
-    
+
     // Mobile: bestehender Pfad
     try {
       // Berechtigungen und Start
@@ -2801,14 +2896,14 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         );
         return;
       }
-      
+
       // LiveKit Mikrofon aktivieren für Spracheingabe
       final room = LiveKitService().room;
       if (room != null && LiveKitService().connected.value) {
         await room.localParticipant?.setMicrophoneEnabled(true);
         debugPrint('🎤 LiveKit Microphone ENABLED for voice input');
       }
-      
+
       _silenceMs = 0;
       await _startNewSegment();
       if (mounted) setState(() => _isRecording = true);
@@ -2823,8 +2918,8 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     if (kIsWeb) {
       path = null;
     } else {
-    final dir = await getTemporaryDirectory();
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
+      final dir = await getTemporaryDirectory();
+      final timestamp = DateTime.now().millisecondsSinceEpoch;
       path = '${dir.path}/segment_$timestamp.wav';
     }
 
@@ -2887,16 +2982,17 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         final bytes = await WebAudioRecorder.stop();
         if (!mounted) return;
         setState(() => _isRecording = false);
-        if (bytes != null) await _sendTranscription(await SttService.transcribeWebBlob(bytes));
+        if (bytes != null)
+          await _sendTranscription(await SttService.transcribeWebBlob(bytes));
         return;
       }
       _ampSub?.cancel();
       final path = await _recorder.stop();
       setState(() => _isRecording = false);
-      
+
       // LiveKit Mikrofon NICHT deaktivieren - bleibt an für weitere Eingaben
       // User kann es manuell ausschalten wenn gewünscht
-      
+
       final filePath = path ?? _lastRecordingPath;
       if (filePath == null || filePath.isEmpty) {
         _showSystemSnack('Keine Audiodatei aufgenommen');
@@ -2933,8 +3029,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     _showSystemSnack('Spracheingabe erkannt: "${text.trim()}"');
     await Future.delayed(const Duration(milliseconds: 300));
     if (!mounted) return;
-    _sendMessage();
-    _messageController.clear();
+    await _sendMessage();
   }
 
   Future<String?> _transcribeWithWhisper(File audioFile) async {
@@ -2991,6 +3086,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
   // TTS global abschaltbar: Wenn TTS_ENABLED in .env auf '0'/'false'/'off' steht → nur Text
   bool _isTtsEnabled() {
+    if (!liveVoiceChat) return false;
     final v = (dotenv.env['TTS_ENABLED'] ?? '').trim().toLowerCase();
     if (v == '0' || v == 'false' || v == 'off') return false;
     return _voiceCloneEnabled; // zusätzlich per UI toggelbar
@@ -3007,7 +3103,18 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     final raw = _messageController.text;
     // Verhindere Kosten: Nur senden, wenn echter Inhalt vorhanden ist
     final text = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (text.isNotEmpty) {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final avatar = _avatarData?.id;
+    if (text.isEmpty ||
+        uid == null ||
+        avatar == null ||
+        _sendingTurn ||
+        _isGreetingInProgress) {
+      return;
+    }
+    setState(() => _sendingTurn = true);
+    _messageController.clear();
+    try {
       // Lazy-start MuseTalk beim ersten Sprechen (Kostenbremse)
       if (!_firstValidSend) {
         _firstValidSend = true;
@@ -3018,6 +3125,11 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         await _lipsync.stop();
       } catch (_) {}
 
+      if (!mounted ||
+          FirebaseAuth.instance.currentUser?.uid != uid ||
+          _avatarData?.id != avatar) {
+        return;
+      }
       // text ist bereits getrimmt/normalisiert
       // Direkte Beantwortung: "Weißt du, wer ich bin?"
       final whoAmI = RegExp(
@@ -3028,13 +3140,11 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           (_partnerName != null && _partnerName!.isNotEmpty)) {
         final first = _shortFirstName(_partnerName ?? '');
         final suffix = _affectionateSuffix();
-        await _botSay('Klar – du bist $first${suffix.replaceFirst(',', '')}');
         await _addMessage(text, true);
-        _messageController.clear();
+        await _botSay('Klar – du bist $first${suffix.replaceFirst(',', '')}');
         return;
       }
-      await _addMessage(text, true, skipPersist: false); // Backend speichert User + Avatar Message!
-      _messageController.clear();
+
       // Falls wir gerade auf Bestätigung warten
       if (_awaitingNameConfirm) {
         final useFull = _isAffirmative(text);
@@ -3042,6 +3152,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             ? (_pendingFullName ?? _pendingLooseName)
             : _pendingLooseName;
         if (nameToSave != null && nameToSave.isNotEmpty) {
+          await _addMessage(text, true);
           _isKnownPartner = _pendingIsKnownPartner;
           _savePartnerName(nameToSave);
           await _botSay(_friendlyGreet(_shortFirstName(nameToSave)));
@@ -3066,6 +3177,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         if (candidate != null &&
             candidate.isNotEmpty &&
             candidate.toLowerCase() != (_partnerName ?? '').toLowerCase()) {
+          await _addMessage(text, true);
           _isKnownPartner = true;
           _savePartnerName(candidate);
           final first = _shortFirstName(candidate);
@@ -3077,10 +3189,48 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         }
       }
 
-      // ALLES direkt zu Backend → Pinecone/OpenAI entscheidet
-      if (text.isNotEmpty) {
-        _chatWithBackend(text);
+      final db = FirebaseFirestore.instance;
+      final key =
+          'hauau.pendingChatTurn.${jsonEncode([db.app.options.projectId, uid, avatar])}';
+      final digest = sha256.convert(utf8.encode(text)).toString();
+      final previous = _retryTurn;
+      var id =
+          previous?.uid == uid &&
+              previous?.avatar == avatar &&
+              previous?.text == text
+          ? previous!.id
+          : db.collection('avatarUserChats').doc().id;
+      SharedPreferences? prefs;
+      try {
+        prefs = await SharedPreferences.getInstance();
+        final saved = prefs.getStringList(key);
+        if (saved != null && saved.length == 2 && saved.first == digest) {
+          id = saved.last;
+        }
+        await prefs.setStringList(key, [digest, id]);
+      } catch (_) {
+        // Storage can be unavailable in private browsing. In-session retries keep the same key.
       }
+      if (!mounted ||
+          FirebaseAuth.instance.currentUser?.uid != uid ||
+          _avatarData?.id != avatar) {
+        return;
+      }
+      _retryTurn = (uid: uid, avatar: avatar, text: text, id: id);
+      await _addMessage(text, true, id: 'u-$id', skipPersist: true);
+      await _chatWithBackend(text, id, uid, avatar, () async {
+        _retryTurn = null;
+        try {
+          final saved = prefs?.getStringList(key);
+          if (saved != null && saved.length == 2 && saved.last == id) {
+            await prefs?.remove(key);
+          }
+        } catch (_) {
+          // The canonical reply is already committed by the server.
+        }
+      });
+    } finally {
+      if (mounted) setState(() => _sendingTurn = false);
     }
   }
 
@@ -3090,7 +3240,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       debugPrint('⚠️ _botSay aborted: Screen disposed');
       return;
     }
-    
+
     // Rate-Limiting: Prüfe letzte TTS-Anfrage
     final now = DateTime.now();
     if (_lastTtsRequestTime != null) {
@@ -3128,7 +3278,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
         if (creditsNeeded > 0) {
           final ok = await CreditsService.trySpendCredits(
-            credits: creditsNeeded,
+            credits: creditsNeeded * 10,
             actionType: 'voiceCloneChat',
             avatarId: _avatarData?.id,
             metadata: {'chars': charCount},
@@ -3149,13 +3299,12 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           _voiceCloneTotalChars = newTotal;
           _lastVoiceChars = newTotal % 250;
           if (creditsNeeded > 0) {
-            _userCredits =
-                (_userCredits - creditsNeeded).clamp(0, 1000000);
+            _userCredits = (_userCredits - creditsNeeded).clamp(0, 1000000);
           }
         });
       }
     } catch (e) {
-      debugPrint('⚠️ VoiceClone Chat Credits Fehler: $e');
+      debugPrint('⚠️ VoiceClone Chat Credits Fehler: ${e.runtimeType}');
     }
 
     // PRIORITÄT: Streaming (schnell!)
@@ -3168,14 +3317,12 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       try {
         await _lipsync.speak(text, _cachedVoiceId!);
       } catch (e) {
-        debugPrint('⚠️ Lipsync speak error: $e');
+        debugPrint('⚠️ Lipsync speak error: ${e.runtimeType}');
       }
       return; // ← KEIN Backend-MP3!
     }
 
-    debugPrint(
-      '⚠️ Fallback: Kein Streaming (voiceId: $_cachedVoiceId, stream: ${_lipsync.visemeStream != null})',
-    );
+    debugPrint('Streaming unavailable');
 
     String? path;
     if (!_isTtsEnabled()) {
@@ -3256,12 +3403,10 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           }
         }
       } else {
-        debugPrint(
-          'TTS-HTTP: ${res.statusCode} ${res.body.substring(0, res.body.length > 120 ? 120 : res.body.length)}',
-        );
+        debugPrint('TTS-HTTP: ${res.statusCode}');
       }
     } catch (e) {
-      debugPrint('TTS-Fehler: $e');
+      debugPrint('TTS-Fehler: ${e.runtimeType}');
     }
     await _addMessage(text, false, audioPath: path);
     if (path != null) {
@@ -3269,104 +3414,65 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     }
   }
 
-  Future<String?> _ensureTtsForText(String text) async {
-    // Rate-Limiting: Prüfe letzte TTS-Anfrage
-    final now = DateTime.now();
-    if (_lastTtsRequestTime != null) {
-      final diff = now.difference(_lastTtsRequestTime!).inMilliseconds;
-      if (diff < _minTtsDelayMs) {
-        debugPrint('⏳ TTS Rate-Limit: Warte ${_minTtsDelayMs - diff}ms');
-        await Future.delayed(Duration(milliseconds: _minTtsDelayMs - diff));
-      }
-    }
-    _lastTtsRequestTime = DateTime.now();
-
-    try {
-      // Verwende dedizierte TTS‑Basis‑URL
-      String base2 = EnvService.ttsApiBaseUrl();
-      if (base2.isEmpty) base2 = AppConfig.backendUrl;
-      final bool isCf2 = EnvService.ttsIsCloudFunctions(base2);
-      final String ttsPath2 = EnvService.ttsEndpointPath(base2);
-      final uri = Uri.parse('$base2$ttsPath2');
-      String? idToken;
-      try { idToken = await FirebaseAuth.instance.currentUser?.getIdToken(); } catch (_) {}
-      String? voiceId = (_avatarData?.training != null)
-          ? (_avatarData?.training?['voice'] != null
-                ? (_avatarData?.training?['voice']?['elevenVoiceId'] as String?)
-                : null)
-          : null;
-      if (voiceId == null || voiceId.isEmpty) {
-        voiceId = await _reloadVoiceIdFromFirestore();
-      }
-      final payload = <String, dynamic>{'text': text};
-      // Immer die geklonte Stimme verwenden
-      if (voiceId != null) {
-        if (isCf2) {
-          payload['voiceId'] = voiceId;
-        } else {
-          payload['voice_id'] = voiceId;
-        }
-      } else {
-        _showSystemSnack('Keine geklonte Stimme verfügbar');
-        return null;
-      }
-      final double? stability = (_avatarData?.training != null)
-          ? (_avatarData?.training?['voice'] != null
-                ? (_avatarData?.training?['voice']?['stability'] as num?)
-                      ?.toDouble()
-                : null)
-          : null;
-      final double? similarity = (_avatarData?.training != null)
-          ? (_avatarData?.training?['voice'] != null
-                ? (_avatarData?.training?['voice']?['similarity'] as num?)
-                      ?.toDouble()
-                : null)
-          : null;
-      if (stability != null) payload['stability'] = stability;
-      if (similarity != null) payload['similarity'] = similarity;
-      final headers = {
-        'Content-Type': 'application/json',
-        if (idToken != null && idToken.isNotEmpty) 'Authorization': 'Bearer $idToken',
-      };
-      final res = await http
+  Future<void> _playReplyAudio(
+    String answer,
+    String? encoded,
+    String uid,
+    String avatarId,
+    bool Function() current,
+  ) async {
+    if (!current()) return;
+    Uint8List? bytes;
+    if (encoded != null && encoded.isNotEmpty) {
+      bytes = base64Decode(encoded);
+    } else {
+      final base = EnvService.ttsApiBaseUrl();
+      final isCf = EnvService.ttsIsCloudFunctions(base);
+      final voice = _avatarData?.training?['voice'];
+      final voiceId =
+          _cachedVoiceId ??
+          (voice is Map ? voice['elevenVoiceId'] as String? : null);
+      final headers = await firebaseJsonHeaders();
+      if (!current()) return;
+      final response = await http
           .post(
-            uri,
+            Uri.parse('$base${EnvService.ttsEndpointPath(base)}'),
             headers: headers,
-            body: jsonEncode(payload),
+            body: jsonEncode({
+              'text': answer,
+              if (isCf) 'userId': uid else 'user_id': uid,
+              if (isCf) 'avatarId': avatarId else 'avatar_id': avatarId,
+              (isCf ? 'voiceId' : 'voice_id'): ?voiceId,
+              if (voice is Map && voice['stability'] is num)
+                'stability': voice['stability'],
+              if (voice is Map && voice['similarity'] is num)
+                'similarity': voice['similarity'],
+            }),
           )
           .timeout(const Duration(seconds: 30));
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        final dir = await getTemporaryDirectory();
-        final file = File(
-          '${dir.path}/tts_on_demand_${DateTime.now().millisecondsSinceEpoch}.mp3',
-        );
-        if (isCf2 || (res.headers['content-type'] ?? '').contains('audio/')) {
-          await file.writeAsBytes(res.bodyBytes, flush: true);
-          return file.path;
-        } else {
-          final Map<String, dynamic> j =
-              jsonDecode(res.body) as Map<String, dynamic>;
-          final String? b64 = j['audio_b64'] as String?;
-          if (b64 != null && b64.isNotEmpty) {
-            await file.writeAsBytes(base64Decode(b64), flush: true);
-            return file.path;
-          }
-        }
+      if (!current() || response.statusCode != 200) return;
+      if ((response.headers['content-type'] ?? '').contains('audio/') || isCf) {
+        bytes = response.bodyBytes;
       } else {
-        _showSystemSnack(
-          'TTS-HTTP: ${res.statusCode} ${res.body.substring(0, res.body.length > 120 ? 120 : res.body.length)}',
-        );
+        final audio = (jsonDecode(response.body) as Map)['audio_b64'];
+        if (audio is String && audio.isNotEmpty) bytes = base64Decode(audio);
       }
-    } catch (e) {
-      _showSystemSnack('TTS-Fehler: $e');
     }
-    return null;
+    if (!current() || bytes == null || bytes.isEmpty) return;
+    await _player.stop();
+    if (!current()) return;
+    await _player.setAudioSource(
+      AudioSource.uri(Uri.dataFromBytes(bytes, mimeType: 'audio/mpeg')),
+    );
+    if (!current()) return;
+    await _player.setLoopMode(LoopMode.off);
+    if (current()) await _player.play();
   }
 
   Future<String?> _reloadVoiceIdFromFirestore() async {
     try {
       final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null || _avatarData == null) return null;
+      if (uid == null || _avatarData?.userId != uid) return null;
       final fs = FirebaseFirestore.instance;
       final doc = await fs
           .collection('users')
@@ -3404,16 +3510,17 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     }
   }
 
-  Future<void> _addMessage(String text, bool isUser, {String? audioPath, bool skipPersist = false}) async {
-    debugPrint('💬 _addMessage: isUser=$isUser, skipPersist=$skipPersist, text="${text.substring(0, text.length > 30 ? 30 : text.length)}..."');
+  Future<void> _addMessage(
+    String text,
+    bool isUser, {
+    String? audioPath,
+    String? id,
+    bool skipPersist = false,
+  }) async {
     if (!mounted) return;
-    
-    // Generate messageId
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final messageId = 'msg-$timestamp-${uid?.substring(0, 6) ?? 'anon'}';
-    
-    // IMMER hinzufügen (kein Dedupe!)
+    final messageId =
+        id ?? FirebaseFirestore.instance.collection('avatarUserChats').doc().id;
+    if (_messages.any((message) => message.messageId == messageId)) return;
     setState(() {
       _messages.add(
         ChatMessage(
@@ -3425,194 +3532,139 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       );
     });
     _scrollToBottom();
-    
+
     // WICHTIG: await damit Message in Firebase ist bevor Icon gesetzt werden kann
-    await _persistMessage(messageId: messageId, text: text, isUser: isUser, skipPersist: skipPersist);
+    await _persistMessage(
+      messageId: messageId,
+      text: text,
+      isUser: isUser,
+      skipPersist: skipPersist,
+    );
   }
 
-  Future<void> _chatWithBackend(String userText) async {
-    debugPrint('🔥 _chatWithBackend CALLED with: "$userText"');
-    debugPrint('🔥 LiveKit connected: ${LiveKitService().connected.value}');
-    debugPrint('🔥 LiveKit room: ${LiveKitService().roomName}');
-    debugPrint('🔥 BitHuman agentId: ${_avatarData?.liveAvatar?['agentId']}');
-    
-    if (_avatarData == null) {
-      debugPrint('❌ No avatarData - aborting chat');
-      return;
-    }
+  Future<void> _chatWithBackend(
+    String userText,
+    String turnId,
+    String uid,
+    String avatarId,
+    Future<void> Function() acknowledge,
+  ) async {
+    bool current() =>
+        mounted &&
+        FirebaseAuth.instance.currentUser?.uid == uid &&
+        _avatarData?.id == avatarId;
+
+    if (!current()) return;
     setState(() {
       _isTyping = true;
       _isProcessingResponse = true;
     });
     try {
-      final user = FirebaseAuth.instance.currentUser;
-      if (user == null) {
-        _showSystemSnack('Nicht angemeldet');
-        if (mounted) setState(() => _isProcessingResponse = false);
-        return;
-      }
-      final uid = user.uid;
-      // CHAT: Python Memory API (gleicher Pinecone-Index/Namensraum wie Inserts)
-      final base = EnvService.memoryApiBaseUrl();
-      final chatUri = Uri.parse('$base/avatar/chat');
-      // Fallback: Cloud Function im Hauau-Prod-Projekt
-      final fallbackUri = Uri.parse('${EnvService.cloudFunctionsBaseUrl()}/avatarChat');
-
-      // Stimme robust ermitteln
-      String? voiceId = (_avatarData?.training != null)
-          ? (_avatarData?.training?['voice'] != null
-                ? (_avatarData?.training?['voice']?['elevenVoiceId'])
-                : null)
-          : null;
-      if (voiceId == null || (voiceId.isEmpty)) {
-        voiceId = await _reloadVoiceIdFromFirestore();
-      }
-      Future<Map<String, dynamic>?> primary() async {
-        // Nutzer-Zielsprache aus Firestore/Provider (optional)
-        String? lang;
-        try {
-          final doc = await FirebaseFirestore.instance
-              .collection('users')
-              .doc(uid)
-              .get()
-              .timeout(const Duration(seconds: 3));
-          lang = (doc.data()?['language'] as String?)?.trim();
-        } catch (_) {}
-        final replyLang = (lang == null || lang.isEmpty) ? 'de' : lang;
-        String? idToken;
-        try { idToken = await FirebaseAuth.instance.currentUser?.getIdToken(); } catch (_) {}
-        final headers = {
-          'Content-Type': 'application/json',
-          if (idToken != null && idToken.isNotEmpty) 'Authorization': 'Bearer $idToken',
-        };
-        debugPrint('🌐 Calling backend: $chatUri');
-        debugPrint('📤 Payload: userId=$uid, avatarId=${_avatarData?.id}, message=$userText, room=${LiveKitService().roomName}');
-        
-        http.Response res;
-        // 1) Cloud Function zuerst (stabil), Python als Fallback
-        try {
-          debugPrint('🌐 Calling CF avatarChat: $fallbackUri');
-          res = await http
-              .post(
-                fallbackUri,
-                headers: headers,
-                body: jsonEncode({
-                  'userId': uid,
-                  'avatarId': _avatarData?.id ?? '',
-                  'message': userText,
-                  'voiceId': (voiceId is String && voiceId.isNotEmpty) ? voiceId : null,
-                  'room': LiveKitService().roomName,
-                }),
-              )
-              .timeout(const Duration(seconds: 60));
-        } catch (_) {
-          res = http.Response('', 599);
-        }
-        if (!(res.statusCode >= 200 && res.statusCode < 300)) {
-          try {
-          debugPrint('🌐 CF fehlgeschlagen (${res.statusCode}) → Fallback Python /avatar/chat: $chatUri');
-            res = await http
-                .post(
-                  chatUri,
-                  headers: headers,
-                  body: jsonEncode({
+      if (!current()) return;
+      final replyLang = context.read<LocalizationService>().activeCode;
+      final cfBase = EnvService.cloudFunctionsBaseUrl();
+      final pythonBase = EnvService.memoryApiBaseUrl();
+      final headers = await firebaseJsonHeaders();
+      final media = _activeTimelineItem;
+      final scope = media == null ? null : preparedMediaScope(media);
+      final offset = DateTime.now().timeZoneOffset.inMinutes;
+      final res = await submitAvatarChatTurn(
+        stillAuthorized: current,
+        post: (python) => http.post(
+          Uri.parse(python ? '$pythonBase/avatar/chat' : '$cfBase/avatarChat'),
+          headers: headers,
+          body: jsonEncode(
+            python
+                ? {
                     'user_id': uid,
-                    'avatar_id': _avatarData?.id ?? '',
+                    'avatar_id': avatarId,
+                    'turn_id': turnId,
                     'message': userText,
-                    'voice_id': (voiceId is String && voiceId.isNotEmpty) ? voiceId : null,
-                  }),
-                )
-                .timeout(const Duration(seconds: 60));
-          } catch (e) {
-            debugPrint('❌ Python /avatar/chat Fehler: $e');
+                    'target_language': replyLang,
+                    'media_scope': ?scope,
+                    'utc_offset_minutes': offset,
+                  }
+                : {
+                    'userId': uid,
+                    'avatarId': avatarId,
+                    'turnId': turnId,
+                    'mediaScope': ?scope,
+                    'utcOffsetMinutes': offset,
+                    'message': userText,
+                    if (_isTtsEnabled() && _lipsync.visemeStream == null)
+                      'room': LiveKitService().roomName,
+                  },
+          ),
+        ),
+      );
+      if (!current()) return;
+      final answer = (res['answer'] as String).trim();
+      await acknowledge();
+      if (!current()) return;
+      await _addMessage(answer, false, id: 'a-$turnId', skipPersist: true);
+      Future<void> playAudio() async {
+        try {
+          await _playReplyAudio(
+            answer,
+            res['tts_audio_b64'] as String?,
+            uid,
+            avatarId,
+            () => current() && _isTtsEnabled(),
+          );
+        } catch (_) {
+          if (current()) {
+            _showSystemSnack('Audio konnte nicht wiedergegeben werden.');
           }
         }
-        
-        debugPrint('📥 Backend status: ${res.statusCode}');
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          final body = jsonDecode(res.body) as Map<String, dynamic>;
-          debugPrint('✅ Backend success: ${body.keys.toList()}');
-          return body;
-        } else {
-          debugPrint('❌ Backend error: ${res.statusCode} ${res.body}');
-        }
-        return null;
       }
 
-      final res = await primary().timeout(const Duration(seconds: 90));  // Erhöht für Cold Start
-      debugPrint('📥 Backend response received: ${res != null}');
-
-      final answer = (res?['answer'] as String?)?.trim();
-      debugPrint('💬 Answer from backend: ${answer != null ? "\"${answer.substring(0, answer.length > 50 ? 50 : answer.length)}...\"" : "NULL"}');
-      
-      if (answer == null || answer.isEmpty) {
-        debugPrint('❌ No answer from backend');
-        _showSystemSnack('Chat nicht verfügbar (keine Antwort)');
-        if (mounted) setState(() => _isProcessingResponse = false);
-      } else {
-        debugPrint('✅ Got answer, adding message and processing TTS...');
-        await _addMessage(answer, false, skipPersist: false); // Backend hat schon gespeichert!
-
-        // DEBUG: Check Streaming Conditions
-        debugPrint(
-          '💬 Chat Response: stream=${_lipsync.visemeStream != null}, voiceId=${_cachedVoiceId != null ? _cachedVoiceId!.substring(0, 8) : "NULL"}',
+      try {
+        await playAvatarReply(
+          enabled: _isTtsEnabled,
+          current: current,
+          serverConfirmed:
+              res['speakTriggered'] == true ||
+              res['speechStatus'] == 'accepted',
+          deliveryUnknown: res['speechStatus'] == 'unknown',
+          offerManualPlayback: () {
+            final loc = context.read<LocalizationService>();
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(loc.t('chat.audioUnconfirmed')),
+                action: SnackBarAction(
+                  label: loc.t('avatars.details.playTooltip'),
+                  onPressed: () => unawaited(playAudio()),
+                ),
+              ),
+            );
+          },
+          stream:
+              _lipsync.visemeStream != null &&
+                  (_cachedVoiceId?.isNotEmpty ?? false)
+              ? () => _lipsync.speak(answer, _cachedVoiceId!)
+              : null,
+          audio: playAudio,
         );
-
-        // Wenn TTS deaktiviert → nur Text (kein Streaming/MP3)
-        if (!_isTtsEnabled()) {
-          debugPrint('📝 TTS disabled → text-only (skip audio)');
-          if (mounted) setState(() => _isProcessingResponse = false);
-        } else if (_lipsync.visemeStream != null &&
-            _cachedVoiceId != null &&
-            _cachedVoiceId!.isNotEmpty) {
-          debugPrint('🚀 Chat: Using STREAMING audio to BitHuman Agent');
-          debugPrint('🎤 VoiceID: ${_cachedVoiceId!.substring(0, 8)}...');
-          debugPrint('📝 Text to speak: "${answer.substring(0, answer.length > 100 ? 100 : answer.length)}..."');
-          try {
-            await _lipsync.speak(answer, _cachedVoiceId!);
-            debugPrint('✅ Lipsync speak completed');
-          } catch (e) {
-            debugPrint('⚠️ Lipsync speak error: $e');
-          } finally {
-            if (mounted) setState(() => _isProcessingResponse = false);
-          }
-          // KEIN return! finally muss ausgeführt werden!
-        } else {
-          // FALLBACK: Backend-MP3 (langsam, ~3 Sekunden)
-          if (_isTtsEnabled()) {
-            debugPrint('⚠️ Chat: Fallback to Backend MP3');
-            final tts = res?['tts_audio_b64'] as String?;
-            if (tts != null && tts.isNotEmpty) {
-              try {
-                await _stopPlayback();
-                final bytes = base64Decode(tts);
-                final dir = await getTemporaryDirectory();
-                final file = File(
-                  '${dir.path}/avatar_tts_${DateTime.now().millisecondsSinceEpoch}.mp3',
-                );
-                await file.writeAsBytes(bytes, flush: true);
-                _lastRecordingPath = file.path;
-                await _playAudioAtPath(file.path);
-                // Warte auf Playback-Ende
-                await _player.playerStateStream.firstWhere((state) => 
-                  state.processingState == ProcessingState.completed);
-                if (mounted) setState(() => _isProcessingResponse = false);
-              } catch (_) {
-                if (mounted) setState(() => _isProcessingResponse = false);
-              }
-            } else {
-              if (mounted) setState(() => _isProcessingResponse = false);
-            }
-          } else {
-            if (mounted) setState(() => _isProcessingResponse = false);
-          }
+      } catch (_) {
+        if (current()) {
+          _showSystemSnack('Audio konnte nicht wiedergegeben werden.');
         }
       }
     } catch (e) {
-      _showSystemSnack('Chat fehlgeschlagen: $e');
-      if (mounted) setState(() => _isProcessingResponse = false);
+      if (current()) {
+        if (_retryTurn?.id == turnId && _messageController.text.isEmpty) {
+          _messageController.text = userText;
+        }
+        _showSystemSnack('Chat fehlgeschlagen: $e');
+        setState(() => _isProcessingResponse = false);
+      }
     } finally {
-      if (mounted) setState(() => _isTyping = false);
+      if (current()) {
+        setState(() {
+          _isTyping = false;
+          _isProcessingResponse = false;
+        });
+      }
     }
   }
 
@@ -3646,7 +3698,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     }
   }
 
-
   Future<void> _persistMessage({
     required String messageId,
     required String text,
@@ -3654,10 +3705,12 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     bool skipPersist = false, // Wenn true: Backend hat schon gespeichert
   }) async {
     if (skipPersist) {
-      debugPrint('⏭️ Skip persist: Backend hat diese Message schon gespeichert');
+      debugPrint(
+        '⏭️ Skip persist: Backend hat diese Message schon gespeichert',
+      );
       return;
     }
-    
+
     try {
       if (_avatarData == null) {
         debugPrint('⚠️ Cannot persist: _avatarData is null');
@@ -3671,9 +3724,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       final fs = FirebaseFirestore.instance;
       final chatId = '${uid}_${_avatarData!.id}';
       final timestamp = DateTime.now().millisecondsSinceEpoch;
-      
-      debugPrint('💾 Speichere ${isUser ? "USER" : "AVATAR"} Message: avatarUserChats/$chatId/messages/$messageId');
-      
+
       // Backend-kompatibles Format + highlightIcon
       await fs
           .collection('avatarUserChats')
@@ -3690,10 +3741,8 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
             'isUser': isUser,
             // highlightIcon wird später via set(merge: true) gesetzt
           });
-      
-      debugPrint('✅ ${isUser ? "USER" : "AVATAR"} Message gespeichert: "${text.substring(0, text.length > 30 ? 30 : text.length)}..."');
     } catch (e) {
-      debugPrint('❌ _persistMessage Fehler: $e');
+      debugPrint('❌ _persistMessage Fehler: ${e.runtimeType}');
     }
   }
 
@@ -3704,13 +3753,12 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
   // Initial Messages prüfen (nur Count, keine Daten laden)
   Future<void> _loadInitialMessages() async {
-      if (_historyLoaded) return; // Nur einmal prüfen
-      if (_avatarData == null) return;
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) return;
+    if (_historyLoaded) return; // Nur einmal prüfen
+    if (_avatarData == null) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
 
     final chatId = '${uid}_${_avatarData!.id}';
-    debugPrint('📥 Prüfe Messages für chatId: $chatId');
 
     try {
       final snapshot = await FirebaseFirestore.instance
@@ -3727,14 +3775,15 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       if (!mounted) return;
 
       // NUR FLAG setzen für "Ältere Nachrichten" Link, KEINE Messages laden!
-        setState(() {
-        _hasMoreMessages = snapshot.docs.isNotEmpty; // Link zeigen wenn Messages da
+      setState(() {
+        _hasMoreMessages =
+            snapshot.docs.isNotEmpty; // Link zeigen wenn Messages da
         _historyLoaded = true;
       });
-      
+
       debugPrint('✅ Link aktiv: $_hasMoreMessages');
     } catch (e) {
-      debugPrint('❌ Messages prüfen fehlgeschlagen: $e');
+      debugPrint('❌ Messages prüfen fehlgeschlagen: ${e.runtimeType}');
       setState(() => _historyLoaded = true);
     }
   }
@@ -3742,30 +3791,31 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   // Messages laden (Infinite Scroll - OHNE startAfter beim 1. Mal)
   Future<void> _loadMoreMessages() async {
     if (_avatarData == null || _isLoadingMore) return;
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
 
-    debugPrint('📥 _loadMoreMessages: Start... (_lastMessageDoc=${_lastMessageDoc?.id ?? "null"})');
     setState(() => _isLoadingMore = true);
 
     try {
       final chatId = '${uid}_${_avatarData!.id}';
-      
+
       // Query: Wenn _lastMessageDoc null → Start vom Anfang, sonst nach letztem Doc
       var query = FirebaseFirestore.instance
           .collection('avatarUserChats')
           .doc(chatId)
           .collection('messages')
           .orderBy('timestamp', descending: true);
-      
+
       if (_lastMessageDoc != null) {
-        debugPrint('📥 Query: startAfter ${_lastMessageDoc!.id}');
         query = query.startAfterDocument(_lastMessageDoc!);
       } else {
         debugPrint('📥 Query: Start vom Anfang (1. Load)');
       }
-      
-      final snapshot = await query.limit(20).get().timeout(const Duration(seconds: 10));
+
+      final snapshot = await query
+          .limit(20)
+          .get()
+          .timeout(const Duration(seconds: 10));
 
       debugPrint('📥 Gefunden: ${snapshot.docs.length} Messages');
 
@@ -3775,10 +3825,10 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       for (var doc in snapshot.docs) {
         final data = doc.data();
         final ts = data['timestamp'] as int?;
-        final timestamp = ts != null 
+        final timestamp = ts != null
             ? DateTime.fromMillisecondsSinceEpoch(ts)
             : DateTime.now();
-        
+
         // Backend-Format: sender + content ODER altes Format: isUser + text
         final sender = data['sender'] as String?;
         final content = data['content'] as String?;
@@ -3786,26 +3836,34 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         final text = content ?? data['text'] as String? ?? '';
         final messageId = doc.id; // Firestore doc ID als messageId
         final highlightIcon = data['highlightIcon'] as String?;
-        
-        messages.add(ChatMessage(
-          messageId: messageId,
-          text: text,
-          isUser: isUser,
-          timestamp: timestamp,
-          highlightIcon: highlightIcon,
-        ));
+
+        messages.add(
+          ChatMessage(
+            messageId: messageId,
+            text: text,
+            isUser: isUser,
+            timestamp: timestamp,
+            highlightIcon: highlightIcon,
+          ),
+        );
       }
 
       setState(() {
-        _messages.insertAll(0, messages.reversed); // Älteste zuerst
+        final visible = _messages.map((message) => message.messageId).toSet();
+        _messages.insertAll(
+          0,
+          messages.reversed.where((message) => visible.add(message.messageId)),
+        );
         _lastMessageDoc = snapshot.docs.isNotEmpty ? snapshot.docs.last : null;
         _hasMoreMessages = snapshot.docs.length == 20;
         _isLoadingMore = false;
       });
-      
-      debugPrint('✅ ${messages.length} Messages geladen. Total: ${_messages.length}');
+
+      debugPrint(
+        '✅ ${messages.length} Messages geladen. Total: ${_messages.length}',
+      );
     } catch (e) {
-      debugPrint('❌ Messages laden fehlgeschlagen: $e');
+      debugPrint('❌ Messages laden fehlgeschlagen: ${e.runtimeType}');
       if (mounted) {
         setState(() => _isLoadingMore = false);
       }
@@ -3867,7 +3925,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           }
         }
       }
-      
+
       // Letzter Fallback: user.displayName (Anzeigename aus Firebase Auth)
       if (_partnerName == null || _partnerName!.isEmpty) {
         final displayName = FirebaseAuth.instance.currentUser?.displayName;
@@ -4025,9 +4083,10 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   bool _looksLikeQuestion(String text) {
     final s = text.trim().toLowerCase();
     if (s.contains('?')) return true;
-    return RegExp(r'\b(wie|was|wer|wo|warum|wann|wieviel|wieviele|bist|hast|kannst|soll|darf|möchtest|magst|nun|sonst|weiter|noch)\b',
-            caseSensitive: false)
-        .hasMatch(s);
+    return RegExp(
+      r'\b(wie|was|wer|wo|warum|wann|wieviel|wieviele|bist|hast|kannst|soll|darf|möchtest|magst|nun|sonst|weiter|noch)\b',
+      caseSensitive: false,
+    ).hasMatch(s);
   }
 
   // Extrahiert Kosenamen aus der Eingabe
@@ -4104,36 +4163,56 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         .join(' ');
   }
 
-
   Future<void> _saveInsight(
     String fullText, {
     String source = 'insight',
     String? fileName,
   }) async {
+    final avatarId = _avatarData?.id;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (avatarId == null || uid == null) return;
+    bool current() =>
+        mounted &&
+        _avatarData?.id == avatarId &&
+        FirebaseAuth.instance.currentUser?.uid == uid;
     try {
-      if (_avatarData == null) return;
-      final uid = FirebaseAuth.instance.currentUser!.uid;
       // Pinecone Memory Insert nutzt PINECONE_API_BASE_URL
       String base = EnvService.pineconeApiBaseUrl();
       if (base.isEmpty) base = AppConfig.backendUrl;
       final uri = Uri.parse('$base/avatar/memory/insert');
       final payload = {
         'user_id': uid,
-        'avatar_id': _avatarData?.id ?? '',
+        'avatar_id': avatarId,
         'full_text': fullText,
         'source': source,
-        if (fileName != null) 'file_name': fileName,
+        'file_name': ?fileName,
       };
-      final res = await http.post(
-        uri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(payload),
-      ).timeout(const Duration(seconds: 10));
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        _showSystemSnack('Memory insert fehlgeschlagen: ${res.statusCode}');
+      bool showedPending = false;
+      while (current()) {
+        final headers = await firebaseJsonHeaders();
+        if (!current()) return;
+        final res = await http.post(
+          uri,
+          headers: headers,
+          body: jsonEncode(payload),
+        );
+        if (!current()) return;
+        if (res.statusCode != 202) {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            _showSystemSnack('Memory insert fehlgeschlagen: ${res.statusCode}');
+          }
+          return;
+        }
+        if (!showedPending && mounted) {
+          _showSystemSnack(
+            context.read<LocalizationService>().t('avatars.details.savingData'),
+          );
+          showedPending = true;
+        }
+        await Future<void>.delayed(const Duration(seconds: 2));
       }
     } catch (e) {
-      _showSystemSnack('Memory insert Fehler: $e');
+      if (current()) _showSystemSnack('Memory insert Fehler: $e');
     }
   }
 
@@ -4192,7 +4271,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         '✅ Preload fertig: Chunk2=${_chunk2Controller != null ? "OK" : "FAIL"}, Chunk3=${_chunk3Controller != null ? "OK" : "FAIL"}, idle=${_idleController != null ? "OK (init=${_idleController!.value.isInitialized})" : "FAIL"}',
       );
     } catch (e) {
-      debugPrint('⚠️ Preload Error: $e');
+      debugPrint('⚠️ Preload Error: ${e.runtimeType}');
     }
   }
 
@@ -4203,7 +4282,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       debugPrint('✅ Chunk$chunkNum preloaded');
       return ctrl;
     } catch (e) {
-      debugPrint('⚠️ Chunk$chunkNum load failed: $e');
+      debugPrint('⚠️ Chunk$chunkNum load failed: ${e.runtimeType}');
       return null;
     }
   }
@@ -4216,7 +4295,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       debugPrint('✅ idle.mp4 (10s Loop) preloaded');
       return ctrl;
     } catch (e) {
-      debugPrint('⚠️ idle.mp4 load failed: $e');
+      debugPrint('⚠️ idle.mp4 load failed: ${e.runtimeType}');
       return null;
     }
   }
@@ -4284,7 +4363,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   }
 
   void _playIdleLoop() {
-    debugPrint('🔧 _playIdleLoop called: _idleController=${_idleController != null ? "EXISTS" : "NULL"}, init=${_idleController?.value.isInitialized ?? false}');
+    debugPrint(
+      '🔧 _playIdleLoop called: _idleController=${_idleController != null ? "EXISTS" : "NULL"}, init=${_idleController?.value.isInitialized ?? false}',
+    );
     if (_idleController == null || !_idleController!.value.isInitialized) {
       debugPrint('⚠️ idle.mp4 noch nicht ready → Warte 500ms...');
       Future.delayed(const Duration(milliseconds: 500), _playIdleLoop);
@@ -4296,7 +4377,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     _idleController!.setLooping(true);
     _idleController!.seekTo(Duration.zero);
     _idleController!.play();
-    debugPrint('✅ idle.mp4 started, _currentChunk=$_currentChunk, playing=${_idleController!.value.isPlaying}');
+    debugPrint(
+      '✅ idle.mp4 started, _currentChunk=$_currentChunk, playing=${_idleController!.value.isPlaying}',
+    );
     setState(() {}); // UI refresh
   }
 
@@ -4308,65 +4391,18 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   }
 
   Future<void> _checkForStripeSuccess() async {
+    if (!mounted || _routingCheckout) return;
+    _routingCheckout = true;
     try {
-      final uri = Uri.base;
-      final success = uri.queryParameters['success'];
-      final sessionId = uri.queryParameters['session_id'];
-      final type = uri.queryParameters['type'];
-      
-      debugPrint('🔵🔵🔵 [ChatScreen] Check URL, success=$success, type=$type, sessionId=$sessionId');
-      
-      if (success == 'true' && type == 'media' && sessionId != null && sessionId.isNotEmpty && !_stripeSuccessShown) {
-        debugPrint('✅✅✅ [ChatScreen] Stripe-Success erkannt!');
-        _stripeSuccessShown = true; // Verhindere doppelte Anzeige
-        
-        final mediaName = uri.queryParameters['mediaName'] ?? 'Media';
-        final nickname = _avatarData?.nickname?.trim();
-        final firstName = _avatarData?.firstName.trim();
-        final avatarName = (nickname != null && nickname.isNotEmpty) ? nickname : (firstName ?? 'Avatar');
-        
-        // Warte kurz, damit Chat vollständig geladen ist
-        await Future.delayed(const Duration(milliseconds: 800));
-        
-        // Download-URL aus Moments holen
-        String? downloadUrl;
-        try {
-          final moments = await MomentsService().listMoments(avatarId: _avatarData?.id);
-          if (moments.isNotEmpty) {
-            final byName = moments.firstWhere(
-              (m) => (m.originalFileName ?? '').trim() == mediaName.trim(),
-              orElse: () => moments.first,
-            );
-            downloadUrl = byName.storedUrl.isNotEmpty ? byName.storedUrl : byName.originalUrl;
-          }
-        } catch (_) {}
-        
-        // Auto-Download starten
-        if (downloadUrl != null && downloadUrl.isNotEmpty) {
-          try {
-            final uri = Uri.parse(downloadUrl);
-            if (await canLaunchUrl(uri)) {
-              await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
-            }
-          } catch (_) {}
-        }
-        
-        if (!mounted) return;
-        
-        debugPrint('🔵🔵🔵 [ChatScreen] Zeige Success-Dialog');
-        await showPurchaseSuccessDialog(
-          context: context,
-          data: PurchaseSuccessData(
-            mediaName: mediaName,
-            avatarName: avatarName,
-            source: 'chat',
-            variant: 'cash',
-            downloadUrl: downloadUrl,
-          ),
-        );
+      if (!await MediaCheckoutReturn.rememberLegacyMediaReturn(Uri.base) ||
+          !mounted) {
+        return;
       }
-    } catch (e) {
-      debugPrint('🔴🔴🔴 [ChatScreen] Fehler in _checkForStripeSuccess: $e');
+      // The same home listener handles all return routes, including late webhooks
+      // and signing back into the purchasing account.
+      Navigator.of(context).pushNamedAndRemoveUntil('/home', (_) => false);
+    } finally {
+      _routingCheckout = false;
     }
   }
 
@@ -4413,25 +4449,25 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       timer.cancel();
     }
     _deleteTimers.clear();
-    
+
     // Timeline Timer aufräumen
     _timelineTimer?.cancel();
     _chatStopwatch.stop();
-    
+
     // Persist-Flag: Wenn LIVEKIT_PERSIST=1, dann NICHT automatisch stoppen/entkoppeln
     final bool persistLivekit =
         ((dotenv.env['LIVEKIT_PERSIST'] ?? '').trim() == '1');
-    
+
     // WICHTIG: Lipsync Strategy STOP bevor dispose (stoppt Audio!)
     if (!persistLivekit) {
       debugPrint('🛑 Stopping Lipsync Strategy audio...');
       _lipsync.stop().catchError((e) {
-        debugPrint('⚠️ Lipsync stop error: $e');
+        debugPrint('⚠️ Lipsync stop error: ${e.runtimeType}');
       });
       try {
         _lipsync.dispose();
       } catch (e) {
-        debugPrint('⚠️ Lipsync dispose error: $e');
+        debugPrint('⚠️ Lipsync dispose error: ${e.runtimeType}');
       }
     } else {
       debugPrint('⏸️ LIVEKIT_PERSIST=1 → Lipsync/LiveKit bleiben aktiv.');
@@ -4440,9 +4476,6 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     // LiveKit disconnecten (spart ~1€/Monat bei 2.500 Min idle!)
     final roomName = LiveKitService().roomName;
     if (!persistLivekit && roomName != null && roomName.isNotEmpty) {
-      debugPrint(
-        '🔌 Disconnecting LiveKit & stopping MuseTalk (room: $roomName)',
-      );
       unawaited(_stopLiveKitPublisher(roomName));
       unawaited(LiveKitService().leave());
     }
@@ -4466,15 +4499,13 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   /// Lädt Timeline Items aus AKTIVER Playlist basierend auf Zeit
   Future<void> _initTimeline() async {
     if (_avatarData == null) return;
-    
+
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return;
 
-    debugPrint('📅 Initializing Timeline for avatar ${_avatarData!.id}');
-    
     // Starte Chat-Timer (00:00)
     _chatStopwatch.start();
-    
+
     // Lade Timeline Items aus aktiver Playlist
     await _loadPlaylistTimelineItems();
   }
@@ -4482,234 +4513,45 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
   /// Lädt Timeline Items aus ALLEN Playlists mit Scheduler
   Future<void> _loadPlaylistTimelineItems() async {
     if (_avatarData == null) return;
-    
+
     try {
-      final now = DateTime.now();
-      final weekday = now.weekday; // 1=Monday, 7=Sunday
-
-      // 1. Hole ALLE Playlists für Avatar
-      final playlistsSnapshot = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_avatarData!.id)
-          .collection('playlists')
-          .get();
-
-      if (playlistsSnapshot.docs.isEmpty) {
-        debugPrint('📅 No playlists found');
-        return;
-      }
-
-      // 2. Sammle Timeline Items aus allen passenden Playlists
-      final List<Map<String, dynamic>> allItems = [];
-      Map<String, dynamic>? activePlaylistConfig;
-
-      for (final playlistDoc in playlistsSnapshot.docs) {
-        final playlistData = playlistDoc.data();
-        final playlistId = playlistDoc.id;
-
-        // Prüfe ob Playlist aktiv ist (weeklySchedules check)
-        final weeklySchedules = playlistData['weeklySchedules'] as List?;
-        if (weeklySchedules == null) continue;
-
-        bool isActiveToday = false;
-        for (final schedule in weeklySchedules) {
-          if (schedule is! Map) continue;
-          final scheduleWeekday = schedule['weekday'] as int?;
-          if (scheduleWeekday == weekday) {
-            isActiveToday = true;
-            break;
-          }
-        }
-
-        if (!isActiveToday) continue;
-
-        // Erste aktive Playlist → Config merken
-        activePlaylistConfig ??= playlistData;
-
-        // 3. Lade timelineItems aus dieser Playlist
-        final timelineItems = await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(_avatarData!.id)
-            .collection('playlists')
-            .doc(playlistId)
-            .collection('timelineItems')
-            .orderBy('order')
-            .get();
-
-        for (final itemDoc in timelineItems.docs) {
-          final itemData = itemDoc.data();
-          // In-Memory Filter: activity fehlt → als aktiv behandeln
-          final isActive = (itemData['activity'] as bool?) ?? true;
-          if (!isActive) continue;
-          itemData['id'] = itemDoc.id;
-          itemData['playlistId'] = playlistId;
-          allItems.add(itemData);
-        }
-      }
-
-      if (allItems.isEmpty) {
-        debugPrint('📅 No timeline items found');
-        return;
-      }
-
-      // 4. Sortiere Items nach order
-      allItems.sort((a, b) {
-        final aOrder = a['order'] as int? ?? 0;
-        final bOrder = b['order'] as int? ?? 0;
-        return aOrder.compareTo(bOrder);
-      });
-
-      // 5. Lade Confirmed-Set für aktuellen Nutzer je Playlist
+      final avatar = _avatarData!.id;
       final uid = FirebaseAuth.instance.currentUser?.uid;
-      final confirmedIds = <String>{};
-      if (uid != null) {
-        try {
-          for (final p in playlistsSnapshot.docs) {
-            final confSnap = await FirebaseFirestore.instance
-                .collection('avatars')
-                .doc(_avatarData!.id)
-                .collection('playlists')
-                .doc(p.id)
-                .collection('confirmedItems')
-                .where('userId', isEqualTo: uid)
-                .get();
-            for (final d in confSnap.docs) {
-              final mid = d.data()['mediaId'] as String?;
-              if (mid != null && mid.isNotEmpty) confirmedIds.add(mid);
-            }
-          }
-        } catch (_) {}
-      }
-
-      // 6. Lade bereits vorhandene Moments des Users, um Duplikate auszublenden
-      Set<String> existingMediaIds = <String>{};
-      try {
-        final moments = await MomentsService().listMoments();
-        existingMediaIds = moments
-            .map((m) => m.mediaId)
-            .whereType<String>()
-            .where((s) => s.isNotEmpty)
-            .toSet();
-      } catch (_) {}
-
-      // 7. Konvertiere zu AvatarMedia und speichere (gefiltert: unbestätigt + bereits in Moments)
-      final List<AvatarMedia> mediaItems = [];
-      final List<Map<String, dynamic>> itemMetadata = [];
-
-      late final pricing = MediaService.globalPrices(_avatarData!.id);
-      for (final item in allItems) {
-        final assetId = item['assetId'] as String?;
-        if (assetId == null) continue;
-
-        // 1) Asset auflösen → mediaId (kompatibel zu älteren Daten)
-        String mediaIdFromAsset = assetId;
-        try {
-          final assetSnap = await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(_avatarData!.id)
-              .collection('playlists')
-              .doc(item['playlistId'] as String)
-              .collection('timelineAssets')
-              .doc(assetId)
-              .get();
-          final assetData = assetSnap.data();
-          final mid = assetData != null ? (assetData['mediaId'] as String?) : null;
-          if (mid != null && mid.isNotEmpty) mediaIdFromAsset = mid;
-        } catch (_) {}
-
-        // 2) Media Asset laden (neue Struktur) – vorher bereits vorhandene Moments filtern
-        Future<DocumentSnapshot<Map<String, dynamic>>> get(String col) =>
-            FirebaseFirestore.instance
-                .collection('avatars')
-                .doc(_avatarData!.id)
-                .collection(col)
-                .doc(mediaIdFromAsset)
-                .get();
-
-        // Falls bereits in Moments vorhanden → komplett überspringen
-        if (existingMediaIds.contains(mediaIdFromAsset)) {
-          continue;
-        }
-
-        DocumentSnapshot<Map<String, dynamic>> snap;
-        Map<String, dynamic>? data;
-        for (final col in const ['images', 'videos', 'audios', 'documents']) {
-          snap = await get(col);
-          if (snap.exists) {
-            data = snap.data();
-            break;
-          }
-        }
-
-        if (data != null) {
-          final map = {'id': mediaIdFromAsset, ...data};
-          final media = AvatarMedia.fromMap(map, globalPricing: await pricing);
-          if (!confirmedIds.contains(media.id) &&
-              !existingMediaIds.contains(media.id)) {
-            // Für Audio: Cover aus Storage laden
-            if (media.type == AvatarMediaType.audio) {
-              try {
-                final covers = await AudioCoverService().getCoverImages(
-                  avatarId: _avatarData!.id,
-                  audioId: media.id,
-                  audioUrl: media.url,
-                );
-                if (covers.isNotEmpty) {
-                  // Media mit Covers neu erstellen
-                  final mediaWithCovers = AvatarMedia(
-                    id: media.id,
-                    avatarId: media.avatarId,
-                    type: media.type,
-                    url: media.url,
-                    thumbUrl: media.thumbUrl,
-                    createdAt: media.createdAt,
-                    durationMs: media.durationMs,
-                    aspectRatio: media.aspectRatio,
-                    tags: media.tags,
-                    originalFileName: media.originalFileName,
-                    isFree: media.isFree,
-                    price: media.price,
-                    currency: media.currency,
-                    platformFeePercent: media.platformFeePercent,
-                    voiceClone: media.voiceClone,
-                    coverImages: covers,
-                  );
-                  mediaItems.add(mediaWithCovers);
-                } else {
-                  mediaItems.add(media);
-                }
-              } catch (_) {
-                mediaItems.add(media);
-              }
-            } else {
-              mediaItems.add(media);
-            }
-            itemMetadata.add(item);
-          }
-        }
-      }
+      final offers = await MediaPurchaseService().timeline(avatar);
+      if (!mounted ||
+          _avatarData?.id != avatar ||
+          FirebaseAuth.instance.currentUser?.uid != uid)
+        return;
+      final mediaItems = offers.map((o) => o.media).toList();
+      final itemMetadata = offers.map((o) => o.occurrence).toList();
+      final activePlaylistConfig = itemMetadata.firstOrNull;
 
       if (mediaItems.isNotEmpty && mounted) {
         debugPrint('📅 Loaded ${mediaItems.length} timeline items');
-        
+
         // Check Loop & ShowAsDuration aus aktiver Playlist-Config
         bool loopEnabled = false;
         bool showAsDuration = false;
         if (activePlaylistConfig != null) {
           loopEnabled = activePlaylistConfig['timelineLoop'] as bool? ?? false;
-          showAsDuration = activePlaylistConfig['timelineShowAsDuration'] as bool? ?? false;
-          debugPrint('📅 Timeline Config from activePlaylist: LOOP=$loopEnabled, ShowAsDuration=$showAsDuration');
+          showAsDuration =
+              activePlaylistConfig['timelineShowAsDuration'] as bool? ?? false;
+          debugPrint(
+            '📅 Timeline Config from activePlaylist: LOOP=$loopEnabled, ShowAsDuration=$showAsDuration',
+          );
         } else {
           debugPrint('⚠️ No activePlaylistConfig found, using defaults');
         }
-        
+
         setState(() {
           _timelineItems = mediaItems;
           _timelineItemsMetadata = itemMetadata;
           _timelineCurrentIndex = 0;
           _timelineLoop = loopEnabled;
           _timelineShowAsDuration = showAsDuration;
-          debugPrint('📅 setState: _timelineLoop=$_timelineLoop, _timelineShowAsDuration=$_timelineShowAsDuration');
+          debugPrint(
+            '📅 setState: _timelineLoop=$_timelineLoop, _timelineShowAsDuration=$_timelineShowAsDuration',
+          );
           // Startzeiten: abhängig vom Modus
           _timelineStartAtSec = [];
           if (_timelineShowAsDuration) {
@@ -4739,7 +4581,9 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         );
         // Polling jede Sekunde: zeige fällige Items exakt am Startzeitpunkt
         _timelineScheduleTicker?.cancel();
-        _timelineScheduleTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+        _timelineScheduleTicker = Timer.periodic(const Duration(seconds: 1), (
+          _,
+        ) {
           if (!mounted) return;
           final t = _chatStopwatch.elapsed.inSeconds;
           for (int i = 0; i < _timelineItems.length; i++) {
@@ -4756,7 +4600,7 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         });
       }
     } catch (e) {
-      debugPrint('❌ Error loading timeline: $e');
+      debugPrint('❌ Error loading timeline: ${e.runtimeType}');
     }
   }
 
@@ -4769,39 +4613,39 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     if (idx < 0 || idx >= _timelineItems.length) return;
 
     final item = _timelineItems[idx];
-    final metadata = _timelineItemsMetadata[idx];
-    
+
     // Berechne Anzeigedauer
     int displayMinutes = 3; // Default: 3 Minuten
-    
+
     if (idx + 1 < _timelineItemsMetadata.length) {
       // Es gibt ein nächstes Item
       final nextMetadata = _timelineItemsMetadata[idx + 1];
       final nextMinutes = nextMetadata['minDropdown'] as int? ?? 1;
-      
+
       // Anzeigedauer = min(3, nextMinutes)
       displayMinutes = nextMinutes < 3 ? nextMinutes : 3;
     }
     // Sonst: Letztes Item = 3 Minuten
 
     final displayDuration = Duration(minutes: displayMinutes);
-    
-    debugPrint('📅 Showing item ${idx + 1}/${_timelineItems.length}: ${item.originalFileName} (${displayMinutes}min display)');
-    
+
+    debugPrint(
+      'Timeline item ${idx + 1}/${_timelineItems.length} (${displayMinutes}min display)',
+    );
+
     _showTimelineItemWithAnimation(item, displayDuration);
     _timelineShown[idx] = true;
   }
 
   /// Zeigt Timeline Item mit Slider-Animation
-  void _showTimelineItemWithAnimation(AvatarMedia media, Duration displayDuration) async {
+  void _showTimelineItemWithAnimation(
+    AvatarMedia media,
+    Duration displayDuration,
+  ) {
     if (!mounted) return;
-    
-    // Purchase Status vorab laden
+
     _activeTimelineItem = media;
-    await _isTimelineItemPurchasedAsync();
-    
-    if (!mounted) return;
-    
+
     _timelineSliderVisible = true;
     _showTimelineOverlay(media, displayDuration);
 
@@ -4868,62 +4712,11 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
     }
   }
 
-  // Cache für Purchase Status
-  final Map<String, bool> _purchaseStatusCache = {};
-
-  /// Prüft ob Timeline Item bereits gekauft wurde
-  Future<bool> _isTimelineItemPurchasedAsync() async {
-    if (_activeTimelineItem == null) return false;
-    
-    final mediaId = _activeTimelineItem!.id;
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return false;
-    
-    // Kostenlose Items gelten als gekauft → kein Blur
-    final price = _activeTimelineItem!.price ?? 0.0;
-    if (price == 0.0) return true;
-    
-    // Cache prüfen
-    if (_purchaseStatusCache.containsKey(mediaId)) {
-      return _purchaseStatusCache[mediaId]!;
-    }
-    
-    // Firestore Check
-    try {
-      final doc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(uid)
-          .collection('purchased_media')
-          .doc(mediaId)
-          .get()
-          .timeout(const Duration(seconds: 3));
-      
-      final isPurchased = doc.exists;
-      _purchaseStatusCache[mediaId] = isPurchased;
-      return isPurchased;
-    } catch (e) {
-      debugPrint('❌ Error checking purchase status: $e');
-      return false; // Bei Fehler: nicht gekauft annehmen
-    }
-  }
-
-  /// Synchrone Version für Build-Context (nutzt Cache)
-  bool _isTimelineItemPurchased() {
-    if (_activeTimelineItem == null) return false;
-    
-    final mediaId = _activeTimelineItem!.id;
-    
-    // Kostenlose Items gelten als gekauft
-    final price = _activeTimelineItem!.price ?? 0.0;
-    if (price == 0.0) return true;
-    
-    // Nutze Cache
-    return _purchaseStatusCache[mediaId] ?? false;
-  }
-
   /// Öffnet Fullsize Overlay für Timeline Item
   void _onTimelineItemTap() {
     if (_activeTimelineItem == null) return;
+    final media = _activeTimelineItem!;
+    final index = _timelineItems.indexOf(media);
     // Slider während Popup ausblenden, Timeline läuft weiter
     final bool wasVisible = _timelineSliderVisible;
     if (wasVisible) {
@@ -4938,30 +4731,35 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       context: context,
       barrierDismissible: true,
       builder: (ctx) => TimelineMediaOverlay(
-        media: _activeTimelineItem!,
+        media: media,
+        occurrence: index >= 0
+            ? _timelineItemsMetadata.elementAtOrNull(index)
+            : null,
         isPurchased: false,
         avatarId: _avatarData?.id,
         onPurchase: () {
           // Schließe Overlay
           Navigator.pop(ctx);
           // Öffne Purchase Dialog
-          _showTimelinePurchaseDialog(_activeTimelineItem!);
+          _showTimelinePurchaseDialog(media);
         },
       ),
     ).whenComplete(() {
       if (!mounted) return;
-      
+
       // 1. Stopwatch wieder starten
       _chatStopwatch.start();
       final nowSec = _chatStopwatch.elapsed.inSeconds;
-      
+
       // 2. Nächsten Index ermitteln
       int currentIdx = _activeTimelineIndex ?? _timelineCurrentIndex;
       if (currentIdx < 0) currentIdx = 0;
       int nextIdx = currentIdx + 1;
-      
+
       // 3. Check: Ende erreicht?
-      debugPrint('📅 Popup whenComplete: nextIdx=$nextIdx, _timelineItems.length=${_timelineItems.length}, _timelineLoop=$_timelineLoop');
+      debugPrint(
+        '📅 Popup whenComplete: nextIdx=$nextIdx, _timelineItems.length=${_timelineItems.length}, _timelineLoop=$_timelineLoop',
+      );
       if (nextIdx >= _timelineItems.length) {
         if (_timelineLoop) {
           // LOOP → zurück zu 0
@@ -4981,31 +4779,38 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
           _timelineShown[i] = true;
         }
       }
-      
+
       // 4. Setze Indizes und zeige nächstes Item sofort
       _timelineCurrentIndex = nextIdx;
       _activeTimelineIndex = nextIdx;
-      debugPrint('📅 Nach Popup: zeige Item ${nextIdx + 1}/${_timelineItems.length}');
+      debugPrint(
+        '📅 Nach Popup: zeige Item ${nextIdx + 1}/${_timelineItems.length}',
+      );
       _showCurrentTimelineItem();
-      
+
       // 5. Startzeiten neu berechnen ab jetzt (für alle restlichen Items)
       _timelineItemsScheduledStartSeconds = [];
       if (_timelineShowAsDuration) {
         int acc = 0;
         for (int i = 0; i < _timelineItems.length; i++) {
           _timelineItemsScheduledStartSeconds.add(nowSec + acc);
-          final minutes = (_timelineItemsMetadata[i]['minDropdown'] as int?) ?? 1;
+          final minutes =
+              (_timelineItemsMetadata[i]['minDropdown'] as int?) ?? 1;
           acc += minutes * 60;
         }
       } else {
         // Position-Modus: relative Differenzen ab nextIdx
-        final baseStart = (nextIdx < _timelineStartAtSec.length) ? _timelineStartAtSec[nextIdx] : 0;
+        final baseStart = (nextIdx < _timelineStartAtSec.length)
+            ? _timelineStartAtSec[nextIdx]
+            : 0;
         for (int i = 0; i < _timelineItems.length; i++) {
-          final rel = (i < _timelineStartAtSec.length ? _timelineStartAtSec[i] : 0) - baseStart;
+          final rel =
+              (i < _timelineStartAtSec.length ? _timelineStartAtSec[i] : 0) -
+              baseStart;
           _timelineItemsScheduledStartSeconds.add(nowSec + (rel < 0 ? 0 : rel));
         }
       }
-      
+
       // 6. Ticker neu starten
       _timelineScheduleTicker?.cancel();
       _timelineScheduleTicker = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -5034,26 +4839,30 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
       setState(() => _timelineSliderVisible = false);
       _removeTimelineOverlay();
     }
-    
+
     final price = media.price ?? 0.0;
     final isFree = price == 0.0;
+    final index = _timelineItems.indexOf(media);
 
     await showDialog(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => _TimelinePurchaseDialog(
         media: media,
+        occurrence: index >= 0
+            ? _timelineItemsMetadata.elementAtOrNull(index)
+            : null,
         price: price,
         isFree: isFree,
       ),
     );
-    
+
     // Slider wieder anzeigen wenn war sichtbar
     if (wasVisible && _activeTimelineItem != null && mounted) {
       setState(() => _timelineSliderVisible = true);
       _showTimelineOverlay(_activeTimelineItem!, const Duration(seconds: 1));
     }
-    
+
     // Timeline fortsetzen
     _resumeTimeline();
   }
@@ -5096,7 +4905,8 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
         child: Stack(
           children: [
             // Slider-Layer (unter Popup)
-            IgnorePointer(ignoring: false,
+            IgnorePointer(
+              ignoring: false,
               child: TimelineMediaSlider(
                 media: media,
                 slidingDuration: displayDuration,
@@ -5120,314 +4930,118 @@ class _AvatarChatScreenState extends State<AvatarChatScreen>
 
 class _TimelinePurchaseDialog extends StatefulWidget {
   final AvatarMedia media;
+  final Map<String, dynamic>? occurrence;
   final double price;
   final bool isFree;
 
   const _TimelinePurchaseDialog({
     required this.media,
+    this.occurrence,
     required this.price,
     required this.isFree,
   });
 
   @override
-  State<_TimelinePurchaseDialog> createState() => _TimelinePurchaseDialogState();
+  State<_TimelinePurchaseDialog> createState() =>
+      _TimelinePurchaseDialogState();
 }
 
 class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
   bool _isProcessing = false;
-  bool _isLoadingCovers = false;
-  final _momentsService = MomentsService();
+  bool _accepted = false;
   final _purchaseService = MediaPurchaseService();
   String _paymentMethod = 'credits'; // 'credits' oder 'stripe'
-  List<AudioCoverImage>? _covers; // Lazy geladene Cover
-  bool _sellerReady = true;
-  String _sellerHint = '';
+  bool get _sellerReady =>
+      widget.isFree || widget.occurrence?['sellerReady'] == true;
 
   @override
   void initState() {
     super.initState();
     // Auto-select: Stripe wenn >= 2€, sonst Credits
-    if (!widget.isFree && widget.price >= 2.0) {
+    if (!widget.isFree &&
+        mediaCardAvailable(widget.price, widget.media.currency)) {
       _paymentMethod = 'stripe';
-    }
-    // Cover direkt aus Media oder Firestore
-    if (widget.media.type == AvatarMediaType.audio) {
-      _covers = widget.media.coverImages;
-      debugPrint('🖼️ Purchase Dialog: widget.media.coverImages = ${_covers?.length ?? 0}');
-      if (_covers == null || _covers!.isEmpty) {
-        debugPrint('🔄 Loading covers from Firestore...');
-        _loadCoversFromFirestore();
-      }
-    }
-    // Verkäufer-Compliance prüfen (Avatar Owner)
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      final chatState = context.findAncestorStateOfType<_AvatarChatScreenState>();
-      final avatarId = chatState?._avatarData?.id;
-      if (avatarId != null) {
-        final ok = await _purchaseService.isSellerCompliant(avatarId);
-        if (mounted) {
-          setState(() {
-            _sellerReady = ok;
-            if (!ok) _sellerHint = 'Kauf zur Zeit nicht möglich';
-          });
-        }
-      }
-    });
-  }
-
-  Future<void> _loadCoversFromFirestore() async {
-    setState(() => _isLoadingCovers = true);
-    try {
-      final chatState = context.findAncestorStateOfType<_AvatarChatScreenState>();
-      final avatarId = chatState?._avatarData?.id;
-      debugPrint('🔍 avatarId = $avatarId, mediaId = ${widget.media.id}');
-      if (avatarId == null) {
-        debugPrint('❌ avatarId is null!');
-        setState(() => _isLoadingCovers = false);
-        return;
-      }
-      
-      final snap = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('audios')
-          .doc(widget.media.id)
-          .get();
-      
-      if (!mounted) return;
-      
-      debugPrint('📄 Firestore doc exists: ${snap.exists}');
-      final data = snap.data();
-      final arr = (data?['coverImages'] as List?)?.cast<Map<String, dynamic>>();
-      debugPrint('📋 coverImages array length: ${arr?.length ?? 0}');
-      if (arr != null && arr.isNotEmpty) {
-        debugPrint('✅ Found ${arr.length} covers in Firestore');
-        final parsed = arr.map((m) => AudioCoverImage.fromMap(m)).toList();
-        setState(() {
-          _covers = parsed;
-          _isLoadingCovers = false;
-        });
-      } else {
-        debugPrint('⚠️ No covers in Firestore');
-        setState(() => _isLoadingCovers = false);
-      }
-    } catch (e) {
-      debugPrint('❌ Cover load error: $e');
-      if (mounted) setState(() => _isLoadingCovers = false);
     }
   }
 
   Future<void> _handlePurchase() async {
     if (_isProcessing) return;
-
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
     setState(() => _isProcessing = true);
-
     try {
-        // Für kostenlose Items: Nur Client-seitig speichern (schnell!)
-      if (widget.isFree) {
-        final uid = FirebaseAuth.instance.currentUser?.uid;
-        if (uid == null) throw Exception('Nicht angemeldet');
-
-        // Direkt Moment anlegen (kein Backend-Call, nur Firestore)
-        final momentsCol = FirebaseFirestore.instance
-            .collection('users')
-            .doc(uid)
-            .collection('moments');
-        final momentId = momentsCol.doc().id;
-        
-        await momentsCol.doc(momentId).set({
-          'id': momentId,
-          'userId': uid,
-          'avatarId': widget.media.avatarId,
-          'type': _getMediaTypeString(widget.media.type),
-          'mediaId': widget.media.id,
-          'originalUrl': widget.media.url,
-          'storedUrl': widget.media.url, // Direkt Original-URL nutzen
-          'originalFileName': widget.media.originalFileName ?? 'Media',
-          'acquiredAt': DateTime.now().millisecondsSinceEpoch,
-          'price': 0.0,
-          'currency': '€',
-          'paymentMethod': 'free',
-          'tags': [],
-        });
-
-        // Markiere als confirmed
-        try {
-            final chatState = context.findAncestorStateOfType<_AvatarChatScreenState>();
-            final avatarId = chatState?._avatarData?.id;
-            final playlistId = chatState?._timelineItemsMetadata.isNotEmpty == true
-                ? (chatState!._timelineItemsMetadata[chatState._timelineCurrentIndex]['playlistId'] as String?)
-                : null;
-            if (avatarId != null && playlistId != null) {
-              await FirebaseFirestore.instance
-                  .collection('avatars')
-                  .doc(avatarId)
-                  .collection('playlists')
-                  .doc(playlistId)
-                  .collection('confirmedItems')
-                  .add({
-                'userId': uid,
-                'mediaId': widget.media.id,
-                'confirmedAt': FieldValue.serverTimestamp(),
-              });
-            }
-          } catch (_) {}
-
-        // Update Purchase Status Cache
-        if (context.mounted) {
-          final chatState = context.findAncestorStateOfType<_AvatarChatScreenState>();
-          if (chatState != null) {
-            chatState._purchaseStatusCache[widget.media.id] = true;
-            chatState.setState(() {});
-          }
-        }
-
-        if (!mounted) return;
-        Navigator.pop(context);
-
-        // Success-Dialog (vereinheitlicht)
-        final chatState = context.findAncestorStateOfType<_AvatarChatScreenState>();
-        final avatarName = chatState?._avatarData?.displayName 
-            ?? chatState?._avatarData?.fullName 
-            ?? 'Avatar';
-
-        await showPurchaseSuccessDialog(
-            context: context,
-          data: PurchaseSuccessData(
-            mediaName: widget.media.originalFileName ?? 'Media',
-            avatarName: avatarName,
-            source: 'chat',
-            variant: 'accept',
-            downloadUrl: widget.media.url,
-            ),
-          );
-      } else {
-        // Für kostenpflichtige Items: Credits ODER Stripe
-        final uid = FirebaseAuth.instance.currentUser?.uid;
-        if (uid == null) {
-          throw Exception('Nicht angemeldet');
-        }
-
-        if (_paymentMethod == 'credits') {
-          // Credits-Zahlung via Cloud Function (erstellt auch das Moment!)
-          final downloadUrl = await _purchaseService.purchaseMediaWithCredits(
-            userId: uid,
-            media: widget.media,
-          );
-
-          if (downloadUrl == null) {
-            throw Exception('Credit-Kauf fehlgeschlagen');
-          }
-
-          // Markiere als confirmed (optional, für Playlist-Filter)
-          try {
-            final chatState = context.findAncestorStateOfType<_AvatarChatScreenState>();
-            final avatarId = chatState?._avatarData?.id;
-            final playlistId = chatState?._timelineItemsMetadata.isNotEmpty == true
-                ? (chatState!._timelineItemsMetadata[chatState._timelineCurrentIndex]['playlistId'] as String?)
-                : null;
-            if (avatarId != null && playlistId != null) {
-              await FirebaseFirestore.instance
-                  .collection('avatars')
-                  .doc(avatarId)
-                  .collection('playlists')
-                  .doc(playlistId)
-                  .collection('confirmedItems')
-                  .add({
-                'userId': uid,
-                'mediaId': widget.media.id,
-                'confirmedAt': FieldValue.serverTimestamp(),
-              });
-            }
-          } catch (_) {}
-
-          // Update Purchase Status Cache
-          if (context.mounted) {
-            final chatState = context.findAncestorStateOfType<_AvatarChatScreenState>();
-            if (chatState != null) {
-              chatState._purchaseStatusCache[widget.media.id] = true;
-              chatState.setState(() {});
-            }
-          }
-
-          if (!mounted) return;
-          Navigator.pop(context);
-
-          // Success-Dialog (Download-URL kommt von der Cloud Function)
-          final chatState = context.findAncestorStateOfType<_AvatarChatScreenState>();
-          final avatarName = chatState?._avatarData?.displayName 
-              ?? chatState?._avatarData?.fullName 
-              ?? 'Avatar';
-
-          await showPurchaseSuccessDialog(
-            context: context,
-            data: PurchaseSuccessData(
-              mediaName: widget.media.originalFileName ?? 'Media',
-              avatarName: avatarName,
-              source: 'chat',
-              variant: 'credits',
-              downloadUrl: downloadUrl,
-            ),
-          );
-        } else {
-          // Stripe Checkout
-        final checkoutUrl = await _purchaseService.purchaseMediaWithStripe(
+      String? url;
+      String? transactionId;
+      final card = !widget.isFree && _paymentMethod == 'stripe';
+      if (card) {
+        final checkout = await _purchaseService.purchaseMediaWithStripe(
+          immediateDelivery: _accepted,
           userId: uid,
           media: widget.media,
+          occurrence: widget.occurrence,
         );
-
-        if (checkoutUrl == null) {
-          throw Exception('Stripe Checkout URL nicht verfügbar');
-        }
-
-        if (!mounted) return;
-        Navigator.pop(context);
-
-        final uri = Uri.parse(checkoutUrl);
-        if (await canLaunchUrl(uri)) {
-          await launchUrl(
-            uri,
+        if (checkout == null || !mounted) return;
+        final checkoutUrl = checkout.url;
+        if (checkoutUrl != null) {
+          if (!await launchUrl(
+            Uri.parse(checkoutUrl),
             mode: LaunchMode.platformDefault,
             webOnlyWindowName: '_self',
-          );
-          
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('💳 Stripe Checkout geöffnet...'),
-              backgroundColor: AppColors.magenta,
-            ),
-          );
-        } else {
-          throw Exception('Checkout URL konnte nicht geöffnet werden');
+          )) {
+            throw StateError('Checkout konnte nicht geöffnet werden');
           }
+          if (mounted) Navigator.pop(context);
+          return;
         }
+        final receipt = await _purchaseService.stripeReceipt(
+          uid,
+          checkout.sessionId,
+        );
+        transactionId = checkout.sessionId;
+        url = receipt['downloadUrl'] as String?;
+      } else {
+        final purchase = await _purchaseService.purchaseMediaWithCredits(
+          immediateDelivery: _accepted,
+          userId: uid,
+          media: widget.media,
+          occurrence: widget.occurrence,
+        );
+        transactionId = purchase?.transactionId;
+        url = purchase?.downloadUrl;
       }
-    } catch (e) {
-      debugPrint('❌ Purchase error: $e');
-      
+      if (url == null) throw StateError('Kauf fehlgeschlagen');
       if (!mounted) return;
-      
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('❌ Fehler: $e'),
-          backgroundColor: Colors.red,
+      final navigator = Navigator.of(context);
+      final host = navigator.overlay!.context;
+      navigator.pop();
+      if (!host.mounted) return;
+      await showPurchaseSuccessDialog(
+        context: host,
+        data: PurchaseSuccessData(
+          mediaName: widget.media.originalFileName ?? 'Media',
+          avatarName: widget.occurrence?['avatarName'] as String? ?? 'Avatar',
+          source: 'chat',
+          transactionId: transactionId,
+          variant: card
+              ? 'cash'
+              : widget.isFree
+              ? 'accept'
+              : 'credits',
+          downloadUrl: url,
         ),
       );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              mediaPurchaseError(error, context.read<LocalizationService>()),
+            ),
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _isProcessing = false);
-    }
-  }
-
-  String _getMediaTypeString(AvatarMediaType type) {
-    switch (type) {
-      case AvatarMediaType.image:
-        return 'image';
-      case AvatarMediaType.video:
-        return 'video';
-      case AvatarMediaType.audio:
-        return 'audio';
-      case AvatarMediaType.document:
-        return 'document';
     }
   }
 
@@ -5439,21 +5053,23 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
     required bool enabled,
   }) {
     final isSelected = _paymentMethod == method;
-    
+
     return Opacity(
       opacity: enabled ? 1.0 : 0.5,
       child: GestureDetector(
-        onTap: enabled ? () {
-          setState(() => _paymentMethod = method);
-        } : null,
+        onTap: enabled
+            ? () {
+                setState(() => _paymentMethod = method);
+              }
+            : null,
         child: Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: isSelected 
+            color: isSelected
                 ? AppColors.magenta.withValues(alpha: 0.2)
                 : Colors.white.withValues(alpha: 0.05),
             border: Border.all(
-              color: isSelected 
+              color: isSelected
                   ? AppColors.magenta
                   : Colors.white.withValues(alpha: 0.2),
               width: 2,
@@ -5509,10 +5125,13 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
     // Titel + Künstler aus originalFileName extrahieren
     final fileName = widget.media.originalFileName ?? 'Audio';
     final parts = fileName.split(' - ');
-    final title = parts.length > 1 ? parts[1].replaceAll('.mp3', '').replaceAll('.wav', '') : fileName;
+    final title = parts.length > 1
+        ? parts[1].replaceAll('.mp3', '').replaceAll('.wav', '')
+        : fileName;
     final artist = parts.isNotEmpty ? parts[0] : '';
-    
+
     return AlertDialog(
+      scrollable: true,
       backgroundColor: AppColors.darkSurface,
       title: Column(
         crossAxisAlignment: CrossAxisAlignment.center,
@@ -5559,28 +5178,21 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
         mainAxisSize: MainAxisSize.min,
         children: [
           // Cover Image (erstes verfügbares)
-          if (_isLoadingCovers)
-            Container(
-              height: 200,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(8),
-                color: Colors.grey.shade900,
-              ),
-              child: const Center(
-                child: CircularProgressIndicator(color: AppColors.magenta),
-              ),
-            )
-          else if (((_covers ?? widget.media.coverImages)?.isNotEmpty ?? false))
+          if (widget.media.coverImages?.isNotEmpty == true)
             ClipRRect(
               borderRadius: BorderRadius.circular(8),
               child: Image.network(
-                (_covers ?? widget.media.coverImages)!.first.url,
+                widget.media.coverImages!.first.url,
                 height: 200,
                 fit: BoxFit.cover,
                 errorBuilder: (context, error, stack) => Container(
                   height: 200,
                   color: Colors.grey.shade800,
-                  child: const Icon(Icons.music_note, size: 48, color: Colors.white54),
+                  child: const Icon(
+                    Icons.music_note,
+                    size: 48,
+                    color: Colors.white54,
+                  ),
                 ),
               ),
             )
@@ -5597,13 +5209,19 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
                   ],
                 ),
               ),
-              child: const Icon(Icons.music_note, size: 64, color: Colors.white54),
+              child: const Icon(
+                Icons.music_note,
+                size: 64,
+                color: Colors.white54,
+              ),
             ),
           const SizedBox(height: 12),
-          
+
           // Preis dezent
           Text(
-            widget.isFree ? 'KOSTENLOS' : '${widget.price.toStringAsFixed(2)} €',
+            widget.isFree
+                ? 'KOSTENLOS'
+                : '${widget.price.toStringAsFixed(2)} ${mediaCurrencySymbol(widget.media.currency)}',
             style: TextStyle(
               color: Colors.white.withValues(alpha: 0.7),
               fontSize: 14,
@@ -5611,7 +5229,7 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
             ),
             textAlign: TextAlign.center,
           ),
-          
+
           const SizedBox(height: 8),
           Text(
             widget.isFree
@@ -5623,7 +5241,16 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
             ),
             textAlign: TextAlign.center,
           ),
-          
+
+          if (!widget.isFree)
+            SellerOfferDetails(widget.occurrence?['sellerDisclosure'] as Map?),
+          if (!widget.isFree && _sellerReady)
+            ImmediateDeliveryConsent(
+              _accepted,
+              _isProcessing ? null : (v) => setState(() => _accepted = v),
+              privateSale:
+                  widget.occurrence?['sellerDisclosure']?['kind'] == 'private',
+            ),
           // Payment Method Selection (nur für kostenpflichtige Items)
           if (!widget.isFree) ...[
             const SizedBox(height: 20),
@@ -5638,27 +5265,30 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
               ),
             ),
             const SizedBox(height: 12),
-            
+
             // Credits Option
             _buildPaymentMethodTile(
               method: 'credits',
               icon: Icons.monetization_on,
               title: 'Credits',
-              subtitle: '${(widget.price / 0.1).round()} Credits (1 Credit = 0,10 €)',
-              // Credits sollen IMMER anwählbar sein; Verfügbarkeit wird
-              // beim Kauf geprüft und ggf. mit Snackbar gemeldet
-              enabled: true,
+              subtitle: widget.media.priceInCredits == null
+                  ? context.watch<LocalizationService>().t(
+                      'media.noCreditPrice',
+                    )
+                  : '${widget.media.priceInCredits} Credits',
+              enabled: widget.media.priceInCredits != null,
             ),
-            
+
             const SizedBox(height: 8),
-            
+
             // Stripe Option
             _buildPaymentMethodTile(
               method: 'stripe',
               icon: Icons.credit_card,
               title: 'Kreditkarte (Stripe)',
-              subtitle: 'Mindestbetrag: 2,00 €',
-              enabled: widget.price >= 2.0,
+              subtitle:
+                  'Mindestbetrag: 2,00 ${mediaCurrencySymbol(widget.media.currency)}',
+              enabled: mediaCardAvailable(widget.price, widget.media.currency),
             ),
           ],
         ],
@@ -5675,15 +5305,28 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
               Padding(
                 padding: const EdgeInsets.only(right: 8),
                 child: Text(
-                  _sellerHint,
-                  style: const TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.w600),
+                  'Kauf zur Zeit nicht möglich',
+                  style: const TextStyle(
+                    color: Colors.amberAccent,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ElevatedButton(
-              onPressed: _isProcessing || !_sellerReady ? null : _handlePurchase,
+              onPressed:
+                  _isProcessing ||
+                      !_sellerReady ||
+                      (_paymentMethod == 'credits' &&
+                          widget.media.priceInCredits == null) ||
+                      (!widget.isFree && !_accepted)
+                  ? null
+                  : _handlePurchase,
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 12,
+                  horizontal: 16,
+                ),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(8),
                 ),
@@ -5747,50 +5390,26 @@ class _MediaDecisionDialogState extends State<_MediaDecisionDialog> {
     // Lade ggf. Cover für Audio
     if (widget.media.type == AvatarMediaType.audio) {
       final existing = widget.media.coverImages;
-      if (existing != null && existing.isNotEmpty) {
+      if (existing != null) {
         _covers = existing;
-      } else {
-        AudioCoverService()
+      } else if (widget.media.url.isNotEmpty) {
+        final service = AudioCoverService();
+        service
             .getCoverImages(
+              widget.media,
               avatarId: widget.avatarId,
-              audioId: widget.media.id,
-              audioUrl: widget.media.url,
+              readDocument: true,
             )
-            .then((list) async {
-          if (!mounted) return;
-          if (list.isNotEmpty) {
-            setState(() => _covers = list);
-          } else {
-            // Fallback: versuche aus Firestore Feld 'coverImages'
-            try {
-              final snap = await FirebaseFirestore.instance
-                  .collection('avatars')
-                  .doc(widget.avatarId)
-                  .collection('audios')
-                  .doc(widget.media.id)
-                  .get();
-              final data = snap.data();
-              final arr = (data?['coverImages'] as List?)?.cast<Map<String, dynamic>>();
-              if (arr != null && arr.isNotEmpty) {
-                final first = arr.first;
-                final urlStr = first['url'] as String?;
-                final thumbStr = first['thumbUrl'] as String?;
-                if (urlStr != null && urlStr.isNotEmpty && thumbStr != null && thumbStr.isNotEmpty && mounted) {
-                  setState(() {
-                    _covers = [
-                      AudioCoverImage(
-                        url: urlStr,
-                        thumbUrl: thumbStr,
-                        aspectRatio: (first['aspectRatio'] as num?)?.toDouble() ?? (9/16),
-                        index: (first['index'] as num?)?.toInt() ?? 0,
-                      )
-                    ];
-                  });
-                }
-              }
-            } catch (_) {}
-          }
-        }).catchError((_) {});
+            .onError(
+              (error, stack) => service.getCoverImages(
+                widget.media,
+                avatarId: widget.avatarId,
+              ),
+            )
+            .then((list) {
+              if (mounted) setState(() => _covers = list);
+            })
+            .catchError((_) {});
       }
     }
   }
@@ -5811,42 +5430,67 @@ class _MediaDecisionDialogState extends State<_MediaDecisionDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-
-            Builder(builder: (_) {
-              // Wähle anzuzeigendes Bild/Video je Typ
-              Widget inner;
-              double aspect;
-              if (widget.media.type == AvatarMediaType.video) {
-                aspect = widget.media.aspectRatio ?? (9 / 16);
-                inner = _accepted
-                    ? _VideoPlayerInline(url: widget.media.url)
-                    : _PixelateOverlay(url: widget.media.url);
-              } else if (widget.media.type == AvatarMediaType.audio) {
-                final cover = ((_covers ?? widget.media.coverImages)?.isNotEmpty ?? false)
-                    ? (_covers ?? widget.media.coverImages)!.first
-                    : null;
-                aspect = cover?.aspectRatio ?? (widget.media.aspectRatio ?? (9 / 16));
-                final imageUrl = cover?.thumbUrl ?? cover?.url;
-                inner = (imageUrl != null)
-                    ? Image.network(imageUrl, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, __, ___) => Container(color: Colors.black26, child: const Icon(Icons.music_note, color: Colors.white54, size: 64)))
-                    : Container(color: Colors.black26, child: const Icon(Icons.music_note, color: Colors.white54, size: 64));
-              } else {
-                aspect = widget.media.aspectRatio ?? (9 / 16);
-                inner = Image.network(widget.media.url, fit: BoxFit.cover);
-              }
-              return AspectRatio(
-                aspectRatio: aspect,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    if (!_accepted && widget.media.type != AvatarMediaType.audio)
-                      Container(color: Colors.black12, child: inner)
-                    else
-                      inner,
-                  ],
-                ),
-              );
-            }),
+            Builder(
+              builder: (_) {
+                // Wähle anzuzeigendes Bild/Video je Typ
+                Widget inner;
+                double aspect;
+                if (widget.media.type == AvatarMediaType.video) {
+                  aspect = widget.media.aspectRatio ?? (9 / 16);
+                  inner = _accepted
+                      ? _VideoPlayerInline(url: widget.media.url)
+                      : _PixelateOverlay(url: widget.media.url);
+                } else if (widget.media.type == AvatarMediaType.audio) {
+                  final cover =
+                      ((_covers ?? widget.media.coverImages)?.isNotEmpty ??
+                          false)
+                      ? (_covers ?? widget.media.coverImages)!.first
+                      : null;
+                  aspect =
+                      cover?.aspectRatio ??
+                      (widget.media.aspectRatio ?? (9 / 16));
+                  final imageUrl = cover?.thumbUrl ?? cover?.url;
+                  inner = (imageUrl != null)
+                      ? Image.network(
+                          imageUrl,
+                          fit: BoxFit.cover,
+                          gaplessPlayback: true,
+                          errorBuilder: (_, __, ___) => Container(
+                            color: Colors.black26,
+                            child: const Icon(
+                              Icons.music_note,
+                              color: Colors.white54,
+                              size: 64,
+                            ),
+                          ),
+                        )
+                      : Container(
+                          color: Colors.black26,
+                          child: const Icon(
+                            Icons.music_note,
+                            color: Colors.white54,
+                            size: 64,
+                          ),
+                        );
+                } else {
+                  aspect = widget.media.aspectRatio ?? (9 / 16);
+                  inner = Image.network(widget.media.url, fit: BoxFit.cover);
+                }
+                return AspectRatio(
+                  aspectRatio: aspect,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (!_accepted &&
+                          widget.media.type != AvatarMediaType.audio)
+                        Container(color: Colors.black12, child: inner)
+                      else
+                        inner,
+                    ],
+                  ),
+                );
+              },
+            ),
             const SizedBox(height: 12),
             Row(
               children: [
@@ -6015,8 +5659,7 @@ class _ChatInputField extends StatelessWidget {
     return Theme(
       data: Theme.of(context).copyWith(
         textSelectionTheme: const TextSelectionThemeData(
-          selectionColor:
-              Colors.transparent,
+          selectionColor: Colors.transparent,
           selectionHandleColor: AppColors.magenta,
           cursorColor: AppColors.magenta,
         ),
@@ -6027,7 +5670,10 @@ class _ChatInputField extends StatelessWidget {
         },
         child: TextField(
           controller: controller,
-          enabled: !(state._isGreetingInProgress || state._isProcessingResponse),
+          enabled:
+              !(state._isGreetingInProgress ||
+                  state._isProcessingResponse ||
+                  state._sendingTurn),
           cursorColor: AppColors.magenta,
           keyboardType: TextInputType.multiline,
           textInputAction: TextInputAction.send,
@@ -6037,18 +5683,20 @@ class _ChatInputField extends StatelessWidget {
           minLines: 1,
           maxLines: null, // wächst bei Bedarf weiter
           onSubmitted: (text) {
-            final locked = state._isGreetingInProgress || state._isProcessingResponse;
+            final locked =
+                state._isGreetingInProgress ||
+                state._isProcessingResponse ||
+                state._sendingTurn;
             if (text.trim().isNotEmpty && !locked) {
               state._sendMessage();
-              controller.clear();
             }
           },
           decoration: InputDecoration(
             hintText: state._isGreetingInProgress
                 ? 'Avatar stellt sich vor...'
                 : state._isProcessingResponse
-                    ? 'Bitte warten – wird vorgelesen...'
-                    : 'Nachricht eingeben...',
+                ? 'Bitte warten – wird vorgelesen...'
+                : 'Nachricht eingeben...',
             hintStyle: TextStyle(
               color: AppColors.darkGrey.withValues(alpha: 0.7), // GMBC 0.7
               fontSize: 14,
@@ -6082,12 +5730,13 @@ class _ChatInputField extends StatelessWidget {
 }
 
 class ChatMessage {
-  final String messageId; // PRIMARY KEY: msg-{timestamp}-{uid6}
+  final String
+  messageId; // Firestore document ID, including historical messages.
   final String text;
   final bool isUser;
   final DateTime timestamp;
   final String? audioPath;
-  
+
   // Hero Chat Highlight (direkt in Message gespeichert)
   String? highlightIcon; // 🐣🔥🍻 etc.
 
@@ -6099,7 +5748,7 @@ class ChatMessage {
     DateTime? timestamp,
     this.highlightIcon,
   }) : timestamp = timestamp ?? DateTime.now();
-  
+
   // Helper: Ist diese Nachricht highlighted?
   bool get isHighlighted => highlightIcon != null;
 }

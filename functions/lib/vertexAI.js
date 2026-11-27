@@ -30,7 +30,6 @@ async function generateLipsyncVideo(request) {
             model: modelId,
         });
         console.log(`Verwende Modell: ${modelId}`);
-        console.log(`Referenzvideo: ${request.referenceVideoUrl}`);
         // PCM (LINEAR16) in WAV verpacken (24kHz, Mono), damit Vertex 'audio/wav' korrekt versteht
         const wavBuffer = pcmToWav(request.audioBuffer, request.audioConfig.sampleRateHertz || 24000, 1, 16);
         const audioBase64 = wavBuffer.toString('base64');
@@ -86,7 +85,7 @@ async function generateLipsyncVideo(request) {
         });
         ;
         result.stream.on('error', (error) => {
-            console.error('Vertex AI Stream Fehler:', error);
+            console.error('Vertex AI Stream fehlgeschlagen');
             videoStream.destroy(error);
         });
         return {
@@ -100,7 +99,7 @@ async function generateLipsyncVideo(request) {
         };
     }
     catch (error) {
-        console.error('Fehler bei Vertex AI Video-Generierung:', error);
+        console.error('Vertex AI Video-Generierung fehlgeschlagen');
         throw new Error(`Vertex AI Fehler: ${error instanceof Error ? error.message : 'Unbekannter Fehler'}`);
     }
 }

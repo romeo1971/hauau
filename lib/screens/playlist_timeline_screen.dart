@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:video_player/video_player.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
+import '../widgets/media/playlist_audio.dart';
 import '../models/playlist_models.dart';
 import '../models/media_models.dart';
 import '../services/media_service.dart';
@@ -9,7 +11,8 @@ import '../theme/app_theme.dart';
 import 'playlist_media_assets_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/cupertino.dart';
-import '../services/doc_thumb_service.dart';
+import '../models/playlist_media_links.dart';
+import '../widgets/media/confirm_playlist_asset_removal.dart';
 import '../services/audio_cover_service.dart';
 
 class PlaylistTimelineScreen extends StatefulWidget {
@@ -29,6 +32,9 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   final _mediaSvc = MediaService();
   final _playlistSvc = PlaylistService();
   List<AvatarMedia> _allMedia = [];
+  var _links = PlaylistMediaLinks([], []);
+  var _loadedEntryIds = <String>{};
+  final _removing = <(String, AvatarMediaType, String)>{};
   final List<AvatarMedia> _timeline = [];
   final List<Key> _timelineKeys = [];
   // Persistente Entry-IDs (Firestore doc.id) je Timeline-Item
@@ -46,7 +52,6 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   final String _assetSort = 'name'; // 'name' | 'type'
   final TextEditingController _assetsSearchCtl = TextEditingController();
   String _assetsSearchTerm = '';
-  bool _isDirty = false; // Trackt ob Änderungen vorgenommen wurden
   bool _searchOpen = false; // toggled Search in CTA-Zeile
   // Verzögerung pro Timeline-Asset (Sekunden bis Einblendung im Chat)
   final Map<String, int> _itemDelaySec = {};
@@ -63,14 +68,6 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     return '$m:$s';
   }
 
-  int _getItemMinutes(int index) {
-    // Verwende Timeline-Index als eindeutige ID für jeden Entry
-    final timelineId = 'timeline_$index';
-    final sec = _itemDelaySec[timelineId] ?? 60; // Default 1 Min
-    return (sec / 60).round().clamp(1, 30);
-  }
-
-  // NEUE Methode für Timeline mit entryId = playlistId + timestamp
   String _getTimelineEntryId(int index) {
     // Stabile ID: aus Firestore oder lokal erzeugt und gemerkt
     if (index < _timelineEntryIds.length &&
@@ -79,9 +76,8 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     }
     // Fallback: generiere neue ID und speichere sie lokal, bis persistiert
     final media = (index < _timeline.length) ? _timeline[index] : null;
-    final stamp = DateTime.now().millisecondsSinceEpoch;
-    // Gewünscht: timelineAssetsId (== media.id) + timestamp
-    final generated = '${media?.id ?? 'asset'}_$stamp';
+    final unique = FirebaseFirestore.instance.collection('avatars').doc().id;
+    final generated = '${media?.documentId ?? 'asset'}_$unique';
     if (index >= _timelineEntryIds.length) {
       _timelineEntryIds.add(generated);
     } else {
@@ -96,225 +92,65 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     return (sec / 60).round().clamp(1, 30);
   }
 
-  // NEUE Methode für Timeline-Dropdown-Anzeige
-  int _getTimelineDisplayMinutes(int index) {
-    // Berechne Anzeigezeitpunkt abhängig vom Modus
-    if (_timelineShowAsDuration) {
-      // Anzeige: Dauer → Startet bei 00:00, dann kumulativ
-      if (index == 0) return 0; // Erster Entry startet bei 0 Min
-      int startMinutes = 0;
-      for (int k = 0; k < index; k++) {
-        final entryId = _getTimelineEntryId(k);
-        final sec = _itemDelaySec[entryId] ?? 60;
-        startMinutes += (sec / 60).round();
-      }
-      return startMinutes.clamp(0, 999);
-    } else {
-      // Anzeige: Position → Startet nach kumulierter Wartezeit
-      if (index == 0) return 1; // Erster Entry startet bei 1 Min
-      int startMinutes = 0;
-      for (int k = 0; k < index; k++) {
-        final entryId = _getTimelineEntryId(k);
-        final sec = _itemDelaySec[entryId] ?? 60;
-        startMinutes += (sec / 60).round();
-      }
-      return (startMinutes + 1).clamp(1, 30);
+  int _elapsedTimelineSeconds(int end, {bool activeOnly = true}) {
+    var seconds = 0;
+    for (final id in _timelineEntryIds.take(end)) {
+      if (!activeOnly || (_itemEnabled[id] ?? true))
+        seconds += _itemDelaySec[id] ?? 60;
     }
+    return seconds;
   }
 
-  Future<void> _setItemMinutes(int index, int minutes) async {
-    // Verwende Timeline-Index als eindeutige ID für jeden Entry
-    final timelineId = 'timeline_$index';
-    final sec = (minutes.clamp(1, 30)) * 60;
-    setState(() => _itemDelaySec[timelineId] = sec);
-    try {
-      final items = await _playlistSvc.listTimelineItems(
-        widget.playlist.avatarId,
-        widget.playlist.id,
-      );
-      if (index < items.length) {
-        final itemId = items[index]['id'] as String?;
-        if (itemId != null) {
-          await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(widget.playlist.avatarId)
-              .collection('playlists')
-              .doc(widget.playlist.id)
-              .collection('timelineItems')
-              .doc(itemId)
-              .set({'delaySec': sec}, SetOptions(merge: true));
+  Future<void> _setTimelineItemMinutes(int index, int minutes) {
+    final id = _getTimelineEntryId(index);
+    final selected = minutes.clamp(1, 30);
+    final seconds = selected * 60;
+    final start = _elapsedTimelineSeconds(index, activeOnly: false);
+    return _editTimelineEntry(id, _itemDelaySec, seconds, {
+      'delaySec': seconds,
+      'minDropdown': selected,
+      'minutes': selected,
+      'timeStartzeit': start,
+      'startSec': start,
+    });
+  }
+
+  Future<void> _toggleEntryActivity(int index) {
+    final id = _getTimelineEntryId(index);
+    final enabled = !(_itemEnabled[id] ?? true);
+    return _editTimelineEntry(id, _itemEnabled, enabled, {'activity': enabled});
+  }
+
+  Future<void> _editTimelineEntry<T extends Object>(
+    String id,
+    Map<String, T> values,
+    T value,
+    Map<String, dynamic> fields,
+  ) {
+    final playlist = widget.playlist;
+    final previous = values[id];
+    setState(() => values[id] = value);
+    return _queueTimelineWrite(() async {
+      try {
+        await _playlistSvc.updateTimelineEntry(
+          playlist.avatarId,
+          playlist.id,
+          id,
+          fields,
+        );
+      } catch (_) {
+        if (mounted && values[id] == value) {
+          setState(() {
+            if (previous == null) {
+              values.remove(id);
+            } else {
+              values[id] = previous;
+            }
+          });
         }
+        rethrow;
       }
-    } catch (_) {}
-  }
-
-  // NEUE Methode für Timeline mit entryId - speichert alle Felder
-  Future<void> _setTimelineItemMinutes(int index, int minutes) async {
-    final entryId = _getTimelineEntryId(index);
-    final sec = (minutes.clamp(1, 30)) * 60;
-    setState(() => _itemDelaySec[entryId] = sec);
-
-    try {
-      final items = await _playlistSvc.listTimelineItems(
-        widget.playlist.avatarId,
-        widget.playlist.id,
-      );
-      if (index < items.length) {
-        final itemId = items[index]['id'] as String?;
-        if (itemId != null) {
-          // Berechne Startzeit (kumulative Summe aller Vorgänger)
-          int startTime = 0;
-          for (int k = 0; k < index; k++) {
-            final prevEntryId = _getTimelineEntryId(k);
-            startTime += (_itemDelaySec[prevEntryId] ?? 60);
-          }
-
-          await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(widget.playlist.avatarId)
-              .collection('playlists')
-              .doc(widget.playlist.id)
-              .collection('timelineItems')
-              .doc(itemId)
-              .set({
-                'eindeutigeId': entryId,
-                'minDropdown': minutes,
-                'timeStartzeit': startTime,
-                'delaySec': sec,
-                'activity': true, // initial=true
-              }, SetOptions(merge: true));
-        }
-      }
-    } catch (_) {}
-  }
-
-  // NEUE Methode für Timeline-Dropdown-Setzen
-  Future<void> _setTimelineDisplayMinutes(int index, int minutes) async {
-    // Berechne die Dauer basierend auf dem gewählten Anzeigezeitpunkt
-    int durationMinutes;
-    if (index == 0) {
-      durationMinutes = minutes; // Erster Entry: Dauer = Anzeigezeitpunkt
-    } else {
-      // Berechne Dauer = Anzeigezeitpunkt - Summe der Vorgänger
-      int previousSum = 0;
-      for (int k = 0; k < index; k++) {
-        final timelineId = 'timeline_$k';
-        final sec = _itemDelaySec[timelineId] ?? 60;
-        previousSum += (sec / 60).round();
-      }
-      durationMinutes = minutes - previousSum;
-    }
-
-    final sec = (durationMinutes.clamp(1, 30)) * 60;
-    final timelineId = 'timeline_$index';
-    setState(() => _itemDelaySec[timelineId] = sec);
-
-    try {
-      final items = await _playlistSvc.listTimelineItems(
-        widget.playlist.avatarId,
-        widget.playlist.id,
-      );
-      if (index < items.length) {
-        final itemId = items[index]['id'] as String?;
-        if (itemId != null) {
-          await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(widget.playlist.avatarId)
-              .collection('playlists')
-              .doc(widget.playlist.id)
-              .collection('timelineItems')
-              .doc(itemId)
-              .set({'delaySec': sec}, SetOptions(merge: true));
-        }
-      }
-    } catch (_) {}
-  }
-
-  List<int> _computeStartEndSeconds(int index) {
-    // Verwende die Dropdown-Logik für die Zeitanzeige
-    int start = 0;
-    for (int k = 0; k < index; k++) {
-      final timelineId = 'timeline_$k';
-      start += (_itemDelaySec[timelineId] ?? 60);
-    }
-    final timelineId = 'timeline_$index';
-    final cur = (_itemDelaySec[timelineId] ?? 60);
-    return [start, start + cur];
-  }
-
-  // NEUE Methode für Timeline-Zeitanzeige - zeigt Anzeigezeitpunkt
-  // List<int> _computeTimelineDisplayTime(int index) {
-  //   // Berechne Anzeigezeitpunkt basierend auf Dropdown-Werten
-  //   int displayTime = 0;
-  //   for (int k = 0; k < index; k++) {
-  //     final timelineId = 'timeline_$k';
-  //     displayTime += (_itemDelaySec[timelineId] ?? 60);
-  //   }
-  //   // Anzeigezeitpunkt = Summe aller Vorgänger
-  //   return [displayTime, displayTime];
-  // }
-
-  // KORREKTE Methode für Timeline-Zeitanzeige - zeigt kumulativen Anzeigezeitpunkt
-  List<int> _computeTimelineDisplayTimeCorrect(int index) {
-    // Berechne kumulative Summe aller Vorgänger + aktueller Wert
-    int displayTime = 0;
-    for (int k = 0; k <= index; k++) {
-      final timelineId = 'timeline_$k';
-      displayTime += (_itemDelaySec[timelineId] ?? 60);
-    }
-    return [displayTime, displayTime];
-  }
-
-  // NEUE Methode für Timeline mit entryId - zeigt kumulativen Anzeigezeitpunkt
-  List<int> _computeTimelineDisplayTimeWithEntryId(int index) {
-    // Berechne kumulative Summe NUR für AKTIVE Entries
-    int displayTime = 0;
-    if (_timelineShowAsDuration) {
-      // Anzeige: Dauer → Item startet ab 00:00, kumuliert nur Vorgänger
-      for (int k = 0; k < index; k++) {
-        final entryId = _getTimelineEntryId(k);
-        final isActive = _itemEnabled[entryId] ?? true;
-        if (isActive) {
-          displayTime += (_itemDelaySec[entryId] ?? 60);
-        }
-      }
-    } else {
-      // Anzeige: Position → Item startet nach kumulierter Wartezeit (inkl. sich selbst)
-      for (int k = 0; k <= index; k++) {
-        final entryId = _getTimelineEntryId(k);
-        final isActive = _itemEnabled[entryId] ?? true;
-        if (isActive) {
-          displayTime += (_itemDelaySec[entryId] ?? 60);
-        }
-      }
-    }
-    return [displayTime, displayTime];
-  }
-
-  // Toggle activity for a single timeline entry and persist
-  Future<void> _toggleEntryActivity(int index) async {
-    final entryId = _getTimelineEntryId(index);
-    final newVal = !(_itemEnabled[entryId] ?? true);
-    setState(() => _itemEnabled[entryId] = newVal);
-    try {
-      final items = await _playlistSvc.listTimelineItems(
-        widget.playlist.avatarId,
-        widget.playlist.id,
-      );
-      if (index < items.length) {
-        final itemId = items[index]['id'] as String?;
-        if (itemId != null) {
-          await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(widget.playlist.avatarId)
-              .collection('playlists')
-              .doc(widget.playlist.id)
-              .collection('timelineItems')
-              .doc(itemId)
-              .set({'activity': newVal}, SetOptions(merge: true));
-        }
-      }
-    } catch (_) {}
+    });
   }
 
   // (entfernt) Breiten-Anker – nicht mehr nötig im vertikalen Layout
@@ -323,13 +159,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   late final AnimationController _pulseCtrl;
   late final Animation<double> _pulse;
 
-  // Audio-Player-Logik (wie in media_assets)
-  final Map<String, VideoPlayerController> _audioCtrls = {};
-  final Map<String, Duration> _audioDurations = {};
-  String? _playingAudioUrl;
-  final Map<String, Duration> _audioCurrent = {};
-  final Set<String> _audioHasListener = {};
-  Timer? _audioTicker;
+  final _audio = PlaylistAudio();
   bool _loading = false; // Ladezustand für sanfte UI
   bool _firstLoadDone = false; // verhindert flackernde Start-UI
 
@@ -393,13 +223,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     } catch (_) {}
     _searchController.dispose();
     _assetsSearchCtl.dispose();
-    for (final c in _audioCtrls.values) {
-      c.dispose();
-    }
-    _audioCtrls.clear();
-    try {
-      _audioTicker?.cancel();
-    } catch (_) {}
+    _audio.dispose();
     super.dispose();
   }
 
@@ -571,39 +395,37 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
       final items2 = results[1] as List<Map<String, dynamic>>;
       final doc = results[2] as DocumentSnapshot<Map<String, dynamic>>;
 
-      // (Optional) Prune im Hintergrund (nicht blockierend)
-      // ignore: discarded_futures
-      _playlistSvc.pruneTimelineData(avatarId, playlistId);
-
-      // Asset-Resolution: wir nehmen als Asset-ID die media.id (gleiches id-Feld)
-      final mediaById = {for (final m in _allMedia) m.id: m};
+      _links = PlaylistMediaLinks(mediaList, assets2);
       _assets
         ..clear()
         ..addAll(
-          assets2.map((a) {
-            final mid = (a['mediaId'] as String?) ?? (a['id'] as String?);
-            final m = (mid != null) ? mediaById[mid] : null;
-            return m;
-          }).whereType<AvatarMedia>(),
+          _links.rows.keys.map(_links.forAsset).whereType<AvatarMedia>(),
         );
-      _timeline
-        ..clear()
-        ..addAll(
-          items2.map((it) {
-            final aid = it['assetId'] as String?;
-            return (aid != null) ? mediaById[aid] : null;
-          }).whereType<AvatarMedia>(),
-        );
-      _timelineEntryIds
-        ..clear()
-        ..addAll(items2.map((it) => (it['id'] as String?) ?? ''));
+      _timeline.clear();
+      _timelineEntryIds.clear();
+      for (final item in items2) {
+        final assetId = item['assetId'];
+        if (assetId is! String || !_links.rows.containsKey(assetId)) continue;
+        final media = _links.forAsset(assetId, item);
+        if (media == null) continue;
+        _timeline.add(media);
+        _timelineEntryIds.add(item['id'] as String);
+      }
+      _loadedEntryIds = _timelineEntryIds.toSet();
 
       _itemDelaySec.clear();
       _itemEnabled.clear();
       for (final it in items2) {
         final entryId = it['id'] as String?;
         if (entryId != null && entryId.isNotEmpty) {
-          _itemDelaySec[entryId] = it['delaySec'] as int? ?? 60;
+          final seconds = it['delaySec'];
+          final minutes = it['minDropdown'] ?? it['minutes'];
+          _itemDelaySec[entryId] =
+              seconds is num && seconds.isFinite && seconds > 0
+              ? seconds.round()
+              : minutes is num && minutes.isFinite && minutes > 0
+              ? (minutes * 60).round()
+              : 60;
           _itemEnabled[entryId] = it['activity'] as bool? ?? true;
         }
       }
@@ -614,7 +436,8 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
       if (doc.exists) {
         final data = doc.data();
         _timelineLoop = data?['timelineLoop'] as bool? ?? true;
-        _timelineShowAsDuration = data?['timelineShowAsDuration'] as bool? ?? false;
+        _timelineShowAsDuration =
+            data?['timelineShowAsDuration'] as bool? ?? false;
         _timelineEnabled = data?['timelineEnabled'] as bool? ?? true;
       }
 
@@ -635,15 +458,21 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     final coverSvc = AudioCoverService();
 
     // a) Zuerst Timeline-Audios
-    final timelineAudios = _timeline.where((m) => m.type == AvatarMediaType.audio).toList();
+    final timelineAudios = _timeline
+        .where((m) => m.type == AvatarMediaType.audio)
+        .toList();
     await _fetchAndApplyCovers(coverSvc, timelineAudios);
 
     // b) Dann Asset-Audios
-    final assetAudios = _assets.where((m) => m.type == AvatarMediaType.audio).toList();
+    final assetAudios = _assets
+        .where((m) => m.type == AvatarMediaType.audio)
+        .toList();
     await _fetchAndApplyCovers(coverSvc, assetAudios);
 
     // c) Schließlich restliche Audios
-    final allAudio = _allMedia.where((m) => m.type == AvatarMediaType.audio).toList();
+    final allAudio = _allMedia
+        .where((m) => m.type == AvatarMediaType.audio)
+        .toList();
     await _fetchAndApplyCovers(coverSvc, allAudio);
   }
 
@@ -656,90 +485,25 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     const int batchSize = 6;
     for (int i = 0; i < medias.length; i += batchSize) {
       final batch = medias.sublist(i, (i + batchSize).clamp(0, medias.length));
-      final futures = batch.map((m) async {
-        final covers = await coverSvc.getCoverImages(
-          avatarId: m.avatarId,
-          audioId: m.id,
-          audioUrl: m.url,
-        );
-        return MapEntry(m.id, covers);
-      }).toList();
+      final futures = batch
+          .where((m) => m.coverImages == null && m.url.isNotEmpty)
+          .map((m) async {
+            try {
+              return MapEntry(m.identity, await coverSvc.getCoverImages(m));
+            } catch (_) {
+              return MapEntry(m.identity, null);
+            }
+          })
+          .toList();
       final results = await Future.wait(futures);
       if (!mounted) return;
       setState(() {
         final byId = {for (final e in results) e.key: e.value};
-        // Update _allMedia
-        for (int k = 0; k < _allMedia.length; k++) {
-          final m = _allMedia[k];
-          final covers = byId[m.id];
-          if (covers != null) {
-            _allMedia[k] = AvatarMedia(
-              id: m.id,
-              avatarId: m.avatarId,
-              type: m.type,
-              url: m.url,
-              thumbUrl: m.thumbUrl,
-              createdAt: m.createdAt,
-              durationMs: m.durationMs,
-              aspectRatio: m.aspectRatio,
-              tags: m.tags,
-              originalFileName: m.originalFileName,
-              isFree: m.isFree,
-              price: m.price,
-              currency: m.currency,
-              platformFeePercent: m.platformFeePercent,
-              voiceClone: m.voiceClone,
-              coverImages: covers.isNotEmpty ? covers : null,
-            );
-          }
-        }
-        // Update _timeline und _assets Referenzen
-        for (int k = 0; k < _timeline.length; k++) {
-          final m = _timeline[k];
-          final covers = byId[m.id];
-          if (covers != null) {
-            _timeline[k] = AvatarMedia(
-              id: m.id,
-              avatarId: m.avatarId,
-              type: m.type,
-              url: m.url,
-              thumbUrl: m.thumbUrl,
-              createdAt: m.createdAt,
-              durationMs: m.durationMs,
-              aspectRatio: m.aspectRatio,
-              tags: m.tags,
-              originalFileName: m.originalFileName,
-              isFree: m.isFree,
-              price: m.price,
-              currency: m.currency,
-              platformFeePercent: m.platformFeePercent,
-              voiceClone: m.voiceClone,
-              coverImages: covers.isNotEmpty ? covers : null,
-            );
-          }
-        }
-        for (int k = 0; k < _assets.length; k++) {
-          final m = _assets[k];
-          final covers = byId[m.id];
-          if (covers != null) {
-            _assets[k] = AvatarMedia(
-              id: m.id,
-              avatarId: m.avatarId,
-              type: m.type,
-              url: m.url,
-              thumbUrl: m.thumbUrl,
-              createdAt: m.createdAt,
-              durationMs: m.durationMs,
-              aspectRatio: m.aspectRatio,
-              tags: m.tags,
-              originalFileName: m.originalFileName,
-              isFree: m.isFree,
-              price: m.price,
-              currency: m.currency,
-              platformFeePercent: m.platformFeePercent,
-              voiceClone: m.voiceClone,
-              coverImages: covers.isNotEmpty ? covers : null,
-            );
+        for (final items in [_allMedia, _timeline, _assets]) {
+          for (var k = 0; k < items.length; k++) {
+            final media = items[k];
+            final covers = byId[media.identity];
+            if (covers != null) items[k] = media.withCovers(covers);
           }
         }
       });
@@ -813,7 +577,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
         title: const Text('Timeline'),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
-            IconButton(
+          IconButton(
             tooltip: _showAssets ? 'Media aus' : 'Media an',
             onPressed: () => setState(() => _showAssets = !_showAssets),
             icon: _showAssets
@@ -821,16 +585,10 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                     shaderCallback: (bounds) => const LinearGradient(
                       colors: [Color(0xFFE91E63), Color(0xFF64B5F6)],
                     ).createShader(bounds),
-                    child: const Icon(
-                      Icons.layers,
-                      color: Colors.white,
-                    ),
+                    child: const Icon(Icons.layers, color: Colors.white),
                   )
-                : const Icon(
-                    Icons.layers_outlined,
-                    color: Colors.grey,
-                  ),
-            ),
+                : const Icon(Icons.layers_outlined, color: Colors.grey),
+          ),
           const SizedBox(width: 4),
         ],
         // Keine Bottom‑Tabs hier – Tabs kommen unter den Header
@@ -896,7 +654,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                             ),
                             const SizedBox(height: 12),
                             // Abstand entfernt – CTA direkt unter Navi
-                            Text(                              
+                            Text(
                               '${_timeline.length} Medien in der Playlist',
                               style: const TextStyle(
                                 color: Colors.white70,
@@ -906,106 +664,123 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                             const SizedBox(height: 12),
                             // Loop/Ende ON/OFF Toggle
                             Container(
-                                    decoration: BoxDecoration(
-                                      color: Colors.white.withValues(alpha: 0.1),
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        // Loop/Ende Teil
-                                        InkWell(
-                                          onTap: () async {
-                                            setState(() => _timelineLoop = !_timelineLoop);
-                                            await FirebaseFirestore.instance
-                                                .collection('avatars')
-                                                .doc(widget.playlist.avatarId)
-                                                .collection('playlists')
-                                                .doc(widget.playlist.id)
-                                                .set({'timelineLoop': _timelineLoop}, SetOptions(merge: true));
-                                          },
-                                          child: Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                              vertical: 4,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              gradient: _timelineLoop
-                                                  ? Theme.of(context).extension<AppGradients>()!.magentaBlue
-                                                  : null,
-                                              borderRadius: const BorderRadius.only(
-                                                topLeft: Radius.circular(4),
-                                                bottomLeft: Radius.circular(4),
-                                              ),
-                                            ),
-                                            child: SizedBox(
-                                              width: 30,
-                                              child: Center(
-                                                child: Text(
-                                                  _timelineLoop ? 'Loop' : 'Ende',
-                                                  style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.w500,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.1),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  // Loop/Ende Teil
+                                  InkWell(
+                                    onTap: () async {
+                                      setState(
+                                        () => _timelineLoop = !_timelineLoop,
+                                      );
+                                      await FirebaseFirestore.instance
+                                          .collection('avatars')
+                                          .doc(widget.playlist.avatarId)
+                                          .collection('playlists')
+                                          .doc(widget.playlist.id)
+                                          .set({
+                                            'timelineLoop': _timelineLoop,
+                                          }, SetOptions(merge: true));
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 4,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        gradient: _timelineLoop
+                                            ? Theme.of(context)
+                                                  .extension<AppGradients>()!
+                                                  .magentaBlue
+                                            : null,
+                                        borderRadius: const BorderRadius.only(
+                                          topLeft: Radius.circular(4),
+                                          bottomLeft: Radius.circular(4),
                                         ),
-                                        // Pipe
-                                        Padding(
-                                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                                      ),
+                                      child: SizedBox(
+                                        width: 30,
+                                        child: Center(
                                           child: Text(
-                                            '|',
-                                            style: TextStyle(
-                                              color: Colors.white.withValues(alpha: 0.5),
+                                            _timelineLoop ? 'Loop' : 'Ende',
+                                            style: const TextStyle(
+                                              color: Colors.white,
                                               fontSize: 11,
-                                              fontWeight: FontWeight.w300,
+                                              fontWeight: FontWeight.w500,
                                             ),
                                           ),
                                         ),
-                                        // ON/OFF Teil
-                                        InkWell(
-                                          onTap: () async {
-                                            setState(() => _timelineEnabled = !_timelineEnabled);
-                                            await FirebaseFirestore.instance
-                                                .collection('avatars')
-                                                .doc(widget.playlist.avatarId)
-                                                .collection('playlists')
-                                                .doc(widget.playlist.id)
-                                                .set({'timelineEnabled': _timelineEnabled}, SetOptions(merge: true));
-                                          },
-                                          child: Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                              vertical: 4,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              gradient: _timelineEnabled
-                                                  ? Theme.of(context).extension<AppGradients>()!.magentaBlue
-                                                  : null,
-                                              borderRadius: const BorderRadius.only(
-                                                topRight: Radius.circular(4),
-                                                bottomRight: Radius.circular(4),
-                                              ),
-                                            ),
-                                            child: SizedBox(
-                                              width: 24,
-                                              child: Center(
-                                                child: Text(
-                                                  _timelineEnabled ? 'ON' : 'OFF',
-                                                  style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 11,
-                                                    fontWeight: FontWeight.w500,
-                                                  ),
-                                                ),
-                                              ),
+                                      ),
+                                    ),
+                                  ),
+                                  // Pipe
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                    ),
+                                    child: Text(
+                                      '|',
+                                      style: TextStyle(
+                                        color: Colors.white.withValues(
+                                          alpha: 0.5,
+                                        ),
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w300,
+                                      ),
+                                    ),
+                                  ),
+                                  // ON/OFF Teil
+                                  InkWell(
+                                    onTap: () async {
+                                      setState(
+                                        () => _timelineEnabled =
+                                            !_timelineEnabled,
+                                      );
+                                      await FirebaseFirestore.instance
+                                          .collection('avatars')
+                                          .doc(widget.playlist.avatarId)
+                                          .collection('playlists')
+                                          .doc(widget.playlist.id)
+                                          .set({
+                                            'timelineEnabled': _timelineEnabled,
+                                          }, SetOptions(merge: true));
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 4,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        gradient: _timelineEnabled
+                                            ? Theme.of(context)
+                                                  .extension<AppGradients>()!
+                                                  .magentaBlue
+                                            : null,
+                                        borderRadius: const BorderRadius.only(
+                                          topRight: Radius.circular(4),
+                                          bottomRight: Radius.circular(4),
+                                        ),
+                                      ),
+                                      child: SizedBox(
+                                        width: 24,
+                                        child: Center(
+                                          child: Text(
+                                            _timelineEnabled ? 'ON' : 'OFF',
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w500,
                                             ),
                                           ),
                                         ),
-                                      ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                             const SizedBox(height: 8),
@@ -1017,20 +792,33 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                               ),
                               child: InkWell(
                                 onTap: () async {
-                                  setState(() => _timelineShowAsDuration = !_timelineShowAsDuration);
+                                  setState(
+                                    () => _timelineShowAsDuration =
+                                        !_timelineShowAsDuration,
+                                  );
                                   await FirebaseFirestore.instance
                                       .collection('avatars')
                                       .doc(widget.playlist.avatarId)
                                       .collection('playlists')
                                       .doc(widget.playlist.id)
-                                      .set({'timelineShowAsDuration': _timelineShowAsDuration}, SetOptions(merge: true));
+                                      .set({
+                                        'timelineShowAsDuration':
+                                            _timelineShowAsDuration,
+                                      }, SetOptions(merge: true));
                                 },
                                 child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 3,
+                                  ),
                                   child: Text(
-                                    _timelineShowAsDuration ? 'Anzeige: Dauer' : 'Anzeige: Position',
+                                    _timelineShowAsDuration
+                                        ? 'Anzeige: Dauer'
+                                        : 'Anzeige: Position',
                                     style: TextStyle(
-                                      color: _timelineShowAsDuration ? AppColors.lightBlue : Colors.white.withValues(alpha: 0.6),
+                                      color: _timelineShowAsDuration
+                                          ? AppColors.lightBlue
+                                          : Colors.white.withValues(alpha: 0.6),
                                       fontSize: 9,
                                       fontWeight: FontWeight.w400,
                                     ),
@@ -1051,99 +839,120 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
               // Neue Struktur: Tabs/Navi (oben), darunter CTA-Zeile mit Suche-Toggle
               // Navi oben (nur Tabs + Orientation) – direkt an das Cover anschließen
               if (_showAssets)
-              LayoutBuilder(
-                builder: (context, cons) {
-                  final bool roomy = cons.maxWidth >= (4 * 48 + 40 + 16);
-                  final double tabW = roomy ? 48 : 36;
-                  final double iconSize = roomy ? 18 : 16;
-                  return Container(
-                    color: const Color(0xFF1E1E1E),
-                    height: 35,
-                    padding: EdgeInsets.zero,
-                    child: Row(
-                      children: [
-                        _tabBtn(
-                          'images',
-                          Icons.image_outlined,
-                          tabW: tabW,
-                          iconSize: iconSize,
-                        ),
-                        _tabBtn(
-                          'videos',
-                          Icons.videocam_outlined,
-                          tabW: tabW,
-                          iconSize: iconSize,
-                        ),
-                        _tabBtn(
-                          'documents',
-                          Icons.description_outlined,
-                          tabW: tabW,
-                          iconSize: iconSize,
-                        ),
-                        _tabBtn(
-                          'audio',
-                          Icons.audiotrack,
-                          tabW: tabW,
-                          iconSize: iconSize,
-                        ),
-                        const Spacer(),
-                        const SizedBox(width: 12),
-                        if (_tab != 'audio')
-                          TextButton(
-                            onPressed: () =>
-                                setState(() => _portrait = !_portrait),
-                            style: ButtonStyle(
-                              padding: const WidgetStatePropertyAll(
-                                EdgeInsets.zero,
+                LayoutBuilder(
+                  builder: (context, cons) {
+                    final bool roomy = cons.maxWidth >= (4 * 48 + 40 + 16);
+                    final double tabW = roomy ? 48 : 36;
+                    final double iconSize = roomy ? 18 : 16;
+                    return Container(
+                      color: const Color(0xFF1E1E1E),
+                      height: 35,
+                      padding: EdgeInsets.zero,
+                      child: Row(
+                        children: [
+                          _tabBtn(
+                            'images',
+                            Icons.image_outlined,
+                            tabW: tabW,
+                            iconSize: iconSize,
+                          ),
+                          _tabBtn(
+                            'videos',
+                            Icons.videocam_outlined,
+                            tabW: tabW,
+                            iconSize: iconSize,
+                          ),
+                          _tabBtn(
+                            'documents',
+                            Icons.description_outlined,
+                            tabW: tabW,
+                            iconSize: iconSize,
+                          ),
+                          _tabBtn(
+                            'audio',
+                            Icons.audiotrack,
+                            tabW: tabW,
+                            iconSize: iconSize,
+                          ),
+                          const Spacer(),
+                          const SizedBox(width: 12),
+                          if (_tab != 'audio')
+                            TextButton(
+                              onPressed: () =>
+                                  setState(() => _portrait = !_portrait),
+                              style: ButtonStyle(
+                                padding: const WidgetStatePropertyAll(
+                                  EdgeInsets.zero,
+                                ),
+                                minimumSize: const WidgetStatePropertyAll(
+                                  Size(40, 35),
+                                ),
                               ),
-                              minimumSize: const WidgetStatePropertyAll(
-                                Size(40, 35),
-                              ),
-                            ),
-                            child: _portrait
-                                ? ShaderMask(
+                              child: _portrait
+                                  ? ShaderMask(
                                       shaderCallback: (b) =>
                                           const LinearGradient(
-                                      colors: [
-                                        AppColors.magenta,
-                                        AppColors.lightBlue,
-                                      ],
-                                    ).createShader(b),
-                                    child: Icon(
-                                      Icons.stay_primary_portrait,
+                                            colors: [
+                                              AppColors.magenta,
+                                              AppColors.lightBlue,
+                                            ],
+                                          ).createShader(b),
+                                      child: Icon(
+                                        Icons.stay_primary_portrait,
+                                        size: iconSize,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : Icon(
+                                      Icons.stay_primary_landscape,
                                       size: iconSize,
-                                      color: Colors.white,
+                                      color: Colors.white54,
                                     ),
-                                  )
-                                : Icon(
-                                    Icons.stay_primary_landscape,
-                                    size: iconSize,
-                                    color: Colors.white54,
-                                  ),
-                          ),
-                      ],
-                    ),
-                  );
-                },
-              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
 
               // CTA-Zeile unter Navi: +Media links, Search-Toggle rechts
               if (_showAssets)
-              Container(
-                height: 35,
-                color: Colors.grey.shade900,
-                padding: const EdgeInsets.only(left: 12, right: 0),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    if (!_searchOpen)
-                      Expanded(
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: _assets.isEmpty
-                              ? FadeTransition(
-                                  opacity: _pulse,
-                                  child: InkWell(
+                Container(
+                  height: 35,
+                  color: Colors.grey.shade900,
+                  padding: const EdgeInsets.only(left: 12, right: 0),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      if (!_searchOpen)
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: _assets.isEmpty
+                                ? FadeTransition(
+                                    opacity: _pulse,
+                                    child: InkWell(
+                                      onTap: _openAssetsPicker,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: const [
+                                          Icon(
+                                            Icons.add,
+                                            color: Colors.white,
+                                            size: 20,
+                                          ),
+                                          SizedBox(width: 6),
+                                          Text(
+                                            'Media Assets',
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  )
+                                : InkWell(
                                     onTap: _openAssetsPicker,
                                     child: Row(
                                       mainAxisSize: MainAxisSize.min,
@@ -1151,98 +960,78 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                         Icon(
                                           Icons.add,
                                           color: Colors.white,
-                                          size: 20,
+                                          size: 22,
                                         ),
-                                        SizedBox(width: 6),
+                                        SizedBox(width: 8),
                                         Text(
-                                          'Media Assets',
-                                            style: TextStyle(
-                                              color: Colors.white,
-                                            ),
+                                          'Media',
+                                          style: TextStyle(color: Colors.white),
                                         ),
                                       ],
                                     ),
                                   ),
-                                )
-                              : InkWell(
-                                  onTap: _openAssetsPicker,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: const [
-                                      Icon(
-                                        Icons.add,
-                                        color: Colors.white,
-                                        size: 22,
-                                      ),
-                                      SizedBox(width: 8),
-                                      Text(
-                                        'Media',
-                                        style: TextStyle(color: Colors.white),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                        ),
-                      )
-                    else
-                      Expanded(
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 300),
-                            child: Padding(
-                              padding: const EdgeInsets.only(top: 5),
-                              child: SizedBox(
-                                height: 32,
-                                child: TextField(
-                                  controller: _assetsSearchCtl,
-                                  onChanged: (v) => setState(
-                                    () => _assetsSearchTerm = v.toLowerCase(),
-                                  ),
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    color: Colors.white,
-                                  ),
-                                  cursorColor: Colors.white,
-                                  decoration: const InputDecoration(
-                                    isDense: true,
-                                    hintText: 'Suche nach Medien...',
-                                    hintStyle: TextStyle(
-                                      color: Colors.white54,
+                          ),
+                        )
+                      else
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 300),
+                              child: Padding(
+                                padding: const EdgeInsets.only(top: 5),
+                                child: SizedBox(
+                                  height: 32,
+                                  child: TextField(
+                                    controller: _assetsSearchCtl,
+                                    onChanged: (v) => setState(
+                                      () => _assetsSearchTerm = v.toLowerCase(),
+                                    ),
+                                    style: const TextStyle(
                                       fontSize: 12,
+                                      color: Colors.white,
                                     ),
-                                    prefixIcon: Padding(
-                                      padding: EdgeInsets.only(left: 6),
-                                      child: Icon(
-                                        Icons.search,
-                                        color: Colors.white70,
-                                        size: 18,
+                                    cursorColor: Colors.white,
+                                    decoration: const InputDecoration(
+                                      isDense: true,
+                                      hintText: 'Suche nach Medien...',
+                                      hintStyle: TextStyle(
+                                        color: Colors.white54,
+                                        fontSize: 12,
                                       ),
-                                    ),
-                                    prefixIconConstraints: BoxConstraints(
-                                      minWidth: 24,
-                                      maxWidth: 28,
-                                    ),
-                                    filled: true,
-                                    fillColor: Color(0x1FFFFFFF),
-                                    border: OutlineInputBorder(
-                                      borderSide: BorderSide(
-                                        color: Colors.white24,
+                                      prefixIcon: Padding(
+                                        padding: EdgeInsets.only(left: 6),
+                                        child: Icon(
+                                          Icons.search,
+                                          color: Colors.white70,
+                                          size: 18,
+                                        ),
                                       ),
-                                    ),
-                                    enabledBorder: OutlineInputBorder(
-                                      borderSide: BorderSide(
-                                        color: Colors.white24,
+                                      prefixIconConstraints: BoxConstraints(
+                                        minWidth: 24,
+                                        maxWidth: 28,
                                       ),
-                                    ),
-                                    focusedBorder: OutlineInputBorder(
-                                      borderSide: BorderSide(
-                                        color: Colors.white24,
+                                      filled: true,
+                                      fillColor: Color(0x1FFFFFFF),
+                                      border: OutlineInputBorder(
+                                        borderSide: BorderSide(
+                                          color: Colors.white24,
+                                        ),
                                       ),
-                                    ),
-                                    contentPadding: EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 8,
+                                      enabledBorder: OutlineInputBorder(
+                                        borderSide: BorderSide(
+                                          color: Colors.white24,
+                                        ),
+                                      ),
+                                      focusedBorder: OutlineInputBorder(
+                                        borderSide: BorderSide(
+                                          color: Colors.white24,
+                                        ),
+                                      ),
+                                      contentPadding: EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 8,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -1250,45 +1039,44 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                             ),
                           ),
                         ),
-                      ),
-                    const SizedBox(width: 12),
-                    // Lupe rechts: toggelt Suche, Hintergrund weiß, Icon GMBC bei aktiv
-                    InkWell(
-                      onTap: () => setState(() => _searchOpen = !_searchOpen),
-                      borderRadius: BorderRadius.circular(6),
-                      child: Container(
-                        width: 48,
-                        height: 35,
-                        decoration: BoxDecoration(
-                          color: _searchOpen ? Colors.white : Colors.white10,
-                          borderRadius: BorderRadius.zero,
-                        ),
-                        child: Center(
-                          child: _searchOpen
-                              ? ShaderMask(
-                                  shaderCallback: (b) => const LinearGradient(
-                                    colors: [
-                                      AppColors.magenta,
-                                      AppColors.lightBlue,
-                                    ],
-                                  ).createShader(b),
-                                  child: const Icon(
+                      const SizedBox(width: 12),
+                      // Lupe rechts: toggelt Suche, Hintergrund weiß, Icon GMBC bei aktiv
+                      InkWell(
+                        onTap: () => setState(() => _searchOpen = !_searchOpen),
+                        borderRadius: BorderRadius.circular(6),
+                        child: Container(
+                          width: 48,
+                          height: 35,
+                          decoration: BoxDecoration(
+                            color: _searchOpen ? Colors.white : Colors.white10,
+                            borderRadius: BorderRadius.zero,
+                          ),
+                          child: Center(
+                            child: _searchOpen
+                                ? ShaderMask(
+                                    shaderCallback: (b) => const LinearGradient(
+                                      colors: [
+                                        AppColors.magenta,
+                                        AppColors.lightBlue,
+                                      ],
+                                    ).createShader(b),
+                                    child: const Icon(
+                                      Icons.search,
+                                      color: Colors.white,
+                                      size: 18,
+                                    ),
+                                  )
+                                : const Icon(
                                     Icons.search,
-                                    color: Colors.white,
+                                    color: Colors.white70,
                                     size: 18,
                                   ),
-                                )
-                              : const Icon(
-                                  Icons.search,
-                                  color: Colors.white70,
-                                  size: 18,
-                                ),
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
 
               // Vertikaler Split: Oben Assets, unten Timeline, 100% Breite
               Expanded(
@@ -1307,8 +1095,8 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                       );
                       double topH = _showAssets
                           ? (_verticalRatio * available).clamp(
-                        120.0,
-                        available - 120.0,
+                              120.0,
+                              available - 120.0,
                             )
                           : 0.0;
                       final double bottomH = _showAssets
@@ -1321,7 +1109,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                           else
                             const SizedBox.shrink(),
                           if (_showAssets)
-                          _buildVerticalResizer(available, topH, resizerH),
+                            _buildVerticalResizer(available, topH, resizerH),
                           SizedBox(
                             height: bottomH,
                             child: Column(
@@ -1535,150 +1323,93 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     return aspect;
   }
 
-  Future<void> _saveTimeline() async {
-    // 1) Assets in Firestore spiegeln (id = media.id)
-    final assetsDocs = _assets
-        .map(
-          (m) => {
-            'id': m.id,
-            'mediaId': m.id,
-            'thumbUrl': m.thumbUrl ?? m.url,
-            'aspectRatio': m.aspectRatio,
-            'type': m.type.name,
-            'createdAt': DateTime.now().millisecondsSinceEpoch,
-          },
-        )
-        .toList();
-    await _playlistSvc.setAssets(
-      widget.playlist.avatarId,
-      widget.playlist.id,
-      assetsDocs,
-    );
-
-    // 2) Timeline-Items (assetId-Referenzen) in Reihenfolge schreiben
-    final itemDocs = <Map<String, dynamic>>[];
-    for (int i = 0; i < _timeline.length; i++) {
-      final m = _timeline[i];
-      final entryId =
-          (i < _timelineEntryIds.length && _timelineEntryIds[i].isNotEmpty)
-          ? _timelineEntryIds[i]
-          : _getTimelineEntryId(i);
-      _timelineEntryIds.length <= i
-          ? _timelineEntryIds.add(entryId)
-          : _timelineEntryIds[i] = entryId;
-      final delaySec = _itemDelaySec[entryId] ?? 60;
-      int startSec = 0;
-      for (int k = 0; k < i; k++) {
-        final prevId =
-            (k < _timelineEntryIds.length && _timelineEntryIds[k].isNotEmpty)
-            ? _timelineEntryIds[k]
-            : _getTimelineEntryId(k);
-        startSec += (_itemDelaySec[prevId] ?? 60);
-      }
-      itemDocs.add({
-        'id': entryId,
-        'assetId': m.id,
-        'delaySec': delaySec,
-        'minutes': (delaySec / 60).round(),
-        'startSec': startSec,
-        'activity': _itemEnabled[entryId] ?? true,
-        'nameSnapshot': _displayName(m),
-        'type': m.type.name,
-        'thumbUrl': m.thumbUrl ?? m.url,
-      });
-    }
-    try {
-      await _playlistSvc.writeTimelineItems(
-        widget.playlist.avatarId,
-        widget.playlist.id,
-        itemDocs,
-      );
-      if (mounted) {
-        setState(() => _isDirty = false);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Timeline gespeichert')));
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Fehler beim Speichern der Timeline: $e')),
-        );
-      }
-    }
-  }
-
-  Future<void> _saveAssetsPool() async {
-    final docs = _assets
-        .map(
-          (m) => {
-            'id': m.id,
-            'mediaId': m.id,
-            'thumbUrl': m.thumbUrl ?? m.url,
-            'aspectRatio': m.aspectRatio,
-            'type': m.type.name,
-            'createdAt': DateTime.now().millisecondsSinceEpoch,
-          },
-        )
-        .toList();
-    try {
-      await _playlistSvc.setAssets(
-        widget.playlist.avatarId,
-        widget.playlist.id,
-        docs,
-      );
-      await _load();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Fehler beim Speichern der Assets: $e')),
-        );
-      }
-    }
-  }
+  Future<void> _pendingTimelineWrite = Future<void>.value();
 
   Future<void> _persistTimelineItems() async {
-    final itemDocs = <Map<String, dynamic>>[];
-    for (int i = 0; i < _timeline.length; i++) {
-      final m = _timeline[i];
-      final entryId =
-          (i < _timelineEntryIds.length && _timelineEntryIds[i].isNotEmpty)
-          ? _timelineEntryIds[i]
-          : _getTimelineEntryId(i);
-      _timelineEntryIds.length <= i
-          ? _timelineEntryIds.add(entryId)
-          : _timelineEntryIds[i] = entryId;
-
-      final delaySec = _itemDelaySec[entryId] ?? 60;
-      // kumulativer Start (Anzeigezeitpunkt)
-      int startSec = 0;
-      for (int k = 0; k < i; k++) {
-        final prevId =
-            (k < _timelineEntryIds.length && _timelineEntryIds[k].isNotEmpty)
-            ? _timelineEntryIds[k]
-            : _getTimelineEntryId(k);
-        startSec += (_itemDelaySec[prevId] ?? 60);
-      }
-
-      itemDocs.add({
-        'id': entryId,
-        'assetId': m.id,
-        'delaySec': delaySec,
-        'minutes': (delaySec / 60).round(),
+    var startSec = 0;
+    final rows = <Map<String, dynamic>>[];
+    for (var i = 0; i < _timeline.length; i++) {
+      final media = _timeline[i];
+      final id = _getTimelineEntryId(i);
+      final delay = _itemDelaySec[id] ?? 60;
+      rows.add({
+        'id': id,
+        'assetId': _links.keyFor(media),
+        'delaySec': delay,
+        'minutes': (delay / 60).round(),
+        'minDropdown': (delay / 60).round(),
         'startSec': startSec,
-        'activity': _itemEnabled[entryId] ?? true,
-        'nameSnapshot': _displayName(m),
-        'type': m.type.name,
-        'thumbUrl': m.thumbUrl ?? m.url,
+        'activity': _itemEnabled[id] ?? true,
+        'nameSnapshot': _displayName(media),
+        'type': media.type.name,
+        'thumbUrl': media.thumbUrl ?? media.url,
       });
+      startSec += delay;
     }
-    try {
+    final playlist = widget.playlist;
+    return _queueTimelineWrite(() async {
       await _playlistSvc.writeTimelineItems(
-        widget.playlist.avatarId,
-        widget.playlist.id,
-        itemDocs,
+        playlist.avatarId,
+        playlist.id,
+        rows,
+        previousIds: _loadedEntryIds,
       );
-    } catch (_) {}
+      _loadedEntryIds = {for (final row in rows) row['id'] as String};
+    });
+  }
+
+  Future<void> _queueTimelineWrite(Future<void> Function() action) {
+    _pendingTimelineWrite = _pendingTimelineWrite
+        .then((_) => action())
+        .catchError((Object error) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  context.read<LocalizationService>().t(
+                    'avatars.details.saveFailed',
+                  ),
+                ),
+              ),
+            );
+          }
+        });
+    return _pendingTimelineWrite;
+  }
+
+  Future<void> _removeAsset(AvatarMedia media) async {
+    if (!_removing.add(media.identity)) return;
+    try {
+      if (!await confirmPlaylistAssetRemoval(context, media)) return;
+      final keys = _links.keysFor(media).toList();
+      for (final key in keys) {
+        await _playlistSvc.changeAsset(
+          widget.playlist.avatarId,
+          widget.playlist.id,
+          _links.rows[key]!,
+          remove: true,
+        );
+        _links.rows.remove(key);
+      }
+      if (!mounted) return;
+      setState(() {
+        _assets.removeWhere(media.isSameItem);
+        for (var i = _timeline.length - 1; i >= 0; i--) {
+          if (!media.isSameItem(_timeline[i])) continue;
+          _timeline.removeAt(i);
+          _timelineKeys.removeAt(i);
+          _loadedEntryIds.remove(_timelineEntryIds.removeAt(i));
+        }
+      });
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Fehler beim Speichern der Assets: $error')),
+        );
+      }
+    } finally {
+      _removing.remove(media.identity);
+    }
   }
 
   Widget _buildAssetsGrid() {
@@ -1768,7 +1499,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
           itemCount: view.length,
           itemBuilder: (context, i) {
             final m = view[i];
-            final usage = _timeline.where((t) => t.id == m.id).length;
+            final usage = _timeline.where(m.isSameItem).length;
 
             // Für Audio: Column mit Kachel oben + Buttons unten
             if (_tab == 'audio') {
@@ -1840,24 +1571,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                         ),
                                       ),
                                       const SizedBox(height: 4),
-                                      Builder(
-                                        builder: (_) {
-                                          final cur =
-                                              _audioCurrent[m.url] ??
-                                              Duration.zero;
-                                          final tot =
-                                              _audioDurations[m.url] ??
-                                              Duration.zero;
-                                          return Text(
-                                            '${_fmtDur(cur)} / ${_fmtDur(tot)}',
-                                            textAlign: TextAlign.center,
-                                            style: const TextStyle(
-                                              color: Colors.white60,
-                                              fontSize: 12,
-                                            ),
-                                          );
-                                        },
-                                      ),
+                                      PlaylistAudioTime(_audio, m.url),
                                     ],
                                   ),
                                 ),
@@ -1890,42 +1604,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                               right: 6,
                               top: 6,
                               child: InkWell(
-                                onTap: () async {
-                                  final confirm = await showDialog<bool>(
-                                    context: context,
-                                    builder: (ctx) => AlertDialog(
-                                      title: const Text('Asset entfernen?'),
-                                      content: const Text(
-                                        'Dieses Asset aus dem Pool entfernen? Verwendete Timeline‑Einträge werden ebenfalls gelöscht.',
-                                      ),
-                                      actions: [
-                                        TextButton(
-                                          onPressed: () =>
-                                              Navigator.pop(ctx, false),
-                                          child: const Text('Abbrechen'),
-                                        ),
-                                        TextButton(
-                                          onPressed: () =>
-                                              Navigator.pop(ctx, true),
-                                          child: const Text('Entfernen'),
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                  if (confirm != true) return;
-                                  setState(() {
-                                    _assets.removeWhere((a) => a.id == m.id);
-                                    _timeline.removeWhere((t) => t.id == m.id);
-                                    _syncKeysLength();
-                                    // NICHT _isDirty setzen, da bereits persistiert
-                                  });
-                                  await _playlistSvc.deleteTimelineItemsByAsset(
-                                    widget.playlist.avatarId,
-                                    widget.playlist.id,
-                                    m.id,
-                                  );
-                                  await _saveAssetsPool();
-                                },
+                                onTap: () => _removeAsset(m),
                                 child: Container(
                                   width: 30,
                                   height: 30,
@@ -1953,64 +1632,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                   // Buttons UNTER der Kachel
                   Padding(
                     padding: const EdgeInsets.only(top: 6),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Builder(
-                          builder: (_) {
-                            final isPlaying =
-                                _playingAudioUrl == m.url &&
-                                ((_audioCtrls[m.url]?.value.isPlaying) == true);
-                            if (isPlaying) {
-                              return IconButton(
-                                icon: const Icon(Icons.pause, size: 18),
-                                color: Colors.white70,
-                                onPressed: () => _pauseAudio(m),
-                                tooltip: 'Pause',
-                              );
-                            }
-                            // Play: benutze das gewohnte runde Gradient-Icon
-                            return Tooltip(
-                              message: 'Abspielen',
-                              child: InkWell(
-                                onTap: () => _playAudio(m),
-                                borderRadius: BorderRadius.circular(20),
-                                child: Container(
-                                  width: 28,
-                                  height: 28,
-                                  decoration: const BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    gradient: LinearGradient(
-                                      begin: Alignment.topLeft,
-                                      end: Alignment.bottomRight,
-                                      colors: [
-                                        Color(0xFFE91E63),
-                                        AppColors.lightBlue,
-                                        Color(0xFF00E5FF),
-                                      ],
-                                      stops: [0.0, 0.6, 1.0],
-                                    ),
-                                  ),
-                                  child: const Center(
-                                    child: Icon(
-                                      Icons.play_arrow,
-                                      size: 16,
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.replay, size: 18),
-                          color: Colors.white54,
-                          onPressed: () => _restartAudio(m),
-                          tooltip: 'Neu starten',
-                        ),
-                      ],
-                    ),
+                    child: PlaylistAudioControls(_audio, m.url),
                   ),
                 ],
               );
@@ -2068,40 +1690,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                       right: 6,
                       top: 6,
                       child: InkWell(
-                        onTap: () async {
-                          final confirm = await showDialog<bool>(
-                            context: context,
-                            builder: (ctx) => AlertDialog(
-                              title: const Text('Asset entfernen?'),
-                              content: const Text(
-                                'Dieses Asset aus dem Pool entfernen? Verwendete Timeline‑Einträge werden ebenfalls gelöscht.',
-                              ),
-                              actions: [
-                                TextButton(
-                                  onPressed: () => Navigator.pop(ctx, false),
-                                  child: const Text('Abbrechen'),
-                                ),
-                                TextButton(
-                                  onPressed: () => Navigator.pop(ctx, true),
-                                  child: const Text('Entfernen'),
-                                ),
-                              ],
-                            ),
-                          );
-                          if (confirm != true) return;
-                          setState(() {
-                            _assets.removeWhere((a) => a.id == m.id);
-                            _timeline.removeWhere((t) => t.id == m.id);
-                            _syncKeysLength();
-                            // NICHT _isDirty setzen, da bereits persistiert
-                          });
-                          await _playlistSvc.deleteTimelineItemsByAsset(
-                            widget.playlist.avatarId,
-                            widget.playlist.id,
-                            m.id,
-                          );
-                          await _saveAssetsPool();
-                        },
+                        onTap: () => _removeAsset(m),
                         child: Container(
                           width: 30,
                           height: 30,
@@ -2132,19 +1721,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   }
 
   Future<void> _openAssetsPicker() async {
-    // Bevor der Picker geöffnet wird: fehlende Dokument-Thumbnails generieren
-    try {
-      final missing = _allMedia.where(
-        (m) =>
-            m.type == AvatarMediaType.document && ((m.thumbUrl ?? '').isEmpty),
-      );
-      for (final m in missing) {
-        await DocThumbService.generateAndStoreThumb(
-          widget.playlist.avatarId,
-          m,
-        );
-      }
-    } catch (_) {}
+    // Thumbnails are recovered lazily for the items shown by the picker.
     if (!mounted) return;
     final result = await Navigator.push<List<AvatarMedia>>(
       context,
@@ -2156,39 +1733,11 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
         ),
       ),
     );
-    if (result != null) {
-      setState(() {
-        _assets
-          ..clear()
-          ..addAll(result);
-      });
-      // Nach Auswahl speichern wir die Assets sofort (Pool)
-      final docs = _assets
-          .map(
-            (m) => {
-              'id': m.id,
-              'mediaId': m.id,
-              'thumbUrl': m.thumbUrl ?? m.url,
-              'aspectRatio': m.aspectRatio,
-              'type': m.type.name,
-              'createdAt': DateTime.now().millisecondsSinceEpoch,
-            },
-          )
-          .toList();
-      try {
-        await _playlistSvc.setAssets(
-          widget.playlist.avatarId,
-          widget.playlist.id,
-          docs,
-        );
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Fehler beim Speichern der Assets: $e')),
-          );
-        }
-      }
-      await _load();
+    if (result != null && mounted) {
+      final before = _assets.map((m) => m.identity).toSet();
+      final after = result.map((m) => m.identity).toSet();
+      if (before.length != after.length || !before.containsAll(after))
+        await _load();
     }
   }
 
@@ -2399,253 +1948,270 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                         // Content Mitte mit 16px padding links
                                         Expanded(
                                           child: Padding(
-                                            padding: const EdgeInsets.only(left: 16),
+                                            padding: const EdgeInsets.only(
+                                              left: 16,
+                                            ),
                                             child: Column(
                                               crossAxisAlignment:
                                                   CrossAxisAlignment.start,
                                               children: [
-                                              // Nur Startzeit anzeigen
-                                              Padding(
-                                                padding: const EdgeInsets.only(
-                                                  top: 4,
-                                                ),
-                                                child: Builder(
-                                                  builder: (_) {
-                                                    final se =
-                                                        _computeTimelineDisplayTimeWithEntryId(
-                                                          i,
-                                                        );
-                                                    return Text(
-                                                      _formatMmSs(se[0]),
-                                                      style: const TextStyle(
-                                                        fontSize: 11,
-                                                        color: Colors.white70,
+                                                // Nur Startzeit anzeigen
+                                                Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                        top: 4,
                                                       ),
-                                                    );
-                                                  },
-                                                ),
-                                              ),
-                                              const SizedBox(height: 4),
-                                              // Dropdown - exakt wie details_screen
-                                              Container(
-                                                height: 24,
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 8,
-                                                      vertical: 2,
-                                                    ),
-                                                decoration: BoxDecoration(
-                                                  color: Colors.black
-                                                      .withValues(alpha: 0.3),
-                                                  borderRadius:
-                                                      BorderRadius.circular(4),
-                                                ),
-                                                child: DropdownButtonHideUnderline(
-                                                  child: DropdownButton<int>(
-                                                    value:
-                                                        _getTimelineItemMinutes(
-                                                          i,
+                                                  child: Builder(
+                                                    builder: (_) {
+                                                      final end =
+                                                          _timelineShowAsDuration
+                                                          ? i
+                                                          : i + 1;
+                                                      return Text(
+                                                        _formatMmSs(
+                                                          _elapsedTimelineSeconds(
+                                                            end,
+                                                          ),
                                                         ),
-                                                    isExpanded: false,
-                                                    dropdownColor:
-                                                        Colors.black87,
-                                                    style: const TextStyle(
-                                                      color: Colors.white,
-                                                      fontSize: 11,
-                                                      fontWeight:
-                                                          FontWeight.w500,
-                                                    ),
-                                  icon: const Icon(
-                                                      Icons.arrow_drop_down,
-                                                      size: 14,
-                                    color: Colors.white70,
-                                  ),
-                                                    items: List.generate(
-                                                      30,
-                                                      (
-                                                        index,
-                                                      ) => DropdownMenuItem<int>(
-                                                        value: index + 1,
-                                                        child: Text(
-                                                          '${index + 1} Min.',
-                                                          style:
-                                                              const TextStyle(
-                                                                color: Colors
-                                                                    .white,
-                                                              ),
+                                                        style: const TextStyle(
+                                                          fontSize: 11,
+                                                          color: Colors.white70,
                                                         ),
-                                                      ),
-                                                    ),
-                                                    onChanged: (value) {
-                                                      if (value != null) {
-                                                        _setTimelineItemMinutes(
-                                                          i,
-                                                          value,
-                                                        );
-                                                      }
+                                                      );
                                                     },
                                                   ),
                                                 ),
-                                              ),
-                                              const SizedBox(height: 4),
-                                              // Name mit Ellipsis
-                                              Text(
-                                                _displayName(_timeline[i]),
-                                                overflow: TextOverflow.ellipsis,
-                                                maxLines: 1,
-                                                style: const TextStyle(
-                                                  fontSize: 12,
+                                                const SizedBox(height: 4),
+                                                // Dropdown - exakt wie details_screen
+                                                Container(
+                                                  height: 24,
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2,
+                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    color: Colors.black
+                                                        .withValues(alpha: 0.3),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          4,
+                                                        ),
+                                                  ),
+                                                  child: DropdownButtonHideUnderline(
+                                                    child: DropdownButton<int>(
+                                                      value:
+                                                          _getTimelineItemMinutes(
+                                                            i,
+                                                          ),
+                                                      isExpanded: false,
+                                                      dropdownColor:
+                                                          Colors.black87,
+                                                      style: const TextStyle(
+                                                        color: Colors.white,
+                                                        fontSize: 11,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                      ),
+                                                      icon: const Icon(
+                                                        Icons.arrow_drop_down,
+                                                        size: 14,
+                                                        color: Colors.white70,
+                                                      ),
+                                                      items: List.generate(
+                                                        30,
+                                                        (
+                                                          index,
+                                                        ) => DropdownMenuItem<int>(
+                                                          value: index + 1,
+                                                          child: Text(
+                                                            '${index + 1} Min.',
+                                                            style:
+                                                                const TextStyle(
+                                                                  color: Colors
+                                                                      .white,
+                                                                ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      onChanged: (value) {
+                                                        if (value != null) {
+                                                          _setTimelineItemMinutes(
+                                                            i,
+                                                            value,
+                                                          );
+                                                        }
+                                                      },
+                                                    ),
+                                                  ),
                                                 ),
-                                              ),
-                                               ],
-                                             ),
-                                           ),
-                                         ),
+                                                const SizedBox(height: 4),
+                                                // Name mit Ellipsis
+                                                Text(
+                                                  _displayName(_timeline[i]),
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  maxLines: 1,
+                                                  style: const TextStyle(
+                                                    fontSize: 12,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
                                         // Rechte Navi Column am oberen Rand mit 16px rechts padding
                                         Padding(
-                                          padding: const EdgeInsets.only(right: 16),
+                                          padding: const EdgeInsets.only(
+                                            right: 16,
+                                          ),
                                           child: Column(
                                             mainAxisAlignment:
                                                 MainAxisAlignment.start,
                                             crossAxisAlignment:
                                                 CrossAxisAlignment.end,
                                             children: [
-                                            Padding(
-                                              padding: const EdgeInsets.only(
-                                                top: 4,
-                                              ),
-                                              child: Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  // Auge
-                                                  MouseRegion(
-                                                    cursor: SystemMouseCursors
-                                                        .click,
-                                                    child: GestureDetector(
-                                                      onTap: () =>
-                                                          _toggleEntryActivity(
-                                                            i,
+                                              Padding(
+                                                padding: const EdgeInsets.only(
+                                                  top: 4,
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    // Auge
+                                                    MouseRegion(
+                                                      cursor: SystemMouseCursors
+                                                          .click,
+                                                      child: GestureDetector(
+                                                        onTap: () =>
+                                                            _toggleEntryActivity(
+                                                              i,
+                                                            ),
+                                                        child: Container(
+                                                          width: 24,
+                                                          height: 24,
+                                                          decoration: BoxDecoration(
+                                                            shape:
+                                                                BoxShape.circle,
+                                                            gradient:
+                                                                (_itemEnabled[_getTimelineEntryId(
+                                                                      i,
+                                                                    )] ??
+                                                                    true)
+                                                                ? const LinearGradient(
+                                                                    colors: [
+                                                                      AppColors
+                                                                          .magenta,
+                                                                      AppColors
+                                                                          .lightBlue,
+                                                                    ],
+                                                                  )
+                                                                : null,
+                                                            color:
+                                                                (_itemEnabled[_getTimelineEntryId(
+                                                                      i,
+                                                                    )] ??
+                                                                    true)
+                                                                ? null
+                                                                : Colors
+                                                                      .white24,
                                                           ),
-                                                      child: Container(
-                                                        width: 24,
-                                                        height: 24,
-                                                        decoration: BoxDecoration(
-                                                          shape:
-                                                              BoxShape.circle,
-                                                          gradient:
-                                                              (_itemEnabled[_getTimelineEntryId(
-                                                                    i,
-                                                                  )] ??
-                                                                  true)
-                                                              ? const LinearGradient(
-                                                                  colors: [
-                                                                    AppColors
-                                                                        .magenta,
-                                                                    AppColors
-                                                                        .lightBlue,
-                                                                  ],
-                                                                )
-                                                              : null,
-                                                          color:
-                                                              (_itemEnabled[_getTimelineEntryId(
-                                                                    i,
-                                                                  )] ??
-                                                                  true)
-                                                              ? null
-                                                              : Colors.white24,
-                                                        ),
-                                                        child: Icon(
-                                                          (_itemEnabled[_getTimelineEntryId(
-                                                                    i,
-                                                                  )] ??
-                                                                  true)
-                                                              ? Icons.visibility
-                                                              : Icons
-                                                                    .visibility_off,
-                                                          size: 16,
-                                                          color: Colors.white,
+                                                          child: Icon(
+                                                            (_itemEnabled[_getTimelineEntryId(
+                                                                      i,
+                                                                    )] ??
+                                                                    true)
+                                                                ? Icons
+                                                                      .visibility
+                                                                : Icons
+                                                                      .visibility_off,
+                                                            size: 16,
+                                                            color: Colors.white,
+                                                          ),
                                                         ),
                                                       ),
                                                     ),
-                                                  ),
-                                                  const SizedBox(width: 8),
-                                                  // 6-Punkte Drag Icon
-                                                  MouseRegion(
-                                                    cursor: SystemMouseCursors
-                                                        .click,
-                                                    child: Icon(
-                                                      Icons.drag_indicator,
-                                                      color: Colors.white70,
-                                                      size: 20,
+                                                    const SizedBox(width: 8),
+                                                    // 6-Punkte Drag Icon
+                                                    MouseRegion(
+                                                      cursor: SystemMouseCursors
+                                                          .click,
+                                                      child: Icon(
+                                                        Icons.drag_indicator,
+                                                        color: Colors.white70,
+                                                        size: 20,
+                                                      ),
                                                     ),
-                                                  ),
-                                                  const SizedBox(width: 8),
-                                                  // Delete Button
-                                                  GestureDetector(
-                                                    onTap: () async {
-                                                      final confirm = await showDialog<bool>(
-                                                        context: context,
-                                                        builder: (ctx) => AlertDialog(
-                                                          title: const Text(
-                                                            'Asset entfernen?',
-                                                          ),
-                                                          content: const Text(
-                                                            'Dieses Asset aus der Timeline entfernen?',
-                                                          ),
-                                                          actions: [
-                                                            TextButton(
-                                                              onPressed: () =>
-                                                                  Navigator.pop(
-                                                                    ctx,
-                                                                    false,
-                                                                  ),
-                                                              child: const Text(
-                                                                'Abbrechen',
-                                                              ),
+                                                    const SizedBox(width: 8),
+                                                    // Delete Button
+                                                    GestureDetector(
+                                                      onTap: () async {
+                                                        final confirm = await showDialog<bool>(
+                                                          context: context,
+                                                          builder: (ctx) => AlertDialog(
+                                                            title: const Text(
+                                                              'Asset entfernen?',
                                                             ),
-                                                            TextButton(
-                                                              onPressed: () =>
-                                                                  Navigator.pop(
-                                                                    ctx,
-                                                                    true,
-                                                                  ),
-                                                              child: const Text(
-                                                                'Entfernen',
-                                                              ),
+                                                            content: const Text(
+                                                              'Dieses Asset aus der Timeline entfernen?',
                                                             ),
-                                                          ],
-                                                        ),
-                                                      );
-                                                      if (confirm != true) {
-                                                        return;
-                                                      }
-                                      setState(() {
-                                                        if (i <
-                                                                _timeline
-                                                                    .length &&
-                                                            i <
-                                                                _timelineKeys
-                                                                    .length) {
-                                          _timeline.removeAt(i);
-                                                          _timelineKeys
-                                                              .removeAt(i);
+                                                            actions: [
+                                                              TextButton(
+                                                                onPressed: () =>
+                                                                    Navigator.pop(
+                                                                      ctx,
+                                                                      false,
+                                                                    ),
+                                                                child: const Text(
+                                                                  'Abbrechen',
+                                                                ),
+                                                              ),
+                                                              TextButton(
+                                                                onPressed: () =>
+                                                                    Navigator.pop(
+                                                                      ctx,
+                                                                      true,
+                                                                    ),
+                                                                child: const Text(
+                                                                  'Entfernen',
+                                                                ),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                        );
+                                                        if (confirm != true) {
+                                                          return;
+                                                        }
+                                                        setState(() {
                                                           if (i <
-                                                              _timelineEntryIds
-                                                                  .length) {
-                                                            _timelineEntryIds
+                                                                  _timeline
+                                                                      .length &&
+                                                              i <
+                                                                  _timelineKeys
+                                                                      .length) {
+                                                            _timeline.removeAt(
+                                                              i,
+                                                            );
+                                                            _timelineKeys
                                                                 .removeAt(i);
+                                                            if (i <
+                                                                _timelineEntryIds
+                                                                    .length) {
+                                                              _timelineEntryIds
+                                                                  .removeAt(i);
+                                                            }
+                                                            _syncKeysLength();
+                                                            // NICHT _isDirty setzen, da bereits persistiert
                                                           }
-                                          _syncKeysLength();
-                                          // NICHT _isDirty setzen, da bereits persistiert
-                                        }
-                                      });
-                                      await _persistTimelineItems();
-                                                    },
-                                                    child: Icon(
-                                                      Icons.close,
-                                                      size: 20,
-                                                      color: Colors.white70,
-                                                    ),
+                                                        });
+                                                        await _persistTimelineItems();
+                                                      },
+                                                      child: Icon(
+                                                        Icons.close,
+                                                        size: 20,
+                                                        color: Colors.white70,
+                                                      ),
                                                     ),
                                                   ],
                                                 ),
@@ -2653,9 +2219,9 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                                             ],
                                           ),
                                         ),
-                                        ],
-                                      ),
+                                      ],
                                     ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -2821,94 +2387,6 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
         ),
       ),
     );
-  }
-
-  // === Audio-Player-Logik (1:1 von media_assets) ===
-
-  Future<VideoPlayerController> _audioControllerFor(String url) async {
-    if (_audioCtrls.containsKey(url)) return _audioCtrls[url]!;
-    final c = VideoPlayerController.networkUrl(Uri.parse(url));
-    await c.initialize();
-    c.setVolume(1);
-    _audioCtrls[url] = c;
-    _audioDurations[url] = c.value.duration;
-    if (!_audioHasListener.contains(url)) {
-      c.addListener(() {
-        final v = c.value;
-        _audioCurrent[url] = v.position;
-        _audioDurations[url] = v.duration;
-        if (mounted) setState(() {});
-        if (!v.isPlaying && v.position >= v.duration && mounted) {
-          if (_playingAudioUrl == url) {
-            setState(() => _playingAudioUrl = null);
-          }
-        }
-      });
-      _audioHasListener.add(url);
-    }
-    return c;
-  }
-
-  Future<void> _stopAllAudiosExcept(String? keepUrl) async {
-    for (final entry in _audioCtrls.entries) {
-      if (keepUrl != null && entry.key == keepUrl) continue;
-      try {
-        await entry.value.pause();
-      } catch (_) {}
-    }
-    if (keepUrl == null) {
-      _playingAudioUrl = null;
-    } else if (_playingAudioUrl != keepUrl) {
-      _playingAudioUrl = keepUrl;
-    }
-  }
-
-  Future<void> _playAudio(AvatarMedia m) async {
-    final c = await _audioControllerFor(m.url);
-    await _stopAllAudiosExcept(m.url);
-    await c.play();
-    _audioTicker ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
-      final url = _playingAudioUrl;
-      if (url == null) return;
-      final c = _audioCtrls[url];
-      if (c != null) {
-        _audioCurrent[url] = c.value.position;
-        _audioDurations[url] = c.value.duration;
-      }
-      if (!mounted) return;
-      setState(() {});
-    });
-    setState(() => _playingAudioUrl = m.url);
-  }
-
-  Future<void> _pauseAudio(AvatarMedia m) async {
-    final c = await _audioControllerFor(m.url);
-    await c.pause();
-    setState(() {
-      if (_playingAudioUrl == m.url) _playingAudioUrl = null;
-    });
-    if (_playingAudioUrl == null) {
-      try {
-        _audioTicker?.cancel();
-      } catch (_) {}
-      _audioTicker = null;
-    }
-  }
-
-  Future<void> _restartAudio(AvatarMedia m) async {
-    final c = await _audioControllerFor(m.url);
-    await _stopAllAudiosExcept(m.url);
-    await c.seekTo(Duration.zero);
-    await c.play();
-    setState(() => _playingAudioUrl = m.url);
-  }
-
-  String _fmtDur(Duration d) {
-    final s = d.inSeconds;
-    final mm = (s ~/ 60).toString().padLeft(2, '0');
-    final ss = (s % 60).toString().padLeft(2, '0');
-    return '$mm:$ss';
-    // ignore: unused_element
   }
 }
 

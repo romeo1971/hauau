@@ -17,8 +17,6 @@ async function generateSpeech(request) {
     const config = await (0, config_1.getConfig)();
     const client = new text_to_speech_1.TextToSpeechClient();
     try {
-        console.log(`Generiere Speech für Text: "${request.text.substring(0, 50)}..."`);
-        console.log(`Verwende Custom Voice: ${config.customVoiceName}`);
         const buildReq = (useCustom) => ({
             input: { text: request.text },
             voice: useCustom
@@ -46,7 +44,7 @@ async function generateSpeech(request) {
             [response] = await client.synthesizeSpeech(buildReq(tryCustom));
         }
         catch (e) {
-            console.warn('Custom Voice fehlgeschlagen, fallback auf Standard-Voice:', e);
+            console.warn('Custom Voice fehlgeschlagen, wechsle auf Standardstimme');
             [response] = await client.synthesizeSpeech(buildReq(false));
         }
         if (!response.audioContent) {
@@ -63,8 +61,7 @@ async function generateSpeech(request) {
         };
     }
     catch (error) {
-        console.error('Fehler bei Text-to-Speech Generierung:', error);
-        throw new Error(`TTS Fehler: ${error instanceof Error ? error.message : 'Unbekannter Fehler'}`);
+        throw new Error('Sprachgenerierung fehlgeschlagen');
     }
 }
 /**

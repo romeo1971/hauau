@@ -31,27 +31,23 @@
         <p>Einen Moment bitte...</p>
     </div>
     <script>
-        // Einmal-Garde: Bei Back-Navigation NICHT erneut triggern
-        const now = Date.now();
-        const lastTs = Number(sessionStorage.getItem('stripe_media_success_ts') || 0);
-        const tooRecent = (now - lastTs) < 60_000; // 60s Schutz
-
-        // Extrahiere Parameter
         const params = new URLSearchParams(window.location.search);
-        const avatarId = params.get('avatarId');
-        const mediaName = params.get('mediaName');
-
-        if (!tooRecent && avatarId && mediaName) {
-            sessionStorage.setItem('stripe_media_success', JSON.stringify({
-                avatarId, mediaName, timestamp: now
-            }));
-            sessionStorage.setItem('stripe_media_success_ts', String(now));
+        const sessionId = params.get('session_id');
+        if (params.get('cancelled') === 'true') {
+            document.querySelector('.success').hidden = true;
+            if (window.parent !== window) window.parent.postMessage('stripe-cancel', window.location.origin);
+            else window.location.replace('/#/home');
+        } else {
+            if (sessionId) {
+                const key = 'stripe_media_return:' + sessionId;
+                if (sessionStorage.getItem(key) !== 'done') sessionStorage.setItem(key, 'pending');
+            }
+            if (window.parent !== window && sessionId) {
+                window.parent.postMessage('stripe-success:' + sessionId, window.location.origin);
+            } else {
+                window.location.replace('/#/home');
+            }
         }
-
-        // Nach kurzer Zeit zurück zum App-Home – replace verhindert History-Eintrag
-        setTimeout(() => {
-            window.location.replace('/#/home');
-        }, 1000);
     </script>
 </body>
 </html>

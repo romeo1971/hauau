@@ -173,7 +173,7 @@ class _AvatarCreationScreenState extends State<AvatarCreationScreen> {
   }
 
   Future<void> _createAvatar() async {
-    if (!_formKey.currentState!.validate()) return;
+    if (_isLoading || !_formKey.currentState!.validate()) return;
 
     setState(() {
       _isLoading = true;
@@ -217,6 +217,16 @@ class _AvatarCreationScreenState extends State<AvatarCreationScreen> {
             ),
           );
         }
+      }
+    } on AvatarGuideInProgress {
+      if (mounted) {
+        final message = context.read<LocalizationService>().t(
+          'avatars.setup.creationBlocked',
+        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+        Navigator.of(context).pushReplacementNamed('/avatar-list');
       }
     } catch (e) {
       if (mounted) {

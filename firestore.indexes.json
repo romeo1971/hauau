@@ -1,5 +1,60 @@
 {
   "indexes": [
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"tagKeys","arrayConfig":"CONTAINS"},{"fieldPath":"email","order":"ASCENDING"},{"fieldPath":"nameKey","order":"ASCENDING"},{"fieldPath":"first","order":"ASCENDING"},{"fieldPath":"last","order":"ASCENDING"},{"fieldPath":"nick","order":"ASCENDING"},{"fieldPath":"login","order":"ASCENDING"},{"fieldPath":"hearts","order":"ASCENDING"}]},
+    {"collectionGroup":"ownerCampaigns","queryScope":"COLLECTION","fields":[{"fieldPath":"status","order":"ASCENDING"},{"fieldPath":"deadline","order":"ASCENDING"}]},
+    {"collectionGroup":"ownerCampaigns","queryScope":"COLLECTION","fields":[{"fieldPath":"status","order":"ASCENDING"},{"fieldPath":"start","order":"ASCENDING"}]},
+    {"collectionGroup":"ownerCampaigns","queryScope":"COLLECTION","fields":[{"fieldPath":"status","order":"ASCENDING"},{"fieldPath":"end","order":"ASCENDING"}]},
+    {
+      "collectionGroup": "transactions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "type", "order": "ASCENDING"},
+        {"fieldPath": "createdAt", "order": "DESCENDING"}
+      ]
+    },
+    {
+      "collectionGroup": "galleryUploads",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath": "ownerUid", "order": "ASCENDING"},
+        {"fieldPath": "state", "order": "ASCENDING"}
+      ]
+    },
+    {
+      "collectionGroup": "moments",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "avatarId", "order": "ASCENDING" },
+        { "fieldPath": "acquiredAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "purchased_media",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "avatarId", "order": "ASCENDING" },
+        { "fieldPath": "purchasedAt", "order": "DESCENDING" }
+      ]
+    },
     {
       "collectionGroup": "avatarFactsQueue",
       "queryScope": "COLLECTION",
@@ -28,7 +83,21 @@
       ]
     }
   ],
-  "fieldOverrides": []
+  "fieldOverrides": [
+    {"collectionGroup":"campaignArtistDirectory","fieldPath":"avatar","indexes":[]},
+    {"collectionGroup":"campaignArtistFavoriteState","fieldPath":"ids","indexes":[]},
+    {"collectionGroup":"galleryUploads","fieldPath":"state","indexes":[
+      {"order":"ASCENDING","queryScope":"COLLECTION"},
+      {"order":"DESCENDING","queryScope":"COLLECTION"},
+      {"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}
+    ]},
+    {"collectionGroup":"requests","fieldPath":"state","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"messages","fieldPath":"avatar_id","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"purchased_media","fieldPath":"avatarId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup": "creditMediaStages", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "galleryUploads", "fieldPath": "expiresAt", "ttl": true, "indexes": []},
+    {"collectionGroup": "mediaRevisionJobs", "fieldPath": "expiresAt", "ttl": true, "indexes": []}
+  ]
 }
 
 

@@ -1,0 +1,242 @@
+import ast
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import unittest
+from types import SimpleNamespace
+from uuid import uuid4
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def isolated_module(name, path, standins):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, standins):
+        spec.loader.exec_module(module)
+    return module
+
+
+class MemoryImportTest(unittest.TestCase):
+    def setUp(self):
+        self.requests = Mock()
+        self.importer = isolated_module("memory_import", "gcf_memory_py/memory_import.py", {"requests": self.requests})
+        # Transport tests isolate Firestore; the separate emulator test exercises the real ledger.
+        self.ledger_type = self.importer.ImportLedger
+        ledger = Mock(key="fixture-source")
+        ledger.begin.return_value = (0, "fixture-revision", 0, False)
+        self.importer.ImportLedger = Mock(return_value=ledger)
+        self.body = dict(user_id="test-owner", avatar_id="test-avatar", full_text="X" * 6000,
+                         target_tokens=500, overlap=0, min_chunk_tokens=1)
+        self.known = {}
+        self.sizes = []
+        def get(url, **kwargs):
+            result = Mock(status_code=200)
+            if url.endswith("/vectors/fetch"):
+                ids = kwargs["params"]["ids"]
+                result.json.return_value = {"vectors": {key: self.known[key] for key in ids if key in self.known}}
+            else:
+                result.json.return_value = {"host": "local.invalid"}
+            return result
+        self.requests.get.side_effect = get
+        self.environment = patch.dict(os.environ, {"MISTRAL_API_KEY": "fixture", "PINECONE_API_KEY": "fixture",
+                                                  "EMB_DIM": "3", "FAKE_EMB": "0", "ONLY_EMB": "0"})
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+
+    def replies(self, ids, reject_batch=None, invalid_embedding=False):
+        def post(url, **kwargs):
+            result = Mock()
+            body = kwargs["json"]
+            if "input" in body:
+                self.sizes.append(len(body["input"]))
+                result.json.return_value = {"data": [
+                    {"index": i, "embedding": [] if invalid_embedding else [1.0]} for i in range(len(body["input"]))]}
+            else:
+                ids.extend(row["id"] for row in body["vectors"])
+                if len(ids) == reject_batch:
+                    # Only one vector reached the target in the interrupted second batch.
+                    self.known[body["vectors"][0]["id"]] = body["vectors"][0]
+                    result.json.return_value = {"upsertedCount": 1}
+                else:
+                    self.known.update((row["id"], row) for row in body["vectors"])
+                    result.json.return_value = {"upsertedCount": len(body["vectors"])}
+            return result
+        self.requests.post.side_effect = post
+
+    def test_direct_and_worker_retry_without_duplicate_ids_or_false_success(self):
+        for worker in (False, True):
+            with self.subTest(worker=worker):
+                self.known.clear()
+                self.sizes.clear()
+                self.body["full_text"] = "X" * 40000   # twenty 2,000-character chunks
+                ids = []
+                self.replies(ids, reject_batch=16)
+                with self.assertRaisesRegex(RuntimeError, "Incomplete upsert"):
+                    self.importer.import_text(self.body, worker=worker)
+                restored = []
+                self.replies(restored)
+                self.assertEqual(self.importer.import_text(self.body, worker=worker)["inserted"], 20)
+                self.assertEqual(self.sizes,[8,8,8,3])
+                self.assertTrue(set(ids[:9]).isdisjoint(restored))
+                self.assertEqual(len(self.known),20)
+                self.assertEqual(self.importer.import_text(self.body, worker=worker)["inserted"],20)
+                self.assertEqual(self.sizes,[8,8,8,3])
+
+    def test_invalid_and_failed_embeddings_never_write(self):
+        for worker in (False, True):
+            ids = []
+            self.replies(ids, invalid_embedding=True)
+            with self.assertRaisesRegex(RuntimeError, "Invalid embedding"):
+                self.importer.import_text(self.body, worker=worker)
+            self.assertEqual(ids, [])
+
+    def test_short_tail_merges_without_duplicate_overlapping_text(self):
+        text = "a" * 1800 + "b" * 250
+        self.assertEqual(list(self.importer.chunks(text, 500, 100, 200)), [text])
+
+    def test_fastapi_overlap_joins_the_original_character_or_token_slice(self):
+        chunking = isolated_module("chunking", "backend/app/chunking.py", {})
+        encoding = Mock()
+        encoding.encode.side_effect = list
+        encoding.decode.side_effect = "".join
+        tk = Mock()
+        tk.get_encoding.return_value = encoding
+        for tokenizer, text in ((None, "ü" * 4000), (tk, "🎵" * 1000)):
+            with patch.object(chunking, "_try_import_tiktoken", return_value=tokenizer):
+                self.assertEqual(chunking.chunk_text(text), [{"index": 0, "text": text}])
+
+    def test_http_direct_and_worker_report_partial_failure_and_resume(self):
+        from types import SimpleNamespace
+        import json
+        request = Mock(method="POST", headers={"Authorization":"Bearer fixture"})
+        request.get_json.return_value = {**self.body,"full_text":"X"*40000}
+        passthrough = lambda fn: fn
+        flask = SimpleNamespace(request=request, Flask=lambda *_:SimpleNamespace(post=lambda *_:passthrough),
+                                jsonify=lambda *args, **kwargs: args[0] if args else kwargs)
+        modules = {"memory_import":self.importer, "owner_access":SimpleNamespace(access_status=lambda *_:200),
+                   "functions_framework":SimpleNamespace(http=passthrough), "flask":flask}
+        direct = isolated_module("direct_route", "gcf_memory_py/main.py", modules)
+        worker = isolated_module("worker_route", "gcf_memory_worker/app.py", modules)
+        for kind, handler in (("direct",lambda:direct.memory_insert(request)),("worker",worker.process_task)):
+            with self.subTest(kind=kind):
+                self.known.clear()
+                self.sizes.clear()
+                self.replies([],reject_batch=16)
+                self.assertEqual(handler()[1],503)
+                self.replies([])
+                result=handler()
+                confirmed=json.loads(result[0]) if kind == "direct" else result
+                self.assertEqual(confirmed["inserted"],20)
+                self.assertEqual(self.sizes,[8,8,8,3])
+
+    def test_separate_cloud_build_roots_ship_the_same_contract(self):
+        self.assertEqual((ROOT / "gcf_memory_py/memory_import.py").read_bytes(),
+                         (ROOT / "gcf_memory_worker/memory_import.py").read_bytes())
+
+    @unittest.skipUnless(os.environ.get("FIRESTORE_EMULATOR_HOST", "").startswith("127.0.0.1:"),
+                         "requires local Firestore")
+    def test_worker_publication_respects_deletion_reimport_and_interrupted_writer(self):
+        from google.auth.credentials import AnonymousCredentials
+        from google.cloud.firestore_v1 import Client
+        db = Client(project="demo-hauau-media", credentials=AnonymousCredentials())
+        self.addCleanup(db.close)
+        avatar = db.collection("avatars").document("worker-audit-" + uuid4().hex)
+        self.body.update(avatar_id=avatar.id, file_path="folder/notes.txt", file_name="notes.txt")
+        uid = self.body["user_id"]
+        avatar.set({"userId": uid})
+        memory = isolated_module("memory_sources", "backend/app/memory_sources.py", {})
+        fence = avatar.collection("memorySources").document(memory.raw_guard("path", self.body["file_path"]))
+        visible = lambda: memory.visible_matches(db, uid, avatar.id, list(self.known.values()))
+        self.importer.ImportLedger = self.ledger_type
+        self.replies([])
+        with patch("firebase_admin.firestore.client", return_value=db):
+            count = self.importer.import_text(self.body, worker=True)["inserted"]
+            self.assertEqual(len(visible()), count)
+            fence.set({"uid": uid, "epoch": 1})
+            self.assertEqual(visible(), [])
+            post = self.requests.post.side_effect
+            def remove_during_upsert(url, **options):
+                result = post(url, **options)
+                if url.endswith("/vectors/upsert"):
+                    fence.set({"uid": uid, "epoch": 2})
+                return result
+            self.requests.post.side_effect = remove_during_upsert
+            with self.assertRaises(self.importer.ImportConflict):
+                self.importer.import_text(self.body, worker=True)
+            self.assertEqual(visible(), [])
+            self.requests.post.side_effect = post
+            self.assertEqual(self.importer.import_text(self.body, worker=True)["inserted"], count)
+            self.assertEqual(len(visible()), count)
+            self.assertTrue(all(hit["metadata"]["raw_generation"] == 2 for hit in visible()))
+            paid = list(self.sizes)
+            self.assertEqual(self.importer.import_text(self.body, worker=True)["inserted"], count)
+            self.assertEqual(self.sizes, paid)
+
+    def test_gateway_reports_unknown_or_continuing_worker_as_pending(self):
+        import requests
+        req = Mock(method="POST", headers={"Authorization":"Bearer fixture"})
+        req.get_json.return_value = self.body
+        passthrough = lambda handler: handler
+        flask = SimpleNamespace(request=req, jsonify=lambda *a, **k: a[0] if a else k,
+                                Flask=lambda *_: SimpleNamespace(route=lambda *a, **k: passthrough,
+                                                                 after_request=passthrough))
+        gateway = isolated_module("memory_gateway", "gcf_memory_py/app.py",
+                                  {"flask":flask, "memory_import":self.importer})
+        with patch.dict(os.environ, {"WORKER_URL":"https://worker.invalid"}), patch.object(gateway.requests, "post") as post:
+            post.side_effect = requests.ReadTimeout()
+            body, code, headers = gateway.memory_insert()
+            self.assertEqual((code, body["ok"], headers["Retry-After"]), (202, False, "2"))
+            post.side_effect = None
+            post.return_value = Mock(status_code=202)
+            self.assertEqual(gateway.memory_insert()[1], 202)
+            post.return_value = Mock(status_code=200, json=lambda: {"ok":True, "inserted":2})
+            self.assertEqual(gateway.memory_insert(), {"ok":True, "inserted":2})
+
+    @unittest.skipUnless(os.environ.get("FIRESTORE_EMULATOR_HOST", "").startswith("127.0.0.1:"),
+                         "requires local Firestore")
+    def test_time_slice_resumes_only_unfinished_chunks_and_hides_partial_results(self):
+        import time
+        from google.auth.credentials import AnonymousCredentials
+        from google.cloud.firestore_v1 import Client
+        db = Client(project="demo-hauau-media", credentials=AnonymousCredentials())
+        self.addCleanup(db.close)
+        aid = "timed-audit-" + uuid4().hex
+        uid = self.body["user_id"]
+        db.collection("avatars").document(aid).set({"userId":uid})
+        self.body.update(avatar_id=aid, full_text="S" * 72000)
+        self.importer.ImportLedger = self.ledger_type
+        self.replies([])
+        clock = SimpleNamespace(time=time.time, monotonic=lambda: 100 if len(self.known) >= 32 else 0)
+        memory = isolated_module("memory_sources", "backend/app/memory_sources.py", {})
+        with patch("firebase_admin.firestore.client", return_value=db):
+            with patch.object(self.importer, "time", clock), self.assertRaises(self.importer.ImportPending):
+                self.importer.import_text(self.body, worker=True)
+            self.assertEqual(sum(self.sizes), 32)
+            self.assertFalse(memory.visible_matches(db, uid, aid, list(self.known.values())))
+            self.assertEqual(self.importer.import_text(self.body, worker=True)["inserted"], 36)
+            self.assertEqual(sum(self.sizes), 36)
+            self.assertEqual(len(memory.visible_matches(db, uid, aid, list(self.known.values()))), 36)
+
+    def test_python_query_rejects_partial_retired_and_mixed_sources(self):
+        memory = isolated_module("memory_sources", "backend/app/memory_sources.py", {})
+        path = "avatars/test-avatar/texts/diary.txt"
+        key = memory.source_id(path)
+        db = Mock()
+        raw = Mock(id=key)
+        raw.to_dict.return_value = {"revision": "active", "uid": "owner"}
+        legacy = Mock(id="legacy")
+        legacy.to_dict.return_value = {"suppressMixed": True}
+        db.get_all.return_value = [raw, legacy]
+        def hit(id, **meta):
+            return {"id": id, "metadata": meta}
+        hits = [hit("active", source_id=key, revision="active"), hit("partial", source_id=key, revision="new"),
+                hit("legacy", file_path=path), hit("mixed", source="app", doc_id="mixed"),
+                hit("relabelled", source_id=key, revision="active", legacy_mixed=True, source="app", doc_id="raw"),
+                hit("summary", type="meta_summary"), hit("fact", type="approved_fact")]
+        self.assertEqual([r["id"] for r in memory.visible_matches(db, "owner", "a", hits)], ["active", "fact"])
+
+    def test_fastapi_source_parses_without_loading_runtime_configuration(self):
+        ast.parse((ROOT / "backend/app/main.py").read_text())

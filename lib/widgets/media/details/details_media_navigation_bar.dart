@@ -57,44 +57,14 @@ class MediaNavigationBar extends StatelessWidget {
                 currentTab: currentTab,
                 onTabChanged: onTabChanged,
               ),
-              // Upload-Button
               Padding(
                 padding: const EdgeInsets.only(left: 8),
-                child: MouseRegion(
-                  cursor:
-                      onUpload == null ||
-                          (currentTab == 'images' &&
-                              imageCount >= ProfileMedia.imageLimit)
-                      ? SystemMouseCursors.forbidden
-                      : SystemMouseCursors.click,
-                  child: SizedBox(
-                    height: 35,
-                    child: TextButton(
-                      onPressed:
-                          (currentTab == 'images' &&
-                              imageCount >= ProfileMedia.imageLimit)
-                          ? null
-                          : onUpload,
-                      style: ButtonStyle(
-                        padding: const WidgetStatePropertyAll(EdgeInsets.zero),
-                        minimumSize: const WidgetStatePropertyAll(Size(40, 35)),
-                      ),
-                      child: Container(
-                        height: double.infinity,
-                        decoration: BoxDecoration(
-                          gradient: Theme.of(
-                            context,
-                          ).extension<AppGradients>()!.magentaBlue,
-                        ),
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        child: const Icon(
-                          Icons.file_upload,
-                          size: 18,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                  ),
+                child: ProfileMediaUploadButton(
+                  onPressed:
+                      currentTab == 'images' &&
+                          imageCount >= ProfileMedia.imageLimit
+                      ? null
+                      : onUpload,
                 ),
               ),
               const Spacer(),
@@ -186,6 +156,79 @@ class MediaNavigationBar extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class ProfileMediaUploadButton extends StatelessWidget {
+  static const double largeExtent = 75;
+
+  const ProfileMediaUploadButton({
+    super.key,
+    required this.onPressed,
+    this.large = false,
+    this.label,
+    this.busy = false,
+  });
+
+  final VoidCallback? onPressed;
+  final bool large;
+  final String? label;
+  final bool busy;
+
+  @override
+  Widget build(BuildContext context) {
+    final size = large ? const Size.square(largeExtent) : const Size(40, 35);
+    final radius = large
+        ? BorderRadius.circular(size.height / 2)
+        : BorderRadius.zero;
+    final icon = SizedBox.fromSize(
+      size: size,
+      child: Ink(
+        decoration: BoxDecoration(
+          gradient: Theme.of(context).extension<AppGradients>()!.magentaBlue,
+          borderRadius: radius,
+        ),
+        child: Center(
+          child: busy
+              ? SizedBox.square(
+                  dimension: large ? 32 : 18,
+                  child: const CircularProgressIndicator(
+                    strokeWidth: 3,
+                    color: Colors.white,
+                  ),
+                )
+              : Icon(
+                  Icons.file_upload,
+                  size: large ? 40 : 18,
+                  color: Colors.white,
+                ),
+        ),
+      ),
+    );
+    return TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        padding: EdgeInsets.zero,
+        minimumSize: size,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        disabledMouseCursor: SystemMouseCursors.forbidden,
+        shape: RoundedRectangleBorder(borderRadius: radius),
+      ),
+      child: label == null
+          ? icon
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                icon,
+                const SizedBox(height: 16),
+                Text(
+                  label!,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ],
+            ),
     );
   }
 }

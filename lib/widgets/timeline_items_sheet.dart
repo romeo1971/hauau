@@ -1,12 +1,19 @@
-import '../services/media_service.dart';
+import '../models/media_money.dart';
+import '../services/media_purchase_service.dart';
 import 'package:flutter/material.dart';
+import 'seller_disclosure.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../services/moments_service.dart';
-import '../services/audio_cover_service.dart';
 import '../models/media_models.dart';
 import '../theme/app_theme.dart';
 import 'media_purchase_dialog.dart';
+import 'immediate_delivery_consent.dart';
+import 'purchase_receipt_button.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
+import 'media/timeline_media_overlay.dart';
 
 enum _TimelineFilter { free, paid }
 
@@ -20,11 +27,13 @@ class TimelineItemsSheet extends StatefulWidget {
 
 class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
   final FirebaseFirestore _fs = FirebaseFirestore.instance;
+  final _purchases = MediaPurchaseService();
   int _userCredits = 0;
 
   // Confirm-Progress State
   bool _confirmProcessing = false;
-  final Map<String, String> _confirmStatusById = <String, String>{}; // pending|running|done|error
+  final Map<String, String> _confirmStatusById =
+      <String, String>{}; // pending|running|done|error
   List<_TimelineVm> _confirmItems = <_TimelineVm>[];
   int _confirmDone = 0;
   int _confirmTotal = 0;
@@ -34,10 +43,6 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
   List<_TimelineVm> _items = <_TimelineVm>[];
   _TimelineFilter _filter = _TimelineFilter.free;
   final Set<String> _selected = <String>{};
-
-  // Schneller Cache pro Avatar – verhindert langes Laden beim erneuten Öffnen
-  static final Map<String, _CacheEntry> _cacheByAvatar = <String, _CacheEntry>{};
-  static const Duration _cacheTtl = Duration(minutes: 5);
 
   @override
   void initState() {
@@ -70,11 +75,23 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
     super.dispose();
   }
 
+  int? _selectedCreditPrice(List<_TimelineVm> items, Map<String, bool> isCash) {
+    var total = 0;
+    for (final item in items.where((item) => isCash[item.id] != true)) {
+      final quote = item.media.priceInCredits;
+      if (quote == null) return null;
+      total += quote;
+    }
+    return total;
+  }
+
   // Credits-Summe und Verfügbarkeit
   Widget _creditsSummary(List<_TimelineVm> selected, Map<String, bool> isCash) {
-    final int needed = selected
-        .where((vm) => (vm.media.price ?? 0.0) > 0.0 && isCash[vm.id] != true)
-        .fold(0, (s, vm) => s + ((vm.media.price ?? 0.0) / 0.1).round());
+    final needed = _selectedCreditPrice(selected, isCash);
+    if (needed == null)
+      return Text(
+        context.watch<LocalizationService>().t('media.noCreditPrice'),
+      );
     if (needed == 0) return const SizedBox.shrink();
     final bool enough = _userCredits >= needed;
     return Row(
@@ -90,14 +107,14 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
   }
 
   bool _canConfirm(List<_TimelineVm> selected, Map<String, bool> isCash) {
-    final int needed = selected
-        .where((vm) => (vm.media.price ?? 0.0) > 0.0 && isCash[vm.id] != true)
-        .fold(0, (s, vm) => s + ((vm.media.price ?? 0.0) / 0.1).round());
-    return _userCredits >= needed;
+    final needed = _selectedCreditPrice(selected, isCash);
+    return needed != null && _userCredits >= needed;
   }
 
   Widget _buildProcessingList() {
-    final double progress = _confirmTotal == 0 ? 0 : _confirmDone / _confirmTotal;
+    final double progress = _confirmTotal == 0
+        ? 0
+        : _confirmDone / _confirmTotal;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -111,7 +128,10 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('Annahme läuft...', style: TextStyle(color: Colors.white)),
+                    const Text(
+                      'Annahme läuft...',
+                      style: TextStyle(color: Colors.white),
+                    ),
                     const SizedBox(height: 6),
                     ClipRRect(
                       borderRadius: BorderRadius.circular(4),
@@ -126,7 +146,10 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                 ),
               ),
               const SizedBox(width: 8),
-              Text('${(_confirmDone)}/$_confirmTotal', style: const TextStyle(color: Colors.white70)),
+              Text(
+                '${(_confirmDone)}/$_confirmTotal',
+                style: const TextStyle(color: Colors.white70),
+              ),
             ],
           ),
         ),
@@ -141,7 +164,11 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
               Color border = Colors.white12;
               Widget trailing;
               if (st == 'running') {
-                trailing = const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2));
+                trailing = const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                );
               } else if (st == 'done') {
                 border = Colors.green.withOpacity(0.4);
                 trailing = const Icon(Icons.check_circle, color: Colors.green);
@@ -169,7 +196,9 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                         vm.media.originalFileName ?? 'Media',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: st == 'done' ? Colors.green : Colors.white70),
+                        style: TextStyle(
+                          color: st == 'done' ? Colors.green : Colors.white70,
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -183,14 +212,17 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
       ],
     );
   }
+
   Future<void> _loadUserCredits() async {
     try {
       final uid = FirebaseAuth.instance.currentUser?.uid;
       if (uid == null) return;
       final doc = await _fs.collection('users').doc(uid).get();
       final data = doc.data();
-      if (data != null) {
-        setState(() => _userCredits = (data['credits'] as int?) ?? 0);
+      if (mounted &&
+          FirebaseAuth.instance.currentUser?.uid == uid &&
+          data != null) {
+        setState(() => _userCredits = walletCredits(data));
       }
     } catch (_) {}
   }
@@ -204,420 +236,35 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
       _filter = _TimelineFilter.free;
     });
 
-    // 0) Sofortiger Cache‑Hit: zeige alte Liste (nach Moments gefiltert), lade im Hintergrund neu
-    final cache = _cacheByAvatar[widget.avatarId];
-    if (cache != null && DateTime.now().difference(cache.timestamp) < _cacheTtl) {
-      try {
-        final filtered = await _filterByExistingMoments(cache.items);
-        if (mounted) setState(() { _items = filtered; _loading = false; });
-      } catch (_) {}
-      // Hintergrund‑Refresh (nicht blockierend)
-      // ignore: discarded_futures
-      _refreshFromNetwork();
-      return;
-    }
     try {
-      final now = DateTime.now();
-      final weekday = now.weekday; // 1=Mo..7=So
-
-      // 1) Alle Playlists holen
-      final playlistsSnap = await _fs
-          .collection('avatars')
-          .doc(widget.avatarId)
-          .collection('playlists')
-          .get();
-
-      // 2) Filter: weeklySchedules enthält heutigen Wochentag
-      final List<String> activePlaylistIds = [];
-      for (final d in playlistsSnap.docs) {
-        final m = d.data();
-        final weekly = m['weeklySchedules'] as List?;
-        if (weekly == null) continue;
-        bool isActiveToday = false;
-        for (final s in weekly) {
-          if (s is Map && (s['weekday'] as int?) == weekday) { isActiveToday = true; break; }
-        }
-        if (isActiveToday) activePlaylistIds.add(d.id);
-      }
-
-      if (activePlaylistIds.isEmpty) {
-        setState(() { _loading = false; _items = <_TimelineVm>[]; });
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      final avatarId = widget.avatarId;
+      final offers = await _purchases.timeline(avatarId);
+      if (!mounted ||
+          widget.avatarId != avatarId ||
+          FirebaseAuth.instance.currentUser?.uid != uid)
         return;
-      }
-
-      // 3) Sammle timelineItems (aktiv) aus allen aktiven Playlists
-      final List<Map<String, dynamic>> allItems = [];
-      // Parallel: timelineItems aller aktiven Playlists laden
-      final List<String> pidList = List<String>.from(activePlaylistIds);
-      final itemsFutures = pidList.map((pid) {
-        return _fs
-            .collection('avatars')
-            .doc(widget.avatarId)
-            .collection('playlists')
-            .doc(pid)
-            .collection('timelineItems')
-            .orderBy('order')
-            .get();
-      }).toList();
-      final itemsSnaps = await Future.wait(itemsFutures);
-      for (int i = 0; i < itemsSnaps.length; i++) {
-        final pid = pidList[i];
-        final itemsSnap = itemsSnaps[i];
-        for (final it in itemsSnap.docs) {
-          final m = it.data();
-          final isActive = (m['activity'] as bool?) ?? true;
-          if (!isActive) continue;
-          m['id'] = it.id;
-          m['playlistId'] = pid;
-          allItems.add(m);
-        }
-      }
-
-      if (allItems.isEmpty) { setState(() { _loading = false; }); return; }
-
-      // 4) Sortieren nach order
-      allItems.sort((a, b) => (a['order'] as int? ?? 0).compareTo(b['order'] as int? ?? 0));
-
-      // 5) Confirmed-Set für aktuellen Nutzer
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      final confirmedIds = <String>{};
-      if (uid != null) {
-        // Parallel: confirmedItems je Playlist
-        final confFutures = pidList.map((pid) {
-          return _fs
-                .collection('avatars')
-                .doc(widget.avatarId)
-                .collection('playlists')
-                .doc(pid)
-                .collection('confirmedItems')
-                .where('userId', isEqualTo: uid)
-                .get();
-        }).toList();
-        try {
-          final confSnaps = await Future.wait(confFutures);
-          for (final confSnap in confSnaps) {
-            for (final d in confSnap.docs) {
-              final mid = d.data()['mediaId'] as String?;
-              if (mid != null && mid.isNotEmpty) confirmedIds.add(mid);
-            }
-            }
-          } catch (_) {}
-      }
-
-      // 6) Bereits vorhandene Moments (User) laden → nicht erneut anzeigen (Filter nach mediaId)
-      Set<String> existingMediaIds = <String>{};
-      try {
-        final moments = await MomentsService().listMoments();
-        existingMediaIds = moments
-            .map((m) => m.mediaId)
-            .whereType<String>()
-            .where((s) => s.isNotEmpty)
-            .toSet();
-      } catch (_) {}
-
-      // 7) Auflösen: assetId -> mediaId -> AvatarMedia
-      final List<_TimelineVm> built = <_TimelineVm>[];
-      int lastUiFlushCount = 0;
-      late final pricing = MediaService.globalPrices(widget.avatarId);
-      for (final item in allItems) {
-        final assetId = item['assetId'] as String?;
-        if (assetId == null) continue;
-
-        // asset -> mediaId
-        String mediaId = assetId;
-        try {
-          final assetSnap = await _fs
-              .collection('avatars')
-              .doc(widget.avatarId)
-              .collection('playlists')
-              .doc(item['playlistId'] as String)
-              .collection('timelineAssets')
-              .doc(assetId)
-              .get();
-          final asset = assetSnap.data();
-          final mid = asset != null ? (asset['mediaId'] as String?) : null;
-          if (mid != null && mid.isNotEmpty) mediaId = mid;
-        } catch (_) {}
-
-        // media laden (parallel über mögliche Collections)
-        Map<String, dynamic>? data;
-        try {
-          final futures = const ['images', 'videos', 'audios', 'documents'].map((col) {
-            return _fs
-              .collection('avatars')
-              .doc(widget.avatarId)
-              .collection(col)
-              .doc(mediaId)
-              .get();
-          }).toList();
-          final snaps = await Future.wait(futures);
-          for (final snap in snaps) {
-            if (snap.exists) {
-              data = snap.data();
-              break;
-            }
-        }
-        } catch (_) {}
-        if (data == null) continue;
-
-        final map = {'id': mediaId, ...data};
-        AvatarMedia media = AvatarMedia.fromMap(
-          map,
-          globalPricing: await pricing,
+      final items = <String, _TimelineVm>{};
+      for (final offer in offers) {
+        items.putIfAbsent(
+          offer.key,
+          () => _TimelineVm(
+            id: offer.key,
+            media: offer.media,
+            occurrence: offer.occurrence,
+          ),
         );
-        if (confirmedIds.contains(media.id)) continue;
-        // Filter: bereits in Moments vorhanden (nach mediaId)
-        if (existingMediaIds.contains(media.id)) {
-          continue;
-        }
-
-        // Audio-Cover nachladen (wie im Chat)
-        if (media.type == AvatarMediaType.audio) {
-          try {
-            final covers = await AudioCoverService().getCoverImages(
-              avatarId: widget.avatarId,
-              audioId: media.id,
-              audioUrl: media.url,
-            );
-            if (covers.isNotEmpty) {
-              media = AvatarMedia(
-                id: media.id,
-                avatarId: media.avatarId,
-                type: media.type,
-                url: media.url,
-                thumbUrl: media.thumbUrl,
-                createdAt: media.createdAt,
-                durationMs: media.durationMs,
-                aspectRatio: media.aspectRatio,
-                tags: media.tags,
-                originalFileName: media.originalFileName,
-                isFree: media.isFree,
-                price: media.price,
-                currency: media.currency,
-                platformFeePercent: media.platformFeePercent,
-                voiceClone: media.voiceClone,
-                coverImages: covers,
-              );
-            }
-          } catch (_) {}
-        }
-
-        built.add(_TimelineVm(id: media.id, media: media, playlistId: item['playlistId'] as String?));
-        // Inkrementelles Rendern: alle 8 Items UI updaten
-        if (mounted && built.length - lastUiFlushCount >= 8) {
-          lastUiFlushCount = built.length;
-          final interim = built.where((vm) => !confirmedIds.contains(vm.id) && !existingMediaIds.contains(vm.id)).toList();
-          setState(() { _items = interim; _loading = false; });
-        }
       }
-
-      // Cache speichern (UNGEFILTERT; Moments‑Abgleich erfolgt beim Anzeigen)
-      _cacheByAvatar[widget.avatarId] = _CacheEntry(items: built, timestamp: DateTime.now());
-      final filtered = await _filterByExistingMoments(built);
-      setState(() { _items = filtered; _loading = false; });
-    } catch (e) {
       setState(() {
+        _items = items.values.toList();
         _loading = false;
-        _error = 'Fehler beim Laden';
       });
-    }
-  }
-
-  // Hintergrund‑Refresh, aktualisiert Cache und sichtbare Liste
-  Future<void> _refreshFromNetwork() async {
-    try {
-      // identisch zu Netz‑Teil von _loadData; rufe _loadData intern auf, aber ohne Cache‑Pfad
-      final now = DateTime.now();
-      final weekday = now.weekday;
-
-      final playlistsSnap = await _fs
-          .collection('avatars')
-          .doc(widget.avatarId)
-          .collection('playlists')
-          .get();
-
-      final List<String> activePlaylistIds = [];
-      for (final d in playlistsSnap.docs) {
-        final m = d.data();
-        final weekly = m['weeklySchedules'] as List?;
-        if (weekly == null) continue;
-        bool isActiveToday = false;
-        for (final s in weekly) {
-          if (s is Map && (s['weekday'] as int?) == weekday) { isActiveToday = true; break; }
-        }
-        if (isActiveToday) activePlaylistIds.add(d.id);
-      }
-      if (activePlaylistIds.isEmpty) return;
-
-      final List<Map<String, dynamic>> allItems = [];
-      // Parallel: timelineItems aller aktiven Playlists laden
-      final List<String> pidList = List<String>.from(activePlaylistIds);
-      final itemsFutures = pidList.map((pid) {
-        return _fs
-            .collection('avatars')
-            .doc(widget.avatarId)
-            .collection('playlists')
-            .doc(pid)
-            .collection('timelineItems')
-            .orderBy('order')
-            .get();
-      }).toList();
-      final itemsSnaps = await Future.wait(itemsFutures);
-      for (int i = 0; i < itemsSnaps.length; i++) {
-        final pid = pidList[i];
-        final itemsSnap = itemsSnaps[i];
-        for (final it in itemsSnap.docs) {
-          final m = it.data();
-          final isActive = (m['activity'] as bool?) ?? true;
-          if (!isActive) continue;
-          m['id'] = it.id;
-          m['playlistId'] = pid;
-          allItems.add(m);
-        }
-      }
-      if (allItems.isEmpty) return;
-
-      allItems.sort((a, b) => (a['order'] as int? ?? 0).compareTo(b['order'] as int? ?? 0));
-
-      // Confirmed laden
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      final confirmedIds = <String>{};
-      if (uid != null) {
-        // Parallel: confirmedItems je Playlist
-        final confFutures = pidList.map((pid) {
-          return _fs
-                .collection('avatars')
-                .doc(widget.avatarId)
-                .collection('playlists')
-                .doc(pid)
-                .collection('confirmedItems')
-                .where('userId', isEqualTo: uid)
-                .get();
-        }).toList();
-        try {
-          final confSnaps = await Future.wait(confFutures);
-          for (final confSnap in confSnaps) {
-            for (final d in confSnap.docs) {
-              final mid = d.data()['mediaId'] as String?;
-              if (mid != null && mid.isNotEmpty) confirmedIds.add(mid);
-            }
-            }
-          } catch (_) {}
-      }
-
-      // Moments lesen für harte Filterung
-      Set<String> existingMediaIds = <String>{};
-      try {
-        final moments = await MomentsService().listMoments();
-        existingMediaIds = moments
-            .map((m) => m.mediaId)
-            .whereType<String>()
-            .where((s) => s.isNotEmpty)
-            .toSet();
-      } catch (_) {}
-
-      final List<_TimelineVm> built = <_TimelineVm>[];
-      int lastUiFlushCount = 0;
-      late final pricing = MediaService.globalPrices(widget.avatarId);
-      for (final item in allItems) {
-        final assetId = item['assetId'] as String?;
-        if (assetId == null) continue;
-        String mediaId = assetId;
-        try {
-          final assetSnap = await _fs
-              .collection('avatars')
-              .doc(widget.avatarId)
-              .collection('playlists')
-              .doc(item['playlistId'] as String)
-              .collection('timelineAssets')
-              .doc(assetId)
-              .get();
-          final asset = assetSnap.data();
-          final mid = asset != null ? (asset['mediaId'] as String?) : null;
-          if (mid != null && mid.isNotEmpty) mediaId = mid;
-        } catch (_) {}
-
-        Map<String, dynamic>? data;
-        try {
-          final futures = const ['images', 'videos', 'audios', 'documents'].map((col) {
-            return _fs
-              .collection('avatars')
-              .doc(widget.avatarId)
-              .collection(col)
-              .doc(mediaId)
-              .get();
-          }).toList();
-          final snaps = await Future.wait(futures);
-          for (final snap in snaps) {
-            if (snap.exists) {
-              data = snap.data();
-              break;
-            }
-        }
-        } catch (_) {}
-        if (data == null) continue;
-        final map = {'id': mediaId, ...data};
-        var media = AvatarMedia.fromMap(map, globalPricing: await pricing);
-        if (confirmedIds.contains(media.id)) continue;
-        if (existingMediaIds.contains(media.id)) continue;
-        if (media.type == AvatarMediaType.audio) {
-          try {
-            final covers = await AudioCoverService().getCoverImages(
-              avatarId: widget.avatarId,
-              audioId: media.id,
-              audioUrl: media.url,
-            );
-            if (covers.isNotEmpty) {
-              media = AvatarMedia(
-                id: media.id,
-                avatarId: media.avatarId,
-                type: media.type,
-                url: media.url,
-                thumbUrl: media.thumbUrl,
-                createdAt: media.createdAt,
-                durationMs: media.durationMs,
-                aspectRatio: media.aspectRatio,
-                tags: media.tags,
-                originalFileName: media.originalFileName,
-                isFree: media.isFree,
-                price: media.price,
-                currency: media.currency,
-                platformFeePercent: media.platformFeePercent,
-                voiceClone: media.voiceClone,
-                coverImages: covers,
-              );
-            }
-          } catch (_) {}
-        }
-        built.add(_TimelineVm(id: media.id, media: media, playlistId: item['playlistId'] as String?));
-        // Inkrementelles Rendern: alle 8 Items UI updaten
-        if (mounted && built.length - lastUiFlushCount >= 8) {
-          lastUiFlushCount = built.length;
-          final interim = built.where((vm) => !confirmedIds.contains(vm.id) && !existingMediaIds.contains(vm.id)).toList();
-          final filteredInterim = interim; // bereits gefiltert durch Sets
-          setState(() { _items = filteredInterim; });
-        }
-      }
-
-      // Cache aktualisieren und, falls UI sichtbar, Liste ersetzen
-      _cacheByAvatar[widget.avatarId] = _CacheEntry(items: built, timestamp: DateTime.now());
-      if (!mounted) return;
-      final filtered = await _filterByExistingMoments(built);
-      setState(() { _items = filtered; });
-    } catch (_) {}
-  }
-
-  Future<List<_TimelineVm>> _filterByExistingMoments(List<_TimelineVm> list) async {
-    try {
-      final moments = await MomentsService().listMoments();
-      final ids = moments
-          .map((m) => m.mediaId)
-          .whereType<String>()
-          .where((s) => s.isNotEmpty)
-          .toSet();
-      return list.where((e) => !ids.contains(e.id)).toList();
     } catch (_) {
-      return list;
+      if (mounted)
+        setState(() {
+          _error = 'Fehler beim Laden';
+          _loading = false;
+        });
     }
   }
 
@@ -635,287 +282,459 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
     });
   }
 
-  
+  Future<String?> _acquire(_TimelineVm vm, bool accepted, String uid) async {
+    final purchase = await _purchases.purchaseMediaWithCredits(
+      immediateDelivery: accepted,
+      userId: uid,
+      media: vm.media,
+      occurrence: vm.occurrence,
+    );
+    if (purchase == null || uid != FirebaseAuth.instance.currentUser?.uid) {
+      throw StateError('Media purchase failed');
+    }
+    if (mounted) await _confirmPurchased(vm);
+    MomentsService.refreshTicker.value++;
+    return purchase.transactionId;
+  }
+
+  Future<void> _confirmPurchased(_TimelineVm vm) async {
+    await _removeById(vm.id);
+  }
 
   Future<void> _confirmAndProcess(BuildContext ctx) async {
-    final selectedItems = _filtered().where((e) => _selected.contains(e.id)).toList();
-    if (selectedItems.isEmpty) return;
+    final selectedItems = _filtered()
+        .where((e) => _selected.contains(e.id))
+        .toList();
+    final buyer = FirebaseAuth.instance.currentUser?.uid;
+    if (selectedItems.isEmpty || buyer == null) return;
+    final receipts = <String, String>{};
+    bool failed = false;
+    bool sameBuyer() => FirebaseAuth.instance.currentUser?.uid == buyer;
+    Future<void> acquire(_TimelineVm vm, bool accepted) async {
+      final id = await _acquire(vm, accepted, buyer);
+      if (id != null && (vm.media.price ?? 0) > 0) {
+        receipts[id] = vm.media.originalFileName ?? vm.media.id;
+      }
+    }
 
-    // Default: Credits (kein Stripe), Cash nur wenn explizit umgeschaltet
+    bool accepted = false;
+    final pricedItems = selectedItems.where((vm) => (vm.media.price ?? 0) > 0);
+    final seller =
+        pricedItems.firstOrNull?.occurrence['sellerDisclosure'] as Map?;
+    final available = pricedItems.every(
+      (vm) =>
+          vm.occurrence['sellerReady'] == true &&
+          vm.occurrence['sellerDisclosure']?['revision'] == seller?['revision'],
+    );
     final Map<String, bool> isCash = {
-      for (final vm in selectedItems) vm.id: false
+      for (final vm in selectedItems)
+        vm.id:
+            vm.media.priceInCredits == null &&
+            mediaCardAvailable(vm.media.price ?? 0, vm.media.currency),
     };
-
-    double subtotalCash() => selectedItems
-        .where((vm) => isCash[vm.id] == true)
-        .fold(0.0, (s, vm) => s + (vm.media.price ?? 0.0));
-    const double vatRate = 0.19; // MwSt
-    double vatCash() => subtotalCash() * vatRate;
-    double totalCash() => subtotalCash() + vatCash();
 
     await showModalBottomSheet(
       context: ctx,
+      isDismissible: false,
+      enableDrag: false,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF1A1A1A),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (bCtx) {
-        return StatefulBuilder(builder: (bCtx, setStateConfirm) {
-          final cashItems = selectedItems.where((vm) => isCash[vm.id] == true).toList();
-          final creditItems = selectedItems.where((vm) => isCash[vm.id] != true).toList();
-          return SafeArea(
-            child: SizedBox(
-              height: MediaQuery.of(bCtx).size.height * 0.8,
-              width: double.infinity,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const SizedBox(height: 8),
-                  Container(width: 36, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2))),
-                  const SizedBox(height: 12),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 16),
-                    child: Text('Bestätigung', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
-                  ),
-                  const SizedBox(height: 8),
-
-                  // Stripe (Cash) Zusammenfassung
-                  if (cashItems.isNotEmpty) Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16.0),
-                    child: Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF222222),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.white12),
+        return StatefulBuilder(
+          builder: (bCtx, setStateConfirm) {
+            final cashItems = selectedItems
+                .where((vm) => isCash[vm.id] == true)
+                .toList();
+            final creditItems = selectedItems
+                .where((vm) => isCash[vm.id] != true)
+                .toList();
+            final totals = <String, int>{};
+            for (final vm in cashItems) {
+              final currency = mediaCurrencySymbol(vm.media.currency);
+              totals.update(
+                currency,
+                (cents) => cents + mediaPriceCents(vm.media.price ?? 0),
+                ifAbsent: () => mediaPriceCents(vm.media.price ?? 0),
+              );
+            }
+            return PopScope(
+              canPop: !_confirmProcessing,
+              child: SafeArea(
+                child: SizedBox(
+                  height: MediaQuery.of(bCtx).size.height * 0.8,
+                  width: double.infinity,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const SizedBox(height: 8),
+                      Container(
+                        width: 36,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.white24,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          const Text('Stripe (Kauf)', style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w600)),
-                          const SizedBox(height: 8),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text('Zwischensumme', style: TextStyle(color: Colors.white70)),
-                              Text('${subtotalCash().toStringAsFixed(2)} €', style: const TextStyle(color: Colors.white)),
-                            ],
+                      const SizedBox(height: 12),
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 16),
+                        child: Text(
+                          'Bestätigung',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
                           ),
-                          const SizedBox(height: 4),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text('MwSt (19%)', style: TextStyle(color: Colors.white70)),
-                              Text('${vatCash().toStringAsFixed(2)} €', style: const TextStyle(color: Colors.white)),
-                            ],
-                          ),
-                          const Divider(height: 16, color: Colors.white12),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text('Gesamt', style: TextStyle(color: Colors.white)),
-                              Text('${totalCash().toStringAsFixed(2)} €', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                            ],
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
-                  ),
+                      const SizedBox(height: 8),
 
-                  if (cashItems.isNotEmpty) const SizedBox(height: 12),
-                  Expanded(
-                    child: _confirmProcessing
-                        ? _buildProcessingList()
-                        : ListView(
-                      children: [
-                        // CASH-Liste
-                        if (cashItems.isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 16.0),
+                      // Stripe (Cash) Zusammenfassung
+                      if (cashItems.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16.0),
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF222222),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.white12),
+                            ),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                const Text('Kauf (Stripe)', style: TextStyle(color: Colors.white70)),
+                                const Text(
+                                  'Stripe (Kauf)',
+                                  style: TextStyle(
+                                    color: Colors.white70,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
                                 const SizedBox(height: 8),
-                                ...cashItems.map((vm) => _buildConfirmRow(vm, isCash, setStateConfirm)),
+                                for (final total in totals.entries)
+                                  Row(
+                                    mainAxisAlignment:
+                                        MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      const Text(
+                                        'Gesamt',
+                                        style: TextStyle(color: Colors.white),
+                                      ),
+                                      Text(
+                                        '${(total.value / 100).toStringAsFixed(2)} ${total.key}',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                               ],
                             ),
                           ),
-                        const SizedBox(height: 12),
-                        // CREDITS-Liste
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16.0),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Text('Credits (Konto: $_userCredits)', style: const TextStyle(color: Colors.white70)),
-                              const SizedBox(height: 8),
-                              _creditsSummary(selectedItems, isCash),
-                              const SizedBox(height: 8),
-                              if (creditItems.isEmpty)
-                                const Text('Keine Items ausgewählt', style: TextStyle(color: Colors.white38))
-                              else ...creditItems.map((vm) => _buildConfirmRow(vm, isCash, setStateConfirm)),
-                            ],
-                          ),
                         ),
-                      ],
-                    ),
-                  ),
 
-                  // Bottom-Bar
-                  Container(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                    decoration: const BoxDecoration(color: Color(0xFF121212), boxShadow: [BoxShadow(color: Colors.black54, blurRadius: 6)]),
-                    child: Row(
-                      children: [
-                        TextButton(
-                          onPressed: _confirmProcessing ? null : () => Navigator.pop(bCtx),
-                          child: const Text('Abbrechen'),
-                        ),
-                        const Spacer(),
-                        ElevatedButton(
-                          onPressed: (selectedItems.isEmpty || !_canConfirm(selectedItems, isCash) || _confirmProcessing)
-                              ? null
-                              : () async {
-                                  // Nur Credits/Free → zeige Fortschritt
-                                  final onlyCreditsOrFree = !selectedItems.any((vm) => isCash[vm.id] == true);
-                                  if (onlyCreditsOrFree) {
-                                    _confirmProcessing = true;
-                                    _confirmItems = List<_TimelineVm>.from(selectedItems);
-                                    _confirmStatusById
-                                      ..clear()
-                                      ..addEntries(_confirmItems.map((e) => MapEntry(e.id, 'pending')));
-                                    _confirmDone = 0;
-                                    _confirmTotal = _confirmItems.length;
-                                    setStateConfirm(() {});
-
-                                    for (final vm in _confirmItems) {
-                                      _confirmStatusById[vm.id] = 'running';
-                                      setStateConfirm(() {});
-                                      try {
-                                        final price = vm.media.price ?? 0.0;
-                                        final method = price <= 0.0 ? 'free' : 'credits';
-                                        await MomentsService().saveMoment(media: vm.media, price: price, paymentMethod: method);
-                                        await _removeById(vm.id);
-                                        // bestätige im playlist-spezifischen Pfad (für Filter)
-                                        try {
-                                          final uid = FirebaseAuth.instance.currentUser?.uid;
-                                          if (uid != null && vm.playlistId != null) {
-                                            await _fs
-                                                .collection('avatars')
-                                                .doc(widget.avatarId)
-                                                .collection('playlists')
-                                                .doc(vm.playlistId)
-                                                .collection('confirmedItems')
-                                                .add({
-                                              'userId': uid,
-                                              'mediaId': vm.id,
-                                              'confirmedAt': FieldValue.serverTimestamp(),
-                                            });
-                                          }
-                                        } catch (_) {}
-                                        _confirmStatusById[vm.id] = 'done';
-                                      } catch (_) {
-                                        _confirmStatusById[vm.id] = 'error';
-                                      }
-                                      _confirmDone += 1;
-                                      setStateConfirm(() {});
-                                    }
-
-                                    if (mounted) setState(() {});
-                                    if (mounted && Navigator.canPop(context)) {
-                                      Navigator.of(context).pop();
-                                    }
-                                    _confirmProcessing = false;
-                                    setStateConfirm(() {});
-                                    return;
-                                  }
-
-                                  // Mit Cash → gleiches Verhalten wie zuvor
-                                  for (final vm in List<_TimelineVm>.from(selectedItems.where((e) => isCash[e.id] != true))) {
-                                    try {
-                                      final price = vm.media.price ?? 0.0;
-                                      final method = price <= 0.0 ? 'free' : 'credits';
-                                      await MomentsService().saveMoment(media: vm.media, price: price, paymentMethod: method);
-                                      await _removeById(vm.id);
-                                      try {
-                                        final uid = FirebaseAuth.instance.currentUser?.uid;
-                                        if (uid != null && vm.playlistId != null) {
-                                          await _fs
-                                              .collection('avatars')
-                                              .doc(widget.avatarId)
-                                              .collection('playlists')
-                                              .doc(vm.playlistId)
-                                              .collection('confirmedItems')
-                                              .add({
-                                            'userId': uid,
-                                            'mediaId': vm.id,
-                                            'confirmedAt': FieldValue.serverTimestamp(),
-                                          });
-                                        }
-                                      } catch (_) {}
-                                    } catch (_) {}
-                                  }
-                                  for (final vm in List<_TimelineVm>.from(selectedItems.where((e) => isCash[e.id] == true))) {
-                                    if (!mounted) break;
-                                    await showDialog(
-                                      context: context,
-                                      builder: (_) => MediaPurchaseDialog(
-                                        media: vm.media,
-                                        onPurchaseSuccess: () async {
-                                          await _removeById(vm.id);
-                                          // playlist-confirmed auch bei Cash setzen
-                                          try {
-                                            final uid = FirebaseAuth.instance.currentUser?.uid;
-                                            if (uid != null && vm.playlistId != null) {
-                                              await _fs
-                                                  .collection('avatars')
-                                                  .doc(widget.avatarId)
-                                                  .collection('playlists')
-                                                  .doc(vm.playlistId)
-                                                  .collection('confirmedItems')
-                                                  .add({
-                                                'userId': uid,
-                                                'mediaId': vm.id,
-                                                'confirmedAt': FieldValue.serverTimestamp(),
-                                              });
-                                            }
-                                          } catch (_) {}
-                                        },
+                      if (cashItems.isNotEmpty) const SizedBox(height: 12),
+                      Expanded(
+                        child: _confirmProcessing
+                            ? _buildProcessingList()
+                            : ListView(
+                                children: [
+                                  if (pricedItems.isNotEmpty)
+                                    SellerOfferDetails(seller),
+                                  if (available &&
+                                      creditItems.any(
+                                        (v) => (v.media.price ?? 0) > 0,
+                                      ))
+                                    ImmediateDeliveryConsent(
+                                      accepted,
+                                      (v) =>
+                                          setStateConfirm(() => accepted = v),
+                                      privateSale: seller?['kind'] == 'private',
+                                    ),
+                                  // CASH-Liste
+                                  if (cashItems.isNotEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16.0,
                                       ),
-                                    );
-                                  }
-                                  if (mounted) setState(() {});
-                                  if (mounted && Navigator.canPop(context)) {
-                                    Navigator.of(context).pop();
-                                  }
-                                },
-                          style: ElevatedButton.styleFrom(backgroundColor: AppColors.lightBlue),
-                          child: _confirmProcessing
-                              ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                              : Text(
-                                  selectedItems.any((vm) => isCash[vm.id] == true)
-                                      ? 'Kaufen'
-                                      : 'Annehmen',
-                                ),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          const Text(
+                                            'Kauf (Stripe)',
+                                            style: TextStyle(
+                                              color: Colors.white70,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          ...cashItems.map(
+                                            (vm) => _buildConfirmRow(
+                                              vm,
+                                              isCash,
+                                              setStateConfirm,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  const SizedBox(height: 12),
+                                  // CREDITS-Liste
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16.0,
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        Text(
+                                          'Credits (Konto: $_userCredits)',
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 8),
+                                        _creditsSummary(selectedItems, isCash),
+                                        const SizedBox(height: 8),
+                                        if (creditItems.isEmpty)
+                                          const Text(
+                                            'Keine Items ausgewählt',
+                                            style: TextStyle(
+                                              color: Colors.white38,
+                                            ),
+                                          )
+                                        else
+                                          ...creditItems.map(
+                                            (vm) => _buildConfirmRow(
+                                              vm,
+                                              isCash,
+                                              setStateConfirm,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                      ),
+
+                      // Bottom-Bar
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                        decoration: const BoxDecoration(
+                          color: Color(0xFF121212),
+                          boxShadow: [
+                            BoxShadow(color: Colors.black54, blurRadius: 6),
+                          ],
                         ),
-                      ],
-                    ),
+                        child: Row(
+                          children: [
+                            TextButton(
+                              onPressed: _confirmProcessing
+                                  ? null
+                                  : () => Navigator.pop(bCtx),
+                              child: const Text('Abbrechen'),
+                            ),
+                            const Spacer(),
+                            ElevatedButton(
+                              onPressed:
+                                  (selectedItems.isEmpty ||
+                                      !available ||
+                                      !_canConfirm(selectedItems, isCash) ||
+                                      (!accepted &&
+                                          creditItems.any(
+                                            (v) => (v.media.price ?? 0) > 0,
+                                          )) ||
+                                      _confirmProcessing)
+                                  ? null
+                                  : () async {
+                                      if (_confirmProcessing) return;
+                                      _confirmProcessing = true;
+                                      // Nur Credits/Free → zeige Fortschritt
+                                      final onlyCreditsOrFree = !selectedItems
+                                          .any((vm) => isCash[vm.id] == true);
+                                      if (onlyCreditsOrFree) {
+                                        _confirmItems = List<_TimelineVm>.from(
+                                          selectedItems,
+                                        );
+                                        _confirmStatusById
+                                          ..clear()
+                                          ..addEntries(
+                                            _confirmItems.map(
+                                              (e) => MapEntry(e.id, 'pending'),
+                                            ),
+                                          );
+                                        _confirmDone = 0;
+                                        _confirmTotal = _confirmItems.length;
+                                        setStateConfirm(() {});
+
+                                        for (final vm in _confirmItems) {
+                                          if (!bCtx.mounted || !sameBuyer()) {
+                                            break;
+                                          }
+                                          _confirmStatusById[vm.id] = 'running';
+                                          setStateConfirm(() {});
+                                          try {
+                                            await acquire(vm, accepted);
+                                            _confirmStatusById[vm.id] = 'done';
+                                          } catch (error) {
+                                            if (bCtx.mounted &&
+                                                error
+                                                    is FirebaseFunctionsException) {
+                                              ScaffoldMessenger.of(
+                                                bCtx,
+                                              ).showSnackBar(
+                                                SnackBar(
+                                                  content: Text(
+                                                    mediaPurchaseError(
+                                                      error,
+                                                      bCtx
+                                                          .read<
+                                                            LocalizationService
+                                                          >(),
+                                                    ),
+                                                  ),
+                                                ),
+                                              );
+                                            }
+                                            failed = true;
+                                            _confirmStatusById[vm.id] = 'error';
+                                          }
+                                          _confirmDone += 1;
+                                          if (bCtx.mounted) {
+                                            setStateConfirm(() {});
+                                          }
+                                        }
+
+                                        _confirmProcessing = false;
+                                        if (bCtx.mounted) {
+                                          Navigator.of(bCtx).pop();
+                                        }
+                                        return;
+                                      }
+
+                                      // Mit Cash → gleiches Verhalten wie zuvor
+                                      for (final vm in List<_TimelineVm>.from(
+                                        selectedItems.where(
+                                          (e) => isCash[e.id] != true,
+                                        ),
+                                      )) {
+                                        if (!bCtx.mounted || !sameBuyer()) {
+                                          break;
+                                        }
+                                        try {
+                                          await acquire(vm, accepted);
+                                        } catch (_) {
+                                          failed = true;
+                                        }
+                                      }
+                                      for (final vm in List<_TimelineVm>.from(
+                                        selectedItems.where(
+                                          (e) => isCash[e.id] == true,
+                                        ),
+                                      )) {
+                                        if (!mounted ||
+                                            !bCtx.mounted ||
+                                            !sameBuyer()) {
+                                          break;
+                                        }
+                                        await showDialog(
+                                          context: context,
+                                          builder: (_) => MediaPurchaseDialog(
+                                            media: vm.media,
+                                            occurrence: vm.occurrence,
+                                            onPurchaseSuccess: () =>
+                                                _confirmPurchased(vm),
+                                          ),
+                                        );
+                                      }
+                                      _confirmProcessing = false;
+                                      if (bCtx.mounted)
+                                        Navigator.of(bCtx).pop();
+                                    },
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.lightBlue,
+                              ),
+                              child: _confirmProcessing
+                                  ? const SizedBox(
+                                      width: 20,
+                                      height: 20,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : Text(
+                                      selectedItems.any(
+                                            (vm) => (vm.media.price ?? 0) > 0,
+                                          )
+                                          ? 'Zahlungspflichtig kaufen'
+                                          : 'Annehmen',
+                                    ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
-            ),
-          );
-        });
+            );
+          },
+        );
       },
     );
+    if (!mounted || FirebaseAuth.instance.currentUser?.uid != buyer) return;
+    if (failed) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            context.read<LocalizationService>().t('training.failed'),
+          ),
+        ),
+      );
+    }
+    if (receipts.isNotEmpty) {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => SimpleDialog(
+          title: const Text('PDF'),
+          children: [
+            for (final entry in receipts.entries)
+              ListTile(
+                title: Text(entry.value),
+                trailing: PurchaseReceiptButton(
+                  buyerId: buyer,
+                  transactionId: entry.key,
+                ),
+              ),
+            Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: CloseButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
   }
 
-  Widget _buildConfirmRow(_TimelineVm vm, Map<String, bool> isCash, void Function(void Function()) setStateConfirm) {
+  Widget _buildConfirmRow(
+    _TimelineVm vm,
+    Map<String, bool> isCash,
+    void Function(void Function()) setStateConfirm,
+  ) {
     final price = vm.media.price ?? 0.0;
-    final currency = vm.media.currency ?? '€';
-    final canToggle = price > 0.0 && _userCredits > 0; // Gratis oder keine Credits → kein Toggle
+    final currency = mediaCurrencySymbol(vm.media.currency);
+    final canToggle =
+        vm.media.priceInCredits != null &&
+        mediaCardAvailable(price, vm.media.currency);
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(8),
@@ -932,7 +751,12 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(vm.media.originalFileName ?? 'Media', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white)),
+                Text(
+                  vm.media.originalFileName ?? 'Media',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white),
+                ),
                 const SizedBox(height: 2),
                 if (price <= 0.0)
                   const Text('Gratis', style: TextStyle(color: Colors.white60))
@@ -948,13 +772,21 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                       const SizedBox(width: 8),
                       ShaderMask(
                         shaderCallback: (bounds) => const LinearGradient(
-                          colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
+                          colors: [
+                            Color(0xFFE91E63),
+                            AppColors.lightBlue,
+                            Color(0xFF00E5FF),
+                          ],
                         ).createShader(bounds),
-                        child: const Icon(Icons.diamond, color: Colors.white, size: 14),
+                        child: const Icon(
+                          Icons.diamond,
+                          color: Colors.white,
+                          size: 14,
+                        ),
                       ),
                       const SizedBox(width: 3),
                       Text(
-                        '${(price / 0.1).round()}',
+                        vm.media.priceInCredits?.toString() ?? '—',
                         style: const TextStyle(color: Colors.white60),
                       ),
                     ],
@@ -966,11 +798,18 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
           if (price > 0.0)
             Row(
               children: [
-                Text('Credits', style: TextStyle(color: Colors.white.withOpacity(canToggle ? 0.6 : 0.3))),
+                Text(
+                  'Credits',
+                  style: TextStyle(
+                    color: Colors.white.withOpacity(canToggle ? 0.6 : 0.3),
+                  ),
+                ),
                 const SizedBox(width: 6),
                 Switch(
                   value: isCash[vm.id] == true,
-                  onChanged: canToggle ? (v) => setStateConfirm(() => isCash[vm.id] = v) : null,
+                  onChanged: canToggle
+                      ? (v) => setStateConfirm(() => isCash[vm.id] = v)
+                      : null,
                   activeThumbColor: AppColors.lightBlue,
                 ),
                 const SizedBox(width: 6),
@@ -1008,8 +847,10 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                     media.type == AvatarMediaType.video
                         ? Icons.videocam
                         : (media.type == AvatarMediaType.audio
-                            ? Icons.audiotrack
-                            : (media.type == AvatarMediaType.document ? Icons.description : Icons.image)),
+                              ? Icons.audiotrack
+                              : (media.type == AvatarMediaType.document
+                                    ? Icons.description
+                                    : Icons.image)),
                     color: Colors.white38,
                     size: 28,
                   ),
@@ -1020,8 +861,10 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                   media.type == AvatarMediaType.video
                       ? Icons.videocam
                       : (media.type == AvatarMediaType.audio
-                          ? Icons.audiotrack
-                          : (media.type == AvatarMediaType.document ? Icons.description : Icons.image)),
+                            ? Icons.audiotrack
+                            : (media.type == AvatarMediaType.document
+                                  ? Icons.description
+                                  : Icons.image)),
                   color: Colors.white38,
                   size: 28,
                 ),
@@ -1041,23 +884,34 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
             Container(
               width: 36,
               height: 4,
-              decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2)),
+              decoration: BoxDecoration(
+                color: Colors.white24,
+                borderRadius: BorderRadius.circular(2),
+              ),
             ),
             const SizedBox(height: 12),
-            const Text('Aktuelle Timeline', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+            const Text(
+              'Aktuelle Timeline',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
             const SizedBox(height: 8),
 
             // Content area: loading, error, empty, list
             if (_loading)
               Expanded(
-                child: Center(
-                  child: _gmbcSpinner(size: 42, strokeWidth: 3),
-                ),
+                child: Center(child: _gmbcSpinner(size: 42, strokeWidth: 3)),
               )
             else if (_error != null)
               Expanded(
                 child: Center(
-                  child: Text(_error!, style: const TextStyle(color: Colors.white70)),
+                  child: Text(
+                    _error!,
+                    style: const TextStyle(color: Colors.white70),
+                  ),
                 ),
               )
             else ...[
@@ -1099,7 +953,9 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                       onPressed: () {
                         final list = _filtered();
                         if (list.isEmpty) return;
-                        final allSelected = list.every((e) => _selected.contains(e.id));
+                        final allSelected = list.every(
+                          (e) => _selected.contains(e.id),
+                        );
                         setState(() {
                           if (allSelected) {
                             for (final e in list) {
@@ -1119,64 +975,111 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
               ),
               Expanded(
                 child: _filtered().isEmpty
-                    ? const Center(child: Text('Keine Items (bereits gekauft?)', style: TextStyle(color: Colors.white60)))
+                    ? const Center(
+                        child: Text(
+                          'Keine Items (bereits gekauft?)',
+                          style: TextStyle(color: Colors.white60),
+                        ),
+                      )
                     : ListView.separated(
                         itemCount: _filtered().length,
-                        separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white12),
+                        separatorBuilder: (_, __) =>
+                            const Divider(height: 1, color: Colors.white12),
                         itemBuilder: (_, i) {
                           final vm = _filtered()[i];
                           final isFree = (vm.media.price ?? 0.0) <= 0.0;
                           return InkWell(
                             onTap: () {
                               setState(() {
-                                _selected.contains(vm.id) ? _selected.remove(vm.id) : _selected.add(vm.id);
+                                _selected.contains(vm.id)
+                                    ? _selected.remove(vm.id)
+                                    : _selected.add(vm.id);
                               });
                             },
                             child: Container(
                               constraints: const BoxConstraints(minHeight: 80),
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
                               child: Row(
                                 children: [
                                   _buildThumb(vm.media),
                                   const SizedBox(width: 12),
                                   Expanded(
                                     child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
                                       children: [
                                         Text(
                                           vm.media.originalFileName ?? 'Media',
                                           maxLines: 3,
                                           overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(color: Colors.white),
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                          ),
                                         ),
                                         const SizedBox(height: 6),
                                         if (isFree)
-                                          const Text('Gratis', style: TextStyle(color: Colors.white60))
+                                          const Text(
+                                            'Gratis',
+                                            style: TextStyle(
+                                              color: Colors.white60,
+                                            ),
+                                          )
                                         else
                                           Row(
                                             children: [
-                                              Text('${(vm.media.price ?? 0).toStringAsFixed(2)} ${vm.media.currency ?? '€'}', style: const TextStyle(color: Colors.white60)),
+                                              Text(
+                                                '${(vm.media.price ?? 0).toStringAsFixed(2)} ${mediaCurrencySymbol(vm.media.currency)}',
+                                                style: const TextStyle(
+                                                  color: Colors.white60,
+                                                ),
+                                              ),
                                               const SizedBox(width: 8),
                                               ShaderMask(
-                                                shaderCallback: (bounds) => const LinearGradient(
-                                                  colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
-                                                ).createShader(bounds),
-                                                child: const Icon(Icons.diamond, color: Colors.white, size: 14),
+                                                shaderCallback: (bounds) =>
+                                                    const LinearGradient(
+                                                      colors: [
+                                                        Color(0xFFE91E63),
+                                                        AppColors.lightBlue,
+                                                        Color(0xFF00E5FF),
+                                                      ],
+                                                    ).createShader(bounds),
+                                                child: const Icon(
+                                                  Icons.diamond,
+                                                  color: Colors.white,
+                                                  size: 14,
+                                                ),
                                               ),
                                               const SizedBox(width: 3),
-                                              Text('${((vm.media.price ?? 0) / 0.1).round()}', style: const TextStyle(color: Colors.white60)),
+                                              Text(
+                                                vm.media.priceInCredits
+                                                        ?.toString() ??
+                                                    '—',
+                                                style: const TextStyle(
+                                                  color: Colors.white60,
+                                                ),
+                                              ),
                                             ],
                                           ),
                                       ],
                                     ),
                                   ),
                                   const SizedBox(width: 8),
+                                  MediaOfferPreviewButton(
+                                    media: vm.media,
+                                    occurrence: vm.occurrence,
+                                  ),
                                   Checkbox(
                                     value: _selected.contains(vm.id),
                                     onChanged: (v) {
                                       setState(() {
-                                        v == true ? _selected.add(vm.id) : _selected.remove(vm.id);
+                                        v == true
+                                            ? _selected.add(vm.id)
+                                            : _selected.remove(vm.id);
                                       });
                                     },
                                     activeColor: AppColors.lightBlue,
@@ -1190,7 +1093,10 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
               ),
               Container(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-                decoration: const BoxDecoration(color: Color(0xFF121212), boxShadow: [BoxShadow(color: Colors.black54, blurRadius: 6)]),
+                decoration: const BoxDecoration(
+                  color: Color(0xFF121212),
+                  boxShadow: [BoxShadow(color: Colors.black54, blurRadius: 6)],
+                ),
                 child: Row(
                   children: [
                     Expanded(
@@ -1200,11 +1106,17 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                       ),
                     ),
                     ElevatedButton(
-                      onPressed: _selected.isEmpty ? null : () => _confirmAndProcess(context),
+                      onPressed: _selected.isEmpty
+                          ? null
+                          : () => _confirmAndProcess(context),
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: _filter == _TimelineFilter.free ? Colors.green : AppColors.lightBlue,
+                        backgroundColor: _filter == _TimelineFilter.free
+                            ? Colors.green
+                            : AppColors.lightBlue,
                       ),
-                      child: Text(_filter == _TimelineFilter.free ? 'Annehmen' : 'Kaufen'),
+                      child: Text(
+                        _filter == _TimelineFilter.free ? 'Annehmen' : 'Kaufen',
+                      ),
                     ),
                   ],
                 ),
@@ -1220,14 +1132,10 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
 class _TimelineVm {
   final String id; // mediaId
   final AvatarMedia media;
-  final String? playlistId; // für confirmedItems Pfad
-  _TimelineVm({required this.id, required this.media, this.playlistId});
+  final Map<String, dynamic> occurrence;
+  _TimelineVm({
+    required this.id,
+    required this.media,
+    required this.occurrence,
+  });
 }
-
-class _CacheEntry {
-  final List<_TimelineVm> items;
-  final DateTime timestamp;
-  _CacheEntry({required this.items, required this.timestamp});
-}
-
-

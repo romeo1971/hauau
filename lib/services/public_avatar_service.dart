@@ -1,0 +1,481 @@
+import 'dart:async';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+
+import '../models/avatar_data.dart';
+import '../web/web_helpers.dart' as web_helpers;
+
+typedef PublicAvatarPage = ({List<AvatarData> items, String? next});
+
+/// Only a timestamp is kept across reloads. Public profiles always come from the server.
+class PublicDirectoryEmptyHint {
+  PublicDirectoryEmptyHint(this._read, this._write, {DateTime Function()? now})
+    : _now = now ?? DateTime.now;
+
+  final String? Function() _read;
+  final void Function(String?) _write;
+  final DateTime Function() _now;
+
+  bool get hasConfirmedEmpty {
+    final value = _read();
+    if (value == null) return false;
+    final stamp = int.tryParse(value);
+    final age = stamp == null ? -1 : _now().millisecondsSinceEpoch - stamp;
+    // This is only the last empty result in this browser tab. The first
+    // subscription always checks the live directory, regardless of its age.
+    if (age >= 0) return true;
+    clear();
+    return false;
+  }
+
+  void confirm() => _write(_now().millisecondsSinceEpoch.toString());
+  void clear() => _write(null);
+}
+
+/// A server revision invalidates every page, including requests still in flight.
+class PublicAvatarPages {
+  PublicAvatarPages(
+    this._changes,
+    this._readPage, {
+    this.complete = false,
+    this.oneRequestPerPage = false,
+    this.emptyHint,
+    this.checkEmptyImmediately = false,
+  });
+
+  // True when the revision document exists. Each later event invalidates all pages.
+  final Stream<bool> Function() _changes;
+  final Future<PublicAvatarPage> Function(String? after) _readPage;
+  final bool complete;
+  final bool oneRequestPerPage;
+  final PublicDirectoryEmptyHint? emptyHint;
+  final bool checkEmptyImmediately;
+  late final _results = StreamController<List<AvatarData>?>.broadcast(
+    onListen: _listen,
+    onCancel: _stop,
+  );
+  List<AvatarData>? _latest;
+  ({Object error, StackTrace stack})? _lastError;
+  late final Stream<List<AvatarData>?> results = Stream.multi((sink) {
+    final alreadyWatching = _results.hasListener;
+    final subscription = _results.stream.listen(
+      sink.addSync,
+      onError: sink.addErrorSync,
+    );
+    sink.onCancel = subscription.cancel;
+    if (alreadyWatching) {
+      final error = _lastError;
+      if (error != null) {
+        sink.addErrorSync(error.error, error.stack);
+      } else {
+        sink.addSync(_latest);
+      }
+    }
+  }, isBroadcast: true);
+  List<AvatarData>? get initialData => _subscription != null
+      ? _latest
+      : emptyHint?.hasConfirmedEmpty == true
+      ? const []
+      : null;
+  StreamSubscription<bool>? _subscription;
+  final _items = <String, AvatarData>{};
+  final _cursors = <String>{};
+  int _subscriptionVersion = 0, _revision = 0;
+  int _wantedPages = 1, _loadedPages = 0;
+  String? _next;
+  bool _busy = false;
+  bool _refreshPending = false;
+
+  void _listen() {
+    final version = ++_subscriptionVersion;
+    var firstRevision = true;
+    final restored = initialData;
+    final probeEmpty = checkEmptyImmediately && restored == null;
+    final startingRevision = _revision;
+    bool? baselineExists;
+    bool? firstPageEmpty;
+    void validateAfterBaseline() {
+      if (baselineExists == null || firstPageEmpty == null) return;
+      // An existing revision may have been published between the page read
+      // and the initial listener snapshot. The callable has no server readTime.
+      if (baselineExists == true || firstPageEmpty == false) _requestPage();
+    }
+
+    if (restored != null) _results.add(_latest = restored);
+    _subscription = _changes().listen(
+      (hasRevision) {
+        if (version != _subscriptionVersion) return;
+        if (probeEmpty && firstRevision) {
+          firstRevision = false;
+          baselineExists = hasRevision;
+          validateAfterBaseline();
+          return;
+        }
+        _reset();
+        if (!firstRevision) emptyHint?.clear();
+        if (!firstRevision || restored == null) {
+          _results.add(null);
+        } else {
+          _latest = restored;
+        }
+        firstRevision = false;
+        _requestPage();
+      },
+      onError: (Object error, StackTrace stack) {
+        if (version != _subscriptionVersion) return;
+        firstRevision = false;
+        _reset();
+        _fail(error, stack);
+      },
+    );
+
+    if (probeEmpty) {
+      Future<void> checkFirstPage() async {
+        try {
+          final page = await _readPage(null);
+          if (startingRevision != _revision) return;
+          firstPageEmpty = page.items.isEmpty && page.next == null;
+          if (firstPageEmpty == true) {
+            emptyHint?.confirm();
+            _results.add(_latest = const []);
+          }
+          // Only a read started after the baseline may publish actual profiles.
+          validateAfterBaseline();
+        } catch (error, stack) {
+          if (startingRevision == _revision) _fail(error, stack);
+        }
+      }
+
+      unawaited(checkFirstPage());
+    }
+  }
+
+  void _requestPage() {
+    if (_busy) {
+      _refreshPending = true;
+    } else {
+      unawaited(_load());
+    }
+  }
+
+  void _reset() {
+    ++_revision;
+    _latest = null;
+    _lastError = null;
+    _refreshPending = false;
+    _next = null;
+    _loadedPages = 0;
+    _items.clear();
+    _cursors.clear();
+  }
+
+  void _fail(Object error, StackTrace stack) {
+    _latest = null;
+    _lastError = (error: error, stack: stack);
+    emptyHint?.clear();
+    _results.addError(error, stack);
+  }
+
+  void _stop() {
+    ++_subscriptionVersion;
+    unawaited(_subscription?.cancel());
+    _subscription = null;
+    _wantedPages = 1;
+    _reset();
+  }
+
+  void retry() {
+    if (!_results.hasListener) return;
+    _stop();
+    _results.add(null);
+    _listen();
+  }
+
+  void loadMore() {
+    if (_busy || _next == null || !_results.hasListener) return;
+    _wantedPages = _loadedPages + 1;
+    unawaited(_load());
+  }
+
+  bool get hasMore => _next != null;
+
+  Future<void> _load() async {
+    final version = _revision;
+    _busy = true;
+    try {
+      do {
+        final page = await _readPage(_next);
+        if (version != _revision) return;
+        final previousSize = _items.length;
+        for (final item in page.items) {
+          _items[item.id] = item;
+        }
+        _next = page.next;
+        if (_next case final cursor?) {
+          if (!_cursors.add(cursor)) {
+            throw StateError('Repeated directory cursor');
+          }
+        }
+        // A whole server page can consist of avatars pending deletion.
+        if (oneRequestPerPage ||
+            _items.length > previousSize ||
+            _next == null) {
+          ++_loadedPages;
+        }
+      } while (!oneRequestPerPage &&
+          _next != null &&
+          (complete || _loadedPages < _wantedPages));
+      if (_items.isEmpty && _next == null) {
+        emptyHint?.confirm();
+      } else {
+        emptyHint?.clear();
+      }
+      _results.add(_latest = List.unmodifiable(_items.values));
+    } catch (error, stack) {
+      if (version == _revision) {
+        _next = null;
+        _fail(error, stack);
+      }
+    } finally {
+      _busy = false;
+      if (_refreshPending && _results.hasListener) {
+        _refreshPending = false;
+        unawaited(_load());
+      }
+    }
+  }
+}
+
+class PublicAvatarService {
+  static Future<({List<Map<String, dynamic>> items, String? next})> _readPage({
+    String? id,
+    String? slug,
+    String? after,
+    String? search,
+    bool playback = false,
+  }) async {
+    final call = FirebaseFunctions.instance.httpsCallable('getPublicAvatars');
+    final avatars = <Map<String, dynamic>>[];
+    final result = await call.call({
+      'id': ?id,
+      'slug': ?slug,
+      'after': ?after,
+      'search': ?search,
+      if (playback) 'playback': true,
+    });
+    final page = Map<String, dynamic>.from(result.data as Map);
+    for (final row in page['items'] as List) {
+      final profile = Map<String, dynamic>.from(row as Map);
+      if (profile.remove('playback') case final Map settings) {
+        // Existing rendering takes these fields from AvatarData. The server
+        // returns only the options for this authenticated chat.
+        profile['dynamics'] = {
+          'basic': Map<String, dynamic>.from(settings['video'] as Map),
+        };
+        profile['liveAvatar'] = {'agentId': settings['agentId']};
+        profile['training'] = {
+          'heroVideoUrl': settings['heroVideoUrl'],
+          'dynamicsEnabled': settings['dynamicsEnabled'],
+          'lipsyncEnabled': settings['lipsyncEnabled'],
+          'voiceCloneChatEnabled': settings['voiceEnabled'],
+          if (settings['voiceId'] != null)
+            'voice': {'elevenVoiceId': settings['voiceId']},
+        };
+      }
+      if (profile.remove('publicForMs') case final int duration) {
+        _scheduleExpiry(DateTime.now().millisecondsSinceEpoch + duration);
+      }
+      avatars.add(profile);
+    }
+    return (items: avatars, next: page['next'] as String?);
+  }
+
+  static Stream<DocumentSnapshot<Map<String, dynamic>>> get _changes =>
+      FirebaseFirestore.instance
+          .doc('publicAvatarDirectory/changes')
+          .snapshots(includeMetadataChanges: true)
+          .where((snapshot) => !snapshot.metadata.isFromCache);
+
+  static final _expirations = StreamController<void>.broadcast();
+  static Timer? _expiryTimer;
+  static int? _nextExpiry;
+
+  static void _scheduleExpiry(int until) {
+    if (_nextExpiry != null && _nextExpiry! <= until) return;
+    _expiryTimer?.cancel();
+    _nextExpiry = until;
+    void schedule() {
+      final remaining = until - DateTime.now().millisecondsSinceEpoch;
+      if (remaining <= 0) {
+        _nextExpiry = null;
+        _expirations.add(null);
+        return;
+      }
+      _expiryTimer = Timer(
+        Duration(milliseconds: remaining.clamp(1, 1728000000)),
+        schedule,
+      );
+    }
+
+    schedule();
+  }
+
+  static Stream<bool> _revisions() => Stream.multi((sink) {
+    final changes = _changes
+        .map((snapshot) => (snapshot.exists, snapshot.data()?['revision']))
+        .distinct()
+        .listen((revision) => sink.add(revision.$1), onError: sink.addError);
+    final expirations = _expirations.stream.listen((_) => sink.add(true));
+    sink.onCancel = () async {
+      await Future.wait([changes.cancel(), expirations.cancel()]);
+    };
+  });
+
+  static final _directories = <String, PublicAvatarPages>{};
+
+  static PublicAvatarPages pages({String? id, bool complete = false}) {
+    if (id == null && !complete) {
+      final project = FirebaseFirestore.instance.app.options.projectId;
+      return _directories.putIfAbsent(
+        project,
+        () => _pages(emptyHint: _emptyHint(project)),
+      );
+    }
+    return _pages(id: id, complete: complete);
+  }
+
+  static PublicAvatarPages _pages({
+    String? id,
+    String? search,
+    bool complete = false,
+    PublicDirectoryEmptyHint? emptyHint,
+  }) => PublicAvatarPages(
+    search == null
+        ? _revisions
+        : () => Future<void>.delayed(
+            const Duration(milliseconds: 250),
+          ).asStream().asyncExpand((_) => _revisions()),
+    (after) async {
+      if (id != null && !_validId(id)) {
+        return (items: <AvatarData>[], next: null);
+      }
+      final page = await _readPage(id: id, after: after, search: search);
+      return (
+        items: page.items.map(AvatarData.fromMap).toList(),
+        next: page.next,
+      );
+    },
+    complete: complete,
+    oneRequestPerPage: search != null,
+    checkEmptyImmediately: id == null && search == null && !complete,
+    emptyHint: emptyHint,
+  );
+
+  static PublicAvatarPages searchNames(String term) => _pages(search: term);
+
+  static PublicDirectoryEmptyHint _emptyHint(String project) {
+    final key = 'hauau.publicDirectory.empty.v1.$project';
+    return PublicDirectoryEmptyHint(
+      () => web_helpers.getSessionStorage(key),
+      (value) => value == null
+          ? web_helpers.removeSessionStorage(key)
+          : web_helpers.setSessionStorage(key, value),
+    );
+  }
+
+  static PublicAvatarPages favorites(Iterable<String> ids) =>
+      PublicAvatarPages(_revisions, (_) async {
+        final items = await favoriteProfiles(
+          ids,
+          (id) async => (await _readPage(id: id)).items.firstOrNull,
+        );
+        return (items: items, next: null);
+      });
+
+  static Future<List<AvatarData>> favoriteProfiles(
+    Iterable<String> favorites,
+    Future<Map<String, dynamic>?> Function(String id) lookup,
+  ) async {
+    final ids = favorites.take(10).where(_validId).toSet().toList();
+    // Firestore document ID ordering compares UTF-8, including non-BMP IDs.
+    ids.sort((a, b) {
+      final left = a.runes.iterator, right = b.runes.iterator;
+      while (left.moveNext()) {
+        if (!right.moveNext()) return 1;
+        final order = left.current.compareTo(right.current);
+        if (order != 0) return order;
+      }
+      return right.moveNext() ? -1 : 0;
+    });
+    final rows = await Future.wait(ids.map(lookup));
+    return rows
+        .whereType<Map<String, dynamic>>()
+        .map(AvatarData.fromMap)
+        .toList();
+  }
+
+  static bool _validId(String id) =>
+      id.isNotEmpty && id.length <= 1500 && !id.contains('/');
+
+  static Future<String?> resolveSlug(String slug) async =>
+      (await _readPage(slug: slug)).items.firstOrNull?['id'] as String?;
+
+  static Future<Map<String, dynamic>?> _owned(String id) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return null;
+    // Rules only allow the owner this read. Always ask the server before using private data.
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('avatars')
+          .doc(id)
+          .get(const GetOptions(source: Source.server));
+      if (FirebaseAuth.instance.currentUser?.uid == uid &&
+          doc.data()?['userId'] == uid) {
+        return {...doc.data()!, 'id': doc.id};
+      }
+    } on FirebaseException catch (error) {
+      if (error.code != 'permission-denied') rethrow;
+    }
+    return null;
+  }
+
+  static Future<Map<String, dynamic>?> readable(
+    String id, {
+    bool playback = false,
+  }) async =>
+      await _owned(id) ??
+      (await _readPage(
+        id: id,
+        playback: playback && FirebaseAuth.instance.currentUser != null,
+      )).items.firstOrNull;
+
+  static Stream<Map<String, dynamic>?> watchReadable(
+    String id, {
+    bool playback = false,
+  }) async* {
+    final private = await _owned(id);
+    if (private != null) {
+      final uid = private['userId'];
+      final ref = FirebaseFirestore.instance.collection('avatars').doc(id);
+      try {
+        await for (final doc in ref.snapshots(includeMetadataChanges: true)) {
+          if (FirebaseAuth.instance.currentUser?.uid != uid) break;
+          if (!doc.metadata.isFromCache) {
+            yield doc.exists ? {...doc.data()!, 'id': doc.id} : null;
+          }
+        }
+      } on FirebaseException catch (error) {
+        if (error.code != 'permission-denied') rethrow;
+      }
+      yield null;
+    }
+    yield* _revisions().asyncMap(
+      (_) async => (await _readPage(
+        id: id,
+        playback: playback && FirebaseAuth.instance.currentUser != null,
+      )).items.firstOrNull,
+    );
+  }
+}

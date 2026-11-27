@@ -1,0 +1,707 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:intl/intl.dart' show NumberFormat;
+import 'package:provider/provider.dart';
+
+import '../models/media_models.dart';
+import '../models/media_money.dart';
+import '../services/localization_service.dart';
+import '../theme/app_theme.dart';
+import 'custom_currency_select.dart';
+import 'custom_price_field.dart';
+import 'media_price_amount.dart';
+
+const _priceGradient = LinearGradient(
+  colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
+);
+
+String _localizedAmount(
+  num amount,
+  String? currency,
+  LocalizationService loc,
+) => NumberFormat.currency(
+  locale: NumberFormat.localeExists(loc.activeCode) ? loc.activeCode : 'en',
+  symbol: mediaCurrencySymbol(currency),
+  decimalDigits: 2,
+).format(amount);
+
+String describeMediaPrice(ResolvedMediaPrice price, LocalizationService loc) {
+  final key = switch (price.source) {
+    MediaPriceSource.global => 'gallery.audioPrice.usingGlobal',
+    MediaPriceSource.individual => 'gallery.audioPrice.ownActive',
+    MediaPriceSource.free => 'gallery.price.free',
+    MediaPriceSource.unset => 'gallery.audioPrice.unset',
+  };
+  return loc.t(
+    key,
+    params: {'price': _localizedAmount(price.amount, price.currency, loc)},
+  );
+}
+
+/// The gallery keeps inline drafts when an audio card scrolls out of view.
+/// A modal owns its draft for the lifetime of that dialog.
+class MediaPriceDraft {
+  bool? _useGlobal;
+  String _ownText = '';
+  String _currency = '€';
+  String _creditText = '';
+  int? _initialCreditPrice;
+  int? get _creditPrice => readCreditPriceEurCents(int.tryParse(_creditText));
+  bool get _validCreditPrice => _creditText.isEmpty || _creditPrice != null;
+
+  bool get _editing => _useGlobal != null;
+  double? get _ownAmount => parseMediaPrice(_ownText);
+
+  bool _showsGlobal(Map? standard) =>
+      _useGlobal == true && standard?['enabled'] == true;
+  String _fieldText(Map? standard) => _showsGlobal(standard)
+      ? ((standard?['price'] as num?) ?? 0)
+            .toStringAsFixed(2)
+            .replaceAll('.', ',')
+      : _ownText;
+
+  void _start(AvatarMedia media) {
+    final own = media.resolvePrice(null);
+    final hasOwn = own.source == MediaPriceSource.individual;
+    _useGlobal = media.useGlobalPrice || !hasOwn;
+    _ownText = hasOwn ? own.amount.toStringAsFixed(2).replaceAll('.', ',') : '';
+    _currency = mediaCurrencySymbol(own.currency);
+    _initialCreditPrice = media.creditPriceEurCents;
+    _creditText = _initialCreditPrice?.toString() ?? '';
+  }
+}
+
+class MediaPriceEditor extends StatefulWidget {
+  const MediaPriceEditor({
+    super.key,
+    required this.media,
+    required this.standard,
+    required this.draft,
+    required this.onSave,
+  });
+
+  final AvatarMedia media;
+  final Map? standard;
+  final MediaPriceDraft draft;
+  final Future<bool> Function(Map<String, dynamic> changes) onSave;
+
+  @override
+  State<MediaPriceEditor> createState() => _MediaPriceEditorState();
+}
+
+class _MediaPriceEditorState extends State<MediaPriceEditor> {
+  final _controller = TextEditingController();
+  bool _saving = false;
+  MediaPriceDraft get draft => widget.draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncField();
+  }
+
+  @override
+  void didUpdateWidget(MediaPriceEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncField();
+  }
+
+  void _syncField() {
+    if (!draft._editing) return;
+    final text = draft._fieldText(widget.standard);
+    if (text != _controller.text) {
+      _controller.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save(Map<String, dynamic> changes) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    FocusScope.of(context).unfocus();
+    final submitted = draft;
+    try {
+      if (await widget.onSave(changes)) submitted._useGlobal = null;
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  void _saveSelection() {
+    final global = draft._showsGlobal(widget.standard);
+    final amount = draft._ownAmount;
+    if (!global && amount == null) return;
+    _save({
+      'useGlobalPrice': global,
+      if (!global) 'price': amount,
+      if (!global) 'currency': draft._currency,
+      if (mediaCurrencyCode(
+                global
+                    ? (widget.standard?['currency'] as String?)
+                    : draft._currency,
+              ) !=
+              'eur' &&
+          draft._creditPrice != draft._initialCreditPrice)
+        'creditPriceEurCents': draft._creditPrice,
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+    final price = widget.media.resolvePrice(widget.standard);
+    final editing = draft._editing;
+    return AbsorbPointer(
+      absorbing: _saving,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (editing) ...[
+            _input(loc),
+            _PriceHelp(
+              status: describeMediaPrice(price, loc),
+              globalEnabled: widget.standard?['enabled'] == true,
+              invalidAmount:
+                  !draft._showsGlobal(widget.standard) &&
+                  draft._ownAmount == null,
+            ),
+          ] else
+            _summary(price),
+        ],
+      ),
+    );
+  }
+
+  Widget _summary(ResolvedMediaPrice price) {
+    final freeOverride = price.source == MediaPriceSource.free;
+    final amount = MediaPriceAmount(
+      amount: price.amount,
+      symbol: mediaCurrencySymbol(price.currency),
+      isGlobal: price.source == MediaPriceSource.global,
+    );
+    final label = Text(
+      context.watch<LocalizationService>().t(
+        price.amount == 0 ? 'gallery.price.free' : 'gallery.price.paid',
+      ),
+      style: TextStyle(
+        color: freeOverride ? Colors.white54 : Colors.white,
+        fontSize: 12,
+        fontWeight: FontWeight.w500,
+      ),
+    );
+    final toggle = InkWell(
+      onTap: _saving ? null : () => _save({'isFree': !freeOverride}),
+      child: Center(
+        child: freeOverride
+            ? label
+            : ShaderMask(
+                shaderCallback: _priceGradient.createShader,
+                child: label,
+              ),
+      ),
+    );
+    final actions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!freeOverride && price.source != MediaPriceSource.unset)
+          ShaderMask(
+            shaderCallback: _priceGradient.createShader,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  mediaPriceCredits(
+                        price.amount,
+                        price.currency,
+                        widget.media.creditPriceEurCents,
+                      )?.toString() ??
+                      '—',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(width: 3),
+                const Icon(Icons.diamond, size: 12, color: Colors.white),
+              ],
+            ),
+          ),
+        if (!freeOverride)
+          IconButton(
+            onPressed: _saving
+                ? null
+                : () {
+                    ScaffoldMessenger.maybeOf(context)?.removeCurrentSnackBar();
+                    setState(() {
+                      draft._start(widget.media);
+                      _syncField();
+                    });
+                  },
+            icon: Badge(
+              isLabelVisible: price.source == MediaPriceSource.individual,
+              backgroundColor: AppColors.magenta,
+              child: const Icon(
+                Icons.edit_outlined,
+                size: 18,
+                color: Colors.white70,
+              ),
+            ),
+            visualDensity: VisualDensity.compact,
+          ),
+      ],
+    );
+    return ColoredBox(
+      color: const Color(0x20FFFFFF),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final narrow = constraints.maxWidth < 264;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  height: 40,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: amount,
+                          ),
+                        ),
+                      ),
+                      if (narrow)
+                        const Spacer()
+                      else
+                        Expanded(flex: 2, child: toggle),
+                      actions,
+                    ],
+                  ),
+                ),
+                if (narrow)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: toggle,
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _input(LocalizationService loc) {
+    final standard = widget.standard;
+    final global = draft._showsGlobal(standard);
+    final globalCurrency = mediaCurrencySymbol(
+      standard?['currency'] as String?,
+    );
+    final currency = global ? globalCurrency : draft._currency;
+    final ownLabel = loc.t('gallery.price.myPrice');
+    final globalLabel = loc.t('gallery.price.global');
+    final own = draft._ownAmount;
+    final field = Row(
+      children: [
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                height: 22,
+                child: CustomPriceField(
+                  isEditing: true,
+                  autofocus: true,
+                  hintText: '0,00',
+                  controller: _controller,
+                  readOnly: _saving,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  onChanged: (text) => setState(() {
+                    draft._ownText = text;
+                    draft._currency = currency;
+                    draft._useGlobal = false;
+                  }),
+                ),
+              ),
+              Text(
+                global ? globalLabel : ownLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.black87, fontSize: 9),
+              ),
+            ],
+          ),
+        ),
+        CustomCurrencySelect(
+          value: currency,
+          onChanged: (value) {
+            if (value == null || value == currency) return;
+            setState(() {
+              draft._ownText = _controller.text;
+              draft._currency = value;
+              draft._useGlobal = false;
+            });
+          },
+        ),
+      ],
+    );
+    final switchPrice = Semantics(
+      button: true,
+      child: InkWell(
+        onTap: () => setState(() {
+          draft._useGlobal = !global;
+          _syncField();
+        }),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.swap_horiz, size: 16, color: Colors.white),
+              const SizedBox(width: 3),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 66),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        global ? ownLabel : globalLabel,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                        ),
+                      ),
+                      Text(
+                        global
+                            ? (own == null
+                                  ? '—'
+                                  : _localizedAmount(own, draft._currency, loc))
+                            : _localizedAmount(
+                                (standard?['price'] as num?) ?? 0,
+                                globalCurrency,
+                                loc,
+                              ),
+                        style: const TextStyle(
+                          color: Colors.black87,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    final actions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          icon: const Icon(Icons.close),
+          tooltip: loc.t('buttons.cancel'),
+          onPressed: _saving
+              ? null
+              : () => setState(() => draft._useGlobal = null),
+        ),
+        IconButton(
+          icon: const Icon(Icons.check),
+          tooltip: loc.t('avatars.details.saveTooltip'),
+          onPressed:
+              _saving ||
+                  (!global && own == null) ||
+                  (mediaCurrencyCode(currency) != 'eur' &&
+                      !draft._validCreditPrice)
+              ? null
+              : _saveSelection,
+        ),
+      ],
+    );
+    return DecoratedBox(
+      decoration: const BoxDecoration(gradient: _priceGradient),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final wrap = constraints.maxWidth < 250;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  textDirection: TextDirection.ltr,
+                  children: [
+                    Expanded(child: field),
+                    if (standard?['enabled'] == true) switchPrice,
+                    if (!wrap) actions,
+                  ],
+                ),
+                if (mediaCurrencyCode(currency) != 'eur')
+                  TextFormField(
+                    initialValue: draft._creditText,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: InputDecoration(
+                      labelText: loc.t('gallery.price.creditAmount'),
+                      helperText: loc.t('campaign.creditValue'),
+                    ),
+                    onChanged: (value) =>
+                        setState(() => draft._creditText = value),
+                  ),
+                if (wrap)
+                  Align(alignment: Alignment.centerRight, child: actions),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _PriceHelp extends StatelessWidget {
+  const _PriceHelp({
+    required this.status,
+    required this.globalEnabled,
+    required this.invalidAmount,
+  });
+
+  final String status;
+  final bool globalEnabled;
+  final bool invalidAmount;
+
+  @override
+  Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+
+    Widget line(IconData icon, String text) => Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, size: 16, color: Colors.white70),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 12,
+              height: 1.35,
+            ),
+          ),
+        ),
+      ],
+    );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!globalEnabled)
+            line(
+              Icons.visibility_off,
+              '$status ${loc.t('gallery.price.enableHint')}',
+            )
+          else
+            line(Icons.swap_horiz, loc.t('gallery.audioPrice.switch')),
+          const SizedBox(height: 4),
+          line(Icons.close, loc.t('gallery.audioPrice.discard')),
+          const SizedBox(height: 4),
+          if (invalidAmount)
+            Semantics(
+              liveRegion: true,
+              child: line(
+                Icons.info_outline,
+                loc.t('gallery.price.enterAmount'),
+              ),
+            )
+          else
+            line(Icons.check, loc.t('gallery.audioPrice.save')),
+        ],
+      ),
+    );
+  }
+}
+
+class MediaPriceDialog extends StatefulWidget {
+  const MediaPriceDialog({
+    super.key,
+    required this.media,
+    required this.draft,
+    required this.standard,
+    required this.preview,
+    required this.onSave,
+  });
+
+  final AvatarMedia media;
+  final MediaPriceDraft draft;
+  final Map? standard;
+  final Widget preview;
+  final Future<bool> Function(Map<String, dynamic> changes) onSave;
+
+  @override
+  State<MediaPriceDialog> createState() => _MediaPriceDialogState();
+}
+
+class _MediaPriceDialogState extends State<MediaPriceDialog> {
+  bool _saving = false;
+
+  Future<bool> _save(Map<String, dynamic> changes) async {
+    if (_saving) return false;
+    setState(() => _saving = true);
+    try {
+      return await widget.onSave(changes);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = context.watch<LocalizationService>().t(
+      'gallery.price.${widget.media.type.name}Title',
+    );
+    final landscape = (widget.media.aspectRatio ?? 9 / 16) >= 1;
+    return PopScope(
+      canPop: !_saving,
+      child: Dialog(
+        backgroundColor: const Color(0xFF1E1E1E),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+        clipBehavior: Clip.antiAlias,
+        child: SizedBox(
+          width: 328,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 8, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.white70),
+                      onPressed: _saving
+                          ? null
+                          : () => Navigator.of(context).pop(),
+                    ),
+                  ],
+                ),
+              ),
+              Flexible(
+                child: LayoutBuilder(
+                  builder: (context, available) {
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxHeight: 328),
+                            child: AspectRatio(
+                              aspectRatio: landscape ? 16 / 9 : 9 / 16,
+                              child: widget.preview,
+                            ),
+                          ),
+                        ),
+                        ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight: available.maxHeight,
+                          ),
+                          child: SingleChildScrollView(
+                            child: MediaPriceEditor(
+                              media: widget.media,
+                              standard: widget.standard,
+                              draft: widget.draft,
+                              onSave: _save,
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class MediaPriceBadge extends StatelessWidget {
+  const MediaPriceBadge({
+    super.key,
+    required this.price,
+    required this.onPressed,
+    this.inViewer = false,
+  });
+
+  final ResolvedMediaPrice price;
+  final VoidCallback onPressed;
+  final bool inViewer;
+
+  @override
+  Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+    final unset = price.source == MediaPriceSource.unset;
+    return Tooltip(
+      message: loc.t('gallery.price.myPrice'),
+      child: InkWell(
+        onTap: onPressed,
+        child: Container(
+          padding: EdgeInsets.symmetric(
+            horizontal: inViewer ? 10 : 8,
+            vertical: inViewer ? 4 : 3,
+          ),
+          decoration: BoxDecoration(
+            gradient: _priceGradient,
+            borderRadius: BorderRadius.circular(inViewer ? 10 : 8),
+            border: Border.all(color: Colors.white),
+          ),
+          child: unset
+              ? const Icon(Icons.sell_outlined, size: 14, color: Colors.white)
+              : Text(
+                  price.source == MediaPriceSource.free
+                      ? loc.t('gallery.price.free')
+                      : mediaPriceAmountText(
+                          price.amount,
+                          mediaCurrencySymbol(price.currency),
+                        ),
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: inViewer ? 12 : 11,
+                    fontWeight: FontWeight.w600,
+                    height: 1,
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+}

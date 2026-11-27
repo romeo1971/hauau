@@ -1,7 +1,14 @@
 import 'package:flutter/material.dart';
+import 'seller_disclosure.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:url_launcher/url_launcher.dart';
+import '../services/media_checkout_return.dart';
+import 'dart:async';
+import '../models/media_money.dart';
 import 'purchase_success_dialog.dart';
+import 'immediate_delivery_consent.dart';
+import 'media/timeline_media_overlay.dart';
 import '../theme/app_theme.dart';
 import '../models/media_models.dart';
 import '../models/user_profile.dart';
@@ -15,11 +22,13 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 class MediaPurchaseDialog extends StatefulWidget {
   final AvatarMedia media;
   final VoidCallback? onPurchaseSuccess;
+  final Map<String, dynamic>? occurrence;
 
   const MediaPurchaseDialog({
     super.key,
     required this.media,
     this.onPurchaseSuccess,
+    this.occurrence,
   });
 
   @override
@@ -31,6 +40,10 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
   UserProfile? _userProfile;
   bool _loading = true;
   bool _purchasing = false;
+  bool _accepted = false;
+  bool get _sellerReady =>
+      widget.occurrence?['sellerReady'] == true &&
+      widget.occurrence?['sellerDisclosure'] is Map;
 
   @override
   void initState() {
@@ -50,7 +63,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
 
       if (doc.exists && mounted) {
         setState(() {
-          _userProfile = UserProfile.fromMap(doc.data()!);
+          _userProfile = UserProfile.fromMap({...doc.data()!, 'uid': doc.id});
           _loading = false;
         });
       }
@@ -63,11 +76,12 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
   @override
   Widget build(BuildContext context) {
     final price = widget.media.price ?? 0.0;
-    final currency = widget.media.currency ?? '€';
-    final requiredCredits = (price / 0.1).round();
+    final currency = mediaCurrencySymbol(widget.media.currency);
+    final requiredCredits = widget.media.priceInCredits;
     final userCredits = _userProfile?.credits ?? 0;
-    final hasEnoughCredits = userCredits >= requiredCredits;
-    final canUseStripe = price >= 2.0;
+    final hasEnoughCredits =
+        requiredCredits != null && userCredits >= requiredCredits;
+    final canUseStripe = mediaCardAvailable(price, widget.media.currency);
 
     return AlertDialog(
       backgroundColor: const Color(0xFF1A1A1A),
@@ -92,6 +106,11 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
               size: 24,
             ),
           ),
+          if (widget.occurrence case final occurrence?)
+            MediaOfferPreviewButton(
+              media: widget.media,
+              occurrence: occurrence,
+            ),
           const SizedBox(width: 12),
           Expanded(
             child: Text(
@@ -149,34 +168,52 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                   ),
                   const SizedBox(height: 24),
 
-                  // Credits-Info
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text(
-                        'Benötigt:',
-                        style: TextStyle(color: Colors.white70, fontSize: 14),
+                  if (price > 0)
+                    SellerOfferDetails(
+                      widget.occurrence?['sellerDisclosure'] as Map?,
+                    ),
+                  if (price > 0 && _sellerReady)
+                    ImmediateDeliveryConsent(
+                      _accepted,
+                      _purchasing ? null : (v) => setState(() => _accepted = v),
+                      privateSale:
+                          widget.occurrence?['sellerDisclosure']?['kind'] ==
+                          'private',
+                    ),
+                  if (requiredCredits == null)
+                    Text(
+                      context.watch<LocalizationService>().t(
+                        'media.noCreditPrice',
                       ),
-                      Row(
-                        children: [
-                          const Icon(
-                            Icons.diamond,
-                            color: Colors.white,
-                            size: 16,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '$requiredCredits Credits',
-                            style: const TextStyle(
+                    )
+                  else
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'Benötigt:',
+                          style: TextStyle(color: Colors.white70, fontSize: 14),
+                        ),
+                        Row(
+                          children: [
+                            const Icon(
+                              Icons.diamond,
                               color: Colors.white,
-                              fontSize: 16,
-                              fontWeight: FontWeight.w500,
+                              size: 16,
                             ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '$requiredCredits Credits',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   const SizedBox(height: 12),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -208,7 +245,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                     ],
                   ),
 
-                  if (!hasEnoughCredits) ...[
+                  if (requiredCredits != null && !hasEnoughCredits) ...[
                     const SizedBox(height: 16),
                     Container(
                       padding: const EdgeInsets.all(12),
@@ -241,7 +278,9 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                     ),
                   ],
 
-                  if (!canUseStripe && !hasEnoughCredits) ...[
+                  if (requiredCredits != null &&
+                      !canUseStripe &&
+                      !hasEnoughCredits) ...[
                     const SizedBox(height: 12),
                     Container(
                       padding: const EdgeInsets.all(12),
@@ -252,9 +291,14 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                           color: Colors.blue.withValues(alpha: 0.5),
                         ),
                       ),
-                      child: const Text(
-                        'Zahlungen unter 2€ sind nur mit Credits möglich.',
-                        style: TextStyle(color: Colors.blue, fontSize: 13),
+                      child: Text(
+                        price < 2
+                            ? 'Zahlungen unter 2$currency sind nur mit Credits möglich.'
+                            : 'Kartenzahlungen in Yen benötigen einen ganzzahligen Betrag.',
+                        style: const TextStyle(
+                          color: Colors.blue,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
                   ],
@@ -263,7 +307,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
             ),
       actions: [
         // Credits kaufen
-        if (!hasEnoughCredits)
+        if (requiredCredits != null && !hasEnoughCredits)
           TextButton.icon(
             onPressed: () {
               Navigator.pop(context);
@@ -282,7 +326,12 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
 
         // Mit Credits zahlen (immer verfügbar, aber disabled wenn nicht genug Credits)
         ElevatedButton.icon(
-          onPressed: (_purchasing || !hasEnoughCredits) ? null : _purchaseWithCredits,
+          onPressed:
+              (_purchasing ||
+                  !hasEnoughCredits ||
+                  (price > 0 && (!_accepted || !_sellerReady)))
+              ? null
+              : _purchaseWithCredits,
           icon: _purchasing
               ? const SizedBox(
                   width: 16,
@@ -300,7 +349,9 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
         // Mit Karte zahlen (Stripe)
         if (canUseStripe)
           ElevatedButton.icon(
-            onPressed: _purchasing ? null : _purchaseWithStripe,
+            onPressed: _purchasing || !_accepted || !_sellerReady
+                ? null
+                : _purchaseWithStripe,
             icon: _purchasing
                 ? const SizedBox(
                     width: 16,
@@ -318,96 +369,81 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
     );
   }
 
-  
-
-  
-
   Future<void> _purchaseWithCredits() async {
-    debugPrint('🔵 [MediaPurchase] Credit-Kauf gestartet für mediaId=${widget.media.id}, avatarId=${widget.media.avatarId}');
+    if (_purchasing) return;
+    debugPrint(
+      '🔵 [MediaPurchase] Credit-Kauf gestartet für mediaId=${widget.media.id}, avatarId=${widget.media.avatarId}',
+    );
     setState(() => _purchasing = true);
 
     final userId = FirebaseAuth.instance.currentUser?.uid;
     if (userId == null) {
+      setState(() => _purchasing = false);
       debugPrint('🔴 [MediaPurchase] User nicht eingeloggt');
       return;
     }
 
     final price = widget.media.price ?? 0.0;
-    final requiredCredits = (price / 0.1).round();
-    debugPrint('🔵 [MediaPurchase] Preis: $price, Credits benötigt: $requiredCredits');
+    final requiredCredits = widget.media.priceInCredits;
+    debugPrint(
+      '🔵 [MediaPurchase] Preis: $price, Credits benötigt: $requiredCredits',
+    );
 
     // Cloud Function erstellt ALLES: Credits abziehen, Moment anlegen, Datei kopieren
-    final downloadUrl = await _purchaseService.purchaseMediaWithCredits(
-      userId: userId,
-      media: widget.media,
-    );
+    final ({String downloadUrl, String? transactionId})? purchase;
+    try {
+      purchase = await _purchaseService.purchaseMediaWithCredits(
+        immediateDelivery: _accepted,
+        userId: userId,
+        media: widget.media,
+        occurrence: widget.occurrence,
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(() => _purchasing = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              mediaPurchaseError(error, context.read<LocalizationService>()),
+            ),
+          ),
+        );
+      }
+      return;
+    }
 
     if (!mounted) return;
 
-    if (downloadUrl != null) {
+    if (purchase != null) {
       debugPrint('✅ [MediaPurchase] Credits abgebucht, Moment angelegt');
-      
-      // Avatar-Name laden für bessere Success-Message
-      String avatarName = 'Avatar';
-        if (widget.media.avatarId.isNotEmpty) {
-          try {
-            final avatarDoc = await FirebaseFirestore.instance
-                .collection('avatars')
-                .doc(widget.media.avatarId)
-                .get();
-            if (avatarDoc.exists) {
-              final data = avatarDoc.data()!;
-              final nickname = (data['nickname'] as String?)?.trim();
-              final firstName = (data['firstName'] as String?)?.trim();
-              avatarName = (nickname != null && nickname.isNotEmpty) ? nickname : (firstName ?? 'Avatar');
-            }
-          } catch (e) {
-            debugPrint('⚠️ [MediaPurchase] Avatar-Name konnte nicht geladen werden: $e');
-          }
-        }
 
-      if (!mounted) return;
-      
-      // Markiere als confirmed im Chat (für Timeline-Filter)
-      try {
-        final uid = FirebaseAuth.instance.currentUser?.uid;
-        if (uid != null && widget.media.avatarId.isNotEmpty) {
-          await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(widget.media.avatarId)
-              .collection('confirmedItems')
-              .doc('${uid}_${widget.media.id}')
-              .set({
-            'userId': uid,
-            'mediaId': widget.media.id,
-            'confirmedAt': FieldValue.serverTimestamp(),
-          });
-        }
-      } catch (e) {
-        debugPrint('⚠️ Confirmed-Item konnte nicht gesetzt werden: $e');
-      }
-      
+      final avatarName =
+          widget.occurrence?['avatarName'] as String? ?? 'Avatar';
       widget.onPurchaseSuccess?.call();
-      
+      final host = Navigator.of(context).overlay!.context;
       // Schließe Purchase-Dialog ZUERST
       Navigator.pop(context);
-      
+
       // Success-Dialog anzeigen
+      if (!host.mounted) return;
       await showPurchaseSuccessDialog(
-        context: context,
+        context: host,
         data: PurchaseSuccessData(
           mediaName: widget.media.originalFileName ?? 'Media',
           avatarName: avatarName,
           source: 'dialog',
-          variant: 'credits',
-          downloadUrl: downloadUrl,
+          variant: price > 0 ? 'credits' : 'accept',
+          transactionId: purchase.transactionId,
+          downloadUrl: purchase.downloadUrl,
         ),
       );
 
       debugPrint('✅ [MediaPurchase] Credit-Kauf abgeschlossen');
     } else {
       // ignore: avoid_print
-      print('🔴🔴🔴 [MediaPurchase] Credit-Kauf fehlgeschlagen (success=false)');
+      print(
+        '🔴🔴🔴 [MediaPurchase] Credit-Kauf fehlgeschlagen (success=false)',
+      );
       debugPrint('🔴 [MediaPurchase] Credit-Kauf fehlgeschlagen');
       setState(() => _purchasing = false);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -420,53 +456,77 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
   }
 
   Future<void> _purchaseWithStripe() async {
+    if (_purchasing) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
     setState(() => _purchasing = true);
-
-    final userId = FirebaseAuth.instance.currentUser?.uid;
-    if (userId == null) return;
-
     try {
-      final checkoutUrl = await _purchaseService.purchaseMediaWithStripe(
-        userId: userId,
+      final checkout = await _purchaseService.purchaseMediaWithStripe(
+        immediateDelivery: _accepted,
+        userId: uid,
         media: widget.media,
+        occurrence: widget.occurrence,
       );
-
-      if (checkoutUrl == null) throw Exception('Keine Checkout-URL erhalten');
-
-      if (!mounted) return;
-      Navigator.pop(context); // Schließe Purchase-Dialog
-
-      // Hole Avatar-Name
-      String avatarName = 'Avatar';
-      try {
-        final avatarDoc = await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(widget.media.avatarId)
-            .get();
-        if (avatarDoc.exists) {
-          final data = avatarDoc.data()!;
-          final nickname = (data['nickname'] as String?)?.trim();
-          final firstName = (data['firstName'] as String?)?.trim();
-          avatarName = (nickname != null && nickname.isNotEmpty) ? nickname : (firstName ?? 'Avatar');
+      if (checkout == null || !mounted) return;
+      final checkoutUrl = checkout.url;
+      Map<String, dynamic>? receipt;
+      if (checkoutUrl == null) {
+        receipt = await _purchaseService.stripeReceipt(uid, checkout.sessionId);
+      } else {
+        receipt = await showDialog<Map<String, dynamic>>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => _StripeCheckoutDialog(
+            checkoutUrl: checkoutUrl,
+            userId: uid,
+            sessionId: checkout.sessionId,
+          ),
+        );
+      }
+      if (receipt == null && checkout.orderKey != null) {
+        final paid = await _purchaseService.cancelCheckout(
+          checkout.orderKey!,
+          checkout.sessionId,
+        );
+        if (paid) {
+          receipt = await _purchaseService.stripeReceipt(
+            uid,
+            checkout.sessionId,
+          );
         }
-      } catch (_) {}
-
-      // Zeige Stripe Checkout in iframe IM CHAT
-      await showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => _StripeCheckoutDialog(
-          checkoutUrl: checkoutUrl,
-          mediaName: widget.media.originalFileName ?? 'Media',
-          avatarName: avatarName,
+      }
+      if (receipt == null ||
+          !mounted ||
+          FirebaseAuth.instance.currentUser?.uid != uid)
+        return;
+      widget.onPurchaseSuccess?.call();
+      MomentsService.refreshTicker.value++;
+      final host = Navigator.of(context).overlay!.context;
+      Navigator.pop(context);
+      if (!host.mounted) return;
+      await showPurchaseSuccessDialog(
+        context: host,
+        data: PurchaseSuccessData(
+          mediaName: receipt['mediaName'] as String? ?? 'Media',
+          avatarName: widget.occurrence?['avatarName'] as String? ?? 'Avatar',
+          source: 'dialog',
+          variant: 'cash',
+          transactionId: checkout.sessionId,
+          downloadUrl: receipt['downloadUrl'] as String?,
         ),
       );
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _purchasing = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('❌ Fehler: $e'), backgroundColor: Colors.red),
-      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              mediaPurchaseError(error, context.read<LocalizationService>()),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _purchasing = false);
     }
   }
 
@@ -487,135 +547,49 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
 /// Stripe Checkout Dialog mit iframe
 class _StripeCheckoutDialog extends StatefulWidget {
   final String checkoutUrl;
-  final String mediaName;
-  final String avatarName;
+  final String userId;
+  final String sessionId;
 
   const _StripeCheckoutDialog({
     required this.checkoutUrl,
-    required this.mediaName,
-    required this.avatarName,
+    required this.userId,
+    required this.sessionId,
   });
-
   @override
   State<_StripeCheckoutDialog> createState() => _StripeCheckoutDialogState();
 }
 
 class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
-  String? _downloadUrl;
-  bool _handledSuccess = false;
+  StreamSubscription<dynamic>? _messages;
+  StreamSubscription<Map<String, dynamic>>? _receipt;
+  Timer? _retry;
+  bool _verifying = false;
+
   @override
   void initState() {
     super.initState();
-    _setupMessageListener();
-    // Für Web: iframe registrieren
-    try { if (web.isWeb) _createIframe(); } catch (_) {}
+    if (web.isWeb) {
+      _createIframe();
+      _messages = web.windowMessages().listen((event) {
+        if (!mounted || event.origin != Uri.base.origin) return;
+        if (event.data.toString() == 'stripe-cancel') {
+          Navigator.pop(context);
+        } else if (event.data.toString() ==
+            'stripe-success:${widget.sessionId}') {
+          _verifyPayment();
+        }
+      });
+    }
   }
-  
-  void _setupMessageListener() {
-    debugPrint('🔵🔵🔵 [StripeIframe] Setup listener...');
-    // Lausche auf postMessage von Stripe-Success-URL
-    web.windowMessages().listen((event) async {
-      debugPrint('🔵🔵🔵 [StripeIframe] Message received: ${event?.data}');
-      debugPrint('🔵🔵🔵 [StripeIframe] Origin: ${event?.origin}');
-      
-      if (event.data.toString().contains('stripe-success')) {
-        debugPrint('✅✅✅ [StripeIframe] SUCCESS erkannt!');
-        
-        if (!mounted) return;
-        // Informiere Momente-UI (serverseitig angelegter Moment)
-        try { MomentsService.refreshTicker.value = MomentsService.refreshTicker.value + 1; } catch (_) {}
-        
-        // Schließe iframe-Dialog
-        Navigator.of(context, rootNavigator: false).pop();
-        
-        // Warte kurz damit Dialog geschlossen ist
-        await Future.delayed(const Duration(milliseconds: 300));
-        
-        if (!mounted) return;
-        
-        // Versuche automatisch die zuletzt erworbene Datei zu finden und Download zu starten
-        try {
-          final url = await _findMomentDownloadUrl();
-          if (url != null && url.isNotEmpty) {
-            setState(() => _downloadUrl = url);
-            try {
-              final uri = Uri.parse(url);
-              if (await canLaunchUrl(uri)) {
-                await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
-              } else {
-                _triggerBrowserDownload(url);
-              }
-            } catch (_) {
-              _triggerBrowserDownload(url);
-            }
-          }
-        } catch (_) {}
-        
-        // Zeige Success-Dialog
-        await showDialog(
-          context: context,
-          barrierDismissible: false,
-          useRootNavigator: false,
-          builder: (_) => AlertDialog(
-            backgroundColor: const Color(0xFF1A1A1A),
-            title: const Text('Zahlung bestätigt ✓', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '"${widget.mediaName}"',
-                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'von ${widget.avatarName}',
-                  style: const TextStyle(color: Colors.white70, fontSize: 14),
-                ),
-                const SizedBox(height: 16),
-                const Text(
-                  'wurde zu deinen Momenten hinzugefügt.',
-                  style: TextStyle(color: Colors.white70, fontSize: 14),
-                ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () async {
-                  final url = _downloadUrl ?? await _findMomentDownloadUrl();
-                  if (url != null && url.isNotEmpty) {
-                    try {
-                      final uri = Uri.parse(url);
-                      if (await canLaunchUrl(uri)) {
-                        await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
-                      } else {
-                        _triggerBrowserDownload(url);
-                      }
-                    } catch (_) {
-                      _triggerBrowserDownload(url);
-                    }
-                  }
-                },
-                child: const Text('Download3', style: TextStyle(color: Color(0xFF00FF94), fontSize: 16, fontWeight: FontWeight.bold)),
-              ),
-              TextButton(
-                onPressed: () {
-                  final nLocal = Navigator.of(context, rootNavigator: false);
-                  if (nLocal.canPop()) nLocal.pop();
-                  final nRoot = Navigator.of(context, rootNavigator: true);
-                  if (nRoot.canPop()) nRoot.pop();
-                },
-                child: const Text('Schließen', style: TextStyle(color: Color(0xFF00FF94), fontSize: 16, fontWeight: FontWeight.bold)),
-              ),
-            ],
-          ),
-        );
-        
-        debugPrint('✅✅✅ [StripeIframe] Success-Dialog geschlossen');
-      }
-    });
+
+  @override
+  void dispose() {
+    _messages?.cancel();
+    _receipt?.cancel();
+    _retry?.cancel();
+    super.dispose();
   }
-  
+
   @override
   Widget build(BuildContext context) {
     return Dialog(
@@ -634,14 +608,20 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: Colors.black.withOpacity(0.3),
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
+                color: Colors.black.withValues(alpha: 0.3),
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(12),
+                ),
               ),
               child: Row(
                 children: [
                   const Text(
                     'Stripe Checkout',
-                    style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                   const Spacer(),
                   IconButton(
@@ -654,9 +634,13 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
             // Web (Browser): iframe, Mobile (iOS/Android): InAppWebView
             Expanded(
               child: web.isWeb
-                  ? web.buildIframeView('stripe-checkout-${widget.checkoutUrl.hashCode}')
+                  ? web.buildIframeView(
+                      'stripe-checkout-${widget.checkoutUrl.hashCode}',
+                    )
                   : InAppWebView(
-                      initialUrlRequest: URLRequest(url: WebUri(widget.checkoutUrl)),
+                      initialUrlRequest: URLRequest(
+                        url: WebUri(widget.checkoutUrl),
+                      ),
                       initialSettings: InAppWebViewSettings(
                         javaScriptEnabled: true,
                         allowsInlineMediaPlayback: true,
@@ -676,56 +660,17 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
                         final u = url?.toString() ?? '';
                         _maybeHandleSuccess(u);
                       },
-                      onUpdateVisitedHistory: (controller, url, androidIsReload) async {
-                        final u = url?.toString() ?? '';
-                        _maybeHandleSuccess(u);
-                      },
+                      onUpdateVisitedHistory:
+                          (controller, url, androidIsReload) async {
+                            final u = url?.toString() ?? '';
+                            _maybeHandleSuccess(u);
+                          },
                     ),
             ),
           ],
         ),
       ),
     );
-  }
-
-  void _triggerBrowserDownload(String url, {String? filename}) async {
-    // Erzwinge Download-Header für Firebase-URLs
-    try {
-      if (url.contains('firebasestorage.googleapis.com')) {
-        final hasQuery = url.contains('?');
-        final encoded = Uri.encodeComponent('attachment; filename="${filename ?? 'download'}"');
-        final param = 'response-content-disposition=$encoded';
-        if (!url.contains('response-content-disposition=')) {
-          url = url + (hasQuery ? '&' : '?') + param;
-        }
-      }
-    } catch (_) {}
-    // 1) Versuche als Blob zu laden und direkt zu speichern (zuverlässigster Weg)
-    await web.downloadUrlCompat(url, filename: filename);
-  }
-
-  Future<String?> _findMomentDownloadUrl() async {
-    try {
-      String? avatarId;
-      try {
-        final raw = web.getSessionStorage('stripe_media_success');
-        if (raw != null && raw.isNotEmpty) {
-          final data = raw;
-          // primitive parse to avoid bringing in dart:convert just for small read
-          final aidMatch = RegExp(r'"avatarId"\s*:\s*"(.*?)"').firstMatch(data);
-          if (aidMatch != null) avatarId = aidMatch.group(1);
-        }
-      } catch (_) {}
-      final moments = await MomentsService().listMoments(avatarId: avatarId);
-      if (moments.isEmpty) return null;
-      final byName = moments.firstWhere(
-        (m) => (m.originalFileName ?? '').trim() == widget.mediaName.trim(),
-        orElse: () => moments.first,
-      );
-      return (byName.storedUrl.isNotEmpty) ? byName.storedUrl : byName.originalUrl;
-    } catch (_) {
-      return null;
-    }
   }
 
   void _createIframe() {
@@ -735,55 +680,45 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
     );
   }
 
-  Future<void> _onStripeSuccess() async {
-    try { MomentsService.refreshTicker.value = MomentsService.refreshTicker.value + 1; } catch (_) {}
-    if (!mounted) return;
-    Navigator.of(context, rootNavigator: false).pop();
-    await Future.delayed(const Duration(milliseconds: 300));
-    if (!mounted) return;
-    // Versuche URL für Download zu finden
-    try {
-      final url = await _findMomentDownloadUrl();
-      if (url != null && url.isNotEmpty) {
-        setState(() => _downloadUrl = url);
-        try {
-          final uri = Uri.parse(url);
-          if (await canLaunchUrl(uri)) {
-            await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
-          } else {
-            _triggerBrowserDownload(url);
-          }
-        } catch (_) {
-          _triggerBrowserDownload(url);
-        }
-      }
-    } catch (_) {}
-    if (!mounted) return;
-    await showDialog(
-      context: context,
-      barrierDismissible: false,
-      useRootNavigator: false,
-      builder: (_) => const AlertDialog(
-        backgroundColor: Color(0xFF1A1A1A),
-        title: Text('Zahlung bestätigt ✓', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
-        content: Text('Dein Kauf wurde zu deinen Momenten hinzugefügt.', style: TextStyle(color: Colors.white70, fontSize: 14)),
-      ),
-    );
+  Future<void> _verifyPayment() async {
+    if (_verifying) return;
+    _verifying = true;
+    await MediaCheckoutReturn.remember(widget.sessionId);
+    if (!mounted || FirebaseAuth.instance.currentUser?.uid != widget.userId)
+      return;
+    _receipt = MediaPurchaseService()
+        .stripeReceipts(widget.userId, widget.sessionId)
+        .listen(
+          (receipt) async {
+            if (!mounted ||
+                FirebaseAuth.instance.currentUser?.uid != widget.userId)
+              return;
+            final first = await MediaCheckoutReturn.confirm(widget.sessionId);
+            if (mounted &&
+                FirebaseAuth.instance.currentUser?.uid == widget.userId)
+              Navigator.pop(context, first ? receipt : null);
+          },
+          onError: (Object error) {
+            if (!mounted ||
+                FirebaseAuth.instance.currentUser?.uid != widget.userId)
+              return;
+            _verifying = false;
+            _retry = Timer(const Duration(seconds: 30), _verifyPayment);
+          },
+          cancelOnError: true,
+        );
   }
 
-  bool _maybeHandleSuccess(String url) {
-    if (_handledSuccess) return true;
-    final u = url.toLowerCase();
-    final isSuccess = u.contains('stripe_success.html') || u.contains('success=true') || u.contains('session_id=');
-    if (u.contains('cancelled=true')) {
-      if (mounted) Navigator.of(context, rootNavigator: false).pop();
+  bool _maybeHandleSuccess(String value) {
+    final uri = Uri.tryParse(value);
+    if (uri == null) return false;
+    if (value.contains('cancelled=true')) {
+      if (mounted && !_verifying) Navigator.pop(context);
       return true;
     }
-    if (isSuccess) {
-      _handledSuccess = true;
-      // Fire and forget; Dialog schließt sich und Success-Dialog erscheint
-      // ignore: discarded_futures
-      _onStripeSuccess();
+    if (uri.path.endsWith('/stripe_success.html') &&
+        uri.queryParameters['session_id'] == widget.sessionId) {
+      _verifyPayment();
       return true;
     }
     return false;

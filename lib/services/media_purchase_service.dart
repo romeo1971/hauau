@@ -1,247 +1,207 @@
+import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import '../models/media_models.dart';
+import 'localization_service.dart';
+import '../models/media_money.dart';
+
+class TimelineMediaOffer {
+  final AvatarMedia media;
+  final Map<String, dynamic> occurrence;
+  String get key => jsonEncode([media.type.name, media.documentId]);
+  TimelineMediaOffer(this.media, this.occurrence);
+}
+
+String mediaPurchaseError(Object error, LocalizationService localization) {
+  if (error is FirebaseFunctionsException) {
+    final details = error.details;
+    if (details is Map && details['reason'] == 'card_window') {
+      return localization.t('media.cardWindow');
+    }
+    if (details is Map && details['reason'] == 'seller_changed')
+      return localization.t('seller.offerChanged');
+  }
+  return error.toString();
+}
 
 /// Service für Media-Käufe (Credits oder Stripe)
 class MediaPurchaseService {
   final _firestore = FirebaseFirestore.instance;
   final _functions = FirebaseFunctions.instance;
 
-  /// Prüft ob User genug Credits hat (direkt über das `credits` Feld im User-Dokument).
-  Future<bool> hasEnoughCredits(String userId, int requiredCredits) async {
-    try {
-    final userDoc = await _firestore.collection('users').doc(userId).get();
-    if (!userDoc.exists) return false;
-      final data = userDoc.data() ?? <String, dynamic>{};
-      final currentCredits = (data['credits'] as num?)?.toInt() ?? 0;
-      debugPrint(
-        '🔍 [PurchaseService] hasEnoughCredits: user=$userId credits=$currentCredits required=$requiredCredits',
-      );
-      return currentCredits >= requiredCredits;
-    } catch (e) {
-      debugPrint('⚠️ [PurchaseService] hasEnoughCredits Fehler: $e');
-      return false;
-    }
-  }
-
-  /// Prüft, ob der Avatar‑Owner alle notwendigen Verkäuferdaten bereitgestellt hat
-  /// (Name/Firma + Adresse + aktiver Payout bei Stripe Connect)
-  Future<bool> isSellerCompliant(String avatarId) async {
-    try {
-      final avatarDoc = await _firestore.collection('avatars').doc(avatarId).get();
-      final ownerId = (avatarDoc.data() ?? const {})['userId'] as String?;
-      if (ownerId == null || ownerId.isEmpty) return false;
-      final userDoc = await _firestore.collection('users').doc(ownerId).get();
-      if (!userDoc.exists) return false;
-      final u = userDoc.data() ?? const {};
-      final name = ((u['companyName'] ?? u['displayName'] ?? u['name']) as String?)?.trim();
-      final addr = (u['address'] as Map<String, dynamic>?) ?? const {};
-      final street = (addr['street'] ?? u['street']) as String?;
-      final postal = (addr['postalCode'] ?? u['postalCode']) as String?;
-      final city = (addr['city'] ?? u['city']) as String?;
-      final country = (addr['country'] ?? u['country']) as String?;
-      final payoutsEnabled = (u['payoutsEnabled'] == true);
-      final hasName = (name != null && name.isNotEmpty);
-      final hasAddr = [street, postal, city, country].every((v) => v is String && v.trim().isNotEmpty);
-      return hasName && hasAddr && payoutsEnabled;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  /// Prüft ob User Media bereits gekauft hat
-  Future<bool> hasMediaAccess(String userId, String mediaId) async {
-    final purchaseDoc = await _firestore
-        .collection('users')
-        .doc(userId)
-        .collection('purchased_media')
-        .doc(mediaId)
-        .get();
-
-    return purchaseDoc.exists;
-  }
-
-  /// Kauft Media mit Credits (serverseitig via Cloud Function)
-  /// Gibt die Download-URL zurück oder null bei Fehler
-  Future<String?> purchaseMediaWithCredits({
-    required String userId,
-    required AvatarMedia media,
-  }) async {
-    debugPrint('🔵 [PurchaseService] START purchaseMediaWithCredits: userId=$userId, mediaId=${media.id}');
-    
-    final price = media.price ?? 0.0;
-    final currency = media.currency ?? '€';
-
-    try {
-      final callable = _functions.httpsCallable('purchaseMediaWithCredits');
-      final result = await callable.call({
-        'mediaId': media.id,
-        'avatarId': media.avatarId,
-        'price': price,
-        'currency': currency == '\$' ? 'usd' : 'eur',
-        'mediaType': _getMediaTypeString(media.type),
-        'mediaUrl': media.url,
-        'mediaName': media.originalFileName ?? 'Media',
-      });
-
-      final data = result.data as Map?;
-      final ok = data?['ok'] == true;
-      final downloadUrl = data?['downloadUrl'] as String?;
-      
-      if (ok) {
-        debugPrint('✅ [PurchaseService] Media-Kauf erfolgreich, downloadUrl=$downloadUrl');
-        return downloadUrl ?? media.url; // Fallback auf Original-URL
-      } else {
-        debugPrint('🔴 [PurchaseService] Media-Kauf fehlgeschlagen (ok=false)');
-        return null;
-      }
-    } on FirebaseFunctionsException catch (e) {
-      if (e.code == 'failed-precondition') {
-        debugPrint('🔴 [PurchaseService] Nicht genug Credits');
-      } else {
-        debugPrint('🔴 [PurchaseService] Function error: ${e.code} ${e.message}');
-          }
-      return null;
-    } catch (e, stackTrace) {
-      debugPrint('🔴 [PurchaseService] Fehler beim Media-Kauf: $e');
-      debugPrint('🔴 [PurchaseService] StackTrace: $stackTrace');
-      return null;
-    }
-  }
-
-  /// Kauft Media mit Stripe (Direktzahlung)
-  Future<String?> purchaseMediaWithStripe({
-    required String userId,
-    required AvatarMedia media,
-  }) async {
-    final price = media.price ?? 0.0;
-    final currency = media.currency ?? '€';
-
-    // Nur bei Preisen >= 2€ erlaubt
-    if (price < 2.0) {
-      throw Exception('Zahlungen unter 2€ nur mit Credits möglich');
-    }
-
-    try {
-      final callable = _functions.httpsCallable('createMediaCheckoutSession');
-
-      final result = await callable.call({
-        'mediaId': media.id,
-        'avatarId': media.avatarId,
-        'amount': (price * 100).toInt(), // in Cents
-        'currency': currency == '\$' ? 'usd' : 'eur',
-        'mediaName': media.originalFileName ?? 'Media',
-        'mediaType': _getMediaTypeString(media.type),
-        'mediaUrl': media.url,
-      });
-
-      return result.data['url'] as String?;
-    } catch (e) {
-      debugPrint('Fehler beim Stripe-Checkout: $e');
-      return null;
-    }
-  }
-
-  /// Kauft mehrere Medien als Bundle
-  Future<bool> purchaseMediaBundle({
-    required String userId,
-    required List<AvatarMedia> mediaList,
-  }) async {
-    // Gesamtpreis berechnen
-    double totalPrice = 0.0;
-    for (final media in mediaList) {
-      totalPrice += media.price ?? 0.0;
-    }
-
-    final requiredCredits = (totalPrice / 0.1).round();
-
-    // Prüfen ob genug Credits vorhanden
-    final hasCredits = await hasEnoughCredits(userId, requiredCredits);
-    if (!hasCredits) return false;
-
-    try {
-      final userRef = _firestore.collection('users').doc(userId);
-      final batch = _firestore.batch();
-
-      // 1. Credits abziehen
-      batch.set(userRef, {
-        'credits': FieldValue.increment(-requiredCredits),
-        'creditsSpent': FieldValue.increment(requiredCredits),
-      }, SetOptions(merge: true));
-
-      // 2. Transaktion anlegen (Bundle)
-      final transactionRef = userRef.collection('transactions').doc();
-      final now = DateTime.now().millisecondsSinceEpoch;
-      final invoiceNumber = '20${now.toString().substring(now.toString().length - 6)}-D${now.toString().substring(now.toString().length - 5)}';
-      batch.set(transactionRef, {
-        'userId': userId,
-        'type': 'credit_spent',
-        'credits': requiredCredits,
-        'amount': (totalPrice * 100).round(),
-        'currency': 'eur',
-        'mediaIds': mediaList.map((m) => m.id).toList(),
-        'mediaType': 'bundle',
-        'mediaName': 'Bundle (${mediaList.length} Medien)',
-        'status': 'completed',
-        'invoiceNumber': invoiceNumber,
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-
-      // 3. Alle Medien als gekauft markieren
-      for (final media in mediaList) {
-        final purchaseRef = userRef.collection('purchased_media').doc(media.id);
-        batch.set(purchaseRef, {
-          'mediaId': media.id,
-          'avatarId': media.avatarId,
-          'type': _getMediaTypeString(media.type),
-          'price': media.price,
-          'currency': media.currency,
-          'credits': ((media.price ?? 0.0) / 0.1).round(),
-          'purchasedAt': FieldValue.serverTimestamp(),
-          'bundleTransactionId': transactionRef.id,
+  Future<List<TimelineMediaOffer>> timeline(String avatarId) async {
+    final response = await _functions
+        .httpsCallable('getMediaTimelineOffers')
+        .call({
+          'avatarId': avatarId,
+          'utcOffsetMinutes': DateTime.now().timeZoneOffset.inMinutes,
         });
-      }
+    // The callable codec can return maps with Object? keys at nested levels.
+    final rows = jsonDecode(jsonEncode(response.data)) as List;
+    return [
+      for (final row in rows)
+        TimelineMediaOffer(
+          AvatarMedia.fromMap(row['media'], documentId: row['documentId']),
+          row,
+        ),
+    ];
+  }
 
-      await batch.commit();
-      
-      // PDF-Rechnung erzeugen
-      try {
-        debugPrint('🔵 [PurchaseService] Erzeuge Bundle-Rechnung...');
-        final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
-        final ensure = fns.httpsCallable('ensureInvoiceFiles');
-        final res = await ensure.call({'transactionId': transactionRef.id});
-        final data = Map<String, dynamic>.from(res.data as Map? ?? {});
-        final pdf = data['invoicePdfUrl'] as String?;
-        final nr = data['invoiceNumber'] as String?;
-        if ((pdf != null && pdf.isNotEmpty) || (nr != null && nr.isNotEmpty)) {
-          await transactionRef.set({
-            if (pdf != null && pdf.isNotEmpty) 'invoicePdfUrl': pdf,
-            if (nr != null && nr.isNotEmpty) 'invoiceNumber': nr,
-          }, SetOptions(merge: true));
-          debugPrint('✅ [PurchaseService] Bundle-Rechnung gespeichert.');
-        }
-      } catch (e) {
-        debugPrint('⚠️ [PurchaseService] ensureInvoiceFiles (Bundle) fehlgeschlagen: $e');
-      }
-      
-      return true;
-    } catch (e) {
-      debugPrint('Fehler beim Bundle-Kauf: $e');
-      return false;
+  Future<String> preview(
+    AvatarMedia media,
+    Map<String, dynamic> occurrence,
+  ) async {
+    final result = await _functions
+        .httpsCallable(
+          'getMediaOfferPreview',
+          options: HttpsCallableOptions(timeout: const Duration(minutes: 4)),
+        )
+        .call(_offer(media, occurrence));
+    return result.data['url'] as String;
+  }
+
+  Map<String, dynamic> _offer(
+    AvatarMedia media,
+    Map<String, dynamic>? occurrence,
+  ) => {
+    'avatarId': media.avatarId,
+    'mediaType': media.type.name,
+    'mediaId': media.id,
+    if (media.firestoreDocumentId != null) 'documentId': media.documentId,
+    'currency': mediaCurrencyCode(media.currency),
+    'utcOffsetMinutes': DateTime.now().timeZoneOffset.inMinutes,
+    if (occurrence != null) ...{
+      if (occurrence['campaignId'] != null)
+        'campaignId': occurrence['campaignId'],
+      'playlistId': occurrence['playlistId'],
+      'itemId': occurrence['itemId'],
+    },
+  };
+
+  Map<String, dynamic> _consent(
+    Map<String, dynamic>? occurrence,
+    bool accepted,
+  ) {
+    final seller = occurrence?['sellerDisclosure'];
+    if (!accepted || seller is! Map) return {};
+    return {
+      'sellerRevision': seller['revision'],
+      'deliveryConsent': seller['kind'] == 'private'
+          ? 'digital-private-v1'
+          : 'digital-media-v1',
+    };
+  }
+
+  Future<({String downloadUrl, String? transactionId})?>
+  purchaseMediaWithCredits({
+    bool immediateDelivery = false,
+    required String userId,
+    required AvatarMedia media,
+    Map<String, dynamic>? occurrence,
+  }) async {
+    try {
+      if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
+      final result = await _functions
+          .httpsCallable('purchaseMediaWithCredits')
+          .call({
+            ..._offer(media, occurrence),
+            ..._consent(occurrence, immediateDelivery),
+            'price': media.price ?? 0,
+            'expectedCredits': media.priceInCredits,
+          });
+      final row = result.data as Map;
+      if (row['ok'] != true ||
+          row['downloadUrl'] is! String ||
+          FirebaseAuth.instance.currentUser?.uid != userId)
+        return null;
+      return (
+        downloadUrl: row['downloadUrl'] as String,
+        transactionId: row['transactionId'] as String?,
+      );
+    } catch (error) {
+      if (error is FirebaseFunctionsException &&
+          error.details is Map &&
+          error.details['reason'] == 'seller_changed')
+        rethrow;
+      debugPrint('Media purchase failed: ${error.runtimeType}');
+      return null;
     }
   }
 
-  String _getMediaTypeString(AvatarMediaType type) {
-    switch (type) {
-      case AvatarMediaType.image:
-        return 'image';
-      case AvatarMediaType.video:
-        return 'video';
-      case AvatarMediaType.audio:
-        return 'audio';
-      case AvatarMediaType.document:
-        return 'document';
+  Future<({String? url, String sessionId, String? orderKey})?>
+  purchaseMediaWithStripe({
+    bool immediateDelivery = false,
+    required String userId,
+    required AvatarMedia media,
+    Map<String, dynamic>? occurrence,
+  }) async {
+    final cents = mediaPriceCents(media.price ?? 0);
+    if (FirebaseAuth.instance.currentUser?.uid != userId ||
+        !mediaCardAvailable(media.price ?? 0, media.currency)) {
+      return null;
     }
+    final result = await _functions
+        .httpsCallable('createMediaCheckoutSession')
+        .call({
+          ..._offer(media, occurrence),
+          ..._consent(occurrence, immediateDelivery),
+          'amount': cents,
+        });
+    return (
+      url: result.data['url'] as String?,
+      sessionId: result.data['sessionId'] as String,
+      orderKey: result.data['orderKey'] as String?,
+    );
+  }
+
+  Future<bool> cancelCheckout(String orderKey, String sessionId) async {
+    final result = await _functions.httpsCallable('cancelMediaCheckout').call({
+      'orderKey': orderKey,
+      'sessionId': sessionId,
+    });
+    return result.data['paid'] == true;
+  }
+
+  Future<Map<String, dynamic>> stripeReceipt(
+    String userId,
+    String sessionId,
+  ) async {
+    return stripeReceipts(
+      userId,
+      sessionId,
+    ).timeout(const Duration(seconds: 45)).first;
+  }
+
+  Stream<Map<String, dynamic>> stripeReceipts(String userId, String sessionId) {
+    final buyer = _firestore.collection('users').doc(userId);
+    return buyer
+        .collection('transactions')
+        .doc(sessionId)
+        .snapshots()
+        .where(
+          (s) =>
+              s.data()?['stripeSessionId'] == sessionId &&
+              (s.data()?['userId'] == null || s.data()?['userId'] == userId) &&
+              s.data()?['type'] == 'media_purchase' &&
+              s.data()?['status'] == 'completed',
+        )
+        .take(1)
+        .asyncExpand(
+          (txn) => buyer
+              .collection('moments')
+              .doc(sessionId)
+              .snapshots()
+              .where((s) => s.exists && s.data()?['copyPending'] != true)
+              .map(
+                (s) => {
+                  ...txn.data()!,
+                  'downloadUrl':
+                      s.data()?['storedUrl'] ?? txn.data()?['mediaUrl'],
+                },
+              )
+              .take(1),
+        );
   }
 }

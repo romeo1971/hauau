@@ -20,6 +20,7 @@ class CustomPriceField extends StatefulWidget {
   final TextInputType? keyboardType;
   final bool isEditing;
   final bool autofocus;
+  final bool readOnly;
 
   const CustomPriceField({
     super.key,
@@ -30,6 +31,7 @@ class CustomPriceField extends StatefulWidget {
     this.keyboardType,
     this.isEditing = false,
     this.autofocus = false,
+    this.readOnly = false,
   });
 
   @override
@@ -105,6 +107,7 @@ class _CustomPriceFieldState extends State<CustomPriceField> {
             ? TextField(
                 controller: widget.controller,
                 autofocus: widget.autofocus,
+                readOnly: widget.readOnly,
                 keyboardType: widget.keyboardType,
                 inputFormatters: [_priceInputFormatter],
                 textAlign: TextAlign.left,

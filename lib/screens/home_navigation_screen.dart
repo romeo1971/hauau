@@ -1,26 +1,36 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import '../services/auth_service.dart';
+import '../services/avatar_service.dart';
+import '../services/avatar_guide_draft.dart';
+import '../services/owner_start_session.dart';
+import '../services/localization_service.dart';
+import '../services/public_avatar_service.dart';
+import '../services/media_purchase_service.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:url_launcher/url_launcher.dart';
+import 'package:provider/provider.dart';
 import '../web/web_helpers.dart' as web;
-import 'dart:convert';
+import '../services/media_checkout_return.dart';
 import 'explore_screen.dart';
 import 'favorites_screen.dart';
 import 'avatar_list_screen.dart';
 import 'moments_screen.dart';
-import 'avatar_chat_screen.dart';
+import 'deferred_avatar_chat.dart';
 import '../theme/app_theme.dart';
-import '../services/moments_service.dart';
 import '../widgets/purchase_success_dialog.dart';
+import '../widgets/first_avatar_intro.dart';
 
 /// Home Navigation mit TikTok-Style Bottom Bar
 class HomeNavigationScreen extends StatefulWidget {
   static const int _momentsIndex = 3;
   final int initialIndex;
+  final FirebaseAuth? auth;
 
-  const HomeNavigationScreen({super.key, this.initialIndex = 0});
-  const HomeNavigationScreen.moments({super.key}) : initialIndex = _momentsIndex;
+  const HomeNavigationScreen({super.key, this.initialIndex = 0, this.auth});
+  const HomeNavigationScreen.moments({super.key, this.auth})
+    : initialIndex = _momentsIndex;
 
   @override
   State<HomeNavigationScreen> createState() => HomeNavigationScreenState();
@@ -28,112 +38,212 @@ class HomeNavigationScreen extends StatefulWidget {
 
 class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   late int _currentIndex;
+  late final _auth = widget.auth ?? FirebaseAuth.instance;
+  late final _avatarService = AvatarService();
+  OwnerLogin? get _currentOwner => ownerLoginFor(_auth.currentUser, _auth);
+  OwnerLogin? _owner;
+  bool _authResolved = false;
+  // This selects a destination. The backend verifies account ownership and role.
+  bool _adminEntry = false;
+  bool _openingAdmin = false;
+  bool _selectedTabInAddress = false;
+  bool _routeWasCurrent = false;
+  bool? _initialOnboarding;
+  Stream<bool>? _onboarding;
   String? _activeChatAvatarId; // Für Chat-Overlay
   final GlobalKey<ExploreScreenState> _exploreKey =
       GlobalKey<ExploreScreenState>();
 
-  // Screens als late-Instanzvariablen, damit sie EINMAL erstellt werden
-  late final Widget _exploreScreen;
-  late final Widget _avatarListScreen;
-  late final Widget _favoritesScreen;
-  late final Widget _momentsScreen;
+  final _visitedTabs = <int>{};
+  late final List<Widget> _screens;
 
   @override
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex;
 
-    // Screens einmalig initialisieren
-    _exploreScreen = ExploreScreen(key: _exploreKey);
-    _avatarListScreen = AvatarListScreen(
-      onOpenMoments: () => _selectTab(HomeNavigationScreen._momentsIndex),
-    );
-    _favoritesScreen = const FavoritesScreen();
-    _momentsScreen = const MomentsScreen();
+    _screens = [
+      ExploreScreen(key: _exploreKey),
+      AvatarListScreen(
+        onOpenMoments: () => _selectTab(HomeNavigationScreen._momentsIndex),
+        onSelectTab: _selectTab,
+      ),
+      const FavoritesScreen(),
+      const MomentsScreen(),
+    ];
 
-    // Prüfe Stripe-Success aus sessionStorage
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        
-        // Prüfe sessionStorage für Stripe-Success
-        final stripeData = web.getSessionStorage('stripe_media_success');
-        
-        if (stripeData != null && stripeData.isNotEmpty) {
-          debugPrint('✅✅✅ [HomeNav] Stripe-Success gefunden: $stripeData');
-          web.removeSessionStorage('stripe_media_success');
-          
-          try {
-            final data = json.decode(stripeData);
-            final avatarId = data['avatarId'] as String?;
-            final mediaName = data['mediaName'] as String?;
-            
-            if (avatarId != null && mediaName != null && mounted) {
-              openChat(avatarId);
-              
-              await Future.delayed(const Duration(milliseconds: 800));
-              
-              // Auto-Download: Polling bis Moment geschrieben ist (Webhook-Delay)
-              String? downloadUrl = await _resolveDownloadUrl(avatarId: avatarId, mediaName: mediaName);
-              if (downloadUrl != null && downloadUrl.isNotEmpty) {
-                try {
-                  final uri = Uri.parse(downloadUrl);
-                  if (await canLaunchUrl(uri)) {
-                    await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
-                  } else {
-                    await _triggerBrowserDownload(downloadUrl);
-                  }
-                } catch (_) {
-                  await _triggerBrowserDownload(downloadUrl);
-                }
-              }
+    final user = _auth.currentUser;
+    if (user != null) _onAccountChanged(user);
+    _authReturn = _auth.authStateChanges().listen(_onAccountChanged);
+  }
 
-              if (mounted) {
-                // Anzeigename des Avatars ermitteln
-                String displayName = 'Avatar';
-                try {
-                  final doc = await FirebaseFirestore.instance.collection('avatars').doc(avatarId).get();
-                  if (doc.exists) {
-                    final d = doc.data() ?? {};
-                    final nickname = (d['nickname'] as String?)?.trim();
-                    final firstName = (d['firstName'] as String?)?.trim();
-                    displayName = (nickname != null && nickname.isNotEmpty) ? nickname : (firstName ?? 'Avatar');
-                  }
-                } catch (_) {}
-                await showPurchaseSuccessDialog(
-                  context: context,
-                  data: PurchaseSuccessData(
-                    mediaName: mediaName,
-                    avatarName: displayName,
-                    source: 'home',
-                    variant: 'cash',
-                    downloadUrl: downloadUrl,
-                  ),
-                );
-              }
-            }
-          } catch (e) {
-            debugPrint('🔴 [HomeNav] JSON parse error: $e');
-          }
-        }
-        
-        // Alt: pending_open_chat_avatar_id
-        final pendingAvatarId = prefs.getString('pending_open_chat_avatar_id');
-        if (pendingAvatarId != null && pendingAvatarId.isNotEmpty && mounted) {
-          openChat(pendingAvatarId);
-          await prefs.remove('pending_open_chat_avatar_id');
-        }
-      } catch (e) {
-        debugPrint('❌ [HomeNav] Error: $e');
+  StreamSubscription<User?>? _authReturn;
+  final _receipts = <StreamSubscription<Map<String, dynamic>>>[];
+  Timer? _retry;
+  int _returnVersion = 0;
+
+  void _onAccountChanged(User? user) {
+    final owner = ownerLoginFor(user, _auth);
+    if (!mounted || owner != _currentOwner) return;
+    if (web.hasAvatarListStart &&
+        (owner == null || (_owner != null && owner != _owner))) {
+      _dismissAvatarListStart();
+    }
+    if (_authResolved && owner == _owner) return;
+    setState(() {
+      _authResolved = true;
+      _owner = owner;
+      _adminEntry = isPrincipalAdminEmail(user?.email);
+      _initialOnboarding = user == null || _adminEntry
+          ? null
+          : OwnerStartSession.forOwner(user.uid)?.profile?.onboarded;
+      _visitedTabs.clear();
+      _onboarding = user == null || _adminEntry
+          ? null
+          : _avatarService.watchAvatarOnboarding(user.uid);
+      _currentIndex = widget.initialIndex;
+      _activeChatAvatarId = null;
+    });
+    if (_adminEntry) return;
+    unawaited(_resumeCheckout(user));
+    if (owner != null && widget.initialIndex == 0 && !_selectedTabInAddress) {
+      unawaited(_resumeOpenGuide(owner));
+    }
+  }
+
+  Future<void> _resumeOpenGuide(OwnerLogin owner) async {
+    final draft = await AvatarGuideDraft.read(owner);
+    if (!mounted ||
+        _currentOwner != owner ||
+        draft?.open != true ||
+        _currentIndex != 0 ||
+        _selectedTabInAddress ||
+        _activeChatAvatarId != null ||
+        ModalRoute.isCurrentOf(context) != true) {
+      return;
+    }
+    _selectTab(1);
+  }
+
+  void _dismissAvatarListStart() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && ModalRoute.isCurrentOf(context) == true) {
+        web.finishAvatarListStart();
       }
     });
+  }
+
+  void _returnToLogin() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _currentOwner != null ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
+      web.finishHomeStart();
+      final navigator = Navigator.of(context);
+      var foundGate = false;
+      navigator.popUntil((route) {
+        foundGate = route.settings.name == '/';
+        return foundGate || route.isFirst;
+      });
+      if (!foundGate) navigator.pushReplacementNamed('/');
+    });
+  }
+
+  Future<void> _createFirstAvatar() async {
+    final owner = _owner;
+    if (owner == null || owner != _currentOwner) return;
+    final avatar = await Navigator.pushNamed(context, '/avatar-creation');
+    if (mounted && avatar != null && _currentOwner == owner) {
+      _selectTab(1);
+    }
+  }
+
+  Future<void> _resumeCheckout(User? user) async {
+    final version = ++_returnVersion;
+    _retry?.cancel();
+    for (final sub in _receipts) {
+      unawaited(sub.cancel());
+    }
+    _receipts.clear();
+    if (user == null) return;
+    bool current() =>
+        mounted &&
+        version == _returnVersion &&
+        _auth.currentUser?.uid == user.uid;
+    final sessions = await MediaCheckoutReturn.pending();
+    if (!current()) return;
+    for (final session in sessions) {
+      _receipts.add(
+        MediaPurchaseService()
+            .stripeReceipts(user.uid, session)
+            .listen(
+              (data) async {
+                if (!current()) return;
+                final avatar = data['avatarId'] as String?;
+                final url = data['downloadUrl'] as String?;
+                if (avatar == null || url == null || url.isEmpty) return;
+                final name = data['mediaName'] as String? ?? 'Media';
+                final profile = await PublicAvatarService.readable(
+                  avatar,
+                ).catchError((_) => null);
+                if (!current()) return;
+                if (!await MediaCheckoutReturn.confirm(session) || !current()) {
+                  return;
+                }
+                openChat(avatar);
+                try {
+                  await _triggerBrowserDownload(url, filename: name);
+                } finally {
+                  if (mounted && _auth.currentUser?.uid == user.uid) {
+                    await showPurchaseSuccessDialog(
+                      context: context,
+                      data: PurchaseSuccessData(
+                        mediaName: name,
+                        avatarName:
+                            profile?['nickname'] ??
+                            profile?['firstName'] ??
+                            'Avatar',
+                        source: 'home',
+                        variant: 'cash',
+                        transactionId: session,
+                        downloadUrl: url,
+                      ),
+                    );
+                  }
+                }
+              },
+              onError: (Object error) {
+                if (current()) {
+                  _retry?.cancel();
+                  _retry = Timer(
+                    const Duration(seconds: 30),
+                    () => _resumeCheckout(user),
+                  );
+                }
+              },
+            ),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    ++_returnVersion;
+    _authReturn?.cancel();
+    for (final sub in _receipts) {
+      unawaited(sub.cancel());
+    }
+    _retry?.cancel();
+    super.dispose();
   }
 
   Future<void> _toggleFavoriteInExplore(
     String? avatarId,
     bool isFavorite,
   ) async {
-    final userId = FirebaseAuth.instance.currentUser?.uid;
+    final userId = _auth.currentUser?.uid;
     if (userId == null) return;
 
     if (avatarId == null) {
@@ -195,39 +305,230 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     setState(() => _activeChatAvatarId = null);
   }
 
+  static const _tabPaths = ['/home', '/avatar-list', '/favorites', '/moments'];
+
   void _selectTab(int index) {
+    _selectedTabInAddress = true;
+    web.replaceHomeTabRoute(_tabPaths[index]);
     setState(() {
       _activeChatAvatarId = null;
       _currentIndex = index;
     });
   }
 
+  Future<void> _openAdmin() async {
+    if (_openingAdmin || !_adminEntry || _currentOwner != _owner) return;
+    final owner = _owner!;
+    _openingAdmin = true;
+    try {
+      // Firebase emits the signed-in user before registration has finished.
+      try {
+        await AuthService().pendingSignIn;
+      } on Exception {
+        /* Recheck the account below. */
+      }
+      if (!mounted ||
+          !_adminEntry ||
+          _currentOwner != owner ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
+      if (kIsWeb) {
+        web.replaceWithAdminPage();
+      } else {
+        await web.openNewTab(
+          Uri.https(
+            '${owner.project}.web.app',
+            '/kampagnen-admin.html',
+          ).toString(),
+        );
+      }
+    } finally {
+      _openingAdmin = false;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_adminEntry && _currentOwner == _owner) {
+      if (ModalRoute.isCurrentOf(context) == true) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted ||
+              !_adminEntry ||
+              ModalRoute.isCurrentOf(context) != true) {
+            return;
+          }
+          web.finishHomeStart();
+          web.finishAvatarListStart();
+          if (kIsWeb) unawaited(_openAdmin());
+        });
+      }
+      return Scaffold(
+        body: Center(
+          child: FilledButton.icon(
+            onPressed: _openAdmin,
+            icon: const Icon(Icons.admin_panel_settings),
+            label: Text(
+              context.watch<LocalizationService>().t('profile.manage'),
+            ),
+          ),
+        ),
+      );
+    }
+    return StreamBuilder<bool>(
+      key: ValueKey(_owner),
+      stream: _onboarding,
+      initialData: _initialOnboarding,
+      builder: _buildHome,
+    );
+  }
+
+  Widget _buildHome(BuildContext context, AsyncSnapshot<bool> onboarding) {
+    final owner = _owner;
+    final authenticated = owner != null && _currentOwner == owner;
+    final showTabs = authenticated && onboarding.data == true;
+    final currentRoute = ModalRoute.isCurrentOf(context) == true;
+    if (currentRoute && !_routeWasCurrent && _selectedTabInAddress) {
+      // Navigator restores the enclosing route's name when a detail page pops.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            _selectedTabInAddress &&
+            ModalRoute.isCurrentOf(context) == true) {
+          web.replaceHomeTabRoute(_tabPaths[_currentIndex]);
+        }
+      });
+    }
+    _routeWasCurrent = currentRoute;
+    if (_authResolved &&
+        owner == null &&
+        currentRoute &&
+        ModalRoute.of(context)?.settings.name != '/') {
+      _returnToLogin();
+    }
+    // The requested list and its live readers keep the same widget state
+    // through onboarding confirmation. Hidden routes never start their tabs.
+    final preparingTab =
+        currentRoute &&
+        _currentIndex <= 1 &&
+        authenticated &&
+        !onboarding.hasData &&
+        onboarding.connectionState == ConnectionState.waiting;
+    if (web.hasAvatarListStart &&
+        (showTabs && _currentIndex != 1 ||
+            authenticated && onboarding.hasError)) {
+      _dismissAvatarListStart();
+    }
+    // Bei einem Direktlink kann die Home-Route darunter bereits existieren.
+    if ((showTabs && currentRoute) || preparingTab) {
+      _visitedTabs.add(_currentIndex);
+    }
+    if (showTabs && currentRoute && _currentIndex <= 1) {
+      // Let the current tab paint before preparing its neighbour's live data.
+      final next = 1 - _currentIndex;
+      if (!_visitedTabs.contains(next)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              owner == _currentOwner &&
+              ModalRoute.isCurrentOf(context) == true &&
+              !_visitedTabs.contains(next)) {
+            setState(() => _visitedTabs.add(next));
+          }
+        });
+      }
+    }
+    if (web.hasHomeStart &&
+        currentRoute &&
+        (showTabs && _currentIndex != 0 ||
+            authenticated && onboarding.hasError)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.isCurrentOf(context) == true) {
+          web.finishHomeStart();
+        }
+      });
+    }
     return Scaffold(
+      backgroundColor: Colors.black,
       body: Stack(
         children: [
           // Haupt-Content: IndexedStack verhindert Neuaufbau beim Tab-Wechsel
-          IndexedStack(
-            index: _currentIndex,
-            children: [
-              _exploreScreen,
-              _avatarListScreen,
-              _favoritesScreen,
-              _momentsScreen,
-            ],
-          ),
+          if (showTabs || preparingTab)
+            Visibility(
+              visible: showTabs,
+              maintainState: true,
+              child: IndexedStack(
+                index: _currentIndex,
+                children: [
+                  for (var i = 0; i < _screens.length; i++)
+                    if (_visitedTabs.contains(i))
+                      TickerMode(
+                        enabled: showTabs && i == _currentIndex,
+                        child: _screens[i],
+                      )
+                    else
+                      const SizedBox.shrink(),
+                ],
+              ),
+            ),
+          if (authenticated && onboarding.hasError)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      context.watch<LocalizationService>().t(
+                        'avatars.errorLoad',
+                        params: {'msg': onboarding.error.toString()},
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    IconButton(
+                      tooltip: context.watch<LocalizationService>().t(
+                        'avatars.refreshTooltip',
+                      ),
+                      icon: const Icon(Icons.refresh),
+                      onPressed: () => setState(() {
+                        _onboarding = _avatarService.watchAvatarOnboarding(
+                          owner.uid,
+                        );
+                      }),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (authenticated && onboarding.data == false)
+            FirstAvatarIntro(
+              onCreate: _createFirstAvatar,
+              onReady: web.hasHomeStart || web.hasAvatarListStart
+                  ? () {
+                      web.finishHomeStart();
+                      web.finishAvatarListStart();
+                    }
+                  : null,
+            )
+          else if (preparingTab && _currentIndex == 0)
+            const HomeDirectoryIntro()
+          else if (!showTabs)
+            const Center(
+              child: CircularProgressIndicator(color: AppColors.lightBlue),
+            ),
 
           // Chat-Overlay (wenn aktiv)
-          if (_activeChatAvatarId != null)
-            AvatarChatScreen(
+          if (authenticated && _activeChatAvatarId != null)
+            buildAvatarChatOverlay(
+              context,
               avatarId: _activeChatAvatarId!,
               onClose: closeChat,
             ),
         ],
       ),
-      bottomNavigationBar: (_activeChatAvatarId != null)
-          ? null // Chat aktiv → keine Bottom-Navigation (WhatsApp-Style)
+      bottomNavigationBar:
+          (!showTabs ||
+              _activeChatAvatarId != null ||
+              (_currentIndex == 1 && web.usesHtmlAvatarList))
+          ? null
           : SafeArea(
               top: false,
               child: Container(
@@ -248,28 +549,36 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                     _buildNavItem(
                       iconFilled: Icons.home,
                       iconOutlined: Icons.home_outlined,
-                      label: 'Home',
+                      label: context.watch<LocalizationService>().t(
+                        'navigation.home',
+                      ),
                       index: 0,
                     ),
                     // Meine Avatare
                     _buildNavItem(
                       iconFilled: Icons.people,
                       iconOutlined: Icons.people_outline,
-                      label: 'Meine Avatare',
+                      label: context.watch<LocalizationService>().t(
+                        'avatars.title',
+                      ),
                       index: 1,
                     ),
                     // Favoriten
                     _buildNavItem(
                       iconFilled: Icons.favorite,
                       iconOutlined: Icons.favorite_border,
-                      label: 'Favoriten',
+                      label: context.watch<LocalizationService>().t(
+                        'navigation.favorites',
+                      ),
                       index: 2,
                     ),
                     // Momente (NEU)
                     _buildNavItem(
                       iconFilled: Icons.bookmarks,
                       iconOutlined: Icons.bookmarks_outlined,
-                      label: 'Momente',
+                      label: context.watch<LocalizationService>().t(
+                        'navigation.moments',
+                      ),
                       index: HomeNavigationScreen._momentsIndex,
                     ),
                   ],
@@ -338,30 +647,14 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     );
   }
 
-  Future<String?> _resolveDownloadUrl({required String avatarId, required String mediaName, int tries = 6, Duration delay = const Duration(milliseconds: 600)}) async {
-    for (int i = 0; i < tries; i++) {
-      try {
-        final moments = await MomentsService().listMoments(avatarId: avatarId);
-        if (moments.isNotEmpty) {
-          final byName = moments.firstWhere(
-            (m) => (m.originalFileName ?? '').trim() == mediaName.trim(),
-            orElse: () => moments.first,
-          );
-          final url = byName.storedUrl.isNotEmpty ? byName.storedUrl : byName.originalUrl;
-          if (url.isNotEmpty) return url;
-        }
-      } catch (_) {}
-      await Future.delayed(delay);
-    }
-    return null;
-  }
-
   Future<void> _triggerBrowserDownload(String url, {String? filename}) async {
     // Erzwinge Download-Header für Firebase-URLs
     try {
       if (url.contains('firebasestorage.googleapis.com')) {
         final hasQuery = url.contains('?');
-        final encoded = Uri.encodeComponent('attachment; filename="${filename ?? 'download'}"');
+        final encoded = Uri.encodeComponent(
+          'attachment; filename="${filename ?? 'download'}"',
+        );
         final param = 'response-content-disposition=$encoded';
         if (!url.contains('response-content-disposition=')) {
           url = url + (hasQuery ? '&' : '?') + param;
@@ -370,38 +663,6 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     } catch (_) {}
     // Übergib Download an Web-Helper (Web) bzw. Launcher (Mobile)
     await web.downloadUrlCompat(url, filename: filename);
-  }
-
-  void _showMediaSuccessDialog(String mediaName, String avatarName, String mediaUrl) {
-    showDialog(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: AppColors.darkSurface,
-        title: const Text('Kauf bestätigt', style: TextStyle(color: Colors.white)),
-        content: Text(
-          '"$mediaName" von "$avatarName" wurde zu deinen Momenten hinzugefügt. Der Download wurde gestartet.',
-          style: const TextStyle(color: Colors.white70),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Später', style: TextStyle(color: Colors.white70)),
-          ),
-          TextButton(
-            onPressed: () async {
-              if (mediaUrl.isNotEmpty) {
-                try {
-                  final uri = Uri.parse(mediaUrl);
-                  await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
-                } catch (_) {}
-              }
-              if (Navigator.canPop(context)) Navigator.pop(context);
-            },
-            child: const Text('Nochmal herunterladen', style: TextStyle(color: AppColors.lightBlue)),
-          ),
-        ],
-      ),
-    );
   }
 
   // ignore: unused_element

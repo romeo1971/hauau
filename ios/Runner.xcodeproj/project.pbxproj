@@ -14,7 +14,7 @@
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
-		A4E8D7C62EC5B6E0004AC7FB /* GoogleService-Info.plist in Resources */ = {isa = PBXBuildFile; fileRef = A4E8D7C52EC5B6E0004AC7FB /* GoogleService-Info.plist */; };
+
 		B56B7220B3BBE05197B6B479 /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4B1E10D2166ABD7BAF27AFE4 /* Pods_RunnerTests.framework */; };
 		BBE950598D139CB68B2AC07D /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = ACC17AB466F904FDE1B7A507 /* Pods_Runner.framework */; };
 /* End PBXBuildFile section */
@@ -202,6 +202,7 @@
 				3B06AD1E1E4923F5004D2608 /* Thin Binary */,
 				5D6A39754A168082582A5EAF /* [CP] Embed Pods Frameworks */,
 				93045754D990D11831A29DDF /* [CP] Copy Pods Resources */,
+				9112E3EA04B34D36980D7210 /* Select Firebase registration */,
 			);
 			buildRules = (
 			);
@@ -265,7 +266,7 @@
 			files = (
 				97C146FC1CF9000F007C117D /* Main.storyboard in Resources */,
 				97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */,
-				A4E8D7C62EC5B6E0004AC7FB /* GoogleService-Info.plist in Resources */,
+
 				3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */,
 				97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */,
 			);
@@ -274,6 +275,18 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		9112E3EA04B34D36980D7210 /* Select Firebase registration */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)", "$(SRCROOT)/../scripts/apple_firebase_config.py");
+			name = "Select Firebase registration";
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/GoogleService-Info.plist");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n/usr/bin/python3 \"$SRCROOT/../scripts/apple_firebase_config.py\" ios\n";
+		};
 		3B06AD1E1E4923F5004D2608 /* Thin Binary */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;

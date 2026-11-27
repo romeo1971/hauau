@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -6,53 +8,179 @@ import 'package:url_launcher/url_launcher.dart';
 import '../theme/app_theme.dart';
 import '../models/transaction_model.dart' as app;
 import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
+import '../widgets/purchase_receipt_button.dart';
 
 /// Transaktions-Screen mit eRechnung Download
-class TransactionsScreen extends StatefulWidget {
+class TransactionsScreen extends StatelessWidget {
   const TransactionsScreen({super.key});
-
   @override
-  State<TransactionsScreen> createState() => _TransactionsScreenState();
+  Widget build(BuildContext context) => StreamBuilder<User?>(
+    stream: FirebaseAuth.instance.authStateChanges(),
+    initialData: FirebaseAuth.instance.currentUser,
+    builder: (_, snapshot) {
+      final uid = snapshot.data?.uid;
+      if (uid == null || FirebaseAuth.instance.currentUser?.uid != uid) {
+        return const Scaffold(body: Center(child: Text('Nicht angemeldet')));
+      }
+      return _TransactionHistory(key: ValueKey(uid), uid: uid);
+    },
+  );
 }
 
-class _TransactionsScreenState extends State<TransactionsScreen> {
+class _TransactionHistory extends StatefulWidget {
+  const _TransactionHistory({super.key, required this.uid});
+  final String uid;
+  @override
+  State<_TransactionHistory> createState() => _TransactionsScreenState();
+}
+
+class _TransactionsScreenState extends State<_TransactionHistory> {
+  static const _pageSize = 10;
   final _dateFormat = DateFormat('dd.MM.yyyy HH:mm');
-  String _filter = 'all'; // all, credits, media
-  // Pagination
-  final int _pageSize = 10;
-  int _page = 0; // 0-based
+  String _filter = 'all';
+  final _pages = <QueryDocumentSnapshot<Map<String, dynamic>>?>[null];
+  List<app.Transaction> _transactions = [];
+  QueryDocumentSnapshot<Map<String, dynamic>>? _next;
+  StreamSubscription<Object>? _subscription;
+  bool _busy = true, _failed = false;
+  int _generation = 0;
+  bool get _current =>
+      mounted && FirebaseAuth.instance.currentUser?.uid == widget.uid;
+
+  @override
+  void initState() {
+    super.initState();
+    _subscribe();
+  }
+
+  void _subscribe() {
+    final generation = ++_generation;
+    _subscription?.cancel();
+    var query = FirebaseFirestore.instance
+        .collection('users')
+        .doc(widget.uid)
+        .collection('transactions')
+        .orderBy('createdAt', descending: true);
+    if (_filter == 'media') {
+      query = query.where(
+        'type',
+        whereIn: ['media_purchase', 'credit_spent', 'media_purchase_duplicate'],
+      );
+    }
+    final after = _pages.last;
+    if (after != null) query = query.startAfterDocument(after);
+    // The extra row proves another page exists, even when service or historic
+    // rows are filtered out. A head insertion cannot reset an older page.
+    final filter = _filter;
+    _subscription = query
+        .limit(_pageSize + 1)
+        .snapshots()
+        .map((snapshot) {
+          final window = snapshot.docs.take(_pageSize);
+          final rows = <app.Transaction>[];
+          for (final doc in window) {
+            final data = doc.data();
+            if (data['type'] == 'service_spent' ||
+                data['type'] == 'service_refund') {
+              continue;
+            }
+            final row = app.Transaction.fromMap(doc.id, {
+              ...data,
+              'userId': widget.uid,
+            });
+            if (filter != 'credits' ||
+                row.type == app.TransactionType.creditGift ||
+                row.type == app.TransactionType.walletAdjustment ||
+                row.type == app.TransactionType.sellerWithdrawal ||
+                row.type == app.TransactionType.creditPurchase ||
+                row.type == app.TransactionType.creditEarned) {
+              rows.add(row);
+            }
+          }
+          return (
+            rows: rows,
+            next: snapshot.size > _pageSize ? window.last : null,
+          );
+        })
+        .listen(
+          (page) {
+            if (!_current || generation != _generation) return;
+            setState(() {
+              _transactions = page.rows;
+              _next = page.next;
+              _busy = _failed = false;
+            });
+          },
+          onError: (Object error) {
+            if (_current && generation == _generation) {
+              setState(() {
+                _failed = true;
+                _busy = false;
+              });
+            }
+          },
+        );
+  }
+
+  void _navigate({String? filter, bool previous = false}) {
+    if (filter != null) {
+      _filter = filter;
+      _pages.removeRange(1, _pages.length);
+    } else if (previous) {
+      if (_pages.length == 1) return;
+      _pages.removeLast();
+    } else {
+      if (_next == null) return;
+      _pages.add(_next);
+    }
+    setState(() {
+      _busy = true;
+      _failed = false;
+      _next = null;
+    });
+    _subscribe();
+  }
+
+  @override
+  void dispose() {
+    _subscription?.cancel();
+    super.dispose();
+  }
+
   // OTS-Status je Transaktion (stamped/pending/…)
   final Map<String, String> _anchorStatus = {};
   final Set<String> _anchorStamped = {};
   final Set<String> _anchorFetchInFlight = {};
-  final Set<String> _autoUpgradeAttempted = {}; // verhindert wiederholte Upgrades & UI-Flackern
-  FirebaseFunctions get _fns => FirebaseFunctions.instanceFor(region: 'us-central1');
-  void Function(VoidCallback fn)? _dialogSetState; // Rebuild-Funktion für Details-Dialog
+  final Set<String> _autoUpgradeAttempted =
+      {}; // verhindert wiederholte Upgrades & UI-Flackern
+  FirebaseFunctions get _fns =>
+      FirebaseFunctions.instanceFor(region: 'us-central1');
+  void Function(VoidCallback fn)?
+  _dialogSetState; // Rebuild-Funktion für Details-Dialog
 
-  Widget _gmbcSpinner({double size = 20, double strokeWidth = 2}) {
-    return SizedBox(
-      width: size,
-      height: size,
-      child: ShaderMask(
-        blendMode: BlendMode.srcIn,
-        shaderCallback: (bounds) => const LinearGradient(
-          colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
-          stops: [0.0, 0.5, 1.0],
-        ).createShader(Rect.fromLTWH(0, 0, bounds.width, bounds.height)),
-        child: CircularProgressIndicator(
-          strokeWidth: strokeWidth,
-          valueColor: const AlwaysStoppedAnimation<Color>(Colors.white),
-        ),
-      ),
-    );
+  String _transactionTitle(app.Transaction transaction) {
+    final key = transaction.titleKey;
+    return key == null
+        ? transaction.typeDescription
+        : context.watch<LocalizationService>().t(key);
   }
 
   IconData _iconForTxType(app.TransactionType type) {
     switch (type) {
       case app.TransactionType.creditPurchase:
         return Icons.credit_card;
+      case app.TransactionType.creditGift:
+        return Icons.card_giftcard;
+      case app.TransactionType.walletAdjustment:
+        return Icons.receipt_long;
+      case app.TransactionType.sellerWithdrawal:
+        return Icons.account_balance;
       case app.TransactionType.creditSpent:
+      case app.TransactionType.creditEarned:
         return Icons.diamond;
+      case app.TransactionType.duplicateMediaPayment:
       case app.TransactionType.mediaPurchase:
         return Icons.shopping_bag;
     }
@@ -82,7 +210,7 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
           // Filter-Buttons
           PopupMenuButton<String>(
             icon: const Icon(Icons.filter_list, color: Colors.white),
-            onSelected: (value) => setState(() => _filter = value),
+            onSelected: (value) => _navigate(filter: value),
             itemBuilder: (context) => [
               const PopupMenuItem(value: 'all', child: Text('Alle')),
               const PopupMenuItem(value: 'credits', child: Text('Nur Credits')),
@@ -91,88 +219,93 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
           ),
         ],
       ),
-      body: StreamBuilder<QuerySnapshot>(
-        stream: FirebaseFirestore.instance
-            .collection('users')
-            .doc(userId)
-            .collection('transactions')
-            .orderBy('createdAt', descending: true)
-            .snapshots(),
-        builder: (context, snapshot) {
-          if (snapshot.hasError) {
-            return Center(child: Text('Fehler: ${snapshot.error}'));
-          }
-
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          final transactions = snapshot.data!.docs
-              .map((doc) => app.Transaction.fromFirestore(doc))
-              .where((t) {
-                if (_filter == 'credits') {
-                  return t.type == app.TransactionType.creditPurchase;
-                } else if (_filter == 'media') {
-                  return t.type == app.TransactionType.creditSpent ||
-                      t.type == app.TransactionType.mediaPurchase;
-                }
-                return true;
-              })
-              .toList();
-
-          if (transactions.isEmpty) {
+      body: Builder(
+        builder: (context) {
+          if (_failed) {
             return Center(
               child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    Icons.receipt_long,
-                    size: 64,
-                    color: Colors.white.withValues(alpha: 0.3),
+                  const Text(
+                    'Transaktionen konnten nicht geladen werden.',
+                    style: TextStyle(color: Colors.white70),
                   ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Noch keine Transaktionen',
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.6),
-                      fontSize: 16,
-                    ),
+                  TextButton(
+                    onPressed: () {
+                      setState(() {
+                        _failed = false;
+                        _busy = true;
+                      });
+                      _subscribe();
+                    },
+                    child: const Text('Erneut laden'),
                   ),
                 ],
               ),
             );
           }
-
-          final start = (_page * _pageSize).clamp(0, transactions.length);
-          final end = (start + _pageSize).clamp(0, transactions.length);
-          final pageItems = transactions.sublist(start, end);
+          if (_busy) return const Center(child: CircularProgressIndicator());
+          final pageItems = _transactions;
 
           return Column(
             children: [
               Expanded(
-                child: ListView.builder(
-                  padding: const EdgeInsets.all(16),
-                  itemCount: pageItems.length,
-                  itemBuilder: (context, index) {
-                    final tx = pageItems[index];
-                    return _buildTransactionCard(tx);
-                  },
-                ),
+                child: pageItems.isEmpty
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.receipt_long,
+                              size: 64,
+                              color: Colors.white.withValues(alpha: 0.3),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              _next != null
+                                  ? context.watch<LocalizationService>().t(
+                                      'moments.noMatchesYet',
+                                    )
+                                  : 'Keine Transaktionen auf dieser Seite',
+                              style: const TextStyle(color: Colors.white70),
+                            ),
+                          ],
+                        ),
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.all(16),
+                        itemCount: pageItems.length,
+                        itemBuilder: (context, index) {
+                          final tx = pageItems[index];
+                          return _buildTransactionCard(tx);
+                        },
+                      ),
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                 child: Row(
                   children: [
                     TextButton(
-                      onPressed: _page > 0 ? () => setState(() => _page--) : null,
+                      onPressed: _pages.length > 1
+                          ? () => _navigate(previous: true)
+                          : null,
                       child: const Text('Zurück'),
                     ),
                     const SizedBox(width: 8),
-                    Text('${start + 1}–$end/${transactions.length}', style: const TextStyle(color: Colors.white70)),
+                    Text(
+                      'Seite ${_pages.length}',
+                      style: const TextStyle(color: Colors.white70),
+                    ),
                     const SizedBox(width: 8),
                     TextButton(
-                      onPressed: end < transactions.length ? () => setState(() => _page++) : null,
-                      child: const Text('Weiter'),
+                      onPressed: _next == null ? null : () => _navigate(),
+                      child: Text(
+                        pageItems.isEmpty && _next != null
+                            ? context.watch<LocalizationService>().t(
+                                'moments.continueSearch',
+                              )
+                            : 'Weiter',
+                      ),
                     ),
                   ],
                 ),
@@ -221,7 +354,11 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
                         ),
                         borderRadius: BorderRadius.circular(8),
                       ),
-                      child: Icon(_iconForTxType(transaction.type), color: Colors.white, size: 24),
+                      child: Icon(
+                        _iconForTxType(transaction.type),
+                        color: Colors.white,
+                        size: 24,
+                      ),
                     ),
                     const SizedBox(width: 16),
 
@@ -231,7 +368,7 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            transaction.typeDescription,
+                            _transactionTitle(transaction),
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 16,
@@ -263,25 +400,34 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
                               fontWeight: FontWeight.bold,
                             ),
                           ),
-                        if (transaction.credits != null) ...[
+                        if (transaction.creditDelta != null) ...[
                           const SizedBox(height: 4),
                           Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               ShaderMask(
-                                shaderCallback: (bounds) => const LinearGradient(
-                                  colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
-                                ).createShader(bounds),
-                                child: const Icon(Icons.diamond, color: Colors.white, size: 16),
+                                shaderCallback: (bounds) =>
+                                    const LinearGradient(
+                                      colors: [
+                                        Color(0xFFE91E63),
+                                        AppColors.lightBlue,
+                                        Color(0xFF00E5FF),
+                                      ],
+                                    ).createShader(bounds),
+                                child: const Icon(
+                                  Icons.diamond,
+                                  color: Colors.white,
+                                  size: 16,
+                                ),
                               ),
                               const SizedBox(width: 4),
-                          Text(
-                                '${transaction.credits}',
-                            style: TextStyle(
-                              color: Colors.white.withValues(alpha: 0.8),
-                              fontSize: 14,
-                            ),
-                          ),
+                              Text(
+                                '${transaction.creditDelta}',
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: 0.8),
+                                  fontSize: 14,
+                                ),
+                              ),
                             ],
                           ),
                         ],
@@ -291,13 +437,17 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
                 ),
 
                 // Rechnung verfügbar?
-                if (transaction.invoiceNumber != null) ...[
+                if (transaction.hasPurchaseInvoice) ...[
                   const SizedBox(height: 12),
                   Divider(color: Colors.white.withValues(alpha: 0.1)),
                   const SizedBox(height: 12),
                   Row(
                     children: [
-                      const Icon(Icons.description, size: 16, color: Colors.white70),
+                      const Icon(
+                        Icons.description,
+                        size: 16,
+                        color: Colors.white70,
+                      ),
                       const SizedBox(width: 8),
                       GestureDetector(
                         onTap: () => _showTransactionDetails(transaction),
@@ -311,20 +461,9 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
                         ),
                       ),
                       const Spacer(),
-                      // Rechts: PDF-Download (Icon + "PDF")
-                      TextButton(
-                        onPressed: () => _downloadInvoice(transaction),
-                        style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(Icons.download, size: 16, color: AppColors.lightBlue),
-                            const SizedBox(width: 6),
-                            _gradientLinkText('PDF'),
-                          ],
-                        ),
+                      PurchaseReceiptButton(
+                        buyerId: widget.uid,
+                        transactionId: transaction.id,
                       ),
                     ],
                   ),
@@ -357,8 +496,17 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
         label = 'Fehlgeschlagen';
         break;
       case 'refunded':
+      case 'duplicate_refunded':
         color = Colors.blue;
         label = 'Rückerstattet';
+        break;
+      case 'duplicate_refund_pending':
+        color = Colors.orange;
+        label = 'Rückerstattung ausstehend';
+        break;
+      case 'duplicate_review':
+        color = Colors.orange;
+        label = 'In Prüfung';
         break;
       default:
         color = Colors.green;
@@ -387,92 +535,176 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
   Future<void> _showTransactionDetails(app.Transaction transaction) async {
     // Öffne Details SOFORT, Status wird im Hintergrund aktualisiert
     // Background fetch nur, wenn nicht bereits in Flight
-    if (!_anchorFetchInFlight.contains(transaction.id)) {
+    if (transaction.hasPurchaseInvoice &&
+        !_anchorFetchInFlight.contains(transaction.id)) {
       _anchorFetchInFlight.add(transaction.id);
-      _fns.httpsCallable('getInvoiceAnchorStatus')
-        .call({ 'transactionId': transaction.id })
-        .then((res) async {
-          final data = Map<String, dynamic>.from(res.data as Map);
-          final status = (data['status'] as String?) ?? 'unknown';
-          if (mounted) {
-            setState(() {
-              _anchorStatus[transaction.id] = status;
-              if (status == 'stamped') _anchorStamped.add(transaction.id);
-            });
-          }
-          // spiegeln
-          try {
-            final uid = FirebaseAuth.instance.currentUser?.uid;
-            if (uid != null) {
-              await FirebaseFirestore.instance
-                  .collection('users').doc(uid)
-                  .collection('transactions').doc(transaction.id)
-                  .set({ 'anchorStatus': status }, SetOptions(merge: true));
+      _fns
+          .httpsCallable('getInvoiceAnchorStatus')
+          .call({'transactionId': transaction.id})
+          .then((res) async {
+            if (!_current) return;
+            final data = Map<String, dynamic>.from(res.data as Map);
+            final status = (data['status'] as String?) ?? 'unknown';
+            if (mounted) {
+              setState(() {
+                _anchorStatus[transaction.id] = status;
+                if (status == 'stamped') _anchorStamped.add(transaction.id);
+              });
             }
-          } catch (_) {}
-        })
-        .whenComplete(() { _anchorFetchInFlight.remove(transaction.id); });
+            // spiegeln
+            try {
+              final uid = FirebaseAuth.instance.currentUser?.uid;
+              if (uid == transaction.userId && _current) {
+                await FirebaseFirestore.instance
+                    .collection('users')
+                    .doc(uid)
+                    .collection('transactions')
+                    .doc(transaction.id)
+                    .set({'anchorStatus': status}, SetOptions(merge: true));
+              }
+            } catch (_) {}
+          })
+          .catchError((_) {})
+          .whenComplete(() {
+            _anchorFetchInFlight.remove(transaction.id);
+          });
     }
 
-    showDialog(
+    await showDialog(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setStateDialog) {
-          _dialogSetState = setStateDialog;
-          return AlertDialog(
-            backgroundColor: const Color(0xFF1A1A1A),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            title: Row(
-              children: [
-                Text(transaction.typeIcon, style: const TextStyle(fontSize: 28)),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    transaction.typeDescription,
-                    style: const TextStyle(color: Colors.white, fontSize: 18),
-                  ),
+      builder: (context) => StreamBuilder<User?>(
+        stream: FirebaseAuth.instance.authStateChanges(),
+        initialData: FirebaseAuth.instance.currentUser,
+        builder: (_, auth) {
+          if (!_current || auth.data?.uid != transaction.userId) {
+            return AlertDialog(
+              content: const Text('Konto gewechselt'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Schließen'),
                 ),
               ],
-            ),
-            content: SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildDetailRow('Datum', _dateFormat.format(transaction.createdAt)),
-                  if (transaction.amount != null)
-                    _buildDetailRow('Betrag', transaction.formattedAmount),
-                  if (transaction.credits != null)
-                    _buildCreditsRow(transaction.credits!),
-                  if (transaction.currency != null)
-                    _buildDetailRow('Währung', transaction.currency!.toUpperCase()),
-                  if (transaction.invoiceNumber != null)
-                    _buildDetailRow('Rechnungsnr.', transaction.invoiceNumber!),
-                  if (transaction.stripeSessionId != null)
-                    _buildDetailRow('Stripe ID', transaction.stripeSessionId!, mono: true),
-                  _buildDetailRow('Status', transaction.status),
-                  if (transaction.mediaName != null) ...[
-                    const SizedBox(height: 16),
-                    const Divider(color: Colors.white24),
-                    const SizedBox(height: 16),
-                    _buildDetailRow('Medium', transaction.mediaName!),
-                    if (transaction.mediaType != null)
-                      _buildDetailRow('Typ', _getMediaTypeLabel(transaction.mediaType!)),
+            );
+          }
+          return StatefulBuilder(
+            builder: (context, setStateDialog) {
+              _dialogSetState = setStateDialog;
+              return AlertDialog(
+                backgroundColor: const Color(0xFF1A1A1A),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                title: Row(
+                  children: [
+                    Text(
+                      transaction.typeIcon,
+                      style: const TextStyle(fontSize: 28),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        _transactionTitle(transaction),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                        ),
+                      ),
+                    ),
                   ],
+                ),
+                content: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildDetailRow(
+                        'Datum',
+                        _dateFormat.format(transaction.createdAt),
+                      ),
+                      if (transaction.amount != null)
+                        _buildDetailRow('Betrag', transaction.formattedAmount),
+                      if (transaction.reason?.isNotEmpty == true &&
+                          transaction.action != 'sale_reversal' &&
+                          transaction.action != 'sale_reinstated')
+                        Text(transaction.reason!),
+                      if (transaction.type ==
+                          app.TransactionType.sellerWithdrawal) ...[
+                        if (transaction.feeCents != null)
+                          _buildDetailRow(
+                            context.watch<LocalizationService>().t(
+                              'wallet.fee',
+                            ),
+                            _euro(transaction.feeCents!),
+                          ),
+                        if (transaction.netCents != null)
+                          _buildDetailRow(
+                            context.watch<LocalizationService>().t(
+                              'wallet.net',
+                            ),
+                            _euro(transaction.netCents!),
+                          ),
+                      ],
+                      if (transaction.creditDelta != null)
+                        _buildCreditsRow(transaction.creditDelta!),
+                      if (transaction.sellerAdjustmentCents != null)
+                        _buildDetailRow(
+                          _transactionTitle(transaction),
+                          _euro(transaction.sellerAdjustmentCents!),
+                        ),
+                      if (transaction.currency != null)
+                        _buildDetailRow(
+                          'Währung',
+                          transaction.currency!.toUpperCase(),
+                        ),
+                      if (transaction.hasPurchaseInvoice)
+                        _buildDetailRow(
+                          'Rechnungsnr.',
+                          transaction.invoiceNumber!,
+                        ),
+                      if (transaction.stripeSessionId != null)
+                        _buildDetailRow(
+                          'Stripe ID',
+                          transaction.stripeSessionId!,
+                          mono: true,
+                        ),
+                      _buildDetailRow('Status', transaction.status),
+                      if (transaction.mediaName != null) ...[
+                        const SizedBox(height: 16),
+                        const Divider(color: Colors.white24),
+                        const SizedBox(height: 16),
+                        _buildDetailRow('Medium', transaction.mediaName!),
+                        if (transaction.mediaType != null)
+                          _buildDetailRow(
+                            'Typ',
+                            _getMediaTypeLabel(transaction.mediaType!),
+                          ),
+                      ],
+                    ],
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () {
+                      _dialogSetState = null;
+                      Navigator.pop(context);
+                    },
+                    child: const Text('Schließen'),
+                  ),
                 ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () { _dialogSetState = null; Navigator.pop(context); },
-                child: const Text('Schließen'),
-              ),
-            ],
+              );
+            },
           );
         },
       ),
     );
+    _dialogSetState = null;
   }
+
+  String _euro(int cents) => NumberFormat.simpleCurrency(
+    locale: context.read<LocalizationService>().activeCode,
+    name: 'EUR',
+  ).format(cents / 100);
 
   Widget _buildDetailRow(String label, String value, {bool mono = false}) {
     return Padding(
@@ -527,9 +759,17 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
               children: [
                 ShaderMask(
                   shaderCallback: (bounds) => const LinearGradient(
-                    colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
+                    colors: [
+                      Color(0xFFE91E63),
+                      AppColors.lightBlue,
+                      Color(0xFF00E5FF),
+                    ],
                   ).createShader(bounds),
-                  child: const Icon(Icons.diamond, color: Colors.white, size: 18),
+                  child: const Icon(
+                    Icons.diamond,
+                    color: Colors.white,
+                    size: 18,
+                  ),
                 ),
                 const SizedBox(width: 6),
                 Text(
@@ -561,21 +801,6 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
     }
   }
 
-  // GMBC-Gradient-Text für Links
-  Widget _gradientLinkText(String text) {
-    return ShaderMask(
-      blendMode: BlendMode.srcIn,
-      shaderCallback: (bounds) => const LinearGradient(
-        colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
-        stops: [0.0, 0.5, 1.0],
-      ).createShader(Rect.fromLTWH(0, 0, bounds.width, bounds.height)),
-      child: Text(
-        text,
-        style: const TextStyle(fontWeight: FontWeight.w700),
-      ),
-    );
-  }
-
   // Status-Auflösung: nimmt lokalen Override vor, sonst den aus Firestore-Objekt
   String? _resolveAnchorStatus(app.Transaction tx) {
     return _anchorStatus[tx.id] ?? tx.anchorStatus;
@@ -591,28 +816,34 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
   // Triggert bei Anzeige automatisch ein Einzel‑Upgrade für pending
   void _maybeAutoUpgrade(app.Transaction tx) {
     if (_resolveAnchorStatus(tx) != 'pending') return;
-    if (_autoUpgradeAttempted.contains(tx.id)) return; // pro Session nur ein Versuch
+    if (_autoUpgradeAttempted.contains(tx.id)) {
+      return; // pro Session nur ein Versuch
+    }
     if (_anchorFetchInFlight.contains(tx.id)) return;
     _anchorFetchInFlight.add(tx.id);
     _autoUpgradeAttempted.add(tx.id);
     try {
       final upgrade = _fns.httpsCallable('upgradeInvoiceForTransaction');
-      upgrade.call({ 'transactionId': tx.id }).whenComplete(() {
+      upgrade.call({'transactionId': tx.id}).whenComplete(() {
         _anchorFetchInFlight.remove(tx.id);
         // Status frisch abfragen
-        _fns.httpsCallable('getInvoiceAnchorStatus')
-            .call({ 'transactionId': tx.id })
+        _fns
+            .httpsCallable('getInvoiceAnchorStatus')
+            .call({'transactionId': tx.id})
             .then((res) {
-          final data = Map<String, dynamic>.from(res.data as Map);
-          final s = (data['status'] as String?) ?? 'unknown';
-          final prev = _anchorStatus[tx.id];
-          if (prev != s && mounted) {
-            setState(() {
-              _anchorStatus[tx.id] = s;
-              if (s == 'stamped') _anchorStamped.add(tx.id);
+              final data = Map<String, dynamic>.from(res.data as Map);
+              final s = (data['status'] as String?) ?? 'unknown';
+              final prev = _anchorStatus[tx.id];
+              if (prev != s && mounted) {
+                setState(() {
+                  _anchorStatus[tx.id] = s;
+                  if (s == 'stamped') _anchorStamped.add(tx.id);
+                });
+              }
+            })
+            .catchError((_) {
+              _anchorFetchInFlight.remove(tx.id);
             });
-          }
-        }).catchError((_) { _anchorFetchInFlight.remove(tx.id); });
       });
     } catch (_) {
       _anchorFetchInFlight.remove(tx.id);
@@ -620,19 +851,25 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
   }
 
   Future<void> _handleAnchorAction(app.Transaction transaction) async {
+    if (!_current) return;
     try {
       // Sofort pending setzen und Button sperren
-      setState(() { _anchorStatus[transaction.id] = 'pending'; });
+      setState(() {
+        _anchorStatus[transaction.id] = 'pending';
+      });
       _dialogSetState?.call(() {});
       final ensure = _fns.httpsCallable('ensureInvoiceForTransaction');
-      await ensure.call({ 'transactionId': transaction.id });
+      await ensure.call({'transactionId': transaction.id});
+      if (!_current) return;
       // Versuche sofortiges Upgrade (sofern OTS-Service konfiguriert)
       try {
         final upgrade = _fns.httpsCallable('upgradeInvoiceForTransaction');
-        await upgrade.call({ 'transactionId': transaction.id });
+        await upgrade.call({'transactionId': transaction.id});
       } catch (_) {}
       final statusFn = _fns.httpsCallable('getInvoiceAnchorStatus');
-      final res = await statusFn.call({ 'transactionId': transaction.id });
+      if (!_current) return;
+      final res = await statusFn.call({'transactionId': transaction.id});
+      if (!_current) return;
       final data = Map<String, dynamic>.from(res.data as Map);
       final status = (data['status'] as String?) ?? 'unknown';
       final nr = (data['invoiceNumber'] as String?) ?? '';
@@ -645,22 +882,29 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
       // Persistiere Status in der Transaktion (vermeidet Flackern beim erneuten Laden)
       try {
         final uid = FirebaseAuth.instance.currentUser?.uid;
-        if (uid != null) {
+        if (uid == transaction.userId && _current) {
           await FirebaseFirestore.instance
-              .collection('users').doc(uid)
-              .collection('transactions').doc(transaction.id)
-              .set({ 'anchorStatus': status }, SetOptions(merge: true));
+              .collection('users')
+              .doc(uid)
+              .collection('transactions')
+              .doc(transaction.id)
+              .set({'anchorStatus': status}, SetOptions(merge: true));
         }
       } catch (_) {}
       final msg = status == 'stamped'
           ? 'Echtheitsnachweis verifiziert'
-          : (status == 'pending' ? 'Erstellung des Nachweises läuft…' : 'Nachweis erstellt');
+          : (status == 'pending'
+                ? 'Erstellung des Nachweises läuft…'
+                : 'Nachweis erstellt');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('$msg${nr.isNotEmpty ? ' ($nr)' : ''}')),
         );
       }
-      if (status == 'stamped' && otsUrl != null && otsUrl.isNotEmpty) {
+      if (_current &&
+          status == 'stamped' &&
+          otsUrl != null &&
+          otsUrl.isNotEmpty) {
         final uri = Uri.parse(otsUrl);
         if (await canLaunchUrl(uri)) {
           await launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -668,82 +912,9 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Nachweis fehlgeschlagen: $e')),
-      );
-    }
-  }
-
-  /// Lädt Rechnung herunter
-  Future<void> _downloadInvoice(app.Transaction transaction) async {
-    String? url;
-    // Immer ensure aufrufen, um frische Signed URL zu bekommen
-    try {
-      // Loading‑Dialog während PDF‑Erzeugung
-      if (mounted) {
-        showDialog(
-          context: context,
-          barrierDismissible: false,
-          builder: (_) => AlertDialog(
-            backgroundColor: const Color(0xFF1A1A1A),
-            content: Row(
-              children: [
-                _gmbcSpinner(size: 20, strokeWidth: 2),
-                const SizedBox(width: 12),
-                const Expanded(child: Text('PDF‑Rechnung in Erstellung – Einen Moment bitte', style: TextStyle(color: Colors.white)) ),
-              ],
-            ),
-          ),
-        );
-      }
-      // Nur Dateien sicherstellen – kein OTS‑Start
-      final ensure = _fns.httpsCallable('ensureInvoiceFiles');
-      final res = await ensure.call({ 'transactionId': transaction.id });
-      url = (res.data['invoicePdfUrl'] as String?);
-    } catch (_) {
-      url = transaction.invoicePdfUrl;
-      if (url == null || url.isEmpty) {
-        try {
-          final uid = FirebaseAuth.instance.currentUser?.uid;
-          if (uid != null) {
-            final snap = await FirebaseFirestore.instance
-                .collection('users').doc(uid)
-                .collection('transactions').doc(transaction.id)
-                .get();
-            url = (snap.data()?['invoicePdfUrl'] as String?);
-          }
-        } catch (_) {}
-      }
-    }
-
-    if (mounted) {
-      // Dialog schließen, bevor Download startet oder Fehler gezeigt wird
-      if (Navigator.canPop(context)) Navigator.pop(context);
-    }
-
-    if (url == null || url.isEmpty) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('PDF-Link nicht verfügbar.')),
-      );
-      return;
-    }
-
-    try {
-      final uri = Uri.parse(url);
-      if (await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-      } else {
-        throw Exception('Kann URL nicht öffnen');
-      }
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Fehler beim Download: $e'),
-          backgroundColor: Colors.red,
-        ),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Nachweis fehlgeschlagen: $e')));
     }
   }
 }

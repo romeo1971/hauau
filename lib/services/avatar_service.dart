@@ -1,19 +1,130 @@
 import 'dart:io';
-import 'dart:async';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import '../models/avatar_data.dart';
 import 'firebase_storage_service.dart';
-import '../services/env_service.dart';
+import 'owner_start_session.dart';
+import 'avatar_guide_draft.dart';
+import '../web/web_helpers.dart' as web;
+
+class AvatarGuideInProgress implements Exception {
+  const AvatarGuideInProgress();
+}
 
 class AvatarService {
+  static const _guideField = 'activeAvatarGuideId';
+
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _fs = FirebaseFirestore.instance;
 
   CollectionReference<Map<String, dynamic>> get _avatarsCollection =>
       _fs.collection('avatars');
+
+  Query<Map<String, dynamic>> _ownedAvatars(String uid) => _avatarsCollection
+      .where('userId', isEqualTo: uid)
+      .orderBy('createdAt', descending: true);
+
+  Stream<String?> watchActiveGuide(String uid) async* {
+    final owner = currentOwnerLogin();
+    if (owner == null || owner.uid != uid) return;
+    final session = OwnerStartSession.forOwner(uid);
+    final restored = session?.profile;
+    if (restored != null) yield restored.activeGuideId;
+    try {
+      await for (final doc
+          in _fs
+              .collection('users')
+              .doc(uid)
+              .snapshots(includeMetadataChanges: true)) {
+        if (currentOwnerLogin() != owner) return;
+        if (doc.metadata.isFromCache && (kIsWeb || restored != null)) continue;
+        if (doc.metadata.hasPendingWrites) continue;
+        yield doc.data()?[_guideField] as String?;
+      }
+    } catch (_) {
+      if (session?.isCurrent == true) session!.clear();
+      rethrow;
+    }
+  }
+
+  static AvatarData? openGuide(
+    Iterable<AvatarData> avatars,
+    String? activeId,
+  ) => selectGuide(avatars, activeId, (a) => a.id, (a) => a.needsMediaSetup);
+
+  static T? selectGuide<T>(
+    Iterable<T> avatars,
+    String? activeId,
+    String Function(T) id,
+    bool Function(T) needsMediaSetup,
+  ) {
+    T? pending;
+    for (final avatar in avatars) {
+      if (id(avatar) == activeId) return avatar;
+      if (pending == null && needsMediaSetup(avatar)) pending = avatar;
+    }
+    return pending;
+  }
+
+  Future<({AvatarData avatar, Object? checkpoint})?> beginGuide(
+    String id,
+    String uid,
+  ) async {
+    if (_auth.currentUser?.uid != uid) return null;
+    final session = OwnerStartSession.forOwner(uid);
+    final profile = _fs.collection('users').doc(uid);
+    return _fs.runTransaction((tx) async {
+      final user = (await tx.get(profile)).data();
+      final active = user?[_guideField] as String?;
+      final data = (await tx.get(_avatarsCollection.doc(id))).data();
+      if (data == null || data['userId'] != uid) return null;
+      final avatar = AvatarData.fromMap({...data, 'id': id});
+      if (active == id)
+        return (
+          avatar: avatar,
+          checkpoint: user?[AvatarGuideDraft.checkpointField],
+        );
+      if (!avatar.needsMediaSetup) return null;
+      if (active != null) {
+        // An interrupted deletion may leave the old pointer on the profile.
+        final owned = await _avatarsCollection
+            .where('userId', isEqualTo: uid)
+            .where(FieldPath.documentId, isEqualTo: active)
+            .limit(1)
+            .get(const GetOptions(source: Source.server));
+        if (owned.docs.isNotEmpty) throw const AvatarGuideInProgress();
+      }
+      session?.invalidateProfile();
+      tx.set(profile, {_guideField: id}, SetOptions(merge: true));
+      return (avatar: avatar, checkpoint: null);
+    });
+  }
+
+  Future<bool> finishGuide(AvatarData avatar) async {
+    if (_auth.currentUser?.uid != avatar.userId) return false;
+    final session = OwnerStartSession.forOwner(avatar.userId);
+    final profile = _fs.collection('users').doc(avatar.userId);
+    return _fs.runTransaction((tx) async {
+      final active = (await tx.get(profile)).data()?[_guideField];
+      final data = (await tx.get(_avatarsCollection.doc(avatar.id))).data();
+      if (data == null || data['userId'] != avatar.userId) return false;
+      final saved = AvatarData.fromMap(data);
+      if (saved.needsMediaSetup ||
+          saved.setupMediaUrls[1] != avatar.setupMediaUrls[1]) {
+        return false;
+      }
+      if (active == avatar.id) {
+        session?.invalidateProfile();
+        tx.update(profile, {
+          _guideField: FieldValue.delete(),
+          AvatarGuideDraft.checkpointField: FieldValue.delete(),
+        });
+      }
+      return true;
+    });
+  }
 
   /// Erstelle einen neuen Avatar
   Future<AvatarData?> createAvatar({
@@ -32,6 +143,17 @@ class AvatarService {
     try {
       final user = _auth.currentUser;
       if (user == null) throw Exception('Benutzer nicht angemeldet');
+      final session = OwnerStartSession.forOwner(user.uid);
+
+      final profile = _fs.collection('users').doc(user.uid);
+      const server = GetOptions(source: Source.server);
+      final previous =
+          (await profile.get(server)).data()?[_guideField] as String?;
+      final owned = await _ownedAvatars(user.uid).get(server);
+      final avatars = owned.docs.map((doc) => AvatarData.fromMap(doc.data()));
+      if (openGuide(avatars, previous) != null) {
+        throw const AvatarGuideInProgress();
+      }
 
       final now = DateTime.now();
       final avatarId = _avatarsCollection.doc().id;
@@ -139,17 +261,23 @@ class AvatarService {
       );
 
       final payload = avatarData.toMap();
-      // Debug-Logging: zu speichernde Felder
-      try {
-        debugPrint(
-          'Avatar create payload keys: '
-          '${payload.keys.toList()}',
-        );
-        debugPrint('Avatar create payload: $payload');
-      } catch (_) {}
 
-      await _avatarsCollection.doc(avatarId).set(payload);
+      final created = await _fs.runTransaction((tx) async {
+        final active = (await tx.get(profile)).data()?[_guideField];
+        if (active != null && active != previous) return false;
+        session?.clear();
+        tx.set(_avatarsCollection.doc(avatarId), payload);
+        tx.set(profile, {
+          _guideField: avatarId,
+          'isOnboarded': true,
+          'updatedAt': now.millisecondsSinceEpoch,
+        }, SetOptions(merge: true));
+        return true;
+      });
+      if (!created) throw const AvatarGuideInProgress();
       return avatarData;
+    } on AvatarGuideInProgress {
+      rethrow;
     } on FirebaseException catch (e) {
       // Zusätzliche Diagnoseausgabe
       debugPrint(
@@ -162,24 +290,115 @@ class AvatarService {
     }
   }
 
+  /// Der erste gespeicherte Avatar schließt den persönlichen Einstieg ab.
+  Stream<bool> watchAvatarOnboarding(String uid) async* {
+    final owner = currentOwnerLogin();
+    if (owner == null || owner.uid != uid) return;
+    final profile = _fs.collection('users').doc(uid);
+    final session = OwnerStartSession.forOwner(uid);
+    bool? previous = session?.profile?.onboarded;
+    if (previous != null) yield previous;
+    try {
+      bool? previousFlag;
+      await for (final snapshot in profile.snapshots(
+        includeMetadataChanges: true,
+      )) {
+        if (currentOwnerLogin() != owner) return;
+        if (snapshot.metadata.hasPendingWrites) continue;
+        if (snapshot.metadata.isFromCache && (kIsWeb || previous != null)) {
+          continue;
+        }
+        final data = snapshot.data();
+        final flag = data?['isOnboarded'] == true;
+        var onboarded = flag;
+        var migrateProfile = false;
+        var confirmed = !snapshot.metadata.isFromCache;
+        if (!flag) {
+          if (previousFlag == false && previous != null) {
+            onboarded = previous;
+          } else {
+            // Accounts created before isOnboarded keep their original migration.
+            final existing = await _avatarsCollection
+                .where('userId', isEqualTo: uid)
+                .limit(1)
+                .get(
+                  GetOptions(
+                    source: kIsWeb ? Source.server : Source.serverAndCache,
+                  ),
+                );
+            if (currentOwnerLogin() != owner) return;
+            if (kIsWeb &&
+                (existing.metadata.isFromCache ||
+                    existing.metadata.hasPendingWrites)) {
+              continue;
+            }
+            onboarded =
+                existing.docs.isNotEmpty && !existing.metadata.hasPendingWrites;
+            confirmed = confirmed && !existing.metadata.isFromCache;
+            migrateProfile = onboarded && !existing.metadata.isFromCache;
+          }
+        }
+        if (confirmed) {
+          previousFlag = flag;
+          session?.saveProfile(onboarded, data?[_guideField] as String?);
+        }
+        if (previous != onboarded) {
+          previous = onboarded;
+          yield onboarded;
+        }
+        if (migrateProfile && currentOwnerLogin() == owner) {
+          await profile.set({'isOnboarded': true}, SetOptions(merge: true));
+        }
+      }
+    } catch (_) {
+      if (session?.isCurrent == true) session!.clear();
+      rethrow;
+    }
+  }
+
+  /// Resolve a restored card only on interaction. A partial card is never edited.
+  Future<AvatarData?> confirmedOwnerAvatar(String id, String uid) async {
+    final owner = currentOwnerLogin();
+    if (owner == null || owner.uid != uid) return null;
+    final doc = await _avatarsCollection
+        .doc(id)
+        .get(const GetOptions(source: Source.server));
+    final data = doc.data();
+    if (currentOwnerLogin() != owner ||
+        data == null ||
+        data['userId'] != uid ||
+        doc.metadata.isFromCache ||
+        doc.metadata.hasPendingWrites) {
+      return null;
+    }
+    return AvatarData.fromMap({...data, 'id': doc.id});
+  }
+
   /// Lade alle Avatare des aktuellen Users
-  Future<List<AvatarData>> getUserAvatars() async {
+  Future<List<AvatarData>> getUserAvatars({bool requireServer = false}) async {
     try {
       final user = _auth.currentUser;
       if (user == null) return [];
 
-      final querySnapshot = await _avatarsCollection
-          .where('userId', isEqualTo: user.uid)
-          .orderBy('createdAt', descending: true)
-          .get();
+      final querySnapshot = await _ownedAvatars(user.uid).get(
+        GetOptions(
+          source: requireServer ? Source.server : Source.serverAndCache,
+        ),
+      );
+      if (requireServer &&
+          (querySnapshot.metadata.isFromCache ||
+              querySnapshot.metadata.hasPendingWrites)) {
+        throw FirebaseException(plugin: 'cloud_firestore', code: 'unavailable');
+      }
 
       return querySnapshot.docs
-          .map((doc) => AvatarData.fromMap(doc.data()))
+          .map((doc) => AvatarData.fromMap({...doc.data(), 'id': doc.id}))
           .toList();
     } on FirebaseException {
       // Reiche spezifische Firestore-Fehler nach oben weiter (Index, Rules etc.)
       rethrow;
     } catch (e) {
+      if (requireServer) rethrow;
       debugPrint('Fehler beim Laden der Avatare: $e');
       return [];
     }
@@ -197,14 +416,84 @@ class AvatarService {
     }
   }
 
+  Future<void> updateVisibility(
+    String id,
+    bool visible, {
+    int publicationEpoch = 0,
+  }) {
+    final uid = _auth.currentUser?.uid;
+    if (uid != null) OwnerStartSession.forOwner(uid)?.invalidateList();
+    return _avatarsCollection.doc(id).update({
+      'isPublic': visible,
+      'publicationEpoch': visible ? publicationEpoch : FieldValue.delete(),
+      'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  Future<void> updateGreeting(String id, String greeting) =>
+      _avatarsCollection.doc(id).update({
+        'greetingText': greeting.isEmpty ? FieldValue.delete() : greeting,
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      });
+
+  Future<Map<String, dynamic>> updateVoiceSelection(
+    String avatarId,
+    String ownerUid, {
+    bool? useOwnVoice,
+    String? voiceId,
+    String? sampleUrl,
+  }) async {
+    final ref = _avatarsCollection.doc(avatarId);
+    if (_auth.currentUser?.uid != ownerUid) throw StateError('Avatar');
+    final selection = <String, dynamic>{
+      if (useOwnVoice != null) 'useOwnVoice': useOwnVoice,
+      if (voiceId != null && voiceId.isNotEmpty) 'elevenVoiceId': voiceId,
+    };
+    Map<String, dynamic> fields(Map<String, dynamic> voice) => {
+      for (final entry in voice.entries)
+        'training.voice.${entry.key}': entry.value,
+      'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (useOwnVoice != true && sampleUrl == null) {
+      await ref.update(fields(selection));
+      return selection;
+    }
+    // The selected clone or recording can change in another tab.
+    return _fs.runTransaction((tx) async {
+      final data = (await tx.get(ref)).data();
+      if (data == null ||
+          data['userId'] != ownerUid ||
+          _auth.currentUser?.uid != ownerUid) {
+        throw StateError('Avatar');
+      }
+      final voice = {...selection};
+      if (useOwnVoice == true) {
+        final clone = (data['training']?['voice']?['cloneVoiceId'] as String?)
+            ?.trim();
+        if (clone != null && clone.isNotEmpty) voice['elevenVoiceId'] = clone;
+      }
+      if (sampleUrl != null) {
+        final samples = List<String>.from(data['audioUrls'] ?? const []);
+        if (!samples.contains(sampleUrl)) throw StateError('Audio');
+        voice['activeUrl'] = sampleUrl;
+        voice['candidates'] = samples;
+      }
+      tx.update(ref, fields(voice));
+      return voice;
+    });
+  }
+
   /// Aktualisiere einen Avatar
   Future<bool> updateAvatar(AvatarData avatar) async {
     try {
       final user = _auth.currentUser;
       if (user == null || avatar.userId != user.uid) return false;
+      final session = OwnerStartSession.forOwner(user.uid);
 
       final updatedAvatar = avatar.copyWith(updatedAt: DateTime.now());
-      final payload = updatedAvatar.toMap();
+      final payload = updatedAvatar.toMap()
+        ..remove('isPublic')
+        ..remove('publicationEpoch');
 
       // Wenn greetingText geleert wurde, Feld in Firestore entfernen → Standard greift
       try {
@@ -219,20 +508,6 @@ class AvatarService {
         }
         // WICHTIG: heroVideoUrl NIEMALS implizit löschen.
         // Löschung darf nur explizit per update({'training.heroVideoUrl': FieldValue.delete()}) erfolgen.
-      } catch (_) {}
-      try {
-        debugPrint('Avatar update payload keys: ${payload.keys.toList()}');
-        debugPrint(
-          'imageUrls: ${(payload['imageUrls'] as List?)?.length} - ${payload['imageUrls']}',
-        );
-        debugPrint(
-          'videoUrls: ${(payload['videoUrls'] as List?)?.length} - ${payload['videoUrls']}',
-        );
-        debugPrint(
-          'textFileUrls: ${(payload['textFileUrls'] as List?)?.length} - ${payload['textFileUrls']}',
-        );
-        debugPrint('training: ${payload['training']}');
-        debugPrint('Full update payload: $payload');
       } catch (_) {}
 
       // Schutz: heroVideoUrl niemals unbeabsichtigt löschen
@@ -256,6 +531,7 @@ class AvatarService {
         }
       } catch (_) {}
 
+      session?.invalidateList();
       await _avatarsCollection
           .doc(avatar.id)
           .set(payload, SetOptions(merge: true));
@@ -337,108 +613,18 @@ class AvatarService {
     }
   }
 
-  /// Lösche einen Avatar und alle seine Dateien
   Future<bool> deleteAvatar(String avatarId) async {
-    try {
-      final user = _auth.currentUser;
-      if (user == null) return false;
-
-      final avatar = await getAvatar(avatarId);
-      if (avatar == null || avatar.userId != user.uid) return false;
-
-      // 1) Dateien aus Storage entfernen
-      await _deleteAvatarFiles(avatar);
-
-      // 2) Verknüpfte Firestore-Daten entfernen (media_gallery, playlists, timeline)
-      await _deleteAvatarFirestoreData(avatarId);
-
-      // 3) Pinecone/Knowledge löschen (nicht-blockierend, best-effort)
-      unawaited(_deletePineconeEntries(avatarId, user.uid));
-
-      // 4) Avatar-Dokument löschen
-      await _avatarsCollection.doc(avatarId).delete();
-      return true;
-    } catch (e) {
-      debugPrint('Fehler beim Löschen des Avatars: $e');
-      return false;
-    }
-  }
-
-  /// Lösche alle Dateien eines Avatars
-  Future<void> _deleteAvatarFiles(AvatarData avatar) async {
-    try {
-      // Lösche Avatar-Bild
-      if (avatar.avatarImageUrl != null) {
-        await FirebaseStorageService.deleteFile(avatar.avatarImageUrl!);
-      }
-
-      // Lösche alle Bilder
-      for (final url in avatar.imageUrls) {
-        await FirebaseStorageService.deleteFile(url);
-      }
-
-      // Lösche alle Videos
-      for (final url in avatar.videoUrls) {
-        await FirebaseStorageService.deleteFile(url);
-      }
-
-      // Lösche alle Textdateien
-      for (final url in avatar.textFileUrls) {
-        await FirebaseStorageService.deleteFile(url);
-      }
-    } catch (e) {
-      debugPrint('Fehler beim Löschen der Avatar-Dateien: $e');
-    }
-  }
-
-  /// Löscht alle Firestore-Daten unterhalb von avatars/{avatarId}
-  Future<void> _deleteAvatarFirestoreData(String avatarId) async {
-    try {
-      final root = _avatarsCollection.doc(avatarId);
-
-      // Medien-Kollektionen
-      for (final col in const ['images', 'videos', 'audios', 'documents']) {
-        final snap = await root.collection(col).get();
-        for (final d in snap.docs) {
-          await d.reference.delete();
-        }
-      }
-
-      // Playlists inkl. timelineAssets + timelineItems
-      final playlists = await root.collection('playlists').get();
-      for (final p in playlists.docs) {
-        final assets = await p.reference.collection('timelineAssets').get();
-        for (final a in assets.docs) {
-          await a.reference.delete();
-        }
-        final items = await p.reference.collection('timelineItems').get();
-        for (final it in items.docs) {
-          await it.reference.delete();
-        }
-        await p.reference.delete();
-      }
-    } catch (e) {
-      debugPrint('Fehler beim Löschen der Firestore-Daten: $e');
-    }
-  }
-
-  /// Löscht Pinecone/Knowledge-Einträge für diesen Avatar (Best Effort)
-  Future<void> _deletePineconeEntries(String avatarId, String userId) async {
-    try {
-      final base = EnvService.pineconeApiBaseUrl();
-      if (base.isEmpty) return;
-      final uri = Uri.parse('$base/avatar/memory/delete/by-avatar');
-      await http
-          .post(
-            uri,
-            headers: {'Content-Type': 'application/json'},
-            body: '{"user_id":"$userId","avatar_id":"$avatarId"}',
-          )
-          .timeout(const Duration(seconds: 10));
-    } catch (e) {
-      // still weiter; UI nicht blockieren
-      debugPrint('Fehler beim Löschen der Pinecone-Einträge: $e');
-    }
+    final uid = _auth.currentUser?.uid;
+    final session = uid == null ? null : OwnerStartSession.forOwner(uid);
+    final result = await FirebaseFunctions.instance
+        .httpsCallable(
+          'deleteOwnedAvatar',
+          options: HttpsCallableOptions(timeout: const Duration(minutes: 9)),
+        )
+        .call({'avatarId': avatarId});
+    final deleted = result.data['deleted'] == true;
+    if (deleted) session?.invalidateAvatar(avatarId);
+    return deleted;
   }
 
   /// Setze die letzte Nachricht für einen Avatar
@@ -461,18 +647,41 @@ class AvatarService {
   }
 
   /// Stream für Echtzeit-Updates der Avatare
-  Stream<List<AvatarData>> getUserAvatarsStream() {
+  Stream<List<AvatarData>?> getUserAvatarsStream() {
     final user = _auth.currentUser;
     if (user == null) return Stream.value([]);
+    final session = OwnerStartSession.forOwner(user.uid);
+    final owner = ownerLoginFor(user);
+    Stream<List<AvatarData>?> read() async* {
+      try {
+        await for (final snapshot in _ownedAvatars(
+          user.uid,
+        ).snapshots(includeMetadataChanges: true)) {
+          if (currentOwnerLogin() != owner) return;
+          final confirmed =
+              !snapshot.metadata.isFromCache &&
+              !snapshot.metadata.hasPendingWrites;
+          if (kIsWeb && snapshot.metadata.isFromCache) {
+            yield null;
+            continue;
+          }
+          if (kIsWeb && !confirmed) continue;
+          final avatars = snapshot.docs
+              .map((doc) => AvatarData.fromMap({...doc.data(), 'id': doc.id}))
+              .toList();
+          if (confirmed) {
+            session?.saveList(avatars);
+          }
+          yield avatars;
+        }
+      } catch (_) {
+        if (session?.isCurrent == true) session!.clear();
+        rethrow;
+      }
+    }
 
-    return _avatarsCollection
-        .where('userId', isEqualTo: user.uid)
-        .orderBy('createdAt', descending: true)
-        .snapshots()
-        .map(
-          (snapshot) => snapshot.docs
-              .map((doc) => AvatarData.fromMap(doc.data()))
-              .toList(),
-        );
+    return kIsWeb
+        ? watchOnlineOwnerList(web.browserConnectivity, read)
+        : read();
   }
 }

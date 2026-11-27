@@ -1,204 +1,265 @@
+import {bookMediaSale, debitWallet, digitalConsent} from './marketWallet';
+import {invoiceBasis} from './invoiceBasis';
+import {walletAmount} from './centWallet';
+import {quotedSeller} from './sellerDisclosure';
+import {campaignAccess,campaignRef} from './campaignOffers';
 import * as functions from 'firebase-functions/v1';
 import * as admin from 'firebase-admin';
+import { requireCreditStage, reserveCreditStage } from './mediaCreditStaging';
+import { checkMediaQuote, checkedCreditPrice, legacyOwnership, MediaOffer, mediaKey, readMediaOffer, runMediaTransaction, scopedReceipt, validMediaId } from './mediaPricing';
+import { copyPurchasedAsset, invoicePreviewPath, creditSourceMetadata, creditSourcePath, PurchasedAsset, purchasedMoment, releaseCheckoutFiles, stageCheckoutOriginal } from './mediaMoment';
+import { publishedItems, requireReadySeller } from './mediaTimeline';
+import { closeOrder, currentOrder, orderRef, StripeClient } from './mediaCheckoutReservation';
+import { getMediaStripe, handleMediaPurchaseWebhook } from './mediaCheckout';
 
-/**
- * purchaseMediaWithCredits - Serverseitige Transaktion für Media-Kauf mit Credits
- * 
- * Führt atomare Firestore-Transaktion durch:
- * 1. Credits vom Käufer abziehen
- * 2. purchased_media für Käufer anlegen
- * 3. Credits dem Verkäufer gutschreiben
- * 4. Transaktionen für beide Seiten anlegen
- */
 export const purchaseMediaWithCredits = functions.https.onCall(async (data, context) => {
   const uid = context.auth?.uid;
-  if (!uid) {
-    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
-  }
-
-  const { mediaId, avatarId, price, currency, mediaType, mediaUrl, mediaName } = data || {};
-
-  // Validierung
-  if (!mediaId || typeof mediaId !== 'string') {
-    throw new functions.https.HttpsError('invalid-argument', 'mediaId is required');
-  }
-  if (!avatarId || typeof avatarId !== 'string') {
-    throw new functions.https.HttpsError('invalid-argument', 'avatarId is required');
-  }
-  if (typeof price !== 'number' || price < 0) {
-    throw new functions.https.HttpsError('invalid-argument', 'price must be a positive number');
-  }
-
-  const db = admin.firestore();
-  const requiredCredits = Math.round(price / 0.1);
-
-  try {
-    // Hole Avatar-Owner (Verkäufer)
-    const avatarDoc = await db.collection('avatars').doc(avatarId).get();
-    const sellerId = avatarDoc.data()?.userId as string | undefined;
-
-    if (!sellerId) {
-      throw new functions.https.HttpsError('not-found', 'Avatar owner not found');
-    }
-
-    // Führe Transaktion durch
-    const result = await db.runTransaction(async (tx) => {
-      const buyerRef = db.collection('users').doc(uid);
-      const buyerSnap = await tx.get(buyerRef);
-      
-      if (!buyerSnap.exists) {
-        throw new functions.https.HttpsError('not-found', 'Buyer user not found');
-      }
-
-      const buyerData = buyerSnap.data()!;
-      const currentCredits = (buyerData.credits as number | undefined) ?? 0;
-
-      // Check: Genug Credits?
-      if (currentCredits < requiredCredits) {
-        throw new functions.https.HttpsError('failed-precondition', 'NOT_ENOUGH_CREDITS');
-      }
-
-      // 1. Credits vom Käufer abziehen
-      tx.set(buyerRef, {
-        credits: admin.firestore.FieldValue.increment(-requiredCredits),
-        creditsSpent: admin.firestore.FieldValue.increment(requiredCredits),
-      }, { merge: true });
-
-      // 2. purchased_media für Käufer anlegen
-      const purchaseRef = buyerRef.collection('purchased_media').doc(mediaId);
-      tx.set(purchaseRef, {
-        mediaId,
-        avatarId,
-        type: mediaType || 'unknown',
-        price,
-        currency: currency || 'eur',
-        credits: requiredCredits,
-        purchasedAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      // 3. Transaktion für Käufer anlegen
-      const now = Date.now();
-      const buyerTxRef = buyerRef.collection('transactions').doc();
-      const invoiceNumber = `20${now.toString().substring(now.toString().length - 6)}-D${now.toString().substring(now.toString().length - 5)}`;
-      tx.set(buyerTxRef, {
-        userId: uid,
-        type: 'credit_spent',
-        credits: requiredCredits,
-        amount: Math.round(price * 100),
-        currency: currency || 'eur',
-        mediaId,
-        mediaType: mediaType || 'unknown',
-        mediaUrl: mediaUrl || null,
-        mediaName: mediaName || 'Media',
-        avatarId,
-        sellerId,
-        status: 'completed',
-        invoiceNumber,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      // 4. Verkäufer: Credits gutschreiben
-      const sellerRef = db.collection('users').doc(sellerId);
-      tx.set(sellerRef, {
-        creditsEarned: admin.firestore.FieldValue.increment(requiredCredits),
-      }, { merge: true });
-
-      // 5. Transaktion für Verkäufer anlegen
-      const sellerTxRef = sellerRef.collection('transactions').doc();
-      const sellerInvoiceNumber = `20${now.toString().substring(now.toString().length - 6)}-E${now.toString().substring(now.toString().length - 5)}`;
-      tx.set(sellerTxRef, {
-        userId: sellerId,
-        type: 'credit_earned',
-        credits: requiredCredits,
-        amount: Math.round(price * 100),
-        currency: currency || 'eur',
-        mediaId,
-        mediaType: mediaType || 'unknown',
-        mediaUrl: mediaUrl || null,
-        mediaName: mediaName || 'Media',
-        avatarId,
-        buyerId: uid,
-        status: 'completed',
-        invoiceNumber: sellerInvoiceNumber,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      return {
-        buyerTxId: buyerTxRef.id,
-        sellerTxId: sellerTxRef.id,
-        remaining: currentCredits - requiredCredits,
-      };
-    });
-
-    // 6. Moment-Dokument anlegen (außerhalb der Transaktion, nach Credit-Abzug)
-    let storedUrl = mediaUrl || '';
-    let finalFileName = mediaName || 'Media';
-
-    try {
-      const momentsCol = db.collection('users').doc(uid).collection('moments');
-      const momentId = momentsCol.doc().id;
-
-      // Wenn Firebase Storage URL: Datei in User-Moments-Ordner kopieren
-      if (mediaUrl && mediaUrl.includes('firebasestorage.googleapis.com')) {
-        try {
-          const m = mediaUrl.match(/\/o\/(.*?)\?/);
-          if (m && m[1]) {
-            const srcPath = decodeURIComponent(m[1]);
-            const ts = Date.now();
-            const baseName = finalFileName || srcPath.split('/').pop() || `moment_${ts}`;
-            const destPath = `users/${uid}/moments/${avatarId}/${ts}_${baseName}`;
-            const bucket = admin.storage().bucket();
-            
-            await bucket.file(srcPath).copy(bucket.file(destPath));
-            
-            const [signedUrl] = await bucket.file(destPath).getSignedUrl({
-              action: 'read',
-              expires: Date.now() + 30 * 24 * 3600 * 1000,
-              responseDisposition: `attachment; filename="${baseName}"`,
-            } as any);
-            
-            storedUrl = signedUrl;
-            finalFileName = baseName;
-          }
-        } catch (copyErr) {
-          console.error('⚠️ Storage copy error:', copyErr);
-        }
-      }
-
-      await momentsCol.doc(momentId).set({
-        id: momentId,
-        userId: uid,
-        avatarId: avatarId || '',
-        type: mediaType || 'unknown',
-        mediaId: mediaId || null,
-        originalUrl: mediaUrl || '',
-        storedUrl,
-        originalFileName: finalFileName,
-        acquiredAt: Date.now(),
-        price: price || 0,
-        currency: currency || 'eur',
-        paymentMethod: 'credits',
-        tags: [],
-      });
-
-      console.log(`✅ Moment created: ${momentId}`);
-    } catch (momentErr) {
-      console.error('⚠️ Moment creation failed:', momentErr);
-      // Nicht werfen – Credit-Abzug ist bereits erfolgt
-    }
-
-    return { 
-      ok: true, 
-      ...result,
-      momentCreated: true,
-      downloadUrl: storedUrl,
-    };
-  } catch (error: any) {
-    console.error('purchaseMediaWithCredits error:', error);
-    if (error.code) {
-      throw error; // Already a HttpsError
-    }
-    throw new functions.https.HttpsError('internal', error.message || 'Purchase failed');
-  }
+  if (!uid) throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  return buyMediaWithCredits(uid, data);
 });
 
+export const recordMomentDownload = functions.https.onCall(async (data, context) => {
+  const uid = context.auth?.uid;
+  if (!uid || uid !== data?.userId) throw new functions.https.HttpsError('permission-denied', 'Account changed');
+  const {collection, id, avatarId, mediaType, mediaId} = data;
+  if (!['moments', 'purchased_media'].includes(collection) || !validMediaId(id) || !validMediaId(avatarId)) {
+    throw new functions.https.HttpsError('invalid-argument', 'Invalid library entry');
+  }
+  const ref = admin.firestore().collection('users').doc(uid).collection(collection).doc(id);
+  return ref.firestore.runTransaction(async tx => {
+    const row = (await tx.get(ref)).data();
+    const logicalId = row?.mediaId ?? (collection === 'purchased_media' ? id : null);
+    if (!row || row.avatarId !== avatarId || (row.type ?? 'image') !== mediaType || (mediaId ?? null) !== logicalId) {
+      throw new functions.https.HttpsError('not-found', 'Library entry changed');
+    }
+    const current = row.downloadCount ?? 0, maximum = row.maxDownloads ?? 5;
+    if (!Number.isSafeInteger(current) || current < 0 || !Number.isSafeInteger(maximum) || current >= maximum) {
+      throw new functions.https.HttpsError('failed-precondition', 'Download limit reached');
+    }
+    tx.update(ref, {downloadCount:current + 1});
+    return {remaining:maximum - current - 1};
+  });
+});
+
+type CreditSnapshot = {offer: MediaOffer; key: string; generation: string};
+
+async function previousDelivery(tx: FirebaseFirestore.Transaction, buyer: FirebaseFirestore.DocumentReference,
+    receipt: FirebaseFirestore.DocumentSnapshot, offer: PurchasedAsset) {
+  const moment = buyer.collection('moments').doc(receipt.data()?.momentId ?? receipt.id);
+  const saved = await tx.get(moment);
+  return {action: 'deliver' as const, offer, moment, transactionId:receipt.get('transactionId') as string | undefined, created:false, copy:saved.exists && saved.get('copyPending') === true,
+    downloadUrl:saved.data()?.storedUrl ?? offer.mediaUrl, staged:receipt.data()?.stagedOrderKey};
+}
+
+async function historicalDelivery(tx: FirebaseFirestore.Transaction, buyer: FirebaseFirestore.DocumentReference,
+    receipt: FirebaseFirestore.DocumentSnapshot, mediaId: string) {
+  const row = receipt.data()!;
+  if (row.delivery) return previousDelivery(tx, buyer, receipt, row.delivery);
+  const moments = buyer.collection('moments');
+  const original = row.mediaUrl || row.originalUrl;
+  const direct = await tx.get(moments.doc(validMediaId(row.momentId) ? row.momentId : receipt.id));
+  const matches = (doc: FirebaseFirestore.DocumentSnapshot) => doc.exists && doc.get('avatarId') === row.avatarId &&
+    doc.get('type') === row.type && (!doc.get('mediaId') || doc.get('mediaId') === mediaId) &&
+    (!doc.get('documentId') || !row.documentId || doc.get('documentId') === row.documentId) &&
+    (!doc.get('receiptId') || doc.get('receiptId') === receipt.id) &&
+    (!original || !doc.get('originalUrl') || original === doc.get('originalUrl')) &&
+    (!doc.get('sourceCreatedAt') || row.purchasedAt == null ||
+      (row.purchasedAt.toMillis?.() ?? row.purchasedAt) >= doc.get('sourceCreatedAt').toMillis());
+  let saved = matches(direct) && (row.momentId === direct.id || direct.get('receiptId') === receipt.id ||
+    (original && direct.get('originalUrl') === original) || direct.get('mediaId') === mediaId) ? direct : undefined;
+  if (!saved) {
+    const scope = moments.where('avatarId', '==', row.avatarId).where('type', '==', row.type);
+    // Some older Moments have a random key and only carry the original URL.
+    if (original) {
+      const candidates = (await tx.get(scope.where('originalUrl', '==', original).limit(2))).docs.filter(matches);
+      if (candidates.length === 1) saved = candidates[0];
+    }
+    if (!saved) {
+      const candidates = (await tx.get(scope.where('mediaId', '==', mediaId).limit(2))).docs.filter(matches);
+      if (candidates.length === 1 && (!original || !candidates[0].get('originalUrl') ||
+          candidates[0].get('originalUrl') === original)) saved = candidates[0];
+    }
+  }
+  const stored = saved?.get('storedUrl');
+  const momentOriginal = saved?.get('originalUrl');
+  const buyerCopy = stored && stored !== (momentOriginal || original) ? stored : row.storedUrl;
+  let url = buyerCopy || stored || original || momentOriginal;
+  if (!url) {
+    const ledger = await tx.get(buyer.collection('transactions').where('avatarId', '==', row.avatarId)
+      .where('mediaType', '==', row.type).where('mediaId', '==', mediaId));
+    const urls = new Set(ledger.docs.filter(doc => doc.get('status') === 'completed' &&
+      ['media_purchase', 'credit_spent'].includes(doc.get('type')) &&
+      (!doc.get('receiptId') || doc.get('receiptId') === receipt.id) &&
+      (!row.transactionId || doc.id === row.transactionId) &&
+      (!row.documentId || !doc.get('documentId') ||
+        doc.get('documentId') === row.documentId)).map(doc => doc.get('mediaUrl')).filter(Boolean));
+    if (urls.size === 1) url = urls.values().next().value;
+  }
+  if (!url) throw new functions.https.HttpsError('failed-precondition', 'Historical media delivery unavailable');
+  return {action:'historical' as const, downloadUrl:url, transactionId:row.transactionId as string | undefined};
+}
+
+async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot) {
+  const db = admin.firestore();
+  const buyer = db.collection('users').doc(uid);
+  return runMediaTransaction(db, async tx => {
+    // Delivery must also be recoverable if the seller has since renamed or removed the media row.
+    const key = [data?.avatarId, data?.mediaType, data?.documentId ?? snapshot?.offer.documentId ?? data?.mediaId];
+    const owned = buyer.collection('purchased_media');
+    const scoped = owned.doc('media_' + mediaKey(key));
+    let offer: MediaOffer;
+    try {
+      if (data?.deliveryOnly === true) throw new functions.https.HttpsError('not-found', 'No existing delivery');
+      offer = await readMediaOffer(tx, data ?? {});
+    } catch (error) {
+      // Older clients can retry with a logical ID alone, even after the offer
+      // row has gone. Recover only one unambiguous, server-issued receipt.
+      if (!(error instanceof functions.https.HttpsError) || error.code !== 'not-found' ||
+          !validMediaId(data?.mediaId) || !validMediaId(data?.avatarId) || !validMediaId(data?.mediaType)) throw error;
+      // New clients send the exact receipt key when repairing a saved Moment.
+      if (data.receiptId != null || data.momentId != null) {
+        const exactId = data.receiptId ?? data.momentId;
+        if (!validMediaId(exactId)) throw error;
+        let exact = await tx.get(owned.doc(exactId));
+        if (!data.receiptId) {
+          const linked = await tx.get(owned.where('momentId', '==', exactId).limit(2));
+          if (linked.size === 1) exact = linked.docs[0];
+          else if (linked.size > 1) throw error;
+        }
+        if (exact.exists && exact.get('avatarId') === data.avatarId && exact.get('type') === data.mediaType &&
+            (exact.get('mediaId') || exact.id) === data.mediaId &&
+            (!data.documentId || !exact.get('documentId') || exact.get('documentId') === data.documentId)) {
+          return historicalDelivery(tx, buyer, exact, data.mediaId);
+        }
+        if (data.receiptId != null) throw error;
+      }
+      const previous = await tx.get(scoped);
+      if (previous.exists && previous.get('mediaId') === data.mediaId && previous.get('avatarId') === data.avatarId &&
+          previous.get('type') === data.mediaType) return historicalDelivery(tx, buyer, previous, data.mediaId);
+      const legacy = await tx.get(owned.doc(data.mediaId));
+      if (legacy.exists && legacy.get('avatarId') === data.avatarId && legacy.get('type') === data.mediaType &&
+          (!data.documentId || !legacy.get('documentId') || legacy.get('documentId') === data.documentId)) {
+        return historicalDelivery(tx, buyer, legacy, data.mediaId);
+      }
+      if (data.documentId != null) throw error;
+      const matches = await tx.get(owned.where('avatarId', '==', data.avatarId).where('type', '==', data.mediaType)
+        .where('mediaId', '==', data.mediaId).limit(2));
+      if (matches.size !== 1 || !matches.docs[0].get('delivery')) throw error;
+      return previousDelivery(tx, buyer, matches.docs[0], matches.docs[0].get('delivery'));
+    }
+    const existing = await scopedReceipt(tx, owned, offer.key, offer.documentId, offer.sourceCreated, [offer.mediaUrl, ...offer.historicalUrls], offer.sourceCreatedAt);
+    const receipt = existing.ref;
+    const [legacy, account] = await tx.getAll(owned.doc(offer.mediaId), buyer);
+    if (existing.exists) return historicalDelivery(tx, buyer, existing, offer.mediaId);
+    if (await legacyOwnership(tx, legacy, offer, true)) {
+      return historicalDelivery(tx, buyer, legacy, offer.mediaId);
+    }
+    const promoted=await campaignAccess(tx,data.campaignId,offer);
+    if(data.campaignId && !promoted) throw new functions.https.HttpsError('failed-precondition','Kampagnenangebot nicht verfügbar.');
+    if (offer.sellerId !== uid && !promoted && !(await publishedItems(tx, uid, offer.avatar, data, offer)).length) {
+      throw new functions.https.HttpsError('permission-denied', 'Media is not published');
+    }
+    checkMediaQuote(offer, typeof data.price === 'number' ? Math.round(data.price * 100) : null, data.currency);
+    if (!account.exists) throw new functions.https.HttpsError('not-found', 'Buyer user not found');
+    const credits = checkedCreditPrice(offer, data.expectedCredits);
+    if (credits && uid === offer.sellerId) throw new functions.https.HttpsError('failed-precondition','Keine Eigenkäufe.');
+    const sellerProfile = offer.sellerId === uid ? account : await tx.get(db.collection('users').doc(offer.sellerId));
+    if (credits) requireReadySeller(sellerProfile.data());
+    const consent = credits ? digitalConsent(data,quotedSeller(sellerProfile.data(),data.sellerRevision)) : null;
+    const balance = walletAmount(account.data());
+    if (!Number.isSafeInteger(balance) || balance < credits) {
+      throw new functions.https.HttpsError('failed-precondition', 'NOT_ENOUGH_CREDITS');
+    }
+    const active = await currentOrder(tx, uid, offer);
+    if (active) {
+      tx.update(orderRef(active.orderKey), {closing:true});
+      return {action: 'close' as const, orderKey:active.orderKey};
+    }
+    const path = creditSourcePath(offer);
+    if (snapshot) {
+      const prior = snapshot.offer;
+      if (!path || prior.key !== offer.key || prior.mediaId !== offer.mediaId || prior.sellerId !== offer.sellerId ||
+          !prior.sourceCreatedAt.isEqual(offer.sourceCreatedAt) || prior.mediaUrl !== offer.mediaUrl || prior.thumbUrl !== offer.thumbUrl) {
+        throw new functions.https.HttpsError('failed-precondition', 'Media offer changed');
+      }
+      await requireCreditStage(tx, receipt, snapshot.key);
+      await creditSourceMetadata(path, snapshot.generation);
+    } else if (path) {
+      const metadata = await creditSourceMetadata(path);
+      return {action: 'prepare' as const, offer, metadata, key:reserveCreditStage(tx, receipt)};
+    }
+    const method = credits > 0 ? 'credits' : 'free';
+    const timestamp = admin.firestore.FieldValue.serverTimestamp();
+    const fields = {mediaId: offer.mediaId, documentId: offer.documentId, avatarId: offer.avatarId,
+      mediaUrl: offer.mediaUrl, mediaName: offer.mediaName, currency: offer.currency};
+    const paidAmounts = {price:credits / 100, currency:'eur', credits, offerCents:offer.cents, offerCurrency:offer.currency};
+    const {avatar, ...fieldsForDelivery} = offer;
+    const deliverySnapshot = snapshot ? {...fieldsForDelivery, sourceGeneration:snapshot.generation} : fieldsForDelivery;
+    const buyerTx = buyer.collection('transactions').doc();
+    const moment = buyer.collection('moments').doc(receipt.id);
+    const invoice = invoiceBasis({...fields, ...(consent && {deliveryConsent:consent}), currency:'eur', amount:credits, credits,
+      previewStoragePath:invoicePreviewPath(uid, moment.id, deliverySnapshot, snapshot?.key)},
+      `D-${buyerTx.id}`, Date.now(), uid, account.data(), sellerProfile.data());
+    tx.create(receipt, {...fields, ...paidAmounts, type: offer.mediaType, purchasedAt: timestamp,
+      paymentMethod:method, transactionId:buyerTx.id, momentId:moment.id, delivery:deliverySnapshot,
+      ...(snapshot && {stagedOrderKey:snapshot.key})});
+    tx.create(moment, {...purchasedMoment(uid, moment.id, offer, method), ...paidAmounts, receiptId:receipt.id});
+    const ledger = {...fields, ...paidAmounts, receiptId:receipt.id, amount:credits, priceIncludesVat: true, status: 'completed', mediaType: offer.mediaType, createdAt: timestamp};
+    if(promoted && credits>0) tx.create(campaignRef(data.campaignId).collection('sales').doc(buyerTx.id),{ownerId:offer.sellerId,item:offer.key,cents:credits,currency:'eur',at:timestamp});
+    tx.create(buyerTx, {...ledger, userId: uid, sellerId: offer.sellerId, credits,
+      type: credits > 0 ? 'credit_spent' : 'media_purchase',
+      ...(consent && {creditPayoutVersion: 2,creditUnit:'cent',deliveryConsent:consent}),
+      invoiceNumber: invoice.invoiceNumber, invoiceBasis:invoice});
+    if (credits > 0) {
+      tx.update(buyer,debitWallet(account.data()!,credits));
+      bookMediaSale(tx,sellerProfile,{id:buyerTx.id,buyerId:uid,avatarId:offer.avatarId,mediaId:offer.mediaId,
+        mediaName:offer.mediaName,gross:credits,stripeFee:0,method:'credits'});
+    }
+    return {action: 'deliver' as const, offer:deliverySnapshot, moment, transactionId:buyerTx.id, created: true, copy: true, downloadUrl: offer.mediaUrl, staged:snapshot?.key};
+  });
+}
+
+export async function buyMediaWithCredits(uid: string, data: any, client: StripeClient = getMediaStripe) {
+  let snapshot: CreditSnapshot | undefined;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    let result;
+    try {
+      result = await purchaseAction(uid, data, snapshot);
+    } catch (error) {
+      // Application-level validation precedes any debit. A transport failure,
+      // on the other hand, may conceal a committed receipt that needs its copy.
+      if (snapshot && error instanceof functions.https.HttpsError) await releaseCheckoutFiles(snapshot.key);
+      throw error;
+    }
+    if (result.action === 'prepare') {
+      const {metadata, offer, key} = result;
+      try {
+        await stageCheckoutOriginal(offer, key, metadata);
+      } catch (error) {
+        await releaseCheckoutFiles(key);
+        throw error;
+      }
+      snapshot = {offer, key, generation:String(metadata.generation)};
+      continue;
+    }
+    if (result.action === 'close') {
+      try {
+        await closeOrder(result.orderKey, client, session => handleMediaPurchaseWebhook(session, admin, client));
+      } catch (error) {
+        if (snapshot) await releaseCheckoutFiles(snapshot.key);
+        throw error;
+      }
+      continue;
+    }
+    if (result.action === 'historical') {
+      if (snapshot) await releaseCheckoutFiles(snapshot.key);
+      return {ok:true, momentCreated:false, downloadUrl:result.downloadUrl, transactionId:result.transactionId ?? null};
+    }
+    if (snapshot && snapshot.key !== result.staged) await releaseCheckoutFiles(snapshot.key);
+    const downloadUrl = result.copy
+      ? await copyPurchasedAsset(result.moment, uid, result.offer, result.staged) : result.downloadUrl;
+    return {ok: true, momentCreated: result.created, downloadUrl, transactionId:result.transactionId ?? null};
+  }
+  if (snapshot) await releaseCheckoutFiles(snapshot.key);
+  throw new functions.https.HttpsError('aborted', 'Checkout changed, please retry');
+}

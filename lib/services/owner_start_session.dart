@@ -1,0 +1,252 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+
+import '../models/avatar_data.dart';
+import '../web/web_helpers.dart' as web;
+
+/// A card projected from an authorized avatar snapshot.
+class OwnerAvatarRow {
+  const OwnerAvatarRow({
+    required this.id,
+    required this.fullName,
+    required this.nickname,
+    required this.isPublic,
+    required this.needsMediaSetup,
+    this.photoUrl,
+    this.source,
+  });
+
+  factory OwnerAvatarRow.live(AvatarData avatar) => OwnerAvatarRow(
+    id: avatar.id,
+    fullName: avatar.fullName,
+    nickname: avatar.nickname,
+    isPublic: avatar.isPublic == true,
+    needsMediaSetup: avatar.needsMediaSetup,
+    photoUrl: avatar.setupPhotoUrl,
+    source: avatar,
+  );
+
+  final String id;
+  final String fullName;
+  final String? nickname;
+  final bool isPublic;
+  final bool needsMediaSetup;
+  final String? photoUrl;
+  final AvatarData? source;
+
+  String get displayName => nickname?.isNotEmpty == true ? nickname! : fullName;
+  String get visibilityActionKey =>
+      isPublic ? 'avatars.makePrivate' : 'avatars.makePublic';
+
+  String? photoKey(OwnerLogin? owner) {
+    if (owner == null || owner.login == null || needsMediaSetup) return null;
+    final url = photoUrl;
+    if (url == null || url.isEmpty) return null;
+    final revision = sha256.convert(utf8.encode(jsonEncode([id, url])));
+    return '${_portraitPrefix(owner)}$revision';
+  }
+
+  Map<String, dynamic> _portraitEntry(OwnerLogin owner) => {
+    'id': id,
+    'photoKey': ?photoKey(owner),
+  };
+}
+
+typedef OwnerProfileStart = ({bool onboarded, String? activeGuideId});
+typedef OwnerLogin = ({String project, String uid, int? login});
+
+/// Drop the authorized view on disconnect. Reconnect only through a fresh
+/// server snapshot; late callbacks from the old listener cannot restore cards.
+Stream<List<AvatarData>?> watchOnlineOwnerList(
+  Stream<bool> connectivity,
+  Stream<List<AvatarData>?> Function() listen,
+) => Stream.multi((sink) {
+  StreamSubscription<List<AvatarData>?>? rows;
+  var generation = 0;
+  final network = connectivity.distinct().listen((online) {
+    final current = ++generation;
+    rows?.cancel();
+    rows = null;
+    if (!online) {
+      sink.addSync(null);
+      return;
+    }
+    rows = listen().listen(
+      (data) {
+        if (current == generation) sink.addSync(data);
+      },
+      onError: (Object e, StackTrace stack) {
+        if (current == generation) sink.addErrorSync(e, stack);
+      },
+    );
+  }, onError: sink.addErrorSync);
+  sink.onCancel = () async {
+    generation++;
+    await network.cancel();
+    await rows?.cancel();
+  };
+});
+
+String _portraitPrefix(OwnerLogin owner) =>
+    'owner.portrait.v1.${jsonEncode([owner.project, owner.uid, owner.login])}.';
+
+OwnerLogin? ownerLoginFor(User? user, [FirebaseAuth? auth]) => user == null
+    ? null
+    : (
+        project: (auth ?? FirebaseAuth.instance).app.options.projectId,
+        uid: user.uid,
+        login: user.metadata.lastSignInTime?.millisecondsSinceEpoch,
+      );
+
+OwnerLogin? currentOwnerLogin() =>
+    ownerLoginFor(FirebaseAuth.instance.currentUser);
+
+class OwnerStartSession {
+  @visibleForTesting
+  OwnerStartSession.bound(
+    this.owner, {
+    OwnerLogin? Function() current = currentOwnerLogin,
+    String? Function(String) read = web.getSessionStorage,
+    void Function(String, String) write = web.setSessionStorage,
+    void Function(String) remove = web.removeSessionStorage,
+    DateTime Function() now = DateTime.now,
+  }) : _current = current,
+       _readStorage = read,
+       _writeStorage = write,
+       _removeStorage = remove,
+       _now = now;
+
+  final OwnerLogin owner;
+  final OwnerLogin? Function() _current;
+  final String? Function(String) _readStorage;
+  final void Function(String, String) _writeStorage;
+  final void Function(String) _removeStorage;
+  final DateTime Function() _now;
+  static OwnerStartSession? _active;
+  static StreamSubscription<User?>? _accounts;
+
+  String get _prefix => 'owner.start.v1.${owner.project}.';
+  bool get isCurrent => owner.login != null && _current() == owner;
+
+  static OwnerStartSession? forOwner(String uid) {
+    if (!kIsWeb) return null;
+    final auth = FirebaseAuth.instance;
+    final owner = ownerLoginFor(auth.currentUser);
+    if (owner == null || owner.uid != uid || owner.login == null) return null;
+    _accounts ??= auth.authStateChanges().listen((_) {
+      final previous = _active;
+      if (previous != null && !previous.isCurrent) {
+        previous._purge();
+        _active = null;
+      }
+    });
+    if (_active?.isCurrent == true) return _active;
+    _active?._purge();
+    return _active = OwnerStartSession.bound(owner);
+  }
+
+  // Onboarding state and portrait revisions belong to this exact sign-in.
+  Object? _read(String part) {
+    if (!isCurrent) return null;
+    final key = '$_prefix$part';
+    final raw = _readStorage(key);
+    if (raw == null) return null;
+    if (raw.length > 96 * 1024) {
+      _removeStorage(key);
+      return null;
+    }
+    try {
+      final entry = jsonDecode(raw) as Map<String, dynamic>;
+      final saved = DateTime.fromMillisecondsSinceEpoch(entry['at'] as int);
+      if (entry['uid'] == owner.uid &&
+          entry['login'] == owner.login &&
+          !saved.isAfter(_now())) {
+        return entry['data'];
+      }
+    } catch (_) {
+      // Malformed tab data is a cache miss.
+    }
+    _removeStorage(key);
+    return null;
+  }
+
+  void _write(String part, Object data) {
+    if (!isCurrent) return;
+    final key = '$_prefix$part';
+    final entry = jsonEncode({
+      'uid': owner.uid,
+      'login': owner.login,
+      'at': _now().millisecondsSinceEpoch,
+      'data': data,
+    });
+    _removeStorage(key);
+    if (entry.length <= 96 * 1024) _writeStorage(key, entry);
+  }
+
+  OwnerProfileStart? get profile {
+    final data = _read('profile');
+    if (data case {'onboarded': bool onboarded, 'guide': String? guide}) {
+      return (onboarded: onboarded, activeGuideId: guide);
+    }
+    return null;
+  }
+
+  void saveProfile(bool onboarded, String? guide) =>
+      _write('profile', {'onboarded': onboarded, 'guide': guide});
+
+  void invalidateProfile() {
+    if (isCurrent) _removeStorage('${_prefix}profile');
+  }
+
+  void invalidateList() {
+    if (isCurrent) {
+      _dropOldPortraits(const {});
+      _removeStorage('${_prefix}list');
+    }
+  }
+
+  void saveList(List<AvatarData> avatars) {
+    if (!isCurrent) return;
+    if (avatars.any((a) => a.userId != owner.uid || a.id.isEmpty)) {
+      invalidateList();
+      return;
+    }
+    final rows = avatars.map(OwnerAvatarRow.live).toList();
+    // Cache decoded image revisions only. Display names come from the listener.
+    final projection = [for (final row in rows) row._portraitEntry(owner)];
+    _dropOldPortraits(
+      projection.map((row) => row['photoKey']).whereType<String>().toSet(),
+    );
+    _write('list', projection);
+  }
+
+  void _dropOldPortraits(Set<String> currentKeys) {
+    for (final key in web.sessionKeys(_portraitPrefix(owner))) {
+      if (!currentKeys.contains(key)) _removeStorage(key);
+    }
+  }
+
+  void invalidateAvatar(String id) {
+    final rows = _read('list');
+    if (isCurrent &&
+        (profile?.activeGuideId == id ||
+            (rows is List &&
+                rows.any((row) => row is Map && row['id'] == id)))) {
+      clear();
+    }
+  }
+
+  void clear() {
+    if (isCurrent) _purge();
+  }
+
+  void _purge() {
+    _dropOldPortraits(const {});
+    _removeStorage('${_prefix}profile');
+    _removeStorage('${_prefix}list');
+  }
+}

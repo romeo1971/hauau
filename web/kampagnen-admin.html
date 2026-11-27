@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <title>Administration · Hauau</title>
+  <link rel="stylesheet" href="promotion.css">
+  <link rel="stylesheet" href="campaign-editions.css">
+  <link rel="stylesheet" href="campaign-admin.css">
+</head>
+<body>
+<header class="admin-header">
+  <div class="brand"><img src="assets/assets/logo/logo_hauau.png" width="1077" height="339" alt="hauau"><span>Administration</span></div>
+  <div class="header-controls">
+    <button id="menuToggle" aria-controls="tabs" aria-expanded="false" hidden>Menü</button>
+    <details id="account" hidden><summary>Konto</summary><span id="accountEmail"></span></details>
+  </div>
+</header>
+<main>
+  <form id="signin" class="auth-card" hidden>
+    <h1>Administration</h1><h2>Anmelden</h2>
+    <label>E-Mail<input name="email" type="email" autocomplete="username" required></label>
+    <label>Passwort<input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit" class="primary">Anmelden</button>
+  </form>
+  <section id="verifyAdmin" class="auth-card" hidden>
+    <h1>E-Mail-Adresse bestätigen</h1>
+    <p>Öffne den Bestätigungslink für <strong id="verifyEmail"></strong>. Danach kannst du hier die Verwaltung öffnen.</p>
+    <div id="verificationActions" class="actions"></div>
+  </section>
+  <p id="status" role="status"></p>
+  <div id="desk" hidden>
+    <nav id="tabs" aria-label="Adminbereiche"></nav>
+    <div class="workspace">
+      <div class="page-title"><h1 id="pageTitle">Kampagnen</h1><a id="discoverNext" href="#catalog" hidden>Zur Kampagnenauswahl <span aria-hidden="true">→</span></a><a href="#catalog" class="primary" id="startCampaign">Kampagne erstellen</a></div>
+      <section id="applications" class="panel" hidden><div class="block"><div class="section-head"><h2>Vorgeschlagene Medien</h2><div id="refreshApplications"></div></div><div class="candidate-list" id="ownerApplications"></div></div></section>
+      <section id="overview" class="panel" hidden>
+        <div class="block genre-library">
+          <h2>Vorlagen nach Musikstil</h2>
+          <div id="genreLibrary"></div>
+        </div>
+        <div class="block">
+          <div class="section-head"><h2>Kampagnen und Buchungen</h2><div id="refresh"></div></div>
+          <div id="bookings"></div>
+        </div>
+      </section>
+      <section id="discover" class="panel" hidden>
+        <form id="artistSearch" aria-labelledby="pageTitle">
+          <div class="artist-query">
+            <label id="artistInputLabel" for="search">
+              <span id="artistField" class="artist-sr">Tag</span>
+              <svg class="artist-lens" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+              <input id="search" type="search" maxlength="320" autocomplete="off" placeholder="Vollständiger Tag">
+            </label>
+            <button class="primary" id="artistSubmit" disabled>Suchen</button>
+          </div>
+          <div class="artist-toolbar">
+            <div id="artistChoices" role="group" aria-label="Suchfeld wählen"></div>
+            <div class="artist-tools">
+              <div class="artist-tool"><button id="artistDateToggle" type="button" class="artist-icon" aria-label="Letzter Login des Owners ab" title="Letzter Login des Owners ab" aria-expanded="false" aria-controls="artistDateField">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="15" rx="2.5"/><path d="M7.5 3.5v4m9-4v4m-13 3h17"/></svg>
+              </button>
+                <label id="artistDateField" hidden><span class="artist-sr" data-artist-label="since">Letzter Login des Owners ab</span><input id="artistSince" type="date"></label>
+              </div>
+              <div class="artist-tool"><label class="artist-icon artist-heart-toggle" title="Nach Herzen filtern">
+                <input id="useArtistHearts" type="checkbox" aria-label="Nach Herzen filtern" aria-controls="artistHeartThreshold">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20.2 5.4a5 5 0 0 0-7.1 0L12 6.6l-1.1-1.2a5 5 0 1 0-7.1 7.1L12 20.6l8.2-8.1a5 5 0 0 0 0-7.1Z"/></svg>
+              </label>
+                <label id="artistHeartThreshold" hidden><span class="artist-sr" data-artist-label="minimum">Mindestanzahl Herzen</span><input id="artistHearts" type="number" min="1" step="1" inputmode="numeric" value="1" required disabled></label>
+              </div>
+              <select id="artistSize" aria-label="Avatare pro Seite" title="Avatare pro Seite"><option>25</option><option>50</option><option>100</option></select>
+            </div>
+          </div>
+          <div id="artistApplied" class="artist-chips"></div>
+        </form>
+        <div id="artistResults" class="artist-list"></div><div id="artistPages" class="actions" aria-live="polite"></div>
+      </section>
+      <section id="catalog" class="panel" hidden>
+        <nav id="editorNav" aria-label="Kampagne bearbeiten">
+          <a href="#catalog" data-step="media">Auswahl</a>
+          <a href="#catalog/landingpage" data-step="landingpage">Stilvorschau</a>
+          <a href="#catalog/einladung" data-step="einladung">Einladung</a>
+        </nav>
+        <div id="media" class="editor-step">
+          <div class="block"><h2>Kampagnenplätze</h2>
+            <div class="row"><label>Anzahl der Plätze<select id="seatLimit"><option>1</option><option>2</option><option>3</option><option selected>4</option></select></label>
+            <label>Musikstil<select id="roundGenre"></select></label></div><div id="seatGrid" class="seat-grid"></div></div>
+          <div class="block"><div class="section-head"><h2>Einladungsliste</h2><span id="mediaCount" class="count"></span></div>
+            <div id="selection" class="candidate-list"></div><div id="aiControls" class="actions"></div></div>
+          <div class="block"><div class="section-head"><h2>Gemerkte Medien</h2><a href="#discover">Avatare finden</a></div><div id="markedList" class="candidate-list"></div></div>
+          <div class="block"><h2>Pool für diesen Musikstil</h2><div id="poolList" class="candidate-list"></div></div>
+          <a class="next-step primary" href="#catalog/einladung">Einladung vorbereiten →</a>
+        </div>
+        <div id="landingpage" class="editor-step" hidden>
+          <div class="block">
+            <h2>Musikvorlagen</h2><p>Für den fertigen Onepager wählt Hauau automatisch eine der drei Vorlagen deines Musikstils.</p><nav id="genreTabs" aria-label="Musikstil"></nav>
+            <div id="editionChoices" aria-label="Landingpage wählen"></div>
+          </div>
+          <div class="block">
+            <div class="section-head"><h2>Titel und Gestaltung</h2><span class="count" id="chosenEdition"></span></div>
+            <label>Gespeicherte Vorlage<select id="templates"></select></label>
+            <div class="row"><label>Titel<input id="title" maxlength="180"></label><label>Akzentfarbe<input id="color" type="color" value="#c676bb"></label>
+            <label id="legacyLayout">Layout<select id="layout"><option value="grid">Galerie</option><option value="editorial">Untereinander</option></select></label></div>
+            <label>Beschreibung<textarea id="description" maxlength="1600"></textarea></label><div id="templateActions" class="actions"></div>
+          </div>
+          <a class="next-step" href="#catalog/einladung">Einladung vorbereiten →</a>
+        </div>
+        <div id="einladung" class="editor-step" hidden>
+          <div class="block"><h2>Owner einladen</h2><p id="inviteSummary"></p>
+            <label class="toggle-label"><input type="checkbox" id="paid" checked> Bezahlte Werbeplätze auf Meta und TikTok</label>
+            <div class="row"><label>Zustimmen bis<input id="deadline" type="datetime-local"></label><label>Start<input id="start" type="datetime-local"></label><label>Ende<input id="end" type="datetime-local"></label></div>
+          </div>
+          <fieldset class="block" id="ads" hidden><legend>Konditionen</legend><p id="budget"></p>
+            <div class="row"><label>Meta-Anteil am Werbebudget (€)<input type="number" id="metaBudget" min=".01" step=".01"></label><label>Rabatt auf die Kampagnengebühr (%)<input type="number" id="discount" min="0" max="100"></label></div>
+            <p>Hauau bucht die Anzeigen nach vollständiger Finanzierung über die <a href="#connections">verbundenen Werbekonten</a>.</p>
+          </fieldset>
+          <div id="target" class="block"></div><div class="actions" id="invite"></div>
+        </div>
+      </section>
+      <section id="pricing" class="panel" hidden>
+        <div class="block"><h2>Tarife und Rabatte</h2><div id="tariffs"></div></div>
+        <div class="block"><h2>Creditpakete</h2><div id="packs"></div><div class="actions" id="priceActions"></div></div>
+      </section>
+      <section id="sponsoring" class="panel" hidden><div class="block"><h2>Sponsorplatz für 100 Einblendungen</h2><label>Avatar-ID des Fan-Chats<input id="avatar"></label><label>Name des Werbepartners<input id="partner"></label><div id="sponsorActions" class="actions"></div></div></section>
+      <section id="declarations" class="panel" hidden><div class="block"><div class="section-head"><h2>Kündigungen und Widerrufe</h2><div id="declarationActions"></div></div><div id="requests"></div></div></section>
+      <section id="gifts" class="panel" hidden>
+        <div class="block"><h2>Guthaben verwalten</h2><form id="giftForm">
+          <div class="row"><label>Aktion<select name="operation"><option value="gift">Credits schenken</option><option value="debit">Credits abziehen</option><option value="freeze">Guthaben sperren</option><option value="unfreeze">Guthaben freigeben</option><option value="holdPayout">Auszahlungen sperren</option><option value="releasePayout">Auszahlungen freigeben</option></select></label><label>E-Mail des registrierten Empfängers<input name="recipient" type="email" required></label></div>
+          <div class="row"><label>Anzahl Credits<input name="credits" type="number" min="1" step="1" required></label><label>Begründung<input name="reason" maxlength="500"></label></div>
+          <button class="primary" type="submit">Buchung bestätigen</button>
+        </form><div id="walletLookup"></div></div>
+        <div class="block"><h2>Buchungsverlauf</h2><div id="walletLog"></div><div id="walletPages"></div></div>
+        <details class="block"><summary>Stripe-Auszahlungsgebühr</summary><p id="feePolicy"></p>
+          <label>Wer zahlt laut Stripe-Vertrag?<select id="feePayer"><option value="">Auswählen</option><option value="platform">Hauau gibt die Gebühr weiter</option><option value="direct">Stripe belastet das Verkäuferkonto</option></select></label>
+          <div class="row"><label>Festbetrag je Auszahlung (Cent)<input type="number" id="payoutFixed" min="0" step="1"></label><label>Prozent je Auszahlung<input type="number" id="payoutPercent" min="0" max="99.99" step="0.01"></label></div><div class="actions" id="savePayoutFee"></div></details>
+      </section>
+      <section id="connections" class="panel" hidden>
+        <div class="block"><h2>Verbundene Werbekonten</h2><p>Über diese Konten bucht Hauau die Anzeigen für bezahlte Kampagnen in <strong id="connectionProject"></strong>. Die Verbindung wird einmal je Plattform eingerichtet.</p><div class="actions" id="refreshConnections"></div></div>
+        <div id="connectionForms"></div>
+      </section>
+      <section id="roles" class="panel" hidden><div class="block"><h2>Admin ernennen</h2><label>Bestätigte E-Mail-Adresse des Hauau-Kontos<input id="adminEmail" type="email"></label><div id="appoint" class="actions"></div></div></section>
+    </div>
+  </div>
+</main>
+<dialog id="mediaDialog" aria-labelledby="mediaTitle">
+  <div class="dialog-bar"><div><small id="mediaContext"></small><strong id="mediaTitle"></strong></div><button id="closeMedia" type="button">Schließen</button></div>
+  <div id="mediaView" aria-live="polite"></div><button id="retryMedia" type="button" hidden>Erneut laden</button>
+</dialog>
+<dialog id="previewDialog" aria-label="Onepager-Vorschau"><div class="dialog-bar"><strong>Onepager-Vorschau</strong><button id="closePreview" type="button">Schließen</button></div><div id="preview"></div></dialog>
+<dialog id="adClipDialog" aria-labelledby="adClipTitle">
+  <div class="dialog-bar"><strong id="adClipTitle">Videoanzeigen</strong><button type="button" data-close>Schließen</button></div>
+  <label>Kampagnenmedium<select></select></label>
+  <p role="status"></p><button type="button" data-retry hidden>Erneut prüfen</button>
+  <video controls playsinline hidden aria-label="Fertige Videoanzeige"></video>
+</dialog>
+<script type="importmap">
+{"imports":{"./campaign-curation.js":"./campaign-curation.js?cliplist=4","./campaign-media-view.js":"./campaign-media-view.js?cliplist=4"}}
+</script>
+<script type="module" src="campaign-admin.js"></script>
+</body>
+</html>

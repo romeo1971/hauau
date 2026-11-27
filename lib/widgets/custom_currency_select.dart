@@ -14,16 +14,18 @@ class CustomCurrencySelect extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: 36,
+      width: value.length > 1 ? 52 : 36,
       height: 28,
       child: Align(
         alignment: Alignment.center,
         child: DropdownButtonHideUnderline(
           child: DropdownButton<String>(
             value: value.isEmpty ? '€' : value,
-            items: const [
-              DropdownMenuItem(value: '€', child: Text('€')),
-              DropdownMenuItem(value: '\$', child: Text('\$')),
+            items: [
+              const DropdownMenuItem(value: '€', child: Text('€')),
+              const DropdownMenuItem(value: '\$', child: Text('\$')),
+              if (value.isNotEmpty && value != '€' && value != r'$')
+                DropdownMenuItem(value: value, child: Text(value)),
             ],
             onChanged: onChanged,
             style: const TextStyle(

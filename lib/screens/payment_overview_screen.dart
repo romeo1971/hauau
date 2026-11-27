@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -6,6 +7,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import '../models/user_profile.dart';
 import 'transactions_screen.dart';
+import '../widgets/storage_plan_card.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
 
 /// Zahlungs-Übersicht: Credits, Transaktionen, Zahlungsmethoden, Warenkorb
 class PaymentOverviewScreen extends StatefulWidget {
@@ -18,6 +22,8 @@ class PaymentOverviewScreen extends StatefulWidget {
 class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
   UserProfile? _userProfile;
   bool _loading = true;
+  bool _checkingReturn = false;
+  StreamSubscription<User?>? _accounts;
 
   Widget _gmbcSpinner({double size = 32, double strokeWidth = 3}) {
     return SizedBox(
@@ -40,91 +46,118 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
   @override
   void initState() {
     super.initState();
-    _loadUserProfile();
-    // Prüfe übergebene sessionId (bevorzugt) oder Fallback auf URL-Parameter
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    _accounts = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (!mounted) return;
+      setState(() {
+        _userProfile = null;
+        _loading = user != null;
+      });
+      if (user == null) return;
+      _loadUserProfile(user);
       _checkSuccessArgOrUrl();
     });
   }
 
-  Future<void> _loadUserProfile() async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
+  @override
+  void dispose() {
+    _accounts?.cancel();
+    super.dispose();
+  }
 
+  Future<void> _loadUserProfile(User user) async {
     try {
       final doc = await FirebaseFirestore.instance
           .collection('users')
           .doc(user.uid)
           .get();
 
-      if (doc.exists) {
-        setState(() {
-          _userProfile = UserProfile.fromMap(doc.data()!);
-          _loading = false;
-        });
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        return;
       }
-    } catch (e) {
-      debugPrint('Fehler beim Laden des Profils: $e');
-      setState(() => _loading = false);
+      setState(() {
+        _userProfile = doc.exists
+            ? UserProfile.fromMap({...doc.data()!, 'uid': doc.id})
+            : null;
+        _loading = false;
+      });
+    } catch (_) {
+      if (mounted && FirebaseAuth.instance.currentUser?.uid == user.uid) {
+        setState(() => _loading = false);
+      }
     }
   }
 
-  void _checkSuccessArgOrUrl() async {
+  Future<void> _checkSuccessArgOrUrl() async {
+    if (_checkingReturn) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
+    final args = ModalRoute.of(context)?.settings.arguments as Map?;
+    final uri = Uri.base;
+    final sessionId =
+        args?['sessionId'] as String? ??
+        (uri.queryParameters['success'] == 'true'
+            ? uri.queryParameters['session_id']
+            : null);
+    if (sessionId == null || sessionId.isEmpty) return;
+    _checkingReturn = true;
     try {
-      // 1) Route‑Argument bevorzugt (kommt vom Credits‑Shop Redirect)
-      final args = ModalRoute.of(context)?.settings.arguments as Map?;
-      final argSession = args != null ? (args['sessionId'] as String?) : null;
-      if (argSession != null && argSession.isNotEmpty) {
-        final prefs = await SharedPreferences.getInstance();
-        final last = prefs.getString('last_stripe_session_id');
-        if (last == argSession) return; // schon gezeigt
-        await _showSuccessDialog(argSession);
-        await prefs.setString('last_stripe_session_id', argSession);
+      final prefs = await SharedPreferences.getInstance();
+      final key = 'stripe_return:$uid:$sessionId';
+      if (prefs.getBool(key) == true ||
+          !mounted ||
+          FirebaseAuth.instance.currentUser?.uid != uid) {
         return;
       }
-      // 2) Fallback: URL‑Parameter (falls direkt aufgerufen)
-      final uri = Uri.base;
-      final success = uri.queryParameters['success'] == 'true';
-      final sessionId = uri.queryParameters['session_id'];
-      if (success && sessionId != null && sessionId.isNotEmpty) {
-        final prefs = await SharedPreferences.getInstance();
-        final last = prefs.getString('last_stripe_session_id');
-        if (last == sessionId) return; // schon gezeigt
-        await _showSuccessDialog(sessionId);
-        await prefs.setString('last_stripe_session_id', sessionId);
+      if (await _showSuccessDialog(sessionId, uid)) {
+        await prefs.setBool(key, true);
       }
-    } catch (_) {}
+    } finally {
+      _checkingReturn = false;
+    }
   }
 
-  Future<void> _showSuccessDialog(String sessionId) async {
+  Future<bool> _showSuccessDialog(String sessionId, String uid) async {
     try {
       final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
       final fn = fns.httpsCallable('getCreditsCheckoutDetails');
-      final res = await fn.call({ 'sessionId': sessionId });
+      final res = await fn.call({'sessionId': sessionId});
       final data = Map<String, dynamic>.from(res.data as Map);
       final credits = data['credits'] as int? ?? 0;
       final amountTotal = (data['amountTotal'] as int? ?? 0) / 100.0;
       final currency = (data['currency'] as String? ?? 'eur').toUpperCase();
-      if (!mounted) return;
-      showDialog(
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) {
+        return false;
+      }
+      await showDialog(
         context: context,
         builder: (context) => AlertDialog(
           backgroundColor: const Color(0xFF1A1A1A),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
           title: Row(
             children: const [
               Icon(Icons.check_circle, color: Colors.white, size: 28),
               SizedBox(width: 12),
-              Text('Zahlung erfolgreich', style: TextStyle(color: Colors.white, fontSize: 18)),
+              Text(
+                'Zahlung erfolgreich',
+                style: TextStyle(color: Colors.white, fontSize: 18),
+              ),
             ],
           ),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Credits: $credits', style: const TextStyle(color: Colors.white, fontSize: 16)),
+              Text(
+                'Credits: $credits',
+                style: const TextStyle(color: Colors.white, fontSize: 16),
+              ),
               const SizedBox(height: 8),
-              Text('Betrag: ${amountTotal.toStringAsFixed(2)} $currency', style: const TextStyle(color: Colors.white70)),
+              Text(
+                'Betrag: ${amountTotal.toStringAsFixed(2)} $currency',
+                style: const TextStyle(color: Colors.white70),
+              ),
             ],
           ),
           actions: [
@@ -135,11 +168,25 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
           ],
         ),
       );
-    } catch (e) {
-      if (!mounted) return;
+      return true;
+    } catch (_) {
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) {
+        return false;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Zahlungsdetails konnten nicht geladen werden: $e')),
+        SnackBar(
+          content: Text(
+            context.read<LocalizationService>().t('training.pending'),
+          ),
+          action: SnackBarAction(
+            label: MaterialLocalizations.of(
+              context,
+            ).refreshIndicatorSemanticLabel,
+            onPressed: _checkSuccessArgOrUrl,
+          ),
+        ),
       );
+      return false;
     }
   }
 
@@ -170,6 +217,11 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
                   _buildCreditsCard(),
                   const SizedBox(height: 24),
 
+                  if (FirebaseAuth.instance.currentUser?.uid
+                      case final String uid) ...[
+                    StoragePlanCard(key: ValueKey(uid), uid: uid),
+                    const SizedBox(height: 16),
+                  ],
                   // Haupt-Aktionen
                   _buildActionCard(
                     icon: Icons.diamond,
@@ -196,15 +248,18 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
                   ),
                   const SizedBox(height: 16),
 
-                  // _buildActionCard(
-                  //   icon: Icons.payment,
-                  //   title: 'Zahlungsmethoden',
-                  //   subtitle: 'Kreditkarten verwalten',
-                  //   onTap: () {
-                  //     Navigator.pushNamed(context, '/payment-methods');
-                  //   },
-                  // ),
-                  // const SizedBox(height: 16),
+                  _buildActionCard(
+                    icon: Icons.payment,
+                    title: context.watch<LocalizationService>().t(
+                      'menu.paymentMethods',
+                    ),
+                    subtitle: context.watch<LocalizationService>().t(
+                      'profile.paymentSettings',
+                    ),
+                    onTap: () =>
+                        Navigator.pushNamed(context, '/payment-methods'),
+                  ),
+                  const SizedBox(height: 16),
 
                   // _buildActionCard(
                   //   icon: Icons.shopping_cart,

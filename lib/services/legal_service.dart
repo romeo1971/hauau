@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import '../models/legal_page.dart';
+import '../models/hauau_legal_text.dart';
 
 class LegalService {
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
@@ -69,12 +70,8 @@ class LegalService {
       final user = _auth.currentUser;
       if (user == null) return false;
 
-      final doc = await _firestore.collection('users').doc(user.uid).get();
-
-      if (doc.exists && doc.data() != null) {
-        return (doc.data()!['isAdmin'] as bool?) ?? false;
-      }
-      return false;
+      final token = await user.getIdTokenResult();
+      return token.claims?['isAdmin'] == true;
     } catch (e) {
       debugPrint('Error checking admin status: $e');
       return false;
@@ -125,57 +122,11 @@ class LegalService {
   String _getDefaultContent(String type) {
     switch (type) {
       case 'terms':
-        return '''
-1. Geltungsbereich
-Diese Allgemeinen Geschäftsbedingungen gelten für alle Leistungen der Sunriza App.
-
-2. Vertragsschluss
-Der Vertrag kommt durch die Registrierung in der App zustande.
-
-3. Leistungen
-Wir bieten AI-Avatar-Erstellung und Chat-Services.
-
-4. Haftung
-Die Haftung richtet sich nach den gesetzlichen Bestimmungen.
-
-Stand: ${DateTime.now().year}
-        ''';
+        return HauauLegalText.terms;
       case 'imprint':
-        return '''
-Angaben gemäß § 5 TMG
-
-Verantwortlich für den Inhalt:
-[Firmenname]
-[Adresse]
-[PLZ Ort]
-
-Kontakt:
-E-Mail: info@sunriza.com
-Telefon: [Telefonnummer]
-
-Registereintrag:
-[Handelsregister-Informationen]
-
-Stand: ${DateTime.now().year}
-        ''';
+        return HauauLegalText.imprint;
       case 'privacy':
-        return '''
-Datenschutzerklärung
-
-1. Datenerhebung
-Wir erheben personenbezogene Daten nur im Rahmen der App-Nutzung.
-
-2. Verwendung
-Die Daten werden zur Bereitstellung unserer Services verwendet.
-
-3. Speicherung
-Daten werden sicher in Firebase gespeichert.
-
-4. Ihre Rechte
-Sie haben das Recht auf Auskunft, Berichtigung und Löschung.
-
-Stand: ${DateTime.now().year}
-        ''';
+        return HauauLegalText.privacy;
       default:
         return 'Hier können rechtliche Informationen eingefügt werden.';
     }

@@ -1,29 +1,55 @@
 import 'dart:typed_data';
 import 'package:crop_your_image/crop_your_image.dart' as cyi;
+import 'package:flutter/foundation.dart' show compute, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:provider/provider.dart';
 import '../../services/localization_service.dart';
 import '../../theme/app_theme.dart';
+import '../../web/web_helpers.dart' as web;
 
 class ProfileImageCropDialog extends StatefulWidget {
   final Uint8List image;
   const ProfileImageCropDialog({super.key, required this.image});
 
+  static const _maxEdge = 2048;
+
+  static Future<Uint8List> prepareForCrop(Uint8List bytes) {
+    const heifBrands = {
+      'heic',
+      'heix',
+      'hevc',
+      'hevx',
+      'heim',
+      'heis',
+      'hevm',
+      'hevs',
+      'mif1',
+      'msf1',
+    };
+    if (bytes.length >= 16 &&
+        String.fromCharCodes(bytes, 4, 8) == 'ftyp' &&
+        heifBrands.contains(String.fromCharCodes(bytes, 8, 12))) {
+      return web.decodeProfileHeif(bytes, _maxEdge);
+    }
+    return compute(prepare, bytes);
+  }
+
   static Uint8List prepare(Uint8List bytes) {
     img.Image? decoded;
     try {
       decoded = img.decodeImage(bytes);
-    } on RangeError {
+    } catch (_) {
+      // The native and browser codecs report malformed input differently.
       throw const FormatException('JPEG / PNG / WebP');
     }
     if (decoded == null) throw const FormatException('JPEG / PNG / WebP');
     var image = img.bakeOrientation(decoded);
-    if (image.width > 2048 || image.height > 2048) {
+    if (image.width > _maxEdge || image.height > _maxEdge) {
       image = img.copyResize(
         image,
-        width: image.width > image.height ? 2048 : null,
-        height: image.height >= image.width ? 2048 : null,
+        width: image.width > image.height ? _maxEdge : null,
+        height: image.height >= image.width ? _maxEdge : null,
       );
     }
     return image.hasAlpha
@@ -39,6 +65,24 @@ class _ProfileImageCropDialogState extends State<ProfileImageCropDialog> {
   final controller = cyi.CropController();
   bool ready = false;
   bool submitted = false;
+  Rect? imageCropRect;
+
+  Future<void> _submit() async {
+    if (!ready || submitted) return;
+    final rect = imageCropRect;
+    setState(() => submitted = true);
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    if (kIsWeb && rect != null) {
+      final bytes = await web.cropProfileImage(widget.image, rect);
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (bytes != null) {
+        Navigator.pop(context, cyi.CropSuccess(bytes));
+        return;
+      }
+    }
+    controller.crop();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -53,24 +97,58 @@ class _ProfileImageCropDialogState extends State<ProfileImageCropDialog> {
         child: Column(
           children: [
             Expanded(
-              child: cyi.Crop(
-                controller: controller,
-                image: widget.image,
-                aspectRatio: 9 / 16,
-                baseColor: Colors.black,
-                maskColor: Colors.black38,
-                onStatusChanged: (status) {
-                  final canCrop = status == cyi.CropStatus.ready;
-                  if (mounted && ready != canCrop) {
-                    setState(() => ready = canCrop);
-                  }
-                },
-                onCropped: (result) {
-                  if (!mounted || ModalRoute.of(context)?.isCurrent != true) {
-                    return;
-                  }
-                  Navigator.pop(context, result);
-                },
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  IgnorePointer(
+                    ignoring: submitted,
+                    child: cyi.Crop(
+                      controller: controller,
+                      image: widget.image,
+                      aspectRatio: 9 / 16,
+                      onMoved: (_, rect) => imageCropRect = rect,
+                      baseColor: Colors.black,
+                      maskColor: Colors.black38,
+                      onStatusChanged: (status) {
+                        final canCrop = status == cyi.CropStatus.ready;
+                        if (mounted && ready != canCrop) {
+                          setState(() => ready = canCrop);
+                        }
+                      },
+                      onCropped: (result) {
+                        if (!mounted ||
+                            ModalRoute.of(context)?.isCurrent != true) {
+                          return;
+                        }
+                        Navigator.pop(context, result);
+                      },
+                    ),
+                  ),
+                  if (submitted)
+                    if (imageCropRect case final Rect rect)
+                      ColoredBox(
+                        color: Colors.black,
+                        child: FittedBox(
+                          fit: BoxFit.contain,
+                          child: SizedBox(
+                            width: rect.width,
+                            height: rect.height,
+                            child: Stack(
+                              children: [
+                                Positioned(
+                                  left: -rect.left,
+                                  top: -rect.top,
+                                  child: Image.memory(
+                                    widget.image,
+                                    excludeFromSemantics: true,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                ],
               ),
             ),
             const SizedBox(height: 12),
@@ -96,16 +174,22 @@ class _ProfileImageCropDialogState extends State<ProfileImageCropDialog> {
                       ).extension<AppGradients>()!.magentaBlue,
                     ),
                     child: TextButton(
-                      onPressed: ready && !submitted
-                          ? () {
-                              setState(() => submitted = true);
-                              controller.crop();
-                            }
-                          : null,
-                      child: Text(
-                        loc.t('avatars.details.cropImage'),
-                        style: const TextStyle(color: Colors.white),
-                      ),
+                      onPressed: ready && !submitted ? _submit : null,
+                      child: submitted
+                          ? SizedBox.square(
+                              dimension: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                                semanticsLabel: loc.t(
+                                  'avatars.details.cropImage',
+                                ),
+                              ),
+                            )
+                          : Text(
+                              loc.t('avatars.details.cropImage'),
+                              style: const TextStyle(color: Colors.white),
+                            ),
                     ),
                   ),
                 ),

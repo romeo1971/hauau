@@ -3,9 +3,10 @@ import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, mapEquals, setEquals;
 import '../models/avatar_data.dart';
 import '../models/media_models.dart';
+import '../models/profile_media.dart';
 import 'gallery_session_cache.dart';
 import '../web/web_helpers.dart' as web;
 import '../web/gallery_preview_store_stub.dart'
@@ -119,15 +120,35 @@ class AvatarSectionSession {
   Stream<void> get closed => _closed.stream;
   final _galleryChanges = StreamController<AvatarMediaType>.broadcast();
   Stream<AvatarMediaType> get galleryChanges => _galleryChanges.stream;
+  final _gallerySettingsChanges =
+      StreamController<Map<String, dynamic>>.broadcast();
+  Stream<Map<String, dynamic>> get gallerySettingsChanges =>
+      _gallerySettingsChanges.stream;
+  Map? _lastPricing;
+  Set<String>? _lastExclusions;
 
   void recordGalleryMedia(AvatarMediaType type, List<AvatarMedia> rows) {
-    galleryCache.saveMedia(type, rows);
+    if (kIsWeb) galleryCache.saveMedia(type, rows);
     _galleryChanges.add(type);
   }
 
   void _acceptOwner(_Doc doc) {
     _avatar = doc;
     if (!doc.metadata.isFromCache && !doc.metadata.hasPendingWrites) {
+      final fields = doc.data()!;
+      final pricing = fields['globalPricing'] as Map?;
+      final excluded = ProfileMedia.galleryExclusions(fields);
+      if (!setEquals(_lastExclusions, excluded) ||
+          AvatarMediaType.values.any(
+            (type) => !mapEquals(
+              _lastPricing?[type.name] as Map?,
+              pricing?[type.name] as Map?,
+            ),
+          )) {
+        _gallerySettingsChanges.add(fields);
+      }
+      _lastPricing = pricing;
+      _lastExclusions = excluded;
       _restoredGallery = null;
       _confirmingOwner?.complete(doc);
       _confirmingOwner = null;
@@ -214,6 +235,7 @@ class AvatarSectionSession {
     _closed.add(null);
     unawaited(_closed.close());
     unawaited(_galleryChanges.close());
+    unawaited(_gallerySettingsChanges.close());
     unawaited(preview_store.clearScope(_previewScope));
     if (identical(_sessions[avatarId], this)) _sessions.remove(avatarId);
     _owner?.cancel();

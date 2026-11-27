@@ -1,20 +1,27 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import '../web/web_helpers.dart' as web;
 
 class LocalizationService extends ChangeNotifier {
+  LocalizationService({String? preloadLanguageCode}) {
+    if (preloadLanguageCode != null) {
+      unawaited(useLanguageCode(preloadLanguageCode));
+    }
+  }
+
   String? _loadedCode;
+  String? _requestedCode;
   Map<String, String> _strings = {};
 
-  String? _previewCode;
-  Map<String, String>? _previewStrings;
-
-  String get activeCode => _previewCode ?? _loadedCode ?? 'en';
+  String get activeCode => _loadedCode ?? 'en';
+  String? get requestedCode => _requestedCode;
+  bool hasLoaded(String? code) => _loadedCode == code && _strings.isNotEmpty;
 
   String t(String key, {Map<String, String>? params}) {
-    final table = _previewStrings ?? _strings;
-    var value = table[key] ?? key;
+    var value = _strings[key] ?? key;
     if (params != null) {
       params.forEach((k, v) {
         value = value.replaceAll('{$k}', v);
@@ -25,39 +32,30 @@ class LocalizationService extends ChangeNotifier {
 
   Future<void> useLanguageCode(String? code) async {
     final target = (code == null || code.isEmpty) ? 'en' : code;
-    if (_loadedCode == target && _previewCode == null) return;
+    if (_requestedCode == target) return;
+    _requestedCode = target;
+    final strings = await _loadJsonFor(target);
+    if (_requestedCode != target) return;
+    _strings = strings;
     _loadedCode = target;
-    _strings = await _loadJsonFor(target);
-    _previewCode = null;
-    _previewStrings = null;
-    notifyListeners();
-  }
-
-  Future<void> setPreviewLanguage(String code) async {
-    if (_previewCode == code) return;
-    _previewCode = code;
-    _previewStrings = await _loadJsonFor(code);
-    notifyListeners();
-  }
-
-  void clearPreview() {
-    if (_previewCode == null) return;
-    _previewCode = null;
-    _previewStrings = null;
+    web.recordStartupLocale(target);
     notifyListeners();
   }
 
   Future<Map<String, String>> _loadJsonFor(String code) async {
-    final candidates = <String>[
+    final candidates = <String>{
       'assets/lang/$code.json',
       'assets/lang/${code.split('-').first}.json',
       'assets/lang/en.json',
-    ];
+    };
     for (final path in candidates) {
       try {
-        final data = await rootBundle.loadString(path);
-        final Map<String, dynamic> jsonMap = json.decode(data);
-        return jsonMap.map((k, v) => MapEntry(k, v.toString()));
+        return await rootBundle.loadStructuredData<Map<String, String>>(path, (
+          data,
+        ) async {
+          final Map<String, dynamic> jsonMap = json.decode(data);
+          return jsonMap.map((k, v) => MapEntry(k, v.toString()));
+        });
       } catch (_) {
         // try next
       }

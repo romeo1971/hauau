@@ -1,3 +1,4 @@
+import { liveVoiceChat } from './chatCapabilities';
 /**
  * Haupt-Cloud Function für Live AI-Assistenten
  * Stand: 04.09.2025 - Mit geklonter Stimme und Echtzeit-Video-Lippensynchronisation
@@ -11,6 +12,7 @@ import { generateSpeech } from './textToSpeech';
 import { generateLipsyncVideo, validateVideoRequest } from './vertexAI';
 import { getConfig } from './config';
 import { RAGService } from './rag_service';
+import { authorizeAvatar, authorizedMaintenance, verifiedCaller } from './avatarHttpAccess';
 import fetch from 'node-fetch';
 // import OpenAI from 'openai'; // Nicht benötigt, nutzen native fetch
 import { PassThrough } from 'stream';
@@ -21,23 +23,39 @@ import * as os from 'os';
 import { randomUUID } from 'crypto';
 import * as path from 'path';
 import sharp from 'sharp';
+import { applyAudioThumbnail, createAudioWaveform } from './audioWaveform';
+import { cleanupDeletedMedia, cleanupDeletedAsset, cleanupDeletedObject, cleanupRevisionJob, cleanupCancelledGalleryUpload, resolveAbandonedGalleryUpload, reconcileGalleryUploads } from './mediaDeletion';
+import { attachVideoPoster, mediaDocuments, needsVideoPoster, repairDocumentThumbs, repairOriginalName,
+  repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged } from './mediaMaintenance';
 import * as functionsStorage from 'firebase-functions/v2/storage';
 import { onRequest } from 'firebase-functions/v2/https';
 
 // Exports
 export * from './avatarChat';
+export {artistIndex} from './campaignArtistIndex';
+export {getPublicAvatars, notifyPublicAvatarChange} from './publicAvatarDirectory';
+export {getMomentAvatarLabels} from './momentAvatarLabels';
 export * from './memoryApi';
+export * from './avatarMemoryFiles';
 export * from './factReview';
 export * from './providerMedia';
 export * from './stripeCheckout';
+export {manageStorageSubscription} from './storageSubscription';
+export {reserveOwnerStorage, ownerObjectFinalized, ownerObjectDeleted} from './ownerStorage';
 export * from './invoiceGenerator';
-export * from './mediaCheckout';
+export {
+  cancelMediaCheckout, copyMediaToMoments, createMediaCheckoutSession,
+  handleMediaPurchaseWebhook, mediaCheckoutWebhook,
+} from './mediaCheckout';
 export * from './stripeConnect';
+export {sellerWithdrawal} from './sellerWithdrawal';
 export * from './paymentMethods';
 export * from './mediaPurchase';
+export { onCreditMediaStageExpired } from './mediaCreditStaging';
+export { getMediaTimelineOffers } from './mediaTimeline';
+export { getMediaOfferPreview } from './mediaOfferPreview';
+export {queueVideoPreview, queueReplacedVideoObject, generateVideoPreview, backfillVideoPreviews} from './videoPreviewJobs';
 
-// Explizite Re-Exports für mediaCheckout
-export { copyMediaToMoments, createMediaCheckoutSession, mediaCheckoutWebhook, handleMediaPurchaseWebhook } from './mediaCheckout';
 // Entfernt: Social-APIs (Instagram/Facebook) und serverseitige Social-Caches.
 // Wir arbeiten ausschließlich mit clientseitigen Embeds (blockquote + embed.js).
 // export * from './social';
@@ -76,7 +94,6 @@ export const generateLiveVideo = functions
       try {
         console.log('=== Live Video Generation Request ===');
         console.log('Method:', req.method);
-        console.log('Headers:', req.headers);
         
         // Nur POST Requests erlauben
         if (req.method !== 'POST') {
@@ -91,7 +108,7 @@ export const generateLiveVideo = functions
           return;
         }
 
-        console.log(`Verarbeite Text: "${text.substring(0, 100)}..."`);
+        console.log('Live video input length:', text.length);
 
         // Konfiguration laden
         const config = await getConfig();
@@ -155,9 +172,9 @@ export const generateLiveVideo = functions
           try {
             const [url] = await bucket2.file(debugPath).getSignedUrl({ action: 'read', expires: Date.now() + 7*24*3600*1000 });
             signedUrl = url;
-            console.log('Lipsync saved to:', url);
+            console.log('Lipsync recording stored');
           } catch (e) {
-            console.warn('Signed URL error:', e);
+            console.warn('Signed URL creation failed');
           }
         });
 
@@ -172,7 +189,7 @@ export const generateLiveVideo = functions
           if (signedUrl) {
             try { res.setHeader('X-Video-URL', signedUrl); } catch {}
           }
-          console.log('Video-Stream beendet', signedUrl ? `URL: ${signedUrl}` : '');
+          console.log('Video-Stream beendet');
           res.end();
         });
 
@@ -194,7 +211,7 @@ export const generateLiveVideo = functions
         });
 
       } catch (error) {
-        console.error('Fehler in generateLiveVideo:', error);
+        console.error('generateLiveVideo fehlgeschlagen');
         
         if (!res.headersSent) {
           res.status(500).json({ 
@@ -205,6 +222,13 @@ export const generateLiveVideo = functions
       }
     });
   });
+
+export {avatarPreparedContent} from './preparedContent';
+export {promotionAction} from './promotions';
+export {suggestCampaignCandidates} from './campaignDiscovery';
+export {manageAdConnections} from './adConnections';
+export {processPromotionCampaigns,paidPromotion,startCampaignAdBooking,retryCampaignAdBookings} from './campaignDelivery';
+export {syncPreparedAnswer, preparedChatContext} from './preparedAnswerIndex';
 
 // Spiegelung: invoiceAnchors → Transaktion (verhindert UI‑Flackern und doppelte Reads)
 // Entfernt: Spiegelung aus einer separaten Collection. Anchordaten liegen direkt unter
@@ -255,6 +279,7 @@ export const testTTS = functions
           return;
         }
 
+        if (!liveVoiceChat()) { res.sendStatus(404); return; }
         const { text, voiceId, modelId, stability, similarity } = req.body || {};
         
         if (!text) {
@@ -299,16 +324,11 @@ export const testTTS = functions
               res.send(buf);
               return;
             } else {
-              // Fehlerdetails ausgeben, damit wir wissen, warum ElevenLabs nicht liefert
-              let errText = '';
-              try {
-                errText = await (r as any).text();
-              } catch {}
-              console.warn(`ElevenLabs antwortete mit Status ${r.status}: ${r.statusText} | ${errText?.slice(0,400)}`);
+              console.warn('ElevenLabs TTS HTTP', r.status);
               throw new Error(`ElevenLabs HTTP ${r.status}`);
             }
           } catch (e) {
-            console.warn('ElevenLabs TTS fehlgeschlagen, fallback auf Google TTS:', e);
+            console.warn('ElevenLabs TTS fehlgeschlagen, wechsle zu Google TTS');
           }
         }
 
@@ -331,100 +351,13 @@ export const testTTS = functions
 // Produktiver Alias: gleicher Handler wie testTTS, aber unter dem Namen "tts"
 export const tts = testTTS;
 
-/**
- * Storage-Cleaner: Löscht verwaiste Dateien und setzt fehlende thumbUrl für Dokumente
- * Aufruf: https://<region>-<project>.cloudfunctions.net/cleanStorageAndFixDocThumbs?avatarId=AVATAR_ID
- */
+// Uploads and Firestore pointer updates are separate commits. Even an unlisted
+// thumbnail may belong to a pending upload, a playlist or an older purchase.
 async function runCleanerForAvatar(avatarId: string) {
-  const db = admin.firestore();
-  const bucket = admin.storage().bucket();
-
-  const mediaSnap = await getAllMediaDocs(avatarId);
-
-  const referencedPaths = new Set<string>();
-  const mediaDocs: Array<{ id: string; type: string; url?: string; thumbUrl?: string }> = [];
-
-  const extractPath = (url?: string): string | null => {
-    if (!url) return null;
-    try {
-      if (url.startsWith('gs://')) {
-        const u = url.replace('gs://', '');
-        const i = u.indexOf('/');
-        return i >= 0 ? u.substring(i + 1) : null;
-      }
-      const u = new URL(url);
-      if (u.hostname.includes('firebasestorage.googleapis.com')) {
-        const m = u.pathname.match(/\/o\/(.+)$/);
-        if (m && m[1]) {
-          const p = m[1].split('?')[0];
-          return decodeURIComponent(p);
-        }
-      }
-    } catch (_) {}
-    return null;
-  };
-
-  mediaSnap.forEach((data) => {
-    mediaDocs.push({ id: data.id, type: data.type, url: data.url, thumbUrl: data.thumbUrl });
-    const p1 = extractPath(data.url);
-    const p2 = extractPath(data.thumbUrl);
-    if (p1) referencedPaths.add(p1);
-    if (p2) referencedPaths.add(p2);
-  });
-
-  // Delete only in allowed media folders
-  const base = `avatars/${avatarId}/`;
-  // SICHER: Lösche nur Thumbs – Originale nie automatisch löschen
-  const allowed = [
-    `${base}images/thumbs/`,
-    `${base}videos/thumbs/`,
-    `${base}documents/thumbs/`,
-    `${base}audio/thumbs/`,
-  ];
-
-  const [files] = await bucket.getFiles({ prefix: base });
-  let deleted = 0;
-  for (const f of files) {
-    const name = f.name;
-    if (name.endsWith('/')) continue;
-    if (!allowed.some((p) => name.startsWith(p))) continue; // skip non-media folders (e.g. playlists)
-    if (!referencedPaths.has(name)) {
-      try {
-        await f.delete();
-        deleted++;
-      } catch (e) {
-        console.warn('Delete failed for', name, e);
-      }
-    }
-  }
-
-  // Fix missing document thumbs from existing files
-  let fixedThumbs = 0;
-  for (const m of mediaDocs) {
-    if (m.type !== 'document' || (m.thumbUrl && m.thumbUrl.length > 0)) continue;
-    const thumbPrefix = `${base}documents/thumbs/${m.id}`;
-    const [tfs] = await bucket.getFiles({ prefix: thumbPrefix });
-    if (tfs && tfs.length > 0) {
-      let latest = tfs[0];
-      for (const f of tfs) {
-        const a = new Date(latest.metadata?.updated || latest.metadata?.timeCreated || 0).getTime();
-        const b = new Date(f.metadata?.updated || f.metadata?.timeCreated || 0).getTime();
-        if (b > a) latest = f;
-      }
-      try {
-        const [url] = await latest.getSignedUrl({ action: 'read', expires: Date.now() + 365*24*3600*1000 });
-        await db
-          .collection('avatars').doc(avatarId)
-          .collection(getCollectionName(m.type)).doc(m.id)
-          .update({ thumbUrl: url, aspectRatio: 9/16 });
-        fixedThumbs++;
-      } catch (e) {
-        console.warn('Set thumb failed for', m.id, e);
-      }
-    }
-  }
-
-  return { deletedFiles: deleted, fixedDocumentThumbs: fixedThumbs, mediaCount: mediaDocs.length };
+  const avatar = admin.firestore().collection('avatars').doc(avatarId);
+  const rows = await mediaDocuments(avatar);
+  const fixedDocumentThumbs = await repairDocumentThumbs(avatar, admin.storage().bucket(), rows);
+  return {deletedFiles: 0, fixedDocumentThumbs, mediaCount: rows.length};
 }
 
 export const cleanStorageAndFixDocThumbs = functions
@@ -432,6 +365,7 @@ export const cleanStorageAndFixDocThumbs = functions
   .runWith({ timeoutSeconds: 540, memory: '1GB' })
   .https.onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         const avatarId = (req.query.avatarId as string || '').trim();
         if (!avatarId) {
@@ -447,24 +381,7 @@ export const cleanStorageAndFixDocThumbs = functions
     });
   });
 
-// Scheduled daily cleanup for all avatars
-export const scheduledStorageClean = functions
-  .region('us-central1')
-  .pubsub.schedule('30 3 * * 0') // wöchentlich So 03:30 UTC
-  .timeZone('Etc/UTC')
-  .onRun(async () => {
-    const db = admin.firestore();
-    const avatars = await db.collection('avatars').select('id').get();
-    for (const doc of avatars.docs) {
-      try {
-        await runCleanerForAvatar(doc.id);
-        // Re-run prune on playlists referencing this avatar
-        // reserved: playlist-level maintenance can be added here if needed
-      } catch (e) {
-        console.warn('scheduled clean failed for', doc.id, e);
-      }
-    }
-  });
+export {scheduledStorageClean, advanceWeeklyMediaMaintenance, retryWeeklyMediaMaintenance} from './weeklyMediaMaintenance';
 
 // Manual trigger for all avatars (one-off)
 export const cleanAllAvatarsNow = functions
@@ -472,6 +389,7 @@ export const cleanAllAvatarsNow = functions
   .runWith({ timeoutSeconds: 540, memory: '1GB' })
   .https.onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         const db = admin.firestore();
         const avatars = await db.collection('avatars').select('id').get();
@@ -487,39 +405,17 @@ export const cleanAllAvatarsNow = functions
     });
   });
 
-// Backfill: setze fehlende thumbUrl für Bilder/Videos (auf Original-URL) und für Dokumente aus Storage-Thumbs
 async function runBackfillThumbsForAvatar(avatarId: string) {
-  const db = admin.firestore();
-  const bucket = admin.storage().bucket();
-  const allMedia = await getAllMediaDocs(avatarId);
-  let updated = 0;
-  for (const m of allMedia) {
-    if (!m) continue;
-    if ((!m.thumbUrl || m.thumbUrl.length === 0)) {
-      const docRef = db.collection('avatars').doc(avatarId).collection(getCollectionName(m.type)).doc(m.id);
-      if (m.type === 'image' || m.type === 'video') {
-        if (typeof m.url === 'string' && m.url.length > 0) {
-          await docRef.update({ thumbUrl: m.url });
-          updated++;
-        }
-      } else if (m.type === 'document') {
-        const prefix = `avatars/${avatarId}/documents/thumbs/${m.id}`;
-        const [tfs] = await bucket.getFiles({ prefix });
-        if (tfs && tfs.length > 0) {
-          let latest = tfs[0];
-          for (const f of tfs) {
-            const a = new Date(latest.metadata?.updated || latest.metadata?.timeCreated || 0).getTime();
-            const b = new Date(f.metadata?.updated || f.metadata?.timeCreated || 0).getTime();
-            if (b > a) latest = f;
-          }
-          const [url] = await latest.getSignedUrl({ action: 'read', expires: Date.now() + 365*24*3600*1000 });
-          await docRef.update({ thumbUrl: url });
-          updated++;
-        }
-      }
+  const avatar = admin.firestore().collection('avatars').doc(avatarId);
+  const rows = await mediaDocuments(avatar);
+  let updated = await repairDocumentThumbs(avatar, admin.storage().bucket(), rows);
+  for (const row of rows) {
+    const url = row.get('url');
+    if (row.ref.parent.id === 'images' && !row.get('thumbUrl') && typeof url === 'string' && url) {
+      if (await updateUnchanged(row, {thumbUrl: url})) updated++;
     }
   }
-  return { updatedThumbs: updated, mediaCount: allMedia.length };
+  return {updatedThumbs: updated, mediaCount: rows.length};
 }
 
 export const backfillThumbsAllAvatars = functions
@@ -527,6 +423,7 @@ export const backfillThumbsAllAvatars = functions
   .runWith({ timeoutSeconds: 540, memory: '1GB' })
   .https.onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         const db = admin.firestore();
         const avatars = await db.collection('avatars').select('id').get();
@@ -542,18 +439,6 @@ export const backfillThumbsAllAvatars = functions
     });
   });
 
-export const scheduledBackfillThumbs = functions
-  .region('us-central1')
-  .pubsub.schedule('15 4 * * 0') // wöchentlich So 04:15 UTC
-  .timeZone('Etc/UTC')
-  .onRun(async () => {
-    const db = admin.firestore();
-    const avatars = await db.collection('avatars').select('id').get();
-    for (const doc of avatars.docs) {
-      try { await runBackfillThumbsForAvatar(doc.id); } catch {}
-    }
-  });
-
 // Backfill: setzt fehlende Audio-Thumbs (Platzhalter: nutzt Audio-URL als thumbUrl)
 async function runBackfillAudioThumbsForAvatar(avatarId: string) {
   const db = admin.firestore();
@@ -563,8 +448,7 @@ async function runBackfillAudioThumbsForAvatar(avatarId: string) {
     const m = d.data() as any;
     const has = typeof m.thumbUrl === 'string' && m.thumbUrl.length > 0;
     if (!has && typeof m.url === 'string' && m.url.length > 0) {
-      await d.ref.set({ thumbUrl: m.url, aspectRatio: 16/9 }, { merge: true });
-      updated++;
+      if (await applyAudioThumbnail(d, m.url, 16/9)) updated++;
     }
   }
   return { updatedAudioThumbs: updated, audioCount: snap.size };
@@ -575,6 +459,7 @@ export const backfillAudioThumbsAllAvatars = functions
   .runWith({ timeoutSeconds: 540, memory: '1GB' })
   .https.onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         const db = admin.firestore();
         const avatars = await db.collection('avatars').select('id').get();
@@ -590,58 +475,12 @@ export const backfillAudioThumbsAllAvatars = functions
     });
   });
 
-export const scheduledBackfillAudioThumbs = functions
-  .region('us-central1')
-  .pubsub.schedule('45 4 * * 0') // wöchentlich So 04:45 UTC
-  .timeZone('Etc/UTC')
-  .onRun(async () => {
-    const db = admin.firestore();
-    const avatars = await db.collection('avatars').select('id').get();
-    for (const doc of avatars.docs) {
-      try { await runBackfillAudioThumbsForAvatar(doc.id); } catch {}
-    }
-  });
-
-// Erzeuge und setze echte Audio-Waveform-PNG als thumbUrl
-async function createWaveThumb(avatarId: string, mediaId: string, audioUrl: string) {
-  if (ffmpegPath) (ffmpeg as any).setFfmpegPath(ffmpegPath);
-  const tmpDir = os.tmpdir();
-  const random = Math.random().toString(36).substring(7);
-  const src = path.join(tmpDir, `${mediaId}_${random}.audio`);
-  const out = path.join(tmpDir, `${mediaId}_${random}.png`);
-  const res = await (fetch as any)(audioUrl);
-  if (!(res as any).ok) throw new Error(`download audio failed ${res.status}`);
-  const buf = Buffer.from(await (res as any).arrayBuffer());
-  fs.writeFileSync(src, buf);
-  await new Promise<void>((resolve, reject) => {
-    (ffmpeg as any)(src)
-      .complexFilter(['showwavespic=s=800x180:colors=0xFFFFFF'])
-      .frames(1)
-      .on('end', () => resolve())
-      .on('error', (e: any) => reject(e))
-      .save(out);
-  });
-  const bucket = admin.storage().bucket();
-  const dest = `avatars/${avatarId}/audio/thumbs/${mediaId}.png`;
-  await bucket.upload(out, {
-    destination: dest,
-    contentType: 'image/png',
-    metadata: { cacheControl: 'public,max-age=31536000,immutable' },
-  });
-  const [signed] = await bucket.file(dest).getSignedUrl({ action: 'read', expires: Date.now() + 365*24*3600*1000 });
-  try { fs.unlinkSync(src); } catch {}
-  try { fs.unlinkSync(out); } catch {}
-  await admin.firestore().collection('avatars').doc(avatarId)
-    .collection('audios').doc(mediaId)
-    .set({ thumbUrl: signed, aspectRatio: 800/180 }, { merge: true });
-  return signed;
-}
-
 export const backfillAudioWaveforms = functions
   .region('us-central1')
   .runWith({ timeoutSeconds: 540, memory: '2GB' })
   .https.onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         const avatarId = (req.query.avatarId as string || '').trim();
         if (!avatarId) { res.status(400).json({ error: 'avatarId fehlt' }); return; }
@@ -652,8 +491,8 @@ export const backfillAudioWaveforms = functions
           const m = d.data() as any;
           if (!m || !m.url) continue;
           const has = typeof m.thumbUrl === 'string' && m.thumbUrl.length > 0;
-          if (has) continue;
-          try { await createWaveThumb(avatarId, d.id, m.url); created++; } catch (e) { console.warn('waveform fail', d.id, e); }
+          if (has && m.thumbUrl !== m.url) continue;
+          try { if (await createAudioWaveform(d)) created++; } catch (e) { console.warn('waveform fail', d.id, e); }
         }
         res.status(200).json({ avatarId, created, total: qs.size });
       } catch (e) {
@@ -663,10 +502,15 @@ export const backfillAudioWaveforms = functions
   });
 
 // Video: Thumb aus erstem Frame generieren, wenn nicht vorhanden
-async function createVideoThumbFromFirstFrame(avatarId: string, mediaId: string, videoUrl: string) {
+async function createVideoThumbFromFirstFrame(snapshot: FirebaseFirestore.DocumentSnapshot) {
+  const bucket = admin.storage().bucket();
+  if (!needsVideoPoster(snapshot, bucket.name)) return false;
+  const avatarId = snapshot.ref.parent.parent!.id;
+  const mediaId = snapshot.id;
+  const videoUrl = snapshot.get('url') as string;
   if (ffmpegPath) (ffmpeg as any).setFfmpegPath(ffmpegPath);
   const tmpDir = os.tmpdir();
-  const random = Math.random().toString(36).substring(7);
+  const random = randomUUID();
 
   // Dateiendung aus der Video-URL ermitteln, damit FFmpeg bei .mov / .webm
   // den Container korrekt erkennt. Fallback: .mp4
@@ -723,12 +567,12 @@ async function createVideoThumbFromFirstFrame(avatarId: string, mediaId: string,
 
   const selectedFrame = framePath;
   
-  const bucket = admin.storage().bucket();
-  const dest = `avatars/${avatarId}/videos/thumbs/${mediaId}_${Date.now()}_${random}.jpg`;
+  const dest = `avatars/${avatarId}/videos/thumbs/${mediaId}_${random}.jpg`;
   let signed: string;
   try {
     await bucket.upload(selectedFrame, {
       destination: dest,
+      preconditionOpts: {ifGenerationMatch: 0},
       contentType: 'image/jpeg',
       metadata: { cacheControl: 'public,max-age=31536000,immutable' },
     });
@@ -737,107 +581,23 @@ async function createVideoThumbFromFirstFrame(avatarId: string, mediaId: string,
     try { fs.unlinkSync(selectedFrame); } catch {}
   }
   
-  const db = admin.firestore();
-  const ref = db.collection('avatars').doc(avatarId).collection('videos').doc(mediaId);
-  const used = await db.runTransaction(async tx => {
-    const latest = await tx.get(ref);
-    const previous = latest.get('thumbUrl');
-    if (latest.get('url') !== videoUrl || (previous && previous !== videoUrl)) return false;
-    tx.update(ref, { thumbUrl: signed, aspectRatio: latest.get('aspectRatio') || aspectRatio });
-    return true;
-  });
-  if (!used) await bucket.file(dest).delete({ignoreNotFound:true});
-  return signed;
+  return attachVideoPoster(snapshot, signed, aspectRatio, bucket.name);
 }
 
 // DEPRECATED: Alte Storage-Triggers entfernt (ersetzt durch Firestore-Triggers)
 // Grund: Doppelte Thumb-Generierung vermeiden
 
-// Helper für Storage-Pfad-Parsing
-function parseAvatarPath(objectName: string | undefined) {
-  if (!objectName) return null;
-  const parts = objectName.split('/');
-  if (parts.length < 4) return null;
-  if (parts[0] !== 'avatars') return null;
-  const avatarId = parts[1];
-  const kind = parts[2];
-  const inThumbs = parts.length >= 4 && parts[3] === 'thumbs';
-  return { avatarId, kind, inThumbs, fileName: parts[parts.length - 1], objectName };
-}
-
-// Storage-Delete: zugehörige Thumbs löschen (Region: us-central1 wie alle anderen Funktionen)
-export const onMediaObjectDelete = functionsStorage.onObjectDeleted({ region: 'us-central1' }, async (event) => {
-  try {
-    const obj = parseAvatarPath(event.data.name);
-    if (!obj) return;
-    if (obj.inThumbs) return; // Thumb gelöscht → keine Aktion
-    const bucket = admin.storage().bucket(event.data.bucket);
-    // Storage may deliver an old generation's deletion after this name was reused.
-    const [recreated] = await bucket.file(obj.objectName!).exists();
-    if (recreated) return;
-    const base = obj.fileName.replace(/\.[^.]+$/, '');
-    const prefix = `avatars/${obj.avatarId}/${obj.kind}/thumbs/${base}_`;
-    const [files] = await bucket.getFiles({ prefix });
-    await Promise.all(files.map(f => f.delete().catch(() => {})));
-    if (obj.kind === 'images' && obj.fileName === 'heroImage.jpg') {
-      try {
-        const avatarRef = admin.firestore().collection('avatars').doc(obj.avatarId);
-        await admin.firestore().runTransaction(async tx => {
-          const current = (await tx.get(avatarRef)).get('avatarImageUrl');
-          if (typeof current === 'string' && storageObjectPath(current, bucket.name) === obj.objectName) {
-            tx.update(avatarRef, {avatarImageUrl:admin.firestore.FieldValue.delete()});
-          }
-        });
-      } catch {}
-    }
-  } catch (e) {
-    console.warn('onMediaObjectDelete error', e);
-  }
+// Direct Storage deletes can also leave thumbnails behind in older profiles.
+export const onMediaObjectDelete = functionsStorage.onObjectDeleted({region: 'us-central1', retry: true}, async event => {
+  const name = event.data.name;
+  const parts = name.split('/');
+  if (parts.length !== 4 || parts[0] !== 'avatars' || !parts[1]) return;
+  await cleanupDeletedObject(admin.firestore().collection('avatars').doc(parts[1]),
+    admin.storage().bucket(event.data.bucket), name, Date.parse(event.time));
 });
-// Video: Vorhandenes Poster/Platzhalterbild in Storage kopieren und als Thumb setzen
-// Hinweis: aktuell ungenutzt, aber bewusst als Helper entfernt, um TS "unused" Fehler zu vermeiden.
-
-// Firestore Trigger: Wenn erstes Bild hochgeladen wird, setze es als avatarImageUrl
-// Helper: prüft ob Collection eine Media-Collection ist
-function storageObjectPath(raw: unknown, bucket: string): string | null {
-  if (typeof raw !== 'string') return null;
-  try {
-    const url = new URL(raw);
-    if (url.protocol === 'gs:' && url.host === bucket) return decodeURIComponent(url.pathname.slice(1));
-    const prefix = `/v0/b/${bucket}/o/`;
-    if (url.hostname === 'firebasestorage.googleapis.com' && url.pathname.startsWith(prefix)) {
-      return decodeURIComponent(url.pathname.slice(prefix.length));
-    }
-    if (url.hostname === 'storage.googleapis.com' && url.pathname.startsWith(`/${bucket}/`)) {
-      return decodeURIComponent(url.pathname.slice(bucket.length+2));
-    }
-  } catch {}
-  return null;
-}
 
 function isMediaCollection(collectionId: string): boolean {
   return ['images', 'videos', 'documents', 'audios'].includes(collectionId);
-}
-
-// Helper: sammelt alle Media-Docs aus allen Media-Collections
-async function getAllMediaDocs(avatarId: string): Promise<Array<{ id: string; [key: string]: any }>> {
-  const db = admin.firestore();
-  const all: any[] = [];
-  for (const col of ['images', 'videos', 'documents', 'audios']) {
-    const snap = await db.collection('avatars').doc(avatarId).collection(col).get();
-    all.push(...snap.docs.map((d) => ({ id: d.id, ...d.data() })));
-  }
-  return all;
-}
-
-// Helper: Collection-Namen aus Media-Type
-function getCollectionName(type: string): string {
-  if (type === 'image') return 'images';
-  if (type === 'video') return 'videos';
-  if (type === 'document') return 'documents';
-  if (type === 'audio') return 'audios';
-  if (type === 'voiceClone') return 'voiceClone';
-  return 'images'; // fallback
 }
 
 export const onMediaCreateSetAvatarImage = functions
@@ -846,21 +606,12 @@ export const onMediaCreateSetAvatarImage = functions
   .onCreate(async (snap, ctx) => {
     try {
       const collectionId = ctx.params.collectionId as string;
-      if (!isMediaCollection(collectionId)) return;
-      const data = snap.data() as any;
+      if (collectionId !== 'images') return;
       const avatarId = ctx.params.avatarId as string;
-      if (!data || data.type !== 'image') return;
-      const db = admin.firestore();
-      const avatarRef = db.collection('avatars').doc(avatarId);
-      await db.runTransaction(async tx => {
-        const avatar = await tx.get(avatarRef);
-        if (!avatar.exists || avatar.get('avatarImageUrl')) return;
-        const images = await tx.get(avatarRef.collection('images').limit(2));
-        const image = images.docs[0];
-        if (images.size === 1 && image.id === snap.id && image.get('url')) {
-          tx.update(avatarRef, {avatarImageUrl:image.get('url'), updatedAt:Date.now()});
-        }
-      });
+      const createdUrl = snap.get('url');
+      if (typeof createdUrl !== 'string' || !createdUrl) return;
+      const avatar = await admin.firestore().collection('avatars').doc(avatarId).get();
+      await restoreSelectedProfileCover(avatar, admin.storage().bucket(), createdUrl);
     } catch (e) {
       console.warn('onMediaCreateSetAvatarImage error', e);
     }
@@ -874,20 +625,19 @@ export const onMediaCreateSetAudioThumb = functions
   .onCreate(async (snap, ctx) => {
     try {
       const collectionId = ctx.params.collectionId as string;
-      if (!isMediaCollection(collectionId)) return;
+      if (collectionId !== 'audios') return;
       const data = snap.data() as any;
-      if (!data || data.type !== 'audio') return;
+      if (!data) return;
       const url = data.url as string | undefined;
       if (!url || url.length === 0) return;
       console.log(`Audio thumb generation START for ${snap.id}`);
       // Erzeuge echte Waveform sofort
       try {
-        await createWaveThumb(ctx.params.avatarId as string, snap.id, url);
-        console.log(`Audio thumb generation SUCCESS for ${snap.id}`);
+        if (!(await createAudioWaveform(snap))) await applyAudioThumbnail(snap, url, 16/9);
       } catch (e) {
         console.error(`Audio thumb generation FAILED for ${snap.id}:`, e);
         // Fallback: setze zumindest die Audio-URL als Thumb
-        await snap.ref.set({ thumbUrl: url, aspectRatio: 16/9 }, { merge: true });
+        await applyAudioThumbnail(snap, url, 16/9);
       }
     } catch (e) {
       console.error('onMediaCreateSetAudioThumb error', e);
@@ -901,9 +651,9 @@ export const onMediaCreateSetImageThumb = functions
   .onCreate(async (snap, ctx) => {
     try {
       const collectionId = ctx.params.collectionId as string;
-      if (!isMediaCollection(collectionId)) return;
+      if (collectionId !== 'images') return;
       const data = snap.data() as any;
-      if (!data || data.type !== 'image') return;
+      if (!data) return;
       if (data.thumbUrl) return;
       const avatarId = ctx.params.avatarId as string;
       const mediaId = ctx.params.mediaId as string;
@@ -951,13 +701,7 @@ export const onMediaCreateSetImageThumb = functions
       const dest = `avatars/${avatarId}/images/thumbs/${mediaId}_${randomUUID()}.jpg`;
       await bucket.file(dest).save(outBuf, { contentType: 'image/jpeg', metadata: { cacheControl: 'public,max-age=31536000,immutable' }});
       const [signed] = await bucket.file(dest).getSignedUrl({ action: 'read', expires: Date.now() + 365*24*3600*1000 });
-      const used = await admin.firestore().runTransaction(async tx => {
-        const current = await tx.get(snap.ref);
-        if (current.get('url') !== url || current.get('thumbUrl')) return false;
-        tx.update(snap.ref,{thumbUrl:signed,aspectRatio:targetAR});
-        return true;
-      });
-      if (!used) await bucket.file(dest).delete({ignoreNotFound:true});
+      await updateUnchanged(snap, {thumbUrl: signed, aspectRatio: targetAR});
     } catch (e) {
       console.warn('onMediaCreateSetImageThumb error', e);
     }
@@ -970,29 +714,7 @@ export const onMediaCreateSetVideoThumb = functions
   .firestore.document('avatars/{avatarId}/{collectionId}/{mediaId}')
   .onCreate(async (snap, ctx) => {
     try {
-      const collectionId = ctx.params.collectionId as string;
-      if (!isMediaCollection(collectionId)) return;
-
-      const data = snap.data() as any;
-      if (!data || data.type !== 'video') return;
-
-      const avatarId = ctx.params.avatarId as string;
-      const mediaId = ctx.params.mediaId as string;
-
-      // Immer: JPEG-Thumbnail aus dem Video erzeugen (kein mp4-Fallback in thumbUrl!)
-      const videoUrl =
-        typeof data.url === 'string' ? data.url.trim() : '';
-      if (!videoUrl) {
-        console.warn(
-          `onMediaCreateSetVideoThumb: missing video url for ${avatarId}/${mediaId}`,
-        );
-        return;
-      }
-
-      await createVideoThumbFromFirstFrame(avatarId, mediaId, videoUrl);
-      console.log(
-        `onMediaCreateSetVideoThumb: created frame-grab thumb for ${avatarId}/${mediaId}`,
-      );
+      if (ctx.params.collectionId === 'videos') await createVideoThumbFromFirstFrame(snap);
     } catch (e) {
       console.warn('onMediaCreateSetVideoThumb error', e);
     }
@@ -1001,10 +723,10 @@ export const onMediaCreateSetVideoThumb = functions
 export const onProfileVideoSourceChanged = functions.region('us-central1')
   .runWith({ timeoutSeconds:180, memory:'1GB' })
   .firestore.document('avatars/{avatarId}/videos/{mediaId}')
-  .onUpdate(async (change, ctx) => {
+  .onUpdate(async change => {
     const url = change.after.get('url');
-    if (url && url !== change.before.get('url') && !change.after.get('thumbUrl')) {
-      await createVideoThumbFromFirstFrame(ctx.params.avatarId,ctx.params.mediaId,url);
+    if (url && url !== change.before.get('url')) {
+      await createVideoThumbFromFirstFrame(change.after);
     }
   });
 
@@ -1015,9 +737,9 @@ export const onMediaCreateSetDocumentThumb = functions
   .onCreate(async (snap, ctx) => {
     try {
       const collectionId = ctx.params.collectionId as string;
-      if (!isMediaCollection(collectionId)) return;
+      if (collectionId !== 'documents') return;
       const data = snap.data() as any;
-      if (!data || data.type !== 'document') return;
+      if (!data) return;
       if (data.thumbUrl) return; // bereits gesetzt
       
       // NEU: Für neue Dokumente NICHTS tun - User croppt manuell!
@@ -1034,6 +756,7 @@ export const fixVideoAspectRatios = functions
   .runWith({ timeoutSeconds: 540, memory: '2GB' })
   .https.onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         if (ffmpegPath) (ffmpeg as any).setFfmpegPath(ffmpegPath);
         const db = admin.firestore();
@@ -1056,10 +779,9 @@ export const fixVideoAspectRatios = functions
               continue;
             }
             
+            const src = path.join(os.tmpdir(), `${randomUUID()}_fix.mp4`);
             try {
               // Download Video temporär
-              const tmpDir = os.tmpdir();
-              const src = path.join(tmpDir, `${mediaId}_fix.mp4`);
               const res = await (fetch as any)(videoUrl);
               if (!(res as any).ok) {
                 results.push({ avatarId, mediaId, status: 'download_failed' });
@@ -1081,11 +803,10 @@ export const fixVideoAspectRatios = functions
                 const aspectRatio = videoStream.width / videoStream.height;
                 const oldAR = data.aspectRatio;
                 
-                // Update in Firestore
-                await mediaDoc.ref.update({ aspectRatio });
-                
-                // Cleanup
-                try { fs.unlinkSync(src); } catch {}
+                if (!await updateUnchanged(mediaDoc, {aspectRatio})) {
+                  results.push({avatarId, mediaId, status: 'changed'});
+                  continue;
+                }
                 
                 results.push({
                   avatarId,
@@ -1097,11 +818,12 @@ export const fixVideoAspectRatios = functions
                 });
                 console.log(`✅ Fixed ${avatarId}/${mediaId}: ${oldAR} → ${aspectRatio}`);
               } else {
-                try { fs.unlinkSync(src); } catch {}
                 results.push({ avatarId, mediaId, status: 'no_dimensions' });
               }
             } catch (e: any) {
               results.push({ avatarId, mediaId, status: 'error', error: e.message });
+            } finally {
+              try { fs.unlinkSync(src); } catch {}
             }
           }
         }
@@ -1114,68 +836,27 @@ export const fixVideoAspectRatios = functions
   });
 
 // 🧮 Credits für Services (Dynamics, LiveAvatar, VoiceClone) abbuchen
-export { spendServiceCredits } from './serviceCredits';
-export { createPaidLiveAvatar, getPaidLiveAvatarStatus } from './liveAvatarGeneration';
+export { setSellerDisclosure } from './sellerDisclosure';
+export { normalizeCreditWallet, spendServiceCredits } from './serviceCredits';
+export { generateAvatarTraining } from './avatarTraining';
+export { createPaidLiveAvatar, getPaidLiveAvatarStatus, releaseStalledLiveAvatarPayments } from './liveAvatarGeneration';
+export { deleteOwnedAvatar } from './avatarDeletion';
 
 // Restore/Set avatar cover images if missing or broken
 export const restoreAvatarCovers = functions
   .region('us-central1')
-  .runWith({ timeoutSeconds: 540, memory: '1GB' })
+  .runWith({ timeoutSeconds: 540, memory: '1GB', invoker: 'private' })
   .https.onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
       try {
-        const db = admin.firestore();
         const bucket = admin.storage().bucket();
-        const avatars = await db.collection('avatars').get();
-        const out: any[] = [];
+        const avatars = await admin.firestore().collection('avatars').get();
+        const out = [];
         for (const doc of avatars.docs) {
-          const data = doc.data() as any;
-          let needsFix = false;
-          const url = data.avatarImageUrl as string | undefined;
-          if (!url || url.trim().length === 0) needsFix = true;
-          else {
-            try {
-              const r = await (fetch as any)(url, { method: 'HEAD' });
-              if (!(r as any).ok) needsFix = true;
-            } catch {
-              needsFix = true;
-            }
-          }
-
-          if (!needsFix) { out.push({ id: doc.id, status: 'ok' }); continue; }
-
-          // 1) Versuche neuestes Bild unter avatars/<id>/images/
-          const prefix = `avatars/${doc.id}/images/`;
-          const [files] = await bucket.getFiles({ prefix });
-          let chosen: any = null;
-          for (const f of files) {
-            if (f.name.endsWith('/')) continue;
-            if (f.name.includes('/thumbs/')) continue;
-            if (!chosen) { chosen = f; continue; }
-            const a = new Date(chosen.metadata?.updated || chosen.metadata?.timeCreated || 0).getTime();
-            const b = new Date(f.metadata?.updated || f.metadata?.timeCreated || 0).getTime();
-            if (b > a) chosen = f;
-          }
-          // 2) Falls nichts gefunden, nimm erstes Bild aus images collection
-          if (!chosen) {
-            const ms = await db.collection('avatars').doc(doc.id).collection('images').limit(1).get();
-            const m = ms.docs[0]?.data() as any;
-            if (m?.url) {
-              await doc.ref.update({ avatarImageUrl: m.url, updatedAt: Date.now() });
-              out.push({ id: doc.id, status: 'setFromMediaUrl' });
-              continue;
-            }
-          }
-          if (chosen) {
-            try {
-              const [signed] = await chosen.getSignedUrl({ action: 'read', expires: Date.now() + 365*24*3600*1000 });
-              await doc.ref.update({ avatarImageUrl: signed, updatedAt: Date.now() });
-              out.push({ id: doc.id, status: 'setFromStorage', file: chosen.name });
-            } catch (e) {
-              out.push({ id: doc.id, status: 'failedSet', error: (e as any)?.message });
-            }
-          } else {
-            out.push({ id: doc.id, status: 'noImageFound' });
+          try {
+            out.push({id: doc.id, status: await restoreSelectedProfileCover(doc, bucket)});
+          } catch {
+            out.push({id: doc.id, status: 'failedSet'});
           }
         }
         res.status(200).json({ results: out });
@@ -1354,15 +1035,16 @@ export const processDocument = functions
           return;
         }
 
-        const { userId, documentId, content, metadata } = req.body;
+        const { userId, avatarId, documentId, content, metadata } = req.body;
         
         if (!userId || !documentId || !content || !metadata) {
           res.status(400).json({ error: 'userId, documentId, content und metadata sind erforderlich' });
           return;
         }
 
+        if (avatarId != null ? !await authorizeAvatar(req, res, userId, avatarId) : !await verifiedCaller(req, res, userId)) return;
         const ragService = new RAGService();
-        await ragService.processUploadedDocument(userId, documentId, content, metadata);
+        await ragService.processUploadedDocument(userId, documentId, content, {...metadata,userId}, avatarId);
 
         res.status(200).json({
           success: true,
@@ -1399,16 +1081,17 @@ export const generateAvatarResponse = functions
           return;
         }
 
-        const { userId, query, context, maxTokens, temperature } = req.body;
+        const { userId, avatarId, query, context, maxTokens, temperature } = req.body;
         
         if (!userId || !query) {
           res.status(400).json({ error: 'userId und query sind erforderlich' });
           return;
         }
 
+        if (avatarId != null ? !await authorizeAvatar(req, res, userId, avatarId, true) : !await verifiedCaller(req, res, userId)) return;
         const ragService = new RAGService();
         const response = await ragService.generateAvatarResponse({
-          userId,
+          userId, avatarId,
           query,
           context,
           maxTokens,
@@ -1466,88 +1149,50 @@ export const validateRAGSystem = functions
   * - Entfernt referenzierende timelineAssets und deren timelineItems in allen Playlists
   */
 export const onMediaDeleteCleanup = functions
-   .region('us-central1')
+  .region('us-central1')
+  .runWith({failurePolicy: true, timeoutSeconds: 540})
   .firestore.document('avatars/{avatarId}/{collectionId}/{mediaId}')
   .onDelete(async (snap, context) => {
-    const collectionId = context.params.collectionId as string;
-    if (!isMediaCollection(collectionId)) return;
-    const { avatarId, mediaId } = context.params as { avatarId: string; mediaId: string };
-     const db = admin.firestore();
-     const bucket = admin.storage().bucket();
- 
-    const storageFolder = collectionId === 'audios' ? 'audio' : collectionId;
-    // 0) Originaldatei im Storage löschen, sofern URL bekannt
-    try {
-      const data = snap.data() as any;
-      const originalPath = storageObjectPath(data?.url, bucket.name);
-      if (originalPath?.startsWith(`avatars/${avatarId}/${storageFolder}/`)) {
-        try { await bucket.file(originalPath).delete(); } catch (e) { console.warn('original delete warn:', originalPath, e); }
-      }
-    } catch (e) {
-      console.warn('original delete parse warn:', e);
+    if (context.params.collectionId === 'galleryUploads' && snap.get('state') === 'cancelled') {
+      return cleanupCancelledGalleryUpload(snap, admin.storage().bucket());
     }
-
-
-    // Only remove thumbnails owned by this media item in its own collection.
-    try {
-      const directory = `avatars/${avatarId}/${storageFolder}/thumbs/`;
-      if (collectionId === 'audios') {
-        await bucket.file(`${directory}${mediaId}.png`).delete({ ignoreNotFound: true });
-      } else {
-        const [files] = await bucket.getFiles({ prefix: `${directory}${mediaId}_` });
-        await Promise.all(files.map(file => file.delete({ ignoreNotFound: true })));
-      }
-    } catch (error) {
-      console.warn('Thumb cleanup failed', error);
+    if (context.params.collectionId === 'galleryUploads' && snap.get('state') === 'expired') {
+      return resolveAbandonedGalleryUpload(snap, admin.storage().bucket(), Date.parse(context.timestamp), true);
     }
+    if (!isMediaCollection(context.params.collectionId)) return;
+    await cleanupDeletedMedia(snap, admin.storage().bucket(), Date.parse(context.timestamp));
+  });
 
-     // 2) timelineAssets+timelineItems löschen, die dieses mediaId referenzieren
-     try {
-       const playlistsSnap = await db.collection('avatars').doc(avatarId).collection('playlists').get();
-       for (const p of playlistsSnap.docs) {
-         const assetsRef = p.ref.collection('timelineAssets');
-         const assetsSnap = await assetsRef.where('mediaId', '==', mediaId).get();
-         if (assetsSnap.empty) continue;
- 
-         for (const a of assetsSnap.docs) {
-           // Alle Items, die auf dieses Asset zeigen, entfernen
-           const itemsRef = p.ref.collection('timelineItems');
-           const itemsSnap = await itemsRef.where('assetId', '==', a.id).get();
-           const batch = db.batch();
-           itemsSnap.forEach((it) => batch.delete(it.ref));
-           batch.delete(a.ref);
-           await batch.commit();
-         }
-       }
-     } catch (e) {
-       console.error('timeline cleanup error:', e);
-     }
-   });
- 
- /**
-  * Kaskadierendes Aufräumen beim Löschen eines timelineAssets:
-  * - Löscht alle timelineItems, die auf das Asset verweisen
-  */
- export const onTimelineAssetDelete = functions
-   .region('us-central1')
-   .firestore.document('avatars/{avatarId}/playlists/{playlistId}/timelineAssets/{assetId}')
-   .onDelete(async (_snap, context) => {
-     const { avatarId, playlistId, assetId } = context.params as { avatarId: string; playlistId: string; assetId: string };
-     try {
-       const db = admin.firestore();
-       const itemsRef = db
-         .collection('avatars').doc(avatarId)
-         .collection('playlists').doc(playlistId)
-         .collection('timelineItems');
-       const itemsSnap = await itemsRef.where('assetId', '==', assetId).get();
-       if (itemsSnap.empty) return;
-       const batch = db.batch();
-       itemsSnap.forEach((d) => batch.delete(d.ref));
-       await batch.commit();
-    } catch (e) {
-      console.error('onTimelineAssetDelete cleanup error:', e);
+export const reconcileAbandonedGalleryUploads = functions.region('us-central1')
+  .runWith({timeoutSeconds:540})
+  .pubsub.schedule('every 24 hours')
+  .onRun(() => reconcileGalleryUploads(admin.firestore(), admin.storage().bucket(), Date.now()));
+
+export const onGalleryUploadCancelled = functions.region('us-central1')
+  .runWith({failurePolicy: true, timeoutSeconds: 540})
+  .firestore.document('avatars/{avatarId}/galleryUploads/{uploadId}')
+  .onUpdate(async change => {
+    if (change.before.get('state') === 'pending' && change.after.get('state') === 'cancelled') {
+      await cleanupCancelledGalleryUpload(change.after, admin.storage().bucket());
     }
   });
+
+// TTL or a cancelled edit ends an unpublished reservation. The handler is
+// restartable and also receives the publication marker when a completed job expires.
+export const onMediaRevisionJobWrite = functions
+  .region('us-central1')
+  .runWith({failurePolicy: true, timeoutSeconds: 540})
+  .firestore.document('avatars/{avatarId}/mediaRevisionJobs/{revision}')
+  .onWrite((change, context) => {
+    if (change.after.exists && !(change.before.get('state') === 'pending' && change.after.get('state') === 'cancelled')) return;
+    return cleanupRevisionJob(change.after.exists ? change.after : change.before, admin.storage().bucket(), Date.parse(context.timestamp));
+  });
+
+export const onTimelineAssetDelete = functions
+  .region('us-central1')
+  .runWith({failurePolicy: true, timeoutSeconds: 540})
+  .firestore.document('avatars/{avatarId}/playlists/{playlistId}/timelineAssets/{assetId}')
+  .onDelete((snap, context) => cleanupDeletedAsset(snap, Date.parse(context.timestamp)));
 
 /**
  * Backfill originalFileName für existierende Medien
@@ -1558,6 +1203,7 @@ export const backfillOriginalFileNames = functions
   .runWith({ timeoutSeconds: 540, memory: '2GB' })
   .https.onRequest(async (req, res) => {
     return corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         const db = admin.firestore();
         const avatars = await db.collection('avatars').get();
@@ -1567,57 +1213,14 @@ export const backfillOriginalFileNames = functions
 
         for (const avatarDoc of avatars.docs) {
           const avatarId = avatarDoc.id;
-          const allMedia = await getAllMediaDocs(avatarId);
-
-          for (const data of allMedia) {
-            const mediaId = data.id;
-            
-            // Skip wenn originalFileName bereits vorhanden
-            if (data.originalFileName && data.originalFileName.trim() !== '') {
-              skipped++;
-              continue;
-            }
-
-            // Extrahiere Dateinamen aus URL
+          const allMedia = await mediaDocuments(avatarDoc.ref);
+          for (const row of allMedia) {
+            const mediaId = row.id;
             try {
-              const url = data.url as string;
-              if (!url) {
-                results.push({ avatarId, mediaId, status: 'no_url' });
-                continue;
-              }
-
-              // Parse URL und extrahiere NUR den Dateinamen (ohne Pfad)
-              const urlObj = new URL(url);
-              const pathname = urlObj.pathname;
-              const segments = pathname.split('/');
-              let filename = segments[segments.length - 1];
-              
-              // Entferne Query-Parameter
-              const queryIndex = filename.indexOf('?');
-              if (queryIndex >= 0) {
-                filename = filename.substring(0, queryIndex);
-              }
-              // Decode URL-Encoding
-              filename = decodeURIComponent(filename);
-              
-              // Entferne alles VOR dem letzten Slash (falls noch Pfad drin ist)
-              const lastSlash = filename.lastIndexOf('/');
-              if (lastSlash >= 0) {
-                filename = filename.substring(lastSlash + 1);
-              }
-
-              // Update in Firestore
-              const docRef = db.collection('avatars').doc(avatarId).collection(getCollectionName(data.type)).doc(mediaId);
-              await docRef.update({ originalFileName: filename });
+              const filename = await repairOriginalName(row, admin.storage().bucket().name);
+              if (!filename) { skipped++; continue; }
               updated++;
-
-              results.push({
-                avatarId,
-                mediaId,
-                type: data.type,
-                status: 'updated',
-                originalFileName: filename,
-              });
+              results.push({avatarId, mediaId, status: 'updated', originalFileName: filename});
             } catch (e: any) {
               results.push({ 
                 avatarId, 
@@ -1648,6 +1251,7 @@ export const backfillVideoDocuments = functions
   .https.onRequest(async (req, res) => {
     const corsHandler = cors({ origin: true });
     corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         const db = admin.firestore();
         const bucket = admin.storage().bucket();
@@ -1655,78 +1259,13 @@ export const backfillVideoDocuments = functions
         let created = 0;
         let skipped = 0;
 
-        // Hole alle Avatare
         const avatarsSnapshot = await db.collection('avatars').get();
-        
-        for (const avatarDoc of avatarsSnapshot.docs) {
-          const avatarId = avatarDoc.id;
-          console.log(`📹 Prüfe Avatar: ${avatarId}`);
-
-          // Liste alle Videos in Storage für diesen Avatar
-          const [files] = await bucket.getFiles({
-            prefix: `avatars/${avatarId}/videos/`,
-          });
-
-          const videoFiles = files.filter(
-            (f) => !f.name.includes('/thumbs/') && 
-                   (f.name.endsWith('.mp4') || f.name.endsWith('.mov') || f.name.endsWith('.webm'))
-          );
-
-          console.log(`📹 Gefundene Videos in Storage: ${videoFiles.length}`);
-
-          for (const file of videoFiles) {
-            try {
-              const url = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(file.name)}?alt=media`;
-              
-              // Extrahiere mediaId aus Dateiname (Format: {timestamp}_{originalName}.mp4)
-              const filename = path.basename(file.name);
-              const parts = filename.split('_');
-              const mediaId = parts[0]; // Timestamp als ID
-
-              // Prüfe, ob Firestore-Doc bereits existiert
-              const docRef = db.collection('avatars').doc(avatarId).collection('videos').doc(mediaId);
-              const docSnap = await docRef.get();
-
-              if (docSnap.exists) {
-                console.log(`⏭️  Video-Doc existiert bereits: ${mediaId}`);
-                skipped++;
-                continue;
-              }
-
-              // Erstelle Firestore-Dokument
-              const originalFileName = filename.substring(filename.indexOf('_') + 1); // Alles nach erstem _
-              const createdAt = parseInt(mediaId, 10);
-
-              const videoDoc = {
-                id: mediaId,
-                avatarId,
-                type: 'video',
-                url,
-                createdAt: isNaN(createdAt) ? Date.now() : createdAt,
-                originalFileName,
-                tags: ['video'],
-              };
-
-              await docRef.set(videoDoc);
-              console.log(`✅ Video-Doc erstellt: ${mediaId}`);
-              created++;
-
-              results.push({
-                avatarId,
-                mediaId,
-                url,
-                originalFileName,
-                status: 'created',
-              });
-            } catch (e: any) {
-              console.error(`❌ Fehler bei Video ${file.name}: ${e.message}`);
-              results.push({
-                avatarId,
-                file: file.name,
-                status: 'error',
-                error: e.message,
-              });
-            }
+        for (const avatar of avatarsSnapshot.docs) {
+          const repaired = await repairVideoDocuments(avatar, bucket);
+          created += repaired.created.length;
+          skipped += repaired.skipped;
+          for (const item of repaired.created) {
+            results.push({avatarId: avatar.id, mediaId: item.id, originalFileName: item.originalFileName, status: 'created'});
           }
         }
 
@@ -1747,6 +1286,7 @@ export const backfillVideoDocuments = functions
 export { extractVideoFrameAtPosition } from './videoPoster';
 
 export { trimVideo } from './trimVideo';
+export {submitLegalDeclaration, manageLegalDeclarations} from './legalDeclarations';
 
 // HTTP Function: Generiere Thumbnails für alle Videos ohne thumbUrl
 export const generateMissingVideoThumbs = functions
@@ -1754,6 +1294,7 @@ export const generateMissingVideoThumbs = functions
   .https.onRequest(async (req, res) => {
     const corsHandler = cors({ origin: true });
     corsHandler(req, res, async () => {
+      if (!await authorizedMaintenance(req, res)) return;
       try {
         const db = admin.firestore();
         const results: any[] = [];
@@ -1773,14 +1314,13 @@ export const generateMissingVideoThumbs = functions
             .get();
 
           for (const videoDoc of videosSnapshot.docs) {
-            const data = videoDoc.data();
             const mediaId = videoDoc.id;
             
             // Prüfe ob thumbUrl fehlt
-            if (!data.thumbUrl && data.url) {
+            if (needsVideoPoster(videoDoc, admin.storage().bucket().name)) {
               console.log(`🎬 Generiere Thumbnail für Video: ${mediaId}`);
               try {
-                await createVideoThumbFromFirstFrame(avatarId, mediaId, data.url);
+                if (!await createVideoThumbFromFirstFrame(videoDoc)) continue;
                 processed++;
                 results.push({
                   avatarId,

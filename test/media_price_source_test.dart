@@ -1,7 +1,30 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/media_models.dart';
 
 void main() {
+  test('one physical ID can represent different server-stamped media', () {
+    final legacy = {
+      'id': 'logical',
+      'type': 'image',
+      'createdAt': 5,
+      'url': 'same',
+    };
+    AvatarMedia row(Timestamp? stamp) => AvatarMedia.fromMap({
+      ...legacy,
+      'mediaCreatedAt': ?stamp,
+    }, documentId: 'same-slot');
+    final a = row(Timestamp(1, 1000));
+    final b = row(Timestamp(1, 2000));
+    expect(a.isSamePriceSource(b), isFalse);
+    expect(a.isSamePriceSource(row(null)), isFalse);
+    expect(
+      a.isSamePriceSource(
+        AvatarMedia.fromMap(a.toMap(), documentId: 'same-slot'),
+      ),
+      isTrue,
+    );
+  });
   const individual = {'price': 2, 'currency': 'USD'};
   const global = {'price': 7, 'currency': 'EUR', 'enabled': true};
   final disabled = {...global, 'enabled': false};

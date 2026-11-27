@@ -35,6 +35,7 @@ const sessions = new Map<string, SessionInfo>();
 const elevenStreams = new Map<string, WS>();
 
 wss.on('connection', (ws) => {
+  if (process.env.LIVE_VOICE_CHAT !== '1') { ws.close(1008); return; }
   console.log('🔌 WebSocket client connected');
   ws.on('close', () => {
     console.log('🔌 WebSocket client disconnected');
@@ -65,7 +66,6 @@ app.post("/session-live", async (req, res) => {
   const { avatar_id, voice_id } = req.body as { avatar_id: string; voice_id: string };
   const session_id = Math.random().toString(36).slice(2);
   
-  console.log(`📡 Session erstellt: ${session_id}`);
   
   sessions.set(session_id, { id: session_id, voice_id, avatar_id });
   
@@ -85,7 +85,6 @@ app.post("/session-live/:id/speak", async (req, res) => {
     return res.status(404).json({ error: "Session not found" });
   }
   
-  console.log(`🗣️ Speak request: "${text.substring(0, 50)}..."`);
   
   try {
     const apiKey = process.env.ELEVENLABS_API_KEY;
@@ -103,7 +102,7 @@ app.post("/session-live/:id/speak", async (req, res) => {
     
     res.json({ ok: true });
   } catch (e) {
-    console.error('❌ Speak error:', e);
+    console.error('Speak request failed');
     res.status(500).json({ error: String(e) });
   }
 });

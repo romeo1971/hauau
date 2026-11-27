@@ -1,7 +1,11 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../models/avatar_data.dart';
+import '../services/public_avatar_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_drawer.dart';
 import 'home_navigation_screen.dart';
@@ -15,9 +19,47 @@ class FavoritesScreen extends StatefulWidget {
 }
 
 class _FavoritesScreenState extends State<FavoritesScreen> {
+  StreamSubscription<User?>? _accounts;
+  String? _owner;
+  bool _authReady = false;
+  Stream<DocumentSnapshot<Map<String, dynamic>>>? _userChanges;
+  List<String> _visibleIds = [];
+  PublicAvatarPages? _profiles;
+
+  @override
+  void initState() {
+    super.initState();
+    _accounts = FirebaseAuth.instance.authStateChanges().listen(_watchOwner);
+  }
+
+  void _watchOwner(User? user) {
+    if (!mounted) return;
+    setState(() {
+      _authReady = true;
+      _owner = user?.uid;
+      _userChanges = user == null
+          ? null
+          : FirebaseFirestore.instance
+                .collection('users')
+                .doc(user.uid)
+                .snapshots();
+      _visibleIds = [];
+      _profiles = null;
+    });
+  }
+
+  @override
+  void dispose() {
+    _accounts?.cancel();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final userId = FirebaseAuth.instance.currentUser?.uid;
+    if (!_authReady) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    final userId = _owner;
 
     if (userId == null) {
       return const Scaffold(
@@ -45,17 +87,28 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
         ),
         title: const Text('Favoriten'),
       ),
-      body: StreamBuilder<DocumentSnapshot>(
-        stream: FirebaseFirestore.instance
-            .collection('users')
-            .doc(userId)
-            .snapshots(),
+      body: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+        key: ValueKey(userId),
+        stream: _userChanges,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             return Center(
-              child: Text(
-                'Fehler: ${snapshot.error}',
-                style: const TextStyle(color: Colors.white),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'Fehler: ${snapshot.error}',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  IconButton(
+                    onPressed: () =>
+                        _watchOwner(FirebaseAuth.instance.currentUser),
+                    icon: const Icon(Icons.refresh),
+                    tooltip: MaterialLocalizations.of(
+                      context,
+                    ).refreshIndicatorSemanticLabel,
+                  ),
+                ],
               ),
             );
           }
@@ -64,12 +117,20 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             return const Center(child: CircularProgressIndicator());
           }
 
-          final data = snapshot.data?.data() as Map<String, dynamic>?;
+          final data = snapshot.data?.data();
           final favoriteIds =
               (data?['favoriteAvatarIds'] as List<dynamic>?)
-                  ?.map((e) => e as String)
+                  ?.take(10)
+                  .whereType<String>()
                   .toList() ??
-              [];
+              <String>[];
+
+          if (!listEquals(favoriteIds, _visibleIds)) {
+            _visibleIds = favoriteIds;
+            _profiles = favoriteIds.isEmpty
+                ? null
+                : PublicAvatarService.favorites(favoriteIds);
+          }
 
           if (favoriteIds.isEmpty) {
             return Center(
@@ -102,25 +163,33 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             );
           }
 
-          return StreamBuilder<QuerySnapshot>(
-            stream: FirebaseFirestore.instance
-                .collection('avatars')
-                .where(
-                  FieldPath.documentId,
-                  whereIn: favoriteIds.take(10).toList(),
-                )
-                .snapshots(),
+          final profiles = _profiles!;
+          return StreamBuilder<List<AvatarData>?>(
+            key: ObjectKey(profiles),
+            stream: profiles.results,
             builder: (context, avatarSnapshot) {
+              if (avatarSnapshot.hasError) {
+                return Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('Fehler: ${avatarSnapshot.error}'),
+                      IconButton(
+                        onPressed: profiles.retry,
+                        icon: const Icon(Icons.refresh),
+                        tooltip: MaterialLocalizations.of(
+                          context,
+                        ).refreshIndicatorSemanticLabel,
+                      ),
+                    ],
+                  ),
+                );
+              }
               if (!avatarSnapshot.hasData) {
                 return const Center(child: CircularProgressIndicator());
               }
 
-              final avatars = avatarSnapshot.data!.docs
-                  .map(
-                    (doc) =>
-                        AvatarData.fromMap(doc.data() as Map<String, dynamic>),
-                  )
-                  .toList();
+              final avatars = avatarSnapshot.data!;
 
               return ListView.builder(
                 padding: const EdgeInsets.all(16),
@@ -279,21 +348,25 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
   Future<void> _removeFavorite(String avatarId) async {
     final userId = FirebaseAuth.instance.currentUser?.uid;
-    if (userId == null) return;
+    if (userId == null || userId != _owner) return;
 
     try {
       await FirebaseFirestore.instance.collection('users').doc(userId).update({
         'favoriteAvatarIds': FieldValue.arrayRemove([avatarId]),
       });
 
-      if (mounted) {
+      if (mounted &&
+          userId == _owner &&
+          userId == FirebaseAuth.instance.currentUser?.uid) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('Aus Favoriten entfernt')));
       }
     } catch (e) {
       debugPrint('Fehler beim Entfernen: $e');
-      if (mounted) {
+      if (mounted &&
+          userId == _owner &&
+          userId == FirebaseAuth.instance.currentUser?.uid) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
         );

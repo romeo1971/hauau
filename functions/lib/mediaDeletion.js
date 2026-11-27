@@ -1,0 +1,575 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.storageObjectPath = storageObjectPath;
+exports.referencesDeletedMedia = referencesDeletedMedia;
+exports.cleanupDeletedMedia = cleanupDeletedMedia;
+exports.cleanupDeletedAsset = cleanupDeletedAsset;
+exports.cleanupDeletedObject = cleanupDeletedObject;
+exports.cleanupRevisionJob = cleanupRevisionJob;
+exports.cleanupCancelledGalleryUpload = cleanupCancelledGalleryUpload;
+exports.resolveAbandonedGalleryUpload = resolveAbandonedGalleryUpload;
+exports.reconcileGalleryUploads = reconcileGalleryUploads;
+const firestore_1 = require("firebase-admin/firestore");
+const mediaFileRelease_1 = require("./mediaFileRelease");
+const mediaPricing_1 = require("./mediaPricing");
+const types = {
+    images: 'image', videos: 'video', documents: 'document', audios: 'audio',
+};
+const mediaCollections = [...Object.keys(types), 'media', 'voiceClone'];
+function storageObjectPath(raw, bucket) {
+    if (typeof raw !== 'string')
+        return null;
+    try {
+        const url = new URL(raw);
+        if (url.protocol === 'gs:' && url.host === bucket)
+            return decodeURIComponent(url.pathname.slice(1));
+        const prefix = `/v0/b/${bucket}/o/`;
+        const emulator = url.protocol === 'http:' && url.host === process.env.FIREBASE_STORAGE_EMULATOR_HOST
+            && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        if ((url.hostname === 'firebasestorage.googleapis.com' || emulator) && url.pathname.startsWith(prefix)) {
+            return decodeURIComponent(url.pathname.slice(prefix.length));
+        }
+        if (url.hostname === 'storage.googleapis.com' && url.pathname.startsWith(`/${bucket}/`)) {
+            return decodeURIComponent(url.pathname.slice(bucket.length + 2));
+        }
+        if (url.hostname === `${bucket}.storage.googleapis.com` && url.protocol === 'https:') {
+            return decodeURIComponent(url.pathname.slice(1));
+        }
+    }
+    catch (_a) { }
+    return null;
+}
+function ids(owner) {
+    return [...new Set([owner.docId, owner.data.id].filter((id) => typeof id === 'string' && id.length > 0 && !id.includes('/')))];
+}
+function referencesDeletedMedia(link, fallbackId, removed, remaining) {
+    const type = link.type || link.mediaType;
+    if (type && type !== removed.type)
+        return false;
+    if (link.mediaDocumentId) {
+        return link.mediaDocumentId === removed.docId && !remaining.some(other => (!type || !other.type || other.type === type) && other.docId === removed.docId);
+    }
+    const id = link.mediaId || fallbackId;
+    return !!id && ids(removed).includes(id) && !remaining.some(other => (!type || !other.type || other.type === type) && ids(other).includes(id));
+}
+const sourceFields = ['url', 'trimSourceUrl', 'trimOriginalUrl', 'cropSourceUrl', 'cropOriginalUrl'];
+function sourcePaths(data, bucket) {
+    const paths = sourceFields.map(field => storageObjectPath(data[field], bucket));
+    if (typeof data.storagePath === 'string')
+        paths.push(storageObjectPath(data.storagePath, bucket) || data.storagePath);
+    return paths.filter((path) => !!path);
+}
+function ownedPaths(data, bucket) {
+    const urls = [data.thumbUrl];
+    if (Array.isArray(data.coverImages)) {
+        for (const cover of data.coverImages)
+            urls.push(cover === null || cover === void 0 ? void 0 : cover.url, cover === null || cover === void 0 ? void 0 : cover.thumbUrl);
+    }
+    return [...sourcePaths(data, bucket), ...urls.map(url => storageObjectPath(url, bucket)).filter((p) => !!p)];
+}
+async function inventory(avatar, tx) {
+    const collections = await Promise.all(mediaCollections.map(name => tx.get(avatar.collection(name)
+        .select('id', 'type', 'storagePath', ...sourceFields, 'thumbUrl', 'coverImages'))));
+    return collections.flatMap((rows, i) => rows.docs.map(row => ({
+        docId: row.id, type: types[mediaCollections[i]] || row.get('type'), data: row.data(),
+    })));
+}
+function sourceBasename(path) {
+    var _a;
+    return (_a = path === null || path === void 0 ? void 0 : path.split('/').pop()) === null || _a === void 0 ? void 0 : _a.replace(/\.[^.]+$/, '');
+}
+function profilePaths(profile, bucket) {
+    var _a, _b, _c, _d, _e, _f, _g;
+    const urls = [profile.avatarImageUrl, (_a = profile.training) === null || _a === void 0 ? void 0 : _a.heroVideoUrl, (_c = (_b = profile.training) === null || _b === void 0 ? void 0 : _b.voice) === null || _c === void 0 ? void 0 : _c.activeUrl, (_e = (_d = profile.dynamics) === null || _d === void 0 ? void 0 : _d.basic) === null || _e === void 0 ? void 0 : _e.video_url];
+    for (const list of [profile.imageUrls, profile.videoUrls, profile.audioUrls, profile.textFileUrls, (_g = (_f = profile.training) === null || _f === void 0 ? void 0 : _f.voice) === null || _g === void 0 ? void 0 : _g.candidates]) {
+        if (Array.isArray(list))
+            urls.push(...list);
+    }
+    return urls.map(url => storageObjectPath(url, bucket)).filter((p) => !!p);
+}
+async function fileReferences(avatar, bucket, tx) {
+    var _a;
+    const [owners, profile, playlists] = await Promise.all([
+        inventory(avatar, tx), tx.get(avatar),
+        tx.get(avatar.collection('playlists').select('coverImageUrl', 'coverThumbUrl')),
+    ]);
+    const paths = new Set(profilePaths((_a = profile.data()) !== null && _a !== void 0 ? _a : {}, bucket));
+    for (const owner of owners) {
+        for (const path of ownedPaths(owner.data, bucket))
+            paths.add(path);
+    }
+    for (const playlist of playlists.docs) {
+        for (const field of ['coverImageUrl', 'coverThumbUrl']) {
+            const path = storageObjectPath(playlist.get(field), bucket);
+            if (path)
+                paths.add(path);
+        }
+    }
+    return { owners, paths };
+}
+async function cleanupFiles(avatar, bucket, removed, cutoff, deletedDocument) {
+    var _a, _b;
+    const folder = removed.type === 'audio' ? 'audio' : `${removed.type}s`;
+    const directory = `avatars/${avatar.id}/${folder}/`;
+    const thumbDir = directory + 'thumbs/';
+    const urlPath = storageObjectPath(removed.data.url, bucket.name);
+    const relative = (urlPath === null || urlPath === void 0 ? void 0 : urlPath.startsWith(directory)) ? urlPath.slice(directory.length) : '';
+    const videoRevision = removed.type === 'video' && /^revisions\/[A-Za-z0-9]{20}\/\d+_trimmed\.mp4$/.test(relative);
+    const original = relative && (!relative.includes('/') || videoRevision) ? urlPath : null;
+    const base = sourceBasename(original);
+    const aliases = new Set([...ids(removed), ...(base ? [base] : [])]);
+    if (removed.type === 'audio' && base) {
+        const stamp = (_a = /^(\d+)_/.exec(base)) === null || _a === void 0 ? void 0 : _a[1];
+        if (stamp)
+            aliases.add(stamp);
+    }
+    // Only these names can belong to the deleted medium. A name inferred from a
+    // legacy alias still needs a current ownership check before release.
+    const files = new Set();
+    const privateCovers = `${directory}${removed.docId}/coverImages/revisions/`;
+    if (deletedDocument && removed.type === 'audio') {
+        const [revisions] = await bucket.getFiles({ prefix: privateCovers });
+        for (const item of revisions) {
+            if (/^[A-Za-z0-9]{20}\/(?:image|thumb)[1-5]\.jpg$/.test(item.name.slice(privateCovers.length)))
+                files.add(item.name);
+        }
+    }
+    const explicitThumb = storageObjectPath(removed.data.thumbUrl, bucket.name);
+    if (explicitThumb === null || explicitThumb === void 0 ? void 0 : explicitThumb.startsWith(thumbDir))
+        files.add(explicitThumb);
+    for (const id of aliases) {
+        if (removed.type === 'audio') {
+            files.add(`${thumbDir}${id}.png`);
+            const covers = `${directory}${id}/coverImages/`;
+            const [items] = await bucket.getFiles({ prefix: covers });
+            for (const f of items)
+                if (/^(?:image[1-5]|thumbs\/thumb[1-5])\.jpg$/.test(f.name.slice(covers.length)))
+                    files.add(f.name);
+        }
+        else {
+            const prefix = `${thumbDir}${id}_`;
+            const [items] = await bucket.getFiles({ prefix });
+            const generated = /^(?:\d+(?:_[a-z0-9]*)?|[a-z0-9]{20}|(?:custom_)?[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.(?:jpe?g|png|webp)$/i;
+            for (const f of items)
+                if (generated.test(f.name.slice(prefix.length)))
+                    files.add(f.name);
+        }
+    }
+    // A conflicting legacy storagePath cannot prove which object the record owned.
+    const stored = removed.data.storagePath;
+    if (deletedDocument && original && (!stored || (storageObjectPath(stored, bucket.name) || stored) === original)) {
+        files.add(original);
+    }
+    async function releasable(names) {
+        if (!deletedDocument && urlPath && (await bucket.file(urlPath).exists())[0])
+            return new Set();
+        return avatar.firestore.runTransaction(async (tx) => {
+            var _a;
+            const { owners: rows, paths: protectedPaths } = await fileReferences(avatar, bucket.name, tx);
+            if (deletedDocument && (await tx.get(deletedDocument)).exists)
+                return new Set();
+            if (!deletedDocument && urlPath && protectedPaths.has(urlPath))
+                return new Set();
+            const occupied = new Set();
+            let ambiguousSource = false;
+            for (const row of rows) {
+                const paths = sourcePaths(row.data, bucket.name).filter(p => p.startsWith(directory));
+                if (!row.type || row.type === removed.type || paths.length) {
+                    for (const id of ids(row))
+                        occupied.add(id);
+                    if (!paths.length && ids(row).some(id => aliases.has(id)))
+                        ambiguousSource = true;
+                }
+                for (const path of paths) {
+                    const other = sourceBasename(path);
+                    if (!other)
+                        continue;
+                    occupied.add(other);
+                    const stamp = removed.type === 'audio' && ((_a = /^(\d+)_/.exec(other)) === null || _a === void 0 ? void 0 : _a[1]);
+                    if (stamp)
+                        occupied.add(stamp);
+                }
+            }
+            const occupiedIds = [...occupied];
+            return new Set(names.filter(name => {
+                if (protectedPaths.has(name))
+                    return false;
+                if (name === original)
+                    return !ambiguousSource;
+                if (deletedDocument && removed.type === 'audio' && name.startsWith(privateCovers))
+                    return true;
+                return !occupiedIds.some(id => name.startsWith(`${thumbDir}${id}_`) ||
+                    name === `${thumbDir}${id}.png` || name.startsWith(`${directory}${id}/coverImages/`));
+            }));
+        }, { readOnly: true });
+    }
+    const versions = [];
+    for (const name of files) {
+        try {
+            const [metadata] = await bucket.file(name).getMetadata();
+            const created = Date.parse(metadata.timeCreated || '');
+            if (!metadata.generation || !Number.isFinite(created) || !(created < cutoff))
+                continue;
+            const creator = (_b = metadata.metadata) === null || _b === void 0 ? void 0 : _b.mediaDocumentId;
+            if (name !== original && name !== explicitThumb && creator && creator !== removed.docId)
+                continue;
+            versions.push({ name, metadata });
+        }
+        catch (error) {
+            if (Number(error.code) !== 404)
+                throw error;
+        }
+    }
+    await (0, mediaFileRelease_1.releaseMediaFiles)(bucket, [avatar.path, deletedDocument ? 'document' : 'object', removed.type || '', removed.docId, String(cutoff)], versions, releasable);
+}
+async function currentOwners(avatar, removed, tx) {
+    const aliases = ids(removed);
+    const found = await Promise.all(mediaCollections.map(async (name) => {
+        const col = avatar.collection(name);
+        const [direct, fields] = await Promise.all([
+            tx.getAll(...aliases.map(id => col.doc(id))),
+            tx.get(col.where('id', 'in', aliases).select('id', 'type')),
+        ]);
+        return [...direct, ...fields.docs].filter(d => d.exists).map(d => ({
+            docId: d.id, type: types[name] || d.get('type'), data: { id: d.get('id') },
+        }));
+    }));
+    return found.flat();
+}
+async function cleanupLinks(avatar, collection, removed, cutoff) {
+    const playlists = await avatar.collection('playlists').select().get();
+    const aliases = ids(removed);
+    for (const playlist of playlists.docs) {
+        for (const name of ['timelineAssets', 'items', 'timelineItems']) {
+            const links = playlist.ref.collection(name);
+            const byId = await links.where('mediaId', 'in', aliases).select().get();
+            const candidates = new Map(byId.docs.map(d => [d.id, d.ref]));
+            if (name === 'timelineAssets')
+                for (const id of aliases)
+                    candidates.set(id, links.doc(id));
+            const byDoc = await links.where('mediaDocumentId', '==', removed.docId).select().get();
+            for (const doc of byDoc.docs)
+                candidates.set(doc.id, doc.ref);
+            const refs = [...candidates.values()];
+            for (let i = 0; i < refs.length; i += 150) {
+                await avatar.firestore.runTransaction(async (tx) => {
+                    if ((await tx.get(avatar.collection(collection).doc(removed.docId))).exists)
+                        return;
+                    const docs = await tx.getAll(...refs.slice(i, i + 150));
+                    const eligible = docs.filter(d => d.exists && d.updateTime.toMillis() <= cutoff);
+                    if (!eligible.length)
+                        return;
+                    const owners = await currentOwners(avatar, removed, tx);
+                    for (const d of eligible) {
+                        if (referencesDeletedMedia(d.data(), name === 'timelineAssets' ? d.id : undefined, removed, owners))
+                            tx.delete(d.ref);
+                    }
+                });
+            }
+        }
+    }
+}
+async function cleanupProfile(snap, removed, bucket, cutoff) {
+    const avatar = snap.ref.parent.parent;
+    const original = removed.data.url;
+    if (!original)
+        return;
+    const path = storageObjectPath(original, bucket);
+    const matches = (url) => url === original || (!!path && storageObjectPath(url, bucket) === path);
+    const listField = removed.type === 'image' ? 'imageUrls' : removed.type === 'video' ? 'videoUrls'
+        : removed.type === 'audio' ? 'audioUrls' : removed.type === 'document' ? 'textFileUrls' : undefined;
+    if (!listField)
+        return;
+    const hero = removed.type === 'image' ? 'avatarImageUrl' : removed.type === 'video' ? 'training.heroVideoUrl' : undefined;
+    await avatar.firestore.runTransaction(async (tx) => {
+        const [current, replacement] = await tx.getAll(avatar, snap.ref);
+        if (!current.exists || replacement.exists || current.updateTime.toMillis() > cutoff)
+            return;
+        const list = Array.isArray(current.get(listField)) ? current.get(listField) : [];
+        const kept = list.filter(url => !matches(url));
+        const changes = {};
+        if (kept.length !== list.length)
+            changes[listField] = kept;
+        if (hero && matches(current.get(hero)))
+            changes[hero] = kept.find(s => typeof s === 'string' && s) || firestore_1.FieldValue.delete();
+        if (!Object.keys(changes).length)
+            return;
+        const remaining = await inventory(avatar, tx);
+        if (remaining.some(other => matches(other.data.url) || (path && ownedPaths(other.data, bucket).includes(path))))
+            return;
+        tx.update(avatar, changes);
+    });
+}
+async function cleanupDeletedMedia(snap, bucket, cutoff) {
+    const collection = snap.ref.parent.id;
+    const type = types[collection];
+    if (!type)
+        return;
+    const avatar = snap.ref.parent.parent;
+    const removed = { docId: snap.id, type, data: snap.data() };
+    const recreated = (await snap.ref.get()).exists;
+    const variants = recreated ? [] : ['preview'];
+    if (type === 'image')
+        variants.push('admin-image');
+    await Promise.all(variants.map(async (variant) => {
+        var _a, _b, _c;
+        const cached = (0, mediaPricing_1.offerPreviewPath)(avatar.id, type, snap.id, variant);
+        try {
+            const [metadata] = await bucket.file(cached).getMetadata();
+            if (metadata.generation && ((_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.sourceCreated) === String((_b = snap.createTime) === null || _b === void 0 ? void 0 : _b.toMillis()) &&
+                (variant === 'preview' || metadata.metadata.sourceNanoseconds === String((_c = snap.createTime) === null || _c === void 0 ? void 0 : _c.nanoseconds))) {
+                await bucket.file(cached, { generation: metadata.generation }).delete({ ignoreNotFound: true });
+            }
+        }
+        catch (error) {
+            if (error.code !== 404)
+                throw error;
+        }
+    }));
+    if (recreated) {
+        await cleanupFiles(avatar, bucket, removed, cutoff, snap.ref);
+        return;
+    }
+    await cleanupLinks(avatar, collection, removed, cutoff);
+    await cleanupProfile(snap, removed, bucket.name, cutoff);
+    await cleanupFiles(avatar, bucket, removed, cutoff, snap.ref);
+}
+// A timeline asset may be explicitly removed independently from its medium.
+async function cleanupDeletedAsset(snap, cutoff) {
+    const items = snap.ref.parent.parent.collection('timelineItems');
+    const matching = await items.where('assetId', '==', snap.id).select().get();
+    for (let i = 0; i < matching.size; i += 150) {
+        await snap.ref.firestore.runTransaction(async (tx) => {
+            if ((await tx.get(snap.ref)).exists)
+                return;
+            const docs = await tx.getAll(...matching.docs.slice(i, i + 150).map(d => d.ref));
+            for (const item of docs) {
+                if (!item.exists || item.get('assetId') !== snap.id || item.updateTime.toMillis() > cutoff)
+                    continue;
+                if (item.get('type') && snap.get('type') && item.get('type') !== snap.get('type'))
+                    continue;
+                tx.delete(item.ref);
+            }
+        });
+    }
+}
+async function cleanupDeletedObject(avatar, bucket, path, cutoff) {
+    const [root, id, folder, fileName, nested] = path.split('/');
+    const collection = folder === 'audio' ? 'audios' : folder;
+    if (root !== 'avatars' || id !== avatar.id || !fileName || nested !== undefined || !types[collection])
+        return;
+    const base = sourceBasename(path);
+    const isHero = folder === 'images' && fileName === 'heroImage.jpg';
+    const removed = { docId: base, type: types[collection], data: { url: `gs://${bucket.name}/${path}` } };
+    await cleanupFiles(avatar, bucket, removed, cutoff);
+    if (isHero) {
+        await avatar.firestore.runTransaction(async (tx) => {
+            const current = await tx.get(avatar);
+            if (storageObjectPath(current.get('avatarImageUrl'), bucket.name) === path &&
+                !(await inventory(avatar, tx)).some(row => ownedPaths(row.data, bucket.name).includes(path)) &&
+                !(await bucket.file(path).exists())[0]) {
+                tx.update(avatar, { avatarImageUrl: firestore_1.FieldValue.delete() });
+            }
+        });
+    }
+}
+// A path is eligible here only when this particular, time-bounded reservation
+// created it and never published it. Legacy/unmarked output is never inferred.
+async function cleanupRevisionJob(job, bucket, cutoff) {
+    var _a, _b, _c;
+    const avatar = job.ref.parent.parent;
+    if (!['pending', 'cancelled'].includes(job.get('state')) || !/^[A-Za-z0-9]{20}$/.test(job.id))
+        return;
+    const collection = job.get('collection'), docId = job.get('documentId'), paths = job.get('paths');
+    if (!['images', 'videos', 'documents'].includes(collection) || typeof docId !== 'string' || docId.includes('/') ||
+        !Array.isArray(paths) || !paths.length || paths.length > 2)
+        return;
+    const folder = avatar.path + '/' + collection + '/';
+    const stamp = new RegExp('^revisions/' + job.id + '/[0-9]+_trimmed\\.mp4$');
+    const candidates = paths.filter((p) => typeof p === 'string' && p.startsWith(folder) &&
+        (p === folder + 'thumbs/' + docId + '_' + job.id + '.jpg' ||
+            (collection === 'images' && ['jpg', 'png'].some(ext => p === folder + 'recrop_' + job.id + '.' + ext)) ||
+            (collection === 'videos' && stamp.test(p.slice(folder.length)))));
+    if (candidates.length !== paths.length)
+        return;
+    const versions = [];
+    for (const name of candidates) {
+        try {
+            const [metadata] = await bucket.file(name).getMetadata();
+            const created = Date.parse((_a = metadata.timeCreated) !== null && _a !== void 0 ? _a : '');
+            if (metadata.generation && ((_b = metadata.metadata) === null || _b === void 0 ? void 0 : _b.mediaRevision) === job.id && job.createTime &&
+                Number.isFinite(created) && created >= job.createTime.toMillis() && created <= cutoff) {
+                versions.push({ name, metadata });
+            }
+        }
+        catch (error) {
+            if (Number(error.code) !== 404)
+                throw error;
+        }
+    }
+    const available = (names) => avatar.firestore.runTransaction(async (tx) => {
+        var _a;
+        const [active, { paths: references }] = await Promise.all([
+            tx.get(job.ref), fileReferences(avatar, bucket.name, tx),
+        ]);
+        if (active.exists && !(active.get('state') === 'cancelled' && ((_a = active.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(job.createTime))))
+            return new Set();
+        return new Set(names.filter(p => candidates.includes(p) && !references.has(p)));
+    }, { readOnly: true });
+    await (0, mediaFileRelease_1.releaseMediaFiles)(bucket, [job.ref.path, String((_c = job.createTime) === null || _c === void 0 ? void 0 : _c.toMillis()), 'revision'], versions, available);
+}
+// Both cancellation and the later TTL event check the same upload identity.
+// An already-started transport may finish between these two events.
+function uploadSource(job, bucket) {
+    const data = job.data();
+    const avatar = job.ref.parent.parent;
+    if (!data || data.id !== job.id || !job.createTime || !avatar || !/^avatars\/[^/]+$/.test(avatar.path) ||
+        data.avatarId !== avatar.id || data.bucket !== bucket.name || !Object.values(types).includes(data.type) ||
+        typeof data.ownerUid !== 'string' || !data.ownerUid || data.ownerUid.includes('/') || typeof data.storagePath !== 'string' ||
+        typeof data.originalFileName !== 'string' || !Number.isSafeInteger(data.createdAt))
+        return;
+    const folder = data.type === 'audio' ? 'audio' : data.type + 's';
+    const dir = avatar.path + '/' + folder + '/';
+    const name = data.storagePath;
+    const fileName = name.slice(dir.length);
+    const displayName = data.originalFileName.replace(/[^A-Za-z0-9._-]/g, '_');
+    if (!name.startsWith(dir) || !fileName || fileName.includes('/') || (data.type === 'document' ? fileName !== data.createdAt + '-' + job.id + '_' + displayName :
+        data.type === 'image' ? !(fileName === job.id || fileName.startsWith(job.id + '.')) :
+            fileName !== job.id + '_' + displayName))
+        return;
+    return { data, avatar, name };
+}
+async function uploadedGeneration(job, bucket, source) {
+    var _a, _b, _c;
+    const { name, data } = source;
+    try {
+        const [metadata] = await bucket.file(name).getMetadata();
+        if (metadata.generation && ((_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.mediaId) === job.id && ((_b = metadata.metadata) === null || _b === void 0 ? void 0 : _b.ownerUid) === data.ownerUid &&
+            ((_c = metadata.metadata) === null || _c === void 0 ? void 0 : _c.type) === data.type && metadata.md5Hash === data.contentMd5 &&
+            Number(metadata.size) === data.byteLength && Date.parse(metadata.timeCreated || '') >= job.createTime.toMillis()) {
+            return { name, metadata };
+        }
+        return 'different';
+    }
+    catch (error) {
+        if (Number(error.code) !== 404)
+            throw error;
+    }
+    return null;
+}
+async function cleanupCancelledGalleryUpload(job, bucket) {
+    if (job.get('state') !== 'cancelled')
+        return;
+    const source = uploadSource(job, bucket);
+    if (!source)
+        return;
+    const { name, avatar } = source;
+    const version = await uploadedGeneration(job, bucket, source);
+    const versions = version && version !== 'different' ? [version] : [];
+    const available = (names) => avatar.firestore.runTransaction(async (tx) => {
+        var _a;
+        const current = await tx.get(job.ref);
+        if (current.exists && (current.get('state') !== 'cancelled' || !((_a = current.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(job.createTime)))) {
+            return new Set();
+        }
+        const { paths } = await fileReferences(avatar, bucket.name, tx);
+        return new Set(names.filter(path => path === name && !paths.has(name)));
+    }, { readOnly: true });
+    await (0, mediaFileRelease_1.releaseMediaFiles)(bucket, [job.ref.path, String(job.createTime.toMillis()), 'cancelled-upload'], versions, available);
+}
+const uploadWindow = 10 * 24 * 3600 * 1000;
+// A missing upload gets a second window for an already-authorized transfer.
+// The expired marker retains the expected digest and never releases bytes.
+async function resolveAbandonedGalleryUpload(job, bucket, now, expiredDeletion = false) {
+    if (!job.createTime || (!expiredDeletion && job.createTime.toMillis() + uploadWindow > now) ||
+        !['pending', 'expired'].includes(job.get('state')))
+        return;
+    const source = uploadSource(job, bucket);
+    if (!source)
+        return;
+    const { avatar, data, name } = source;
+    const target = avatar.collection(data.type === 'audio' ? 'audios' : data.type + 's').doc(job.id);
+    // A repeated TTL delivery must never publish a second time after a later
+    // user deletion. Only a late, complete transfer needs this receipt.
+    const expiryReceipt = job.ref.collection('expiryReceipts').doc(job.createTime.seconds + '-' + job.createTime.nanoseconds);
+    await avatar.firestore.runTransaction(async (tx) => {
+        var _a, _b;
+        const [current, medium, owner] = await tx.getAll(job.ref, target, avatar);
+        if (expiredDeletion) {
+            if ((await tx.get(expiryReceipt)).exists)
+                return;
+        }
+        else if (!((_a = current.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(job.updateTime)))
+            return;
+        const version = await uploadedGeneration(job, bucket, source);
+        function retireConflict() {
+            if (expiredDeletion)
+                tx.create(expiryReceipt, { handledAt: firestore_1.FieldValue.serverTimestamp() });
+            else
+                tx.update(job.ref, { state: 'conflict', expiresAt: firestore_1.Timestamp.fromMillis(now + uploadWindow) });
+        }
+        if (!version || version === 'different') {
+            if (!expiredDeletion && current.get('state') === 'pending') {
+                tx.update(job.ref, { state: 'expired', expiresAt: firestore_1.Timestamp.fromMillis(now + uploadWindow) });
+            }
+            return;
+        }
+        // Stale jobs cannot publish a replacement, claim a referenced file or
+        // assign media after an ownership change. No object is deleted here.
+        if ((expiredDeletion && current.exists) || medium.exists || owner.get('deleting') === true ||
+            (owner.exists && (owner.get('userId') !== data.ownerUid || owner.createTime.toMillis() > job.createTime.toMillis()))) {
+            return retireConflict();
+        }
+        if (!owner.exists) {
+            const legacy = await tx.get(avatar.firestore.doc('users/' + data.ownerUid + '/avatars/' + avatar.id));
+            if (legacy.get('id') !== avatar.id || legacy.get('userId') !== data.ownerUid)
+                return retireConflict();
+        }
+        const references = await fileReferences(avatar, bucket.name, tx);
+        if (references.paths.has(name))
+            return retireConflict();
+        const token = String(((_b = version.metadata.metadata) === null || _b === void 0 ? void 0 : _b.firebaseStorageDownloadTokens) || '').split(',')[0];
+        if (data.profile === true || !token) {
+            if (expiredDeletion) {
+                const { expiresAt, ...original } = data;
+                tx.create(job.ref, { ...original, state: 'ready' });
+                tx.create(expiryReceipt, { handledAt: firestore_1.FieldValue.serverTimestamp() });
+            }
+            else {
+                tx.update(job.ref, { state: 'ready', expiresAt: firestore_1.FieldValue.delete() });
+            }
+            return;
+        }
+        const latest = await uploadedGeneration(job, bucket, source);
+        if (!latest || latest === 'different' || latest.metadata.generation !== version.metadata.generation ||
+            latest.metadata.metageneration !== version.metadata.metageneration)
+            return;
+        const host = process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
+        const url = host + '/v0/b/' + bucket.name + '/o/' + encodeURIComponent(name) + '?alt=media&token=' + encodeURIComponent(token);
+        const fields = {};
+        for (const key of ['id', 'avatarId', 'type', 'createdAt', 'originalFileName', 'durationMs', 'aspectRatio',
+            'tags', 'coverImages', 'price', 'isFree', 'useGlobalPrice', 'currency', 'platformFeePercent', 'voiceClone']) {
+            if (key in data)
+                fields[key] = data[key];
+        }
+        tx.create(target, { ...fields, url, storagePath: name, mediaCreatedAt: firestore_1.FieldValue.serverTimestamp() });
+        if (expiredDeletion)
+            tx.create(expiryReceipt, { handledAt: firestore_1.FieldValue.serverTimestamp() });
+        else
+            tx.delete(job.ref);
+    });
+}
+async function reconcileGalleryUploads(db, bucket, now) {
+    const query = db.collectionGroup('galleryUploads').where('state', 'in', ['pending', 'expired'])
+        .orderBy(firestore_1.FieldPath.documentId()).limit(100);
+    let after;
+    do {
+        const page = await (after ? query.startAfter(after) : query).get();
+        if (page.empty)
+            return;
+        for (const row of page.docs)
+            await resolveAbandonedGalleryUpload(row, bucket, now);
+        after = page.size === 100 ? page.docs[page.size - 1] : undefined;
+    } while (after);
+}
+//# sourceMappingURL=mediaDeletion.js.map

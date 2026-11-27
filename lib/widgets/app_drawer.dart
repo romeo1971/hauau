@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'campaign_entry.dart';
 // no web redirects for legal pages; render in-app screens
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
@@ -43,7 +44,9 @@ class AppDrawer extends StatelessWidget {
                   foregroundImage: user?.photoURL != null
                       ? NetworkImage(user!.photoURL!)
                       : null,
-                  onForegroundImageError: (_, __) {},
+                  onForegroundImageError: user?.photoURL != null
+                      ? (_, _) {}
+                      : null,
                   child: const Icon(
                     Icons.person,
                     size: 30,
@@ -132,6 +135,7 @@ class AppDrawer extends StatelessWidget {
 
                 const Divider(color: Colors.grey),
 
+                if (user != null) OwnerOffersButton(key: ValueKey(user.uid)),
                 _buildDrawerItem(
                   context,
                   icon: Icons.account_balance_wallet,
@@ -179,10 +183,7 @@ class AppDrawer extends StatelessWidget {
                     Color(0xFF00E5FF),
                   ],
                 ).createShader(bounds),
-                child: const Icon(
-                  Icons.logout,
-                  color: Colors.white,
-                ),
+                child: const Icon(Icons.logout, color: Colors.white),
               ),
               title: ShaderMask(
                 shaderCallback: (bounds) => const LinearGradient(

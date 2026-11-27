@@ -146,6 +146,7 @@ class GalleryVideoPoster extends ImageProvider<GalleryVideoPosterKey> {
             if (recovered != null) return recovered;
           }
         }
+        if (!kIsWeb) return null;
         final frame = await web.readVideoPoster(key.videoUrl);
         if (frame != null) return frame;
         final fresh = await refreshStorageUrl(key.videoUrl);

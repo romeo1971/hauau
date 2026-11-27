@@ -1,37 +1,16 @@
 import * as functions from 'firebase-functions/v1';
 import PDFDocument from 'pdfkit';
 import * as admin from 'firebase-admin';
+import { invoiceBasis, InvoiceBasis, invoiceXml } from './invoiceBasis';
+import {storageObjectPath} from './mediaDeletion';
+import {mediaKey, validMediaId} from './mediaPricing';
 
-// OTS entfernt – keine Service-URL nötig
-
-function generateInvoiceNumber(): string {
-  const now = new Date();
-  const y = now.getUTCFullYear();
-  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(now.getUTCDate()).padStart(2, '0');
-  const rand = Math.random().toString(16).slice(2, 8).toUpperCase();
-  return `${y}${m}${d}-${rand}`;
-}
-
-function getCompanyImprint() {
-  return {
-    name: (process.env.INVOICE_COMPANY_NAME || 'Hauau UG (haftungsbeschränkt)').trim(),
-    street: (process.env.INVOICE_COMPANY_STREET || 'Musterstraße 1').trim(),
-    postalCode: (process.env.INVOICE_COMPANY_POSTAL || '12345').trim(),
-    city: (process.env.INVOICE_COMPANY_CITY || 'Musterstadt').trim(),
-    country: (process.env.INVOICE_COMPANY_COUNTRY || 'DE').trim(),
-    vatId: (process.env.INVOICE_COMPANY_VATID || 'DE123456789').trim(),
-  } as { name: string; street?: string; postalCode?: string; city?: string; country?: string; vatId?: string };
-}
-
-
-
-async function tryDownloadBufferFromStorage(storagePath: string): Promise<Buffer | null> {
+async function tryDownloadBufferFromStorage(storagePath: string, maxBytes?: number): Promise<Buffer | null> {
   try {
     const bucket = admin.storage().bucket();
     const f = bucket.file(storagePath);
     const [exists] = await f.exists();
-    if (!exists) return null;
+    if (!exists || (maxBytes && Number((await f.getMetadata())[0].size) > maxBytes)) return null;
     const [buf] = await f.download();
     return Buffer.from(buf);
   } catch {
@@ -49,45 +28,16 @@ async function getLogoBuffer(): Promise<Buffer | null> {
   return await tryDownloadBufferFromStorage('branding/hauau_logo.png');
 }
 
-async function getMediaThumbBuffer(tx: any): Promise<Buffer | null> {
-  try {
-    const avatarId: string | undefined = tx.avatarId;
-    const mediaId: string | undefined = tx.mediaId;
-    const mediaType: string | undefined = tx.mediaType;
-    if (!avatarId || !mediaId || !mediaType) return null;
-    const bucket = admin.storage().bucket();
-    let prefix: string | null = null;
-    if (mediaType === 'image') prefix = `avatars/${avatarId}/images/thumbs/${mediaId}_`;
-    else if (mediaType === 'video') prefix = `avatars/${avatarId}/videos/thumbs/${mediaId}`;
-    else if (mediaType === 'audio') prefix = `avatars/${avatarId}/audio/thumbs/${mediaId}`; // png
-    if (!prefix) return null;
-    const [files] = await bucket.getFiles({ prefix });
-    if (!files || files.length === 0) return null;
-    // wähle die aktuellste Datei
-    let latest = files[0];
-    for (const f of files) {
-      const a = new Date((latest.metadata as any)?.updated || (latest.metadata as any)?.timeCreated || 0).getTime();
-      const b = new Date((f.metadata as any)?.updated || (f.metadata as any)?.timeCreated || 0).getTime();
-      if (b > a) latest = f;
-    }
-    const [buf] = await latest.download();
-    return Buffer.from(buf);
-  } catch {
-    return null;
-  }
-}
-
-// OTS entfernt
-
 // Zentrales Rendering für ein konsistentes, schönes PDF-Layout
 async function renderStyledInvoice(doc: any, args: {
   invoiceNumber: string;
   date: Date;
-  seller: { name: string; street?: string; postalCode?: string; city?: string; country?: string; vatId?: string };
+  seller: InvoiceBasis['seller'];
   buyer: { name: string; email?: string };
   items: Array<{ description: string; quantity: number; unitPrice: number; total: number }>;
   currency: string;
   mediaThumb?: Buffer | null;
+  basis: InvoiceBasis;
   rbr?: string | null;
 }) {
   const left = 50;
@@ -104,31 +54,35 @@ async function renderStyledInvoice(doc: any, args: {
     const logo = await getLogoBuffer();
     if (logo) doc.image(logo, left + 10, 50, { fit: [150, 50] });
   } catch {}
-  doc.font('Helvetica-Bold').fontSize(20).text('Rechnung', left, 60, { width: (right - left) - 20, align: 'right' });
+  doc.font('Helvetica-Bold').fontSize(20).text(args.basis.confirmationOnly ? 'Kaufbestätigung' : 'Rechnung', left, 60, { width: (right - left) - 20, align: 'right' });
   doc.restore();
 
   // Infozeile (Rechnungsnr./Datum) rechts, Seller links
   const infoY = 130;
   doc.font('Helvetica').fontSize(11);
   doc.text('Verkäufer', left, infoY, { continued: false });
-  doc.font('Helvetica-Bold').text(args.seller.name);
+  const sellerBlock = {width:285};
+  doc.font('Helvetica-Bold').text(args.seller.name,sellerBlock);
+  if(args.seller.kind) doc.font('Helvetica').text(args.seller.kind==='private'?'Privatverkauf':'Gewerblicher Verkauf',sellerBlock);
   doc.font('Helvetica');
   if (args.seller.street) doc.text(args.seller.street);
   const cityLine = `${args.seller.postalCode || ''} ${args.seller.city || ''}`.trim();
   if (cityLine) doc.text(cityLine);
   if (args.seller.country) doc.text(args.seller.country);
   if (args.seller.vatId) doc.text(`USt-IdNr.: ${args.seller.vatId}`);
+  for(const value of [args.seller.phone,args.seller.email,args.seller.register])if(value) doc.text(value,sellerBlock);
+  const sellerBottom=doc.y;
 
   doc.font('Helvetica').fontSize(11);
   const rightColX = 360;
-  doc.text(`Rechnungsnummer: ${args.invoiceNumber}`, rightColX, infoY);
+  doc.text((args.basis.confirmationOnly ? 'Belegnummer: ' : 'Rechnungsnummer: ')+args.invoiceNumber, rightColX, infoY);
   if (args.rbr && args.rbr.length > 0) {
     doc.text(`RBR: ${args.rbr}`);
   }
-  doc.text(`Datum: ${args.date.toLocaleDateString('de-DE')}`);
+  doc.text(`Datum: ${args.date.toLocaleDateString('de-DE', {timeZone:'UTC'})}`);
 
   // Buyer Block
-  const buyerY = 210;
+  const buyerY = Math.max(210,sellerBottom+10,doc.y+10);
   doc.font('Helvetica').text('Kunde', left, buyerY);
   doc.font('Helvetica-Bold').text(args.buyer.name);
   doc.font('Helvetica');
@@ -142,7 +96,7 @@ async function renderStyledInvoice(doc: any, args: {
   }
 
   // Tabellen-Header
-  const tableY = 280;
+  const tableY = Math.max(buyerY+(args.mediaThumb?120:70), doc.y+10);
   doc.save();
   doc.rect(left, tableY, right - left, 24).fill('#EEF0F4');
   doc.fillColor('#000').font('Helvetica-Bold').fontSize(11);
@@ -188,208 +142,126 @@ async function renderStyledInvoice(doc: any, args: {
   doc.save();
   doc.roundedRect(boxX, totalsY, boxWidth - 6, 86, 6).fill('#F8F9FB');
   doc.fillColor('#000').font('Helvetica').fontSize(11);
-  const subtotal = args.items.reduce((a, b) => a + b.total, 0);
-  const vatRate = (args.seller.country || '').toUpperCase() === 'DE' ? 0.19 : 0.0;
-  const vatLabel = vatRate > 0 ? `MwSt (${(vatRate * 100).toFixed(0)}%)` : 'MwSt';
-  const vatAmount = +(subtotal * vatRate).toFixed(2);
-  const grandTotal = +(subtotal + vatAmount).toFixed(2);
+  const {netCents, vatCents, totalCents, vatPercent} = args.basis;
+  const subtotal = netCents / 100, vatAmount = vatCents / 100, grandTotal = totalCents / 100;
+  const vatLabel = vatPercent ? `MwSt (${vatPercent}%)` : 'MwSt';
   const labelLeft = unitX; // exakt linksbündig mit "Einzelpreis"
   const valueWidth = numericRight - labelLeft;
+  if (!args.basis.confirmationOnly) {
   doc.text('Zwischensumme', labelLeft, totalsY + 10);
   doc.text(`${subtotal.toFixed(2)} ${args.currency.toUpperCase()}`, labelLeft, totalsY + 10, { width: valueWidth, align: 'right' });
   doc.text(vatLabel, labelLeft, totalsY + 30);
   doc.text(`${vatAmount.toFixed(2)} ${args.currency.toUpperCase()}`, labelLeft, totalsY + 30, { width: valueWidth, align: 'right' });
+  }
   doc.font('Helvetica-Bold');
   doc.text('Gesamt', labelLeft, totalsY + 52);
   doc.text(`${grandTotal.toFixed(2)} ${args.currency.toUpperCase()}`, labelLeft, totalsY + 52, { width: valueWidth, align: 'right' });
   doc.restore();
+  if(args.basis.deliveryConsent){
+    const consent=args.basis.deliveryConsent;
+    doc.font('Helvetica-Bold').fontSize(11).text('Bestätigung der sofortigen Bereitstellung',left,totalsY+112);
+    doc.font('Helvetica').fontSize(10).text(new Date(consent.acceptedMs).toISOString()+' · '+consent.text,left,doc.y+6,{width:right-left});
+  }
 }
 
-interface InvoiceData {
-  invoiceNumber: string;
-  date: Date;
-  userId: string;
-  userEmail: string;
-  userName: string;
-  userAddress?: {
-    street?: string;
-    city?: string;
-    postalCode?: string;
-    country?: string;
-  };
-  items: {
-    description: string;
-    quantity: number;
-    unitPrice: number;
-    total: number;
-  }[];
-  subtotal: number;
-  tax: number;
-  total: number;
-  currency: string;
-  paymentMethod: string;
+async function renderPdf(basis: InvoiceBasis, rbr: string) {
+  const doc = new PDFDocument({size:'A4', margin:50});
+  const buffers: Buffer[] = [];
+  const result = new Promise<Buffer>((resolve, reject) => {
+    doc.on('data', chunk => buffers.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(buffers)));
+    doc.on('error', reject);
+  });
+  const total = basis.totalCents / 100;
+  await renderStyledInvoice(doc, {invoiceNumber:basis.invoiceNumber, date:new Date(basis.dateMs),
+    seller:basis.seller, buyer:basis.buyer, currency:basis.currency, basis, rbr,
+    mediaThumb:basis.previewStoragePath ? await tryDownloadBufferFromStorage(basis.previewStoragePath, 5 * 1024 * 1024) : null,
+    items:[{description:basis.description, quantity:1, unitPrice:total, total}]});
+  doc.end();
+  return result;
 }
 
-export const generateInvoice = functions
-  .region('us-central1')
-  .https.onCall(async (data: any, context: functions.https.CallableContext) => {
-    if (!context.auth) {
-      throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
+export async function ensurePurchaseInvoice(userId: string, txId: string) {
+  if (!validMediaId(txId)) throw new functions.https.HttpsError('invalid-argument', 'Ungültige Transaktion');
+  const db = admin.firestore();
+  const buyer = db.collection('users').doc(userId);
+  const ref = buyer.collection('transactions').doc(txId);
+  const basis = await db.runTransaction(async tx => {
+    const snap = await tx.get(ref), row = snap.data();
+    if (!row) throw new functions.https.HttpsError('not-found', 'Transaktion nicht gefunden');
+    if (!['credit_purchase','media_purchase','credit_spent','credit_earned'].includes(row.type) || row.status !== 'completed' ||
+        (row.type === 'credit_earned' && txId.startsWith('sale_'))) {
+      throw new functions.https.HttpsError('failed-precondition', 'Keine bestätigte Buchung');
     }
+    if (row.invoiceBasis) return row.invoiceBasis as InvoiceBasis;
+    const existingPath = storageObjectPath(row.invoicePdfUrl, admin.storage().bucket().name);
+    const prefix = `invoices/${userId}/`;
+    const existingNumber = existingPath?.startsWith(prefix) && existingPath.endsWith('.pdf') ? existingPath.slice(prefix.length, -4) : undefined;
+    const number = row.invoiceNumber || (validMediaId(existingNumber) ? existingNumber : undefined) || 'D-' + mediaKey([userId, txId]).slice(0,24);
+    if (!validMediaId(number)) throw new functions.https.HttpsError('failed-precondition', 'Ungültige Rechnungsnummer');
+    const buyerProfile = await tx.get(buyer);
+    let sellerId = row.sellerId || (row.type === 'credit_earned' ? userId : undefined);
+    if (!sellerId && row.type !== 'credit_purchase' && validMediaId(row.avatarId)) {
+      sellerId = (await tx.get(db.collection('avatars').doc(row.avatarId))).get('userId');
+    }
+    const seller = validMediaId(sellerId) ? await tx.get(db.collection('users').doc(sellerId)) : undefined;
+    const date = row.createdAt?.toMillis?.() ?? (typeof row.createdAt === 'number' ? row.createdAt : snap.createTime!.toMillis());
+    const fixed = invoiceBasis(row, number, date, userId, buyerProfile.data(), seller?.data());
+    tx.update(ref, {invoiceBasis:fixed, invoiceNumber:number});
+    return fixed;
+  });
+  const bucket = admin.storage().bucket(), number = basis.invoiceNumber;
+  if (!validMediaId(number)) throw new functions.https.HttpsError('failed-precondition', 'Ungültige Rechnungsnummer');
+  const base = `invoices/${userId}/${number}`;
+  const pdf = bucket.file(base + '.pdf'), xml = bucket.file(base + '.xml');
+  async function createMissing(file: typeof pdf, type: string, content: () => Promise<Buffer | string>) {
+    if ((await file.exists())[0]) return;
     try {
-      const payload = data as InvoiceData;
-      if (!payload || !payload.invoiceNumber || !payload.userId || !payload.items) {
-        throw new functions.https.HttpsError('invalid-argument', 'Ungültige Rechnungsdaten');
-      }
-
-      const bucket = admin.storage().bucket();
-      const filePath = `invoices/${payload.userId}/${payload.invoiceNumber}.pdf`;
-      const file = bucket.file(filePath);
-
-      const doc = new PDFDocument({ size: 'A4', margin: 50 });
-      const stream = doc.pipe(file.createWriteStream({ contentType: 'application/pdf' }));
-
-      await renderStyledInvoice(doc, {
-        invoiceNumber: payload.invoiceNumber,
-        date: new Date(payload.date),
-        seller: getCompanyImprint(),
-        buyer: { name: payload.userName, email: payload.userEmail },
-        items: payload.items.map((i) => ({ description: i.description, quantity: i.quantity, unitPrice: i.unitPrice, total: i.total })),
-        currency: payload.currency,
-        mediaThumb: null,
-        rbr: null,
-      });
-      doc.end();
-
-      await new Promise((resolve, reject) => {
-        stream.on('finish', resolve);
-        stream.on('error', reject);
-      });
-
-      const [signedUrl] = await file.getSignedUrl({
-        action: 'read',
-        expires: Date.now() + 1000 * 60 * 60,
-        responseDisposition: `attachment; filename=\"${payload.invoiceNumber}.pdf\"`,
-      } as any);
-      return { url: signedUrl, path: filePath };
-    } catch (error: any) {
-      console.error('Invoice Error:', error);
-      throw new functions.https.HttpsError('internal', error.message || 'Rechnungsfehler');
+      await file.save(await content(), {contentType:type, resumable:false, preconditionOpts:{ifGenerationMatch:0}});
+    } catch (error) {
+      if (Number((error as {code?: number}).code) !== 412) throw error;
     }
+  }
+  await Promise.all([createMissing(pdf, 'application/pdf', () => renderPdf(basis, 'RBR-' + number)),
+    createMissing(xml, 'application/xml', async () => invoiceXml(basis))]);
+  return {invoiceNumber:number, invoicePdfPath:pdf.name, invoiceXmlPath:xml.name, status:'ready'};
+}
+
+// Older clients open an external URL. New clients download the immutable object
+// with Firebase Auth; neither automatic creation nor private download needs signing.
+async function legacyInvoiceUrls(files: Awaited<ReturnType<typeof ensurePurchaseInvoice>>) {
+  const bucket = admin.storage().bucket();
+  const expires=Date.now()+15*60*1000;
+  const [pdf,xml] = await Promise.all([files.invoicePdfPath,files.invoiceXmlPath].map(path =>
+    bucket.file(path).getSignedUrl({action:'read',expires,version:'v4'})));
+  return {invoicePdfUrl:pdf[0],invoiceXmlUrl:xml[0]};
+
+}
+
+// The buyer receives a personal, durable copy as soon as the purchase is booked.
+export const prepareMediaPurchaseConfirmation = functions.region('us-central1')
+  .runWith({failurePolicy:true}).firestore.document('users/{uid}/transactions/{transactionId}')
+  .onCreate(async (snap, context) => {
+    const row = snap.data();
+    if (!row.deliveryConsent || !['credit_spent', 'media_purchase'].includes(row.type) ||
+        row.status !== 'completed' || !row.invoiceBasis?.deliveryConsent) return;
+    await ensurePurchaseInvoice(context.params.uid, context.params.transactionId);
   });
 
-// Schreibe Anker-Infos direkt in die Transaktion (keine invoiceAnchors-Collection)
-// ensureInvoiceForTransaction entfernt
+export const ensureInvoiceFiles = functions.region('us-central1').https.onCall(async (data, context) => {
+  if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
+  const files=await ensurePurchaseInvoice(context.auth.uid, data?.transactionId);
+  return data?.format === 'private' ? files : {...files,...await legacyInvoiceUrls(files)};
+});
 
-// getInvoiceAnchorStatus entfernt
-
-// Upgrade pending OTS proofs periodically and mark as stamped when attestations included
-// upgradeInvoiceAnchors entfernt
-
-// Sofort-Upgrade per Button/Klick für EINE Transaktion
-// upgradeInvoiceForTransaction entfernt
-
-// Nur PDF/XML sicherstellen und Download-URL liefern – KEIN Anchor/Status
-export const ensureInvoiceFiles = functions
-  .region('us-central1')
-  .https.onCall(async (data: any, context: functions.https.CallableContext) => {
-    if (!context.auth) throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
-    const userId = context.auth.uid;
-    const txId = (data?.transactionId as string || '').trim();
-    if (!txId) throw new functions.https.HttpsError('invalid-argument', 'transactionId fehlt');
-    const db = admin.firestore();
-    const txRef = db.collection('users').doc(userId).collection('transactions').doc(txId);
-    const txSnap = await txRef.get();
-    if (!txSnap.exists) throw new functions.https.HttpsError('not-found', 'Transaktion nicht gefunden');
-    const tx: any = txSnap.data() || {};
-
-    let invoiceNumber: string | undefined = tx.invoiceNumber;
-    if (!invoiceNumber) {
-      invoiceNumber = generateInvoiceNumber();
-      await txRef.set({ invoiceNumber }, { merge: true });
-    }
-
-    const bucket = admin.storage().bucket();
-    const pdfPath = `invoices/${userId}/${invoiceNumber}.pdf`;
-    const xmlPath = `invoices/${userId}/${invoiceNumber}.xml`;
-
-    // Existenz prüfen, ggf. erzeugen – identisch zur Logik oben, aber ohne Anchor-Updates
-    const pdfFile = bucket.file(pdfPath);
-    const xmlFile = bucket.file(xmlPath);
-    const [pdfExists] = await pdfFile.exists();
-    const [xmlExists] = await xmlFile.exists();
-    if (!pdfExists || !xmlExists) {
-      const items = [
-        {
-          description: (tx.mediaName || 'Kauf') + (tx.credits ? ` (💎 ${tx.credits} Credits)` : ''),
-          quantity: 1,
-          unitPrice: ((tx.amount || 0) / 100) || 0,
-          total: ((tx.amount || 0) / 100) || 0,
-        },
-      ];
-      // Verkäufer ermitteln (soft – mit Fallback auf Firma)
-      let seller: { name: string; street?: string; postalCode?: string; city?: string; country?: string; vatId?: string } = getCompanyImprint();
-      try {
-        const txType = String(tx.type || '').toLowerCase();
-        if (txType === 'media_purchase' && tx.avatarId) {
-          const avatarSnap = await db.collection('avatars').doc(String(tx.avatarId)).get();
-          const ownerUserId = (avatarSnap.data() as any)?.userId as string | undefined;
-          if (ownerUserId) {
-            const userSnap = await db.collection('users').doc(ownerUserId).get();
-            if (userSnap.exists) {
-              const u = (userSnap.data() || {}) as any;
-              const name = (u.companyName || u.displayName || u.name || '').toString().trim();
-              if (name) {
-                seller = {
-                  name,
-                  street: u.address?.street || u.street,
-                  postalCode: u.address?.postalCode || u.postalCode,
-                  city: u.address?.city || u.city,
-                  country: u.address?.country || u.country,
-                  vatId: u.vatId || u.taxId,
-                };
-              }
-            }
-          }
-        }
-      } catch {}
-      let buyer: { name: string; email?: string } = { name: tx.userName || userId };
-      try {
-        const userSnap = await db.collection('users').doc(userId).get();
-        const u = (userSnap.data() || {}) as any;
-        buyer = { name: u.displayName || u.name || userId, email: u.email };
-      } catch {}
-
-      const doc = new PDFDocument({ size: 'A4', margin: 50 });
-      const pdfStream = doc.pipe(pdfFile.createWriteStream({ contentType: 'application/pdf' }));
-      const createdAt = tx.createdAt && tx.createdAt.toDate ? tx.createdAt.toDate() : new Date();
-      const mediaThumb = (String(tx.type || '').toLowerCase() === 'media_purchase') ? await getMediaThumbBuffer(tx) : null;
-      await renderStyledInvoice(doc, {
-        invoiceNumber,
-        date: createdAt,
-        seller,
-        buyer,
-        items,
-        currency: (tx.currency || 'EUR').toString(),
-        mediaThumb,
-        rbr: (tx.rbr as string | undefined) || `RBR-${invoiceNumber}`,
-      });
-      doc.end();
-      await new Promise((resolve, reject) => { pdfStream.on('finish', resolve); pdfStream.on('error', reject); });
-
-      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n`+
-        `<Invoice>`+
-        `<ID>${invoiceNumber}</ID>`+
-        `<Seller><Name>${seller.name}</Name>${seller.vatId ? `<VAT>${seller.vatId}</VAT>` : ''}</Seller>`+
-        `<Buyer><Name>${buyer.name}</Name>${buyer.email ? `<Email>${buyer.email}</Email>` : ''}</Buyer>`+
-        `<Total>${items[0].total.toFixed(2)}</Total>`+
-        `<Currency>${(tx.currency || 'EUR').toString().toUpperCase()}</Currency>`+
-        `</Invoice>`;
-      await xmlFile.save(Buffer.from(xml, 'utf-8'), { contentType: 'application/xml' });
-    }
-
-    const [freshUrl] = await bucket.file(pdfPath).getSignedUrl({ action: 'read', expires: Date.now() + 30*24*3600*1000, responseDisposition: `attachment; filename="${invoiceNumber}.pdf"` } as any);
-    await txRef.set({ invoicePdfUrl: freshUrl }, { merge: true });
-    return { invoiceNumber, invoicePdfUrl: freshUrl, invoiceXmlUrl: null, status: 'ready' };
-  });
-
+// Older clients supply the invoice number. Resolve it against the owner's ledger.
+export const generateInvoice = functions.region('us-central1').https.onCall(async (data, context) => {
+  const uid = context.auth?.uid;
+  if (!uid || uid !== data?.userId) throw new functions.https.HttpsError('permission-denied', 'Falscher Rechnungsinhaber');
+  if (!validMediaId(data.invoiceNumber)) throw new functions.https.HttpsError('invalid-argument', 'Ungültige Rechnungsnummer');
+  const matches = await admin.firestore().collection('users').doc(uid).collection('transactions')
+    .where('invoiceNumber', '==', data.invoiceNumber).limit(2).get();
+  if (matches.size !== 1) throw new functions.https.HttpsError('not-found', 'Kein eindeutiger Buchungsbeleg');
+  const result = await ensurePurchaseInvoice(uid, matches.docs[0].id);
+  return {url:(await legacyInvoiceUrls(result)).invoicePdfUrl, path:result.invoicePdfPath};
+});

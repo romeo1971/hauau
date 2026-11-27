@@ -1,21 +1,22 @@
+import 'media_revision.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 import '../models/media_models.dart';
 import 'avatar_section_session.dart';
+import 'firebase_storage_service.dart';
 
 class MediaService {
   final FirebaseFirestore _fs = FirebaseFirestore.instance;
 
   // Neue Struktur: {type}/{mediaId} (ohne media/ prefix)
-  CollectionReference<Map<String, dynamic>> _col(
+  CollectionReference<Map<String, dynamic>> collection(
     String avatarId,
     AvatarMediaType type,
   ) {
-    final typeFolder = _typeFolder(type);
+    final typeFolder = collectionName(type);
     return _fs.collection('avatars').doc(avatarId).collection(typeFolder);
   }
 
-  String _typeFolder(AvatarMediaType type) {
+  static String collectionName(AvatarMediaType type) {
     switch (type) {
       case AvatarMediaType.image:
         return 'images';
@@ -44,20 +45,16 @@ class MediaService {
     Map? globalPricing,
   }) async {
     // Sort locally so legacy documents without createdAt are included.
-    final collection = _col(avatarId, type);
+    final source = collection(avatarId, type);
     final snapshot =
         await (visit?.rows(
-              collection.path,
-              collection,
+              source.path,
+              source,
               fresh: fresh,
-              onConfirmed: !kIsWeb
-                  ? null
-                  : (rows) => visit.recordGalleryMedia(
-                      type,
-                      _decode(rows, avatarId, type),
-                    ),
+              onConfirmed: (rows) =>
+                  visit.recordGalleryMedia(type, _decode(rows, avatarId, type)),
             ) ??
-            collection.get());
+            source.get());
     return _decode(snapshot, avatarId, type, globalPricing: globalPricing);
   }
 
@@ -65,12 +62,12 @@ class MediaService {
     AvatarSectionSession visit,
     AvatarMediaType type,
   ) {
-    final snapshot = visit.loadedRows(_col(visit.avatarId, type).path);
+    final snapshot = visit.loadedRows(collection(visit.avatarId, type).path);
     return snapshot == null ? null : _decode(snapshot, visit.avatarId, type);
   }
 
   bool hasLiveType(AvatarSectionSession? visit, AvatarMediaType type) =>
-      visit != null && visit.hasLiveRows(_col(visit.avatarId, type).path);
+      visit != null && visit.hasLiveRows(collection(visit.avatarId, type).path);
 
   List<AvatarMedia> _decode(
     QuerySnapshot<Map<String, dynamic>> snapshot,
@@ -80,13 +77,55 @@ class MediaService {
   }) {
     return snapshot.docs.map((doc) {
       final data = doc.data();
-      return AvatarMedia.fromMap({
-        ...data,
-        'id': data['id'] ?? doc.id,
-        'type': data['type'] ?? type.name,
-        'avatarId': data['avatarId'] ?? avatarId,
-      }, globalPricing: globalPricing);
+      return AvatarMedia.fromMap(
+        {
+          ...data,
+          'id': data['id'] ?? doc.id,
+          'type': type.name,
+          'avatarId': avatarId,
+        },
+        globalPricing: globalPricing,
+        documentId: doc.id,
+      );
     }).toList()..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+  }
+
+  /// Owner galleries resolve historical playlist references across all applicable
+  /// collections, including tabs that have not been opened. Only matching
+  /// document keys and stored IDs are read. Multiple links share each query.
+  Future<List<AvatarMedia>> linkCandidates(
+    String avatarId,
+    Iterable<Map<String, dynamic>> links,
+  ) async {
+    final rows = <(String, AvatarMediaType, String), AvatarMedia>{};
+    for (final type in AvatarMediaType.values) {
+      final keys = <String>{};
+      final aliases = <String>{};
+      for (final link in links) {
+        final kind = link['type'] ?? link['mediaType'];
+        if (kind != null && kind != type.name) continue;
+        final id = link['mediaDocumentId'] ?? link['mediaId'] ?? link['id'];
+        if (id is! String || id.isEmpty || id.contains('/')) continue;
+        keys.add(id);
+        if (link['mediaDocumentId'] == null) aliases.add(id);
+      }
+      final col = collection(avatarId, type);
+      for (final (field, values) in [
+        (FieldPath.documentId, keys),
+        ('id', aliases),
+      ]) {
+        final ids = values.toList();
+        for (int offset = 0; offset < ids.length; offset += 30) {
+          final snapshot = await col
+              .where(field, whereIn: ids.skip(offset).take(30).toList())
+              .get(const GetOptions(source: Source.server));
+          for (final media in _decode(snapshot, avatarId, type)) {
+            rows[media.identity] = media;
+          }
+        }
+      }
+    }
+    return rows.values.toList();
   }
 
   Future<List<AvatarMedia>> list(
@@ -105,12 +144,183 @@ class MediaService {
     return all;
   }
 
-  Future<void> add(String avatarId, AvatarMedia m) async {
-    await _col(avatarId, m.type).doc(m.id).set(m.toMap());
+  /// Attach a derivative only while it still belongs to this source. Never
+  /// recreate a removed document or replace a crop selected during generation.
+  Future<String?> attachMissingThumbnail(
+    AvatarMedia media,
+    String url, {
+    double? aspectRatio,
+  }) {
+    final ref = collection(media.avatarId, media.type).doc(media.documentId);
+    return _fs.runTransaction((tx) async {
+      final row = (await tx.get(ref)).data();
+      if (row == null ||
+          row['url'] != media.url ||
+          (row['id'] ?? ref.id) != media.id ||
+          AvatarMedia.fromMap(row).createdAt != media.createdAt)
+        return null;
+      final existing = row['thumbUrl'] as String?;
+      if (existing != null && existing.isNotEmpty) return existing;
+      tx.update(ref, {'thumbUrl': url, 'aspectRatio': ?aspectRatio});
+      return url;
+    });
   }
 
-  Future<void> delete(String avatarId, String id, AvatarMediaType type) async {
-    await _col(avatarId, type).doc(id).delete();
+  Future<void> add(String avatarId, AvatarMedia m) async {
+    await collection(avatarId, m.type).doc(m.id).set({
+      ...m.toMap(),
+      'mediaCreatedAt': FieldValue.serverTimestamp(),
+    });
+  }
+
+  Future<void> savePrice(
+    AvatarMedia expected,
+    Map<String, dynamic> changes,
+  ) async {
+    final ref = collection(
+      expected.avatarId,
+      expected.type,
+    ).doc(expected.documentId);
+    final stamp = expected.mediaCreatedAt;
+    if (stamp != null) {
+      // The rules reject changing this timestamp, even after a delete/recreate.
+      await ref.update({
+        ...changes,
+        'mediaCreatedAt': stamp,
+        'priceEditedAt': FieldValue.serverTimestamp(),
+      });
+      return;
+    }
+    await _fs.runTransaction((tx) async {
+      final row = (await tx.get(ref)).data();
+      if (row == null ||
+          row['mediaCreatedAt'] != null ||
+          row['url'] != expected.url ||
+          (row['id'] ?? ref.id) != expected.id ||
+          AvatarMedia.fromMap(row).createdAt != expected.createdAt) {
+        throw StateError('Media changed before price update');
+      }
+      tx.update(ref, changes);
+    });
+  }
+
+  /// Profile actions carry URLs only. Resolve the selection once and stop on
+  /// ambiguous historical rows before applying any document change.
+  Future<Map<String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>>
+  profileSourceDocuments(
+    String avatarId,
+    AvatarMediaType type,
+    Iterable<String> urls,
+  ) async {
+    String key(String url) {
+      final path = FirebaseStorageService.pathFromUrl(url);
+      return path.isEmpty ? url : 'storage:$path';
+    }
+
+    final selected = {for (final url in urls) url: key(url)};
+    final matches = <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{
+      for (final source in selected.values) source: [],
+    };
+    final rows = await collection(
+      avatarId,
+      type,
+    ).get(const GetOptions(source: Source.server));
+    for (final row in rows.docs) {
+      final url = row.data()['url'];
+      if (url is! String) continue;
+      final owners = matches[key(url)];
+      if (owners == null) continue;
+      if (owners.isNotEmpty) {
+        throw StateError(
+          'Mehrere Medieneinträge verwenden diese Datei. Eine eindeutige Zuordnung im Profil ist erforderlich.',
+        );
+      }
+      owners.add(row);
+    }
+    return {
+      for (final entry in selected.entries) entry.key: matches[entry.value]!,
+    };
+  }
+
+  static Map<String, dynamic> trimmedVideoFields(
+    Map<String, dynamic> row, {
+    required String sourceUrl,
+    required String replacement,
+    required String storagePath,
+    required int durationMs,
+  }) => {
+    'url': replacement,
+    'storagePath': storagePath,
+    'durationMs': durationMs,
+    if (FirebaseStorageService.sameObject(
+      row['thumbUrl'] as String?,
+      sourceUrl,
+    ))
+      'thumbUrl': FieldValue.delete(),
+    'trimSourceUrl': sourceUrl,
+    'trimOriginalUrl':
+        row['trimOriginalUrl'] ?? row['trimSourceUrl'] ?? sourceUrl,
+  };
+
+  Future<void> replaceTrimmedVideo(
+    AvatarMedia media,
+    String replacement, {
+    required String storagePath,
+    required int durationMs,
+    MediaRevision? revision,
+  }) async {
+    if (media.type != AvatarMediaType.video ||
+        storagePath.isEmpty ||
+        durationMs <= 0) {
+      throw ArgumentError('Invalid video trim');
+    }
+    final ref = collection(media.avatarId, media.type).doc(media.documentId);
+    final saved = await _fs.runTransaction<bool>((tx) async {
+      final row = (await tx.get(ref)).data();
+      if (row == null ||
+          (row['id'] ?? ref.id) != media.id ||
+          AvatarMedia.fromMap(row).createdAt != media.createdAt) {
+        return false;
+      }
+      // A successful commit can be acknowledged after a lost response.
+      if (row['url'] == replacement &&
+          row['trimSourceUrl'] == media.url &&
+          row['storagePath'] == storagePath) {
+        return true;
+      }
+      if (row['url'] != media.url) return false;
+      revision?.publish(tx);
+      tx.update(
+        ref,
+        trimmedVideoFields(
+          row,
+          sourceUrl: media.url,
+          replacement: replacement,
+          storagePath: storagePath,
+          durationMs: durationMs,
+        ),
+      );
+      return true;
+    });
+    if (!saved) throw StateError('Video changed before trim');
+  }
+
+  Future<void> delete(AvatarMedia media) async {
+    final ref = collection(media.avatarId, media.type).doc(media.documentId);
+    final matched = await _fs.runTransaction<bool>((tx) async {
+      final current = await tx.get(ref);
+      if (!current.exists) return true;
+      final data = current.data()!;
+      // A replacement at the same path is outside the confirmed selection.
+      if ((data['url'] ?? '') != media.url ||
+          (data['id'] ?? current.id) != media.id ||
+          AvatarMedia.fromMap(data).createdAt != media.createdAt) {
+        return false;
+      }
+      tx.delete(ref);
+      return true;
+    });
+    if (!matched) throw StateError('Media changed before deletion');
   }
 
   Future<void> update(
@@ -126,7 +336,7 @@ class MediaService {
     if (aspectRatio != null) updates['aspectRatio'] = aspectRatio;
     if (tags != null) updates['tags'] = tags;
     if (updates.isNotEmpty) {
-      await _col(avatarId, type).doc(id).update(updates);
+      await collection(avatarId, type).doc(id).update(updates);
     }
   }
 }

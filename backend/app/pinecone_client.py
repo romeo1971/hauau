@@ -115,7 +115,10 @@ def upsert_vectors(
     vectors: List[Dict[str, Any]],
 ) -> None:
     index = pc.Index(index_name)
-    index.upsert(vectors=vectors, namespace=namespace)
+    result = index.upsert(vectors=vectors, namespace=namespace)
+    count = result.get("upserted_count") if isinstance(result, dict) else result.upserted_count
+    if count != len(vectors):
+        raise RuntimeError("Incomplete Pinecone upsert")
 
 
 

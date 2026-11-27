@@ -1,0 +1,179 @@
+import * as admin from 'firebase-admin';
+import { https } from 'firebase-functions/v1';
+import { createHash } from 'crypto';
+
+export const mediaFolders = {image: 'images', video: 'videos', audio: 'audios', document: 'documents'} as const;
+export type MediaType = keyof typeof mediaFolders;
+
+export function mediaCurrency(value: unknown): string {
+  switch (String(value ?? '').trim().toUpperCase()) {
+    case '': case '€': case 'EUR': return 'eur';
+    case '$': case 'US$': case 'USD': return 'usd';
+    case '£': case 'GBP': return 'gbp';
+    case '¥': case 'JPY': return 'jpy';
+    case 'CHF': return 'chf';
+    default: throw new https.HttpsError('failed-precondition', 'Unsupported media currency');
+  }
+}
+
+export function mediaPrice(media: FirebaseFirestore.DocumentData, standard?: FirebaseFirestore.DocumentData) {
+  const global = standard?.enabled === true && (media.useGlobalPrice === true || media.price == null);
+  const price = media.isFree === true ? 0 : (global ? standard?.price : media.price) ?? 0;
+  if (typeof price !== 'number' || !Number.isFinite(price) || price < 0 || !Number.isSafeInteger(Math.round(price * 100))) {
+    throw new https.HttpsError('failed-precondition', 'Invalid stored media price');
+  }
+  const cents = Math.round(price * 100);
+  if (price > 0 && cents === 0) throw new https.HttpsError('failed-precondition', 'Invalid sub-cent price');
+  const currency = mediaCurrency(media.isFree === true ? media.currency ?? standard?.currency :
+    global || media.price == null ? standard?.currency : media.currency);
+  // Hauau credits are denominated in EUR cents. A foreign cash price is independent.
+  const alternate = media.creditPriceEurCents;
+  const credits: number | null = cents === 0 || currency === 'eur' ? cents :
+    Number.isSafeInteger(alternate) && alternate > 0 ? alternate : null;
+  return {price: cents / 100, cents, currency, credits};
+}
+
+export function validMediaId(input: unknown): input is string {
+  return typeof input === 'string' && input.length > 0 && !input.includes('/') &&
+    input !== '.' && input !== '..' && Buffer.byteLength(input) <= 1500;
+}
+
+export function mediaKey(parts: string[]) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+export function offerPreviewVersion(path: string, generation: string | number, created: number, type?: MediaType) {
+  return mediaKey([type === 'video' ? 'fragmented-video-v2' : 'v1', path, String(generation), String(created)]);
+}
+
+export function offerPreviewPath(avatarId: string, type: string, documentId: string, variant: 'preview' | 'admin-image' = 'preview') {
+  return 'mediaOfferPreviews/' + mediaKey([avatarId, type, documentId]) + '/' + variant;
+}
+
+// Firestore's emulator marks some expired concurrent transactions as "invalid or closed".
+// The SDK automatically retries the production spelling of the same condition.
+export async function runMediaTransaction<T>(db: FirebaseFirestore.Firestore,
+    update: (tx: FirebaseFirestore.Transaction) => Promise<T>): Promise<T> {
+  try {
+    return await db.runTransaction(update);
+  } catch (error) {
+    const failure = error as {code?: number; details?: string};
+    if (failure.code !== 3 || failure.details !== 'Transaction is invalid or closed.') throw error;
+    return db.runTransaction(update);
+  }
+}
+
+export async function mediaCandidates(tx: FirebaseFirestore.Transaction, avatar: FirebaseFirestore.DocumentReference,
+    type: MediaType, key: string, exact: boolean) {
+  const collection = avatar.collection(mediaFolders[type]);
+  const direct = await tx.get(collection.doc(key));
+  const rows = direct.exists ? [direct] : [];
+  if (!exact) {
+    const aliases = await tx.get(collection.where('id', '==', key).limit(2));
+    rows.push(...aliases.docs.filter(doc => doc.id !== key));
+  }
+  return rows;
+}
+
+export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: any) {
+  const {avatarId, mediaId, documentId} = input;
+  const mediaType = input.mediaType as MediaType;
+  if (!validMediaId(avatarId) || !validMediaId(mediaId) || (documentId != null && !validMediaId(documentId)) ||
+      !Object.prototype.hasOwnProperty.call(mediaFolders, mediaType)) {
+    throw new https.HttpsError('invalid-argument', 'Invalid media reference');
+  }
+  const avatarRef = admin.firestore().collection('avatars').doc(avatarId);
+  const [avatar, matches] = await Promise.all([tx.get(avatarRef), mediaCandidates(tx, avatarRef, mediaType, documentId ?? mediaId, documentId != null)]);
+  if (matches.length > 1) throw new https.HttpsError('failed-precondition', 'Ambiguous media reference');
+  const snap = matches[0];
+  if (!snap || (documentId && (snap.get('id') || snap.id) !== mediaId) || !avatar.exists) {
+    throw new https.HttpsError('not-found', 'Media not found');
+  }
+  const sellerId = avatar.get('userId');
+  const media = snap.data()!;
+  if (!validMediaId(sellerId) || typeof media.url !== 'string' || !media.url) {
+    throw new https.HttpsError('failed-precondition', 'Incomplete stored media');
+  }
+  return {
+    ...mediaPrice(media, avatar.data()?.globalPricing?.[mediaType]),
+    avatar,
+    avatarId, mediaId: media.id || snap.id, documentId: snap.id, mediaType, sellerId, mediaUrl: media.url as string,
+    mediaName: String(media.originalFileName || 'Media'),
+    tags: Array.isArray(media.tags) ? media.tags : [],
+    thumbUrl: typeof media.thumbUrl === 'string' ? media.thumbUrl : null,
+    historicalUrls: [media.trimOriginalUrl, media.trimSourceUrl, media.cropOriginalUrl, media.cropSourceUrl].filter((url): url is string => typeof url === 'string' && !!url),
+    key: mediaKey([avatarId, mediaType, snap.id]), sourceCreated: snap.createTime!.toMillis(), sourceCreatedAt:snap.createTime!,
+  };
+}
+
+export type MediaOffer = Awaited<ReturnType<typeof readMediaOffer>>;
+
+// An older purchase can predate a new document which reuses its logical ID.
+export function historicalMatch(row: FirebaseFirestore.DocumentData, documentId: string, created: number | undefined,
+    urls: string[], createdAt?: FirebaseFirestore.Timestamp): boolean | undefined {
+  if (row.documentId && row.documentId !== documentId) return false;
+  const priorAt = row.sourceCreatedAt ?? row.delivery?.sourceCreatedAt;
+  if (priorAt && createdAt) return createdAt.isEqual(priorAt);
+  const priorCreated = row.sourceCreated ?? row.delivery?.sourceCreated;
+  if (typeof priorCreated === 'number' && created != null && priorCreated !== created) return false;
+  const time = row.purchasedAt ?? row.acquiredAt ?? row.recordedAt;
+  const purchased = typeof time === 'number' ? time : time?.toMillis?.();
+  if (createdAt && typeof time?.seconds === 'number' &&
+      (time.seconds < createdAt.seconds || (time.seconds === createdAt.seconds && time.nanoseconds < createdAt.nanoseconds))) return false;
+  if (created != null && purchased != null && purchased < created) return false;
+  if (typeof priorCreated === 'number' && priorCreated === created) return true;
+  const source = row.mediaUrl || row.originalUrl || row.delivery?.mediaUrl;
+  if (row.documentId) return true;
+  if (source && urls.includes(source)) return true;
+  return undefined;
+}
+
+export async function scopedReceipt(tx: FirebaseFirestore.Transaction, purchases: FirebaseFirestore.CollectionReference,
+    key: string, documentId: string, created: number | undefined, urls: string[], createdAt?: FirebaseFirestore.Timestamp) {
+  const primary = await tx.get(purchases.doc('media_' + key));
+  if (!primary.exists || created == null || historicalMatch({...primary.data(), recordedAt:primary.createTime}, documentId, created, urls, createdAt) !== false) return primary;
+  // Keep the earlier receipt and its durable Moment. A recreated document can be purchased independently.
+  const incarnation = createdAt ? [String(createdAt.seconds), String(createdAt.nanoseconds)] : [String(created)];
+  return tx.get(purchases.doc('media_' + mediaKey([key, ...incarnation])));
+}
+
+export async function legacyOwnership(tx: FirebaseFirestore.Transaction,
+    receipt: FirebaseFirestore.DocumentSnapshot, offer: MediaOffer, allowEditedOffer = false) {
+  const row = receipt.data();
+  if (!row || row.avatarId !== offer.avatarId || row.type !== offer.mediaType) return false;
+  const identity = historicalMatch({...row, recordedAt:receipt.createTime}, offer.documentId, offer.sourceCreated,
+    [offer.mediaUrl, ...(offer.historicalUrls || [])], offer.sourceCreatedAt);
+  if (identity !== undefined) return identity;
+  const source = row.mediaUrl || row.originalUrl;
+  if (source && (!allowEditedOffer || row.purchasedAt == null)) return false;
+  const matches = await mediaCandidates(tx, offer.avatar.ref, offer.mediaType, offer.mediaId, false);
+  if (matches.length !== 1) {
+    if (source && matches.some(doc => doc.get('url') === source)) return false;
+    throw new https.HttpsError('failed-precondition', 'Ambiguous historical purchase');
+  }
+  return matches[0].id === offer.documentId;
+}
+
+export function checkMediaQuote(offer: MediaOffer, expectedCents: unknown, currency: unknown) {
+  if (typeof expectedCents !== 'number' || !Number.isSafeInteger(expectedCents) ||
+      offer.cents !== expectedCents || offer.currency !== mediaCurrency(currency)) {
+    throw new https.HttpsError('failed-precondition', 'MEDIA_PRICE_CHANGED');
+  }
+}
+
+export function checkedCreditPrice(offer: MediaOffer, expected: unknown): number {
+  if (offer.credits === null) {
+    throw new https.HttpsError('failed-precondition', 'MEDIA_CREDIT_PRICE_UNAVAILABLE');
+  }
+  if ((expected != null || (offer.cents > 0 && offer.currency !== 'eur')) && expected !== offer.credits) {
+    throw new https.HttpsError('failed-precondition', 'MEDIA_PRICE_CHANGED');
+  }
+  return offer.credits;
+}
+
+export function stripeUnitAmount(offer: MediaOffer) {
+  if (offer.cents < 200 || (offer.currency === 'jpy' && offer.cents % 100 !== 0)) {
+    throw new https.HttpsError('failed-precondition', 'Card payment unavailable for this amount');
+  }
+  return offer.currency === 'jpy' ? offer.cents / 100 : offer.cents;
+}

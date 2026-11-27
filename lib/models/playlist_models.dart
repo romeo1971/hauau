@@ -118,6 +118,7 @@ class Playlist {
   final String? coverThumbUrl;
   // Originaler Dateiname des Cover-Bildes
   final String? coverOriginalFileName;
+  final String? coverRevision;
   // Wöchentlicher Scheduler: Wochentag + Zeitfenster
   final List<WeeklySchedule> weeklySchedules;
   // Sondertermine: Datumsspannen + Zeitfenster (überschreiben weekly)
@@ -143,6 +144,7 @@ class Playlist {
     this.coverImageUrl,
     this.coverThumbUrl,
     this.coverOriginalFileName,
+    this.coverRevision,
     this.weeklySchedules = const [],
     this.specialSchedules = const [],
     required this.createdAt,
@@ -220,6 +222,7 @@ class Playlist {
       coverImageUrl: parseString(map['coverImageUrl']),
       coverThumbUrl: parseString(map['coverThumbUrl']),
       coverOriginalFileName: parseString(map['coverOriginalFileName']),
+      coverRevision: parseString(map['coverRevision']),
       weeklySchedules: weekly,
       specialSchedules: specials,
       createdAt: parseInt(map['createdAt']),
@@ -249,6 +252,7 @@ class Playlist {
         'coverThumbUrl': coverThumbUrl,
       if (coverOriginalFileName != null && coverOriginalFileName!.isNotEmpty)
         'coverOriginalFileName': coverOriginalFileName,
+      if (coverRevision != null) 'coverRevision': coverRevision,
       'weeklySchedules': weeklySchedules.map((s) => s.toMap()).toList(),
       'specialSchedules': specialSchedules.map((s) => s.toMap()).toList(),
       'createdAt': createdAt,

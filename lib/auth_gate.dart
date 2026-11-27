@@ -7,15 +7,25 @@ import 'package:flutter/material.dart';
 import 'screens/auth_screen.dart';
 import 'screens/home_navigation_screen.dart';
 
-class AuthGate extends StatelessWidget {
+class AuthGate extends StatefulWidget {
   const AuthGate({super.key});
+
+  @override
+  State<AuthGate> createState() => _AuthGateState();
+}
+
+class _AuthGateState extends State<AuthGate> {
+  late final _auth = FirebaseAuth.instance;
+  late final _changes = _auth.authStateChanges();
 
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<User?>(
-      stream: FirebaseAuth.instance.authStateChanges(),
+      stream: _changes,
+      initialData: _auth.currentUser,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
+        if (!snapshot.hasData &&
+            snapshot.connectionState == ConnectionState.waiting) {
           // Zeigt einen Ladeindikator, während der Auth-Status geprüft wird
           return Container(
             decoration: const BoxDecoration(

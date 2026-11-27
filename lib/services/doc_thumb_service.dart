@@ -1,280 +1,140 @@
+import 'owner_storage.dart';
 import 'dart:ui' as ui;
 import 'package:archive/archive.dart' as zip;
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:pdfx/pdfx.dart';
 import '../models/media_models.dart';
+import '../web/web_helpers.dart' as web;
+import 'media_service.dart';
+
+enum DocumentPreviewFormat {
+  pdf,
+  pptx,
+  docx;
+
+  static DocumentPreviewFormat? forFile(String name) {
+    final lower = name.toLowerCase();
+    return values
+        .where((format) => lower.endsWith('.${format.name}'))
+        .firstOrNull;
+  }
+
+  Future<Uint8List?> read(String url) => switch (this) {
+    pdf => DocThumbService._pdfPreview(url),
+    pptx => DocThumbService._officePreview(url, 'ppt'),
+    docx => DocThumbService._officePreview(url, 'word'),
+  };
+}
 
 class DocThumbService {
-  /// Generiert NUR Thumbnail, OHNE Firestore zu ändern
-  static Future<Map<String, dynamic>?> generateThumbOnly(
-    String avatarId,
-    AvatarMedia media,
-  ) async {
-    try {
-      if (kDebugMode) {
-        debugPrint('DocThumbService.generateThumbOnly: START für ${media.id}');
-      }
-      if (media.type != AvatarMediaType.document) {
-        if (kDebugMode) {
-          debugPrint('DocThumbService.generateThumbOnly: SKIP - kein Dokument');
-        }
-        return null;
-      }
-
-      final bytes = await _loadPreviewBytes(media);
-      if (bytes == null) {
-        if (kDebugMode) {
-          debugPrint(
-            'DocThumbService.generateThumbOnly: FAIL - keine Preview-Bytes',
-          );
-        }
-        return null;
-      }
-
-      // decode
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      final src = frame.image;
-      final srcW = src.width.toDouble();
-      final srcH = src.height.toDouble();
-      final srcAR = srcW / srcH;
-      final bool wantPortrait = srcAR < 1.0;
-      final double targetAR = wantPortrait ? (9 / 16) : (16 / 9);
-
-      // crop cover
-      double cropW, cropH;
-      if (srcAR > targetAR) {
-        cropH = srcH;
-        cropW = cropH * targetAR;
-      } else {
-        cropW = srcW;
-        cropH = cropW / targetAR;
-      }
-      final cropLeft = ((srcW - cropW) / 2).clamp(0, srcW);
-      final cropTop = ((srcH - cropH) / 2).clamp(0, srcH);
-
-      final recorder = ui.PictureRecorder();
-      final canvas = ui.Canvas(recorder);
-      final dstRect = ui.Rect.fromLTWH(
-        0,
-        0,
-        cropW.toDouble(),
-        cropH.toDouble(),
-      );
-      final srcRect = ui.Rect.fromLTWH(
-        cropLeft.toDouble(),
-        cropTop.toDouble(),
-        cropW.toDouble(),
-        cropH.toDouble(),
-      );
-      final paint = ui.Paint();
-      canvas.drawImageRect(src, srcRect, dstRect, paint);
-      final cropped = await recorder.endRecording().toImage(
-        cropW.toInt(),
-        cropH.toInt(),
-      );
-      final byteData = await cropped.toByteData(format: ui.ImageByteFormat.png);
-      final out = byteData!.buffer.asUint8List();
-      src.dispose();
-      cropped.dispose();
-
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final ref = FirebaseStorage.instance.ref().child(
-        'avatars/$avatarId/documents/thumbs/${media.id}_$ts.png',
-      );
-      final task = await ref.putData(
-        out,
-        SettableMetadata(contentType: 'image/png'),
-      );
-      final thumbUrl = await task.ref.getDownloadURL();
-      if (kDebugMode) {
-        debugPrint(
-          'DocThumbService.generateThumbOnly: Thumb hochgeladen: $thumbUrl',
-        );
-      }
-
-      // NUR thumbUrl und aspectRatio zurückgeben, KEIN Firestore-Update!
-      return {'thumbUrl': thumbUrl, 'aspectRatio': targetAR};
-    } catch (e, stackTrace) {
-      if (kDebugMode) {
-        debugPrint('DocThumbService.generateThumbOnly error: $e');
-        debugPrint('Stack: $stackTrace');
-      }
-      return null;
-    }
+  /// Flat names emitted by the crop, automatic poster and document writers.
+  /// Match the complete suffix so a shorter media ID cannot claim a neighbour.
+  static bool matchesThumbnail(String name, String mediaId) {
+    if (!name.startsWith('${mediaId}_')) return false;
+    final suffix = name.substring(mediaId.length + 1);
+    return RegExp(
+      r'^(?:\d+(?:_[a-z0-9]*)?|[a-zA-Z0-9]{20}|(?:custom_)?[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12})\.(?:jpe?g|png|webp)$',
+      caseSensitive: false,
+    ).hasMatch(suffix);
   }
 
-  /// Generiert Thumbnail UND updated Firestore mit DELETE+SET
-  static Future<Map<String, dynamic>?> generateAndStoreThumb(
-    String avatarId,
-    AvatarMedia media,
-  ) async {
+  /// Only the freshly generated derivative is disposable if another edit won.
+  static Future<String?> generateAndStoreThumb(AvatarMedia media) async {
+    if (media.type != AvatarMediaType.document) return null;
+    final bytes = await DocumentPreviewFormat.forFile(
+      media.fileName,
+    )?.read(media.url);
+    if (bytes == null) return null;
+    final codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    codec.dispose();
+    final source = frame.image;
+    final ratio = source.width < source.height ? 9 / 16 : 16 / 9;
+    late final Uint8List png;
     try {
-      if (kDebugMode) {
-        debugPrint('DocThumbService: START für ${media.id}');
-      }
-      if (media.type != AvatarMediaType.document) {
-        if (kDebugMode) {
-          debugPrint('DocThumbService: SKIP - kein Dokument');
-        }
-        return null;
-      }
-
-      final bytes = await _loadPreviewBytes(media);
-      if (bytes == null) {
-        if (kDebugMode) {
-          debugPrint('DocThumbService: FAIL - keine Preview-Bytes');
-        }
-        return null;
-      }
-      if (kDebugMode) {
-        debugPrint('DocThumbService: Preview-Bytes geladen: ${bytes.length}');
-      }
-
-      // decode
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      final src = frame.image;
-      final srcW = src.width.toDouble();
-      final srcH = src.height.toDouble();
-      final srcAR = srcW / srcH;
-      final bool wantPortrait = srcAR < 1.0;
-      final double targetAR = wantPortrait ? (9 / 16) : (16 / 9);
-
-      // crop cover
-      double cropW, cropH;
-      if (srcAR > targetAR) {
-        cropH = srcH;
-        cropW = cropH * targetAR;
-      } else {
-        cropW = srcW;
-        cropH = cropW / targetAR;
-      }
-      final cropLeft = ((srcW - cropW) / 2).clamp(0, srcW);
-      final cropTop = ((srcH - cropH) / 2).clamp(0, srcH);
-
+      final width = source.width.toDouble();
+      final height = source.height.toDouble();
+      final cropWidth = (height * ratio).clamp(1.0, width);
+      final cropHeight = (width / ratio).clamp(1.0, height);
+      final sourceRect = ui.Rect.fromCenter(
+        center: ui.Offset(width / 2, height / 2),
+        width: cropWidth,
+        height: cropHeight,
+      );
       final recorder = ui.PictureRecorder();
-      final canvas = ui.Canvas(recorder);
-      final dstRect = ui.Rect.fromLTWH(
-        0,
-        0,
-        cropW.toDouble(),
-        cropH.toDouble(),
+      ui.Canvas(recorder).drawImageRect(
+        source,
+        sourceRect,
+        ui.Rect.fromLTWH(0, 0, cropWidth, cropHeight),
+        ui.Paint(),
       );
-      final srcRect = ui.Rect.fromLTWH(
-        cropLeft.toDouble(),
-        cropTop.toDouble(),
-        cropW.toDouble(),
-        cropH.toDouble(),
+      final picture = recorder.endRecording();
+      final cropped = await picture.toImage(
+        cropWidth.toInt(),
+        cropHeight.toInt(),
       );
-      final paint = ui.Paint();
-      canvas.drawImageRect(src, srcRect, dstRect, paint);
-      final cropped = await recorder.endRecording().toImage(
-        cropW.toInt(),
-        cropH.toInt(),
-      );
-      final byteData = await cropped.toByteData(format: ui.ImageByteFormat.png);
-      final out = byteData!.buffer.asUint8List();
-      src.dispose();
-      cropped.dispose();
-
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final ref = FirebaseStorage.instance.ref().child(
-        'avatars/$avatarId/documents/thumbs/${media.id}_$ts.png',
-      );
-      final task = await ref.putData(
-        out,
-        SettableMetadata(contentType: 'image/png'),
-      );
-      final thumbUrl = await task.ref.getDownloadURL();
-      if (kDebugMode) {
-        debugPrint('DocThumbService: Thumb hochgeladen: $thumbUrl');
-      }
-
-      // DELETE + SET (verhindert Cloud Function onCreate-Trigger!)
-      final docRef = FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('documents')
-          .doc(media.id);
-
-      // Hole alte Daten
-      final oldDoc = await docRef.get();
-      final oldData = oldDoc.data() ?? {};
-
-      // DELETE
+      picture.dispose();
       try {
-        await docRef.delete();
-      } catch (_) {}
-
-      // SET mit allen Feldern + thumbUrl + aspectRatio
-      await docRef.set({
-        'id': media.id,
-        'avatarId': avatarId,
-        'type': 'document',
-        'url': oldData['url'] ?? media.url,
-        'thumbUrl': thumbUrl,
-        'createdAt': oldData['createdAt'] ?? media.createdAt,
-        'aspectRatio': targetAR,
-        if (oldData['tags'] != null) 'tags': oldData['tags'],
-        if (oldData['originalFileName'] != null)
-          'originalFileName': oldData['originalFileName'],
-        if (oldData['isFree'] != null) 'isFree': oldData['isFree'],
-        if (oldData['useGlobalPrice'] == true) 'useGlobalPrice': true,
-        if (oldData['price'] != null) 'price': oldData['price'],
-        if (oldData['currency'] != null) 'currency': oldData['currency'],
-      });
-
-      if (kDebugMode) {
-        debugPrint('DocThumbService: SUCCESS - Firestore aktualisiert');
+        final bytes = await cropped.toByteData(format: ui.ImageByteFormat.png);
+        if (bytes == null) return null;
+        png = bytes.buffer.asUint8List(
+          bytes.offsetInBytes,
+          bytes.lengthInBytes,
+        );
+      } finally {
+        cropped.dispose();
       }
-      return {'thumbUrl': thumbUrl, 'aspectRatio': targetAR};
-    } catch (e, stackTrace) {
-      if (kDebugMode) {
-        debugPrint('DocThumbService error: $e');
-        debugPrint('Stack: $stackTrace');
-      }
-      return null;
+    } finally {
+      source.dispose();
     }
+
+    final service = MediaService();
+    final version = service.collection(media.avatarId, media.type).doc().id;
+    final ref = FirebaseStorage.instance.ref(
+      'avatars/${media.avatarId}/documents/thumbs/${media.documentId}_$version.png',
+    );
+    await ref.putOwnerData(png, SettableMetadata(contentType: 'image/png'));
+    final url = await ref.getDownloadURL();
+    final winner = await service.attachMissingThumbnail(
+      media,
+      url,
+      aspectRatio: ratio,
+    );
+    if (winner != url) {
+      // The transaction confirmed that this unique upload was never attached.
+      try {
+        await ref.delete();
+      } on FirebaseException {
+        // The concurrent edit is already committed.
+      }
+    }
+    return winner;
   }
 
-  static Future<Uint8List?> _loadPreviewBytes(AvatarMedia media) async {
-    try {
-      final lower = (media.originalFileName ?? media.url).toLowerCase();
-      if (lower.endsWith('.pdf')) {
-        return _fetchPdfPreviewBytes(media.url);
-      } else if (lower.endsWith('.pptx')) {
-        return _fetchPptxPreviewBytes(media.url);
-      } else if (lower.endsWith('.docx')) {
-        return _fetchDocxPreviewBytes(media.url);
-      }
-      return null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  static Future<Uint8List?> _fetchPdfPreviewBytes(String url) async {
+  static Future<Uint8List?> _pdfPreview(String url) async {
     try {
       // Lade PDF-Bytes
       final r = await http.get(Uri.parse(url));
       if (r.statusCode != 200) return null;
 
       // Rendere erste Seite als Bild
+      if (kIsWeb) await web.ensurePdfJs();
       final doc = await PdfDocument.openData(r.bodyBytes);
-      final page = await doc.getPage(1);
-      final pageImage = await page.render(
-        width: page.width.toDouble(),
-        height: page.height.toDouble(),
-      );
-      final bytes = pageImage!.bytes;
-      await page.close();
-      doc.close();
-
-      return bytes;
+      try {
+        final page = await doc.getPage(1);
+        try {
+          return (await page.render(
+            width: page.width,
+            height: page.height,
+          ))?.bytes;
+        } finally {
+          await page.close();
+        }
+      } finally {
+        await doc.close();
+      }
     } catch (e) {
       if (kDebugMode) {
         debugPrint('_fetchPdfPreviewBytes error: $e');
@@ -283,62 +143,25 @@ class DocThumbService {
     }
   }
 
-  static Future<Uint8List?> _fetchPptxPreviewBytes(String url) async {
+  static Future<Uint8List?> _officePreview(String url, String folder) async {
     try {
-      final res = await http.get(Uri.parse(url));
-      if (res.statusCode != 200) return null;
+      final response = await http.get(Uri.parse(url));
+      if (response.statusCode != 200) return null;
       final archive = zip.ZipDecoder().decodeBytes(
-        res.bodyBytes,
+        response.bodyBytes,
         verify: false,
       );
-      final candidates = [
-        'ppt/media/image1.jpeg',
-        'ppt/media/image1.jpg',
-        'ppt/media/image1.png',
-      ];
-      for (final name in candidates) {
-        final f = archive.files.firstWhere(
-          (af) => af.name == name,
-          orElse: () => zip.ArchiveFile('', 0, null),
-        );
-        if (f.isFile && f.content is List<int>) {
-          return Uint8List.fromList(f.content as List<int>);
+      for (final number in [1, 2]) {
+        for (final ext in ['jpeg', 'jpg', 'png']) {
+          final entry = archive.findFile('$folder/media/image$number.$ext');
+          if (entry != null && entry.isFile) {
+            return entry.content;
+          }
         }
       }
-      return null;
     } catch (_) {
-      return null;
+      // Office documents may contain no embedded preview.
     }
-  }
-
-  static Future<Uint8List?> _fetchDocxPreviewBytes(String url) async {
-    try {
-      final res = await http.get(Uri.parse(url));
-      if (res.statusCode != 200) return null;
-      final archive = zip.ZipDecoder().decodeBytes(
-        res.bodyBytes,
-        verify: false,
-      );
-      final candidates = [
-        'word/media/image1.jpeg',
-        'word/media/image1.jpg',
-        'word/media/image1.png',
-        'word/media/image2.jpeg',
-        'word/media/image2.jpg',
-        'word/media/image2.png',
-      ];
-      for (final name in candidates) {
-        final f = archive.files.firstWhere(
-          (af) => af.name == name,
-          orElse: () => zip.ArchiveFile('', 0, null),
-        );
-        if (f.isFile && f.content is List<int>) {
-          return Uint8List.fromList(f.content as List<int>);
-        }
-      }
-      return null;
-    } catch (_) {
-      return null;
-    }
+    return null;
   }
 }

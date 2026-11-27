@@ -1,23 +1,27 @@
+import 'owner_storage.dart';
 import 'dart:io';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/foundation.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:path/path.dart' as path;
+import 'gallery_media_upload.dart';
 
 class FirebaseStorageService {
   static final FirebaseStorage _storage = FirebaseStorage.instance;
   static final FirebaseAuth _auth = FirebaseAuth.instance;
 
-  static Future<TaskSnapshot> _finishUpload(
+  static Future<TaskSnapshot> finishUpload(
     UploadTask task,
-    void Function(double)? onProgress,
-  ) async {
+    void Function(double)? onProgress, {
+    int? expectedBytes,
+  }) async {
     if (onProgress == null) return await task;
     final subscription = task.snapshotEvents.listen((snapshot) {
-      if (snapshot.totalBytes > 0) {
-        onProgress(
-          (snapshot.bytesTransferred / snapshot.totalBytes).clamp(0.0, 1.0),
-        );
+      final total = snapshot.totalBytes > 0
+          ? snapshot.totalBytes
+          : expectedBytes ?? 0;
+      if (total > 0) {
+        onProgress((snapshot.bytesTransferred / total).clamp(0.0, 1.0));
       }
     }, onError: (Object _) {}); // The awaited task reports the upload error.
     try {
@@ -27,7 +31,7 @@ class FirebaseStorageService {
     }
   }
 
-  static String _videoType(String filePath) =>
+  static String videoContentType(String filePath) =>
       switch (path.extension(filePath).toLowerCase()) {
         '.mov' => 'video/quicktime',
         '.m4v' => 'video/x-m4v',
@@ -74,14 +78,12 @@ class FirebaseStorageService {
 
       final ref = _storage.ref().child(filePath);
       debugPrint('⏳ Starte Firebase Upload...');
-      // Content-Type anhand Dateiendung setzen
-      final String ext = path.extension(filePath).toLowerCase();
-      String contentType = 'image/jpeg';
-      if (ext == '.png') contentType = 'image/png';
-      if (ext == '.webp') contentType = 'image/webp';
       final uploadTask = ref.putFile(
         imageFile,
-        SettableMetadata(contentType: contentType),
+        await ref.reserveStorage(
+          fileSize,
+          SettableMetadata(contentType: GalleryMediaUpload.imageMime(filePath)),
+        ),
       );
 
       final snapshot = await uploadTask;
@@ -101,6 +103,7 @@ class FirebaseStorageService {
     Uint8List bytes, {
     String fileName = 'image.jpg',
     String? customPath,
+    String? revisionId,
     void Function(double progress)? onProgress,
   }) async {
     try {
@@ -124,18 +127,20 @@ class FirebaseStorageService {
 
       final ref = _storage.ref().child(filePath);
 
-      // Content-Type anhand Dateiendung setzen
-      final String ext = path.extension(filePath).toLowerCase();
-      String contentType = 'image/jpeg';
-      if (ext == '.png') contentType = 'image/png';
-      if (ext == '.webp') contentType = 'image/webp';
-
       final uploadTask = ref.putData(
         bytes,
-        SettableMetadata(contentType: contentType),
+        await ref.reserveStorage(
+          bytes.length,
+          SettableMetadata(
+            contentType: GalleryMediaUpload.imageMime(filePath),
+            customMetadata: revisionId == null
+                ? null
+                : {'mediaRevision': revisionId},
+          ),
+        ),
       );
 
-      final snapshot = await _finishUpload(uploadTask, onProgress);
+      final snapshot = await finishUpload(uploadTask, onProgress);
       debugPrint(
         '✅ uploadImageBytes Upload abgeschlossen, hole Download-URL...',
       );
@@ -182,6 +187,13 @@ class FirebaseStorageService {
     }
   }
 
+  static bool sameObject(String? first, String second) {
+    if (first == null || first.isEmpty) return false;
+    if (first == second) return true;
+    final path = pathFromUrl(first);
+    return path.isNotEmpty && path == pathFromUrl(second);
+  }
+
   /// Upload ein Video zu Firebase Storage (File-basiert – für Mobile/Desktop)
   static Future<String?> uploadVideo(
     File videoFile, {
@@ -218,15 +230,18 @@ class FirebaseStorageService {
 
       final ref = _storage.ref().child(filePath);
       // Content-Type setzen, wichtig für mp4-Abspielbarkeit
-      final contentType = _videoType(filePath);
+      final contentType = videoContentType(filePath);
 
       debugPrint('⏳ Starte Firebase Upload...');
       final uploadTask = ref.putFile(
         videoFile,
-        SettableMetadata(contentType: contentType),
+        await ref.reserveStorage(
+          await videoFile.length(),
+          SettableMetadata(contentType: contentType),
+        ),
       );
 
-      final snapshot = await _finishUpload(uploadTask, onProgress);
+      final snapshot = await finishUpload(uploadTask, onProgress);
       debugPrint('✅ Upload abgeschlossen, hole Download-URL...');
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
@@ -243,6 +258,7 @@ class FirebaseStorageService {
     Uint8List bytes, {
     String fileName = 'video.mp4',
     String? customPath,
+    String? revisionId,
     void Function(double progress)? onProgress,
   }) async {
     try {
@@ -267,14 +283,22 @@ class FirebaseStorageService {
       final ref = _storage.ref().child(filePath);
 
       // Content-Type anhand Dateiendung setzen
-      final contentType = _videoType(filePath);
+      final contentType = videoContentType(filePath);
 
       final uploadTask = ref.putData(
         bytes,
-        SettableMetadata(contentType: contentType),
+        await ref.reserveStorage(
+          bytes.length,
+          SettableMetadata(
+            contentType: contentType,
+            customMetadata: revisionId == null
+                ? null
+                : {'mediaRevision': revisionId},
+          ),
+        ),
       );
 
-      final snapshot = await _finishUpload(uploadTask, onProgress);
+      final snapshot = await finishUpload(uploadTask, onProgress);
       debugPrint(
         '✅ uploadVideoBytes Upload abgeschlossen, hole Download-URL...',
       );
@@ -287,6 +311,27 @@ class FirebaseStorageService {
       return null;
     }
   }
+
+  static const voiceSampleExtensions = [
+    'mp3',
+    'm4a',
+    'wav',
+    'aac',
+    'ogg',
+    'flac',
+    'webm',
+  ];
+
+  static String audioContentType(String fileName) =>
+      switch (path.extension(fileName).toLowerCase()) {
+        '.m4a' => 'audio/mp4',
+        '.wav' => 'audio/wav',
+        '.aac' => 'audio/aac',
+        '.ogg' => 'audio/ogg',
+        '.flac' => 'audio/flac',
+        '.webm' => 'audio/webm',
+        _ => 'audio/mpeg',
+      };
 
   /// Upload eine Audiodatei zu Firebase Storage
   static Future<String?> uploadAudio(
@@ -305,23 +350,19 @@ class FirebaseStorageService {
           'users/${user.uid}/uploads/audio/${timestamp}_$fileName';
 
       // Content-Type anhand der Dateiendung setzen
-      final ext = path.extension(audioFile.path).toLowerCase();
-      String contentType = 'audio/mpeg';
-      if (ext == '.m4a') contentType = 'audio/mp4';
-      if (ext == '.wav') contentType = 'audio/wav';
-      if (ext == '.aac') contentType = 'audio/aac';
-      if (ext == '.ogg') contentType = 'audio/ogg';
-
+      final contentType = audioContentType(audioFile.path);
       final ref = _storage.ref().child(filePath);
       final uploadTask = ref.putFile(
         audioFile,
-        SettableMetadata(contentType: contentType),
+        await ref.reserveStorage(
+          await audioFile.length(),
+          SettableMetadata(contentType: contentType),
+        ),
       );
 
       final snapshot = await uploadTask;
       final downloadUrl = await snapshot.ref.getDownloadURL();
 
-      debugPrint('uploadAudio OK → $downloadUrl');
       return downloadUrl;
     } catch (e) {
       debugPrint('Fehler beim Upload der Audiodatei: $e');
@@ -349,36 +390,22 @@ class FirebaseStorageService {
       final ref = _storage.ref().child(filePath);
 
       // Content-Type anhand Dateiendung setzen
-      final ext = path.extension(filePath).toLowerCase();
-      String contentType = 'audio/mpeg';
-      if (ext == '.m4a') contentType = 'audio/mp4';
-      if (ext == '.wav') contentType = 'audio/wav';
-      if (ext == '.aac') contentType = 'audio/aac';
-      if (ext == '.ogg') contentType = 'audio/ogg';
-
+      final contentType = audioContentType(filePath);
       final uploadTask = ref.putData(
         bytes,
-        SettableMetadata(contentType: contentType),
+        await ref.reserveStorage(
+          bytes.length,
+          SettableMetadata(contentType: contentType),
+        ),
       );
 
-      // Fortschritt auch dann anzeigen, wenn totalBytes==0 (Browser kennt Größe nicht)
-      final totalBytesHint = bytes.length.toDouble();
-      uploadTask.snapshotEvents.listen((snapshot) {
-        final total = snapshot.totalBytes > 0
-            ? snapshot.totalBytes.toDouble()
-            : totalBytesHint;
-        if (total <= 0) {
-          onProgress?.call(0.0);
-          return;
-        }
-        final progress = snapshot.bytesTransferred / total;
-        onProgress?.call(progress.clamp(0.0, 1.0));
-      });
-
-      final snapshot = await uploadTask;
+      final snapshot = await finishUpload(
+        uploadTask,
+        onProgress,
+        expectedBytes: bytes.length,
+      );
       final downloadUrl = await snapshot.ref.getDownloadURL();
 
-      debugPrint('uploadAudioBytes OK → $downloadUrl');
       return downloadUrl;
     } catch (e) {
       debugPrint('Fehler beim Upload der Audiodatei (Bytes): $e');
@@ -405,16 +432,18 @@ class FirebaseStorageService {
       final ref = _storage.ref().child(filePath);
       final uploadTask = ref.putFile(
         textFile,
-        SettableMetadata(contentType: 'text/plain'),
+        await ref.reserveStorage(
+          await textFile.length(),
+          SettableMetadata(contentType: 'text/plain'),
+        ),
       );
 
       final snapshot = await uploadTask;
       final downloadUrl = await snapshot.ref.getDownloadURL();
 
-      debugPrint('uploadTextFile OK → $downloadUrl');
       return downloadUrl;
     } catch (e) {
-      debugPrint('Fehler beim Upload der Textdatei: $e');
+      debugPrint('Textdatei-Upload fehlgeschlagen');
       return null;
     }
   }
@@ -435,16 +464,18 @@ class FirebaseStorageService {
       final ref = _storage.ref().child(filePath);
       final uploadTask = ref.putData(
         bytes,
-        SettableMetadata(contentType: 'text/plain'),
+        await ref.reserveStorage(
+          bytes.length,
+          SettableMetadata(contentType: 'text/plain'),
+        ),
       );
 
       final snapshot = await uploadTask;
       final downloadUrl = await snapshot.ref.getDownloadURL();
 
-      debugPrint('uploadTextBytes OK → $downloadUrl');
       return downloadUrl;
     } catch (e) {
-      debugPrint('Fehler beim Upload der Textbytes: $e');
+      debugPrint('Textdatei-Upload fehlgeschlagen');
       return null;
     }
   }
@@ -715,7 +746,15 @@ class FirebaseStorageService {
           'users/${user.uid}/uploads/$fileType/${timestamp}_$fileName';
 
       final ref = _storage.ref().child(filePath);
-      final uploadTask = ref.putFile(file);
+      final uploadTask = ref.putFile(
+        file,
+        await ref.reserveStorage(
+          await file.length(),
+          fileType == 'audio'
+              ? SettableMetadata(contentType: audioContentType(filePath))
+              : null,
+        ),
+      );
 
       // Fortschritt überwachen
       uploadTask.snapshotEvents.listen((snapshot) {

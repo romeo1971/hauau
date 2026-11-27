@@ -3,8 +3,13 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 /// Transaktionstypen
 enum TransactionType {
   creditPurchase, // Credits gekauft
+  creditGift, // Geschenk vom Hauptadmin
+  walletAdjustment,
+  sellerWithdrawal,
   creditSpent, // Credits ausgegeben
+  creditEarned, // Credits durch Verkäufe erhalten
   mediaPurchase, // Media direkt gekauft (ohne Credits)
+  duplicateMediaPayment, // Zweite Zahlung für ein bereits gekauftes Medium
 }
 
 /// Media-Typ für Transaktionen
@@ -20,6 +25,11 @@ class Transaction {
   final String id;
   final String userId;
   final TransactionType type;
+  final String? action;
+  final String? reason;
+  final int? sellerAdjustmentCents;
+  final int? feeCents;
+  final int? netCents;
   final int? credits; // Credits amount (bei credit-bezogenen Transaktionen)
   final double? amount; // Geld amount in EUR/USD
   final String? currency; // eur, usd
@@ -47,6 +57,11 @@ class Transaction {
     required this.id,
     required this.userId,
     required this.type,
+    this.action,
+    this.reason,
+    this.sellerAdjustmentCents,
+    this.feeCents,
+    this.netCents,
     this.credits,
     this.amount,
     this.currency,
@@ -78,8 +93,23 @@ class Transaction {
       case 'credit_purchase':
         type = TransactionType.creditPurchase;
         break;
+      case 'credit_gift':
+        type = TransactionType.creditGift;
+        break;
+      case 'wallet_adjustment':
+        type = TransactionType.walletAdjustment;
+        break;
+      case 'seller_withdrawal':
+        type = TransactionType.sellerWithdrawal;
+        break;
       case 'credit_spent':
         type = TransactionType.creditSpent;
+        break;
+      case 'credit_earned':
+        type = TransactionType.creditEarned;
+        break;
+      case 'media_purchase_duplicate':
+        type = TransactionType.duplicateMediaPayment;
         break;
       case 'media_purchase':
         type = TransactionType.mediaPurchase;
@@ -111,7 +141,15 @@ class Transaction {
       id: id,
       userId: map['userId'] as String,
       type: type,
-      credits: (map['credits'] as num?)?.toInt(),
+      action: map['action'] as String?,
+      reason: map['reason'] as String?,
+      sellerAdjustmentCents: (map['sellerAdjustmentCents'] as num?)?.toInt(),
+      feeCents: (map['feeCents'] as num?)?.toInt(),
+      netCents: (map['netCents'] as num?)?.toInt(),
+      credits: (map['credits'] as num?) == null
+          ? null
+          : (map['credits'] as num).toInt() *
+                (map['creditUnit'] == 'cent' ? 1 : 10),
       amount: (map['amount'] as num?)?.toDouble(),
       currency: map['currency'] as String?,
       exchangeRate: (map['exchangeRate'] as num?)?.toDouble(),
@@ -137,8 +175,23 @@ class Transaction {
       case TransactionType.creditPurchase:
         typeStr = 'credit_purchase';
         break;
+      case TransactionType.creditGift:
+        typeStr = 'credit_gift';
+        break;
       case TransactionType.creditSpent:
         typeStr = 'credit_spent';
+        break;
+      case TransactionType.walletAdjustment:
+        typeStr = 'wallet_adjustment';
+        break;
+      case TransactionType.sellerWithdrawal:
+        typeStr = 'seller_withdrawal';
+        break;
+      case TransactionType.creditEarned:
+        typeStr = 'credit_earned';
+        break;
+      case TransactionType.duplicateMediaPayment:
+        typeStr = 'media_purchase_duplicate';
         break;
       case TransactionType.mediaPurchase:
         typeStr = 'media_purchase';
@@ -166,7 +219,13 @@ class Transaction {
     return {
       'userId': userId,
       'type': typeStr,
-      if (credits != null) 'credits': credits,
+      if (action != null) 'action': action,
+      if (reason != null) 'reason': reason,
+      if (sellerAdjustmentCents != null)
+        'sellerAdjustmentCents': sellerAdjustmentCents,
+      if (feeCents != null) 'feeCents': feeCents,
+      if (netCents != null) 'netCents': netCents,
+      if (credits != null) ...{'credits': credits, 'creditUnit': 'cent'},
       if (amount != null) 'amount': amount,
       if (currency != null) 'currency': currency,
       if (exchangeRate != null) 'exchangeRate': exchangeRate,
@@ -175,7 +234,7 @@ class Transaction {
       'status': status,
       'createdAt': Timestamp.fromDate(createdAt),
       if (mediaId != null) 'mediaId': mediaId,
-      if (mediaTypeStr != null) 'mediaType': mediaTypeStr,
+      'mediaType': ?mediaTypeStr,
       if (mediaUrl != null) 'mediaUrl': mediaUrl,
       if (mediaName != null) 'mediaName': mediaName,
       if (avatarId != null) 'avatarId': avatarId,
@@ -206,11 +265,50 @@ class Transaction {
     switch (type) {
       case TransactionType.creditPurchase:
         return '💳';
+      case TransactionType.creditGift:
+        return '🎁';
+      case TransactionType.sellerWithdrawal:
+        return '🏦';
+      case TransactionType.walletAdjustment:
+        return '📋';
       case TransactionType.creditSpent:
+      case TransactionType.creditEarned:
         return '💎';
+      case TransactionType.duplicateMediaPayment:
       case TransactionType.mediaPurchase:
         return '🖼️';
     }
+  }
+
+  bool get hasPurchaseInvoice =>
+      invoiceNumber != null &&
+      !(type == TransactionType.creditEarned && id.startsWith('sale_'));
+
+  int? get creditDelta {
+    final value = credits;
+    if (value == null) return null;
+    if (type == TransactionType.walletAdjustment &&
+        value == 0 &&
+        sellerAdjustmentCents == null) {
+      return null;
+    }
+    return type == TransactionType.creditSpent ? -value.abs() : value;
+  }
+
+  String? get titleKey {
+    if (type == TransactionType.creditGift) return 'transactions.creditGift';
+    if (type == TransactionType.sellerWithdrawal) return 'wallet.sent';
+    if (type != TransactionType.walletAdjustment) return null;
+    return switch (action) {
+      'freeze' => 'wallet.frozen',
+      'unfreeze' => 'wallet.unfrozen',
+      'holdPayout' => 'wallet.held',
+      'releasePayout' => 'wallet.released',
+      'debit' => 'wallet.debit',
+      'sale_reversal' => 'wallet.reversal',
+      'sale_reinstated' => 'wallet.reinstated',
+      _ => 'wallet.adjustment',
+    };
   }
 
   /// Beschreibung basierend auf Typ
@@ -218,8 +316,18 @@ class Transaction {
     switch (type) {
       case TransactionType.creditPurchase:
         return 'Credits gekauft';
+      case TransactionType.creditGift:
+        return 'Credits geschenkt bekommen';
+      case TransactionType.sellerWithdrawal:
+        return 'Auszahlung';
+      case TransactionType.walletAdjustment:
+        return 'Kontobuchung';
       case TransactionType.creditSpent:
         return mediaName ?? 'Media freigeschaltet';
+      case TransactionType.creditEarned:
+        return 'Credits aus Verkauf';
+      case TransactionType.duplicateMediaPayment:
+        return 'Doppelte Medienzahlung';
       case TransactionType.mediaPurchase:
         return mediaName ?? 'Media gekauft';
     }

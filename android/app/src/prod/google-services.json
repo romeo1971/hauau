@@ -1,0 +1,24 @@
+{
+  "project_info": {
+    "project_number": "676848888036",
+    "project_id": "hauau-prod",
+    "storage_bucket": "hauau-prod.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:676848888036:android:1c0f3ad0ca16519e1d24f1",
+        "android_client_info": {
+          "package_name": "com.example.sunriza26"
+        }
+      },
+      "api_key": [
+        {
+          "current_key": "AIzaSyD2aR5p-xZ1wIUK5gHbAH32g6_BQWa2rCk"
+        }
+      ],
+      "oauth_client": []
+    }
+  ],
+  "configuration_version": "1"
+}

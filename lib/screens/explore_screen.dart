@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../services/env_service.dart';
+import '../services/public_avatar_service.dart';
+import '../web/web_helpers.dart' as web;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -40,12 +42,76 @@ class ExploreScreen extends StatefulWidget {
   State<ExploreScreen> createState() => ExploreScreenState();
 }
 
+/// The Home copy is available while the directory checks for public profiles.
+class HomeDirectoryIntro extends StatelessWidget {
+  const HomeDirectoryIntro({super.key, this.confirmedEmpty = false});
+  final bool confirmedEmpty;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: Colors.black,
+    body: Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Image.asset(
+            'assets/logo/logo_hauau.png',
+            width: 240,
+            height: 240,
+            fit: BoxFit.contain,
+          ),
+          const SizedBox(height: 32),
+          Text(
+            'Dein Avatar in 2 Minuten',
+            style: TextStyle(
+              color: Colors.white.withValues(alpha: 0.9),
+              fontSize: 24,
+              fontWeight: FontWeight.bold,
+            ),
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 48),
+            child: Text(
+              'Upload Dein Foto und Deine Stimmprobe und los geht\'s',
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.6),
+                fontSize: 16,
+                height: 1.5,
+              ),
+              textAlign: TextAlign.center,
+            ),
+          ),
+          const SizedBox(height: 24),
+          Visibility(
+            visible: confirmedEmpty,
+            maintainState: true,
+            maintainSize: true,
+            maintainAnimation: true,
+            child: Text(
+              'Noch keine öffentlichen Avatare',
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.4),
+                fontSize: 14,
+                fontStyle: FontStyle.italic,
+              ),
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 class _InstagramOverviewOverlay extends StatefulWidget {
   final List<String> urls;
   final void Function(int index) onSelect;
   const _InstagramOverviewOverlay({required this.urls, required this.onSelect});
   @override
-  State<_InstagramOverviewOverlay> createState() => _InstagramOverviewOverlayState();
+  State<_InstagramOverviewOverlay> createState() =>
+      _InstagramOverviewOverlayState();
 }
 
 class _InstagramOverviewOverlayState extends State<_InstagramOverviewOverlay> {
@@ -86,8 +152,14 @@ class _InstagramOverviewOverlayState extends State<_InstagramOverviewOverlay> {
     try {
       final normalized = _normalizePermalink(url);
       final o = await http.get(
-        Uri.parse('https://www.instagram.com/oembed/?url=${Uri.encodeComponent(normalized)}'),
-        headers: {'User-Agent': _ua, 'Accept': 'application/json', 'Referer': 'https://www.instagram.com/'},
+        Uri.parse(
+          'https://www.instagram.com/oembed/?url=${Uri.encodeComponent(normalized)}',
+        ),
+        headers: {
+          'User-Agent': _ua,
+          'Accept': 'application/json',
+          'Referer': 'https://www.instagram.com/',
+        },
       );
       if (o.statusCode == 200) {
         final m = jsonDecode(o.body) as Map<String, dynamic>;
@@ -114,8 +186,14 @@ class _InstagramOverviewOverlayState extends State<_InstagramOverviewOverlay> {
       );
       if (r.statusCode == 200) {
         final html = r.body;
-        final regOg = RegExp(r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''', caseSensitive: false);
-        final regTw = RegExp(r'''<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']''', caseSensitive: false);
+        final regOg = RegExp(
+          r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''',
+          caseSensitive: false,
+        );
+        final regTw = RegExp(
+          r'''<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']''',
+          caseSensitive: false,
+        );
         String img = regOg.firstMatch(html)?.group(1) ?? '';
         if (img.isEmpty) {
           img = regTw.firstMatch(html)?.group(1) ?? '';
@@ -141,8 +219,14 @@ class _InstagramOverviewOverlayState extends State<_InstagramOverviewOverlay> {
       );
       if (r.statusCode == 200) {
         final html = r.body;
-        final regOg = RegExp(r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''', caseSensitive: false);
-        final regTw = RegExp(r'''<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']''', caseSensitive: false);
+        final regOg = RegExp(
+          r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''',
+          caseSensitive: false,
+        );
+        final regTw = RegExp(
+          r'''<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']''',
+          caseSensitive: false,
+        );
         String img = regOg.firstMatch(html)?.group(1) ?? '';
         if (img.isEmpty) {
           img = regTw.firstMatch(html)?.group(1) ?? '';
@@ -178,14 +262,21 @@ class _InstagramOverviewOverlayState extends State<_InstagramOverviewOverlay> {
             child: Container(
               color: Colors.white10,
               child: thumb == null
-                  ? const Center(child: FaIcon(FontAwesomeIcons.instagram, color: Colors.white54, size: 28))
+                  ? const Center(
+                      child: FaIcon(
+                        FontAwesomeIcons.instagram,
+                        color: Colors.white54,
+                        size: 28,
+                      ),
+                    )
                   : Image.network(
                       thumb,
                       fit: BoxFit.cover,
                       headers: const {
                         'User-Agent': _ua,
                         'Referer': 'https://www.instagram.com/',
-                        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                        'Accept':
+                            'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
                       },
                     ),
             ),
@@ -197,11 +288,18 @@ class _InstagramOverviewOverlayState extends State<_InstagramOverviewOverlay> {
 }
 
 class ExploreScreenState extends State<ExploreScreen> {
+  final _homeScaffold = GlobalKey<ScaffoldState>();
   final _searchController = TextEditingController();
-  Set<String> _favoriteIds = {};
+  final Set<String> _favoriteIds = {};
+  int _accountVersion = 0;
   String? _currentAvatarId;
   List<AvatarData> _cachedAvatars = [];
-  bool _isInitialized = false;
+  late PublicAvatarPages _publicProfiles = PublicAvatarService.pages(
+    id: widget.publicEntry ? widget.initialAvatarId ?? '' : null,
+  );
+  String? _restoreAvatarId;
+  StreamSubscription<User?>? _accounts;
+  bool _hasBeenVisible = false;
 
   // PageController für persistente Scroll-Position
   late PageController _pageController;
@@ -209,6 +307,7 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   // Explorer Timeline State
   Timer? _explorerTimer;
+  final _imageTick = ValueNotifier<int>(0);
   final Map<String, List<String>> _explorerImages =
       {}; // avatarId -> eye-active images
   final Map<String, int> _currentIndex = {}; // avatarId -> current index
@@ -222,19 +321,46 @@ class ExploreScreenState extends State<ExploreScreen> {
       []; // Queue: Ältester = [0], Neuester = [last]
 
   // Firestore Listener für aktuellen Avatar (Live-Updates bei Änderungen)
-  StreamSubscription<DocumentSnapshot>? _currentAvatarSub;
 
   @override
   void initState() {
     super.initState();
     _pageController = PageController(initialPage: _currentPageIndex);
-    _loadFavorites();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_accounts != null || !TickerMode.valuesOf(context).enabled) return;
+    _accounts = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (!mounted) return;
+      final version = ++_accountVersion;
+      setState(_favoriteIds.clear);
+      if (user != null) unawaited(_loadFavorites(user.uid, version));
+    });
+  }
+
+  @override
+  void didUpdateWidget(ExploreScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.publicEntry != widget.publicEntry ||
+        oldWidget.initialAvatarId != widget.initialAvatarId) {
+      _clearProfiles();
+      _restoreAvatarId = null;
+      _currentPageIndex = 0;
+      _publicProfiles = PublicAvatarService.pages(
+        id: widget.publicEntry ? widget.initialAvatarId ?? '' : null,
+      );
+    }
   }
 
   Future<void> _openInstagramOverview(String avatarId) async {
     final doc = await FirebaseFirestore.instance
-        .collection('avatars').doc(avatarId)
-        .collection('social_accounts').doc('instagram').get();
+        .collection('avatars')
+        .doc(avatarId)
+        .collection('social_accounts')
+        .doc('instagram')
+        .get();
     final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
         .map((e) => e.toString().trim())
         .where((e) => e.isNotEmpty)
@@ -306,7 +432,9 @@ class ExploreScreenState extends State<ExploreScreen> {
               child: GestureDetector(
                 onTap: () async {
                   try {
-                    await controller?.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank')));
+                    await controller?.loadUrl(
+                      urlRequest: URLRequest(url: WebUri('about:blank')),
+                    );
                   } catch (_) {}
                   if (context.mounted) Navigator.pop(context);
                 },
@@ -318,7 +446,11 @@ class ExploreScreenState extends State<ExploreScreen> {
               right: 0,
               bottom: bottomInset,
               child: InAppWebView(
-                initialData: InAppWebViewInitialData(data: html, mimeType: 'text/html', encoding: 'utf-8'),
+                initialData: InAppWebViewInitialData(
+                  data: html,
+                  mimeType: 'text/html',
+                  encoding: 'utf-8',
+                ),
                 initialSettings: InAppWebViewSettings(
                   transparentBackground: false,
                   javaScriptEnabled: true,
@@ -334,7 +466,8 @@ class ExploreScreenState extends State<ExploreScreen> {
                 shouldOverrideUrlLoading: (c, action) async {
                   // Nur echte User-Link-Klicks im Hauptframe blockieren (verhindert Redirect raus aus dem Overlay)
                   final isMain = action.isForMainFrame ?? true;
-                  if (isMain && action.navigationType == NavigationType.LINK_ACTIVATED) {
+                  if (isMain &&
+                      action.navigationType == NavigationType.LINK_ACTIVATED) {
                     return NavigationActionPolicy.CANCEL;
                   }
                   // Alle internen Ressourcen-Navigationsschritte des Embeds erlauben
@@ -405,10 +538,11 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   @override
   void dispose() {
+    _accounts?.cancel();
     _searchController.dispose();
     _pageController.dispose();
     _explorerTimer?.cancel();
-    _currentAvatarSub?.cancel();
+    _imageTick.dispose();
 
     // Cleanup: Alle gecachten Avatare entfernen
     for (final avatarId in _cachedAvatarIds) {
@@ -423,17 +557,17 @@ class ExploreScreenState extends State<ExploreScreen> {
     super.dispose();
   }
 
-  Future<void> _loadFavorites() async {
-    final userId = FirebaseAuth.instance.currentUser?.uid;
-    if (userId == null) return;
-
+  Future<void> _loadFavorites(String userId, int version) async {
     try {
       final userDoc = await FirebaseFirestore.instance
           .collection('users')
           .doc(userId)
           .get();
 
-      if (userDoc.exists) {
+      if (mounted &&
+          version == _accountVersion &&
+          userDoc.exists &&
+          FirebaseAuth.instance.currentUser?.uid == userId) {
         final data = userDoc.data();
         final favs =
             (data?['favoriteAvatarIds'] as List<dynamic>?)
@@ -441,15 +575,17 @@ class ExploreScreenState extends State<ExploreScreen> {
                 .toList() ??
             [];
         setState(() {
-          _favoriteIds = favs.toSet();
+          _favoriteIds
+            ..clear()
+            ..addAll(favs);
         });
       }
-    } catch (e) {
-    }
+    } catch (e) {}
   }
 
   Future<void> _toggleFavorite(String avatarId) async {
     final userId = FirebaseAuth.instance.currentUser?.uid;
+    final version = _accountVersion;
     if (userId == null) return;
 
     try {
@@ -462,16 +598,28 @@ class ExploreScreenState extends State<ExploreScreen> {
         await userRef.update({
           'favoriteAvatarIds': FieldValue.arrayRemove([avatarId]),
         });
+        if (!mounted ||
+            version != _accountVersion ||
+            FirebaseAuth.instance.currentUser?.uid != userId) {
+          return;
+        }
         setState(() => _favoriteIds.remove(avatarId));
       } else {
         // Hinzufügen
         await userRef.update({
           'favoriteAvatarIds': FieldValue.arrayUnion([avatarId]),
         });
+        if (!mounted ||
+            version != _accountVersion ||
+            FirebaseAuth.instance.currentUser?.uid != userId) {
+          return;
+        }
         setState(() => _favoriteIds.add(avatarId));
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted &&
+          version == _accountVersion &&
+          FirebaseAuth.instance.currentUser?.uid == userId) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
         );
@@ -479,70 +627,15 @@ class ExploreScreenState extends State<ExploreScreen> {
     }
   }
 
-  // Explorer Timeline: Lade eye-active Images
-  Future<void> _loadExplorerImages(String avatarId) async {
-    try {
-      final doc = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .get();
-
-      if (!doc.exists) return;
-
-      final data = doc.data()!;
-      final allImages =
-          (data['imageUrls'] as List<dynamic>?)?.cast<String>() ?? [];
-
-      if (allImages.isEmpty) {
-        _explorerImages[avatarId] = [];
-        _currentImage[avatarId] = null;
-        return;
-      }
-
-      // Timeline-Daten laden
-      final timeline = data['imageTimeline'] as Map<String, dynamic>?;
-      final explorerVisible =
-          timeline?['explorerVisible'] as Map<String, dynamic>?;
-
-      // WICHTIG: Hero-Image (Index 0) ist IMMER sichtbar im Explorer
-      final heroImage = allImages[0];
-
-      // Filtere eye-active Images (OHNE Hero, da immer dabei)
-      final activeImages = allImages.skip(1).where((url) {
-        return explorerVisible?[url] == true;
-      }).toList();
-
-      // Hero-Image IMMER an Index 0, dann active Images
-      final explorerImagesList = [heroImage, ...activeImages];
-
-      _explorerImages[avatarId] = explorerImagesList;
-      _currentIndex[avatarId] = 0;
-      _currentImage[avatarId] = heroImage;
-
-      // Preload Hero-Image
-      if (mounted) {
-        precacheImage(NetworkImage(heroImage), context);
-      }
-    } catch (e) {
-    }
-  }
-
-  // Firestore Listener für Live-Updates des aktuellen Avatars
-  void _startAvatarListener(String avatarId) {
-    _currentAvatarSub?.cancel();
-    _currentAvatarSub = FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .snapshots()
-        .listen((snapshot) {
-          if (snapshot.exists && mounted && _currentAvatarId == avatarId) {
-            // Bei Änderungen: Bilder NEU LADEN (gelöscht/verschoben/etc.)
-            _loadExplorerImages(avatarId).then((_) {
-              _startExplorerTimer(avatarId);
-              if (mounted) setState(() {});
-            });
-          }
-        });
+  void _syncExplorerImages(AvatarData avatar) {
+    final images = avatar.imageUrls;
+    final current = _currentImage[avatar.id];
+    _explorerImages[avatar.id] = images;
+    final index = current == null ? -1 : images.indexOf(current);
+    _currentIndex[avatar.id] = index < 0 ? 0 : index;
+    _currentImage[avatar.id] = images.isEmpty
+        ? null
+        : images[_currentIndex[avatar.id]!];
   }
 
   // LRU Cache Management: Füge Avatar hinzu und lösche ältesten wenn Limit erreicht
@@ -569,8 +662,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         _currentIndex.remove(oldestAvatarId);
         _currentImage.remove(oldestAvatarId);
       }
-    } else {
-    }
+    } else {}
   }
 
   // Explorer Timeline: Starte 2-Sekunden-Loop
@@ -586,13 +678,17 @@ class ExploreScreenState extends State<ExploreScreen> {
         return;
       }
 
+      final images = _explorerImages[avatarId];
+      if (images == null || images.length <= 1) {
+        timer.cancel();
+        return;
+      }
       final idx = _currentIndex[avatarId] ?? 0;
       final nextIdx = (idx + 1) % images.length; // IMMER LOOP
 
-      setState(() {
-        _currentIndex[avatarId] = nextIdx;
-        _currentImage[avatarId] = images[nextIdx];
-      });
+      _currentIndex[avatarId] = nextIdx;
+      _currentImage[avatarId] = images[nextIdx];
+      _imageTick.value++;
 
       // Preload next (KEIN BLACK SCREEN)
       final preloadIdx = (nextIdx + 1) % images.length;
@@ -607,134 +703,125 @@ class ExploreScreenState extends State<ExploreScreen> {
     );
   }
 
+  void _clearProfiles() {
+    _restoreAvatarId ??= _currentAvatarId;
+    _currentAvatarId = null;
+    _cachedAvatars = [];
+    _explorerTimer?.cancel();
+    _explorerImages.clear();
+    _currentImage.clear();
+    _currentIndex.clear();
+    _cachedAvatarIds.clear();
+    _socialOverlayUrl = null;
+  }
+
   @override
   Widget build(BuildContext context) {
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('avatars')
-          .where('isPublic', isEqualTo: true)
-          .snapshots(),
+    final visible = TickerMode.valuesOf(context).enabled;
+    if (visible) _hasBeenVisible = true;
+    if (visible &&
+        web.hasHomeStart &&
+        ModalRoute.isCurrentOf(context) == true) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            TickerMode.valuesOf(context).enabled &&
+            ModalRoute.isCurrentOf(context) == true) {
+          if (web.finishHomeStart()) _homeScaffold.currentState?.openDrawer();
+        }
+      });
+    }
+    final directory = StreamBuilder<List<AvatarData>?>(
+      key: ObjectKey(_publicProfiles),
+      stream: _publicProfiles.results,
+      initialData: _publicProfiles.initialData,
       builder: (context, snapshot) {
+        if (!visible) {
+          _explorerTimer?.cancel();
+          if (!_hasBeenVisible) return const SizedBox.shrink();
+        }
         if (snapshot.hasError) {
-          return Scaffold(
-            backgroundColor: Colors.black,
-            body: Center(child: Text('Fehler: ${snapshot.error}')),
-          );
-        }
-
-        // WICHTIG: Beim ersten Ladezustand den Cache rendern, um Flackern
-        // beim Tab-Wechsel zu vermeiden. Spinner nur wenn kein Cache existiert.
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          if (_cachedAvatars.isNotEmpty) {
-            return PageView.builder(
-              controller: _pageController,
-              scrollDirection: Axis.vertical,
-              itemCount: _cachedAvatars.length,
-              onPageChanged: (index) async {
-                _currentPageIndex = index; // Position speichern
-                final avatarId = _cachedAvatars[index].id;
-                _currentAvatarId = avatarId;
-                widget.onCurrentAvatarChanged?.call(avatarId);
-
-                // LRU Cache Management
-                _manageLRUCache(avatarId);
-
-                // Timeline laden & starten (nur wenn noch nicht geladen)
-                if (!_explorerImages.containsKey(avatarId)) {
-                  await _loadExplorerImages(avatarId);
-                }
-                _startExplorerTimer(avatarId);
-
-                // Starte Listener für Live-Updates
-                _startAvatarListener(avatarId);
-
-                if (mounted) setState(() {});
-              },
-              itemBuilder: (context, index) {
-                return _buildFullscreenAvatarPage(_cachedAvatars[index]);
-              },
-            );
-          }
-          return const Scaffold(
-            backgroundColor: Colors.black,
-            body: Center(child: CircularProgressIndicator()),
-          );
-        }
-
-        var avatars = snapshot.data!.docs
-            .map(
-              (doc) => AvatarData.fromMap(doc.data() as Map<String, dynamic>),
-            )
-            .toList();
-
-        // Öffentlicher Einstieg mit initialAvatarId → nur diesen Avatar anzeigen
-        if (widget.publicEntry && widget.initialAvatarId != null) {
-          avatars = avatars
-              .where((a) => a.id == widget.initialAvatarId)
-              .toList();
-        }
-
-        // Cache nur beim ersten Mal oder wenn sich die Anzahl ändert
-        if (!_isInitialized || _cachedAvatars.length != avatars.length) {
-          _cachedAvatars = avatars;
-          _isInitialized = true;
-
-          // Erste Avatar ID setzen wenn noch nicht gesetzt
-          if (_currentAvatarId == null && avatars.isNotEmpty) {
-            _currentAvatarId = avatars[0].id;
-          }
-        }
-
-        if (avatars.isEmpty) {
+          _clearProfiles();
           return Scaffold(
             backgroundColor: Colors.black,
             body: Center(
               child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Image.asset(
-                    'assets/logo/logo_hauau.png',
-                    width: 240,
-                    height: 240,
-                    fit: BoxFit.contain,
-                  ),
-                  const SizedBox(height: 32),
-                  Text(
-                    'Dein Avatar in 2 Minuten',
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.9),
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold,
-                    ),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 16),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 48),
-                    child: Text(
-                      'Upload Dein Foto und Deine Stimmprobe und los geht\'s',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.6),
-                        fontSize: 16,
-                        height: 1.5,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                  const SizedBox(height: 24),
-                  Text(
-                    'Noch keine öffentlichen Avatare',
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.4),
-                      fontSize: 14,
-                      fontStyle: FontStyle.italic,
-                    ),
-                    textAlign: TextAlign.center,
+                  Text('Fehler: ${snapshot.error}'),
+                  IconButton(
+                    onPressed: _publicProfiles.retry,
+                    icon: const Icon(Icons.refresh),
+                    tooltip: MaterialLocalizations.of(
+                      context,
+                    ).refreshIndicatorSemanticLabel,
                   ),
                 ],
               ),
             ),
           );
+        }
+
+        if (!snapshot.hasData) {
+          _clearProfiles();
+          if (!widget.publicEntry) return const HomeDirectoryIntro();
+          return const Scaffold(
+            backgroundColor: Colors.black,
+            body: Center(child: CircularProgressIndicator()),
+          );
+        }
+        final avatars = snapshot.data!;
+        if (!identical(avatars, _cachedAvatars)) {
+          final previousId = _currentAvatarId ?? _restoreAvatarId;
+          final restoring = _restoreAvatarId != null;
+          _cachedAvatars = avatars;
+          _restoreAvatarId = null;
+          final ids = avatars.map((a) => a.id).toSet();
+          _explorerImages.removeWhere((id, _) => !ids.contains(id));
+          _currentImage.removeWhere((id, _) => !ids.contains(id));
+          _currentIndex.removeWhere((id, _) => !ids.contains(id));
+          _cachedAvatarIds.removeWhere((id) => !ids.contains(id));
+          if (!ids.contains(previousId)) _socialOverlayUrl = null;
+          for (final avatar in avatars) {
+            _syncExplorerImages(avatar);
+          }
+          if (avatars.isEmpty) {
+            _clearProfiles();
+            _restoreAvatarId = null;
+            _currentPageIndex = 0;
+          } else {
+            final found = avatars.indexWhere((a) => a.id == previousId);
+            final target = found < 0
+                ? _currentPageIndex.clamp(0, avatars.length - 1)
+                : found;
+            final reposition = restoring || target != _currentPageIndex;
+            _currentPageIndex = target;
+            _currentAvatarId = avatars[target].id;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted ||
+                  !identical(_cachedAvatars, avatars) ||
+                  target != _currentPageIndex ||
+                  !_pageController.hasClients) {
+                return;
+              }
+              if (reposition && _pageController.page?.round() != target) {
+                _pageController.jumpToPage(target);
+              }
+              if (!widget.publicEntry && target >= avatars.length - 3) {
+                _publicProfiles.loadMore();
+              }
+            });
+          }
+        }
+        if (_currentAvatarId case final id?) {
+          if (visible &&
+              _explorerTimer?.isActive != true &&
+              (_explorerImages[id]?.length ?? 0) > 1) {
+            _startExplorerTimer(id);
+          }
+        }
+
+        if (avatars.isEmpty) {
+          return const HomeDirectoryIntro(confirmedEmpty: true);
         }
 
         return PageView.builder(
@@ -745,18 +832,19 @@ class ExploreScreenState extends State<ExploreScreen> {
               ? const NeverScrollableScrollPhysics()
               : const BouncingScrollPhysics(),
           onPageChanged: (index) async {
+            if (index >= _cachedAvatars.length) return;
             _currentPageIndex = index; // Position speichern
             final avatarId = _cachedAvatars[index].id;
             _currentAvatarId = avatarId;
+            if (!widget.publicEntry && index >= _cachedAvatars.length - 3) {
+              _publicProfiles.loadMore();
+            }
             widget.onCurrentAvatarChanged?.call(avatarId);
 
             // LRU Cache Management
             _manageLRUCache(avatarId);
 
             // Timeline laden & starten (nur wenn noch nicht geladen)
-            if (!_explorerImages.containsKey(avatarId)) {
-              await _loadExplorerImages(avatarId);
-            }
             _startExplorerTimer(avatarId);
 
             // Nur setState für das Herz-Icon, nicht den ganzen PageView
@@ -767,6 +855,28 @@ class ExploreScreenState extends State<ExploreScreen> {
           },
         );
       },
+    );
+    if (widget.publicEntry) return directory;
+    return Scaffold(
+      key: _homeScaffold,
+      drawer: const AppDrawer(),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          directory,
+          PositionedDirectional(
+            top: 0,
+            start: 0,
+            child: SafeArea(
+              bottom: false,
+              child: SizedBox.square(
+                dimension: kToolbarHeight,
+                child: Center(child: DrawerButton(color: Colors.white)),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -784,30 +894,19 @@ class ExploreScreenState extends State<ExploreScreen> {
     }
     final displayName = nameParts.isEmpty ? 'Avatar' : nameParts.join(' ');
 
-    // Timeline-Bild oder Fallback
-    final imageUrl = _currentImage[avatar.id] ?? avatar.avatarImageUrl;
-
-    // Bild SOFORT in den Cache laden (unsichtbar)
-    if (imageUrl != null) {
-      precacheImage(NetworkImage(imageUrl), context);
-    }
-
     return Scaffold(
       backgroundColor: Colors.black,
       extendBodyBehindAppBar: true,
-      drawer: const AppDrawer(),
+      drawer: widget.publicEntry ? const AppDrawer() : null,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         centerTitle: true,
         toolbarHeight: 56,
         titleSpacing: 0,
-        leading: Builder(
-          builder: (context) => IconButton(
-            icon: const Icon(Icons.menu, color: Colors.white),
-            onPressed: () => Scaffold.of(context).openDrawer(),
-          ),
-        ),
+        leading: widget.publicEntry
+            ? const DrawerButton(color: Colors.white)
+            : const SizedBox.shrink(),
         title: Transform.translate(
           offset: const Offset(0, 3),
           child: Text(
@@ -836,16 +935,23 @@ class ExploreScreenState extends State<ExploreScreen> {
           // Hero-Widget für nahtlosen Übergang zum Chat!
           Hero(
             tag: 'avatar-${avatar.id}',
-            child: Container(
-              decoration: BoxDecoration(
-                image: imageUrl != null
-                    ? DecorationImage(
-                        image: NetworkImage(imageUrl),
-                        fit: BoxFit.cover,
-                      )
-                    : null,
-                color: imageUrl == null ? Colors.grey.shade800 : null,
-              ),
+            child: ListenableBuilder(
+              listenable: _imageTick,
+              builder: (context, _) {
+                final imageUrl =
+                    _currentImage[avatar.id] ?? avatar.avatarImageUrl;
+                return Container(
+                  decoration: BoxDecoration(
+                    image: imageUrl != null
+                        ? DecorationImage(
+                            image: NetworkImage(imageUrl),
+                            fit: BoxFit.cover,
+                          )
+                        : null,
+                    color: imageUrl == null ? Colors.grey.shade800 : null,
+                  ),
+                );
+              },
             ),
           ),
           Stack(
@@ -859,8 +965,12 @@ class ExploreScreenState extends State<ExploreScreen> {
                   // exakt über der unteren Button-Leiste verbleiben
                   bottom: MediaQuery.of(context).padding.bottom + 16 + 48,
                   child: InAppWebView(
-                    initialSettings: InAppWebViewSettings(javaScriptEnabled: true),
-                    initialUrlRequest: URLRequest(url: WebUri(_socialOverlayUrl!)),
+                    initialSettings: InAppWebViewSettings(
+                      javaScriptEnabled: true,
+                    ),
+                    initialUrlRequest: URLRequest(
+                      url: WebUri(_socialOverlayUrl!),
+                    ),
                   ),
                 ),
               if (_socialOverlayUrl != null)
@@ -877,7 +987,11 @@ class ExploreScreenState extends State<ExploreScreen> {
                         shape: BoxShape.circle,
                         border: Border.all(color: Colors.white24),
                       ),
-                      child: const Icon(Icons.close, color: Colors.white, size: 20),
+                      child: const Icon(
+                        Icons.close,
+                        color: Colors.white,
+                        size: 20,
+                      ),
                     ),
                   ),
                 ),
@@ -959,7 +1073,9 @@ class ExploreScreenState extends State<ExploreScreen> {
                             return;
                           }
                           final homeNav = context
-                              .findAncestorStateOfType<HomeNavigationScreenState>();
+                              .findAncestorStateOfType<
+                                HomeNavigationScreenState
+                              >();
                           if (homeNav != null) {
                             homeNav.openChat(avatar.id);
                           } else {
@@ -1027,20 +1143,20 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   Widget _buildSocialDropupButton(String avatarId, {double height = 48}) {
-    final GlobalKey openerKey = GlobalKey();
-    return FutureBuilder<List<Map<String, String>>>(
-      future: _fetchConnectedSocials(avatarId),
-      builder: (context, snap) {
-        final hasItems = (snap.data?.isNotEmpty ?? false);
-        if (!hasItems) {
-          return const SizedBox.shrink(); // Dropup ausblenden, wenn nichts aktiv
-        }
+    return _SocialMenuSource(
+      key: ValueKey((
+        avatarId,
+        _accountVersion,
+        FirebaseFirestore.instance.app.name,
+      )),
+      watch: () => _watchConnectedSocials(avatarId),
+      builder: (links, updates) {
+        if (links.isEmpty) return const SizedBox.shrink();
         return SizedBox(
           width: 56,
           height: height,
           child: ElevatedButton(
-            key: openerKey,
-            onPressed: () => _openSocialMenu(openerKey, avatarId),
+            onPressed: () => _openSocialMenu(avatarId, updates),
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.black.withValues(alpha: 0.7),
               foregroundColor: Colors.white,
@@ -1049,95 +1165,122 @@ class ExploreScreenState extends State<ExploreScreen> {
               ),
               padding: EdgeInsets.zero,
             ),
-            child: const FaIcon(FontAwesomeIcons.globe, size: 20, color: Colors.white),
+            child: const FaIcon(
+              FontAwesomeIcons.globe,
+              size: 20,
+              color: Colors.white,
+            ),
           ),
         );
       },
     );
   }
 
-  void _openSocialMenu(GlobalKey openerKey, String avatarId) async {
-    // Lade verbundene Social Accounts (connected==true)
-    final links = await _fetchConnectedSocials(avatarId);
-    // Nur verbundene Provider anzeigen (FB/IG aktuell ausgeblendet, TikTok nur wenn connected)
-
+  void _openSocialMenu(
+    String avatarId,
+    Stream<List<Map<String, String>>> updates,
+  ) async {
     await showDialog(
       context: context,
       barrierDismissible: true,
       barrierColor: Colors.transparent,
-      builder: (_) {
-        return Stack(
-          children: [
-            // Schließen bei Tap außerhalb
-            Positioned.fill(
-              child: GestureDetector(onTap: () => Navigator.of(context).pop()),
-            ),
-            // Dropup Panel
-            Positioned(
-              right: 12,
-              bottom: 88,
-              child: Material(
-                color: Colors.transparent,
-                child: Container(
-                  width: 200,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [Color(0xFFE91E63), Color(0xFF8AB4F8), Color(0xFF00E5FF)],
-                      stops: [0.0, 0.5, 1.0],
+      builder: (_) => StreamBuilder<List<Map<String, String>>>(
+        stream: updates,
+        builder: (context, snapshot) {
+          final links = snapshot.connectionState == ConnectionState.done
+              ? const <Map<String, String>>[]
+              : snapshot.data ?? const [];
+          return Stack(
+            children: [
+              // Schließen bei Tap außerhalb
+              Positioned.fill(
+                child: GestureDetector(
+                  onTap: () => Navigator.of(context).pop(),
+                ),
+              ),
+              // Dropup Panel
+              Positioned(
+                right: 12,
+                bottom: 88,
+                child: Material(
+                  color: Colors.transparent,
+                  child: Container(
+                    width: 200,
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [
+                          Color(0xFFE91E63),
+                          Color(0xFF8AB4F8),
+                          Color(0xFF00E5FF),
+                        ],
+                        stops: [0.0, 0.5, 1.0],
+                      ),
+                      borderRadius: BorderRadius.circular(12),
+                      boxShadow: const [
+                        BoxShadow(color: Colors.black54, blurRadius: 12),
+                      ],
                     ),
-                    borderRadius: BorderRadius.circular(12),
-                    boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: links.map((e) {
-                      final provider = e['provider']!;
-                      return InkWell(
-                        borderRadius: BorderRadius.circular(12),
-                        onTap: () {
-                          Navigator.of(context).pop();
-                          final p = provider.toLowerCase();
-                          if (p == 'tiktok') {
-                            _openTikTokOverview(avatarId);
-                          } else if (p == 'instagram') {
-                            _openInstagramProfile(avatarId);
-                          } else if (p == 'linkedin') {
-                            _openLinkedInOverview(avatarId);
-                          } else if (p == 'x' || p == 'twitter') {
-                            _openXOverview(avatarId);
-                          } else {
-                            final embedUrl = _buildSocialEmbedUrl(provider, avatarId);
-                            _openAvatarIframe(embedUrl);
-                          }
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              _whiteIcon(provider, size: 18),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  provider,
-                                  textAlign: TextAlign.left,
-                                  style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: links.map((e) {
+                        final provider = e['provider']!;
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () {
+                            Navigator.of(context).pop();
+                            final p = provider.toLowerCase();
+                            if (p == 'tiktok') {
+                              _openTikTokOverview(avatarId);
+                            } else if (p == 'instagram') {
+                              _openInstagramProfile(avatarId);
+                            } else if (p == 'linkedin') {
+                              _openLinkedInOverview(avatarId);
+                            } else if (p == 'x' || p == 'twitter') {
+                              _openXOverview(avatarId);
+                            } else {
+                              final embedUrl = _buildSocialEmbedUrl(
+                                provider,
+                                avatarId,
+                              );
+                              _openAvatarIframe(embedUrl);
+                            }
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                _whiteIcon(provider, size: 18),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    provider,
+                                    textAlign: TextAlign.left,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                      );
-                    }).toList(),
+                        );
+                      }).toList(),
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
-        );
-      },
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -1178,60 +1321,62 @@ class ExploreScreenState extends State<ExploreScreen> {
     return 'about:blank';
   }
 
-  Future<List<Map<String, String>>> _fetchConnectedSocials(String avatarId) async {
-    try {
-      final qs = await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('social_accounts')
-          .get();
-      final items = <Map<String, String>>[];
-      for (final d in qs.docs) {
-        final m = d.data();
-        final id = d.id.toLowerCase();
-        
-        // 1. Prüfe ON/OFF Switch (connected-Feld)
-        final isOn = (m['connected'] as bool?) ?? false;
-        if (!isOn) continue; // OFF -> nicht anzeigen
-        
-        // 2. Prüfe, ob der jeweilige Provider Daten hat:
-        //    - TikTok: manualUrls vorhanden
-        //    - Instagram: profileUrl gesetzt
-        bool hasData = false;
-        if (id == 'tiktok') {
-          final manual = ((m['manualUrls'] as List?) ?? const [])
-              .map((e) => e.toString().trim())
-              .where((e) => e.isNotEmpty)
-              .toList();
-          hasData = manual.isNotEmpty;
-        } else if (id == 'instagram') {
-          final profileUrl = (m['profileUrl'] as String?)?.trim() ?? '';
-          hasData = profileUrl.isNotEmpty;
-        } else {
-          final manual = ((m['manualUrls'] as List?) ?? const [])
-              .map((e) => e.toString().trim())
-              .where((e) => e.isNotEmpty)
-              .toList();
-          hasData = manual.isNotEmpty;
-        }
-        if (!hasData) continue;
-        
-        // Provider-Name ermitteln
-        String providerName = (m['providerName'] as String?) ?? '';
-        if (providerName.isEmpty) {
-          if (id == 'tiktok') {
-            providerName = 'TikTok';
-          } else if (id == 'instagram') providerName = 'Instagram';
-          else if (id == 'facebook') providerName = 'Facebook';
-          else providerName = id;
-        }
-        
-        items.add({'provider': providerName, 'url': ''});
-      }
-      return items;
-    } catch (_) {
-      return [];
-    }
+  Stream<List<Map<String, String>>> _watchConnectedSocials(String avatarId) {
+    return FirebaseFirestore.instance
+        .collection('avatars')
+        .doc(avatarId)
+        .collection('social_accounts')
+        .snapshots(includeMetadataChanges: true)
+        .map((qs) {
+          final items = <Map<String, String>>[];
+          if (qs.metadata.isFromCache) return items;
+          for (final d in qs.docs) {
+            final m = d.data();
+            final id = d.id.toLowerCase();
+
+            // 1. Prüfe ON/OFF Switch (connected-Feld)
+            final isOn = (m['connected'] as bool?) ?? false;
+            if (!isOn) continue; // OFF -> nicht anzeigen
+
+            // 2. Prüfe, ob der jeweilige Provider Daten hat:
+            //    - TikTok: manualUrls vorhanden
+            //    - Instagram: profileUrl gesetzt
+            bool hasData = false;
+            if (id == 'tiktok') {
+              final manual = ((m['manualUrls'] as List?) ?? const [])
+                  .map((e) => e.toString().trim())
+                  .where((e) => e.isNotEmpty)
+                  .toList();
+              hasData = manual.isNotEmpty;
+            } else if (id == 'instagram') {
+              final profileUrl = (m['profileUrl'] as String?)?.trim() ?? '';
+              hasData = profileUrl.isNotEmpty;
+            } else {
+              final manual = ((m['manualUrls'] as List?) ?? const [])
+                  .map((e) => e.toString().trim())
+                  .where((e) => e.isNotEmpty)
+                  .toList();
+              hasData = manual.isNotEmpty;
+            }
+            if (!hasData) continue;
+
+            // Provider-Name ermitteln
+            String providerName = (m['providerName'] as String?) ?? '';
+            if (providerName.isEmpty) {
+              if (id == 'tiktok') {
+                providerName = 'TikTok';
+              } else if (id == 'instagram')
+                providerName = 'Instagram';
+              else if (id == 'facebook')
+                providerName = 'Facebook';
+              else
+                providerName = id;
+            }
+
+            items.add({'provider': providerName, 'url': ''});
+          }
+          return items;
+        });
   }
 
   String _detectProvider(String url) {
@@ -1247,15 +1392,31 @@ class ExploreScreenState extends State<ExploreScreen> {
   Widget _brandIcon(String provider, {double size = 20}) {
     switch (provider.toLowerCase()) {
       case 'instagram':
-        return FaIcon(FontAwesomeIcons.instagram, color: const Color(0xFFE4405F), size: size);
+        return FaIcon(
+          FontAwesomeIcons.instagram,
+          color: const Color(0xFFE4405F),
+          size: size,
+        );
       case 'facebook':
-        return FaIcon(FontAwesomeIcons.facebook, color: const Color(0xFF1877F2), size: size);
+        return FaIcon(
+          FontAwesomeIcons.facebook,
+          color: const Color(0xFF1877F2),
+          size: size,
+        );
       case 'x':
-        return FaIcon(FontAwesomeIcons.xTwitter, color: Colors.white, size: size);
+        return FaIcon(
+          FontAwesomeIcons.xTwitter,
+          color: Colors.white,
+          size: size,
+        );
       case 'tiktok':
         return FaIcon(FontAwesomeIcons.tiktok, color: Colors.white, size: size);
       case 'linkedin':
-        return FaIcon(FontAwesomeIcons.linkedin, color: const Color(0xFF0A66C2), size: size);
+        return FaIcon(
+          FontAwesomeIcons.linkedin,
+          color: const Color(0xFF0A66C2),
+          size: size,
+        );
       default:
         return FaIcon(FontAwesomeIcons.globe, color: Colors.white, size: size);
     }
@@ -1264,16 +1425,32 @@ class ExploreScreenState extends State<ExploreScreen> {
   Widget _whiteIcon(String provider, {double size = 20}) {
     switch (provider.toLowerCase()) {
       case 'instagram':
-        return FaIcon(FontAwesomeIcons.instagram, color: Colors.white, size: size);
+        return FaIcon(
+          FontAwesomeIcons.instagram,
+          color: Colors.white,
+          size: size,
+        );
       case 'facebook':
-        return FaIcon(FontAwesomeIcons.facebook, color: Colors.white, size: size);
+        return FaIcon(
+          FontAwesomeIcons.facebook,
+          color: Colors.white,
+          size: size,
+        );
       case 'tiktok':
         return FaIcon(FontAwesomeIcons.tiktok, color: Colors.white, size: size);
       case 'linkedin':
-        return FaIcon(FontAwesomeIcons.linkedin, color: Colors.white, size: size);
+        return FaIcon(
+          FontAwesomeIcons.linkedin,
+          color: Colors.white,
+          size: size,
+        );
       case 'x':
       case 'twitter':
-        return FaIcon(FontAwesomeIcons.xTwitter, color: Colors.white, size: size);
+        return FaIcon(
+          FontAwesomeIcons.xTwitter,
+          color: Colors.white,
+          size: size,
+        );
       default:
         return FaIcon(FontAwesomeIcons.globe, color: Colors.white, size: size);
     }
@@ -1287,8 +1464,11 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   Future<void> _openInstagramProfile(String avatarId) async {
     final doc = await FirebaseFirestore.instance
-        .collection('avatars').doc(avatarId)
-        .collection('social_accounts').doc('instagram').get();
+        .collection('avatars')
+        .doc(avatarId)
+        .collection('social_accounts')
+        .doc('instagram')
+        .get();
     final url0 = (doc.data()?['profileUrl'] as String?)?.trim() ?? '';
     if (url0.isEmpty) return;
     final url = url0.endsWith('/') ? url0 : '$url0/';
@@ -1306,7 +1486,9 @@ class ExploreScreenState extends State<ExploreScreen> {
               child: GestureDetector(
                 onTap: () async {
                   try {
-                    await controller?.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank')));
+                    await controller?.loadUrl(
+                      urlRequest: URLRequest(url: WebUri('about:blank')),
+                    );
                   } catch (_) {}
                   if (context.mounted) Navigator.pop(context);
                 },
@@ -1346,8 +1528,11 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   Future<void> _openTikTokOverview(String avatarId) async {
     final doc = await FirebaseFirestore.instance
-        .collection('avatars').doc(avatarId)
-        .collection('social_accounts').doc('tiktok').get();
+        .collection('avatars')
+        .doc(avatarId)
+        .collection('social_accounts')
+        .doc('tiktok')
+        .get();
     final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
         .map((e) => e.toString().trim())
         .where((e) => e.isNotEmpty)
@@ -1419,7 +1604,9 @@ class ExploreScreenState extends State<ExploreScreen> {
               child: GestureDetector(
                 onTap: () async {
                   try {
-                    await controller?.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank')));
+                    await controller?.loadUrl(
+                      urlRequest: URLRequest(url: WebUri('about:blank')),
+                    );
                   } catch (_) {}
                   if (context.mounted) Navigator.pop(context);
                 },
@@ -1431,7 +1618,11 @@ class ExploreScreenState extends State<ExploreScreen> {
               right: 0,
               bottom: bottomInset,
               child: InAppWebView(
-                initialData: InAppWebViewInitialData(data: html, mimeType: 'text/html', encoding: 'utf-8'),
+                initialData: InAppWebViewInitialData(
+                  data: html,
+                  mimeType: 'text/html',
+                  encoding: 'utf-8',
+                ),
                 initialSettings: InAppWebViewSettings(
                   transparentBackground: false,
                   javaScriptEnabled: true,
@@ -1447,7 +1638,9 @@ class ExploreScreenState extends State<ExploreScreen> {
                     callback: (args) {
                       () async {
                         try {
-                          await controller?.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank')));
+                          await controller?.loadUrl(
+                            urlRequest: URLRequest(url: WebUri('about:blank')),
+                          );
                         } catch (_) {}
                         if (context.mounted) Navigator.pop(context);
                       }();
@@ -1465,8 +1658,11 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   Future<void> _openLinkedInOverview(String avatarId) async {
     final doc = await FirebaseFirestore.instance
-        .collection('avatars').doc(avatarId)
-        .collection('social_accounts').doc('linkedin').get();
+        .collection('avatars')
+        .doc(avatarId)
+        .collection('social_accounts')
+        .doc('linkedin')
+        .get();
     final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
         .map((e) => e.toString().trim())
         .where((e) => e.isNotEmpty)
@@ -1481,20 +1677,31 @@ class ExploreScreenState extends State<ExploreScreen> {
       builder: (_) {
         return Stack(
           children: [
-            Positioned.fill(child: GestureDetector(onTap: () => Navigator.pop(context))),
+            Positioned.fill(
+              child: GestureDetector(onTap: () => Navigator.pop(context)),
+            ),
             Positioned(
-              top: topInset, left: 0, right: 0, bottom: bottomInset,
+              top: topInset,
+              left: 0,
+              right: 0,
+              bottom: bottomInset,
               child: Container(
                 color: const Color(0xFF121212),
                 child: GridView.builder(
                   padding: const EdgeInsets.all(12),
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3, mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 9/16,
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                    childAspectRatio: 9 / 16,
                   ),
                   itemCount: urls.length,
                   itemBuilder: (_, i) {
                     final u = urls[i];
-                    return _LinkedInTileForOverview(url: u, onTap: () => _openSingleLinkedInOverlay(u));
+                    return _LinkedInTileForOverview(
+                      url: u,
+                      onTap: () => _openSingleLinkedInOverlay(u),
+                    );
                   },
                 ),
               ),
@@ -1505,8 +1712,13 @@ class ExploreScreenState extends State<ExploreScreen> {
               child: GestureDetector(
                 onTap: () => Navigator.pop(context),
                 child: Container(
-                  width: 36, height: 36,
-                  decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.7), shape: BoxShape.circle, border: Border.all(color: Colors.white24)),
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.7),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white24),
+                  ),
                   child: const Icon(Icons.close, color: Colors.white, size: 20),
                 ),
               ),
@@ -1519,8 +1731,11 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   Future<void> _openXOverview(String avatarId) async {
     final doc = await FirebaseFirestore.instance
-        .collection('avatars').doc(avatarId)
-        .collection('social_accounts').doc('x').get();
+        .collection('avatars')
+        .doc(avatarId)
+        .collection('social_accounts')
+        .doc('x')
+        .get();
     final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
         .map((e) => e.toString().trim())
         .where((e) => e.isNotEmpty)
@@ -1535,20 +1750,31 @@ class ExploreScreenState extends State<ExploreScreen> {
       builder: (_) {
         return Stack(
           children: [
-            Positioned.fill(child: GestureDetector(onTap: () => Navigator.pop(context))),
+            Positioned.fill(
+              child: GestureDetector(onTap: () => Navigator.pop(context)),
+            ),
             Positioned(
-              top: topInset, left: 0, right: 0, bottom: bottomInset,
+              top: topInset,
+              left: 0,
+              right: 0,
+              bottom: bottomInset,
               child: Container(
                 color: const Color(0xFF121212),
                 child: GridView.builder(
                   padding: const EdgeInsets.all(12),
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3, mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 9/16,
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                    childAspectRatio: 9 / 16,
                   ),
                   itemCount: urls.length,
                   itemBuilder: (_, i) {
                     final u = urls[i];
-                    return _XTileForOverview(url: u, onTap: () => _openSingleXOverlay(u));
+                    return _XTileForOverview(
+                      url: u,
+                      onTap: () => _openSingleXOverlay(u),
+                    );
                   },
                 ),
               ),
@@ -1559,8 +1785,13 @@ class ExploreScreenState extends State<ExploreScreen> {
               child: GestureDetector(
                 onTap: () => Navigator.pop(context),
                 child: Container(
-                  width: 36, height: 36,
-                  decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.7), shape: BoxShape.circle, border: Border.all(color: Colors.white24)),
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.7),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white24),
+                  ),
                   child: const Icon(Icons.close, color: Colors.white, size: 20),
                 ),
               ),
@@ -1598,18 +1829,30 @@ class ExploreScreenState extends State<ExploreScreen> {
             Positioned.fill(
               child: GestureDetector(
                 onTap: () async {
-                  try { await controller?.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank'))); } catch (_) {}
+                  try {
+                    await controller?.loadUrl(
+                      urlRequest: URLRequest(url: WebUri('about:blank')),
+                    );
+                  } catch (_) {}
                   if (context.mounted) Navigator.pop(context);
                 },
               ),
             ),
             Positioned(
-              top: topInset, left: 0, right: 0, bottom: bottomInset,
+              top: topInset,
+              left: 0,
+              right: 0,
+              bottom: bottomInset,
               child: InAppWebView(
                 initialUrlRequest: URLRequest(url: WebUri(u)),
                 initialSettings: InAppWebViewSettings(
-                  transparentBackground: false, javaScriptEnabled: true, allowsInlineMediaPlayback: true, mediaPlaybackRequiresUserGesture: true,
-                  disableContextMenu: true, supportZoom: false, verticalScrollBarEnabled: true,
+                  transparentBackground: false,
+                  javaScriptEnabled: true,
+                  allowsInlineMediaPlayback: true,
+                  mediaPlaybackRequiresUserGesture: true,
+                  disableContextMenu: true,
+                  supportZoom: false,
+                  verticalScrollBarEnabled: true,
                 ),
                 onWebViewCreated: (c) => controller = c,
               ),
@@ -1619,7 +1862,11 @@ class ExploreScreenState extends State<ExploreScreen> {
               right: 12,
               child: GestureDetector(
                 onTap: () async {
-                  try { await controller?.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank'))); } catch (_) {}
+                  try {
+                    await controller?.loadUrl(
+                      urlRequest: URLRequest(url: WebUri('about:blank')),
+                    );
+                  } catch (_) {}
                   if (context.mounted) Navigator.pop(context);
                 },
                 child: Container(
@@ -1655,18 +1902,34 @@ class ExploreScreenState extends State<ExploreScreen> {
             Positioned.fill(
               child: GestureDetector(
                 onTap: () async {
-                  try { await controller?.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank'))); } catch (_) {}
+                  try {
+                    await controller?.loadUrl(
+                      urlRequest: URLRequest(url: WebUri('about:blank')),
+                    );
+                  } catch (_) {}
                   if (context.mounted) Navigator.pop(context);
                 },
               ),
             ),
             Positioned(
-              top: topInset, left: 0, right: 0, bottom: bottomInset,
+              top: topInset,
+              left: 0,
+              right: 0,
+              bottom: bottomInset,
               child: InAppWebView(
-                initialData: InAppWebViewInitialData(data: html, mimeType: 'text/html', encoding: 'utf-8'),
+                initialData: InAppWebViewInitialData(
+                  data: html,
+                  mimeType: 'text/html',
+                  encoding: 'utf-8',
+                ),
                 initialSettings: InAppWebViewSettings(
-                  transparentBackground: false, javaScriptEnabled: true, allowsInlineMediaPlayback: true, mediaPlaybackRequiresUserGesture: true,
-                  disableContextMenu: true, supportZoom: false, verticalScrollBarEnabled: true,
+                  transparentBackground: false,
+                  javaScriptEnabled: true,
+                  allowsInlineMediaPlayback: true,
+                  mediaPlaybackRequiresUserGesture: true,
+                  disableContextMenu: true,
+                  supportZoom: false,
+                  verticalScrollBarEnabled: true,
                 ),
                 onWebViewCreated: (c) => controller = c,
               ),
@@ -1676,7 +1939,11 @@ class ExploreScreenState extends State<ExploreScreen> {
               right: 12,
               child: GestureDetector(
                 onTap: () async {
-                  try { await controller?.loadUrl(urlRequest: URLRequest(url: WebUri('about:blank'))); } catch (_) {}
+                  try {
+                    await controller?.loadUrl(
+                      urlRequest: URLRequest(url: WebUri('about:blank')),
+                    );
+                  } catch (_) {}
                   if (context.mounted) Navigator.pop(context);
                 },
                 child: Container(
@@ -1699,7 +1966,8 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   String _buildTwitterOverlayHtml(String url) {
     final u = url.trim();
-    final block = '<blockquote class="twitter-tweet"><a href="$u"></a></blockquote>';
+    final block =
+        '<blockquote class="twitter-tweet"><a href="$u"></a></blockquote>';
     return '''
 <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <style>
@@ -1717,7 +1985,8 @@ blockquote.twitter-tweet{margin:0 !important;}
   // Klein-Embed für Kacheln (ohne Außenabstände, transparenter Hintergrund)
   String _buildTwitterEmbedDoc(String url) {
     final u = url.trim();
-    final block = '<blockquote class="twitter-tweet"><a href="$u"></a></blockquote>';
+    final block =
+        '<blockquote class="twitter-tweet"><a href="$u"></a></blockquote>';
     return '''
 <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <style>
@@ -1763,8 +2032,18 @@ body>div{margin:0 !important;padding:0 !important;}
       child: Stack(
         children: [
           InAppWebView(
-            initialData: InAppWebViewInitialData(data: html, mimeType: 'text/html', encoding: 'utf-8'),
-            initialSettings: InAppWebViewSettings(transparentBackground: true, mediaPlaybackRequiresUserGesture: true, disableContextMenu: true, supportZoom: false, allowsInlineMediaPlayback: true),
+            initialData: InAppWebViewInitialData(
+              data: html,
+              mimeType: 'text/html',
+              encoding: 'utf-8',
+            ),
+            initialSettings: InAppWebViewSettings(
+              transparentBackground: true,
+              mediaPlaybackRequiresUserGesture: true,
+              disableContextMenu: true,
+              supportZoom: false,
+              allowsInlineMediaPlayback: true,
+            ),
           ),
           Positioned.fill(
             child: GestureDetector(
@@ -1778,7 +2057,10 @@ body>div{margin:0 !important;padding:0 !important;}
     );
   }
 
-  Widget _LinkedInTileForOverview({required String url, required VoidCallback onTap}) {
+  Widget _LinkedInTileForOverview({
+    required String url,
+    required VoidCallback onTap,
+  }) {
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: FutureBuilder<String?>(
@@ -1794,16 +2076,26 @@ body>div{margin:0 !important;padding:0 !important;}
                       thumb.replaceAll('&amp;', '&'),
                       fit: BoxFit.cover,
                       headers: const {
-                        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-                        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                        'User-Agent':
+                            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                        'Accept':
+                            'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
                         'Referer': 'https://www.linkedin.com/',
                       },
                       errorBuilder: (_, __, ___) => const Center(
-                        child: FaIcon(FontAwesomeIcons.linkedin, color: Color(0xFF0A66C2), size: 32),
+                        child: FaIcon(
+                          FontAwesomeIcons.linkedin,
+                          color: Color(0xFF0A66C2),
+                          size: 32,
+                        ),
                       ),
                     )
                   : const Center(
-                      child: FaIcon(FontAwesomeIcons.linkedin, color: Color(0xFF0A66C2), size: 32),
+                      child: FaIcon(
+                        FontAwesomeIcons.linkedin,
+                        color: Color(0xFF0A66C2),
+                        size: 32,
+                      ),
                     ),
             ),
           );
@@ -1816,9 +2108,14 @@ body>div{margin:0 !important;padding:0 !important;}
     try {
       // URL normalisieren: /embed/ entfernen und Query-Parameter entfernen
       final effectiveRaw = _extractLinkedInUrl(url) ?? url;
-      final effective = effectiveRaw.replaceFirst('/embed/', '/').split('?').first;
+      final effective = effectiveRaw
+          .replaceFirst('/embed/', '/')
+          .split('?')
+          .first;
       final cf = await http.get(
-        Uri.parse('${EnvService.cloudFunctionsBaseUrl()}/linkedinThumb?url=${Uri.encodeComponent(effective)}'),
+        Uri.parse(
+          '${EnvService.cloudFunctionsBaseUrl()}/linkedinThumb?url=${Uri.encodeComponent(effective)}',
+        ),
         headers: const {'Accept': 'application/json'},
       );
       if (cf.statusCode == 200) {
@@ -1831,30 +2128,45 @@ body>div{margin:0 !important;padding:0 !important;}
 
   String? _extractLinkedInUrl(String input) {
     // 1) src="https://www.linkedin.com/embed/feed/update/urn:li:..."
-    final reSrc = RegExp(r'''src=["'](https?://[^"']*linkedin\.com/[^"']+)["']''', caseSensitive: false);
+    final reSrc = RegExp(
+      r'''src=["'](https?://[^"']*linkedin\.com/[^"']+)["']''',
+      caseSensitive: false,
+    );
     final m1 = reSrc.firstMatch(input);
     if (m1 != null) return m1.group(1);
     // 2) href="https://www.linkedin.com/..."
-    final reHref = RegExp(r'''href=["'](https?://[^"']*linkedin\.com/[^"']+)["']''', caseSensitive: false);
+    final reHref = RegExp(
+      r'''href=["'](https?://[^"']*linkedin\.com/[^"']+)["']''',
+      caseSensitive: false,
+    );
     final m2 = reHref.firstMatch(input);
     if (m2 != null) return m2.group(1);
     // 3) Plain URL im Text
-    final rePlain = RegExp(r'''(https?://(?:www\.)?linkedin\.com/[^"'\s<>]+)''', caseSensitive: false);
+    final rePlain = RegExp(
+      r'''(https?://(?:www\.)?linkedin\.com/[^"'\s<>]+)''',
+      caseSensitive: false,
+    );
     final m3 = rePlain.firstMatch(input);
     if (m3 != null) return m3.group(1);
     return null;
   }
+
   Future<String> _buildTikTokOverlayHtml(String postUrl) async {
     String body = '';
     try {
-      final resp = await http.get(Uri.parse('https://www.tiktok.com/oembed?url=${Uri.encodeComponent(postUrl)}'));
+      final resp = await http.get(
+        Uri.parse(
+          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(postUrl)}',
+        ),
+      );
       if (resp.statusCode == 200) {
         final m = jsonDecode(resp.body) as Map<String, dynamic>;
         body = (m['html'] as String?) ?? '';
       }
     } catch (_) {}
     if (body.isEmpty) {
-      body = '<blockquote class="tiktok-embed" cite="$postUrl" style="max-width:100%;min-width:100%;"></blockquote>';
+      body =
+          '<blockquote class="tiktok-embed" cite="$postUrl" style="max-width:100%;min-width:100%;"></blockquote>';
     }
     return '''
 <!doctype html>
@@ -1892,14 +2204,17 @@ body>div{margin:0 !important;padding:0 !important;}
 
   Future<void> _openTikTokVerticalViewer(String avatarId) async {
     final doc = await FirebaseFirestore.instance
-        .collection('avatars').doc(avatarId)
-        .collection('social_accounts').doc('tiktok').get();
+        .collection('avatars')
+        .doc(avatarId)
+        .collection('social_accounts')
+        .doc('tiktok')
+        .get();
     final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
         .map((e) => e.toString().trim())
         .where((e) => e.isNotEmpty)
         .toList();
     if (urls.isEmpty) return;
-    
+
     await Navigator.of(context).push(
       MaterialPageRoute(
         fullscreenDialog: true,
@@ -1911,7 +2226,11 @@ body>div{margin:0 !important;padding:0 !important;}
   Future<InAppWebViewInitialData> _buildTikTokOEmbed(String postUrl) async {
     String body = '';
     try {
-      final resp = await http.get(Uri.parse('https://www.tiktok.com/oembed?url=${Uri.encodeComponent(postUrl)}'));
+      final resp = await http.get(
+        Uri.parse(
+          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(postUrl)}',
+        ),
+      );
       if (resp.statusCode == 200) {
         final m = jsonDecode(resp.body) as Map<String, dynamic>;
         final html = (m['html'] as String?) ?? '';
@@ -1919,11 +2238,14 @@ body>div{margin:0 !important;padding:0 !important;}
       }
     } catch (_) {}
     if (body.isEmpty) {
-      body = '<blockquote class="tiktok-embed" cite="$postUrl" style="max-width:100%;min-width:100%;"></blockquote><script async src="https://www.tiktok.com/embed.js"></script>';
+      body =
+          '<blockquote class="tiktok-embed" cite="$postUrl" style="max-width:100%;min-width:100%;"></blockquote><script async src="https://www.tiktok.com/embed.js"></script>';
     } else if (!body.contains('embed.js')) {
-      body = '$body<script async src="https://www.tiktok.com/embed.js"></script>';
+      body =
+          '$body<script async src="https://www.tiktok.com/embed.js"></script>';
     }
-    final doc = '''
+    final doc =
+        '''
 <!doctype html>
 <html>
   <head>
@@ -1935,9 +2257,12 @@ body>div{margin:0 !important;padding:0 !important;}
   </body>
 </html>
 ''';
-    return InAppWebViewInitialData(data: doc, mimeType: 'text/html', encoding: 'utf-8');
+    return InAppWebViewInitialData(
+      data: doc,
+      mimeType: 'text/html',
+      encoding: 'utf-8',
+    );
   }
-
 }
 
 /// TikTok Overview Page: Scrollbare Übersicht aller Einträge (Thumbnails)
@@ -1966,7 +2291,9 @@ class _TikTokOverviewPageState extends State<_TikTokOverviewPage> {
     if (_thumbByUrl.containsKey(url)) return;
     try {
       final o = await http.get(
-        Uri.parse('https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}'),
+        Uri.parse(
+          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}',
+        ),
         headers: {'User-Agent': _ua, 'Accept': 'application/json'},
       );
       if (o.statusCode == 200) {
@@ -2011,14 +2338,21 @@ class _TikTokOverviewPageState extends State<_TikTokOverviewPage> {
                     child: Container(
                       color: Colors.white10,
                       child: thumb == null
-                          ? const Center(child: FaIcon(FontAwesomeIcons.tiktok, color: Colors.white54, size: 28))
+                          ? const Center(
+                              child: FaIcon(
+                                FontAwesomeIcons.tiktok,
+                                color: Colors.white54,
+                                size: 28,
+                              ),
+                            )
                           : Image.network(
                               thumb,
                               fit: BoxFit.cover,
                               headers: const {
                                 'User-Agent': _ua,
                                 'Referer': 'https://www.tiktok.com/',
-                                'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                                'Accept':
+                                    'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
                               },
                             ),
                     ),
@@ -2076,7 +2410,9 @@ class _TikTokOverviewOverlayState extends State<_TikTokOverviewOverlay> {
     if (_thumbByUrl.containsKey(url)) return;
     try {
       final o = await http.get(
-        Uri.parse('https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}'),
+        Uri.parse(
+          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}',
+        ),
         headers: {'User-Agent': _ua, 'Accept': 'application/json'},
       );
       if (o.statusCode == 200) {
@@ -2115,14 +2451,21 @@ class _TikTokOverviewOverlayState extends State<_TikTokOverviewOverlay> {
             child: Container(
               color: Colors.white10,
               child: thumb == null
-                  ? const Center(child: FaIcon(FontAwesomeIcons.tiktok, color: Colors.white54, size: 28))
+                  ? const Center(
+                      child: FaIcon(
+                        FontAwesomeIcons.tiktok,
+                        color: Colors.white54,
+                        size: 28,
+                      ),
+                    )
                   : Image.network(
                       thumb,
                       fit: BoxFit.cover,
                       headers: const {
                         'User-Agent': _ua,
                         'Referer': 'https://www.tiktok.com/',
-                        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+                        'Accept':
+                            'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
                       },
                     ),
             ),
@@ -2137,12 +2480,11 @@ class _TikTokOverviewOverlayState extends State<_TikTokOverviewOverlay> {
 class _TikTokFullscreenViewer extends StatefulWidget {
   final List<String> urls;
   final int? initialIndex;
-  const _TikTokFullscreenViewer({
-    required this.urls,
-  }) : initialIndex = null;
+  const _TikTokFullscreenViewer({required this.urls}) : initialIndex = null;
 
   @override
-  State<_TikTokFullscreenViewer> createState() => _TikTokFullscreenViewerState();
+  State<_TikTokFullscreenViewer> createState() =>
+      _TikTokFullscreenViewerState();
 }
 
 class _TikTokFullscreenViewerState extends State<_TikTokFullscreenViewer> {
@@ -2161,7 +2503,11 @@ class _TikTokFullscreenViewerState extends State<_TikTokFullscreenViewer> {
 
     String embedHtml = '';
     try {
-      final resp = await http.get(Uri.parse('https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}'));
+      final resp = await http.get(
+        Uri.parse(
+          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}',
+        ),
+      );
       if (resp.statusCode == 200) {
         final m = jsonDecode(resp.body) as Map<String, dynamic>;
         embedHtml = (m['html'] as String?) ?? '';
@@ -2169,10 +2515,12 @@ class _TikTokFullscreenViewerState extends State<_TikTokFullscreenViewer> {
     } catch (_) {}
 
     if (embedHtml.isEmpty) {
-      embedHtml = '<blockquote class="tiktok-embed" cite="$url" style="max-width:100%;min-width:100%;"></blockquote>';
+      embedHtml =
+          '<blockquote class="tiktok-embed" cite="$url" style="max-width:100%;min-width:100%;"></blockquote>';
     }
 
-    final doc = '''
+    final doc =
+        '''
 <!doctype html>
 <html>
   <head>
@@ -2194,7 +2542,11 @@ class _TikTokFullscreenViewerState extends State<_TikTokFullscreenViewer> {
   </body>
 </html>
 ''';
-    final data = InAppWebViewInitialData(data: doc, mimeType: 'text/html', encoding: 'utf-8');
+    final data = InAppWebViewInitialData(
+      data: doc,
+      mimeType: 'text/html',
+      encoding: 'utf-8',
+    );
     _embedCache[url] = data;
     return data;
   }
@@ -2255,12 +2607,76 @@ class _TikTokFullscreenViewerState extends State<_TikTokFullscreenViewer> {
   }
 }
 
-/// Search Delegate für Avatar-Suche
+class _SocialMenuSource extends StatefulWidget {
+  const _SocialMenuSource({
+    required super.key,
+    required this.watch,
+    required this.builder,
+  });
+  final Stream<List<Map<String, String>>> Function() watch;
+  final Widget Function(
+    List<Map<String, String>>,
+    Stream<List<Map<String, String>>>,
+  )
+  builder;
+
+  @override
+  State<_SocialMenuSource> createState() => _SocialMenuSourceState();
+}
+
+class _SocialMenuSourceState extends State<_SocialMenuSource> {
+  final _updates = StreamController<List<Map<String, String>>>.broadcast();
+  late final StreamSubscription<List<Map<String, String>>> _subscription;
+  List<Map<String, String>> _links = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _subscription = widget.watch().listen(
+      _update,
+      onError: (Object _) => _update(const []),
+    );
+  }
+
+  void _update(List<Map<String, String>> links) {
+    if (!mounted || _updates.isClosed) return;
+    _updates.add(links);
+    setState(() => _links = links);
+  }
+
+  @override
+  void dispose() {
+    unawaited(_subscription.cancel());
+    unawaited(_updates.close());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(
+    _links,
+    Stream.multi((listener) {
+      if (_updates.isClosed) {
+        listener.close();
+        return;
+      }
+      final subscription = _updates.stream.listen(
+        listener.addSync,
+        onDone: listener.closeSync,
+      );
+      listener.onCancel = subscription.cancel;
+      listener.addSync(_links);
+    }),
+  );
+}
+
 class AvatarSearchDelegate extends SearchDelegate<String> {
   final Set<String> favoriteIds;
   final Function(String) toggleFavorite;
 
   AvatarSearchDelegate(this.favoriteIds, this.toggleFavorite);
+
+  String? _activeTerm;
+  late PublicAvatarPages _profiles;
 
   @override
   String get searchFieldLabel => 'Avatar suchen...';
@@ -2322,7 +2738,9 @@ class AvatarSearchDelegate extends SearchDelegate<String> {
   }
 
   Widget _buildSearchResults() {
-    if (query.isEmpty) {
+    final term = query.trim().toLowerCase();
+    if (term.isEmpty) {
+      _activeTerm = null;
       return Container(
         color: Colors.black,
         child: Center(
@@ -2334,31 +2752,35 @@ class AvatarSearchDelegate extends SearchDelegate<String> {
       );
     }
 
+    if (_activeTerm != term) {
+      _activeTerm = term;
+      _profiles = PublicAvatarService.searchNames(term);
+    }
+    final pages = _profiles;
     return Container(
       color: Colors.black,
-      child: StreamBuilder<QuerySnapshot>(
-        stream: FirebaseFirestore.instance
-            .collection('avatars')
-            .where('isPublic', isEqualTo: true)
-            .snapshots(),
+      child: StreamBuilder<List<AvatarData>?>(
+        key: ValueKey(term),
+        stream: pages.results,
         builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return Center(
+              child: IconButton(
+                onPressed: pages.retry,
+                icon: const Icon(Icons.refresh),
+                tooltip: MaterialLocalizations.of(
+                  context,
+                ).refreshIndicatorSemanticLabel,
+              ),
+            );
+          }
           if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
 
-          final avatars = snapshot.data!.docs
-              .map(
-                (doc) => AvatarData.fromMap(doc.data() as Map<String, dynamic>),
-              )
-              .where((avatar) {
-                final name =
-                    '${avatar.firstName} ${avatar.lastName ?? ''} ${avatar.nickname ?? ''}'
-                        .toLowerCase();
-                return name.contains(query.toLowerCase());
-              })
-              .toList();
+          final avatars = snapshot.data!;
 
-          if (avatars.isEmpty) {
+          if (avatars.isEmpty && !pages.hasMore) {
             return Center(
               child: Text(
                 'Keine Avatare gefunden',
@@ -2368,8 +2790,17 @@ class AvatarSearchDelegate extends SearchDelegate<String> {
           }
 
           return ListView.builder(
-            itemCount: avatars.length,
+            itemCount: avatars.length + (pages.hasMore ? 1 : 0),
             itemBuilder: (context, index) {
+              if (index == avatars.length) {
+                return TextButton.icon(
+                  onPressed: pages.loadMore,
+                  label: Text(
+                    MaterialLocalizations.of(context).nextPageTooltip,
+                  ),
+                  icon: const Icon(Icons.expand_more, color: Colors.white),
+                );
+              }
               final avatar = avatars[index];
               final isFavorite = favoriteIds.contains(avatar.id);
 

@@ -1,3 +1,9 @@
+import { authorizeAvatar } from './avatarHttpAccess';
+import {memorySourceId, rawFileGuards} from './memorySourceVisibility';
+import {fileChunks} from './avatarMemoryFiles';
+import {getStorage} from 'firebase-admin/storage';
+import {storageObjectPath} from './mediaDeletion';
+import {randomUUID} from 'node:crypto';
 import { onRequest } from 'firebase-functions/v2/https';
 import { PineconeService } from './pinecone_service';
 
@@ -5,7 +11,7 @@ export const avatarMemoryInsert = onRequest({
   region: 'us-central1',
   cors: true,
   invoker: 'public',
-  secrets: ['OPENAI_API_KEY', 'PINECONE_API_KEY'],
+  secrets: ['MISTRAL_API_KEY', 'PINECONE_API_KEY'],
   timeoutSeconds: 540,
   memory: '512MiB',
 }, async (req, res) => {
@@ -27,49 +33,94 @@ export const avatarMemoryInsert = onRequest({
       file_name,
     } = req.body || {};
 
-    if (!user_id || !avatar_id || !full_text) {
+    if (!user_id || !avatar_id || typeof full_text !== 'string' || !full_text.trim()) {
       res.status(400).json({ error: 'user_id, avatar_id und full_text erforderlich' });
       return;
     }
 
-    // Per-Avatar Index ermitteln (wie Python-Backend)
-    const mode = (process.env.PINECONE_INDEX_MODE || 'per_avatar').toLowerCase();
-    const base = process.env.PINECONE_INDEX || 'avatars-index';
-    let indexName: string;
-    if (mode === 'per_avatar') {
-      const san = (s: string) => (s || '').toLowerCase().replace(/[^a-z0-9-]/g, '-');
-      indexName = `${base}-${san(user_id).slice(0, 24)}-${san(avatar_id).slice(0, 24)}`.slice(0, 45);
-    } else {
-      indexName = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
+    const access = await authorizeAvatar(req, res, user_id, avatar_id);
+    if (!access) return;
+
+    const indexName = process.env.PINECONE_INDEX || 'avatars-index';
+    const pinecone = new PineconeService();
+    const documentId = memorySourceId(JSON.stringify([user_id, avatar_id, source, file_name, full_text]));
+    const namespace = `${user_id}_${avatar_id}`;
+    const root = access.avatar.ref, sources = root.collection('memorySources');
+    const path = typeof req.body.file_path === 'string' && req.body.file_path ||
+      (req.body.file_url && storageObjectPath(req.body.file_url, getStorage().bucket().name));
+    const name = typeof file_name === 'string' && file_name || (path && path.split('/').pop());
+    const origin = typeof source === 'string' && source || 'app';
+    const sourceId = memorySourceId(JSON.stringify(['direct', documentId, path || null]));
+    const entry = sources.doc(sourceId);
+    const metadata = {type:'text', userId:user_id, avatar_id, description:origin, contentType:'text/plain', uploadDate:new Date().toISOString(),
+      originalFileName:name || 'memory_insert', tags:[avatar_id], size:full_text.length,
+      source_id:sourceId, legacy_mixed:origin === 'app', ...(name && {file_name:name}), ...(path && {file_path:path})};
+    const guards = rawFileGuards(metadata).map(key => sources.doc(key));
+    const epochIn = async (tx: FirebaseFirestore.Transaction) => {
+      const avatar = await tx.get(root);
+      if (avatar.get('userId') !== user_id || avatar.get('deleting')) return null;
+      if (origin === 'app' && (await tx.get(sources.doc('legacy'))).get('suppressMixed')) return null;
+      if (path) {
+        const managed = await tx.get(sources.doc(memorySourceId(path)));
+        if (managed.get('uid') === user_id && (managed.get('revoked') || managed.get('revision'))) return null;
+      }
+      const fences = guards.length ? await tx.getAll(...guards) : [];
+      return Math.max(0, ...fences.filter(doc => doc.get('uid') === user_id).map(doc => Number(doc.get('epoch')) || 0));
+    };
+    const parts = fileChunks(full_text, {size:500, overlap:0, minimum:1});
+    const writer = randomUUID();
+    const claim = await root.firestore.runTransaction(async tx => {
+      const epoch = await epochIn(tx);
+      if (epoch === null) return {status:409} as const;
+      const revision = memorySourceId(sourceId + ':' + epoch);
+      const state = await tx.get(entry);
+      if (state.get('revision') === revision && !state.get('revoked')) return {status:200} as const;
+      const same = state.get('staging') === revision;
+      if (same && state.get('leaseUntil') > Date.now()) return {status:202} as const;
+      const offset = same ? state.get('offset') || 0 : 0;
+      tx.set(entry, {uid:user_id, writer, leaseUntil:Date.now()+540_000, staging:revision, offset}, {merge:true});
+      return {status:201, epoch, revision, offset} as const;
+    });
+    if (claim.status === 409) { res.status(409).json({error:'Import superseded'}); return; }
+    if (claim.status === 202) { res.set('Retry-After','2').status(202).json({status:'pending',ok:false}); return; }
+    if (claim.status === 201) {
+      const {epoch, revision} = claim;
+      try {
+        const target = await pinecone.memoryNamespace(user_id, avatar_id);
+        for (let offset = claim.offset; offset < parts.length; offset += 8) {
+          const batch = parts.slice(offset, offset + 8);
+          const embeddings = await pinecone.generateTextEmbeddings(batch);
+          await target.upsert(batch.map((text, i) => ({
+            // Preserve the historical ID for requests without a separate file path.
+            id: !epoch && !path && offset + i === 0 ? documentId : revision + '-' + (offset + i),
+            values: embeddings[i],
+            metadata: {...metadata, text, chunk_index:offset + i, raw_generation:epoch, revision},
+          })));
+          const next = offset + batch.length;
+          const published = await root.firestore.runTransaction(async tx => {
+            if (await epochIn(tx) !== epoch || (await tx.get(entry)).get('writer') !== writer) return false;
+            tx.update(entry, next === parts.length ? {offset:next, revision, index:indexName, count:next, revoked:false}
+              : {offset:next, leaseUntil:Date.now()+540_000});
+            return true;
+          });
+          if (!published) { res.status(409).json({error:'Import superseded'}); return; }
+        }
+      } finally {
+        await root.firestore.runTransaction(async tx => {
+          if ((await tx.get(entry)).get('writer') === writer) tx.update(entry, {leaseUntil:0});
+        });
+      }
     }
 
-    const pinecone = new PineconeService();
-    const documentId = `${user_id}_${avatar_id}_${Date.now()}`;
-    const namespace = `${user_id}_${avatar_id}`;
-    
-    const metadata = {
-      type: 'text' as const,
-      userId: user_id,
-      uploadDate: new Date().toISOString(),
-      originalFileName: file_name || 'memory_insert',
-      contentType: 'text/plain',
-      size: full_text.length,
-      description: source || 'app',
-      tags: [avatar_id],
-    };
-
-    // Store in Pinecone mit per-avatar Index
-    await pinecone.storeDocumentWithIndex(indexName, documentId, full_text, metadata, namespace);
-
     res.status(200).json({
-      namespace: `${user_id}_${avatar_id}`,
-      inserted: 1,
+      namespace,
+      inserted: parts.length,
       index_name: indexName,
-      model: 'text-embedding-3-small',
+      model: process.env.MISTRAL_EMBED_MODEL || 'mistral-embed',
     });
   } catch (error: any) {
-    console.error('Memory insert error:', error);
-    res.status(500).json({ error: error?.message || 'Memory insert failed' });
+    console.warn('Memory import did not complete');
+    res.status(503).json({ error: 'Memory import incomplete; retry' });
   }
 });
 

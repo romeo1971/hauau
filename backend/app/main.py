@@ -4,7 +4,7 @@ import urllib.parse
 from typing import List, Dict, Any, Optional
 import time, uuid, hashlib
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 import re
 import logging
@@ -32,7 +32,7 @@ except Exception:
 # Firebase Admin SDK für Chat-Storage
 try:
     import firebase_admin
-    from firebase_admin import credentials, firestore
+    from firebase_admin import auth, credentials, firestore
 
     # Firebase initialisieren (falls noch nicht geschehen)
     if not firebase_admin._apps:
@@ -59,6 +59,8 @@ except Exception as e:
     FIREBASE_AVAILABLE = False
 
 from .chunking import chunk_text
+from .avatar_publication import can_read_avatar
+from .memory_sources import raw_epoch, raw_guard, raw_guards, source_id, storage_path, visible_matches
 from .pinecone_client import (
     get_pinecone,
     ensure_index_exists,
@@ -67,6 +69,41 @@ from .pinecone_client import (
     upsert_vector,
     delete_by_filter,
 )
+
+
+def verified_firebase_token(request: Request):
+    if not FIREBASE_AVAILABLE:
+        raise HTTPException(503, "Avatar authentication unavailable")
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        raise HTTPException(401, "Firebase sign-in required")
+    try:
+        return auth.verify_id_token(header[7:])
+    except (ValueError, auth.InvalidIdTokenError):
+        raise HTTPException(401, "Invalid Firebase token")
+
+
+def authorize_diagnostics(request: Request):
+    if verified_firebase_token(request).get("isAdmin") is not True:
+        raise HTTPException(403, "Administrator access required")
+
+
+async def authorize_avatar(request: Request):
+    uid = verified_firebase_token(request)["uid"]
+    try:
+        data = dict(request.query_params) if request.method == "GET" else await request.json()
+    except ValueError:
+        raise HTTPException(400, "Invalid request")
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Invalid request")
+    aid = data.get("avatar_id")
+    if uid != data.get("user_id") or not isinstance(aid, str) or not aid or "/" in aid:
+        raise HTTPException(403, "Avatar access denied")
+    avatar = db.collection("avatars").document(aid).get().to_dict() or {}
+    public_chat = request.url.path in ("/avatar/chat", "/avatar/chat/history", "/avatar/info", "/livekit/token")
+    if not can_read_avatar(db, avatar, uid, allow_public=public_chat):
+        raise HTTPException(403, "Avatar access denied")
+    request.state.avatar = avatar
 
 
 class InsertRequest(BaseModel):
@@ -372,15 +409,17 @@ class LivekitTokenResponse(BaseModel):
     room: str
     identity: str
 
-@app.post("/livekit/token", response_model=LivekitTokenResponse)
+@app.post("/livekit/token", dependencies=[Depends(authorize_avatar)], response_model=LivekitTokenResponse)
 def create_livekit_token(payload: LivekitTokenRequest) -> LivekitTokenResponse:
+    if os.getenv("LIVE_VOICE_CHAT") != "1":
+        raise HTTPException(status_code=404)
     if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
         raise HTTPException(status_code=400, detail="LIVEKIT_URL/API_KEY/API_SECRET fehlen")
     if lk_api is None:
         raise HTTPException(status_code=500, detail="LiveKit Server SDK nicht installiert")
     try:
         identity = payload.user_id.strip()
-        room = (payload.room or f"user_{payload.user_id.strip()}_avatar_{payload.avatar_id.strip()}")[:128]
+        room = f"user_{identity}_avatar_{payload.avatar_id}"[:128]
         name = (payload.name or identity)[:64]
         at = lk_api.AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
         grants = lk_api.VideoGrants(room=room, room_join=True)
@@ -509,31 +548,6 @@ def _yyyymmdd(dt: datetime) -> str:
     return dt.strftime("%Y%m%d")
 
 
-def _has_daily_summary(user_id: str, avatar_id: str, yyyymmdd: str) -> bool:
-    if not FIREBASE_AVAILABLE or not db:
-        return False
-    try:
-        ref = db.collection("users").document(user_id).collection("avatars").document(avatar_id).collection("dailySummaries").document(yyyymmdd)
-        snap = ref.get()
-        return snap.exists
-    except Exception:
-        return False
-
-
-def _store_daily_summary(user_id: str, avatar_id: str, yyyymmdd: str, summary: dict) -> None:
-    if not FIREBASE_AVAILABLE or not db:
-        return
-    try:
-        ref = db.collection("users").document(user_id).collection("avatars").document(avatar_id).collection("dailySummaries").document(yyyymmdd)
-        ref.set({
-            **summary,
-            "created_at": int(time.time()*1000),
-            "date": yyyymmdd,
-        }, merge=True)
-    except Exception:
-        pass
-
-
 def _build_day_summary_with_llm(messages: list[dict], lang_hint: str | None = None) -> dict | None:
     try:
         # Kontexte bauen (nur Text, kurze Zeilen)
@@ -556,16 +570,17 @@ def _build_day_summary_with_llm(messages: list[dict], lang_hint: str | None = No
         )
         if lang_hint:
             prompt += f" Schreibe in Sprache: {lang_hint}."
-        comp = mistral_client.chat.complete(
-            model=MISTRAL_MODEL,
-            messages=[
+        response = requests.post(
+            "https://api.mistral.ai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {MISTRAL_API_KEY}"},
+            json={"model": MISTRAL_MODEL, "messages": [
                 {"role": "system", "content": "Du bist ein genauer Tageszusammenfasser. Antworte nur mit JSON."},
                 {"role": "user", "content": prompt + "\n\n" + convo},
-            ],
-            temperature=0.2,
-            max_tokens=300,
+            ], "temperature": 0.2, "max_tokens": 300},
+            timeout=(5, 90),
         )
-        raw = (comp.choices[0].message.content or "").strip()
+        response.raise_for_status()
+        raw = (response.json()["choices"][0]["message"]["content"] or "").strip()
         try:
             data = json.loads(raw)
         except Exception:
@@ -582,9 +597,9 @@ def _build_day_summary_with_llm(messages: list[dict], lang_hint: str | None = No
                 data[key] = []
             else:
                 data[key] = [str(x).strip() for x in val if isinstance(x, (str, int, float))][:10]
-        return data
+        return {key: data[key] for key in ("summary", "bullet_points", "sentiments", "topics", "open_questions")}
     except Exception as _e:
-        logger.warning(f"Daily summary LLM Fehler: {_e}")
+        logger.warning("Daily summary generation unavailable (%s)", type(_e).__name__)
         return None
 
 
@@ -592,28 +607,68 @@ def _maybe_generate_yesterday_summary(user_id: str, avatar_id: str, lang_hint: s
     """Wenn gestern Chats stattfanden und noch keine Summary existiert, erstelle sie jetzt."""
     if not FIREBASE_AVAILABLE or not db:
         return
+    writer = uuid.uuid4().hex
+    claimed = False
     try:
         now = datetime.now(timezone.utc)
         today_mid = _utc_midnight(now)
         yesterday_mid = today_mid - timedelta(days=1)
         yyyymmdd = _yyyymmdd(yesterday_mid)
-        if _has_daily_summary(user_id, avatar_id, yyyymmdd):
+        ref = db.collection("users").document(user_id).collection("avatars").document(avatar_id).collection("dailySummaries").document(yyyymmdd)
+        avatar = db.collection("avatars").document(avatar_id)
+        cached = ref.get().to_dict() or {}
+        if (cached.get("summary") and cached.get("indexed", True)) or cached.get("leaseUntil", 0) > time.time():
             return
-        # Nachrichten von gestern laden
-        start_ms = int(yesterday_mid.timestamp()*1000)
-        end_ms = int(today_mid.timestamp()*1000) - 1
-        chat_id = f"{user_id}_{avatar_id}"
-        q = db.collection("avatarUserChats").document(chat_id).collection("messages")\
-            .where("timestamp", ">=", start_ms).where("timestamp", "<=", end_ms)\
-            .order_by("timestamp")
-        docs = q.get()
-        messages = [d.to_dict() for d in docs]
-        if not messages:
+        messages = []
+        if not cached.get("summary"):
+            messages = db.collection("avatarUserChats").document(f"{user_id}_{avatar_id}").collection("messages")\
+                .where("timestamp", ">=", int(yesterday_mid.timestamp()*1000))\
+                .where("timestamp", "<", int(today_mid.timestamp()*1000)).order_by("timestamp").limit(200).get()
+            if not messages:
+                return
+
+        @firestore.transactional
+        def claim(tx):
+            profile = avatar.get(transaction=tx).to_dict() or {}
+            if not can_read_avatar(db, profile, user_id, transaction=tx):
+                return None
+            state = ref.get(transaction=tx).to_dict() or {}
+            if state.get("summary") and state.get("indexed", True):
+                return None
+            if state.get("leaseUntil", 0) > time.time():
+                return None
+            tx.set(ref, {"writer": writer, "leaseUntil": time.time() + 900}, merge=True)
+            return state
+
+        @firestore.transactional
+        def checkpoint(tx, fields):
+            state = ref.get(transaction=tx).to_dict() or {}
+            if state.get("writer") != writer:
+                return False
+            if fields is None:
+                if state.get("summary"):
+                    tx.update(ref, {"writer": firestore.DELETE_FIELD, "leaseUntil": firestore.DELETE_FIELD})
+                else:
+                    tx.delete(ref)
+            else:
+                profile = avatar.get(transaction=tx).to_dict() or {}
+                if not can_read_avatar(db, profile, user_id, transaction=tx):
+                    return False
+                tx.update(ref, fields)
+            return True
+
+        data = claim(db.transaction())
+        if data is None:
             return
-        data = _build_day_summary_with_llm(messages, lang_hint)
-        if not data or not data.get("summary"):
-            return
-        _store_daily_summary(user_id, avatar_id, yyyymmdd, data)
+        claimed = True
+        if not data.get("summary"):
+            if not messages:
+                return
+            data = _build_day_summary_with_llm([doc.to_dict() for doc in messages], lang_hint)
+            if not data or not data.get("summary") or not checkpoint(db.transaction(), {
+                    **data, "date": yyyymmdd, "created_at": int(time.time()*1000),
+                    "indexed": False, "leaseUntil": time.time() + 900}):
+                return
         # Optional: Auch in Pinecone ablegen
         try:
             text = data.get("summary")
@@ -636,10 +691,17 @@ def _maybe_generate_yesterday_summary(user_id: str, avatar_id: str, lang_hint: s
                 },
             }
             upsert_vector(pc, index_name, namespace, vec)
+            checkpoint(db.transaction(), {"indexed": True})
         except Exception as _e:
-            logger.warning(f"Pinecone daily summary Fehler: {_e}")
+            logger.warning("Daily summary indexing unavailable (%s)", type(_e).__name__)
     except Exception as e:
-        logger.warning(f"Daily summary Fehler: {e}")
+        logger.warning("Daily summary unavailable (%s)", type(e).__name__)
+    finally:
+        if claimed:
+            try:
+                checkpoint(db.transaction(), None)
+            except Exception:
+                logger.warning("Daily summary lease release deferred")
 
 
 def _anonymize_user_id(user_id: str) -> str:
@@ -967,7 +1029,7 @@ def _store_chat_fact(
             "status": "pending",
         }
     except Exception as e:
-        logger.warning(f"Chat-Fact Speicherfehler: {e}")
+        logger.warning("Chat fact storage failed (%s)", type(e).__name__)
         return None
 
 
@@ -1061,11 +1123,9 @@ def _extract_chat_facts(
                 }
             )
         if facts:
-            logger.info(
-                f"CHAT_FACT_EXTRACTED uid='{user_id}' avatar='{avatar_id}' count={len(facts)}"
-            )
+            logger.info("CHAT_FACT_EXTRACTED count=%d", len(facts))
     except Exception as e:
-        logger.warning(f"CHAT_FACT_EXTRACT error: {e}")
+        logger.warning("CHAT_FACT_EXTRACT failed (%s)", type(e).__name__)
     # Heuristischer Fallback: einfache Muster im Nutzertext
     if not facts and convo_user:
         try:
@@ -1167,7 +1227,14 @@ def _get_chat_history(user_id: str, avatar_id: str, limit: int = 50, before_time
             if i >= limit:  # Extra doc für has_more Check
                 break
             data = doc.to_dict()
-            messages.append(data)
+            messages.append({
+                "message_id": doc.id,
+                "sender": data.get("sender") or ("user" if data.get("isUser") else "avatar"),
+                "content": data.get("content", data.get("text", "")),
+                "timestamp": data["timestamp"],
+                "avatar_id": avatar_id,
+                "user_id": user_id,
+            })
         
         has_more = len(docs) > limit
         return messages, has_more
@@ -1218,7 +1285,7 @@ def _store_chat_in_pinecone(user_id: str, avatar_id: str, user_message: str, ava
         upsert_vector(pc, index_name, namespace, vec)
         logger.info(f"Chat stored in Pinecone: {chat_id}")
     except Exception as e:
-        logger.warning(f"Pinecone Chat-Storage Fehler: {e}")
+        logger.warning("Chat vector storage unavailable (%s)", type(e).__name__)
 
 
 def _create_embeddings_with_timeout(texts: List[str], model: str, timeout_sec: int = 20) -> tuple[List[List[float]], int]:
@@ -1250,8 +1317,14 @@ def _create_embeddings_with_timeout(texts: List[str], model: str, timeout_sec: i
     if "emb" in result:
         emb_data = result["emb"]
         try:
-            embeddings = [item["embedding"] for item in emb_data["data"]]
-            real_dim = len(embeddings[0]) if embeddings else EMBEDDING_DIM
+            import math
+            rows = sorted(emb_data["data"], key=lambda item: item["index"])
+            if [r["index"] for r in rows] != list(range(len(texts))):
+                raise ValueError("Missing embeddings")
+            embeddings = [item["embedding"] for item in rows]
+            if not all(isinstance(v, list) and v and any(v) and all(
+                    isinstance(n, (int, float)) and math.isfinite(n) for n in v) for v in embeddings):
+                raise ValueError("Invalid embeddings")
             # Pad to 1536 if needed
             vectors = []
             for emb in embeddings:
@@ -1351,208 +1424,150 @@ def latency_metrics() -> Dict[str, Any]:
 
 
 def _process_memory_insert(payload: InsertRequest) -> InsertResponse:
-    namespace = f"{payload.user_id}_{payload.avatar_id}"
-    index_name = _pinecone_index_for(payload.user_id, payload.avatar_id)
-    ctx: Dict[str, Any] = {
-        "stage": "start",
-        "index": index_name,
-        "namespace": namespace,
-        "user_id": payload.user_id,
-        "avatar_id": payload.avatar_id,
-        "text_len": len(payload.full_text or ""),
-    }
-    _record_last_insert({**ctx})
-
-    # Chunking-Parameter anwenden (Client-Overrides erlauben)
-    try:
-        _tt = int(payload.target_tokens) if payload.target_tokens is not None else 1000
-    except Exception:
-        _tt = 1000
-    try:
-        _ov = int(payload.overlap) if payload.overlap is not None else 100
-    except Exception:
-        _ov = 100
-    _min_override = None
-    try:
-        if payload.min_chunk_tokens is not None:
-            _min_override = int(payload.min_chunk_tokens)
-    except Exception:
-        _min_override = None
-
-    # Größere Chunks für kleine Inputs
-    chunks = chunk_text(
-        payload.full_text,
-        target_tokens=_tt,
-        overlap=_ov,
-        min_chunk_tokens_override=_min_override,
-    )
-    ctx["chunks"] = len(chunks)
+    uid, aid = payload.user_id, payload.avatar_id
+    namespace = f"{uid}_{aid}"
+    chunks = chunk_text(payload.full_text, target_tokens=payload.target_tokens or 1000,
+                        overlap=100 if payload.overlap is None else payload.overlap,
+                        min_chunk_tokens_override=payload.min_chunk_tokens)
     if not chunks:
-        _record_last_insert({**ctx, "stage": "chunks_empty"})
-        raise HTTPException(status_code=400, detail="full_text ist leer")
-    _record_last_insert({**ctx, "stage": "chunks_ready", "chunks": len(chunks)})
+        raise HTTPException(400, "full_text ist leer")
+    path = payload.file_path or storage_path(payload.file_url)
+    name = payload.file_name or (path.rsplit("/", 1)[-1] if path else None)
+    origin = payload.source or ("file_upload" if payload.file_url else "text")
+    identity = path or name or source_id(payload.full_text)
+    key = source_id(json.dumps(["raw", origin, identity], ensure_ascii=False))
+    version = source_id(json.dumps([payload.full_text, payload.target_tokens, payload.overlap,
+                                    payload.min_chunk_tokens, EMBEDDING_MODEL, EMBEDDING_DIM, "range-merge-v2"]))
+    root = db.collection("avatars").document(aid)
+    source = root.collection("memorySources").document(key)
+    guards = [source.parent.document(boundary) for boundary in raw_guards(path, name)]
+    primary = _pinecone_index_for(uid, aid)
+    candidates = list(dict.fromkeys([primary, PINECONE_INDEX]))
+    writer = uuid.uuid4().hex
+    lease_seconds = 180
 
-    texts: List[str] = [c["text"] for c in chunks]
+    def owned_state(tx):
+        avatar = root.get(transaction=tx).to_dict() or {}
+        if avatar.get("deleting") or avatar.get("userId") != uid:
+            raise HTTPException(403, "Avatar access denied")
+        states = {ref.id: ref.get(transaction=tx).to_dict() or {} for ref in guards}
+        return source.get(transaction=tx).to_dict() or {}, raw_epoch(states, path, name, uid)
 
-    logger.info(
-        f"MEMORY_INSERT start uid='{payload.user_id}' avatar='{payload.avatar_id}' index='{index_name}' namespace='{namespace}' chunks={len(chunks)} text_len={len(payload.full_text)}"
-    )
-    FAKE = os.getenv("EMBEDDINGS_FAKE", "0") == "1"
-    embeddings_list: List[List[float]] = []
+    @firestore.transactional
+    def claim(tx):
+        state, epoch = owned_state(tx)
+        pending = state.get("pending") or {}
+        if state.get("key") == version and not state.get("revoked") and not pending and state.get("rawGeneration", 0) >= epoch:
+            return None, state["index"], state.get("cleanup", []), epoch
+        now = time.time()
+        if pending.get("rawGeneration", 0) >= epoch and pending.get("writer") != writer and pending.get("leaseUntil", 0) > now:
+            raise HTTPException(409, "Import already processing")
+        reuse = pending.get("key") == version and pending.get("rawGeneration", 0) >= epoch
+        revision = pending["revision"] if reuse else uuid.uuid4().hex
+        tx.set(source, {"uid": uid, "pending": {"revision": revision, "key": version, "writer": writer,
+                                                "leaseUntil": now + lease_seconds, "rawGeneration": epoch}}, merge=True)
+        return revision, None, [], epoch
+
+    def check_writer(tx):
+        state, epoch = owned_state(tx)
+        pending = state.get("pending") or {}
+        if pending.get("writer") != writer or pending.get("rawGeneration", 0) < epoch:
+            raise HTTPException(409, "Import superseded")
+        return state
+
+    @firestore.transactional
+    def renew(tx):
+        check_writer(tx)
+        tx.update(source, {"pending.leaseUntil": time.time() + lease_seconds})
+
+    @firestore.transactional
+    def release(tx):
+        state = source.get(transaction=tx).to_dict() or {}
+        states = {ref.id: ref.get(transaction=tx).to_dict() or {} for ref in guards}
+        updates = {}
+        if (state.get("pending") or {}).get("writer") == writer:
+            updates["pending.leaseUntil"] = 0
+        retired = []
+        if raw_epoch(states, path, name, uid) > generation:
+            retired = [{"index": index, "revision": revision} for index in attempted]
+            if retired and state:
+                updates["cleanup"] = firestore.ArrayUnion(retired)
+        if updates:
+            tx.update(source, updates)
+        return retired
+
+    @firestore.transactional
+    def publish(tx, revision, index_name):
+        state = check_writer(tx)
+        # Record outstanding deletes in the same commit that makes the new revision visible.
+        cleanup = list(state.get("cleanup", []))
+        previous = state.get("revision")
+        if previous and previous != revision:
+            for target in dict.fromkeys([state.get("index"), *candidates]):
+                task = {"index": target, "revision": previous}
+                if target and task not in cleanup:
+                    cleanup.append(task)
+        tx.set(source, {"uid": uid, "key": version, "revision": revision, "index": index_name,
+                        "rawGeneration": generation, "pending": firestore.DELETE_FIELD,
+                        "revoked": False, "cleanup": cleanup}, merge=True)
+        return cleanup
+
+    held = False
+    attempted = []
     try:
-        _record_last_insert({**ctx, "stage": "embeddings_start", "chunks": len(chunks)})
-        if FAKE:
-            raise RuntimeError("FAKE embeddings enabled")
-        embeddings_list, real_dim = _create_embeddings_with_timeout(texts, EMBEDDING_MODEL, timeout_sec=20)
-        _record_last_insert({**ctx, "stage": "embeddings_ok", "dim": len(embeddings_list[0]) if embeddings_list else None, "chunks": len(chunks)})
-    except Exception as e:
-        # Fallback: Fake-Embeddings generieren, damit Upsert und Namespace sicher stattfinden
-        logger.warning(f"Embedding fehlgeschlagen, fallback auf Fake-Embeddings: {e}")
-        ctx["embedding_error"] = str(e)
-        real_dim = EMBEDDING_DIM
-        embeddings_list = [[0.001 * (i + 1)] * real_dim for i in range(len(chunks))]
-        _record_last_insert({**ctx, "stage": "embeddings_fallback", "error": str(e), "chunks": len(chunks)})
-    # Index sicherstellen (per_avatar)
-    ensure_index_exists(
-        pc=pc,
-        index_name=index_name,
-        dimension=real_dim,
-        metric="cosine",
-        cloud=PINECONE_CLOUD,
-        region=PINECONE_REGION,
-    )
-    ctx["dim"] = real_dim
-    logger.info(f"MEMORY_INSERT preparing index='{index_name}' dim={real_dim} namespace='{namespace}' chunks={len(chunks)}")
-    _record_last_insert({**ctx, "stage": "index_ready"})
-
-    # Skip latest-optimization completely to avoid fetch hangs
-    _record_last_insert({**ctx, "stage": "skip_latest_optimization"})
-
-    # Normal: neuen doc anlegen (file_url nur setzen, wenn vorhanden)
-    vectors: List[Dict[str, Any]] = []
-    doc_id = f"{int(time.time()*1000)}-{uuid.uuid4().hex[:6]}"
-    created_at = int(time.time()*1000)
-    
-    def _extract_storage_path(url: str | None) -> str | None:
-        if not url:
-            return None
-        try:
-            # Firebase download URLs enthalten /o/<ENCODED_PATH>?...
-            parts = urllib.parse.urlparse(url)
-            if not parts.path:
-                return None
-            # Suche nach '/o/' und nehme den Teil danach bis zum '?'
-            path = parts.path
-            if "/o/" in path:
-                enc = path.split("/o/", 1)[1]
-            else:
-                enc = path.lstrip("/")
-            # Falls Query leer ist, ist enc bereits der ganze Pfad
-            enc = enc if enc else ""
-            # URL-decoden und %2F -> '/'
-            decoded = urllib.parse.unquote(enc)
-            # Sicherheitsabschneidung: alles vor '?' entfernen (falls doch enthalten)
-            decoded = decoded.split('?', 1)[0]
-            return decoded
-        except Exception:
-            return None
-
-    def _extract_file_name(url: str | None) -> str | None:
-        if not url:
-            return None
-        try:
-            fpath = _extract_storage_path(url)
-            if not fpath:
-                return None
-            # letzter Pfadteil
-            base = fpath.rstrip('/').split('/')[-1]
-            return base or None
-        except Exception:
-            return None
-
-    storage_path = payload.file_path or _extract_storage_path(payload.file_url)
-    file_name = payload.file_name or _extract_file_name(payload.file_url)
-
-    # Falls ein stabiler Datei-Bezug vorhanden ist (z. B. profile.txt):
-    # Alte Chunks zu dieser Datei vor dem Insert entfernen (Update-Semantik)
-    if storage_path or file_name:
-        try:
-            ors = []
-            if storage_path:
-                ors.append({"file_path": {"$eq": storage_path}})
-            if file_name:
-                ors.append({"file_name": {"$eq": file_name}})
-            flt = ors[0] if len(ors) == 1 else {"$or": ors}
-            delete_by_filter(pc=pc, index_name=index_name, namespace=namespace, flt=flt)
-        except Exception:
-            pass
-
-    for i, chunk in enumerate(chunks):
-        meta = {
-            "user_id": payload.user_id,
-            "avatar_id": payload.avatar_id,
-            "chunk_index": chunk["index"],
-            "doc_id": doc_id,
-            "created_at": created_at,
-            "source": (payload.source or ("file_upload" if payload.file_url else "text")),
-            # file_url nur setzen, wenn nicht None
-            "file_url": payload.file_url,
-            # stabiler Storage-Pfad (z. B. avatars/<uid>/<avatarId>/texts/..)
-            "file_path": storage_path,
-            # Dateiname für einfaches Filtern
-            "file_name": file_name,
-            "text": chunk["text"],
-        }
-        # None-Werte aus Metadaten entfernen (Pinecone erlaubt kein null)
-        meta = {k: v for k, v in meta.items() if v is not None}
-        vec = {
-            "id": f"{payload.avatar_id}-{doc_id}-{chunk['index']}",
-            "values": embeddings_list[i],
-            "metadata": meta,
-        }
-        vectors.append(vec)
-    
-    try:
-        upsert_vectors(pc, index_name, namespace, vectors)
-        # Rolling-Summary versuchen
-        try:
-            _maybe_rolling_summary(index_name, namespace, texts)
-        except Exception:
-            pass
-        logger.info(f"MEMORY_INSERT upsert batch index='{index_name}' namespace='{namespace}' inserted={len(vectors)}")
-        _record_last_insert({**ctx, "stage": "upsert_batch", "inserted": len(vectors)})
-        return InsertResponse(
-            namespace=namespace,
-            inserted=len(vectors),
-            index_name=index_name,
-            model=EMBEDDING_MODEL,
-        )
-    except Exception as e:
-        logger.exception(f"MEMORY_INSERT upsert failed for index='{index_name}', falling back to base index '{PINECONE_INDEX}'")
-        _record_last_insert({**ctx, "stage": "upsert_error", "error": str(e)})
-        # Fallback: Basisindex verwenden
-        ensure_index_exists(
-            pc=pc,
-            index_name=PINECONE_INDEX,
-            dimension=EMBEDDING_DIM,
-            metric="cosine",
-            cloud=PINECONE_CLOUD,
-            region=PINECONE_REGION,
-        )
-        upsert_vectors(pc, PINECONE_INDEX, namespace, vectors)
-        try:
-            _maybe_rolling_summary(PINECONE_INDEX, namespace, texts)
-        except Exception:
-            pass
-        logger.info(f"MEMORY_INSERT upsert batch index='{PINECONE_INDEX}' namespace='{namespace}' inserted={len(vectors)} (fallback)")
-        _record_last_insert({**ctx, "stage": "upsert_fallback", "inserted": len(vectors)})
-        return InsertResponse(
-            namespace=namespace,
-            inserted=len(vectors),
-            index_name=PINECONE_INDEX,
-            model=EMBEDDING_MODEL,
-        )
-
+        revision, active_index, cleanup, generation = claim(db.transaction())
+        if revision:
+            held = True
+            texts = [chunk["text"] for chunk in chunks]
+            embeddings, dimension = _create_embeddings_with_timeout(texts, EMBEDDING_MODEL)
+            if len(embeddings) != len(texts):
+                raise ValueError("Incomplete embedding response")
+            timestamp = int(time.time() * 1000)
+            vectors = []
+            for i, (chunk, values) in enumerate(zip(chunks, embeddings)):
+                meta = {"user_id": uid, "avatar_id": aid, "source_id": key, "revision": revision,
+                        "doc_id": revision, "source": origin, "legacy_mixed": origin == "app", "raw_generation": generation,
+                        "created_at": timestamp, "file_path": path, "file_name": name,
+                        "file_url": payload.file_url, "chunk_index": i, "text": chunk["text"]}
+                vectors.append({"id": f"{revision}-{i}", "values": values,
+                                "metadata": {k: v for k, v in meta.items() if v is not None}})
+            for index_name in candidates:
+                try:
+                    ensure_index_exists(pc, index_name, dimension, "cosine", PINECONE_CLOUD, PINECONE_REGION)
+                    renew(db.transaction())
+                    attempted.append(index_name)
+                    upsert_vectors(pc, index_name, namespace, vectors)
+                    active_index = index_name
+                    break
+                except HTTPException:
+                    raise
+                except Exception:
+                    if index_name == candidates[-1]:
+                        raise
+            cleanup = publish(db.transaction(), revision, active_index)
+            held = False
+            # Old combined file imports could contribute deleted file text to an unlabelled summary.
+            if not path and not name and origin != "app":
+                _maybe_rolling_summary(active_index, namespace, texts)
+        for task in cleanup:
+            delete_by_filter(pc, task["index"], namespace, {"source_id": {"$eq": key}, "revision": {"$eq": task["revision"]}})
+            source.update({"cleanup": firestore.ArrayRemove([task])})
+        return InsertResponse(namespace=namespace, inserted=len(chunks), index_name=active_index, model=EMBEDDING_MODEL)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.warning("Memory import did not complete")
+        raise HTTPException(503, "Memory import incomplete; retry") from None
+    finally:
+        if held:
+            try:
+                # A provider write can finish after delete's physical sweep.
+                for task in release(db.transaction()):
+                    delete_by_filter(pc, task["index"], namespace,
+                                     {"source_id": {"$eq": key}, "revision": {"$eq": task["revision"]}})
+                    source.update({"cleanup": firestore.ArrayRemove([task])})
+            except Exception:
+                logger.warning("Memory claim or revision cleanup deferred")
 
 class DeleteByFileRequest(BaseModel):
     user_id: str
@@ -1562,76 +1577,90 @@ class DeleteByFileRequest(BaseModel):
     file_path: str | None = None
 
 
-@app.post("/avatar/memory/delete/by-file")
-def delete_by_file(payload: DeleteByFileRequest) -> Dict[str, Any]:
-    namespace = f"{payload.user_id}_{payload.avatar_id}"
-    index_name = _pinecone_index_for(payload.user_id, payload.avatar_id)
+def _delete_raw_file(uid, aid, path, name, url):
+    root = db.collection("avatars").document(aid)
+    sources = root.collection("memorySources")
+    paths = set(filter(None, (path, storage_path(url))))
+    guards = {raw_guard("path", value) for value in paths}
+    clauses = [{"file_path": {"$eq": value}} for value in sorted(paths)]
+    if url:
+        clauses.append({"file_url": {"$eq": url}})
+    if name:
+        guards.add(raw_guard("nameOnly" if paths else "name", name))
+        by_name = {"file_name": {"$eq": name}}
+        clauses.append({"$and": [{"file_path": {"$exists": False}}, by_name]} if paths else by_name)
+    match = clauses[0] if len(clauses) == 1 else {"$or": clauses}
+    job = sources.document(raw_guard("removal", json.dumps(sorted(guards))))
+    clock = sources.document("rawFileDeletionClock")
+    indexes = list(dict.fromkeys([_pinecone_index_for(uid, aid), PINECONE_INDEX,
+                                  os.getenv("PINECONE_INDEX", "avatars-index"),
+                                  os.getenv("PINECONE_GLOBAL_INDEX", "sunriza26-avatar-data")]))
+
+    @firestore.transactional
+    def revoke(tx):
+        avatar = root.get(transaction=tx).to_dict() or {}
+        if avatar.get("deleting") or avatar.get("userId") != uid:
+            raise HTTPException(403, "Avatar access denied")
+        current = job.get(transaction=tx).to_dict() or {}
+        if current.get("remaining") and current.get("uid") == uid:
+            return current["epoch"], current["remaining"]
+        epoch = (clock.get(transaction=tx).to_dict() or {}).get("epoch", 0) + 1
+        tx.set(clock, {"epoch": epoch})
+        # A file deletion has no origin field. A file boundary covers all raw
+        # source IDs derived from that path or legacy filename, even pre-ledger data.
+        for key in guards:
+            tx.set(sources.document(key), {"uid": uid, "epoch": epoch})
+        tx.set(job, {"uid": uid, "epoch": epoch, "remaining": indexes})
+        return epoch, indexes
+
+    @firestore.transactional
+    def acknowledge(tx, epoch, index):
+        state = job.get(transaction=tx).to_dict() or {}
+        if state.get("uid") == uid and state.get("epoch") == epoch:
+            tx.update(job, {"remaining": firestore.ArrayRemove([index])})
+
+    epoch, remaining = revoke(db.transaction())
+    before = {"$or": [{"raw_generation": {"$exists": False}}, {"raw_generation": {"$lt": epoch}}]}
+    for index in remaining:
+        delete_by_filter(pc, index, f"{uid}_{aid}", {"$and": [match, before]})
+        acknowledge(db.transaction(), epoch, index)
+
+
+@app.post("/avatar/memory/delete/by-file", dependencies=[Depends(authorize_avatar)])
+def delete_by_file(payload: DeleteByFileRequest, request: Request) -> Dict[str, Any]:
+    uid, aid = payload.user_id, payload.avatar_id
+    path = payload.file_path or storage_path(payload.file_url)
+    name = payload.file_name or (path.rsplit("/", 1)[-1] if path else None)
+    if not (path or name):
+        raise HTTPException(400, "File reference required")
+    avatar = request.state.avatar
+    selected = [url for url in avatar.get("textFileUrls", []) if isinstance(url, str)]
+    matches = [url for url in selected if (storage_path(url) == path if path else
+                                           (storage_path(url) or "").rsplit("/", 1)[-1] == name)]
     try:
-        # Robuster Filter: lösche per URL ODER stabilem Storage-Pfad
-        def _extract_storage_path(url: str) -> str | None:
-            try:
-                parts = urllib.parse.urlparse(url)
-                path = parts.path
-                if not path:
-                    return None
-                if "/o/" in path:
-                    enc = path.split("/o/", 1)[1]
-                else:
-                    enc = path.lstrip("/")
-                decoded = urllib.parse.unquote(enc)
-                decoded = decoded.split('?', 1)[0]
-                return decoded
-            except Exception:
-                return None
-
-        fpath = payload.file_path or _extract_storage_path(payload.file_url or "")
-        flt = None
-        ors = []
-        if payload.file_url:
-            ors.append({"file_url": {"$eq": payload.file_url}})
-        if fpath:
-            ors.append({"file_path": {"$eq": fpath}})
-        if payload.file_name:
-            ors.append({"file_name": {"$eq": payload.file_name}})
-        if len(ors) == 1:
-            flt = ors[0]
-        elif len(ors) > 1:
-            flt = {"$or": ors}
-
-        if flt:
-            delete_by_filter(
-                pc=pc,
-                index_name=index_name,
-                namespace=namespace,
-                flt=flt,
-            )
-        # Zusatz: falls nur Dateiname bekannt, optionaler Cleanup über file_name
-        try:
-            fname = None
-            # aus URL extrahieren, wenn möglich
-            parts = urllib.parse.urlparse(payload.file_url)
-            if parts.path:
-                if "/o/" in parts.path:
-                    enc = parts.path.split("/o/", 1)[1]
-                else:
-                    enc = parts.path.lstrip("/")
-                decoded = urllib.parse.unquote(enc)
-                decoded = decoded.split('?', 1)[0]
-                fname = decoded.rstrip('/').split('/')[-1]
-            if fname:
-                delete_by_filter(
-                    pc=pc,
-                    index_name=index_name,
-                    namespace=namespace,
-                    flt={"file_name": {"$eq": fname}},
-                )
-        except Exception:
-            pass
+        if len(matches) > 1 and len({storage_path(url) for url in matches}) > 1:
+            raise HTTPException(409, "Ambiguous file reference")
+        if matches or (path and path.startswith(f"avatars/{aid}/texts/")):
+            # Old clients may already have removed the URL or Storage object.
+            # The same owner-checked workflow also rebuilds surviving legacy mixed sources.
+            url = matches[0] if matches else payload.file_url
+            if not url:
+                from firebase_admin import storage
+                url = f"gs://{storage.bucket().name}/{path}"
+            project = firebase_admin.get_app().project_id
+            endpoint = f"https://us-central1-{project}.cloudfunctions.net/manageAvatarMemoryFiles"
+            r = requests.post(endpoint, headers={"Authorization": request.headers["Authorization"]},
+                              json={"data": {"avatarId": aid, "action": "delete", "url": url}}, timeout=535,
+                              allow_redirects=False)
+            if r.status_code != 200 or r.json().get("result", {}).get("complete") is not True:
+                raise RuntimeError("Unconfirmed removal")
+        else:
+            _delete_raw_file(uid, aid, path, name, payload.file_url)
         return {"deleted": True}
-    except Exception as e:
-        logger.exception("Pinecone-Delete-Fehler")
-        raise HTTPException(status_code=500, detail=f"Pinecone-Delete-Fehler: {e}")
-
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "File removal incomplete; retry") from None
 
 class QueryRequest(BaseModel):
     user_id: str
@@ -1645,75 +1674,45 @@ class QueryResponse(BaseModel):
     results: List[Dict[str, Any]]
 
 
-@app.post("/avatar/memory/query", response_model=QueryResponse)
+@app.post("/avatar/memory/query", dependencies=[Depends(authorize_avatar)], response_model=QueryResponse)
 def memory_query(payload: QueryRequest) -> QueryResponse:
-    namespace = f"{payload.user_id}_{payload.avatar_id}"
-    primary_index = _pinecone_index_for(payload.user_id, payload.avatar_id)
-    base_index = os.getenv("PINECONE_INDEX", "avatars-index")
-    enable_fallback = os.getenv("PINECONE_QUERY_FALLBACK_BASE", "1") == "1"
+    uid, aid = payload.user_id, payload.avatar_id
+    namespace = f"{uid}_{aid}"
+    primary = _pinecone_index_for(uid, aid)
+    base = os.getenv("PINECONE_INDEX", "avatars-index")
+    legacy_base = os.getenv("PINECONE_QUERY_FALLBACK_BASE", "1") == "1"
     try:
-        logger.info(
-            f"MEMORY_QUERY uid='{payload.user_id}' avatar='{payload.avatar_id}' ns='{namespace}' idx='{primary_index}' base='{base_index}' top_k={payload.top_k}"
-        )
-        # 1) Embedding mit hartem Timeout erzeugen (einmal für alle Versuche)
-        emb_list, real_dim = _create_embeddings_with_timeout([payload.query], EMBEDDING_MODEL, timeout_sec=10)
-        vec = emb_list[0]
-
-        def _run_query(index_name: str) -> list[dict]:
-            # Query ausführen – bei fehlendem Index einmal automatisch anlegen und erneut versuchen
+        embeddings, _ = _create_embeddings_with_timeout([payload.query], EMBEDDING_MODEL, timeout_sec=10)
+        def lookup(name):
             try:
-                res = _query_with_timeout(index_name=index_name, namespace=namespace, vec=vec, top_k=payload.top_k, timeout_sec=10)
-            except Exception as e:
-                try:
-                    # Häufig: 404 Not Found → Index fehlt (per_avatar). Dann auto-create und retry.
-                    ensure_index_exists(
-                        pc=pc,
-                        index_name=index_name,
-                        dimension=EMBEDDING_DIM,
-                        metric="cosine",
-                        cloud=PINECONE_CLOUD,
-                        region=PINECONE_REGION,
-                    )
-                    res = _query_with_timeout(index_name=index_name, namespace=namespace, vec=vec, top_k=payload.top_k, timeout_sec=10)
-                except Exception:
-                    # Letzter Fallback: kein Kontext
-                    logger.warning(f"PINECONE query failed for index='{index_name}': {e}")
-                    return []
-            matches = res.get("matches", []) if isinstance(res, dict) else getattr(res, "matches", [])
-            out: list[dict] = []
-            for m in matches:
-                if isinstance(m, dict):
-                    out.append({
-                        "id": m.get("id"),
-                        "score": m.get("score"),
-                        "metadata": m.get("metadata"),
-                    })
-                else:
-                    out.append({
-                        "id": getattr(m, "id", None),
-                        "score": getattr(m, "score", None),
-                        "metadata": getattr(m, "metadata", None),
-                    })
-            return out
+                response = _query_with_timeout(name, namespace, embeddings[0], payload.top_k)
+                rows = response.get("matches", []) if isinstance(response, dict) else response.matches
+                return [m if isinstance(m, dict) else
+                        {"id": m.id, "score": m.score, "metadata": m.metadata} for m in rows]
+            except Exception:
+                logger.warning("Memory index query unavailable")
+                return []
 
-        # 2) Primär: per‑Avatar Index
-        results = _run_query(primary_index)
-        if not results and enable_fallback and base_index != primary_index:
-            try:
-                logger.info(f"PINECONE query fallback: primary='{primary_index}' empty → trying base='{base_index}' ns='{namespace}'")
-                results = _run_query(base_index)
-            except Exception as _e:
-                logger.warning(f"PINECONE fallback query error: {_e}")
-
-        # 3) Antwort
-        return QueryResponse(namespace=namespace, results=results)
-    except Exception as e:
-        # Nicht mehr fehlschlagen lassen – liefere einfach leeren Kontext
-        logger.warning(f"Pinecone-Query-Fehler (toleriert): {e}")
-        return QueryResponse(namespace=f"{payload.user_id}_{payload.avatar_id}", results=[])
-
+        # Both targets may hold active files, even while the primary returns older hits.
+        historical = os.getenv("PINECONE_GLOBAL_INDEX", "sunriza26-avatar-data")
+        targets = list(dict.fromkeys([primary, base, PINECONE_INDEX, historical] if legacy_base else [primary, base]))
+        with ThreadPoolExecutor(max_workers=len(targets)) as workers:
+            by_index = list(workers.map(lookup, targets))
+        rows = [row for name, group in zip(targets, by_index) for row in group
+                if legacy_base or name == primary or (row.get("metadata") or {}).get("source_id")]
+        rows = visible_matches(db, uid, aid, rows)
+        by_id = {}
+        for row in sorted(rows, key=lambda r: r.get("score") or 0, reverse=True):
+            by_id.setdefault(row.get("id"), row)
+        return QueryResponse(namespace=namespace, results=list(by_id.values())[:payload.top_k])
+    except Exception:
+        logger.warning("Memory query unavailable")
+        return QueryResponse(namespace=namespace, results=[])
 
 class ChatRequest(BaseModel):
+    media_scope: dict | None = None
+    utc_offset_minutes: int = 0
+    turn_id: str | None = None
     user_id: str
     avatar_id: str
     message: str
@@ -1724,6 +1723,8 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
+    speakTriggered: bool = False
+    speechStatus: str = "notRequested"
     answer: str
     used_context: List[Dict[str, Any]]
     tts_audio_b64: str | None = None
@@ -1756,193 +1757,12 @@ class DebugUpsertRequest(BaseModel):
 class DebugEmbeddingRequest(BaseModel):
     text: str = "hello from debug"
 
-class CreateVoiceFromAudioRequest(BaseModel):
-    user_id: str
-    avatar_id: str
-    audio_urls: List[str]
-    name: str | None = None
-    voice_id: str | None = None  # Wenn gesetzt: bestehende Stimme updaten statt neu anlegen
-    dialect: str | None = None   # z. B. "de-DE", "de-AT", "en-US"
-    tempo: float | None = None   # z. B. 0.8 .. 1.2 (Meta-Label)
-    stability: float | None = None
-    similarity: float | None = None
+from .training_proxy import forward_voice_order
 
-class CreateVoiceFromAudioResponse(BaseModel):
-    voice_id: str
-    name: str
 
-@app.post("/avatar/voice/create", response_model=CreateVoiceFromAudioResponse)
-def create_eleven_voice(payload: CreateVoiceFromAudioRequest) -> CreateVoiceFromAudioResponse:
-    key = os.getenv("ELEVENLABS_API_KEY")
-    if not key:
-        raise HTTPException(status_code=400, detail="ELEVENLABS_API_KEY fehlt")
-
-    # Lade die Audios (max 3) herunter und sende an ElevenLabs API
-    files = []
-    try:
-        for i, url in enumerate(payload.audio_urls[:3]):
-            r = requests.get(url, timeout=60)
-            r.raise_for_status()
-            ctype = r.headers.get('content-type', 'application/octet-stream')
-            ext = '.wav' if 'wav' in ctype else ('.m4a' if ('mp4' in ctype or 'm4a' in ctype) else '.mp3')
-            files.append((f"files", (f"sample_{i}{ext}", r.content, ctype)))
-
-        voice_name = payload.name or f"avatar_{payload.avatar_id}"
-        headers = {"xi-api-key": key}
-
-        # Hilfsfunktionen für robustes Löschen
-        def _safe_delete_voice(vid: str) -> bool:
-            try:
-                dr = requests.delete(
-                    f"https://api.elevenlabs.io/v1/voices/{vid}",
-                    headers=headers,
-                    timeout=30,
-                )
-                # ElevenLabs kann 204 No Content zurückgeben → akzeptiere jedes 2xx
-                if 200 <= dr.status_code < 300:
-                    logger.info(f"ElevenLabs Stimme gelöscht: {vid} ({dr.status_code})")
-                    return True
-                logger.warning(f"Delete fehlgeschlagen {vid}: {dr.status_code} {dr.text}")
-                return False
-            except Exception as _e:
-                logger.warning(f"Delete Exception {vid}: {_e}")
-                return False
-
-        def _cleanup_voices_by_name(vname: str, keep_id: str | None = None) -> int:
-            try:
-                gr = requests.get(
-                    "https://api.elevenlabs.io/v1/voices",
-                    headers=headers,
-                    timeout=30,
-                )
-                gr.raise_for_status()
-                data = gr.json() or {}
-                voices = data.get("voices", []) or []
-                deleted = 0
-                for v in voices:
-                    vid = (v or {}).get("voice_id")
-                    nm = (v or {}).get("name")
-                    if not vid or not nm:
-                        continue
-                    # Ziel: alle Stimmen mit gleichem Namen oder Präfix entfernen, außer optional keep_id
-                    if (nm == vname or nm.startswith(vname)) and (keep_id is None or vid != keep_id):
-                        if _safe_delete_voice(vid):
-                            deleted += 1
-                return deleted
-            except Exception as _e:
-                logger.warning(f"Cleanup by name Fehler: {_e}")
-                return 0
-
-        def _cleanup_voices_by_names(vnames: list[str], keep_id: str | None = None) -> int:
-            total = 0
-            seen: set[str] = set()
-            for n in vnames:
-                if not n or n in seen:
-                    continue
-                seen.add(n)
-                total += _cleanup_voices_by_name(n, keep_id=keep_id)
-            return total
-
-        # Namen vorbereiten (kanonisch + evtl. Displayname)
-        canonical_name = f"avatar_{payload.avatar_id}"
-        candidate_names = list({canonical_name, voice_name})
-
-        # Alte Stimme löschen, falls vorhanden
-        logger.info(f"Voice ID zum Löschen: '{payload.voice_id}'")
-        if payload.voice_id and payload.voice_id.strip() and payload.voice_id != "__CLONE__":
-            _safe_delete_voice(payload.voice_id.strip())
-        else:
-            logger.info("Keine alte Stimme zum Löschen gefunden")
-
-        # Hinweis: Aufwändiges Namens-Cleanup jetzt asynchron (siehe unten)
-
-        # Neue Stimme anlegen (Labels für Metadaten wie Dialekt/Tempo mitschicken)
-        labels: dict[str, str] = {}
-        if payload.dialect:
-            labels["dialect"] = str(payload.dialect)
-        if payload.tempo is not None:
-            try:
-                labels["tempo"] = f"{float(payload.tempo):.2f}"
-            except Exception:
-                labels["tempo"] = str(payload.tempo)
-        if payload.stability is not None:
-            try:
-                labels["stability"] = f"{float(payload.stability):.2f}"
-            except Exception:
-                labels["stability"] = str(payload.stability)
-        if payload.similarity is not None:
-            try:
-                labels["similarity"] = f"{float(payload.similarity):.2f}"
-            except Exception:
-                labels["similarity"] = str(payload.similarity)
-
-        data = {"name": canonical_name}
-        if labels:
-            # ElevenLabs akzeptiert labels als JSON-String im multipart Feld "labels"
-            data["labels"] = json.dumps(labels)
-        r = requests.post(
-            "https://api.elevenlabs.io/v1/voices/add",
-            headers={**headers, "Accept": "application/json"},
-            data=data,
-            files=files,
-            timeout=120,
-        )
-        r.raise_for_status()
-        res = r.json()
-        voice_id = res.get("voice_id") or res.get("id")
-        name = res.get("name") or canonical_name
-        if not voice_id:
-            raise HTTPException(status_code=500, detail="ElevenLabs: voice_id fehlt in Antwort")
-        # Nach-Cleanup asynchron ausführen, um Latenz zu minimieren
-        try:
-            def _async_cleanup():
-                try:
-                    _cleanup_voices_by_names([name] + candidate_names, keep_id=voice_id)
-                except Exception as _e:
-                    logger.warning(f"Async Cleanup Fehler: {_e}")
-            threading.Thread(target=_async_cleanup, daemon=True).start()
-        except Exception as _e:
-            logger.warning(f"Async Cleanup Start Fehler: {_e}")
-        # Voice-State zentral speichern (Firestore), falls verfügbar
-        try:
-            if FIREBASE_AVAILABLE and db:
-                doc_ref = db.collection("users").document(payload.user_id).collection("avatars").document(payload.avatar_id)
-                voice_state = {
-                    "elevenVoiceId": voice_id,
-                    "name": name,
-                }
-                # Labels in Voice-State übernehmen
-                if payload.dialect:
-                    voice_state["dialect"] = str(payload.dialect)
-                if payload.tempo is not None:
-                    try:
-                        voice_state["tempo"] = float(payload.tempo)
-                    except Exception:
-                        pass
-                if payload.stability is not None:
-                    try:
-                        voice_state["stability"] = float(payload.stability)
-                    except Exception:
-                        pass
-                if payload.similarity is not None:
-                    try:
-                        voice_state["similarity"] = float(payload.similarity)
-                    except Exception:
-                        pass
-                doc_ref.set({
-                    "training": {"voice": voice_state},
-                    "updatedAt": firestore.SERVER_TIMESTAMP if FIREBASE_AVAILABLE else int(time.time()*1000),
-                }, merge=True)
-        except Exception as _e:
-            logger.warning(f"Voice-State Persist Fehler: {_e}")
-
-        return CreateVoiceFromAudioResponse(voice_id=voice_id, name=name)
-    except requests.HTTPError as e:
-        logger.exception("ElevenLabs Voice Create HTTPError")
-        raise HTTPException(status_code=e.response.status_code, detail=f"ElevenLabs: {e.response.text}")
-    except Exception as e:
-        logger.exception("ElevenLabs Voice Create Fehler")
-        raise HTTPException(status_code=500, detail=f"ElevenLabs Voice Create Fehler: {e}")
+@app.post("/avatar/voice/create")
+async def create_eleven_voice(request: Request):
+    return await forward_voice_order(request)
 
 
 class TTSRequest(BaseModel):
@@ -1957,6 +1777,8 @@ class TTSRequest(BaseModel):
 
 @app.post("/avatar/tts")
 def tts_endpoint(req: TTSRequest):
+    if os.getenv("LIVE_VOICE_CHAT") != "1":
+        raise HTTPException(status_code=404)
     key = os.getenv("ELEVENLABS_API_KEY")
     if not key:
         raise HTTPException(status_code=400, detail="ELEVENLABS_API_KEY fehlt")
@@ -2227,7 +2049,7 @@ def _write_voice_state(user_id: str, avatar_id: str, voice: Dict[str, Any]) -> b
         return False
 
 
-@app.post("/avatar/voice/state/get")
+@app.post("/avatar/voice/state/get", dependencies=[Depends(authorize_avatar)])
 def get_voice_state(payload: VoiceStateGetRequest) -> Dict[str, Any]:
     try:
         state = _read_voice_state(payload.user_id, payload.avatar_id)
@@ -2236,7 +2058,7 @@ def get_voice_state(payload: VoiceStateGetRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Voice-State Get Fehler: {e}")
 
 
-@app.post("/avatar/voice/state/set")
+@app.post("/avatar/voice/state/set", dependencies=[Depends(authorize_avatar)])
 def set_voice_state(payload: VoiceStateSetRequest) -> Dict[str, Any]:
     try:
         ok = _write_voice_state(payload.user_id, payload.avatar_id, payload.voice.model_dump())
@@ -2248,8 +2070,36 @@ def set_voice_state(payload: VoiceStateSetRequest) -> Dict[str, Any]:
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Voice-State Set Fehler: {e}")
 
-@app.post("/avatar/chat", response_model=ChatResponse)
+@app.post("/avatar/chat", dependencies=[Depends(authorize_avatar)], response_model=ChatResponse)
 def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
+    from .chat_turn import ChatTurn
+    turn = None
+    source_message_id = None
+    if payload.turn_id is not None:
+        turn = ChatTurn(db, payload.user_id, payload.avatar_id, payload.turn_id, payload.message)
+        answer = turn.begin()
+        if answer is not None:
+            return ChatResponse(answer=answer, used_context=[], chat_id=turn.chat.id,
+                                speakTriggered=turn.speech_status == "accepted", speechStatus=turn.speech_status)
+        source_message_id = turn.question.id
+    else:
+        # Older Flutter clients persist the question before POST. Never guess a fact source.
+        try:
+            latest = db.collection("avatarUserChats").document(f"{payload.user_id}_{payload.avatar_id}") \
+                .collection("messages").order_by("timestamp", direction=firestore.Query.DESCENDING).limit(1).get()
+            if latest and latest[0].get("sender") == "user" and latest[0].get("content") == payload.message:
+                source_message_id = latest[0].id
+        except Exception:
+            pass
+    try:
+        return _generate_chat_answer(payload, request, turn, source_message_id)
+    except Exception:
+        if turn:
+            turn.release()
+        raise
+
+
+def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_message_id) -> ChatResponse:
     # 0) Sprache klassifizieren: klare Fremdsprache vs. gemischt (unter Berücksichtigung der Nutzer-Sprache)
     def _classify_language(text: str, user_lang_hint: str | None) -> dict:
         try:
@@ -2313,17 +2163,7 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
     threading.Thread(target=_run_daily_summary, daemon=True).start()
     
     # 3) RAG Query + Sprach-Klassifizierung PARALLEL ausführen (spart 1-2s)
-    try:
-        client_ip = "?"
-        try:
-            client_ip = request.client.host if request and request.client else "?"
-        except Exception:
-            client_ip = "?"
-        logger.info(
-            f"CHAT_RAG_CALL uid='{payload.user_id}' avatar='{payload.avatar_id}' top_k={payload.top_k} msg_len={len(payload.message or '')} ip='{client_ip}' message='{(payload.message or '').strip()[:200]}'"
-        )
-    except Exception:
-        pass
+    logger.info("CHAT_RAG_CALL length=%d top_k=%d", len(payload.message), payload.top_k)
     
     _tk = max(10, min(int(payload.top_k or 5), 20))
     
@@ -2346,16 +2186,28 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
         cls_result = lang_future.result()
     context_items = qres.results
     context_texts = []
+    try:
+        project = firebase_admin.get_app().project_id
+        extra = requests.post(f"https://us-central1-{project}.cloudfunctions.net/preparedChatContext",
+                              headers={"Authorization": request.headers["Authorization"]},
+                              json={"data":{"avatarId":payload.avatar_id, "query":payload.message,
+                                            "scope":payload.media_scope, "utcOffsetMinutes":payload.utc_offset_minutes}},
+                              timeout=8, allow_redirects=False)
+        if extra.ok:
+            context_texts.extend("- " + t for t in extra.json()["result"]["texts"] if isinstance(t, str))
+    except Exception:
+        logger.warning("Prepared answers unavailable for this turn")
+
     for it in context_items:
         md = it.get("metadata") or {}
         t = md.get("text")
         if t:
             context_texts.append(f"- {t}")
-    effective_avatar_name = (payload.avatar_name or "").strip()
-    if not effective_avatar_name:
-        _nm = _read_avatar_name(payload.user_id, payload.avatar_id)
-        if _nm:
-            effective_avatar_name = _nm
+    avatar = request.state.avatar
+    owner = avatar.get("userId") == payload.user_id
+    effective_avatar_name = next((avatar[key].strip() for key in ("nickname", "firstName", "lastName")
+                                  if (owner or avatar.get(key + "Public") is True)
+                                  and isinstance(avatar.get(key), str) and avatar[key].strip()), "")
     if context_texts:
         # bereite Namensvarianten vor (Vorname, Nachname, Spitzname, Frau <Nachname>)
         name_variants = []
@@ -2492,9 +2344,7 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
     except Exception:
         pass
     if context_block:
-        name_hint = (payload.avatar_name or "").strip()
-        if not name_hint and effective_avatar_name:
-            name_hint = effective_avatar_name
+        name_hint = effective_avatar_name
         name_clause = f" (dein Name: {name_hint})" if name_hint else ""
         user_msg = (
             f"Kontext:\n{context_block}\n\nFrage: {payload.message}\n"
@@ -2538,10 +2388,11 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
         # TTS: bevorzugt ElevenLabs, sonst Google TTS
         # AUTO-FALLBACK: Bei Fehler/Timeout → skip TTS, return Text sofort
         tts_b64 = None
-        tts_enabled = os.getenv("TTS_ENABLED", "1").strip().lower() not in ("0", "false", "off")
+        tts_enabled = os.getenv("LIVE_VOICE_CHAT") == "1" and os.getenv("TTS_ENABLED", "1").strip().lower() not in ("0", "false", "off")
         if tts_enabled:
             eleven_key = os.getenv("ELEVENLABS_API_KEY")
-            eleven_voice_id = payload.voice_id or os.getenv("ELEVEN_VOICE_ID")  # optional
+            voice = (request.state.avatar.get("training") or {}).get("voice") or {}
+            eleven_voice_id = voice.get("elevenVoiceId") or os.getenv("ELEVEN_VOICE_ID")
             if eleven_key:
                 try:
                     vid = eleven_voice_id or "21m00Tcm4TlvDq8ikWAM"  # Standard‑Stimme
@@ -2565,9 +2416,9 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
                     r.raise_for_status()
                     tts_b64 = base64.b64encode(r.content).decode("utf-8")
                 except Exception as e:
-                    logger.warning("ELEVENLABS_TTS_SKIP reason='%s' → text-only response", str(e)[:100])
+                    logger.warning("ELEVENLABS_TTS_SKIP (%s)", type(e).__name__)
                     tts_b64 = None
-        if not tts_b64:
+        if tts_enabled and not tts_b64:
             try:
                 tts_client = texttospeech.TextToSpeechClient()
                 synthesis_input = texttospeech.SynthesisInput(text=answer)
@@ -2588,46 +2439,41 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
             except Exception:
                 tts_b64 = None
 
+        if turn:
+            turn.finish(answer)
         fact_candidates: list[Dict[str, Any]] = []
         chat_id = None
         try:
-            # Frontend speichert Messages! Backend speichert NUR Facts/Pinecone
+            # Only the winner of a turn starts answer-dependent background work.
             chat_id = f"{payload.user_id}_{payload.avatar_id}"
 
             # Fakten-Extraktion asynchron (blockiert Chat nicht)
-            if os.getenv("CHAT_FACT_SCANNER", "1") == "1":
+            if source_message_id and os.getenv("CHAT_FACT_SCANNER", "1") == "1":
                 def _run_fact_extraction():
                     try:
                         extracted = _extract_chat_facts(
                             user_id=payload.user_id,
                             avatar_id=payload.avatar_id,
-                            source_message_id=avatar_msg_id,
+                            source_message_id=source_message_id,
                             user_text=payload.message,
                             avatar_text=answer,
                         )
                         for fact in extracted:
                             if not _should_store_fact(fact):
-                                logger.info("CHAT_FACT_SKIP text='%s'", fact.get('fact_text'))
+                                logger.info("CHAT_FACT_SKIP")
                                 continue
                             stored = _store_chat_fact(
                                 user_id=payload.user_id,
                                 avatar_id=payload.avatar_id,
-                                source_message_id=fact.get("source_message_id") or avatar_msg_id,
+                                source_message_id=source_message_id,
                                 fact_text=fact.get("fact_text", ""),
                                 confidence=float(fact.get("confidence", 0.6)),
                                 scope=str(fact.get("scope", "avatar")),
                             )
                             if stored:
-                                logger.info(
-                                    "CHAT_FACT_FOUND uid='%s' avatar='%s' fact_id='%s' text='%s' conf=%.2f",
-                                    payload.user_id,
-                                    payload.avatar_id,
-                                    stored.get("fact_id"),
-                                    stored.get("fact_text"),
-                                    stored.get("confidence", 0.0),
-                                )
+                                logger.info("CHAT_FACT_FOUND")
                     except Exception as _fe:
-                        logger.warning(f"CHAT_FACT_SCANNER Fehler: {_fe}")
+                        logger.warning("CHAT_FACT_SCANNER failed (%s)", type(_fe).__name__)
                 threading.Thread(target=_run_fact_extraction, daemon=True).start()
 
             # Chat-Storage in Pinecone asynchron (optional, blockiert nicht)
@@ -2636,11 +2482,11 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
                     try:
                         _store_chat_in_pinecone(payload.user_id, payload.avatar_id, payload.message, answer)
                     except Exception as e:
-                        logger.warning(f"Chat Pinecone Storage Fehler: {e}")
+                        logger.warning("Chat vector storage failed (%s)", type(e).__name__)
                 threading.Thread(target=_run_pinecone_storage, daemon=True).start()
 
         except Exception as e:
-            logger.warning(f"Chat-Storage Fehler: {e}")
+            logger.warning("Chat storage failed (%s)", type(e).__name__)
             chat_id = None
 
         return ChatResponse(
@@ -2651,12 +2497,14 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
             fact_candidates=fact_candidates or None,
         )
     except Exception as e:
-        logger.exception("Chat-Fehler")
-        raise HTTPException(status_code=500, detail=f"Chat-Fehler: {e}")
+        if isinstance(e, HTTPException):
+            raise
+        logger.warning("Chat generation failed (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Chat generation failed") from e
 
     
 
-@app.post("/avatar/chat/history", response_model=ChatHistoryResponse)
+@app.post("/avatar/chat/history", dependencies=[Depends(authorize_avatar)], response_model=ChatHistoryResponse)
 def get_chat_history(payload: ChatHistoryRequest) -> ChatHistoryResponse:
     """Holt Chat-Verlauf für 'Ältere Nachrichten anzeigen' Button."""
     try:
@@ -2669,18 +2517,18 @@ def get_chat_history(payload: ChatHistoryRequest) -> ChatHistoryResponse:
         messages = [ChatMessage(**msg) for msg in message_dicts]
         return ChatHistoryResponse(messages=messages, has_more=has_more)
     except Exception as e:
-        logger.exception("Chat-History Fehler")
-        raise HTTPException(status_code=500, detail=f"Chat-History Fehler: {e}")
+        logger.warning("Chat history unavailable (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Chat history unavailable") from e
 
 
-@app.post("/avatar/memory/insert", response_model=InsertResponse)
+@app.post("/avatar/memory/insert", dependencies=[Depends(authorize_avatar)], response_model=InsertResponse)
 def insert_avatar_memory(payload: InsertRequest) -> InsertResponse:
     """Synchroner Insert mit komplexer Chunk-Logik für Avatar-BRAIN-System."""
     logger.info("MEMORY_INSERT running synchronously")
     return _process_memory_insert(payload)
 
 
-@app.post("/debug/upsert", response_model=InsertResponse)
+@app.post("/debug/upsert", dependencies=[Depends(authorize_avatar)], response_model=InsertResponse)
 def debug_upsert(payload: DebugUpsertRequest) -> InsertResponse:
     """Debug: Upsert ohne OpenAI – erzwingt Index/Namespace und legt 1 Dummy-Vector an."""
     namespace = f"{payload.user_id}_{payload.avatar_id}"
@@ -2710,7 +2558,7 @@ def debug_upsert(payload: DebugUpsertRequest) -> InsertResponse:
     return InsertResponse(namespace=namespace, inserted=1, index_name=index_name, model=EMBEDDING_MODEL)
 
 
-@app.post("/debug/embedding")
+@app.post("/debug/embedding", dependencies=[Depends(authorize_diagnostics)])
 def debug_embedding(req: DebugEmbeddingRequest) -> Dict[str, Any]:
     """Testet Mistral Embeddings direkt und liefert Dimension & Dauer zurück."""
     try:
@@ -2735,8 +2583,8 @@ def debug_embedding(req: DebugEmbeddingRequest) -> Dict[str, Any]:
         ms = int((time.time() - t0) * 1000)
         return {"ok": True, "dim": len(vec), "ms": ms, "model": EMBEDDING_MODEL}
     except Exception as e:
-        logger.exception("Debug-Embedding-Fehler")
-        return {"ok": False, "error": str(e)}
+        logger.warning("Embedding diagnostic failed (%s)", type(e).__name__)
+        raise HTTPException(503, "Embedding diagnostic unavailable") from None
 
 
 # Avatar Info (z. B. Bild-URL) für Agent/Client
@@ -2747,7 +2595,7 @@ class AvatarInfoRequest(BaseModel):
 class AvatarInfoResponse(BaseModel):
     avatar_image_url: str | None = None
 
-@app.post("/avatar/info", response_model=AvatarInfoResponse)
+@app.post("/avatar/info", dependencies=[Depends(authorize_avatar)], response_model=AvatarInfoResponse)
 def get_avatar_info(payload: AvatarInfoRequest) -> AvatarInfoResponse:
     try:
         if not FIREBASE_AVAILABLE or not db:
@@ -2880,7 +2728,7 @@ def _fact_doc_to_item(doc: Dict[str, Any]) -> FactItem:
 
 
 # Fakten-Review: Liste
-@app.post("/avatar/facts/list", response_model=FactListResponse)
+@app.post("/avatar/facts/list", dependencies=[Depends(authorize_avatar)], response_model=FactListResponse)
 def list_avatar_facts(payload: FactListRequest) -> FactListResponse:
     if not FIREBASE_AVAILABLE or not db:
         # Fallback: leere Liste statt Fehler, damit Frontend nicht crasht
@@ -2949,13 +2797,13 @@ def list_avatar_facts(payload: FactListRequest) -> FactListResponse:
 
 
 # Optionaler Alias als GET (zur leichteren Diagnose im Browser)
-@app.get("/avatar/facts/list")
+@app.get("/avatar/facts/list", dependencies=[Depends(authorize_avatar)])
 def list_avatar_facts_get(user_id: str, avatar_id: str, status: str = "pending", limit: int = 20, cursor: Optional[int] = None) -> FactListResponse:
     return list_avatar_facts(FactListRequest(user_id=user_id, avatar_id=avatar_id, status=status, limit=limit, cursor=cursor))
 
 
 # Fakten-Review: Status ändern
-@app.post("/avatar/facts/update", response_model=FactUpdateResponse)
+@app.post("/avatar/facts/update", dependencies=[Depends(authorize_avatar)], response_model=FactUpdateResponse)
 def update_avatar_fact(payload: FactUpdateRequest) -> FactUpdateResponse:
     if not FIREBASE_AVAILABLE or not db:
         raise HTTPException(status_code=500, detail="Firestore nicht verfügbar")
@@ -3081,36 +2929,5 @@ async def get_elevenlabs_voices():
 
 @app.post("/api/elevenlabs/clone")
 async def clone_elevenlabs_voice(request: Request):
-    """
-    Proxy für ElevenLabs Voice Clone API
-    
-    Umgeht Flutter SSL-Handshake Problem mit ElevenLabs API
-    """
-    import aiohttp
-    
-    api_key = os.getenv("ELEVENLABS_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="ELEVENLABS_API_KEY not configured")
-    
-    try:
-        # Get JSON body
-        body = await request.json()
-        
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                "https://api.elevenlabs.io/v1/voices/add",
-                headers={
-                    "xi-api-key": api_key,
-                    "Content-Type": "application/json"
-                },
-                json=body
-            ) as resp:
-                if resp.status not in [200, 201]:
-                    error_text = await resp.text()
-                    raise HTTPException(status_code=resp.status, detail=f"ElevenLabs API error: {error_text}")
-                
-                data = await resp.json()
-                return data
-    except aiohttp.ClientError as e:
-        raise HTTPException(status_code=500, detail=f"Failed to clone voice: {str(e)}")
+    return await forward_voice_order(request)
 

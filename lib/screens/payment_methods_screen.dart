@@ -1,4 +1,9 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../services/localization_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
@@ -13,107 +18,219 @@ class PaymentMethodsScreen extends StatefulWidget {
   State<PaymentMethodsScreen> createState() => _PaymentMethodsScreenState();
 }
 
-class _PaymentMethodsScreenState extends State<PaymentMethodsScreen> {
+class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
+    with WidgetsBindingObserver {
   UserProfile? _userProfile;
   List<PaymentMethodData> _paymentMethods = [];
+  StreamSubscription<User?>? _account;
   bool _loading = true;
+  bool _loadFailed = false;
+  bool _adding = false;
+  bool _withdrawing = false;
+  Stream<DocumentSnapshot<Map<String, dynamic>>>? _wallet;
+  bool _openedCheckout = false;
+  String? _requestId;
+  String? _loadedUid;
+  int _read = 0;
 
   @override
   void initState() {
     super.initState();
-    _loadData();
+    WidgetsBinding.instance.addObserver(this);
+    _account = FirebaseAuth.instance.authStateChanges().listen((account) {
+      _wallet = account == null
+          ? null
+          : FirebaseFirestore.instance
+                .collection('users')
+                .doc(account.uid)
+                .snapshots();
+      _requestId = null;
+      _adding = false;
+      _openedCheckout = false;
+      _loadData();
+    });
+    if (Uri.base.queryParameters['card_setup'] == 'cancelled') {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _notice('auth.errorCancelledPopup');
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _openedCheckout) {
+      _openedCheckout = false;
+      _requestId = null;
+      _loadData();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _account?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _withdraw(String? pendingId) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (_withdrawing || uid == null || _loadedUid != uid) return;
+    bool current() => mounted && uid == FirebaseAuth.instance.currentUser?.uid;
+    final locale = context.read<LocalizationService>();
+    final money = NumberFormat.simpleCurrency(
+      locale: locale.activeCode,
+      name: 'EUR',
+    );
+    setState(() => _withdrawing = true);
+    try {
+      final fn = FirebaseFunctions.instance.httpsCallable('sellerWithdrawal');
+      final quote = pendingId == null
+          ? Map<String, dynamic>.from(
+              (await fn.call({'action': 'quote'})).data as Map,
+            )
+          : <String, dynamic>{'pending': pendingId};
+      if (!current()) return;
+      final id = quote['pending'] ?? quote['id'];
+      if (quote['pending'] == null) {
+        String line(String key, num cents) =>
+            '${locale.t(key)}  ${money.format(cents / 100)}';
+        final lines = [
+          line('wallet.available', quote['gross']),
+          line('wallet.fee', quote['fee']),
+          line('wallet.net', quote['net']),
+          locale.t('wallet.bankSchedule'),
+          if (quote['direct'] == true) locale.t('wallet.directFee'),
+        ];
+        if (!mounted) return;
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(locale.t('wallet.withdrawal')),
+            content: SingleChildScrollView(child: Text(lines.join('\n\n'))),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(locale.t('buttons.cancel')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(locale.t('wallet.withdrawal')),
+              ),
+            ],
+          ),
+        );
+        if (ok != true || !current()) return;
+      }
+      final result = await fn.call({...quote, 'id': id, 'action': 'confirm'});
+      if (!current()) return;
+      _notice(switch (result.data['state']) {
+        'sent' => 'wallet.sent',
+        'cancelled' => 'auth.errorCancelledPopup',
+        _ => 'training.pending',
+      });
+      await _loadData();
+    } on FirebaseFunctionsException catch (error) {
+      if (!current()) return;
+      final details = error.details;
+      final reason = details is Map ? details['reason'] : null;
+      _notice(switch (reason) {
+        'frozen' => 'wallet.held',
+        'tariff_missing' => 'wallet.noTariff',
+        'fee_exceeds_proceeds' || 'insufficient' => 'wallet.low',
+        'account_unavailable' => 'wallet.connect',
+        'settlement_pending' => 'training.pending',
+        _ =>
+          error.code == 'unavailable'
+              ? 'auth.errorNetworkFailed'
+              : 'wallet.unavailable',
+      });
+    } catch (_) {
+      if (current()) _notice('wallet.unavailable');
+    } finally {
+      if (mounted) setState(() => _withdrawing = false);
+    }
+  }
+
+  void _notice(String key) {
+    final message = context.read<LocalizationService>().t(key);
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _loadData() async {
-    setState(() => _loading = true);
-    try {
-      await _loadUserProfile();
-      await _loadPaymentMethods();
-    } catch (e) {
-      debugPrint('Fehler beim Laden: $e');
-    } finally {
-      if (mounted) {
-        setState(() => _loading = false);
+    if (!mounted) return;
+    final sequence = ++_read;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    setState(() {
+      if (uid != _loadedUid || uid == null) {
+        _loadedUid = null;
+        _userProfile = null;
+        _paymentMethods = [];
       }
-    }
-  }
-
-  Future<void> _loadUserProfile() async {
-    final userId = FirebaseAuth.instance.currentUser?.uid;
-    if (userId == null) return;
-
-    final doc = await FirebaseFirestore.instance
-        .collection('users')
-        .doc(userId)
-        .get();
-    if (doc.exists) {
-      _userProfile = UserProfile.fromMap(doc.data()!);
-    }
-  }
-
-  Future<void> _loadPaymentMethods() async {
+      _loading = uid != null && _loadedUid == null;
+      _loadFailed = false;
+    });
+    if (uid == null) return;
     try {
-      final callable = FirebaseFunctions.instance.httpsCallable(
-        'getPaymentMethods',
-      );
-      final result = await callable.call();
-      final methods = (result.data['paymentMethods'] as List<dynamic>?) ?? [];
-
+      final (profile, cards) = await (
+        FirebaseFirestore.instance.collection('users').doc(uid).get(),
+        FirebaseFunctions.instance.httpsCallable('getPaymentMethods').call(),
+      ).wait;
+      if (!mounted ||
+          _read != sequence ||
+          FirebaseAuth.instance.currentUser?.uid != uid) {
+        return;
+      }
+      final rows = cards.data['paymentMethods'] as List;
       setState(() {
-        _paymentMethods = methods
-            .map((m) => PaymentMethodData.fromMap(m))
+        _loadedUid = uid;
+        _userProfile = profile.exists
+            ? UserProfile.fromMap({...profile.data()!, 'uid': uid})
+            : null;
+        _paymentMethods = rows
+            .map(
+              (row) => PaymentMethodData.fromMap(
+                Map<String, dynamic>.from(row as Map),
+              ),
+            )
             .toList();
       });
-    } catch (e) {
-      debugPrint('Fehler beim Laden der Zahlungsmethoden: $e');
+    } catch (_) {
+      if (mounted && _read == sequence) setState(() => _loadFailed = true);
+    } finally {
+      if (mounted && _read == sequence) setState(() => _loading = false);
     }
   }
 
   Future<void> _addPaymentMethod() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (_adding || uid == null) return;
+    setState(() => _adding = true);
+    _requestId ??= FirebaseFirestore.instance.collection('users').doc().id;
     try {
-      // Setup Intent erstellen
-      final callable = FirebaseFunctions.instance.httpsCallable(
-        'createSetupIntent',
+      final checkout = await FirebaseFunctions.instance
+          .httpsCallable('createCardSetupCheckout')
+          .call({'requestId': _requestId});
+      if (!mounted || uid != FirebaseAuth.instance.currentUser?.uid) return;
+      final url = Uri.parse(checkout.data['url'] as String);
+      if (url.scheme != 'https') throw const FormatException();
+      _openedCheckout = true;
+      final opened = await launchUrl(
+        url,
+        mode: LaunchMode.externalApplication,
+        webOnlyWindowName: '_self',
       );
-      final result = await callable.call();
-      final clientSecret = result.data['clientSecret'] as String?;
-
-      if (clientSecret == null) {
-        throw Exception('Kein Client Secret erhalten');
+      if (!opened) throw StateError('Checkout unavailable');
+    } catch (_) {
+      if (mounted && uid == FirebaseAuth.instance.currentUser?.uid) {
+        _openedCheckout = false;
+        _notice('avatars.details.saveFailed');
       }
-
-      // Hier würde normalerweise Stripe.js oder flutter_stripe aufgerufen werden
-      // Für jetzt: Placeholder-Dialog
-      if (!mounted) return;
-      showDialog(
-        context: context,
-        builder: (context) => AlertDialog(
-          backgroundColor: const Color(0xFF1A1A1A),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          title: const Text(
-            'Karte hinzufügen',
-            style: TextStyle(color: Colors.white),
-          ),
-          content: const Text(
-            'Stripe Checkout wird hier integriert.\n\n'
-            'In Production: flutter_stripe Package verwenden.',
-            style: TextStyle(color: Colors.white70, fontSize: 14),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Schließen'),
-            ),
-          ],
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
-      );
+    } finally {
+      if (mounted && uid == FirebaseAuth.instance.currentUser?.uid) {
+        setState(() => _adding = false);
+      }
     }
   }
 
@@ -130,7 +247,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen> {
       ).showSnackBar(const SnackBar(content: Text('Karte gelöscht')));
 
       // Neu laden
-      _loadPaymentMethods();
+      _loadData();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -152,7 +269,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen> {
       ).showSnackBar(const SnackBar(content: Text('Standard-Karte gesetzt')));
 
       // Neu laden
-      _loadPaymentMethods();
+      _loadData();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -162,30 +279,28 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen> {
   }
 
   Future<void> _openStripeDashboard() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) return;
     try {
-      final callable = FirebaseFunctions.instance.httpsCallable(
-        'createSellerDashboardLink',
-      );
-      final result = await callable.call();
-      final url = result.data['url'] as String?;
-
-      if (url == null) {
-        throw Exception('Keine Dashboard-URL erhalten');
+      final result = await FirebaseFunctions.instance
+          .httpsCallable('createSellerDashboardLink')
+          .call();
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+      final link = Uri.tryParse(result.data['url'] as String? ?? '');
+      if (link == null ||
+          link.scheme != 'https' ||
+          link.host.isEmpty ||
+          !await launchUrl(
+            link,
+            mode: LaunchMode.externalApplication,
+            webOnlyWindowName: '_self',
+          )) {
+        throw StateError('Dashboard unavailable');
       }
-
-      // URL öffnen (url_launcher)
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Stripe Dashboard wird geöffnet...')),
-      );
-
-      // FEHLT NOCH: url_launcher integrieren
-      debugPrint('Dashboard URL: $url');
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
-      );
+    } catch (_) {
+      if (mounted && FirebaseAuth.instance.currentUser?.uid == uid) {
+        _notice('training.failed');
+      }
     }
   }
 
@@ -251,7 +366,9 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen> {
 
         // + Karte hinzufügen
         ElevatedButton.icon(
-          onPressed: _addPaymentMethod,
+          onPressed: _adding || FirebaseAuth.instance.currentUser == null
+              ? null
+              : _addPaymentMethod,
           icon: const Icon(Icons.add),
           label: const Text('Karte hinzufügen'),
           style: ElevatedButton.styleFrom(
@@ -265,7 +382,15 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen> {
         const SizedBox(height: 16),
 
         // Karten-Liste
-        if (_paymentMethods.isEmpty)
+        if (_loadFailed)
+          IconButton(
+            onPressed: _loadData,
+            icon: const Icon(Icons.refresh),
+            tooltip: MaterialLocalizations.of(
+              context,
+            ).refreshIndicatorSemanticLabel,
+          ),
+        if (!_loadFailed && _paymentMethods.isEmpty)
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
@@ -549,6 +674,55 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen> {
               ),
               const SizedBox(height: 16),
 
+              StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+                key: ValueKey(user.uid),
+                stream: _wallet,
+                builder: (ctx, snapshot) {
+                  final locale = ctx.watch<LocalizationService>();
+                  if (snapshot.hasError) {
+                    return Text(locale.t('wallet.unavailable'));
+                  }
+                  if (!snapshot.hasData) return const LinearProgressIndicator();
+                  final wallet = snapshot.data?.data();
+                  if (wallet == null) {
+                    return Text(locale.t('wallet.unavailable'));
+                  }
+                  final available =
+                      (wallet['redeemableCredits'] as num?)?.toInt() ?? 0;
+                  final pending = wallet['pendingWithdrawal'] as String?;
+                  final held =
+                      wallet['creditsFrozen'] == true ||
+                      wallet['payoutsFrozen'] == true ||
+                      (wallet['sellerDebtCents'] ?? 0) > 0;
+                  final money = NumberFormat.simpleCurrency(
+                    locale: locale.activeCode,
+                    name: 'EUR',
+                  );
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${locale.t('wallet.available')}  ${money.format(available / 100)}',
+                      ),
+                      if (held) Text(locale.t('wallet.held')),
+                      TextButton(
+                        onPressed:
+                            _withdrawing ||
+                                (pending == null && (held || available <= 0))
+                            ? null
+                            : () => _withdraw(pending),
+                        child: Text(
+                          locale.t(
+                            pending == null
+                                ? 'wallet.withdrawal'
+                                : 'avatars.refreshTooltip',
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
               // Dashboard öffnen
               ElevatedButton.icon(
                 onPressed: _openStripeDashboard,

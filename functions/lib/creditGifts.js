@@ -1,0 +1,100 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.grantCreditGift = grantCreditGift;
+const admin = __importStar(require("firebase-admin"));
+const https_1 = require("firebase-functions/v2/https");
+const marketWallet_1 = require("./marketWallet");
+const centWallet_1 = require("./centWallet");
+// Called after principal authorization, or directly with project operator IAM.
+async function grantCreditGift(db, auth, issuer, input) {
+    var _a;
+    const { id, credits } = input;
+    const action = (_a = input.action) !== null && _a !== void 0 ? _a : 'gift';
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+    const actions = ['gift', 'debit', 'freeze', 'unfreeze', 'holdPayout', 'releasePayout'];
+    if (typeof action !== 'string' || !actions.includes(action) || reason.length > 500 || (action !== 'gift' && !reason))
+        throw new https_1.HttpsError('invalid-argument', 'Aktion und Begründung prüfen.');
+    const monetary = action === 'gift' || action === 'debit';
+    const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ||
+        !email || email.length > 254 || typeof credits !== 'number' || !Number.isSafeInteger(credits) || (monetary ? credits <= 0 : credits !== 0)) {
+        throw new https_1.HttpsError('invalid-argument', 'Eine registrierte E-Mail-Adresse und eine positive ganze Creditanzahl angeben.');
+    }
+    const gift = db.collection('adminCreditGifts').doc(id);
+    const replay = (doc) => {
+        var _a, _b;
+        if (doc.get('issuer') !== issuer || doc.get('email') !== email || doc.get('credits') !== credits || ((_a = doc.get('action')) !== null && _a !== void 0 ? _a : 'gift') !== action || ((_b = doc.get('reason')) !== null && _b !== void 0 ? _b : '') !== reason) {
+            throw new https_1.HttpsError('already-exists', 'Diese Buchungsnummer ist bereits vergeben.');
+        }
+        return { id, credits, balanceAfter: doc.get('balanceAfter') };
+    };
+    const existing = await gift.get();
+    if (existing.exists)
+        return replay(existing);
+    const recipient = await auth.getUserByEmail(email).catch((error) => {
+        if (error.code === 'auth/user-not-found' || error.code === 'auth/invalid-email') {
+            throw new https_1.HttpsError('not-found', 'Kein registriertes Konto mit dieser E-Mail-Adresse gefunden.');
+        }
+        throw error;
+    });
+    if (recipient.disabled && action === 'gift')
+        throw new https_1.HttpsError('failed-precondition', 'Das Empfängerkonto ist gesperrt.');
+    const profile = db.collection('users').doc(recipient.uid);
+    return db.runTransaction(async (tx) => {
+        const [prior, account] = await tx.getAll(gift, profile);
+        if (prior.exists)
+            return replay(prior);
+        if (!account.exists)
+            throw new https_1.HttpsError('failed-precondition', 'Das Hauau-Profil des Empfängers fehlt.');
+        const profileData = account.data();
+        let change;
+        if (action === 'gift')
+            change = (0, centWallet_1.walletChanges)(profileData, { credits });
+        else if (action === 'debit')
+            change = (0, marketWallet_1.debitWallet)(profileData, credits, true);
+        else
+            change = action === 'freeze' || action === 'unfreeze' ? { creditsFrozen: action === 'freeze' } : { payoutsFrozen: action === 'holdPayout' };
+        const balanceAfter = (0, centWallet_1.walletAmount)({ ...profileData, ...change });
+        const createdAt = admin.firestore.FieldValue.serverTimestamp();
+        tx.update(profile, change);
+        tx.create(gift, { issuer, userId: recipient.uid, email, action, reason, credits, balanceAfter, createdAt });
+        tx.create(profile.collection('transactions').doc((action === 'gift' ? 'gift_' : 'adj_') + id), {
+            type: action === 'gift' ? 'credit_gift' : 'wallet_adjustment', action, reason, userId: recipient.uid, credits: action === 'debit' ? -credits : credits, creditUnit: 'cent', status: 'completed', createdAt,
+        });
+        return { id, credits, balanceAfter };
+    });
+}
+//# sourceMappingURL=creditGifts.js.map

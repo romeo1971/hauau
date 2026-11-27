@@ -1,14 +1,73 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
 import '../services/moments_service.dart';
+import '../services/moment_page_enrichment.dart';
 import '../models/moment.dart';
 import '../theme/app_theme.dart';
 import '../services/localization_service.dart';
-import 'package:url_launcher/url_launcher.dart';
+import '../web/web_helpers.dart' as web;
 import '../widgets/app_drawer.dart';
 import '../widgets/moment_viewer.dart';
+
+/// Filter feedback when no visible row exists for the current library page.
+class MomentFilterStatus extends StatelessWidget {
+  const MomentFilterStatus({
+    super.key,
+    required this.searching,
+    required this.onContinue,
+  });
+  final bool searching;
+  final VoidCallback? onContinue;
+
+  @override
+  Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (searching)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12),
+                child: CircularProgressIndicator(),
+              ),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                loc.t(
+                  searching
+                      ? 'moments.searching'
+                      : onContinue == null
+                      ? 'moments.noMatches'
+                      : 'moments.noMatchesYet',
+                ),
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white70),
+              ),
+            ),
+            if (!searching && onContinue != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: FilledButton(
+                  onPressed: onContinue,
+                  child: Text(loc.t('moments.continueSearch')),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// MomentsScreen – zeigt die vom Nutzer angenommenen/gekauften Medien
 class MomentsScreen extends StatefulWidget {
@@ -20,8 +79,21 @@ class MomentsScreen extends StatefulWidget {
 
 class _MomentsScreenState extends State<MomentsScreen> {
   final _svc = MomentsService();
+  final _enrichment = MomentPageEnrichment();
   bool _loading = true;
+  final _downloading = <(String, bool, String)>{};
+  final _confirmedRemaining = <(String, bool, String), int>{};
   List<Moment> _items = [];
+  StreamSubscription<User?>? _authSubscription;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
+  _directorySubscription;
+  MomentArchive? _archive;
+  int? _resumePage;
+  int _request = 0;
+  bool _paging = false;
+  bool _failed = false;
+  Timer? _debounce;
+  final _recoveredUrls = <(String, bool, String), String>{};
   final TextEditingController _searchCtrl = TextEditingController();
   // Pagination
   final int _pageSize = 10;
@@ -36,7 +108,10 @@ class _MomentsScreenState extends State<MomentsScreen> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) {
+      _searchCtrl.clear();
+      _reset(user?.uid);
+    });
     // Auto-Refresh wenn neue Momente erstellt/gelöscht wurden
     MomentsService.refreshTicker.addListener(_onMomentsChanged);
   }
@@ -44,111 +119,274 @@ class _MomentsScreenState extends State<MomentsScreen> {
   @override
   void dispose() {
     MomentsService.refreshTicker.removeListener(_onMomentsChanged);
+    _enrichment.clear();
+    _authSubscription?.cancel();
+    _directorySubscription?.cancel();
+    _debounce?.cancel();
     _searchCtrl.dispose();
     super.dispose();
   }
 
-  void _onMomentsChanged() {
-    if (!mounted) return;
-    _load();
-  }
-  Future<void> _load() async {
-    setState(() => _loading = true);
+  Future<void> _download(Moment moment) async {
+    final key = moment.libraryKey;
+    if (!_downloading.add(key)) return;
+    setState(() {});
+    final loc = context.read<LocalizationService>();
+    var message = loc.t('moments.downloadFailed');
     try {
-      final list = await _svc.listMoments();
-      if (!mounted) return;
-      setState(() => _items = list);
-
-      // Avatar-Namen laden für Dropdown (Cache vorher löschen für frische Daten)
-      _avatarNames.clear();
-      _avatarImageUrls.clear();
-      final ids = list.map((e) => e.avatarId).toSet();
-      await _loadAvatarNames(ids);
-    } catch (_) {
-      if (mounted) {
-        final loc = context.read<LocalizationService>();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(loc.t('general.loadError'))),
-        );
+      final uri = Uri.tryParse(
+        moment.storedUrl.isNotEmpty ? moment.storedUrl : moment.originalUrl,
+      );
+      if (uri == null ||
+          (uri.scheme != 'https' && uri.scheme != 'http') ||
+          uri.host.isEmpty) {
+        return;
       }
+      late int left;
+      final opened = await web.openAfterApproval(uri, () async {
+        if (!mounted) return false;
+        left = await _svc.reserveDownload(moment);
+        _confirmedRemaining[key] = left;
+        return mounted;
+      });
+      if (opened) message = 'Download gestartet • verbleibend: $left';
+    } on FirebaseFunctionsException catch (e) {
+      if (e.code == 'failed-precondition') {
+        _confirmedRemaining[key] = 0;
+        message = loc.t('moments.downloadLimitReached');
+      }
+    } catch (_) {
+      // Keep the confirmed count if the external application could not open.
     } finally {
-      if (mounted) setState(() => _loading = false);
+      _downloading.remove(key);
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
     }
   }
 
-  Future<void> _loadAvatarNames(Set<String> ids) async {
-    try {
-      debugPrint('🔵 [Moments] Loading avatar names for IDs: $ids');
-      for (final id in ids) {
-        if (id.isEmpty) continue;
-        if (_avatarNames.containsKey(id) && _avatarImageUrls.containsKey(id)) {
-          debugPrint('🔵 [Moments] Skipping cached avatar: $id');
-          continue;
-        }
-        debugPrint('🔵 [Moments] Fetching avatar doc: $id');
-        final doc = await FirebaseFirestore.instance.collection('avatars').doc(id).get();
-        if (doc.exists) {
-          final d = doc.data() ?? {};
-          _avatarImageUrls[id] = (d['avatarImageUrl'] as String?);
-          debugPrint('✅ [Moments] Avatar $id → image: ${_avatarImageUrls[id]}');
-          final nickname = (d['nickname'] as String?)?.trim();
-          final firstName = (d['firstName'] as String?)?.trim();
-          final lastName = (d['lastName'] as String?)?.trim();
-          final nicknamePublic = (d['nicknamePublic'] as String?)?.trim();
-          final firstNamePublic = (d['firstNamePublic'] as String?)?.trim();
-          final lastNamePublic = (d['lastNamePublic'] as String?)?.trim();
-          String name = (nickname?.isNotEmpty ?? false)
-              ? nickname!
-              : (firstName ?? '');
-          if (name.isEmpty) {
-            final parts = <String>[];
-            if (firstName != null && firstName.isNotEmpty) parts.add(firstName);
-            if (lastName != null && lastName.isNotEmpty) parts.add(lastName);
-            if (parts.isEmpty) {
-              if (nicknamePublic != null && nicknamePublic.isNotEmpty) {
-                parts.add(nicknamePublic);
-              } else {
-                if (firstNamePublic != null && firstNamePublic.isNotEmpty) parts.add(firstNamePublic);
-                if (lastNamePublic != null && lastNamePublic.isNotEmpty) parts.add(lastNamePublic);
-              }
-            }
-            name = parts.join(' ').trim();
+  void _onMomentsChanged() => _reset(FirebaseAuth.instance.currentUser?.uid);
+
+  void _reset(String? uid) {
+    if (!mounted) return;
+    ++_request;
+    _enrichment.clear();
+    _debounce?.cancel();
+    _directorySubscription?.cancel();
+    _directorySubscription = null;
+    _archive = uid == null ? null : _svc.openArchive(uid);
+    _resumePage = null;
+    _page = 0;
+    _items = [];
+    _selectedAvatarId = null;
+    _confirmedRemaining.clear();
+    _recoveredUrls.clear();
+    _avatarNames.clear();
+    _avatarImageUrls.clear();
+    setState(() {
+      _loading = uid != null;
+      _paging = false;
+      _failed = false;
+    });
+    if (uid == null) return;
+    final archive = _archive!;
+    _directorySubscription = FirebaseFirestore.instance
+        .doc('publicAvatarDirectory/changes')
+        .snapshots()
+        .where((s) => !s.metadata.isFromCache)
+        .skip(1)
+        .listen((_) {
+          if (!_current(archive)) return;
+          _avatarNames.clear();
+          _avatarImageUrls.clear();
+          if (_paging) {
+            setState(() {});
+          } else {
+            unawaited(_showPage(_page, readArchive: false));
           }
-          _avatarNames[id] = name.isEmpty ? 'Avatar' : name;
-        } else {
-          _avatarImageUrls[id] = null;
-          _avatarNames[id] = 'Avatar';
-        }
+        }, onError: (Object _) {});
+    unawaited(_showPage(0));
+  }
+
+  bool _current(MomentArchive archive) =>
+      mounted &&
+      identical(_archive, archive) &&
+      FirebaseAuth.instance.currentUser?.uid == archive.uid;
+
+  Future<void> _showPage(
+    int target, {
+    bool moreAvatars = false,
+    bool readArchive = true,
+  }) async {
+    final archive = _archive;
+    if (archive == null || !_current(archive)) return;
+    final request = ++_request;
+    bool current() => _current(archive) && _request == request;
+    setState(() {
+      _paging = true;
+      _failed = false;
+    });
+    final known = _avatarNames.keys.toSet();
+    try {
+      bool needsMore() => moreAvatars
+          ? !_items.any(
+              (m) => m.avatarId.isNotEmpty && !known.contains(m.avatarId),
+            )
+          : _filteredItems.length < (target + 1) * _pageSize;
+      if (readArchive) {
+        await archive.scanPage(
+          current: current,
+          needsMore: needsMore,
+          onBatch: () =>
+              _items = [for (final row in archive.rows) Moment.fromMap(row)],
+        );
       }
-      if (mounted) setState(() {});
-    } catch (_) {}
+      if (!current()) return;
+      if (readArchive && !moreAvatars) {
+        _resumePage = archive.hasMore && needsMore() ? target : null;
+      }
+      final filtered = _filteredItems;
+      _page = target.clamp(
+        0,
+        filtered.isEmpty ? 0 : (filtered.length - 1) ~/ _pageSize,
+      );
+      final visible = _visibleItems(filtered);
+      final ids = visible
+          .map((m) => m.avatarId)
+          .where((id) => id.isNotEmpty && !_avatarNames.containsKey(id))
+          .toSet();
+      if (moreAvatars) {
+        ids.addAll(
+          _items
+              .map((m) => m.avatarId)
+              .where((id) => id.isNotEmpty && !known.contains(id)),
+        );
+      }
+      final visibleKeys = {for (final m in visible) m.libraryKey};
+      final needsRecovery = archive.rows.where((row) {
+        final key = (
+          archive.uid,
+          row['_purchaseReceipt'] == true,
+          row['id'] as String,
+        );
+        return visibleKeys.contains(key) &&
+            !_recoveredUrls.containsKey(key) &&
+            MomentsService.needsRecovery(row);
+      }).toList();
+      _enrichment.show(
+        current: current,
+        publish: () => setState(() {
+          _loading = false;
+          _paging = false;
+        }),
+        tasks: [
+          if (ids.isNotEmpty) (valid) => _loadLabels(ids, valid),
+          for (final row in needsRecovery)
+            (valid) async {
+              final result = await _svc.resolveMoment(archive.uid, row);
+              if (valid() &&
+                  result.storedUrl.isNotEmpty &&
+                  result.storedUrl != row['storedUrl']) {
+                setState(
+                  () => _recoveredUrls[result.libraryKey] = result.storedUrl,
+                );
+              }
+            },
+        ],
+      );
+    } catch (_) {
+      if (current()) {
+        setState(() {
+          _failed = true;
+          _loading = false;
+          _paging = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _loadLabels(Set<String> ids, bool Function() current) async {
+    final list = ids.toList();
+    for (var offset = 0; offset < list.length && current(); offset += 30) {
+      final batch = list.skip(offset).take(30).toList();
+      final response = await FirebaseFunctions.instance
+          .httpsCallable('getMomentAvatarLabels')
+          .call({'ids': batch});
+      if (!current()) return;
+      setState(() {
+        for (final id in batch) {
+          _avatarNames[id] = 'Avatar';
+          _avatarImageUrls[id] = null;
+        }
+        for (final label in response.data as List) {
+          _avatarNames[label['id'] as String] = label['name'] as String;
+          _avatarImageUrls[label['id'] as String] = label['image'] as String?;
+        }
+      });
+    }
+  }
+
+  void _filterChanged({bool debounce = false}) {
+    _debounce?.cancel();
+    ++_request;
+    setState(() {
+      _page = 0;
+      _resumePage = null;
+      _paging = true;
+    });
+    if (debounce) {
+      _debounce = Timer(const Duration(milliseconds: 250), () => _showPage(0));
+    } else {
+      unawaited(_showPage(0));
+    }
   }
 
   List<Moment> get _filteredItems {
     final q = _searchCtrl.text.trim().toLowerCase();
     return _items.where((m) {
-      if (_selectedAvatarId != null && m.avatarId != _selectedAvatarId) return false;
+      if (_selectedAvatarId != null && m.avatarId != _selectedAvatarId) {
+        return false;
+      }
       // Typ-Defensiv: akzeptiere Aliasse (pdf/doc/documents)
       final t = (m.type).toLowerCase();
-      final norm = (t == 'documents' || t == 'pdf' || t == 'doc') ? 'document' : t;
+      final norm = (t == 'documents' || t == 'pdf' || t == 'doc')
+          ? 'document'
+          : t;
       if (!_selectedTypes.contains(norm)) return false;
       if (q.isEmpty) return true;
       final inName = (m.originalFileName ?? '').toLowerCase().contains(q);
-      final inTags = (m.tags ?? const []).any((t) => t.toLowerCase().contains(q));
+      final inTags = (m.tags ?? const []).any(
+        (t) => t.toLowerCase().contains(q),
+      );
       final inUrl = m.storedUrl.toLowerCase().contains(q);
       return inName || inTags || inUrl;
     }).toList();
   }
 
-  List<Moment> get _visibleItems {
-    final list = _filteredItems;
+  Moment _withDelivery(Moment m) {
+    final url = _recoveredUrls[m.libraryKey];
+    return url == null
+        ? m
+        : Moment.fromMap({
+            ...m.toMap(),
+            'storedUrl': url,
+            '_purchaseReceipt': m.fromPurchaseReceipt,
+          });
+  }
+
+  List<Moment> _visibleItems(List<Moment> list) {
     final start = (_page * _pageSize).clamp(0, list.length);
     final end = (start + _pageSize).clamp(0, list.length);
-    return list.sublist(start, end);
+    return list.sublist(start, end).map(_withDelivery).toList();
   }
 
   @override
   Widget build(BuildContext context) {
+    final filtered = _filteredItems;
+    final visible = _visibleItems(filtered);
     return Scaffold(
       backgroundColor: Colors.black,
       drawer: const AppDrawer(),
@@ -165,322 +403,356 @@ class _MomentsScreenState extends State<MomentsScreen> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : _items.isEmpty
-              ? const Center(
-                  child: Text(
-                    'Noch keine Momente gespeichert',
-                    style: TextStyle(color: Colors.white70),
-                  ),
-                )
-              : Column(
-                  children: [
-                    // Filterleiste
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-                      child: Row(
-                        children: [
-                          // Avatar Dropdown (fixe Breite, um Overflow zu vermeiden)
-                          SizedBox(
-                            width: 140,
-                            child: FutureBuilder<List<MapEntry<String, String>>>(
-                              future: _getAvatarDropdownItems(),
-                              builder: (context, snapshot) {
-                                final avatars = snapshot.data ?? [];
-                                return DropdownButtonFormField<String?>(
-                                  initialValue: _selectedAvatarId,
-                                  dropdownColor: Colors.black87,
-                                  decoration: const InputDecoration(
-                                    labelText: 'Avatar',
-                                    labelStyle: TextStyle(color: Colors.white70),
-                                    isDense: true,
-                                    contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-                                    enabledBorder: OutlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                                    focusedBorder: OutlineInputBorder(borderSide: BorderSide(color: Colors.white54)),
-                                  ),
-                                  items: [
-                                    const DropdownMenuItem<String?>(
-                                      value: null,
-                                      child: Text('Alle', style: TextStyle(color: Colors.white)),
-                                    ),
-                                    ...avatars.map((e) {
-                                      return DropdownMenuItem<String?>(
-                                        value: e.key,
-                                        child: FutureBuilder<String?>(
-                                          future: _getAvatarImage(e.key),
-                                          builder: (context, imgSnap) {
-                                            final img = imgSnap.data;
-                                            return Row(
-                                              children: [
-                                                CircleAvatar(
-                                                  radius: 12,
-                                                  backgroundColor: Colors.white12,
-                                                  backgroundImage: (img != null && img.isNotEmpty)
-                                                      ? NetworkImage(img)
-                                                      : null,
-                                                  child: (img == null || img.isEmpty)
-                                                      ? const Icon(Icons.person, size: 16, color: Colors.white54)
-                                                      : null,
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Text(e.value, style: const TextStyle(color: Colors.white)),
-                                              ],
-                                            );
-                                          },
-                                        ),
-                                      );
-                                    }),
-                                  ],
-                                  onChanged: (v) => setState(() => _selectedAvatarId = v),
-                                );
-                              },
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          // Suche
-                          Expanded(
-                            flex: 2,
-                            child: TextField(
-                              controller: _searchCtrl,
-                              onChanged: (_) => setState(() { _page = 0; }),
-                              style: const TextStyle(color: Colors.white),
-                              decoration: const InputDecoration(
-                                hintText: 'Suche (Name, Tags, URL)',
-                                hintStyle: TextStyle(color: Colors.white38),
-                                prefixIcon: Icon(Icons.search, color: Colors.white54),
-                                isDense: true,
-                                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                                enabledBorder: OutlineInputBorder(borderSide: BorderSide(color: Colors.white24)),
-                                focusedBorder: OutlineInputBorder(borderSide: BorderSide(color: Colors.white54)),
+          : _failed
+          ? Center(
+              child: TextButton(
+                onPressed: () => _showPage(_page),
+                child: const Text('Erneut laden'),
+              ),
+            )
+          : _items.isEmpty && _archive?.hasMore != true
+          ? const Center(
+              child: Text(
+                'Noch keine Momente gespeichert',
+                style: TextStyle(color: Colors.white70),
+              ),
+            )
+          : Column(
+              children: [
+                // Filterleiste
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                  child: Row(
+                    children: [
+                      // Avatar Dropdown (fixe Breite, um Overflow zu vermeiden)
+                      SizedBox(
+                        width: 140,
+                        child: PopupMenuButton<String>(
+                          tooltip: 'Avatar filtern',
+                          onSelected: (id) {
+                            if (id == '/') {
+                              unawaited(_showPage(_page, moreAvatars: true));
+                              return;
+                            }
+                            _selectedAvatarId = id.isEmpty ? null : id;
+                            _filterChanged();
+                          },
+                          itemBuilder: (_) => [
+                            const PopupMenuItem(value: '', child: Text('Alle')),
+                            for (final entry in _avatarNames.entries)
+                              PopupMenuItem(
+                                value: entry.key,
+                                child: Text(entry.value),
                               ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    // Typenfilter (nur Icons) – mobil horizontal scrollbar, mehr Abstand
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _typeIcon('image', Icons.image, 'Bilder'),
-                            const SizedBox(width: 16),
-                            _typeIcon('video', Icons.videocam, 'Videos'),
-                            const SizedBox(width: 16),
-                            _typeIcon('document', Icons.description, 'Dokumente'),
-                            const SizedBox(width: 16),
-                            _typeIcon('audio', Icons.audiotrack, 'Audio'),
-                            const SizedBox(width: 8),
+                            if (_archive?.hasMore == true ||
+                                _items.any(
+                                  (m) =>
+                                      m.avatarId.isNotEmpty &&
+                                      !_avatarNames.containsKey(m.avatarId),
+                                ))
+                              const PopupMenuItem(
+                                value: '/',
+                                child: Text('Weitere Avatare laden'),
+                              ),
                           ],
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(
+                              _selectedAvatarId == null
+                                  ? 'Alle Avatare'
+                                  : _avatarNames[_selectedAvatarId] ?? 'Avatar',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            trailing: const Icon(Icons.arrow_drop_down),
+                          ),
                         ),
                       ),
-                    ),
-                    const Divider(height: 1, color: Colors.white12),
-                    // Liste
-                    Expanded(
-                      child: ListView.separated(
-                        itemCount: _visibleItems.length,
-                        separatorBuilder: (_, __) => const Divider(height: 1, color: Colors.white12),
-                        itemBuilder: (context, i) {
-                          final m = _visibleItems[i];
-                          final avatarName = _avatarNames[m.avatarId] ?? 'Avatar';
-                          final dt = DateTime.fromMillisecondsSinceEpoch(m.acquiredAt).toLocal();
-                          final subtitle = DateFormat('yyyy-MM-dd HH:mm').format(dt);
-
-                          return FutureBuilder<String?>(
-                            future: _getAvatarImage(m.avatarId),
-                            builder: (context, snapshot) {
-                              final avatarImg = snapshot.data;
-                              final remaining = (m.maxDownloads ?? 5) - (m.downloadCount ?? 0);
-                              final canDownload = remaining > 0;
-                              return ListTile(
-                                leading: CircleAvatar(
-                                  radius: 18,
-                                  backgroundColor: Colors.white12,
-                                  backgroundImage: (avatarImg != null && avatarImg.isNotEmpty)
-                                      ? NetworkImage(avatarImg)
-                                      : null,
-                                  child: (avatarImg == null || avatarImg.isEmpty)
-                                      ? const Icon(Icons.person, color: Colors.white54)
-                                      : null,
-                                ),
-                                title: Text(
-                                  m.originalFileName ?? m.storedUrl.split('/').last,
-                                  style: const TextStyle(color: Colors.white),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                subtitle: Text(
-                                  '$avatarName  •  $subtitle',
-                                  style: const TextStyle(color: Colors.white38, fontSize: 12),
-                                ),
-                                trailing: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    // Payment Badge
-                                    if (m.price != null && m.price! > 0.0 && m.paymentMethod != null)
-                                      _buildPaymentBadge(m.paymentMethod!),
-                                    const SizedBox(width: 8),
-                                    // Downloads verbleibend
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                      decoration: BoxDecoration(
-                                        color: Colors.white12,
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                      child: Text(
-                                        'DL: ${remaining.clamp(0, 5)}',
-                                        style: const TextStyle(color: Colors.white70, fontSize: 12),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    // Download Icon
-                                    IconButton(
-                                      tooltip: canDownload ? 'Download' : 'Limit erreicht',
-                                      onPressed: canDownload
-                                          ? () async {
-                                              final url = (m.storedUrl.isNotEmpty) ? m.storedUrl : m.originalUrl;
-                                              try {
-                                                final uri = Uri.parse(url);
-                                                if (await canLaunchUrl(uri)) {
-                                                  await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
-                                                }
-                                              } catch (_) {}
-                                              // Zähler erhöhen
-                                              try {
-                                                final left = await _svc.incrementDownloadCount(m.id);
-                                                if (mounted) {
-                                                  ScaffoldMessenger.of(context).showSnackBar(
-                                                    SnackBar(content: Text('Download gestartet • verbleibend: $left')),
-                                                  );
-                                                  _onMomentsChanged();
-                                                }
-                                              } catch (_) {}
-                                            }
-                                          : null,
-                                      icon: Icon(Icons.download,
-                                          color: canDownload ? Colors.lightBlueAccent : Colors.white24),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    const Icon(Icons.chevron_right, color: Colors.white54),
-                                  ],
-                                ),
-                                onTap: () {
-                                  // Fullscreen Viewer über aktuell gefilterte Liste
-                                  final all = _filteredItems; // gesamte Ansicht (nicht nur Seite)
-                                  final idx = all.indexWhere((e) => e.id == m.id);
-                                  if (idx >= 0) {
-                                    Navigator.of(context).push(
-                                      MaterialPageRoute(
-                                        builder: (_) => MomentViewer(moments: all, initialIndex: idx),
-                                        fullscreenDialog: true,
-                                      ),
-                                    );
-                                  }
-                                },
-                              );
-                            },
-                          );
-                        },
-                      ),
-                    ),
-                    // Pagination-Leiste
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
-                      child: Row(
-                        children: [
-                          TextButton(
-                            onPressed: _page > 0 ? () => setState(() => _page--) : null,
-                            child: const Text('Zurück'),
+                      const SizedBox(width: 4),
+                      // Suche
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          controller: _searchCtrl,
+                          onChanged: (_) => _filterChanged(debounce: true),
+                          style: const TextStyle(color: Colors.white),
+                          decoration: const InputDecoration(
+                            hintText: 'Suche (Name, Tags, URL)',
+                            hintStyle: TextStyle(color: Colors.white38),
+                            prefixIcon: Icon(
+                              Icons.search,
+                              color: Colors.white54,
+                            ),
+                            isDense: true,
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderSide: BorderSide(color: Colors.white24),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderSide: BorderSide(color: Colors.white54),
+                            ),
                           ),
-                          const SizedBox(width: 8),
-                          Builder(builder: (_) {
-                            final total = _filteredItems.length;
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                // Typenfilter (nur Icons) – mobil horizontal scrollbar, mehr Abstand
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _typeIcon('image', Icons.image, 'Bilder'),
+                        const SizedBox(width: 16),
+                        _typeIcon('video', Icons.videocam, 'Videos'),
+                        const SizedBox(width: 16),
+                        _typeIcon('document', Icons.description, 'Dokumente'),
+                        const SizedBox(width: 16),
+                        _typeIcon('audio', Icons.audiotrack, 'Audio'),
+                        const SizedBox(width: 8),
+                      ],
+                    ),
+                  ),
+                ),
+                const Divider(height: 1, color: Colors.white12),
+                if (visible.isNotEmpty && _paging)
+                  LinearProgressIndicator(
+                    semanticsLabel: context.watch<LocalizationService>().t(
+                      'moments.searching',
+                    ),
+                  ),
+                // Liste
+                Expanded(
+                  child: visible.isEmpty
+                      ? MomentFilterStatus(
+                          searching: _paging,
+                          onContinue: _archive?.hasMore == true
+                              ? () => _showPage(_resumePage ?? _page)
+                              : null,
+                        )
+                      : ListView.separated(
+                          itemCount: visible.length,
+                          separatorBuilder: (_, _) =>
+                              const Divider(height: 1, color: Colors.white12),
+                          itemBuilder: (context, i) {
+                            final m = visible[i];
+                            final avatarName =
+                                _avatarNames[m.avatarId] ?? 'Avatar';
+                            final dt = DateTime.fromMillisecondsSinceEpoch(
+                              m.acquiredAt,
+                            ).toLocal();
+                            final subtitle = DateFormat(
+                              'yyyy-MM-dd HH:mm',
+                            ).format(dt);
+
+                            return Builder(
+                              builder: (context) {
+                                final avatarImg = _avatarImageUrls[m.avatarId];
+                                final saved =
+                                    (m.maxDownloads ?? 5) -
+                                    (m.downloadCount ?? 0);
+                                final remaining = math.min(
+                                  saved,
+                                  _confirmedRemaining[m.libraryKey] ?? saved,
+                                );
+                                final available =
+                                    m.storedUrl.isNotEmpty ||
+                                    m.originalUrl.isNotEmpty;
+                                final canDownload = remaining > 0 && available;
+                                return ListTile(
+                                  leading: CircleAvatar(
+                                    radius: 18,
+                                    backgroundColor: Colors.white12,
+                                    backgroundImage:
+                                        (avatarImg != null &&
+                                            avatarImg.isNotEmpty)
+                                        ? NetworkImage(avatarImg)
+                                        : null,
+                                    child:
+                                        (avatarImg == null || avatarImg.isEmpty)
+                                        ? const Icon(
+                                            Icons.person,
+                                            color: Colors.white54,
+                                          )
+                                        : null,
+                                  ),
+                                  title: Text(
+                                    m.originalFileName ??
+                                        m.storedUrl.split('/').last,
+                                    style: const TextStyle(color: Colors.white),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    '$avatarName  •  $subtitle',
+                                    style: const TextStyle(
+                                      color: Colors.white38,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                  trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      // Payment Badge
+                                      if (m.price != null &&
+                                          m.price! > 0.0 &&
+                                          m.paymentMethod != null)
+                                        _buildPaymentBadge(m.paymentMethod!),
+                                      const SizedBox(width: 8),
+                                      // Downloads verbleibend
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: Colors.white12,
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          'DL: ${remaining.clamp(0, 5)}',
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      // Download Icon
+                                      IconButton(
+                                        tooltip: !available
+                                            ? 'Datei noch nicht verfügbar'
+                                            : canDownload
+                                            ? 'Download'
+                                            : context
+                                                  .read<LocalizationService>()
+                                                  .t(
+                                                    'moments.downloadLimitReached',
+                                                  ),
+                                        onPressed:
+                                            canDownload &&
+                                                !_downloading.contains(
+                                                  m.libraryKey,
+                                                )
+                                            ? () => _download(m)
+                                            : null,
+                                        icon: Icon(
+                                          Icons.download,
+                                          color: canDownload
+                                              ? Colors.lightBlueAccent
+                                              : Colors.white24,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      const Icon(
+                                        Icons.chevron_right,
+                                        color: Colors.white54,
+                                      ),
+                                    ],
+                                  ),
+                                  onTap: () {
+                                    // Fullscreen Viewer über aktuell gefilterte Liste
+                                    final all = filtered
+                                        .map(_withDelivery)
+                                        .toList();
+                                    final idx = all.indexWhere(
+                                      (e) => e.libraryKey == m.libraryKey,
+                                    );
+                                    if (idx >= 0) {
+                                      Navigator.of(context).push(
+                                        MaterialPageRoute(
+                                          builder: (_) => MomentViewer(
+                                            moments: all,
+                                            initialIndex: idx,
+                                          ),
+                                          fullscreenDialog: true,
+                                        ),
+                                      );
+                                    }
+                                  },
+                                );
+                              },
+                            );
+                          },
+                        ),
+                ),
+                // Pagination-Leiste
+                if (visible.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
+                    child: Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        TextButton(
+                          onPressed: _page > 0
+                              ? () => _showPage(_page - 1)
+                              : null,
+                          child: Text(
+                            context.watch<LocalizationService>().t(
+                              'avatars.setup.back',
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Builder(
+                          builder: (_) {
+                            final total = filtered.length;
                             if (total == 0) return const SizedBox();
                             final start = (_page * _pageSize) + 1;
-                            final end = ((_page * _pageSize) + _pageSize).clamp(1, total);
-                            return Text('$start–$end/$total', style: const TextStyle(color: Colors.white70));
-                          }),
-                          const SizedBox(width: 8),
-                          TextButton(
-                            onPressed: ((_page + 1) * _pageSize) < _filteredItems.length
-                                ? () => setState(() => _page++)
-                                : null,
-                            child: const Text('Weiter'),
+                            final end = ((_page * _pageSize) + _pageSize).clamp(
+                              1,
+                              total,
+                            );
+                            return Text(
+                              _archive?.hasMore == true
+                                  ? '$start–$end'
+                                  : '$start–$end/$total',
+                              style: const TextStyle(color: Colors.white70),
+                            );
+                          },
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed:
+                              !_paging &&
+                                  (((_page + 1) * _pageSize) <
+                                          filtered.length ||
+                                      _archive?.hasMore == true)
+                              ? () => _showPage(_resumePage ?? (_page + 1))
+                              : null,
+                          child: Text(
+                            context.watch<LocalizationService>().t(
+                              _resumePage != null
+                                  ? 'moments.continueSearch'
+                                  : 'avatars.setup.next',
+                            ),
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
+                  ),
+              ],
+            ),
     );
   }
 
-  Future<String?> _getAvatarImage(String avatarId) async {
-    if (avatarId.isEmpty) return null;
-    if (_avatarImageUrls.containsKey(avatarId)) return _avatarImageUrls[avatarId];
-    try {
-      final doc = await FirebaseFirestore.instance.collection('avatars').doc(avatarId).get();
-      if (doc.exists) {
-        final img = doc.data()?['avatarImageUrl'] as String?;
-        _avatarImageUrls[avatarId] = img;
-        return img;
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  Future<List<MapEntry<String, String>>> _getAvatarDropdownItems() async {
-    final ids = _items.map((e) => e.avatarId).where((id) => id.isNotEmpty).toSet();
-    final List<MapEntry<String, String>> result = [];
-    for (final id in ids) {
-      try {
-        final doc = await FirebaseFirestore.instance.collection('avatars').doc(id).get();
-        if (doc.exists) {
-          final d = doc.data() ?? {};
-          final nickname = (d['nickname'] as String?)?.trim();
-          final firstName = (d['firstName'] as String?)?.trim();
-          final name = (nickname?.isNotEmpty ?? false) ? nickname! : (firstName ?? 'Avatar');
-          result.add(MapEntry(id, name));
-        }
-      } catch (_) {}
-    }
-    return result;
-  }
-
-  Widget _typeChip(String key, String label) {
-    final selected = _selectedTypes.contains(key);
-    return FilterChip(
-      selected: selected,
-      onSelected: (_) => setState(() {
-        if (selected) {
-          _selectedTypes.remove(key);
-          if (_selectedTypes.isEmpty) {
-            // Immer mindestens ein Typ aktiv lassen
-            _selectedTypes.add(key);
-          }
-        } else {
-          _selectedTypes.add(key);
-        }
-      }),
-      label: Text(label, style: TextStyle(color: selected ? Colors.black : Colors.white70)),
-      selectedColor: AppColors.lightBlue,
-      backgroundColor: Colors.white12,
-      checkmarkColor: Colors.black,
-    );
-  }
-
-  // Icon-basierter Typ-Filter (ohne Haken):
-  // unselected → transparenter Hintergrund, graue Icons, graue Border
-  // selected → GMBC Gradient, Icon weiß
   Widget _typeIcon(String key, IconData icon, String tooltip) {
     final selected = _selectedTypes.contains(key);
     return Tooltip(
       message: tooltip,
       child: GestureDetector(
-        onTap: () => setState(() {
+        onTap: () {
           if (selected) {
             _selectedTypes.remove(key);
             if (_selectedTypes.isEmpty) {
@@ -489,13 +761,18 @@ class _MomentsScreenState extends State<MomentsScreen> {
           } else {
             _selectedTypes.add(key);
           }
-        }),
+          _filterChanged();
+        },
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           decoration: BoxDecoration(
             gradient: selected
                 ? const LinearGradient(
-                    colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
+                    colors: [
+                      Color(0xFFE91E63),
+                      AppColors.lightBlue,
+                      Color(0xFF00E5FF),
+                    ],
                   )
                 : null,
             color: selected ? null : Colors.transparent,
@@ -505,7 +782,11 @@ class _MomentsScreenState extends State<MomentsScreen> {
             ),
             borderRadius: BorderRadius.circular(22),
           ),
-          child: Icon(icon, color: selected ? Colors.white : Colors.white60, size: 20),
+          child: Icon(
+            icon,
+            color: selected ? Colors.white : Colors.white60,
+            size: 20,
+          ),
         ),
       ),
     );
@@ -516,27 +797,13 @@ class _MomentsScreenState extends State<MomentsScreen> {
     if (paymentMethod == 'credits') {
       return ShaderMask(
         shaderCallback: (bounds) => const LinearGradient(
-          colors: [
-            Color(0xFFE91E63),
-            AppColors.lightBlue,
-            Color(0xFF00E5FF),
-          ],
+          colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
         ).createShader(bounds),
-        child: const Icon(
-          Icons.diamond,
-          color: Colors.white,
-          size: 20,
-        ),
+        child: const Icon(Icons.diamond, color: Colors.white, size: 20),
       );
     } else if (paymentMethod == 'stripe') {
-      return const Icon(
-        Icons.attach_money,
-        color: Colors.green,
-        size: 20,
-      );
+      return const Icon(Icons.attach_money, color: Colors.green, size: 20);
     }
     return const SizedBox.shrink();
   }
 }
-
-

@@ -7,9 +7,7 @@ import '../custom_text_field.dart';
 /// Begrüßungstext ExpansionTile
 class GreetingTextExpansionTile extends StatelessWidget {
   final TextEditingController greetingController;
-  final String? currentVoiceId;
-  final bool isTestingVoice;
-  final VoidCallback onTestVoice;
+  final Widget? audioControl;
   final VoidCallback onSaveGreeting;
   final bool showSaveButton;
   final VoidCallback onChanged;
@@ -18,9 +16,7 @@ class GreetingTextExpansionTile extends StatelessWidget {
   const GreetingTextExpansionTile({
     super.key,
     required this.greetingController,
-    this.currentVoiceId,
-    required this.isTestingVoice,
-    required this.onTestVoice,
+    this.audioControl,
     required this.onSaveGreeting,
     required this.showSaveButton,
     required this.onChanged,
@@ -29,8 +25,6 @@ class GreetingTextExpansionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final hasVoice = currentVoiceId?.trim().isNotEmpty ?? false;
-
     return Theme(
       data: Theme.of(context).copyWith(
         dividerColor: Colors.white24,
@@ -56,8 +50,10 @@ class GreetingTextExpansionTile extends StatelessWidget {
                 padding: const EdgeInsets.only(left: 8.0),
                 child: TextButton.icon(
                   style: TextButton.styleFrom(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     minimumSize: Size.zero,
                     visualDensity: VisualDensity.compact,
@@ -70,18 +66,6 @@ class GreetingTextExpansionTile extends StatelessWidget {
                   ),
                 ),
               ),
-            if (hasVoice)
-              IconButton(
-                icon: const Icon(
-                  Icons.volume_up,
-                  color: Colors.white,
-                  size: 20,
-                ),
-                tooltip: context.read<LocalizationService>().t(
-                  'avatars.details.voiceTestTooltip',
-                ),
-                onPressed: isTestingVoice ? null : onTestVoice,
-              ),
           ],
         ),
         children: [
@@ -90,7 +74,10 @@ class GreetingTextExpansionTile extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                CustomTextArea(
+                CustomTextField(
+                  suffixIcon: audioControl,
+                  keyboardType: TextInputType.multiline,
+                  textCapitalization: TextCapitalization.sentences,
                   label: context.read<LocalizationService>().t(
                     'avatars.details.greetingLabel',
                   ),

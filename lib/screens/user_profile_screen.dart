@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import '../widgets/seller_disclosure.dart';
 import 'package:provider/provider.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -27,7 +28,8 @@ class UserProfileScreen extends StatefulWidget {
   State<UserProfileScreen> createState() => _UserProfileScreenState();
 }
 
-class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindingObserver {
+class _UserProfileScreenState extends State<UserProfileScreen>
+    with WidgetsBindingObserver {
   final TextEditingController _displayNameController = TextEditingController();
   final TextEditingController _firstNameController = TextEditingController();
   final TextEditingController _lastNameController = TextEditingController();
@@ -48,6 +50,7 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
   String? _profileImageUrl;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userDocSub;
   bool _pendingStripeRefresh = false;
+  bool _openingConnect = false;
 
   @override
   void initState() {
@@ -83,17 +86,17 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
         .doc(uid)
         .snapshots()
         .listen((snap) {
-      if (!snap.exists) return;
-      final data = snap.data();
-      if (data == null) return;
-      final updated = UserProfile.fromMap({'uid': uid, ...data});
-      if (!mounted) return;
-      setState(() {
-        _profile = updated;
-        // Halte Image‑URL in Sync
-        _profileImageUrl = updated.profileImageUrl;
-      });
-    });
+          if (!snap.exists) return;
+          final data = snap.data();
+          if (data == null) return;
+          final updated = UserProfile.fromMap({...data, 'uid': uid});
+          if (!mounted) return;
+          setState(() {
+            _profile = updated;
+            // Halte Image‑URL in Sync
+            _profileImageUrl = updated.profileImageUrl;
+          });
+        });
   }
 
   Future<void> _refreshStripeStatus() async {
@@ -115,6 +118,10 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
     try {
       await _userService.upsertCurrentUserProfile();
       final p = await _userService.getCurrentUserProfile();
+      if (p?.stripeConnectAccountId != null &&
+          Uri.base.queryParameters.containsKey('seller_return')) {
+        unawaited(_refreshStripeStatus());
+      }
       if (!mounted) return;
       setState(() {
         _profile = p;
@@ -348,9 +355,7 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
           height: decoded.height >= decoded.width ? maxSize : null,
         );
       }
-      effectiveBytes = Uint8List.fromList(
-        img.encodeJpg(resized, quality: 95),
-      );
+      effectiveBytes = Uint8List.fromList(img.encodeJpg(resized, quality: 95));
 
       final cropController = cyi.CropController();
       Uint8List? result;
@@ -504,12 +509,18 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
           children: [
             ListTile(
               leading: const Icon(Icons.photo_library, color: Colors.white),
-              title: const Text('Aus Galerie wählen', style: TextStyle(color: Colors.white)),
+              title: const Text(
+                'Aus Galerie wählen',
+                style: TextStyle(color: Colors.white),
+              ),
               onTap: () => Navigator.pop(ctx, ImageSource.gallery),
             ),
             ListTile(
               leading: const Icon(Icons.photo_camera, color: Colors.white),
-              title: const Text('Mit Kamera aufnehmen', style: TextStyle(color: Colors.white)),
+              title: const Text(
+                'Mit Kamera aufnehmen',
+                style: TextStyle(color: Colors.white),
+              ),
               onTap: () => Navigator.pop(ctx, ImageSource.camera),
             ),
           ],
@@ -530,7 +541,9 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
         final req = await Permission.camera.request();
         if (!req.isGranted) {
           if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Kamera-Zugriff verweigert')));
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Kamera-Zugriff verweigert')),
+            );
           }
           return;
         }
@@ -556,8 +569,10 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
     if (kIsWeb) {
       // Web: nur Bytes, kein dart:io File
       final picker = ImagePicker();
-      final pickedFile =
-          await picker.pickImage(source: source, imageQuality: 90);
+      final pickedFile = await picker.pickImage(
+        source: source,
+        imageQuality: 90,
+      );
       if (pickedFile != null) {
         webBytes = await pickedFile.readAsBytes();
       }
@@ -569,14 +584,18 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
     } else {
       // Mobile (iOS/Android): ImagePicker mit File-Pfad
       final picker = ImagePicker();
-      final pickedFile =
-          await picker.pickImage(source: source, imageQuality: 90);
+      final pickedFile = await picker.pickImage(
+        source: source,
+        imageQuality: 90,
+      );
       if (pickedFile != null) file = File(pickedFile.path);
     }
 
     if (!kIsWeb && file == null || (kIsWeb && webBytes == null)) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Keine Datei ausgewählt')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Keine Datei ausgewählt')));
       }
       return;
     }
@@ -587,7 +606,9 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
       String? url;
 
       if (kIsWeb) {
-        debugPrint('🖼️ (Web) Original bytes length: ${webBytes!.lengthInBytes}');
+        debugPrint(
+          '🖼️ (Web) Original bytes length: ${webBytes!.lengthInBytes}',
+        );
         final croppedBytes = await _cropBytesToPortraitWeb(webBytes);
         if (croppedBytes == null) {
           debugPrint('❌ (Web) Cropping cancelled or failed');
@@ -1047,15 +1068,18 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
               child: Text(
                 (() {
                   final accId = _profile?.stripeConnectAccountId;
-                  final status = (_profile?.stripeConnectStatus ?? '').toLowerCase();
+                  final status = (_profile?.stripeConnectStatus ?? '')
+                      .toLowerCase();
                   final payouts = _profile?.payoutsEnabled ?? false;
                   if (accId == null || accId.isEmpty) {
                     return 'Noch kein Verkäufer-Konto verbunden.';
                   }
-                  if (payouts || status == 'active') {
+                  if (payouts && status == 'active') {
                     return 'Du bist erfolgreich als Verkäufer bei hauau integriert.';
                   }
-                  return 'Du bist erfolgreich als Verkäufer bei hauau integriert.';
+                  return context.watch<LocalizationService>().t(
+                    'seller.continue',
+                  );
                 })(),
                 style: const TextStyle(color: Colors.white),
               ),
@@ -1064,7 +1088,16 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
           ],
         ),
         const SizedBox(height: 12),
+        const SellerDisclosureButton(),
         if ((_profile?.stripeConnectAccountId ?? '').isNotEmpty) ...[
+          if (_profile?.payoutsEnabled != true ||
+              _profile?.stripeConnectStatus != 'active')
+            OutlinedButton(
+              onPressed: _openingConnect ? null : _manageStripeConnect,
+              child: Text(
+                context.watch<LocalizationService>().t('seller.continue'),
+              ),
+            ),
           // Verbunden: Option zum Trennen (mit Bestätigung)
           OutlinedButton(
             onPressed: () async {
@@ -1072,20 +1105,32 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
                 context: context,
                 builder: (ctx) => AlertDialog(
                   title: const Text('Verbindung trennen'),
-                  content: const Text('Willst du das Verkäufer‑Konto wirklich trennen?'),
+                  content: const Text(
+                    'Willst du das Verkäufer‑Konto wirklich trennen?',
+                  ),
                   actions: [
-                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Abbrechen')),
-                    TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Trennen')),
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Text('Abbrechen'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: const Text('Trennen'),
+                    ),
                   ],
                 ),
               );
               if (ok == true) {
                 try {
-                  final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
+                  final fns = FirebaseFunctions.instanceFor(
+                    region: 'us-central1',
+                  );
                   await fns.httpsCallable('disconnectSellerAccount').call();
                 } catch (e) {
                   if (!mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+                  ScaffoldMessenger.of(
+                    context,
+                  ).showSnackBar(SnackBar(content: Text('Fehler: $e')));
                 }
               }
             },
@@ -1100,12 +1145,15 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
           TextButton.icon(
             onPressed: _openStripeDashboard,
             icon: const Icon(Icons.open_in_new, color: Colors.white70),
-            label: const Text('Stripe Dashboard öffnen', style: TextStyle(color: Colors.white70)),
+            label: const Text(
+              'Stripe Dashboard öffnen',
+              style: TextStyle(color: Colors.white70),
+            ),
           ),
         ] else ...[
           // Noch nicht verbunden: auffälliger CTA zum Starten des Onboardings
           ElevatedButton(
-            onPressed: _manageStripeConnect,
+            onPressed: _openingConnect ? null : _manageStripeConnect,
             style:
                 ElevatedButton.styleFrom(
                   backgroundColor: Colors.transparent,
@@ -1127,7 +1175,15 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
                 borderRadius: BorderRadius.circular(4),
               ),
               padding: const EdgeInsets.symmetric(vertical: 14),
-              child: const Center(child: Text('Als Verkäufer verbinden', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600))),
+              child: const Center(
+                child: Text(
+                  'Als Verkäufer verbinden',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
             ),
           ),
         ],
@@ -1136,38 +1192,54 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
   }
 
   Future<void> _manageStripeConnect() async {
+    if (_openingConnect) return;
+    setState(() => _openingConnect = true);
     try {
       final user = FirebaseAuth.instance.currentUser;
       if (user == null) return;
 
       // 1) Seller-Infos via Bottom‑Sheet bestätigen/erfassen
-      final info = await _showStripeOnboardingSheet(
-        initialCountry: (_countryController.text.trim().isNotEmpty
-                ? _countryController.text.trim()
-                : (_profile?.country ?? 'DE'))
-            .toUpperCase(),
-        initialEmail: (user.email ?? _profile?.email ?? ''),
-      );
-      if (info == null) return; // abgebrochen
-
-      final country = info['country']!.toUpperCase();
-      final email = info['email']!;
+      final linked = _profile?.stripeConnectAccountId?.isNotEmpty == true;
+      final info = linked
+          ? <String, String>{}
+          : await _showStripeOnboardingSheet(
+              initialCountry:
+                  (_countryController.text.trim().isNotEmpty
+                          ? _countryController.text.trim()
+                          : (_profile?.country ?? 'DE'))
+                      .toUpperCase(),
+              initialEmail: (user.email ?? _profile?.email ?? ''),
+            );
+      if (info == null ||
+          !mounted ||
+          FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        return;
+      }
 
       // 2) Cloud Function aufrufen
       final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
       final fn = fns.httpsCallable('createConnectedAccount');
       final res = await fn.call({
-        'country': country,
-        'email': email,
-        'businessType': 'individual',
+        ...info,
+        if (!linked) 'consent': 'stripe-profile-v1',
+        if (kIsWeb) 'origin': Uri.base.origin,
       });
 
       final data = Map<String, dynamic>.from(res.data as Map);
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        return;
+      }
+      if (data['status'] == 'active') {
+        await _refreshStripeStatus();
+        return;
+      }
       final url = data['url'] as String?;
       if (url == null || url.isEmpty) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Kein Onboarding‑Link von Stripe erhalten')),
+            const SnackBar(
+              content: Text('Kein Onboarding‑Link von Stripe erhalten'),
+            ),
           );
         }
         return;
@@ -1177,7 +1249,11 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
       final uri = Uri.parse(url);
       if (await canLaunchUrl(uri)) {
         _pendingStripeRefresh = true;
-        await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
+        await launchUrl(
+          uri,
+          mode: LaunchMode.externalApplication,
+          webOnlyWindowName: '_blank',
+        );
       } else {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1190,16 +1266,23 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
       String msg = e.message ?? 'Unbekannter Fehler';
       if (e.code == 'failed-precondition' &&
           (msg.contains('Stripe Secret Key') || msg.contains('Webhook'))) {
-        msg = 'Stripe‑Konfiguration fehlt am Server. Bitte STRIPE_SECRET_KEY/WEBHOOK_SECRET setzen.';
+        msg =
+            'Stripe‑Konfiguration fehlt am Server. Bitte STRIPE_SECRET_KEY/WEBHOOK_SECRET setzen.';
       } else if (e.code == 'unauthenticated') {
         msg = 'Bitte erst anmelden, um Stripe Connect zu starten.';
       } else if (e.code == 'invalid-argument') {
         msg = 'Bitte Land (ISO‑Code) und E‑Mail korrekt eingeben.';
       }
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Fehler: $msg')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Fehler: $msg')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+    } finally {
+      if (mounted) setState(() => _openingConnect = false);
     }
   }
 
@@ -1207,9 +1290,19 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
     required String initialCountry,
     required String initialEmail,
   }) async {
-    final TextEditingController countryCtrl = TextEditingController(text: initialCountry);
-    final TextEditingController emailCtrl = TextEditingController(text: initialEmail);
+    final TextEditingController countryCtrl = TextEditingController(
+      text: initialCountry,
+    );
+    final TextEditingController emailCtrl = TextEditingController(
+      text: initialEmail,
+    );
     String? errorText;
+    String businessType = _profile?.businessType == 'company'
+        ? 'company'
+        : 'individual';
+    bool consent = false;
+    String companyName = _profile?.businessName ?? '';
+    final strings = context.read<LocalizationService>();
 
     return await showModalBottomSheet<Map<String, String>>(
       context: context,
@@ -1224,79 +1317,151 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
             bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
           ),
           child: StatefulBuilder(
-            builder: (ctx, setState) => Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Stripe Connect einrichten', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 8),
-                Container(
-                  decoration: BoxDecoration(
-                    color: Colors.white10,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  padding: const EdgeInsets.all(12),
-                  child: const Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('So funktioniert es:', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
-                      SizedBox(height: 6),
-                      Text('1) Wähle dein Land (ISO‑Code, z. B. DE).', style: TextStyle(color: Colors.white70)),
-                      Text('2) Gib deine E‑Mail an (für Stripe).', style: TextStyle(color: Colors.white70)),
-                      Text('3) Wir öffnen den Stripe‑Onboarding‑Link.', style: TextStyle(color: Colors.white70)),
-                      Text('4) Nach Abschluss setzt Stripe deinen Auszahlungsstatus.', style: TextStyle(color: Colors.white70)),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: countryCtrl,
-                  textCapitalization: TextCapitalization.characters,
-                  decoration: const InputDecoration(
-                    labelText: 'Land (ISO, z. B. DE)',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: emailCtrl,
-                  keyboardType: TextInputType.emailAddress,
-                  decoration: const InputDecoration(
-                    labelText: 'E‑Mail',
-                  ),
-                ),
-                if (errorText != null) ...[
-                  const SizedBox(height: 8),
-                  Text(errorText!, style: const TextStyle(color: Colors.orange)),
-                ],
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () => Navigator.pop(ctx),
-                        child: const Text('Abbrechen'),
-                      ),
+            builder: (ctx, setState) => SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Stripe Connect einrichten',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: ElevatedButton(
-                        onPressed: () {
-                          final c = countryCtrl.text.trim().toUpperCase();
-                          final e = emailCtrl.text.trim();
-                          final bool okCountry = c.isNotEmpty && c.length >= 2 && c.length <= 5;
-                          final bool okEmail = e.contains('@') && e.contains('.');
-                          if (!okCountry || !okEmail) {
-                            setState(() => errorText = 'Bitte gültiges Land (ISO) und E‑Mail angeben.');
-                            return;
-                          }
-                          Navigator.pop(ctx, {'country': c, 'email': e});
-                        },
-                        child: const Text('Weiter zu Stripe'),
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: Colors.white10,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    padding: const EdgeInsets.all(12),
+                    child: const Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'So funktioniert es:',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        SizedBox(height: 6),
+                        Text(
+                          '1) Wähle dein Land (ISO‑Code, z. B. DE).',
+                          style: TextStyle(color: Colors.white70),
+                        ),
+                        Text(
+                          '2) Gib deine E‑Mail an (für Stripe).',
+                          style: TextStyle(color: Colors.white70),
+                        ),
+                        Text(
+                          '3) Wir öffnen den Stripe‑Onboarding‑Link.',
+                          style: TextStyle(color: Colors.white70),
+                        ),
+                        Text(
+                          '4) Nach Abschluss setzt Stripe deinen Auszahlungsstatus.',
+                          style: TextStyle(color: Colors.white70),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: countryCtrl,
+                    textCapitalization: TextCapitalization.characters,
+                    decoration: const InputDecoration(
+                      labelText: 'Land (ISO, z. B. DE)',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: emailCtrl,
+                    keyboardType: TextInputType.emailAddress,
+                    decoration: const InputDecoration(labelText: 'E‑Mail'),
+                  ),
+                  DropdownButtonFormField<String>(
+                    initialValue: businessType,
+                    items: [
+                      for (final type in ['individual', 'company'])
+                        DropdownMenuItem(
+                          value: type,
+                          child: Text(strings.t('seller.$type')),
+                        ),
+                    ],
+                    onChanged: (type) {
+                      if (type != null) setState(() => businessType = type);
+                    },
+                  ),
+                  if (businessType == 'company')
+                    TextFormField(
+                      initialValue: companyName,
+                      decoration: InputDecoration(
+                        labelText: strings.t('seller.company'),
                       ),
+                      onChanged: (value) => companyName = value.trim(),
+                    ),
+                  CheckboxListTile(
+                    value: consent,
+                    onChanged: (value) =>
+                        setState(() => consent = value == true),
+                    title: Text(strings.t('seller.prefillConsent')),
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorText!,
+                      style: const TextStyle(color: Colors.orange),
                     ),
                   ],
-                ),
-              ],
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: const Text('Abbrechen'),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: !consent
+                              ? null
+                              : () {
+                                  final c = countryCtrl.text
+                                      .trim()
+                                      .toUpperCase();
+                                  final e = emailCtrl.text.trim();
+                                  final bool okCountry = RegExp(
+                                    r'^[A-Z]{2}$',
+                                  ).hasMatch(c);
+                                  final bool okEmail =
+                                      e.contains('@') && e.contains('.');
+                                  if (!okCountry || !okEmail) {
+                                    setState(
+                                      () => errorText =
+                                          'Bitte gültiges Land (ISO) und E‑Mail angeben.',
+                                    );
+                                    return;
+                                  }
+                                  Navigator.pop(ctx, {
+                                    'country': c,
+                                    'email': e,
+                                    'businessType': businessType,
+                                    if (businessType == 'company')
+                                      'companyName': companyName,
+                                  });
+                                },
+                          child: const Text('Weiter zu Stripe'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
         );
@@ -1314,11 +1479,17 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
       if (url == null || url.isEmpty) return;
       final uri = Uri.parse(url);
       if (await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
+        await launchUrl(
+          uri,
+          mode: LaunchMode.externalApplication,
+          webOnlyWindowName: '_blank',
+        );
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Dashboard-Link fehlgeschlagen: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Dashboard-Link fehlgeschlagen: $e')),
+      );
     }
   }
 
@@ -1345,4 +1516,3 @@ class _UserProfileScreenState extends State<UserProfileScreen> with WidgetsBindi
     }
   }
 }
-

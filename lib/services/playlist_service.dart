@@ -1,11 +1,37 @@
+import 'owner_storage.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dart:async';
-import './firebase_storage_service.dart';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:image/image.dart' as img;
 import '../models/playlist_models.dart';
 import 'avatar_section_session.dart';
 
+class PlaylistCoverFiles {
+  const PlaylistCoverFiles();
+
+  Future<String> upload(
+    String path,
+    Uint8List bytes,
+    String contentType,
+  ) async {
+    final ref = FirebaseStorage.instance.ref(path);
+    await ref.putOwnerData(bytes, SettableMetadata(contentType: contentType));
+    return ref.getDownloadURL();
+  }
+
+  Future<void> discard(String path) =>
+      FirebaseStorage.instance.ref(path).delete();
+}
+
 class PlaylistService {
-  final FirebaseFirestore _fs = FirebaseFirestore.instance;
+  PlaylistService([
+    FirebaseFirestore? firestore,
+    this._coverFiles = const PlaylistCoverFiles(),
+  ]) : _fs = firestore ?? FirebaseFirestore.instance;
+  final FirebaseFirestore _fs;
+  final PlaylistCoverFiles _coverFiles;
 
   CollectionReference<Map<String, dynamic>> _col(String avatarId) =>
       _fs.collection('avatars').doc(avatarId).collection('playlists');
@@ -16,17 +42,7 @@ class PlaylistService {
     try {
       final data = d.data();
       if (data == null) return null;
-      final sanitized = _sanitizePlaylistMap(
-        Map<String, dynamic>.from(data),
-        expectedAvatarId: avatarId,
-        docId: d.id,
-        fixes: <String>[],
-      );
-      // timelineSplitRatio beibehalten, falls im Original vorhanden
-      if (data.containsKey('timelineSplitRatio')) {
-        sanitized['timelineSplitRatio'] = data['timelineSplitRatio'];
-      }
-      return Playlist.fromMap(sanitized);
+      return _readPlaylist(data, avatarId, d.id);
     } catch (_) {
       return null;
     }
@@ -58,15 +74,7 @@ class PlaylistService {
     final List<Playlist> out = [];
     for (final d in qs.docs) {
       try {
-        final data = d.data();
-        // Sanitize pro Dokument, um inkonsistente Typen zu vermeiden
-        final sanitized = _sanitizePlaylistMap(
-          Map<String, dynamic>.from(data),
-          expectedAvatarId: avatarId,
-          docId: d.id,
-          fixes: <String>[],
-        );
-        out.add(Playlist.fromMap(sanitized));
+        out.add(_readPlaylist(d.data(), avatarId, d.id));
       } catch (_) {
         // Ungültiges Dokument überspringen
         continue;
@@ -77,22 +85,29 @@ class PlaylistService {
 
   // Diagnose: Playlists validieren (liefert Liste von {id, problems})
   Future<List<Map<String, dynamic>>> validate(String avatarId) async {
-    final qs = await _col(avatarId)
-        .orderBy('createdAt', descending: true)
-        .limit(500)
-        .get()
-        .timeout(const Duration(seconds: 8));
+    final qs = await _col(
+      avatarId,
+    ).limit(500).get().timeout(const Duration(seconds: 8));
     final List<Map<String, dynamic>> issues = [];
     for (final d in qs.docs) {
       try {
         final data = d.data();
-        final problems = _validatePlaylistMap(data, expectedAvatarId: avatarId);
+        final problems = _validatePlaylistMap(
+          data,
+          expectedAvatarId: avatarId,
+          docId: d.id,
+        );
         if (problems.isNotEmpty) {
-          issues.add({'id': data['id'] ?? d.id, 'problems': problems});
+          issues.add({
+            'id': data['id'] ?? d.id,
+            'docId': d.id,
+            'problems': problems,
+          });
         }
       } catch (e) {
         issues.add({
           'id': d.id,
+          'docId': d.id,
           'problems': ['Exception: $e'],
         });
       }
@@ -103,6 +118,7 @@ class PlaylistService {
   List<String> _validatePlaylistMap(
     Map<String, dynamic> m, {
     required String expectedAvatarId,
+    required String docId,
   }) {
     final List<String> problems = [];
     String? asString(dynamic v) => v is String ? v : null;
@@ -116,6 +132,9 @@ class PlaylistService {
     final avatarId = asString(m['avatarId']);
     final name = asString(m['name']);
     if (id == null || id.isEmpty) problems.add('id fehlt/leer');
+    if (id != null && id.isNotEmpty && id != docId) {
+      problems.add('id ungleich Dokument-ID');
+    }
     if (avatarId == null || avatarId.isEmpty) {
       problems.add('avatarId fehlt/leer');
     } else if (expectedAvatarId.isNotEmpty && avatarId != expectedAvatarId) {
@@ -186,7 +205,7 @@ class PlaylistService {
       problems.add('specialSchedules kein Array');
     }
 
-    final sm = asString(m['scheduleMode']);
+    final sm = m['scheduleMode'];
     if (sm != null && sm != 'weekly' && sm != 'special') {
       problems.add('scheduleMode ungültig: $sm');
     }
@@ -201,155 +220,91 @@ class PlaylistService {
 
   Future<Map<String, dynamic>> repair(String avatarId, String docId) async {
     final ref = _col(avatarId).doc(docId);
-    final snap = await ref.get();
-    if (!snap.exists) return {'status': 'missing', 'docId': docId};
-    final data = snap.data();
-    if (data is! Map<String, dynamic>) {
-      await ref.delete();
-      return {'status': 'deleted', 'docId': docId, 'reason': 'no object'};
-    }
-
-    final fixes = <String>[];
-    Map<String, dynamic> sanitized = _sanitizePlaylistMap(
-      Map<String, dynamic>.from(data),
-      expectedAvatarId: avatarId,
-      docId: docId,
-      fixes: fixes,
-    );
-
-    if ((sanitized['id'] as String?)?.isEmpty ?? true) {
-      await ref.delete();
-      return {'status': 'deleted', 'docId': docId, 'reason': 'empty id'};
-    }
-
-    await ref.set(sanitized, SetOptions(merge: false));
-    return {'status': 'fixed', 'docId': docId, 'fixes': fixes};
+    return _fs.runTransaction((tx) async {
+      final data = (await tx.get(ref)).data();
+      if (data == null) return {'status': 'missing', 'docId': docId};
+      final patch = <String, dynamic>{
+        if (data['id'] != docId) 'id': docId,
+        if (data['avatarId'] != avatarId) 'avatarId': avatarId,
+        if (data['name'] is! String || (data['name'] as String).trim().isEmpty)
+          'name': _fallbackName(docId),
+      };
+      // Swapped, valid boundaries can be corrected without dropping a row or its metadata.
+      final specials = data['specialSchedules'];
+      if (specials is List) {
+        final rows = List<dynamic>.of(specials);
+        for (var i = 0; i < rows.length; i++) {
+          final row = rows[i];
+          if (row is! Map) continue;
+          final start = int.tryParse('${row['startDate']}');
+          final end = int.tryParse('${row['endDate']}');
+          if (start != null && end != null && end > 0 && start > end) {
+            rows[i] = {...row, 'startDate': end, 'endDate': start};
+            patch['specialSchedules'] = rows;
+          }
+        }
+      }
+      final unresolved = _validatePlaylistMap(
+        {...data, ...patch},
+        expectedAvatarId: avatarId,
+        docId: docId,
+      );
+      if (patch.isNotEmpty) {
+        tx.update(ref, {
+          ...patch,
+          'updatedAt': DateTime.now().millisecondsSinceEpoch,
+        });
+      }
+      return {
+        'status': unresolved.isEmpty ? 'fixed' : 'unresolved',
+        'docId': docId,
+        'fixes': patch.keys.toList(),
+        'problems': unresolved,
+      };
+    });
   }
 
-  Map<String, dynamic> _sanitizePlaylistMap(
-    Map<String, dynamic> m, {
-    required String expectedAvatarId,
-    required String docId,
-    required List<String> fixes,
-  }) {
-    int nowMs() => DateTime.now().millisecondsSinceEpoch;
-    int parseInt(dynamic v, {int def = 0}) {
-      if (v is num) return v.toInt();
-      if (v is String) return int.tryParse(v) ?? def;
-      return def;
-    }
+  String _fallbackName(String id) =>
+      'Untitled ${id.length <= 6 ? id : id.substring(0, 6)}';
 
-    String? asString(dynamic v) => v is String ? v : null;
-
-    final out = <String, dynamic>{};
-    out['id'] = asString(m['id']) ?? docId;
-    if (out['id'] != m['id']) fixes.add('id gesetzt (${out['id']})');
-
-    out['avatarId'] = asString(m['avatarId']) ?? expectedAvatarId;
-    if (out['avatarId'] != m['avatarId']) fixes.add('avatarId korrigiert');
-    if (out['avatarId'] != expectedAvatarId) {
-      out['avatarId'] = expectedAvatarId;
-      fixes.add('avatarId auf Avatar angepasst');
-    }
-
-    final name = asString(m['name']);
-    out['name'] = (name == null || name.trim().isEmpty)
-        ? 'Untitled ${docId.substring(0, 6)}'
-        : name;
-    if (out['name'] != m['name']) fixes.add('name korrigiert');
-
-    out['showAfterSec'] = parseInt(m['showAfterSec'], def: 0);
-
-    final highlightTag = asString(m['highlightTag']);
-    if (highlightTag != null && highlightTag.isNotEmpty) {
-      out['highlightTag'] = highlightTag;
-    }
-
-    final coverImageUrl = asString(m['coverImageUrl']);
-    if (coverImageUrl != null && coverImageUrl.isNotEmpty) {
-      out['coverImageUrl'] = coverImageUrl;
-    }
-
-    final List<Map<String, dynamic>> weekly = [];
-    final ws = m['weeklySchedules'];
-    if (ws is List) {
-      for (final e in ws) {
-        if (e is Map) {
-          int wd = parseInt(e['weekday'], def: 1);
-          if (wd < 1 || wd > 7) {
-            wd = 1;
-            fixes.add('weekday korrigiert');
-          }
-          final ts = <int>[];
-          final rawTs = e['timeSlots'];
-          if (rawTs is List) {
-            for (final v in rawTs) {
-              final idx = parseInt(v, def: -1);
-              if (idx >= 0 &&
-                  idx < TimeSlot.values.length &&
-                  !ts.contains(idx)) {
-                ts.add(idx);
-              }
-            }
-          }
-          weekly.add({'weekday': wd, 'timeSlots': ts});
+  Playlist _readPlaylist(
+    Map<String, dynamic> data,
+    String avatarId,
+    String docId,
+  ) {
+    final name = data['name'];
+    final specials = <Map<String, dynamic>>[];
+    final stored = data['specialSchedules'];
+    if (stored is List) {
+      for (final row in stored.whereType<Map>()) {
+        final parsed = SpecialSchedule.fromMap(Map<String, dynamic>.from(row));
+        if (parsed.startDate > 0 && parsed.endDate > 0) {
+          specials.add(parsed.toMap());
         }
       }
     }
-    out['weeklySchedules'] = weekly;
-
-    final List<Map<String, dynamic>> specials = [];
-    final ss = m['specialSchedules'];
-    if (ss is List) {
-      for (final e in ss) {
-        if (e is Map) {
-          int start = parseInt(e['startDate'], def: 0);
-          int end = parseInt(e['endDate'], def: 0);
-          if (start > 0 && end > 0 && end < start) {
-            final tmp = start;
-            start = end;
-            end = tmp;
-            fixes.add('special: start/end vertauscht korrigiert');
-          }
-          if (start <= 0 || end <= 0) {
-            fixes.add('special mit ungültigem Datum entfernt');
-            continue;
-          }
-          final ts = <int>[];
-          final rawTs = e['timeSlots'];
-          if (rawTs is List) {
-            for (final v in rawTs) {
-              final idx = parseInt(v, def: -1);
-              if (idx >= 0 &&
-                  idx < TimeSlot.values.length &&
-                  !ts.contains(idx)) {
-                ts.add(idx);
-              }
-            }
-          }
-          specials.add({'startDate': start, 'endDate': end, 'timeSlots': ts});
-        }
-      }
-    }
-    out['specialSchedules'] = specials;
-
-    final tg = m['targeting'];
-    if (tg is Map) {
-      out['targeting'] = Map<String, dynamic>.from(tg);
+    int timestamp(dynamic value) {
+      if (value is Timestamp) return value.millisecondsSinceEpoch;
+      if (value is num) return value.toInt();
+      return int.tryParse('$value') ?? DateTime.now().millisecondsSinceEpoch;
     }
 
-    final pr = m['priority'];
-    final prInt = (pr is num)
-        ? pr.toInt()
-        : (pr is String ? int.tryParse(pr) : null);
-    if (prInt != null) out['priority'] = prInt;
-
-    final sm = asString(m['scheduleMode']);
-    if (sm == 'weekly' || sm == 'special') out['scheduleMode'] = sm;
-
-    out['createdAt'] = parseInt(m['createdAt'], def: nowMs());
-    out['updatedAt'] = nowMs();
-    return out;
+    return Playlist.fromMap({
+      ...data,
+      'id': docId,
+      'avatarId': avatarId,
+      'name': name is String && name.trim().isNotEmpty
+          ? name
+          : _fallbackName(docId),
+      'createdAt': timestamp(data['createdAt']),
+      'updatedAt': timestamp(data['updatedAt']),
+      'weeklySchedules': [
+        if (data['weeklySchedules'] is List)
+          for (final row in (data['weeklySchedules'] as List).whereType<Map>())
+            Map<String, dynamic>.from(row),
+      ],
+      'specialSchedules': specials,
+    });
   }
 
   Future<Playlist> create(
@@ -371,20 +326,245 @@ class PlaylistService {
     return p;
   }
 
-  Future<void> update(Playlist p) async {
-    // Vor dem Schreiben sanitizen, damit Felder (v. a. createdAt, timeSlots)
-    // in konsistenten Typen landen und nachfolgende Queries stabil sind.
-    final raw = p.toMap();
-    final sanitized = _sanitizePlaylistMap(
-      Map<String, dynamic>.from(raw),
-      expectedAvatarId: p.avatarId,
-      docId: p.id,
-      fixes: <String>[],
+  Future<void> replaceCover(
+    Playlist playlist,
+    Uint8List cropped,
+    String fileName,
+  ) async {
+    final decoded = img.decodeImage(cropped);
+    if (decoded == null) throw const FormatException('Ungültiges Cover-Bild.');
+    final jpg = img.JpegDecoder().isValidFile(cropped);
+    final cover = jpg || img.PngDecoder().isValidFile(cropped)
+        ? cropped
+        : img.encodePng(decoded);
+    final thumbnail = img.encodeJpg(
+      img.copyResize(decoded, width: 360),
+      quality: 70,
     );
-    sanitized['updatedAt'] = DateTime.now().millisecondsSinceEpoch;
-    // Vollständiges Überschreiben: verhindert, dass Alt-Felder mit falschen Typen
-    // im Dokument verbleiben und spätere Reads/Queries stören.
-    await _col(p.avatarId).doc(p.id).set(sanitized, SetOptions(merge: false));
+    final revision = _col(playlist.avatarId).doc().id;
+    final directory =
+        'avatars/${playlist.avatarId}/playlists/${playlist.id}/covers/$revision';
+    final staged = <String>[];
+    var unpublished = true;
+    try {
+      final path = '$directory/cover.${jpg ? 'jpg' : 'png'}';
+      staged.add(path);
+      final url = await _coverFiles.upload(
+        path,
+        cover,
+        jpg ? 'image/jpeg' : 'image/png',
+      );
+      final thumbPath = '$directory/thumb.jpg';
+      staged.add(thumbPath);
+      final thumb = await _coverFiles.upload(
+        thumbPath,
+        thumbnail,
+        'image/jpeg',
+      );
+      // A lost commit acknowledgement may mean both files are already live.
+      unpublished = false;
+      if (!await _publishCover(
+        playlist,
+        revision,
+        url: url,
+        thumbnail: thumb,
+        fileName: fileName,
+      )) {
+        unpublished = true;
+        throw StateError('Playlist-Cover wurde inzwischen geändert.');
+      }
+    } finally {
+      if (unpublished) {
+        for (final path in staged) {
+          try {
+            await _coverFiles.discard(path);
+          } catch (_) {
+            // A failed cleanup leaves only this attempt's private staging path.
+          }
+        }
+      }
+    }
+  }
+
+  Future<void> removeCover(Playlist playlist) async {
+    final revision = _col(playlist.avatarId).doc().id;
+    if (!await _publishCover(playlist, revision)) {
+      throw StateError('Playlist-Cover wurde inzwischen geändert.');
+    }
+  }
+
+  Future<bool> _publishCover(
+    Playlist playlist,
+    String revision, {
+    String? url,
+    String? thumbnail,
+    String? fileName,
+  }) {
+    final ref = _col(playlist.avatarId).doc(playlist.id);
+    return _fs.runTransaction((tx) async {
+      final data = (await tx.get(ref)).data();
+      if (data == null) return false;
+      if (data['coverRevision'] == revision &&
+          data['coverImageUrl'] == url &&
+          data['coverThumbUrl'] == thumbnail &&
+          data['coverOriginalFileName'] == fileName) {
+        return true;
+      }
+      if (data['coverRevision'] != playlist.coverRevision ||
+          data['coverImageUrl'] != playlist.coverImageUrl ||
+          data['coverThumbUrl'] != playlist.coverThumbUrl ||
+          data['coverOriginalFileName'] != playlist.coverOriginalFileName) {
+        return false;
+      }
+      tx.update(ref, {
+        'coverRevision': revision,
+        'coverImageUrl': url ?? FieldValue.delete(),
+        'coverThumbUrl': thumbnail ?? FieldValue.delete(),
+        'coverOriginalFileName': fileName ?? FieldValue.delete(),
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      });
+      return true;
+    });
+  }
+
+  Future<void> updateScheduler(
+    Playlist playlist,
+    Map<String, dynamic> previous,
+    Map<String, dynamic> draft,
+  ) async {
+    final patch = <String, dynamic>{};
+    for (final entry in draft.entries) {
+      final key = entry.key;
+      final value = entry.value;
+      if (jsonEncode(previous[key]) == jsonEncode(value)) continue;
+      if (key == 'targeting' && value is Map && previous[key] is Map) {
+        final old = previous[key] as Map;
+        for (final field in {...old.keys, ...value.keys}) {
+          if (old[field] != value[field]) {
+            patch['targeting.$field'] = value[field] ?? FieldValue.delete();
+          }
+        }
+      } else {
+        patch[key] = value ?? FieldValue.delete();
+      }
+    }
+    if (patch.isEmpty) return;
+    patch['updatedAt'] = DateTime.now().millisecondsSinceEpoch;
+    final ref = _col(playlist.avatarId).doc(playlist.id);
+    final arrays = [
+      'weeklySchedules',
+      'specialSchedules',
+    ].where(patch.containsKey).toList();
+    if (arrays.isEmpty) return ref.update(patch);
+    await _fs.runTransaction((tx) async {
+      final data = (await tx.get(ref)).data();
+      if (data == null) throw StateError('Playlist fehlt.');
+      final fields = {...patch};
+      for (final key in arrays) {
+        final stored = data[key];
+        if (stored != null && stored is! List) {
+          throw StateError('Ungültige Playlist-Termine.');
+        }
+        String rowKey(Map row) => key == 'weeklySchedules'
+            ? '${row['weekday']}'
+            : '${row['startDate']}:${row['endDate']}';
+        Map<String, Map> byKey(List rows) => {
+          for (final row in rows.whereType<Map>()) rowKey(row): row,
+        };
+        final before = byKey(previous[key] as List);
+        final after = byKey(draft[key] as List);
+        final changed = {
+          ...before.keys,
+          ...after.keys,
+        }.where((k) => jsonEncode(before[k]) != jsonEncode(after[k])).toSet();
+        final rows = <dynamic>[];
+        final applied = <String>{};
+        for (final row in (stored as List? ?? [])) {
+          if (row is! Map) {
+            rows.add(row);
+            continue;
+          }
+          final entries = key == 'specialSchedules'
+              ? _splitChangedSpecial(row, changed, before, after)
+              : [row];
+          for (final entry in entries) {
+            final k = rowKey(entry);
+            if (!changed.contains(k)) {
+              rows.add(entry);
+              continue;
+            }
+            if (!applied.add(k)) {
+              throw StateError('Mehrdeutiger Playlist-Termin.');
+            }
+            final replacement = after[k];
+            final storedSlots = entry['timeSlots'];
+            final current = storedSlots is List
+                ? (storedSlots.map((v) => int.tryParse('$v') ?? -1).toList()
+                    ..sort())
+                : storedSlots;
+            final oldSlots = before[k]?['timeSlots'] ?? const [];
+            if (jsonEncode(current ?? const []) != jsonEncode(oldSlots) &&
+                jsonEncode(current) != jsonEncode(replacement?['timeSlots'])) {
+              throw StateError('Playlist-Termin wurde inzwischen geändert.');
+            }
+            if (replacement != null) rows.add({...entry, ...replacement});
+          }
+        }
+        for (final k in changed.difference(applied).where(after.containsKey)) {
+          if (before.containsKey(k)) {
+            throw StateError('Playlist-Termin fehlt inzwischen.');
+          }
+          rows.add(after[k]);
+        }
+        fields[key] = rows;
+      }
+      tx.update(ref, fields);
+    });
+  }
+
+  // Legacy special dates can span several days. Split only the days actually
+  // edited in the scheduler and retain the original boundaries on both sides.
+  List<Map> _splitChangedSpecial(
+    Map row,
+    Set<String> changed,
+    Map<String, Map> before,
+    Map<String, Map> after,
+  ) {
+    final start = int.tryParse('${row['startDate']}');
+    final end = int.tryParse('${row['endDate']}');
+    if (start == null ||
+        end == null ||
+        start > end ||
+        changed.contains('$start:$end')) {
+      return [row];
+    }
+    final days =
+        changed
+            .map((k) => (before[k] ?? after[k])!)
+            .where(
+              (day) =>
+                  (day['startDate'] as int) <= end &&
+                  (day['endDate'] as int) >= start,
+            )
+            .toList()
+          ..sort(
+            (a, b) => (a['startDate'] as int).compareTo(b['startDate'] as int),
+          );
+    if (days.isEmpty) return [row];
+    final segments = <Map>[];
+    var cursor = start;
+    for (final day in days) {
+      final dayStart = day['startDate'] as int, dayEnd = day['endDate'] as int;
+      if (cursor < dayStart) {
+        segments.add({...row, 'startDate': cursor, 'endDate': dayStart - 1});
+      }
+      segments.add({...row, 'startDate': dayStart, 'endDate': dayEnd});
+      cursor = dayEnd + 1;
+    }
+    if (cursor <= end) {
+      segments.add({...row, 'startDate': cursor, 'endDate': end});
+    }
+    return segments;
   }
 
   Future<void> setTimelineSplitRatio(
@@ -448,27 +628,8 @@ class PlaylistService {
   // - items (älterer Typ)
   // Medien selbst werden NICHT gelöscht.
   Future<void> deleteDeep(String avatarId, String id) async {
-    // Versuche Cover und Thumbnails aus Storage zu entfernen
-    try {
-      final snap = await _col(avatarId).doc(id).get();
-      final data = snap.data();
-      if (data != null) {
-        final String? coverUrl = (data['coverImageUrl'] as String?);
-        final String? coverThumbUrl = (data['coverThumbUrl'] as String?);
-        if (coverUrl != null && coverUrl.isNotEmpty) {
-          await FirebaseStorageService.deleteFile(coverUrl);
-        }
-        if (coverThumbUrl != null && coverThumbUrl.isNotEmpty) {
-          await FirebaseStorageService.deleteFile(coverThumbUrl);
-        }
-        // Lösche sicherheitshalber alle Thumbnails im thumbs-Ordner
-        final thumbsPrefix = 'avatars/$avatarId/playlists/$id/thumbs';
-        await FirebaseStorageService.deleteByPrefix(thumbsPrefix);
-      }
-    } catch (_) {
-      // Storage-Fehler ignorieren, Löschvorgang der Playlist soll weitergehen
-    }
-
+    // Published URLs may also be used by the gallery, another playlist or a
+    // historical document. Only private, unpublished upload attempts own files.
     // Subcollections löschen
     final assetsSnap = await _assetsCol(avatarId, id).get();
     final tItemsSnap = await _tItemsCol(avatarId, id).get();
@@ -518,28 +679,47 @@ class PlaylistService {
   Future<List<Map<String, dynamic>>> listAssets(
     String avatarId,
     String playlistId,
-  ) async {
-    final qs = await _assetsCol(avatarId, playlistId).get();
-    return qs.docs.map((d) => {'id': d.id, ...d.data()}).toList();
+  ) => listMediaLinks(avatarId, playlistId);
+
+  Future<List<Map<String, dynamic>>> listMediaLinks(
+    String avatarId,
+    String playlistId, {
+    bool legacy = false,
+    AvatarSectionSession? visit,
+    bool fresh = false,
+  }) async {
+    final col = legacy
+        ? _itemsCol(avatarId, playlistId)
+        : _assetsCol(avatarId, playlistId);
+    final qs = await (visit?.rows(col.path, col, fresh: fresh) ?? col.get());
+    return qs.docs.map((d) => {...d.data(), 'id': d.id}).toList();
   }
 
-  Future<void> setAssets(
+  Future<void> changeAsset(
     String avatarId,
     String playlistId,
-    List<Map<String, dynamic>> assets,
-  ) async {
-    // Ersetzt alle Assets durch übergebene Liste
-    final existing = await _assetsCol(avatarId, playlistId).get();
-    final batch = _fs.batch();
-    for (final d in existing.docs) {
-      batch.delete(d.reference);
-    }
-    for (final a in assets) {
-      final id =
-          a['id'] as String? ?? _assetsCol(avatarId, playlistId).doc().id;
-      batch.set(_assetsCol(avatarId, playlistId).doc(id), a);
-    }
-    await batch.commit();
+    Map<String, dynamic> asset, {
+    required bool remove,
+    bool legacy = false,
+  }) async {
+    final col = legacy
+        ? _itemsCol(avatarId, playlistId)
+        : _assetsCol(avatarId, playlistId);
+    final ref = col.doc(asset['id'] as String);
+    await _fs.runTransaction((tx) async {
+      final current = (await tx.get(ref)).data();
+      if (current == null) {
+        if (!remove) tx.set(ref, asset);
+        return;
+      }
+      // A concurrent edit can reuse the same historical key for a different file.
+      for (final field in ['mediaId', 'type', 'mediaType', 'mediaDocumentId']) {
+        if (current[field] != asset[field]) {
+          throw StateError('Playlist-Asset wurde inzwischen geändert.');
+        }
+      }
+      if (remove) tx.delete(ref);
+    });
   }
 
   Future<List<Map<String, dynamic>>> listTimelineItems(
@@ -547,141 +727,46 @@ class PlaylistService {
     String playlistId,
   ) async {
     final qs = await _tItemsCol(avatarId, playlistId).orderBy('order').get();
-    return qs.docs.map((d) => {'id': d.id, ...d.data()}).toList();
+    return qs.docs.map((d) => {...d.data(), 'id': d.id}).toList();
   }
+
+  Future<void> updateTimelineEntry(
+    String avatarId,
+    String playlistId,
+    String entryId,
+    Map<String, dynamic> fields,
+  ) => _tItemsCol(avatarId, playlistId).doc(entryId).update(fields);
 
   Future<void> writeTimelineItems(
     String avatarId,
     String playlistId,
-    List<Map<String, dynamic>> items,
-  ) async {
-    // Ersetzt alle Items mit neuer geordneter Liste
-    final existing = await _tItemsCol(avatarId, playlistId).get();
+    List<Map<String, dynamic>> items, {
+    required Set<String> previousIds,
+  }) async {
+    final collection = _tItemsCol(avatarId, playlistId);
     final batch = _fs.batch();
-    for (final d in existing.docs) {
-      batch.delete(d.reference);
+    final remaining = Set.of(previousIds);
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      final id = item['id'] as String;
+      final values = {...item, 'order': i};
+      if (remaining.remove(id)) {
+        // A reorder must preserve concurrent activity, timing and asset changes.
+        batch.update(collection.doc(id), {
+          'order': i,
+          if (item['startSec'] != null) ...{
+            'startSec': item['startSec'],
+            'timeStartzeit': item['startSec'],
+          },
+        });
+      } else {
+        batch.set(collection.doc(id), values, SetOptions(merge: true));
+      }
     }
-    for (int i = 0; i < items.length; i++) {
-      final it = {...items[i]};
-      it['order'] = i;
-      final id =
-          it['id'] as String? ?? _tItemsCol(avatarId, playlistId).doc().id;
-      batch.set(
-        _tItemsCol(avatarId, playlistId).doc(id),
-        it,
-        SetOptions(merge: true),
-      );
+    for (final id in remaining) {
+      batch.delete(collection.doc(id));
     }
     await batch.commit();
-  }
-
-  Future<void> deleteTimelineItemsByAsset(
-    String avatarId,
-    String playlistId,
-    String assetId,
-  ) async {
-    final qs = await _tItemsCol(
-      avatarId,
-      playlistId,
-    ).where('assetId', isEqualTo: assetId).get();
-    if (qs.docs.isEmpty) return;
-    final batch = _fs.batch();
-    for (final d in qs.docs) {
-      batch.delete(d.reference);
-    }
-    await batch.commit();
-  }
-
-  // Prüft und bereinigt Inkonsistenzen:
-  // 1) timelineItems ohne existierendes timelineAsset
-  // 2) timelineAssets deren mediaId nicht mehr unter avatars/{avatarId}/media existiert
-  // Löscht in Batches und gibt Counters zurück
-  Future<Map<String, int>> pruneTimelineData(
-    String avatarId,
-    String playlistId,
-  ) async {
-    // Neue Media-Struktur: getrennte Collections je Typ
-    final Set<String> mediaIds = <String>{};
-    try {
-      final images = await _fs
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('images')
-          .get();
-      mediaIds.addAll(images.docs.map((d) => d.id));
-    } catch (_) {}
-    try {
-      final videos = await _fs
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('videos')
-          .get();
-      mediaIds.addAll(videos.docs.map((d) => d.id));
-    } catch (_) {}
-    try {
-      final documents = await _fs
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('documents')
-          .get();
-      mediaIds.addAll(documents.docs.map((d) => d.id));
-    } catch (_) {}
-    try {
-      final audios = await _fs
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('audios')
-          .get();
-      mediaIds.addAll(audios.docs.map((d) => d.id));
-    } catch (_) {}
-
-    final assetsRef = _assetsCol(avatarId, playlistId);
-    final itemsRef = _tItemsCol(avatarId, playlistId);
-
-    final assetsQs = await assetsRef.get();
-    final itemsQs = await itemsRef.get();
-
-    final Set<String> assetDocIds = assetsQs.docs.map((d) => d.id).toSet();
-
-    final List<QueryDocumentSnapshot<Map<String, dynamic>>> itemsToDelete = [];
-    for (final it in itemsQs.docs) {
-      final aid = (it.data()['assetId'] as String?) ?? '';
-      if (aid.isEmpty || !assetDocIds.contains(aid)) {
-        itemsToDelete.add(it);
-      }
-    }
-
-    final List<QueryDocumentSnapshot<Map<String, dynamic>>> assetsToDelete = [];
-    for (final a in assetsQs.docs) {
-      final mid = (a.data()['mediaId'] as String?) ?? a.id;
-      if (!mediaIds.contains(mid)) {
-        assetsToDelete.add(a);
-      }
-    }
-
-    int deletedItems = 0;
-    int deletedAssets = 0;
-
-    if (itemsToDelete.isNotEmpty || assetsToDelete.isNotEmpty) {
-      final batch = _fs.batch();
-      for (final it in itemsToDelete) {
-        batch.delete(it.reference);
-        deletedItems++;
-      }
-      for (final a in assetsToDelete) {
-        // Lösche auch alle Items, die auf dieses Asset referenzieren
-        final itQs = await itemsRef.where('assetId', isEqualTo: a.id).get();
-        for (final it in itQs.docs) {
-          batch.delete(it.reference);
-          deletedItems++;
-        }
-        batch.delete(a.reference);
-        deletedAssets++;
-      }
-      await batch.commit();
-    }
-
-    return {'deletedItems': deletedItems, 'deletedAssets': deletedAssets};
   }
 
   // Items

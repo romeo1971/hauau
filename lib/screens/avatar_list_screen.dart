@@ -1,21 +1,28 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../theme/app_theme.dart';
 import '../models/avatar_data.dart' as model;
 import '../widgets/app_drawer.dart';
 import '../services/avatar_service.dart';
+import '../services/avatar_guide_draft.dart';
+import '../services/owner_start_session.dart';
 import '../services/localization_service.dart';
 // import '../services/fact_review_service.dart';
 import '../services/avatar_section_session.dart';
 import 'package:provider/provider.dart';
 import '../widgets/custom_text_field.dart';
+import '../widgets/first_avatar_intro.dart';
+import '../web/web_helpers.dart' as web;
+import 'avatar_details_screen.dart' deferred as details;
 import 'package:flutter/services.dart';
 
 class AvatarListScreen extends StatefulWidget {
   final VoidCallback? onOpenMoments;
+  final ValueChanged<int>? onSelectTab;
 
-  const AvatarListScreen({super.key, this.onOpenMoments});
+  const AvatarListScreen({super.key, this.onOpenMoments, this.onSelectTab});
 
   @override
   State<AvatarListScreen> createState() => _AvatarListScreenState();
@@ -25,11 +32,46 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     with AutomaticKeepAliveClientMixin {
   final AvatarService _avatarService = AvatarService();
   StreamSubscription<User?>? _accounts;
-  StreamSubscription<List<model.AvatarData>>? _updates;
+  StreamSubscription<List<model.AvatarData>?>? _updates;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
+  _premiumSubscription;
+  Timer? _premiumExpiry;
+  int _paidUntil = 0;
+  int _publicationEpoch = 0;
+  bool _published(model.AvatarData avatar) =>
+      _canPublish &&
+      avatar.isPublic == true &&
+      avatar.publicationEpoch == _publicationEpoch;
+  bool get _canPublish => _paidUntil > DateTime.now().millisecondsSinceEpoch;
+  OwnerAvatarRow _visibleRow(model.AvatarData avatar) => OwnerAvatarRow.live(
+    _published(avatar) || avatar.isPublic != true
+        ? avatar
+        : avatar.copyWith(isPublic: false),
+  );
   List<model.AvatarData> _avatars = [];
   List<model.AvatarData> _filteredAvatars = [];
+  int _listRevision = 0;
   bool _isLoading = true;
+  bool _refreshing = false;
+  Timer? _refreshConfirmation;
+  final _listScaffold = GlobalKey<ScaffoldState>();
+  bool _openingGuide = false;
+  String? _resumeId;
+  String? _displayedGuideId;
+  bool _openingCreation = false;
+  bool _drawerOpen = false;
+  OwnerLogin? _owner;
+
+  bool _ownsScreen(OwnerLogin? owner) =>
+      mounted &&
+      owner != null &&
+      _owner == owner &&
+      currentOwnerLogin() == owner;
+  Object? _loadError;
+  OwnerProfileStart? _guideStart;
+  Stream<String?>? _guideChanges;
   final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   String _searchTerm = '';
   int _currentPage = 0;
   static const int _avatarsPerPage = 4;
@@ -59,18 +101,11 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     return 'https://www.hauau.de/app/embed/chat?room=$room&code=$code';
   }
 
-  Widget _buildEmbedBadge(String avatarId) {
+  Widget _buildEmbedBadge(String avatarId, {required bool enabled}) {
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
-        onTap: () async {
-          final url = _buildEmbedUrl(avatarId, withSession: true);
-          await Clipboard.setData(ClipboardData(text: url));
-          if (!mounted) return;
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('Embed-Link kopiert')));
-        },
+        onTap: enabled ? () => _copyEmbed(avatarId) : null,
         child: Container(
           height: 24,
           constraints: const BoxConstraints(minHeight: 24),
@@ -109,69 +144,149 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   @override
   void initState() {
     super.initState();
-    _accounts = FirebaseAuth.instance.authStateChanges().listen((user) {
-      _updates?.cancel();
-      if (!mounted) return;
-      setState(() {
-        _avatars = [];
-        _filteredAvatars = [];
-        _currentPage = 0;
-        _isLoading = user != null;
-      });
-      if (user == null) return;
-      _updates = _avatarService.getUserAvatarsStream().listen(
-        (avatars) {
-          if (!mounted || user.uid != FirebaseAuth.instance.currentUser?.uid) {
-            return;
-          }
-          _avatars = avatars;
-          _isLoading = false;
-          _applyFilter();
-        },
-        onError: (Object error) {
-          if (!mounted || user.uid != FirebaseAuth.instance.currentUser?.uid) {
-            return;
-          }
-          _avatars = [];
-          _isLoading = false;
-          _applyFilter();
-          final loc = context.read<LocalizationService>();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                loc.t('avatars.errorLoad', params: {'msg': error.toString()}),
-              ),
-            ),
-          );
-        },
-      );
+    final auth = FirebaseAuth.instance;
+    final user = auth.currentUser;
+    if (user != null) _bindAccount(user);
+    _accounts = auth.authStateChanges().listen(_bindAccount);
+  }
+
+  void _bindAccount(User? user) {
+    final owner = ownerLoginFor(user);
+    if (!mounted || owner != currentOwnerLogin() || owner == _owner) return;
+    _updates?.cancel();
+    _premiumSubscription?.cancel();
+    _premiumExpiry?.cancel();
+    _paidUntil = 0;
+    _publicationEpoch = 0;
+    _refreshConfirmation?.cancel();
+    _refreshConfirmation = null;
+    final session = user == null ? null : OwnerStartSession.forOwner(user.uid);
+    setState(() {
+      _owner = owner;
+      _refreshing = false;
+      _openingGuide = false;
+      _resumeId = null;
+      _openingCreation = false;
+      _visibilityPending.clear();
+      _guideStart = session?.profile;
+      _guideChanges = user == null
+          ? null
+          : _avatarService.watchActiveGuide(user.uid);
+      _loadError = null;
+      _avatars = [];
+      _filteredAvatars = [];
+      _listRevision++;
+      _currentPage = 0;
+      _isLoading = user != null;
     });
+    if (user == null) return;
+    void updateTerm(int until, int epoch) {
+      if (!_ownsScreen(owner)) return;
+      _premiumExpiry?.cancel();
+      setState(() {
+        _paidUntil = until;
+        _publicationEpoch = epoch;
+      });
+      final remaining = until - DateTime.now().millisecondsSinceEpoch;
+      if (remaining > 0) {
+        _premiumExpiry = Timer(
+          Duration(milliseconds: remaining.clamp(1, 1728000000)),
+          () => updateTerm(until, epoch),
+        );
+      }
+    }
+
+    _premiumSubscription = FirebaseFirestore.instance
+        .collection('ownerStorage')
+        .doc(user.uid)
+        .snapshots(includeMetadataChanges: true)
+        .where((snapshot) => !snapshot.metadata.isFromCache)
+        .listen((snapshot) {
+          final data = snapshot.data();
+          updateTerm(
+            ['month', 'year'].contains(data?['plan'])
+                ? (data?['paidUntil'] as int? ?? 0)
+                : 0,
+            data?['publicationEpoch'] as int? ?? 0,
+          );
+        }, onError: (Object error) => updateTerm(0, 0));
+    if (owner != null) {
+      unawaited(
+        AvatarGuideDraft.read(owner).then((draft) {
+          if (_ownsScreen(owner) && draft?.open == true && !_openingGuide) {
+            setState(() => _resumeId = draft!.avatarId);
+          }
+        }),
+      );
+    }
+    _updates = _avatarService.getUserAvatarsStream().listen(
+      (avatars) {
+        if (!_ownsScreen(owner)) return;
+        _listRevision++;
+        _avatars = avatars ?? [];
+        _loadError = null;
+        _isLoading = avatars == null;
+        _applyFilter();
+      },
+      onError: (Object error) {
+        if (!_ownsScreen(owner)) return;
+        setState(() {
+          _listRevision++;
+          _avatars = [];
+          _filteredAvatars = [];
+          _loadError = error;
+          _isLoading = false;
+        });
+      },
+    );
   }
 
   @override
   void dispose() {
     _accounts?.cancel();
     _updates?.cancel();
+    _premiumSubscription?.cancel();
+    _premiumExpiry?.cancel();
+    _refreshConfirmation?.cancel();
     _searchController.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
   Future<void> _loadAvatars() async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final owner = _owner;
+    final revision = _listRevision;
+    if (_refreshing || owner == null || !_ownsScreen(owner)) return;
+    _refreshConfirmation?.cancel();
     setState(() {
-      _isLoading = true;
+      _refreshing = true;
+      _refreshConfirmation = null;
+      _isLoading = _isLoading || _loadError != null;
+      _loadError = null;
+      _guideChanges = _avatarService.watchActiveGuide(owner.uid);
     });
 
     try {
-      final avatars = await _avatarService.getUserAvatars();
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+      final avatars = await _avatarService.getUserAvatars(requireServer: true);
+      if (!_ownsScreen(owner) ||
+          (revision != _listRevision && (_isLoading || _loadError != null))) {
+        return;
+      }
       setState(() {
-        _avatars = avatars;
-        _isLoading = false;
+        if (revision == _listRevision) {
+          _avatars = avatars;
+          _isLoading = false;
+        }
+        _refreshConfirmation = Timer(const Duration(seconds: 2), () {
+          if (_ownsScreen(owner)) setState(() => _refreshConfirmation = null);
+        });
       });
       if (mounted) _applyFilter(resetPage: true);
     } on FirebaseException catch (e) {
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+      if (!_ownsScreen(owner) || revision != _listRevision) return;
+      if (e.code == 'permission-denied' || e.code == 'unauthenticated') {
+        OwnerStartSession.forOwner(owner.uid)?.clear();
+      }
       if (mounted) {
         final loc = context.read<LocalizationService>();
         final msg = e.code == 'failed-precondition'
@@ -184,11 +299,13 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         );
       }
       setState(() {
+        _loadError = e;
         _isLoading = false;
       });
     } catch (e) {
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+      if (!_ownsScreen(owner) || revision != _listRevision) return;
       setState(() {
+        _loadError = e;
         _isLoading = false;
       });
       if (mounted) {
@@ -201,6 +318,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           ),
         );
       }
+    } finally {
+      if (_ownsScreen(owner)) setState(() => _refreshing = false);
     }
   }
 
@@ -225,22 +344,116 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     }
     setState(() {
       _filteredAvatars = filtered;
-      if (_currentPage >= totalPages && totalPages > 0) {
-        _currentPage = totalPages - 1;
-      }
     });
-  }
-
-  int get totalPages {
-    if (_filteredAvatars.isEmpty) return 1;
-    return (_filteredAvatars.length / _avatarsPerPage).ceil().clamp(1, 1000000);
   }
 
   @override
   Widget build(BuildContext context) {
-    super.build(context); // WICHTIG für AutomaticKeepAliveClientMixin
+    super.build(context);
+    return StreamBuilder<String?>(
+      key: ValueKey(_owner),
+      stream: _guideChanges,
+      initialData: _guideStart?.activeGuideId,
+      builder: _buildScreen,
+    );
+  }
+
+  Widget _buildScreen(BuildContext context, AsyncSnapshot<String?> guide) {
+    final owner = _owner;
+    final rows = _avatars.map(_visibleRow).toList();
+    final pending = AvatarService.selectGuide(
+      rows,
+      guide.data,
+      (row) => row.id,
+      (row) => row.needsMediaSetup,
+    );
+    final error = _loadError ?? guide.error;
+    final loading = _isLoading || !_ownsScreen(owner);
+    final guideReady =
+        guide.connectionState != ConnectionState.waiting || _guideStart != null;
+    _displayedGuideId = !loading && error == null && guideReady
+        ? pending?.id
+        : null;
     final loc = context.watch<LocalizationService>();
+    if (pending != null &&
+        _resumeId == _displayedGuideId &&
+        _resumeId == pending.id &&
+        guide.data == pending.id &&
+        TickerMode.valuesOf(context).enabled &&
+        ModalRoute.isCurrentOf(context) == true) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_ownsScreen(owner) &&
+            _resumeId == pending.id &&
+            TickerMode.valuesOf(context).enabled &&
+            ModalRoute.isCurrentOf(context) == true) {
+          _resumeId = null;
+          unawaited(_openGuide(pending));
+        }
+      });
+    }
+    if (web.usesHtmlAvatarList && widget.onSelectTab != null) {
+      return Scaffold(
+        key: _listScaffold,
+        drawer: const AppDrawer(),
+        onDrawerChanged: (open) => setState(() => _drawerOpen = open),
+        body: _browserList(
+          owner,
+          rows,
+          pending,
+          loc,
+          guideReady,
+          loading,
+          error,
+        ),
+      );
+    }
+    if (((!loading && guideReady && loc.hasLoaded(loc.activeCode)) ||
+            error != null) &&
+        web.hasAvatarListStart &&
+        TickerMode.valuesOf(context).enabled &&
+        ModalRoute.isCurrentOf(context) == true) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!context.mounted ||
+            !_ownsScreen(owner) ||
+            !web.hasAvatarListStart ||
+            !TickerMode.valuesOf(context).enabled ||
+            ModalRoute.isCurrentOf(context) != true) {
+          return;
+        }
+        final action = web.avatarListStartAction;
+        final requestedGuide = web.avatarListStartGuide;
+        if (requestedGuide != null &&
+            !guideReady &&
+            error == null &&
+            rows.isNotEmpty) {
+          return;
+        }
+        final (search, focused) = web.finishAvatarListStart(
+          locale: loc.hasLoaded(loc.activeCode) ? loc.activeCode : null,
+        );
+        if (action == 'menu') _listScaffold.currentState?.openDrawer();
+        if (action == 'refresh') unawaited(_loadAvatars());
+        if (error != null || rows.isEmpty) {
+          return;
+        }
+        if (search.isNotEmpty) {
+          _searchController.value = TextEditingValue(
+            text: search,
+            selection: TextSelection.collapsed(offset: search.length),
+          );
+          _searchTerm = search;
+          _applyFilter(resetPage: true);
+        }
+        if (focused) _searchFocus.requestFocus();
+        if (pending != null &&
+            requestedGuide == pending.id &&
+            requestedGuide == _displayedGuideId) {
+          unawaited(_openGuide(pending));
+        }
+      });
+    }
     return Scaffold(
+      key: _listScaffold,
       drawer: const AppDrawer(),
       appBar: AppBar(
         title: FittedBox(
@@ -263,7 +476,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         actions: [
           // Refresh Icon mit GMBC Gradient
           IconButton(
-            onPressed: _loadAvatars,
+            onPressed: _refreshing ? null : _loadAvatars,
             style: IconButton.styleFrom(
               overlayColor: Colors.white.withValues(alpha: 0.1),
             ),
@@ -275,14 +488,31 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                   Color(0xFF00E5FF),
                 ],
               ).createShader(bounds),
-              child: const Icon(Icons.refresh, color: Colors.white),
+              child: _refreshing
+                  ? const SizedBox.square(
+                      dimension: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : Icon(
+                      _refreshConfirmation == null
+                          ? Icons.refresh
+                          : Icons.check,
+                      color: Colors.white,
+                    ),
             ),
             tooltip: loc.t('avatars.refreshTooltip'),
           ),
           // Add Icon mit GMBC Gradient
-          if (!_isLoading && _avatars.isNotEmpty)
+          if (!loading &&
+              guideReady &&
+              error == null &&
+              _avatars.isNotEmpty &&
+              pending == null)
             IconButton(
-              onPressed: _createNewAvatar,
+              onPressed: _openingCreation ? null : _createNewAvatar,
               style: IconButton.styleFrom(
                 overlayColor: Colors.white.withValues(alpha: 0.1),
               ),
@@ -300,16 +530,24 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             ),
         ],
       ),
-      body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
+      body: error != null
+          ? Center(
+              child: Text(
+                loc.t('avatars.errorLoad', params: {'msg': error.toString()}),
+              ),
+            )
+          : loading
+          ? const Center(
+              child: CircularProgressIndicator(color: AppColors.lightBlue),
+            )
           : RefreshIndicator(
               onRefresh: _loadAvatars,
-              child: _avatars.isEmpty
+              child: rows.isEmpty
                   ? ListView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       children: [_buildEmptyState()],
                     )
-                  : _buildAvatarList(),
+                  : _buildAvatarList(pending, loc, guideReady),
             ),
       // Kein zusätzliches FAB: im Empty-State führt der zentrale Button,
       // bei bestehenden Avataren reicht das Plus-Symbol in der AppBar.
@@ -325,33 +563,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: _createNewAvatar,
-                child: Container(
-                  width: 120,
-                  height: 120,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: const LinearGradient(
-                      colors: [
-                        Color(0xFFE91E63),
-                        AppColors.lightBlue,
-                        Color(0xFF00E5FF),
-                      ],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                  ),
-                  child: const Icon(
-                    Icons.person_add,
-                    size: 60,
-                    color: Colors.white,
-                  ),
-                ),
-              ),
-            ),
+            FirstAvatarButton(onPressed: _createNewAvatar),
             const SizedBox(height: 24),
             Text(
               loc.t('avatars.emptyTitle'),
@@ -373,13 +585,248 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     );
   }
 
-  Widget _buildAvatarList() {
-    final int total = _filteredAvatars.length;
-    final int start = _currentPage * _avatarsPerPage;
-    final int end = (start + _avatarsPerPage).clamp(0, total);
-    final List<model.AvatarData> pageItems = total == 0
-        ? []
-        : _filteredAvatars.sublist(start, end);
+  Widget _browserList(
+    OwnerLogin? owner,
+    List<OwnerAvatarRow> rows,
+    OwnerAvatarRow? pending,
+    LocalizationService loc,
+    bool guideReady,
+    bool loading,
+    Object? error,
+  ) {
+    final visible =
+        TickerMode.valuesOf(context).enabled &&
+        ModalRoute.isCurrentOf(context) == true &&
+        _ownsScreen(owner);
+    final ready = !loading && guideReady && loc.hasLoaded(loc.activeCode);
+    final term = _searchTerm.trim().toLowerCase();
+    final filtered = _filteredAvatars.map(_visibleRow);
+    final items = filtered.where((r) => r.id != pending?.id).toList();
+    final pages = (items.length / _avatarsPerPage).ceil();
+    final page = pages == 0 ? 0 : _currentPage.clamp(0, pages - 1);
+    Map<String, Object?> card(OwnerAvatarRow r) => {
+      'id': r.id,
+      'name': r.fullName,
+      'nickname': r.nickname,
+      'public': r.isPublic,
+      'needsSetup': r.needsMediaSetup,
+      'canResume': r.source?.openOptionalGuideStep != null,
+      'photoUrl': r.photoUrl,
+      'photoKey': r.photoKey(owner),
+      'live': r.source != null,
+      'message': r.source?.lastMessage,
+      'busy': _visibilityPending.contains(r.id),
+      'chatLabel': loc.t('avatars.openChat', params: {'name': r.displayName}),
+      'visibilityLabel': loc.t(
+        r.visibilityActionKey,
+        params: {'name': r.displayName},
+      ),
+    };
+    final showData = error == null && !loading;
+    return web.BrowserAvatarList(
+      key: ValueKey(owner),
+      data: {
+        'live': true,
+        'takeStart': visible && (ready || error != null),
+        'interactive': visible && !_drawerOpen,
+        'locale': loc.activeCode,
+        'term': _searchTerm,
+        'labels': {
+          for (final k in const [
+            'avatars.title',
+            'avatars.searchHint',
+            'avatars.setup.start',
+            'avatars.setup.next',
+            'avatars.setup.intro',
+            'avatars.setup.photoHint',
+            'avatars.setup.videoHint',
+            'avatars.setup.voiceHint',
+            'avatars.emptyTitle',
+            'avatars.emptySubtitle',
+            'navigation.home',
+            'navigation.favorites',
+            'navigation.moments',
+          ])
+            k: loc.t(k),
+        },
+        'titles': {
+          'refresh': loc.t('avatars.refreshTooltip'),
+          'create': loc.t('avatars.createTooltip'),
+          'gallery': loc.t('gallery.title'),
+          'edit': loc.t('avatars.editTooltip'),
+          'moments': loc.t('sharedMoments.title'),
+          'playlists': loc.t('playlists.title'),
+          'facts': 'Fakten prüfen',
+          'embed': 'Embed-Link',
+          'resume': loc.t('avatars.setup.resume'),
+        },
+        'glyphs': {
+          'facts': Icons.fact_check.codePoint,
+          'gallery': Icons.photo_library_outlined.codePoint,
+          'playlists': Icons.playlist_play.codePoint,
+          'moments': Icons.collections_bookmark_outlined.codePoint,
+          'edit': Icons.edit.codePoint,
+          'public': Icons.public.codePoint,
+          'lock': Icons.lock.codePoint,
+          'create': Icons.person_add.codePoint,
+          'check': Icons.check.codePoint,
+        },
+        'guide': showData && pending != null ? card(pending) : null,
+        'rows': showData
+            ? items
+                  .skip(page * _avatarsPerPage)
+                  .take(_avatarsPerPage)
+                  .map(card)
+                  .toList()
+            : [],
+        'page': page,
+        'pages': showData ? pages : 0,
+        'unknown': loading && error == null,
+        'empty': showData && rows.isEmpty,
+        'error': error == null
+            ? ''
+            : loc.t('avatars.errorLoad', params: {'msg': error.toString()}),
+        'noResults':
+            showData &&
+            rows.isNotEmpty &&
+            items.isEmpty &&
+            (pending == null || term.isNotEmpty),
+        'noResultsLabel': loc.t('avatars.noSearchResults'),
+        'guideBusy': _openingGuide || !guideReady,
+        'canCreate':
+            showData && guideReady && _avatars.isNotEmpty && pending == null,
+        'createBusy': _openingCreation,
+        'refreshing': _refreshing,
+        'refreshed': _refreshConfirmation != null,
+        'photoConfirmed': showData,
+      },
+      onAction: (action, value) {
+        if (!_ownsScreen(owner) ||
+            !TickerMode.valuesOf(context).enabled ||
+            ModalRoute.isCurrentOf(context) != true ||
+            _drawerOpen) {
+          return;
+        }
+        switch (action) {
+          case 'menu':
+            _listScaffold.currentState?.openDrawer();
+          case 'refresh':
+            unawaited(_loadAvatars());
+          case 'create':
+            if (showData && pending == null) unawaited(_createNewAvatar());
+          case 'search':
+            _searchTerm = value;
+            _applyFilter(resetPage: true);
+          case 'guide':
+            if (ready &&
+                pending != null &&
+                pending.id == value &&
+                _displayedGuideId == value) {
+              unawaited(_openGuide(pending));
+            }
+          case 'previous':
+            if (page > 0) setState(() => _currentPage = page - 1);
+          case 'next':
+            if (page + 1 < pages) setState(() => _currentPage = page + 1);
+          case 'tab':
+            final index = const [
+              '#/home',
+              '#/avatar-list',
+              '#/favorites',
+              '#/moments',
+            ].indexOf(value);
+            if (index >= 0) widget.onSelectTab?.call(index);
+          default:
+            final avatar = _avatars
+                .where((a) => a.id == value && a.userId == owner?.uid)
+                .firstOrNull;
+            if (avatar != null && showData) _cardAction(action, avatar);
+        }
+      },
+    );
+  }
+
+  void _showPremium() {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          context.read<LocalizationService>().t('avatars.premiumToPublish'),
+        ),
+        action: SnackBarAction(
+          label: 'Premium',
+          onPressed: () => Navigator.pushNamed(context, '/payment-overview'),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _copyEmbed(String id) async {
+    if (!_canPublish) {
+      _showPremium();
+      return;
+    }
+    await Clipboard.setData(
+      ClipboardData(text: _buildEmbedUrl(id, withSession: true)),
+    );
+    if (mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Embed-Link kopiert')));
+    }
+  }
+
+  void _cardAction(String action, model.AvatarData avatar) {
+    switch (action) {
+      case 'chat':
+        _openAvatarChat(avatar);
+      case 'embed':
+        unawaited(_copyEmbed(avatar.id));
+      case 'resume':
+        if (avatar.openOptionalGuideStep != null) {
+          unawaited(_openGuide(OwnerAvatarRow.live(avatar), optional: true));
+        }
+      case 'visibility':
+        unawaited(_togglePublic(avatar));
+      case 'moments':
+        if (widget.onOpenMoments case final open?) {
+          open();
+        } else {
+          Navigator.pushNamed(
+            context,
+            '/moments',
+            arguments: {'avatarId': avatar.id, 'fromScreen': 'avatar-list'},
+          );
+        }
+      case 'edit':
+        AvatarSectionSession.open(avatar);
+        Navigator.pushNamed(context, '/avatar-details', arguments: avatar);
+      case 'facts' || 'gallery' || 'playlists':
+        final route = switch (action) {
+          'facts' => '/avatar-review-facts',
+          'gallery' => '/media-gallery',
+          _ => '/playlist-list',
+        };
+        AvatarSectionSession.open(avatar);
+        Navigator.pushNamed(
+          context,
+          route,
+          arguments: {'avatarId': avatar.id, 'fromScreen': 'avatar-list'},
+        );
+    }
+  }
+
+  Widget _buildAvatarList(
+    OwnerAvatarRow? pending,
+    LocalizationService loc,
+    bool guideReady,
+  ) {
+    final filtered = _filteredAvatars.map(_visibleRow);
+    final list = filtered.where((avatar) => avatar.id != pending?.id).toList();
+    final pages = (list.length / _avatarsPerPage).ceil();
+    final page = pages == 0 ? 0 : _currentPage.clamp(0, pages - 1);
+    final start = page * _avatarsPerPage;
+    final pageItems = list.skip(start).take(_avatarsPerPage);
 
     return Column(
       children: [
@@ -389,7 +836,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             children: [
               _buildSearchField(),
               const SizedBox(height: 12),
-              if (pageItems.isEmpty)
+              if (pending != null) _buildSetupCard(pending, loc, guideReady),
+              if (pageItems.isEmpty &&
+                  (pending == null || _searchTerm.trim().isNotEmpty))
                 Container(
                   padding: const EdgeInsets.symmetric(vertical: 48),
                   alignment: Alignment.center,
@@ -418,7 +867,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
               ),
             ),
           ),
-          child: _buildPagination(total),
+          child: _buildPagination(page, pages),
         ),
       ],
     );
@@ -429,6 +878,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     return CustomTextField(
       label: loc.t('avatars.searchHint'),
       controller: _searchController,
+      focusNode: _searchFocus,
       prefixIcon: const Icon(Icons.search, color: Colors.white70),
       suffixIcon: _searchTerm.isNotEmpty
           ? IconButton(
@@ -447,8 +897,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     );
   }
 
-  Widget _buildPagination(int total) {
-    if (total <= _avatarsPerPage) return const SizedBox.shrink();
+  Widget _buildPagination(int page, int pages) {
+    if (pages <= 1) return const SizedBox.shrink();
     return SizedBox(
       height: 36,
       child: Row(
@@ -462,12 +912,12 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             ),
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-            onPressed: _currentPage > 0
-                ? () => setState(() => _currentPage--)
+            onPressed: page > 0
+                ? () => setState(() => _currentPage = page - 1)
                 : null,
           ),
           Text(
-            '${_currentPage + 1} / $totalPages',
+            '${page + 1} / $pages',
             style: const TextStyle(color: Colors.white70, fontSize: 14),
           ),
           IconButton(
@@ -478,8 +928,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             ),
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-            onPressed: _currentPage < totalPages - 1
-                ? () => setState(() => _currentPage++)
+            onPressed: page < pages - 1
+                ? () => setState(() => _currentPage = page + 1)
                 : null,
           ),
         ],
@@ -487,8 +937,120 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     );
   }
 
-  Widget _buildAvatarCard(model.AvatarData avatar) {
+  Widget _buildSetupCard(
+    OwnerAvatarRow avatar,
+    LocalizationService loc,
+    bool guideReady,
+  ) {
+    final nickname = avatar.nickname?.trim();
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 12),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: SizedBox(
+                      width: 48,
+                      height: 64,
+                      child: _buildCardPhoto(avatar.photoUrl),
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        nickname?.isNotEmpty == true
+                            ? nickname!
+                            : avatar.fullName,
+                        style: Theme.of(context).textTheme.titleLarge,
+                      ),
+                      if (nickname?.isNotEmpty == true)
+                        Text(
+                          avatar.fullName,
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  avatar.isPublic ? Icons.public : Icons.lock_outline,
+                  color: Colors.white70,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: Theme.of(
+                  context,
+                ).extension<AppGradients>()!.magentaBlue,
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  textStyle: Theme.of(context).textTheme.labelLarge,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 10,
+                  ),
+                ),
+                onPressed: _openingGuide || !guideReady
+                    ? null
+                    : () => _openGuide(avatar),
+                child: Text(
+                  loc.t(
+                    avatar.needsMediaSetup
+                        ? 'avatars.setup.start'
+                        : 'avatars.setup.next',
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              loc.t('avatars.setup.intro'),
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            for (final (index, kind) in ['photo', 'video', 'voice'].indexed)
+              Padding(
+                padding: const EdgeInsets.only(top: 16),
+                child: Row(
+                  children: [
+                    Icon(
+                      const [
+                        Icons.portrait_outlined,
+                        Icons.videocam_outlined,
+                        Icons.mic_none_rounded,
+                      ][index],
+                      size: 48,
+                      color: AppColors.lightBlue,
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(child: Text(loc.t('avatars.setup.${kind}Hint'))),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAvatarCard(OwnerAvatarRow avatar) {
     final loc = context.watch<LocalizationService>();
+    final source = avatar.source;
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       elevation: 4,
@@ -507,32 +1069,30 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                       builder: (context) {
                         const double h = 150; // ~2.5 * 60
                         const double w = h * 9 / 16;
-                        return InkWell(
-                          onTap: () => _openAvatarChat(avatar),
-                          borderRadius: BorderRadius.circular(12),
-                          child: Container(
-                            width: w,
-                            height: h,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: Colors.white, width: 1),
-                            ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(11),
-                              child: avatar.avatarImageUrl != null
-                                  ? Image.network(
-                                      avatar.avatarImageUrl!,
-                                      width: w,
-                                      height: h,
-                                      fit: BoxFit.cover,
-                                      errorBuilder:
-                                          (context, error, stackTrace) =>
-                                              _buildDefaultAvatar(),
-                                    )
-                                  : Container(
-                                      color: const Color(0x14FFFFFF),
-                                      child: _buildDefaultAvatar(),
-                                    ),
+                        return Tooltip(
+                          message: loc.t(
+                            'avatars.openChat',
+                            params: {'name': avatar.displayName},
+                          ),
+                          child: InkWell(
+                            onTap: source == null
+                                ? null
+                                : () => _openAvatarChat(source),
+                            borderRadius: BorderRadius.circular(12),
+                            child: Container(
+                              width: w,
+                              height: h,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: Colors.white,
+                                  width: 1,
+                                ),
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(11),
+                                child: _buildCardPhoto(avatar.photoUrl),
+                              ),
                             ),
                           ),
                         );
@@ -559,12 +1119,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                             ),
                           // Vorname + Nachname (immer anzeigen)
                           Text(
-                            [
-                              avatar.firstName,
-                              if (avatar.lastName != null &&
-                                  avatar.lastName!.isNotEmpty)
-                                avatar.lastName!,
-                            ].join(' '),
+                            avatar.fullName,
                             style: TextStyle(
                               fontSize:
                                   (avatar.nickname != null &&
@@ -586,13 +1141,19 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                             overflow: TextOverflow.ellipsis,
                           ),
                           const SizedBox(height: 6),
-                          _buildEmbedBadge(avatar.id),
+                          _buildEmbedBadge(avatar.id, enabled: source != null),
+                          if (source?.openOptionalGuideStep != null)
+                            TextButton(
+                              onPressed: _openingGuide
+                                  ? null
+                                  : () => _openGuide(avatar, optional: true),
+                              child: Text(loc.t('avatars.setup.resume')),
+                            ),
                           // "Noch keine Nachrichten" ENTFERNT - nur wenn tatsächlich eine Message da ist
-                          if (avatar.lastMessage != null &&
-                              avatar.lastMessage!.isNotEmpty) ...[
+                          if (source?.lastMessage?.isNotEmpty == true) ...[
                             const SizedBox(height: 4),
                             Text(
-                              avatar.lastMessage!,
+                              source!.lastMessage!,
                               style: TextStyle(
                                 fontSize: 14,
                                 color: Colors.grey.shade400,
@@ -626,17 +1187,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           size: 18,
                           color: Colors.white,
                         ),
-                        onPressed: () async {
-                          AvatarSectionSession.open(avatar);
-                          await Navigator.pushNamed(
-                            context,
-                            '/avatar-review-facts',
-                            arguments: {
-                              'avatarId': avatar.id,
-                              'fromScreen': 'avatar-list',
-                            },
-                          );
-                        },
+                        onPressed: source == null
+                            ? null
+                            : () => _cardAction('facts', source),
                       ),
                       IconButton(
                         tooltip: loc.t('gallery.title'),
@@ -648,17 +1201,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           size: 18,
                           color: Colors.white,
                         ),
-                        onPressed: () async {
-                          AvatarSectionSession.open(avatar);
-                          await Navigator.pushNamed(
-                            context,
-                            '/media-gallery',
-                            arguments: {
-                              'avatarId': avatar.id,
-                              'fromScreen': 'avatar-list',
-                            },
-                          );
-                        },
+                        onPressed: source == null
+                            ? null
+                            : () => _cardAction('gallery', source),
                       ),
                       IconButton(
                         tooltip: loc.t('playlists.title'),
@@ -670,17 +1215,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           size: 20,
                           color: Colors.white,
                         ),
-                        onPressed: () async {
-                          AvatarSectionSession.open(avatar);
-                          await Navigator.pushNamed(
-                            context,
-                            '/playlist-list',
-                            arguments: {
-                              'avatarId': avatar.id,
-                              'fromScreen': 'avatar-list',
-                            },
-                          );
-                        },
+                        onPressed: source == null
+                            ? null
+                            : () => _cardAction('playlists', source),
                       ),
                       IconButton(
                         tooltip: loc.t('sharedMoments.title'),
@@ -692,16 +1229,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           size: 18,
                           color: Colors.white,
                         ),
-                        onPressed: widget.onOpenMoments ?? () async {
-                          await Navigator.pushNamed(
-                            context,
-                            '/moments',
-                            arguments: {
-                              'avatarId': avatar.id,
-                              'fromScreen': 'avatar-list',
-                            },
-                          );
-                        },
+                        onPressed: source == null
+                            ? null
+                            : () => _cardAction('moments', source),
                       ),
                       IconButton(
                         tooltip: loc.t('avatars.editTooltip'),
@@ -713,14 +1243,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           size: 18,
                           color: Colors.white,
                         ),
-                        onPressed: () async {
-                          AvatarSectionSession.open(avatar);
-                          await Navigator.pushNamed(
-                            context,
-                            '/avatar-details',
-                            arguments: avatar,
-                          );
-                        },
+                        onPressed: source == null
+                            ? null
+                            : () => _cardAction('edit', source),
                       ),
                     ],
                   ),
@@ -732,37 +1257,46 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           Positioned(
             top: 12,
             right: 12,
-            child: MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: () => _togglePublic(avatar),
-                child: Container(
-                  width: 42,
-                  height: 42,
-                  padding: const EdgeInsets.all(2),
-                  decoration: const BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: LinearGradient(
-                      colors: [
-                        Color(0xFFE91E63),
-                        AppColors.lightBlue,
-                        Color(0xFF00E5FF),
-                      ],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                  ),
+            child: Tooltip(
+              message: loc.t(
+                avatar.visibilityActionKey,
+                params: {'name': avatar.displayName},
+              ),
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  onTap:
+                      source == null || _visibilityPending.contains(avatar.id)
+                      ? null
+                      : () => _togglePublic(source),
                   child: Container(
-                    decoration: BoxDecoration(
+                    width: 42,
+                    height: 42,
+                    padding: const EdgeInsets.all(2),
+                    decoration: const BoxDecoration(
                       shape: BoxShape.circle,
-                      color: (avatar.isPublic ?? false)
-                          ? Colors.transparent
-                          : Colors.black.withValues(alpha: 0.85),
+                      gradient: LinearGradient(
+                        colors: [
+                          Color(0xFFE91E63),
+                          AppColors.lightBlue,
+                          Color(0xFF00E5FF),
+                        ],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                      ),
                     ),
-                    child: Icon(
-                      (avatar.isPublic ?? false) ? Icons.public : Icons.lock,
-                      size: 22,
-                      color: Colors.white,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: avatar.isPublic
+                            ? Colors.transparent
+                            : Colors.black.withValues(alpha: 0.85),
+                      ),
+                      child: Icon(
+                        avatar.isPublic ? Icons.public : Icons.lock,
+                        size: 22,
+                        color: Colors.white,
+                      ),
                     ),
                   ),
                 ),
@@ -774,21 +1308,137 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     );
   }
 
-  Widget _buildDefaultAvatar() {
-    return const Icon(
-      Icons.person,
-      size: 30,
-      color: Color(0xFF9E9E9E), // neutral grey
+  Widget _buildCardPhoto(String? url) {
+    const placeholder = ColoredBox(
+      color: Color(0xFF202020),
+      child: Center(
+        child: Icon(Icons.person, size: 30, color: Color(0xFF9E9E9E)),
+      ),
+    );
+    if (url == null || url.isEmpty) return placeholder;
+    return Image.network(
+      url,
+      key: ValueKey(url),
+      fit: BoxFit.cover,
+      excludeFromSemantics: true,
+      frameBuilder: (_, image, frame, synchronous) =>
+          synchronous || frame != null ? image : placeholder,
+      errorBuilder: (_, _, _) => placeholder,
     );
   }
 
   // Entfernt: Zeitstempelanzeige wird aktuell nicht verwendet
 
+  void _invalidateAvatar(String id, OwnerLogin owner) {
+    if (!_ownsScreen(owner)) return;
+    OwnerStartSession.forOwner(owner.uid)?.invalidateAvatar(id);
+  }
+
+  Future<void> _openGuide(OwnerAvatarRow row, {bool optional = false}) async {
+    final owner = _owner;
+    if (_openingGuide || owner == null || !_ownsScreen(owner)) return;
+    setState(() => _openingGuide = true);
+    try {
+      // Regular cards already carry the live owner-authorized avatar. Reopening
+      // an optional step must not occupy another avatar's onboarding slot.
+      final guide = optional
+          ? null
+          : await _avatarService.beginGuide(row.id, owner.uid);
+      final avatar = optional ? row.source : guide?.avatar;
+      if (avatar == null) {
+        _invalidateAvatar(row.id, owner);
+        return;
+      }
+      final (draft, _) = await (
+        AvatarGuideDraft.read(
+          owner,
+          avatarId: row.id,
+          checkpoint: guide?.checkpoint,
+          optional: optional,
+        ),
+        details.loadLibrary(),
+      ).wait;
+      if (!mounted ||
+          !_ownsScreen(owner) ||
+          (optional
+              ? !_avatars.any((a) => a.id == row.id && a.userId == owner.uid)
+              : _displayedGuideId != row.id) ||
+          !TickerMode.valuesOf(context).enabled ||
+          ModalRoute.isCurrentOf(context) != true ||
+          avatar.userId != owner.uid) {
+        return;
+      }
+      if (optional && draft != null) {
+        draft.step ??= avatar.openOptionalGuideStep;
+      }
+      final done = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute<bool>(
+          builder: (_) => details.AvatarDetailsScreen(
+            guideAvatar: avatar,
+            guideDraft: draft,
+            guideConfirmed: true,
+          ),
+        ),
+      );
+      if (draft != null && _ownsScreen(owner)) {
+        if (done == true) {
+          await draft.clear();
+        } else {
+          draft.open = false;
+          await draft.save();
+        }
+      }
+      if (mounted &&
+          _ownsScreen(owner) &&
+          done == true &&
+          _avatars.any(
+            (a) =>
+                a.id == row.id &&
+                a.openOptionalGuideStep == null &&
+                !a.needsMediaSetup,
+          )) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.read<LocalizationService>().t('avatars.setup.ready'),
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      if (error is FirebaseException &&
+          (error.code == 'permission-denied' || error.code == 'not-found')) {
+        _invalidateAvatar(row.id, owner);
+      }
+      if (mounted && _ownsScreen(owner)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.read<LocalizationService>().t(
+                error is AvatarGuideInProgress
+                    ? 'avatars.setup.creationBlocked'
+                    : 'avatars.errorLoad',
+                params: {'msg': error.toString()},
+              ),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (_ownsScreen(owner)) setState(() => _openingGuide = false);
+    }
+  }
+
   Future<void> _createNewAvatar() async {
-    final result = await Navigator.pushNamed(context, '/avatar-creation');
-    if (!mounted) return;
-    if (result != null) {
-      await _loadAvatars();
+    final owner = _owner;
+    if (_openingCreation || !_ownsScreen(owner)) return;
+    setState(() => _openingCreation = true);
+    try {
+      final result = await Navigator.pushNamed(context, '/avatar-creation');
+      if (_ownsScreen(owner) && result != null) await _loadAvatars();
+    } finally {
+      if (_ownsScreen(owner)) setState(() => _openingCreation = false);
     }
   }
 
@@ -796,23 +1446,73 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     Navigator.pushNamed(context, '/avatar-chat', arguments: avatar);
   }
 
+  final _visibilityPending = <String>{};
+
   /// Toggle isPublic für Avatar
   Future<void> _togglePublic(model.AvatarData avatar) async {
+    final owner = _owner;
+    if (!_ownsScreen(owner) || avatar.userId != owner?.uid) return;
+    if (!_visibilityPending.add(avatar.id)) return;
+    setState(() {});
     try {
-      final newValue = !(avatar.isPublic ?? false);
-      final updatedAvatar = avatar.copyWith(isPublic: newValue);
+      final selected = _avatars
+          .where((item) => item.id == avatar.id)
+          .firstOrNull;
+      if (selected == null) return;
+      final newValue = _canPublish
+          ? !_published(selected)
+          : selected.isPublic != true;
+      if (!_canPublish) {
+        if (newValue) {
+          _showPremium();
+          return;
+        }
+        final loc = context.read<LocalizationService>();
+        final keepPrivate = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            content: Text(loc.t('avatars.premiumToPublish')),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(
+                  loc.t(
+                    'avatars.makePrivate',
+                    params: {'name': selected.fullName},
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Premium'),
+              ),
+            ],
+          ),
+        );
+        if (!_ownsScreen(owner) || keepPrivate == null) return;
+        if (!keepPrivate) {
+          if (mounted) await Navigator.pushNamed(context, '/payment-overview');
+          return;
+        }
+      }
 
-      // Optimistic UI Update
+      final epoch = _publicationEpoch;
+      await _avatarService.updateVisibility(
+        avatar.id,
+        newValue,
+        publicationEpoch: epoch,
+      );
+      if (!mounted || !_ownsScreen(owner)) return;
       setState(() {
         final index = _avatars.indexWhere((a) => a.id == avatar.id);
         if (index != -1) {
-          _avatars[index] = updatedAvatar;
+          _avatars[index] = _avatars[index].copyWith(
+            isPublic: newValue,
+            publicationEpoch: newValue ? epoch : 0,
+          );
         }
         _applyFilter();
       });
-
-      // Firestore Update
-      await _avatarService.updateAvatar(updatedAvatar);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -829,13 +1529,15 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       }
     } catch (e) {
       debugPrint('Fehler beim Toggle isPublic: $e');
-      if (mounted) {
+      if (mounted && _ownsScreen(owner)) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
         );
       }
-      // Bei Fehler: Liste neu laden
-      _loadAvatars();
+    } finally {
+      if (_ownsScreen(owner)) {
+        setState(() => _visibilityPending.remove(avatar.id));
+      }
     }
   }
 }

@@ -1,4 +1,8 @@
 import 'dart:convert';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'avatar_training_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
@@ -22,50 +26,34 @@ class DynamicsServiceModal {
     required String avatarId,
     String dynamicsId = 'basic',
     Map<String, dynamic>? parameters,
+    int maxCredits = 0,
   }) async {
-    debugPrint('🎭 Starte Dynamics-Generierung für Avatar: $avatarId');
-
-    final defaultParameters = {
-      'driving_multiplier': 0.41,
-      'scale': 1.7,
-      'source_max_dim': 1600,
-      'animation_region': 'all',
-    };
-
-    final finalParameters = parameters ?? defaultParameters;
-
-    final response = await http
-        .post(
-          Uri.parse(BACKEND_URL),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'avatar_id': avatarId,
-            'dynamics_id': dynamicsId,
-            'parameters': finalParameters,
-          }),
-        )
-        .timeout(
-          const Duration(minutes: 10),
-          onTimeout: () {
-            throw Exception('Dynamics-Generierung Timeout (10 Min)');
-          },
-        );
-
-    if (response.statusCode != 200) {
-      throw Exception(
-        'Dynamics-Generierung fehlgeschlagen: ${response.statusCode} - ${response.body}',
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) throw StateError('Sign in first');
+    final until = DateTime.now().add(const Duration(minutes: 10));
+    do {
+      final state = await AvatarTrainingService.generate(
+        uid: uid,
+        avatarId: avatarId,
+        service: 'dynamics',
+        dynamicsId: dynamicsId,
+        maxCredits: maxCredits,
+        parameters: parameters,
       );
-    }
-
-    final data = jsonDecode(response.body);
-
-    if (data['status'] == 'success') {
-      final videoUrl = data['video_url'] as String;
-      debugPrint('✅ Dynamics-Video erstellt: $videoUrl');
-      return videoUrl;
-    } else {
-      throw Exception('Dynamics-Generierung fehlgeschlagen: ${data['error']}');
-    }
+      if (state['status'] == 'ready') {
+        final avatar = await FirebaseFirestore.instance
+            .collection('avatars')
+            .doc(avatarId)
+            .get();
+        final ready = avatar.data()?['dynamics']?[dynamicsId];
+        return ready['idleVideoUrl'] as String;
+      }
+      if (state['status'] == 'refunded') {
+        throw StateError('Dynamics generation failed');
+      }
+      await Future<void>.delayed(const Duration(seconds: 5));
+    } while (DateTime.now().isBefore(until));
+    throw StateError('Dynamics generation pending');
   }
 
   /// Health Check - prüft ob Backend erreichbar ist

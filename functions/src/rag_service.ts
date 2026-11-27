@@ -1,13 +1,16 @@
+import type {AnswerScope} from './preparedContent';
 /// RAG Service für KI-Avatar Training
 /// Stand: 04.09.2025 - Retrieval-Augmented Generation mit Pinecone
 
 import { PineconeService, DocumentMetadata } from './pinecone_service';
-import { activeProjectId } from './config';
+
 
 export interface RAGRequest {
   userId: string;
   query: string;
   avatarId?: string;
+  mediaScope?: AnswerScope | null;
+  utcOffsetMinutes?: number;
   context?: string;
   maxTokens?: number;
   temperature?: number;
@@ -32,13 +35,14 @@ export class RAGService {
     userId: string,
     documentId: string,
     content: string,
-    metadata: DocumentMetadata
+    metadata: DocumentMetadata,
+    avatarId?: string
   ): Promise<void> {
     try {
       console.log(`Processing document ${documentId} for user ${userId}`);
 
       // Dokument in Pinecone speichern
-      await this.pineconeService.storeDocument(documentId, content, metadata);
+      await this.pineconeService.storeDocument(documentId, content, metadata, avatarId ? userId + '_' + avatarId : userId);
 
       console.log(`Document ${documentId} successfully processed for RAG system`);
     } catch (error) {
@@ -50,24 +54,13 @@ export class RAGService {
   /// Generiert KI-Avatar Antwort basierend auf RAG
   async generateAvatarResponse(request: RAGRequest): Promise<RAGResponse> {
     try {
-      console.log(`Generating avatar response for user ${request.userId}`);
+
 
       // Kontext aus ähnlichen Dokumenten generieren (user+avatar-spezifisch + globaler Avatar-Index)
       const maxCtx = 2000;
       
-      // 1) User-spezifische Daten (avatars-index, namespace userId_avatarId)
-      const userDocs = await this.pineconeService.searchSimilarDocuments(
-        request.query,
-        request.userId,
-        8,
-        undefined,
-        request.avatarId
-      );
-      
-      // 2) Globale Cases (globaler Avatar-Index, namespace 'global')
-      const globalDocs = await this.pineconeService.searchSimilarDocumentsGlobal(
-        request.query,
-        6
+      const [userDocs, globalDocs] = await this.pineconeService.searchChatContext(
+        request.query, request.userId, request.avatarId, request.mediaScope, request.utcOffsetMinutes,
       );
       const assembleContext = (docs: any[], label: string) => {
         let ctx = '';
@@ -75,12 +68,12 @@ export class RAGService {
         for (const doc of docs) {
           // PYTHON-KOMPATIBILITÄT: text aus metadata nutzen (wie Python-Backend)
           const text = (doc.metadata?.text as string) || (doc.metadata?.description as string) || '';
-          if (text && len + text.length + 3 <= maxCtx) {
-            ctx += `- ${text}\n`;
-            len += text.length + 3;
-          } else if (text) {
-            break;
-          }
+          if (!text) continue;
+          const remaining = maxCtx - len - 3;
+          if (remaining <= 0) break;
+          const excerpt = text.slice(0, remaining);
+          ctx += `- ${excerpt}\n`;
+          len += excerpt.length + 3;
         }
         return ctx;
       };
@@ -90,22 +83,7 @@ export class RAGService {
 
       let response = '';
       
-      // Live-Wissens-Snippet aus dem Web laden (Wikipedia)
-      let liveSnippet = '';
-      if (!context || context.length < 80) {
-        try {
-          const [wiki, cse] = await Promise.all([
-            this.fetchLiveSnippet(request.query),
-            this.fetchGoogleCSESnippet(request.query),
-          ]);
-          liveSnippet = [wiki, cse].filter(Boolean).join('\n\n');
-        } catch (e) {
-          console.warn('Live-Snippet fehlgeschlagen:', e);
-        }
-      }
-
-      const mergedContext = [context, liveSnippet].filter(Boolean).join('\n\n') || 'Keine spezifischen Informationen verfügbar.';
-      const systemPrompt = this.createSystemPrompt(mergedContext);
+      const systemPrompt = this.createSystemPrompt(context || 'Keine spezifischen Informationen verfügbar.');
       const userPrompt = this.createUserPrompt(request.query, request.context);
 
       // Mistral AI (KEINE Content-Moderation für sexuelle Inhalte)
@@ -132,8 +110,7 @@ export class RAGService {
       } as any);
       
       if (!(r as any).ok) {
-        const errorText = await (r as any).text();
-        throw new Error(`Mistral API HTTP ${(r as any).status}: ${errorText}`);
+        throw new Error(`Mistral API HTTP ${(r as any).status}`);
       }
       
       const jr = await (r as any).json();
@@ -152,7 +129,7 @@ export class RAGService {
         context,
       };
     } catch (error) {
-      console.error('Error generating avatar response:', error);
+      console.warn('Chat response generation failed');
       throw error;
     }
   }
@@ -224,71 +201,7 @@ ${context}`;
     return Math.max(confidence, 0.1);
   }
 
-  // Holt ein kurzes Live-Snippet (Wikipedia-Lead) ohne Abhängigkeit von externen Paketen
-  private async fetchLiveSnippet(query: string): Promise<string> {
-    try {
-      const q = encodeURIComponent(query.replace(/\?+$/, ''));
-      const url = `https://de.wikipedia.org/api/rest_v1/page/summary/${q}`;
-      const r = await (globalThis as any).fetch(url as any);
-      if (!(r as any).ok) return '';
-      const j = await (r as any).json();
-      const title = (j.title || '').toString();
-      const extract = (j.extract || '').toString();
-      if (!extract) return '';
-      const snippet = `[LIVE] ${title}: ${extract.substring(0, 600)}...`;
-      return snippet;
-    } catch {
-      return '';
-    }
-  }
 
-  // Google Custom Search Snippet
-  private async fetchGoogleCSESnippet(query: string): Promise<string> {
-    try {
-      const keys = await this.getCSEKeys();
-      if (!keys) return '';
-      const { apiKey, cx } = keys;
-      const q = encodeURIComponent(query);
-      const url = `https://www.googleapis.com/customsearch/v1?key=${apiKey}&cx=${cx}&q=${q}&num=3&hl=de&gl=de`;
-      const r = await (globalThis as any).fetch(url as any);
-      if (!(r as any).ok) return '';
-      const j = await (r as any).json();
-      if (!j.items || !Array.isArray(j.items) || j.items.length === 0) return '';
-      const top = j.items.slice(0, 2).map((it: any) => {
-        const title = (it.title || '').toString();
-        const snippet = (it.snippet || '').toString();
-        const link = (it.link || '').toString();
-        return `[LIVE] ${title}: ${snippet}${link ? ` (Quelle: ${link})` : ''}`;
-      });
-      return top.join('\n');
-    } catch {
-      return '';
-    }
-  }
-
-  // Keys aus Secret Manager oder Env holen (best effort)
-  private async getCSEKeys(): Promise<{ apiKey: string; cx: string } | null> {
-    const envKey = process.env.GOOGLE_CSE_API_KEY?.trim();
-    const envCx = process.env.GOOGLE_CSE_CX?.trim();
-    if (envKey && envCx) return { apiKey: envKey, cx: envCx };
-    try {
-      const { SecretManagerServiceClient } = await import('@google-cloud/secret-manager');
-      const client = new SecretManagerServiceClient();
-      const project = activeProjectId();
-      const [keyV] = await client.accessSecretVersion({
-        name: `projects/${project}/secrets/GOOGLE_CSE_API_KEY/versions/latest`,
-      });
-      const [cxV] = await client.accessSecretVersion({
-        name: `projects/${project}/secrets/GOOGLE_CSE_CX/versions/latest`,
-      });
-      const apiKey = keyV.payload?.data?.toString();
-      const cx = cxV.payload?.data?.toString();
-      if (apiKey && cx) return { apiKey, cx };
-      return null;
-    } catch {
-      return null;
-    }
-  }
 
   /// Sucht ähnliche Inhalte
   async searchSimilarContent(

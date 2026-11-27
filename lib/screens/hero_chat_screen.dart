@@ -13,7 +13,7 @@ class HeroChatScreen extends StatefulWidget {
   final AvatarData avatarData;
   final List<ChatMessage> messages;
   final Function(ChatMessage, String?) onIconChanged; // null = remove
-  
+
   const HeroChatScreen({
     super.key,
     required this.avatarData,
@@ -62,17 +62,19 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
       for (final d in snap.docs) {
         final data = d.data();
         final highlightIcon = data['highlightIcon'] as String?;
-        
+
         // FILTER: Nur Messages mit Icon
         if (highlightIcon == null) continue;
-        
-        final ts = (data['timestamp'] as int?) ?? DateTime.now().millisecondsSinceEpoch;
+
+        final ts =
+            (data['timestamp'] as int?) ??
+            DateTime.now().millisecondsSinceEpoch;
         final sender = data['sender'] as String?;
         final content = data['content'] as String?;
         final text = content ?? data['text'] as String? ?? '';
         // FIXED: Avatar Messages explizit erkennen
         final isUser = (data['isUser'] as bool?) ?? (sender == 'user');
-        
+
         final msg = ChatMessage(
           messageId: d.id,
           text: text,
@@ -82,12 +84,14 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
         );
         loaded.add(msg);
         allIcons.add(highlightIcon);
-        
+
         // Stop bei 20 gefilterten Messages
         if (loaded.length >= 20) break;
       }
       if (!mounted) return;
-      debugPrint('📥 Hero: Initial geladen: ${loaded.length}, _hasMore=${snap.docs.length == 20}');
+      debugPrint(
+        '📥 Hero: Initial geladen: ${loaded.length}, _hasMore=${snap.docs.length == 20}',
+      );
       setState(() {
         _messages
           ..clear()
@@ -96,10 +100,13 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
           ..clear()
           ..addAll(allIcons);
         _lastDoc = snap.docs.isNotEmpty ? snap.docs.last : null;
-        _hasMore = snap.docs.length >= 20; // Link zeigen, wenn volle 20 geladen wurden
+        _hasMore =
+            snap.docs.length >= 20; // Link zeigen, wenn volle 20 geladen wurden
         _isLoading = false;
         // Initial "Alle" setzen wenn alle Filter aktiv
-        if (_activeFilters.length == _allUsedIcons.length && _filterUser && _filterAvatar) {
+        if (_activeFilters.length == _allUsedIcons.length &&
+            _filterUser &&
+            _filterAvatar) {
           _showAllIcons = true;
         }
       });
@@ -112,10 +119,10 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
     if (_isLoading || !_hasMore) return;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null || _lastDoc == null) return;
-    
+
     debugPrint('📥 Hero: _loadMore start...');
     setState(() => _isLoading = true);
-    
+
     try {
       final chatId = '${uid}_${widget.avatarData.id}';
       final snap = await FirebaseFirestore.instance
@@ -126,32 +133,36 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
           .startAfterDocument(_lastDoc!)
           .limit(200)
           .get();
-      
+
       debugPrint('📥 Hero: Gefunden ${snap.docs.length} weitere Messages');
-      
+
       final more = <ChatMessage>[];
       for (final d in snap.docs) {
         final data = d.data();
         final highlightIcon = data['highlightIcon'] as String?;
-        
+
         // FILTER: Nur Messages mit Icon
         if (highlightIcon == null) continue;
-        
-        final ts = (data['timestamp'] as int?) ?? DateTime.now().millisecondsSinceEpoch;
+
+        final ts =
+            (data['timestamp'] as int?) ??
+            DateTime.now().millisecondsSinceEpoch;
         final sender = data['sender'] as String?;
         final content = data['content'] as String?;
         final text = content ?? data['text'] as String? ?? '';
         // FIXED: Avatar Messages explizit erkennen
         final isUser = (data['isUser'] as bool?) ?? (sender == 'user');
-        
-        more.add(ChatMessage(
-          messageId: d.id,
-          text: text,
-          isUser: isUser,
-          timestamp: DateTime.fromMillisecondsSinceEpoch(ts),
-          highlightIcon: highlightIcon,
-        ));
-        
+
+        more.add(
+          ChatMessage(
+            messageId: d.id,
+            text: text,
+            isUser: isUser,
+            timestamp: DateTime.fromMillisecondsSinceEpoch(ts),
+            highlightIcon: highlightIcon,
+          ),
+        );
+
         // Stop bei 20 gefilterten Messages
         if (more.length >= 20) break;
       }
@@ -159,15 +170,21 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
       setState(() {
         _messages.insertAll(0, more.reversed); // ältere oben ergänzen
         _lastDoc = snap.docs.isNotEmpty ? snap.docs.last : _lastDoc;
-        _hasMore = snap.docs.length >= 20; // Weiter laden, wenn volle 20 geladen wurden
+        _hasMore =
+            snap.docs.length >=
+            20; // Weiter laden, wenn volle 20 geladen wurden
         _isLoading = false;
         // "Alle" prüfen nach Laden
-        if (_activeFilters.length == _allUsedIcons.length && _filterUser && _filterAvatar) {
+        if (_activeFilters.length == _allUsedIcons.length &&
+            _filterUser &&
+            _filterAvatar) {
           _showAllIcons = true;
         }
       });
-      
-      debugPrint('✅ Hero: ${more.length} weitere geladen. Total: ${_messages.length}');
+
+      debugPrint(
+        '✅ Hero: ${more.length} weitere geladen. Total: ${_messages.length}',
+      );
     } catch (e) {
       debugPrint('❌ Hero: _loadMore fehlgeschlagen: $e');
       if (mounted) setState(() => _isLoading = false);
@@ -177,9 +194,15 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
   List<ChatMessage> get _filteredMessages {
     Iterable<ChatMessage> it = _messages.where((m) => m.isHighlighted);
     if (!_showAllIcons) {
-      it = it.where((m) => m.highlightIcon != null && _activeFilters.contains(m.highlightIcon!));
+      it = it.where(
+        (m) =>
+            m.highlightIcon != null &&
+            _activeFilters.contains(m.highlightIcon!),
+      );
     }
-    it = it.where((m) => (_filterUser && m.isUser) || (_filterAvatar && !m.isUser));
+    it = it.where(
+      (m) => (_filterUser && m.isUser) || (_filterAvatar && !m.isUser),
+    );
     return it.toList();
   }
 
@@ -196,7 +219,7 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
   @override
   Widget build(BuildContext context) {
     final heroImageUrl = widget.avatarData.avatarImageUrl;
-    
+
     return Scaffold(
       backgroundColor: Colors.black,
       extendBodyBehindAppBar: true,
@@ -244,7 +267,8 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
       body: GestureDetector(
         onHorizontalDragEnd: (details) {
           // Wischen nach links = zurück
-          if (details.primaryVelocity != null && details.primaryVelocity! < -500) {
+          if (details.primaryVelocity != null &&
+              details.primaryVelocity! < -500) {
             Navigator.pop(context);
           }
         },
@@ -256,17 +280,16 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
                 child: Image.network(
                   heroImageUrl,
                   fit: BoxFit.cover,
-                  errorBuilder: (context, error, stack) => Container(color: Colors.black),
+                  errorBuilder: (context, error, stack) =>
+                      Container(color: Colors.black),
                 ),
               ),
-            
+
             // Dark Overlay für bessere Lesbarkeit
             Positioned.fill(
-              child: Container(
-                color: Colors.black.withValues(alpha: 0.6),
-              ),
+              child: Container(color: Colors.black.withValues(alpha: 0.6)),
             ),
-            
+
             // Black transparent overlay für AppBar-Bereich (wie Chat Screen)
             Positioned(
               top: 0,
@@ -305,12 +328,16 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
                             _buildSenderToggle(
                               active: _filterUser,
                               label: 'User',
-                              imageUrl: FirebaseAuth.instance.currentUser?.photoURL,
+                              imageUrl:
+                                  FirebaseAuth.instance.currentUser?.photoURL,
                               fallbackIcon: Icons.person,
                               onTap: () => setState(() {
                                 _filterUser = !_filterUser;
                                 // "Alle" nur wenn User + Avatar + alle Icons aktiv
-                                if (_filterUser && _filterAvatar && _activeFilters.length == _allUsedIcons.length) {
+                                if (_filterUser &&
+                                    _filterAvatar &&
+                                    _activeFilters.length ==
+                                        _allUsedIcons.length) {
                                   _showAllIcons = true;
                                 } else {
                                   _showAllIcons = false;
@@ -326,7 +353,10 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
                               onTap: () => setState(() {
                                 _filterAvatar = !_filterAvatar;
                                 // "Alle" nur wenn User + Avatar + alle Icons aktiv
-                                if (_filterUser && _filterAvatar && _activeFilters.length == _allUsedIcons.length) {
+                                if (_filterUser &&
+                                    _filterAvatar &&
+                                    _activeFilters.length ==
+                                        _allUsedIcons.length) {
                                   _showAllIcons = true;
                                 } else {
                                   _showAllIcons = false;
@@ -338,7 +368,7 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
                       ],
                     ),
                   ),
-                  
+
                   // Load more link
                   if (_hasMore)
                     GestureDetector(
@@ -346,7 +376,9 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
                       child: Padding(
                         padding: const EdgeInsets.symmetric(vertical: 8),
                         child: Text(
-                          _isLoading ? 'Lade ältere Highlights…' : 'Ältere Highlights anzeigen',
+                          _isLoading
+                              ? 'Lade ältere Highlights…'
+                              : 'Ältere Highlights anzeigen',
                           style: const TextStyle(
                             color: Colors.white70,
                             fontSize: 12,
@@ -371,7 +403,6 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
     );
   }
 
-
   Widget _buildSenderToggle({
     required bool active,
     required String label,
@@ -395,7 +426,9 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
           color: active ? null : Colors.white.withValues(alpha: 0.05),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: active ? Colors.white.withValues(alpha: 0.8) : Colors.white.withValues(alpha: 0.2),
+            color: active
+                ? Colors.white.withValues(alpha: 0.8)
+                : Colors.white.withValues(alpha: 0.2),
           ),
         ),
         child: Row(
@@ -404,7 +437,9 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
             CircleAvatar(
               radius: 10,
               backgroundColor: Colors.white.withValues(alpha: 0.1),
-              backgroundImage: (imageUrl != null && imageUrl.isNotEmpty) ? NetworkImage(imageUrl) : null,
+              backgroundImage: (imageUrl != null && imageUrl.isNotEmpty)
+                  ? NetworkImage(imageUrl)
+                  : null,
               child: (imageUrl == null || imageUrl.isEmpty)
                   ? Icon(fallbackIcon, size: 14, color: Colors.white70)
                   : null,
@@ -422,7 +457,7 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
 
   Widget _buildIconFilters() {
     final usedIcons = _allUsedIcons;
-    
+
     if (usedIcons.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -442,44 +477,51 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
             ),
             const SizedBox(width: 8),
             MouseRegion(
-              cursor: _showAllIcons ? SystemMouseCursors.basic : SystemMouseCursors.click,
+              cursor: _showAllIcons
+                  ? SystemMouseCursors.basic
+                  : SystemMouseCursors.click,
               child: GestureDetector(
-                onTap: _showAllIcons ? null : () {
-                  setState(() {
-                    _showAllIcons = true;
-                    // Alle Icons aktivieren
-                    _activeFilters.clear();
-                    _activeFilters.addAll(_allUsedIcons);
-                    // Alle Sender aktivieren
-                    _filterUser = true;
-                    _filterAvatar = true;
-                  });
-                },
+                onTap: _showAllIcons
+                    ? null
+                    : () {
+                        setState(() {
+                          _showAllIcons = true;
+                          // Alle Icons aktivieren
+                          _activeFilters.clear();
+                          _activeFilters.addAll(_allUsedIcons);
+                          // Alle Sender aktivieren
+                          _filterUser = true;
+                          _filterAvatar = true;
+                        });
+                      },
                 child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                decoration: BoxDecoration(
-                  color: _showAllIcons
-                      ? Colors.white.withValues(alpha: 0.3)
-                      : Colors.white.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: _showAllIcons
-                        ? Colors.white.withValues(alpha: 0.8)
-                        : Colors.white.withValues(alpha: 0.3),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 4,
                   ),
-                ),
-                child: Text(
-                  _showAllIcons ? 'Alle' : 'Gefiltert',
-                  style: const TextStyle(color: Colors.white, fontSize: 12),
-                ),
+                  decoration: BoxDecoration(
+                    color: _showAllIcons
+                        ? Colors.white.withValues(alpha: 0.3)
+                        : Colors.white.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: _showAllIcons
+                          ? Colors.white.withValues(alpha: 0.8)
+                          : Colors.white.withValues(alpha: 0.3),
+                    ),
+                  ),
+                  child: Text(
+                    _showAllIcons ? 'Alle' : 'Gefiltert',
+                    style: const TextStyle(color: Colors.white, fontSize: 12),
+                  ),
                 ),
               ),
             ),
           ],
         ),
-        
+
         const SizedBox(height: 8),
-        
+
         // Icon Toggles
         Wrap(
           spacing: 8,
@@ -495,8 +537,8 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
     // Count: Nur Messages mit diesem Icon (unabhängig von Sender-Filter)
     final count = _messages.where((m) => m.highlightIcon == icon).length;
     // OPTIONAL: Wenn Sender-Filter berücksichtigt werden soll:
-    // final count = _messages.where((m) => 
-    //   m.highlightIcon == icon && 
+    // final count = _messages.where((m) =>
+    //   m.highlightIcon == icon &&
     //   ((_filterUser && m.isUser) || (_filterAvatar && !m.isUser))
     // ).length;
 
@@ -509,7 +551,9 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
           } else {
             _activeFilters.add(icon);
             // Prüfe ob ALLE Filter aktiv: Icons + User + Avatar
-            if (_activeFilters.length == _allUsedIcons.length && _filterUser && _filterAvatar) {
+            if (_activeFilters.length == _allUsedIcons.length &&
+                _filterUser &&
+                _filterAvatar) {
               _showAllIcons = true;
             }
           }
@@ -592,17 +636,18 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
     final items = <Widget>[];
     DateTime? lastDate;
     for (final m in _filteredMessages) {
-      final day = DateTime(m.timestamp.year, m.timestamp.month, m.timestamp.day);
+      final day = DateTime(
+        m.timestamp.year,
+        m.timestamp.month,
+        m.timestamp.day,
+      );
       if (lastDate == null || day.isAfter(lastDate)) {
         items.add(_buildDateSeparator(day));
         lastDate = day;
       }
       items.add(_buildMessageCard(m));
     }
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: items,
-    );
+    return ListView(padding: const EdgeInsets.all(16), children: items);
   }
 
   Widget _buildDateSeparator(DateTime day) {
@@ -654,7 +699,9 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
                 ],
               )
             : null,
-        color: message.isUser ? null : const Color(0xFFF5F5F5), // Avatar: lightest grey
+        color: message.isUser
+            ? null
+            : const Color(0xFFF5F5F5), // Avatar: lightest grey
         borderRadius: message.isUser
             ? const BorderRadius.only(
                 topLeft: Radius.circular(8),
@@ -689,16 +736,19 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
               height: 1.35,
             ),
           ),
-          
+
           // Icon (wenn vorhanden) UNTER dem Text
           if (message.highlightIcon != null)
             Padding(
               padding: const EdgeInsets.only(top: 6),
-              child: Text(message.highlightIcon!, style: const TextStyle(fontSize: 18)),
+              child: Text(
+                message.highlightIcon!,
+                style: const TextStyle(fontSize: 18),
+              ),
             ),
-          
+
           const SizedBox(height: 4),
-          
+
           // Bottom Row: Nur Zeit (rechts)
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
@@ -728,25 +778,14 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: message.isUser
-            ? [
-                const Spacer(),
-                Flexible(child: interactiveBubble),
-              ]
-            : [
-                Flexible(child: interactiveBubble),
-                const Spacer(),
-              ],
+            ? [const Spacer(), Flexible(child: interactiveBubble)]
+            : [Flexible(child: interactiveBubble), const Spacer()],
       ),
     );
   }
-  
+
   // Icon Picker für Message öffnen
   void _showIconPickerForMessage(ChatMessage message) {
-    debugPrint('🏆 Hero: _showIconPickerForMessage called');
-    debugPrint('🏆 Hero: messageId=${message.messageId}');
-    debugPrint('🏆 Hero: text="${message.text.substring(0, message.text.length > 20 ? 20 : message.text.length)}"');
-    debugPrint('🏆 Hero: current icon=${message.highlightIcon}');
-    
     HeroChatIconPicker.showCentered(
       context,
       alignRight: message.isUser,
@@ -771,6 +810,4 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
       },
     );
   }
-
 }
-

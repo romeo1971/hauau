@@ -1,0 +1,114 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// Retain the operation ID across timeouts and process restarts until the
+/// server has committed the result or the corresponding refund.
+class AvatarTrainingService {
+  static String _requestKey({
+    required String uid,
+    required String avatarId,
+    required String service,
+    String? dynamicsId,
+    Map<String, dynamic>? parameters,
+  }) {
+    final binding = service == 'voiceClonePreview'
+        ? sha256
+              .convert(
+                utf8.encode(
+                  jsonEncode([
+                    parameters?['answerId'],
+                    parameters?['voiceId'],
+                    parameters?['text'],
+                  ]),
+                ),
+              )
+              .toString()
+        : '';
+    return 'avatar.training.v1.${FirebaseFirestore.instance.app.options.projectId}.$uid.$avatarId.$service.${dynamicsId ?? ""}$binding';
+  }
+
+  static Future<bool> hasPendingVoicePreview({
+    required String uid,
+    required String avatarId,
+    required Map<String, dynamic> parameters,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(
+          _requestKey(
+            uid: uid,
+            avatarId: avatarId,
+            service: 'voiceClonePreview',
+            parameters: parameters,
+          ),
+        ) !=
+        null;
+  }
+
+  static Future<Map<String, dynamic>> generate({
+    required String uid,
+    required String avatarId,
+    required String service,
+    required int maxCredits,
+    String? sample,
+    String? resumeRequestId,
+    String? dynamicsId,
+    Map<String, dynamic>? parameters,
+    Future<void> Function(Map<String, dynamic>)? onReady,
+  }) async {
+    final db = FirebaseFirestore.instance;
+    final prefs = await SharedPreferences.getInstance();
+    final key = _requestKey(
+      uid: uid,
+      avatarId: avatarId,
+      service: service,
+      dynamicsId: dynamicsId,
+      parameters: parameters,
+    );
+    final requestId =
+        resumeRequestId ??
+        prefs.getString(key) ??
+        db.collection('avatars').doc().id;
+    if (resumeRequestId == null && !await prefs.setString(key, requestId)) {
+      throw StateError('Generation request could not be saved');
+    }
+    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+      throw StateError('Account changed');
+    }
+    final call = FirebaseFunctions.instance.httpsCallable(
+      'generateAvatarTraining',
+      options: HttpsCallableOptions(timeout: const Duration(minutes: 5)),
+    );
+    final HttpsCallableResult<dynamic> result;
+    try {
+      result = await call.call({
+        'requestId': requestId,
+        'avatarId': avatarId,
+        'service': service,
+        'maxCredits': maxCredits,
+        'creditUnit': 'cent',
+        'sample': ?sample,
+        'dynamicsId': ?dynamicsId,
+        'parameters': ?parameters,
+      });
+    } on FirebaseFunctionsException catch (e) {
+      if (service == 'voiceClonePreview' &&
+          e.code == 'failed-precondition' &&
+          e.message == 'NOT_ENOUGH_CREDITS' &&
+          prefs.getString(key) == requestId) {
+        await prefs.remove(key);
+      }
+      rethrow;
+    }
+    final data = Map<String, dynamic>.from(result.data as Map);
+    if (data['status'] == 'ready' && onReady != null) await onReady(data);
+    if ((data['status'] == 'ready' || data['status'] == 'refunded') &&
+        prefs.getString(key) == requestId) {
+      await prefs.remove(key);
+    }
+    return {...data, 'requestId': requestId};
+  }
+}

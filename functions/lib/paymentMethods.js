@@ -33,9 +33,12 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createPaymentIntentWithCard = exports.setDefaultPaymentMethod = exports.deletePaymentMethod = exports.getPaymentMethods = exports.createSetupIntent = void 0;
+exports.createPaymentIntentWithCard = exports.setDefaultPaymentMethod = exports.deletePaymentMethod = exports.getPaymentMethods = exports.createCardSetupCheckout = exports.createSetupIntent = void 0;
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
+const cardSetup_1 = require("./cardSetup");
+const savedCardIntent_1 = require("./savedCardIntent");
+const config_1 = require("./config");
 const functions = __importStar(require("firebase-functions/v1"));
-const admin = __importStar(require("firebase-admin"));
 /**
  * Payment Methods Management
  * - Karten speichern (Setup Intent)
@@ -53,26 +56,7 @@ function getStripe() {
     const stripe = require('stripe')(secretKey, { apiVersion: '2025-09-30.clover' });
     return stripe;
 }
-/**
- * Stripe Customer ID holen oder erstellen
- */
-async function getOrCreateCustomer(userId) {
-    const stripe = getStripe();
-    const userDoc = await admin.firestore().collection('users').doc(userId).get();
-    if (!userDoc.exists) {
-        throw new functions.https.HttpsError('not-found', 'User nicht gefunden');
-    }
-    const userData = userDoc.data();
-    if (userData.stripeCustomerId) {
-        return userData.stripeCustomerId;
-    }
-    const customer = await stripe.customers.create({ metadata: { userId } });
-    await admin.firestore().collection('users').doc(userId).update({ stripeCustomerId: customer.id });
-    return customer.id;
-}
-/**
- * Setup Intent erstellen (Karte hinzufügen)
- */
+// Kept for clients that already confirm a SetupIntent through an SDK.
 exports.createSetupIntent = functions.https.onCall(async (data, context) => {
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
@@ -80,7 +64,7 @@ exports.createSetupIntent = functions.https.onCall(async (data, context) => {
     try {
         const stripe = getStripe();
         const userId = context.auth.uid;
-        const customerId = await getOrCreateCustomer(userId);
+        const customerId = (await (0, stripeAccountOwner_1.customerForUser)(stripe, userId, true)).id;
         const setupIntent = await stripe.setupIntents.create({
             customer: customerId,
             payment_method_types: ['card'],
@@ -88,47 +72,52 @@ exports.createSetupIntent = functions.https.onCall(async (data, context) => {
         return { clientSecret: setupIntent.client_secret, customerId };
     }
     catch (error) {
-        console.error('Setup Intent Error:', error);
-        throw new functions.https.HttpsError('internal', error.message);
+        if (error instanceof functions.https.HttpsError)
+            throw error;
+        throw new functions.https.HttpsError('internal', 'Karteneinrichtung fehlgeschlagen');
     }
+});
+exports.createCardSetupCheckout = functions.https.onCall(async (data, context) => {
+    if (!context.auth)
+        throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
+    const stripe = getStripe();
+    const customer = await (0, stripeAccountOwner_1.customerForUser)(stripe, context.auth.uid, true);
+    const base = process.env.APP_URL || `https://${(0, config_1.activeProjectId)()}.web.app`;
+    return (0, cardSetup_1.startCardSetup)(stripe, context.auth.uid, customer.id, data === null || data === void 0 ? void 0 : data.requestId, base);
 });
 /**
  * Gespeicherte Zahlungsmethoden abrufen
  */
 exports.getPaymentMethods = functions.https.onCall(async (_data, context) => {
+    var _a;
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
     }
     try {
         const stripe = getStripe();
         const userId = context.auth.uid;
-        const userDoc = await admin.firestore().collection('users').doc(userId).get();
-        if (!userDoc.exists) {
+        const customer = await (0, stripeAccountOwner_1.customerForUser)(stripe, userId);
+        if (!customer)
             return { paymentMethods: [] };
+        const paymentMethods = [];
+        for await (const pm of stripe.paymentMethods.list({ customer: customer.id, type: 'card', limit: 100 })) {
+            if (!pm.card)
+                continue;
+            paymentMethods.push({
+                id: pm.id,
+                brand: pm.card.brand,
+                last4: pm.card.last4,
+                expMonth: pm.card.exp_month,
+                expYear: pm.card.exp_year,
+                isDefault: pm.id === ((_a = customer.invoice_settings) === null || _a === void 0 ? void 0 : _a.default_payment_method),
+            });
         }
-        const customerId = userDoc.data().stripeCustomerId;
-        if (!customerId) {
-            return { paymentMethods: [] };
-        }
-        const paymentMethods = await stripe.paymentMethods.list({ customer: customerId, type: 'card' });
-        const customer = await stripe.customers.retrieve(customerId);
-        return {
-            paymentMethods: paymentMethods.data.map((pm) => {
-                var _a;
-                return ({
-                    id: pm.id,
-                    brand: pm.card.brand,
-                    last4: pm.card.last4,
-                    expMonth: pm.card.exp_month,
-                    expYear: pm.card.exp_year,
-                    isDefault: pm.id === ((_a = customer.invoice_settings) === null || _a === void 0 ? void 0 : _a.default_payment_method),
-                });
-            }),
-        };
+        return { paymentMethods };
     }
     catch (error) {
-        console.error('Get Payment Methods Error:', error);
-        throw new functions.https.HttpsError('internal', error.message);
+        if (error instanceof functions.https.HttpsError)
+            throw error;
+        throw new functions.https.HttpsError('internal', 'Karten konnten nicht geladen werden');
     }
 });
 /**
@@ -144,12 +133,14 @@ exports.deletePaymentMethod = functions.https.onCall(async (data, context) => {
     }
     try {
         const stripe = getStripe();
+        await (0, stripeAccountOwner_1.requireCard)(stripe, await (0, stripeAccountOwner_1.customerForUser)(stripe, context.auth.uid), paymentMethodId);
         await stripe.paymentMethods.detach(paymentMethodId);
         return { success: true };
     }
     catch (error) {
-        console.error('Delete Payment Method Error:', error);
-        throw new functions.https.HttpsError('internal', error.message);
+        if (error instanceof functions.https.HttpsError)
+            throw error;
+        throw new functions.https.HttpsError('internal', 'Karte konnte nicht entfernt werden');
     }
 });
 /**
@@ -166,20 +157,16 @@ exports.setDefaultPaymentMethod = functions.https.onCall(async (data, context) =
     try {
         const stripe = getStripe();
         const userId = context.auth.uid;
-        const userDoc = await admin.firestore().collection('users').doc(userId).get();
-        if (!userDoc.exists) {
-            throw new functions.https.HttpsError('not-found', 'User nicht gefunden');
-        }
-        const customerId = userDoc.data().stripeCustomerId;
-        if (!customerId) {
-            throw new functions.https.HttpsError('failed-precondition', 'Kein Stripe Customer');
-        }
+        const customer = await (0, stripeAccountOwner_1.customerForUser)(stripe, userId);
+        await (0, stripeAccountOwner_1.requireCard)(stripe, customer, paymentMethodId);
+        const customerId = customer.id;
         await stripe.customers.update(customerId, { invoice_settings: { default_payment_method: paymentMethodId } });
         return { success: true };
     }
     catch (error) {
-        console.error('Set Default Payment Method Error:', error);
-        throw new functions.https.HttpsError('internal', error.message);
+        if (error instanceof functions.https.HttpsError)
+            throw error;
+        throw new functions.https.HttpsError('internal', 'Standardkarte konnte nicht gesetzt werden');
     }
 });
 /**
@@ -189,30 +176,13 @@ exports.createPaymentIntentWithCard = functions.https.onCall(async (data, contex
     if (!context.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
     }
-    const { amount, currency, paymentMethodId, metadata } = data || {};
-    if (!amount || !currency) {
-        throw new functions.https.HttpsError('invalid-argument', 'amount und currency erforderlich');
-    }
     try {
         const stripe = getStripe();
         const userId = context.auth.uid;
-        const userDoc = await admin.firestore().collection('users').doc(userId).get();
-        if (!userDoc.exists) {
-            throw new functions.https.HttpsError('not-found', 'User nicht gefunden');
-        }
-        const customerId = userDoc.data().stripeCustomerId;
-        if (!customerId) {
+        const customer = await (0, stripeAccountOwner_1.customerForUser)(stripe, userId);
+        if (!customer)
             throw new functions.https.HttpsError('failed-precondition', 'Kein Stripe Customer');
-        }
-        const paymentIntent = await stripe.paymentIntents.create({
-            amount,
-            currency: String(currency).toLowerCase(),
-            customer: customerId,
-            payment_method: paymentMethodId || undefined,
-            confirm: !!paymentMethodId,
-            automatic_payment_methods: paymentMethodId ? undefined : { enabled: true },
-            metadata: { userId, ...(metadata || {}) },
-        });
+        const paymentIntent = await (0, savedCardIntent_1.savedCardIntent)(stripe, userId, customer.id, data || {});
         return {
             clientSecret: paymentIntent.client_secret,
             status: paymentIntent.status,
@@ -220,8 +190,9 @@ exports.createPaymentIntentWithCard = functions.https.onCall(async (data, contex
         };
     }
     catch (error) {
-        console.error('Create Payment Intent Error:', error);
-        throw new functions.https.HttpsError('internal', error.message);
+        if (error instanceof functions.https.HttpsError)
+            throw error;
+        throw new functions.https.HttpsError('internal', 'Zahlungsauftrag konnte nicht verarbeitet werden');
     }
 });
 //# sourceMappingURL=paymentMethods.js.map

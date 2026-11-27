@@ -1,0 +1,339 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.getMediaOfferPreview = exports.UnsupportedPreviewSource = void 0;
+exports.previewSeconds = previewSeconds;
+exports.preparedOfferPreview = preparedOfferPreview;
+const admin = __importStar(require("firebase-admin"));
+const functions = __importStar(require("firebase-functions/v1"));
+const ffmpeg_static_1 = __importDefault(require("ffmpeg-static"));
+const sharp_1 = __importDefault(require("sharp"));
+const node_child_process_1 = require("node:child_process");
+const node_crypto_1 = require("node:crypto");
+const node_fs_1 = require("node:fs");
+const node_os_1 = require("node:os");
+const node_path_1 = require("node:path");
+const node_util_1 = require("node:util");
+const mediaPricing_1 = require("./mediaPricing");
+const mediaTimeline_1 = require("./mediaTimeline");
+const campaignOffers_1 = require("./campaignOffers");
+const campaignCatalog_1 = require("./campaignCatalog");
+const campaignSeats_1 = require("./campaignSeats");
+const mediaMoment_1 = require("./mediaMoment");
+const exec = (0, node_util_1.promisify)(node_child_process_1.execFile);
+const renders = new Map();
+const previewError = () => new functions.https.HttpsError('failed-precondition', 'Vorschau nicht verfügbar');
+class UnsupportedPreviewSource extends functions.https.HttpsError {
+    constructor() { super('failed-precondition', 'Vorschau nicht verfügbar'); }
+}
+exports.UnsupportedPreviewSource = UnsupportedPreviewSource;
+function previewSeconds(duration) {
+    return Math.min(duration, Math.max(5, Math.min(25, Math.floor(Math.floor(duration) * 0.15))));
+}
+// ffmpeg-static ships the encoder but no ffprobe. For containers without a duration
+// header (notably MediaRecorder/WebM), 167 seconds of decoded timestamps suffice.
+async function encode(input, output, type) {
+    if (!ffmpeg_static_1.default)
+        throw previewError();
+    const args = ['-nostdin', '-hide_banner', '-protocol_whitelist', 'file,pipe',
+        '-format_whitelist', 'mov,matroska,webm,mp3,wav,flac,ogg,aac,aiff,avi,flv,asf,mpeg,mpegts,amr,ac3,caf,h264',
+        '-threads', '2', '-i', input];
+    const limits = { timeout: 90000, maxBuffer: 256 * 1024 };
+    let duration = 0;
+    try {
+        await exec(ffmpeg_static_1.default, args, limits);
+    }
+    catch (error) {
+        const match = /Duration:\s*(\d+):(\d+):([\d.]+)/.exec(String(error.stderr));
+        if (match)
+            duration = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+    }
+    const stream = type === 'video' ? '0:v:0' : '0:a:0';
+    if (!duration) {
+        const measured = await exec(ffmpeg_static_1.default, [...args, '-loglevel', 'error', '-progress', 'pipe:1',
+            '-nostats', '-t', '167', '-map', stream, '-f', 'null', '-'], limits);
+        for (const match of measured.stdout.matchAll(/out_time_us=(\d+)/g))
+            duration = Number(match[1]) / 1000000;
+    }
+    if (!duration || !Number.isFinite(duration))
+        throw new UnsupportedPreviewSource();
+    const codec = type === 'audio' ? ['-vn', '-c:a', 'libmp3lame', '-b:a', '80k', '-f', 'mp3'] :
+        ['-map', '0:a:0?', '-vf', "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24",
+            '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-crf', '30', '-maxrate', '700k', '-bufsize', '350k',
+            '-c:a', 'aac', '-b:a', '80k', '-movflags', '+empty_moov+default_base_moof+frag_keyframe+negative_cts_offsets',
+            '-frag_duration', '500000', '-f', 'mp4'];
+    await exec(ffmpeg_static_1.default, [...args, '-loglevel', 'error', '-t', String(previewSeconds(duration)), '-map', stream,
+        '-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn', ...codec, '-threads', '2', '-y', output], limits);
+    return previewSeconds(duration);
+}
+// Read the actual first complete MP4 fragment emitted by our encoder. Its
+// boundary follows the media and includes the initialization and keyframe.
+function videoHeader(bytes, duration) {
+    let codec = '';
+    for (let offset = 0; offset + 8 <= bytes.length;) {
+        const end = offset + bytes.readUInt32BE(offset);
+        if (end <= offset + 7 || end > bytes.length)
+            break;
+        const type = bytes.toString('ascii', offset + 4, offset + 8);
+        if (type === 'moov') {
+            const header = bytes.subarray(offset + 8, end);
+            const avc = header.indexOf('avcC');
+            if (avc < 0 || avc + 8 > header.length)
+                break;
+            codec = 'avc1.' + header.subarray(avc + 5, avc + 8).toString('hex');
+            if (header.includes(Buffer.from('mp4a')))
+                codec += ', mp4a.40.2';
+        }
+        if (type === 'mdat' && codec)
+            return { startBytes: String(end), codecs: codec, duration: String(duration) };
+        offset = end;
+    }
+    throw previewError();
+}
+async function cachedMetadata(file) {
+    try {
+        return (await file.getMetadata())[0];
+    }
+    catch (error) {
+        if (error.code === 404)
+            return null;
+        throw error;
+    }
+}
+async function previewImage(input) {
+    const limitInputPixels = 50000000;
+    const image = (0, sharp_1.default)(input, { limitInputPixels, pages: 1 });
+    const metadata = await image.metadata();
+    if (metadata.format !== 'heif' || metadata.compression !== 'hevc')
+        return image.rotate();
+    const decoder = require('heic-decode');
+    const frames = await decoder.all({ buffer: input });
+    try {
+        const frame = frames[0];
+        if (!frame || frame.width * frame.height > limitInputPixels)
+            throw previewError();
+        const { data } = await frame.decode();
+        return (0, sharp_1.default)(Buffer.from(data.buffer, data.byteOffset, data.byteLength), { raw: { width: frame.width, height: frame.height, channels: 4 }, limitInputPixels });
+    }
+    finally {
+        frames.dispose();
+    }
+}
+async function render(source, cache, type, version, created, previous, adminImage, beforeUpload) {
+    var _a, _b;
+    const work = await node_fs_1.promises.mkdtemp((0, node_path_1.join)((0, node_os_1.tmpdir)(), 'hauau-offer-'));
+    try {
+        const input = (0, node_path_1.join)(work, 'source');
+        const output = (0, node_path_1.join)(work, 'preview');
+        let bytes;
+        let videoInfo = {};
+        if (adminImage) {
+            const [original] = await source.download();
+            bytes = await (await previewImage(original)).resize({ width: 960, height: 960, fit: 'inside', withoutEnlargement: true })
+                .jpeg({ quality: 80 }).toBuffer();
+        }
+        else {
+            await source.download({ destination: input });
+            if (type === 'image') {
+                await (0, sharp_1.default)(input, { limitInputPixels: 50000000, pages: 1 }).rotate()
+                    .resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true }).blur(6).jpeg({ quality: 55 }).toFile(output);
+            }
+            else {
+                const duration = await encode(input, output, type);
+                if (type === 'video')
+                    videoInfo = videoHeader(await node_fs_1.promises.readFile(output), duration);
+            }
+        }
+        if (beforeUpload)
+            await beforeUpload();
+        const contentType = type === 'video' ? 'video/mp4' : type === 'audio' ? 'audio/mpeg' : 'image/jpeg';
+        try {
+            const options = {
+                preconditionOpts: { ifGenerationMatch: (_a = previous === null || previous === void 0 ? void 0 : previous.generation) !== null && _a !== void 0 ? _a : 0 },
+                metadata: { contentType, cacheControl: 'private,max-age=300',
+                    metadata: { previewVersion: version, sourceCreated: String(created.toMillis()), ...videoInfo,
+                        ...(adminImage && { sourceNanoseconds: String(created.nanoseconds) }),
+                        ...(!adminImage && process.env.FIREBASE_STORAGE_EMULATOR_HOST ? { firebaseStorageDownloadTokens: (0, node_crypto_1.randomUUID)() } : {}) } }
+            };
+            if (bytes)
+                await cache.save(bytes, { ...options, resumable: false });
+            else
+                await cache.bucket.upload(output, { ...options, destination: cache.name });
+        }
+        catch (error) {
+            if (Number(error.code) !== 412)
+                throw error;
+        }
+        const winner = (await cache.getMetadata())[0];
+        if (((_b = winner.metadata) === null || _b === void 0 ? void 0 : _b.previewVersion) !== version)
+            throw previewError();
+        return { metadata: winner, bytes };
+    }
+    finally {
+        await node_fs_1.promises.rm(work, { recursive: true, force: true });
+    }
+}
+async function publishedOffer(uid, data) {
+    const curator = uid && (data === null || data === void 0 ? void 0 : data.adminPreview) === true && await (0, campaignCatalog_1.campaignRole)(uid) !== 'none';
+    if ((data === null || data === void 0 ? void 0 : data.adminMediaView) === true && !curator)
+        throw new functions.https.HttpsError('permission-denied', 'Admin required.');
+    if (!uid && !(data === null || data === void 0 ? void 0 : data.campaignId))
+        throw new functions.https.HttpsError('unauthenticated', 'Anmeldung erforderlich');
+    if (!curator && !(data === null || data === void 0 ? void 0 : data.campaignId) && (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.playlistId) || !(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.itemId)))
+        throw previewError();
+    return admin.firestore().runTransaction(async (tx) => {
+        const offer = await (0, mediaPricing_1.readMediaOffer)(tx, data);
+        if (data.adminMediaView === true && (offer.avatar.get('deleting') || (data.version && data.version !== (0, campaignSeats_1.sourceVersion)(offer))))
+            throw previewError();
+        const available = curator || (data.campaignId
+            ? await (0, campaignOffers_1.campaignAccess)(tx, data.campaignId, offer, uid)
+            : uid && (await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer)).length > 0);
+        if (!available) {
+            throw new functions.https.HttpsError('permission-denied', 'Angebot nicht veröffentlicht');
+        }
+        return offer;
+    }, { readOnly: true });
+}
+async function preparePreview(offer, recheck, adminImage = false, knownVersion) {
+    var _a, _b;
+    if (offer.mediaType === 'document')
+        throw previewError(); // Document tiles use a separate thumbnail or file details.
+    const path = (0, mediaMoment_1.sourcePath)(offer, offer.mediaUrl);
+    if (!path)
+        throw previewError();
+    const bucket = admin.storage().bucket();
+    const variant = adminImage ? 'admin-image' : 'preview';
+    const cache = bucket.file((0, mediaPricing_1.offerPreviewPath)(offer.avatarId, offer.mediaType, offer.documentId, variant));
+    // A browser holding this version needs only the current source generation.
+    const [[original], stored] = await Promise.all([bucket.file(path).getMetadata(), knownVersion ? undefined : cachedMetadata(cache)]);
+    if (!original.generation)
+        throw previewError();
+    if (Number(original.size) > 1024 * 1024 * 100)
+        throw new UnsupportedPreviewSource();
+    const version = adminImage ? (0, mediaPricing_1.mediaKey)(['admin-image-v1', path, String(original.generation), (0, campaignSeats_1.sourceVersion)(offer)]) :
+        (0, mediaPricing_1.offerPreviewVersion)(path, original.generation, offer.sourceCreated, offer.mediaType);
+    if (knownVersion === version)
+        return { version, unchanged: true };
+    let metadata = stored === undefined ? await cachedMetadata(cache) : stored;
+    let bytes;
+    if (((_a = metadata === null || metadata === void 0 ? void 0 : metadata.metadata) === null || _a === void 0 ? void 0 : _a.previewVersion) !== version) {
+        async function confirmSource() {
+            const [current, [source]] = await Promise.all([recheck(), bucket.file(path).getMetadata()]);
+            if ((0, campaignSeats_1.sourceVersion)(current) !== (0, campaignSeats_1.sourceVersion)(offer) || source.generation !== original.generation ||
+                (adminImage && current.thumbUrl !== offer.thumbUrl))
+                throw previewError();
+        }
+        const job = cache.name + ':' + version;
+        let pending = renders.get(job);
+        if (!pending) {
+            pending = render(bucket.file(path, { generation: original.generation }), cache, offer.mediaType, version, offer.sourceCreatedAt, metadata, adminImage, offer.mediaType === 'video' ? confirmSource : undefined)
+                .finally(() => renders.delete(job));
+            renders.set(job, pending);
+        }
+        ({ metadata, bytes } = await pending);
+        // Publication or source can change during decoding. Recheck before granting playback.
+        try {
+            await confirmSource();
+        }
+        catch (error) {
+            // A deletion trigger may have finished while the encoder still held its local copy.
+            const current = await offer.avatar.ref.collection(mediaPricing_1.mediaFolders[offer.mediaType]).doc(offer.documentId).get();
+            if (!((_b = current.createTime) === null || _b === void 0 ? void 0 : _b.isEqual(offer.sourceCreatedAt))) {
+                await bucket.file(cache.name, { generation: metadata.generation }).delete({ ignoreNotFound: true });
+            }
+            throw error;
+        }
+    }
+    return { cache, metadata, version, bytes };
+}
+function preparedOfferPreview(offer, recheck) {
+    return preparePreview(offer, recheck);
+}
+exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds: 240 }).https.onCall(async (data, context) => {
+    var _a, _b, _c;
+    const recheck = () => { var _a; return publishedOffer((_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid, data); };
+    if (data.adminMediaView === true) {
+        const offer = await recheck();
+        const thumbnail = (0, mediaTimeline_1.separatePreviewUrl)(offer.thumbUrl, offer.mediaUrl);
+        const path = thumbnail && (0, mediaMoment_1.sourcePath)(offer, thumbnail);
+        const thumb = path && (offer.mediaType === 'document' || offer.mediaType === 'image') &&
+            path.startsWith('avatars/' + offer.avatarId + '/' + mediaPricing_1.mediaFolders[offer.mediaType] + '/thumbs/')
+            ? admin.storage().bucket().file(path) : null;
+        const meta = thumb && await cachedMetadata(thumb);
+        let sample;
+        if (thumb && (meta === null || meta === void 0 ? void 0 : meta.generation) && /^image\/(jpeg|png|webp)$/i.test(String(meta.contentType))) {
+            sample = { cache: thumb, metadata: meta, version: (0, mediaPricing_1.mediaKey)([thumb.name, String(meta.generation)]) };
+        }
+        else if (offer.mediaType === 'document') {
+            return { details: true };
+        }
+        else {
+            const result = await preparePreview(offer, recheck, offer.mediaType === 'image', data.knownVersion);
+            if ('unchanged' in result)
+                return result;
+            sample = result;
+        }
+        const { cache, metadata, version } = sample;
+        if (data.knownVersion === version)
+            return { version, unchanged: true };
+        const file = cache.bucket.file(cache.name, { generation: metadata.generation });
+        if (offer.mediaType === 'video' && data.continueVersion === version) {
+            const start = Number((_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.startBytes);
+            if (Number.isSafeInteger(start) && start > 0 && start <= Number(metadata.size)) {
+                const tail = start < Number(metadata.size) ? (await file.download({ start, validation: false }))[0] : Buffer.alloc(0);
+                return { version, tail: tail.toString('base64') };
+            }
+        }
+        if (Number(metadata.size) > 6 * 1024 * 1024) {
+            const [url] = await cache.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + 10 * 60000, queryParams: { generation: String(metadata.generation) } });
+            return { version, url };
+        }
+        const bytes = (_b = sample.bytes) !== null && _b !== void 0 ? _b : (await file.download())[0];
+        return { version, url: 'data:' + metadata.contentType + ';base64,' + bytes.toString('base64') };
+    }
+    const { cache, metadata } = await preparedOfferPreview(await recheck(), recheck);
+    const emulator = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
+    if (emulator && /^(localhost|127\.0\.0\.1):\d+$/.test(emulator)) {
+        return { url: 'http://' + emulator + '/v0/b/' + cache.bucket.name + '/o/' + encodeURIComponent(cache.name) +
+                '?alt=media&token=' + ((_c = metadata.metadata) === null || _c === void 0 ? void 0 : _c.firebaseStorageDownloadTokens) };
+    }
+    const [url] = await cache.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + 10 * 60000,
+        queryParams: { generation: String(metadata.generation) } });
+    return { url };
+});
+//# sourceMappingURL=mediaOfferPreview.js.map

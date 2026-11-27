@@ -1,11 +1,16 @@
+import '../services/owner_storage.dart';
+import '../services/media_revision.dart';
 import 'dart:typed_data';
 import 'dart:io';
 import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
+import '../widgets/prepared_answers.dart';
+import '../services/prepared_content.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:crypto/crypto.dart' show md5;
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:image_picker/image_picker.dart';
@@ -18,23 +23,26 @@ import '../services/env_service.dart';
 import 'package:image/image.dart' as img;
 import '../widgets/custom_price_field.dart';
 import '../widgets/custom_currency_select.dart';
-import '../widgets/image_video_pricing_box.dart';
-import '../widgets/media_price_amount.dart';
+import '../widgets/media_price_editor.dart';
 import 'dart:ui' as ui;
 import '../services/media_service.dart';
+import '../services/gallery_media_upload.dart';
+import '../services/gallery_upload_recovery.dart';
 import '../services/avatar_section_session.dart';
 import '../services/firebase_storage_service.dart';
 import '../services/cloud_vision_service.dart';
 import '../services/video_trim_service.dart';
 import '../models/media_models.dart';
+import '../models/profile_media.dart';
 import '../services/playlist_service.dart';
 import '../models/playlist_models.dart';
+import '../models/playlist_media_links.dart';
 import '../services/localization_service.dart';
 import 'package:provider/provider.dart';
-import 'package:intl/intl.dart' show NumberFormat;
 import 'package:video_player/video_player.dart';
-import 'package:pdfx/pdfx.dart';
-import 'package:archive/archive.dart' as zip;
+import '../services/doc_thumb_service.dart';
+import '../widgets/media/gallery_audio_controls.dart';
+import '../models/media_money.dart';
 import 'package:audioplayers/audioplayers.dart';
 import '../theme/app_theme.dart';
 import '../widgets/video_player_widget.dart';
@@ -87,6 +95,12 @@ SnackBar buildErrorSnackBar(String message) {
   );
 }
 
+typedef _PlaylistUse = ({
+  Playlist playlist,
+  Map<String, dynamic> row,
+  bool legacy,
+});
+
 class MediaGalleryScreen extends StatefulWidget {
   final String avatarId;
   final String? fromScreen; // 'avatar-list' oder null
@@ -98,29 +112,6 @@ class MediaGalleryScreen extends StatefulWidget {
 
   @override
   State<MediaGalleryScreen> createState() => _MediaGalleryScreenState();
-}
-
-class _AudioPriceDraft {
-  _AudioPriceDraft({
-    required this.useGlobal,
-    required this.ownText,
-    required this.ownCurrency,
-  });
-
-  bool useGlobal;
-  String? ownText;
-  String ownCurrency;
-
-  double? get ownAmount =>
-      double.tryParse((ownText ?? '').replaceAll(',', '.'));
-
-  bool showsGlobal(Map? standard) => useGlobal && standard?['enabled'] == true;
-
-  String fieldText(Map? standard) => showsGlobal(standard)
-      ? ((standard?['price'] as num?) ?? 0)
-            .toStringAsFixed(2)
-            .replaceAll('.', ',')
-      : ownText ?? '';
 }
 
 class _MediaGalleryScreenState extends State<MediaGalleryScreen>
@@ -136,6 +127,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   StreamSubscription<User?>? _authSubscription;
   StreamSubscription<void>? _visitClosed;
   StreamSubscription<AvatarMediaType>? _galleryChanges;
+  StreamSubscription<Map<String, dynamic>>? _gallerySettingsChanges;
   Future<Set<String>>? _heroUrls;
   final _tabLoads = <AvatarMediaType, Future<void>>{};
   final _finishedTabs = <AvatarMediaType>{};
@@ -149,15 +141,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   String _effectiveAvatarId = '';
 
   // Multi-Upload Variablen
-  List<File> _uploadQueue = [];
+  bool _pickingUpload = false;
   final ValueNotifier<bool> _isUploadingNotifier = ValueNotifier(false);
   final ValueNotifier<int> _uploadProgressNotifier = ValueNotifier(0);
   final ValueNotifier<String> _uploadStatusNotifier = ValueNotifier('');
   int _animationCycle = 0; // Für alternierende Wellen
 
   List<AvatarMedia> _items = [];
-  Map<String, List<Playlist>> _mediaToPlaylists =
-      {}; // mediaId -> List<Playlist>
+  Map<(String, AvatarMediaType, String), List<_PlaylistUse>> _mediaToPlaylists =
+      {};
   bool _loading = true;
   double _cropAspect = 9 / 16;
   String _mediaTab = 'images'; // 'images', 'videos', 'audio', 'documents'
@@ -166,7 +158,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   int _currentPage = 0;
   static const int _itemsPerPage = 20;
   bool _isDeleteMode = false;
-  final Set<String> _selectedMediaIds = {};
+  final _selectedMediaIds = <(String, AvatarMediaType, String)>{};
+  bool _deleteDialogOpen = false;
   bool _showSearch = false;
   final _pendingAspectRatios = <String>{};
   final Map<String, double> _imageAspectRatios =
@@ -185,9 +178,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   StreamSubscription? _durationSubscription;
   bool _audioBusy = false; // Busy-Guard für Audio-Operationen
   final _pendingPrices = <(String, AvatarMediaType, String)>{};
-  final _audioPriceDrafts = <String, _AudioPriceDraft>{};
-  final Map<String, TextEditingController> _priceControllers =
-      {}; // Controllers für Preis-Inputs
+  final _pendingTrims = <(String, AvatarMediaType, String)>{};
+  final _audioPriceDrafts = <(String, Object), MediaPriceDraft>{};
+  final _priceRevision = ValueNotifier<int>(0);
 
   // Statische Referenz um Player über Hot-Reload hinweg zu tracken
   static AudioPlayer? _globalAudioPlayer;
@@ -229,40 +222,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     'document': {'enabled': false, 'price': 0.0, 'currency': 'EUR'},
   };
 
-  String _normalizeCurrencyToSymbol(String? currency) {
-    if (currency == null) return String.fromCharCode(0x20AC); // €
-    final trimmed = currency.trim();
-    final upper = trimmed.toUpperCase();
-    if (upper == 'USD' ||
-        trimmed == '\$' ||
-        upper == 'US\$' ||
-        trimmed == String.fromCharCode(0x24)) {
-      return String.fromCharCode(0x24); // $
-    }
-    // Treat everything else as EUR
-    return String.fromCharCode(0x20AC); // €
-  }
-
-  Future<Uint8List?> _fetchPdfPreviewBytes(String url) async {
-    try {
-      final res = await http.get(Uri.parse(url));
-      if (res.statusCode != 200) return null;
-      final doc = await PdfDocument.openData(res.bodyBytes);
-      final page = await doc.getPage(1);
-      // Render in nativer Auflösung (keine erzwungene Breite/Höhe)
-      final img = await page.render(
-        width: page.width.toDouble(),
-        height: page.height.toDouble(),
-      );
-      final bytes = img?.bytes;
-      await page.close();
-      doc.close();
-      return bytes;
-    } catch (_) {
-      return null;
-    }
-  }
-
   Future<String?> _fetchTextSnippet(String url, bool isRtf) async {
     try {
       final res = await http.get(Uri.parse(url));
@@ -275,304 +234,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
-  /// Helper: Gibt den richtigen Collection-Namen für den Media-Typ zurück
-  String _getCollectionNameForMediaType(AvatarMediaType type) {
-    switch (type) {
-      case AvatarMediaType.image:
-        return 'images';
-      case AvatarMediaType.video:
-        return 'videos';
-      case AvatarMediaType.audio:
-        return 'audios';
-      case AvatarMediaType.document:
-        return 'documents';
-    }
-  }
-
-  Future<Uint8List?> _fetchPptxPreviewBytes(String url) async {
-    try {
-      final res = await http.get(Uri.parse(url));
-      if (res.statusCode != 200) return null;
-      final archive = zip.ZipDecoder().decodeBytes(
-        res.bodyBytes,
-        verify: false,
-      );
-      final candidates = [
-        'ppt/media/image1.jpeg',
-        'ppt/media/image1.jpg',
-        'ppt/media/image1.png',
-        'ppt/media/image2.jpeg',
-        'ppt/media/image2.jpg',
-        'ppt/media/image2.png',
-      ];
-      for (final name in candidates) {
-        final f = archive.files.firstWhere(
-          (af) => af.name == name,
-          orElse: () => zip.ArchiveFile('', 0, null),
-        );
-        if (f.isFile && f.content is List<int>) {
-          return Uint8List.fromList(f.content as List<int>);
-        }
-      }
-      return null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<Uint8List?> _fetchDocxPreviewBytes(String url) async {
-    try {
-      final res = await http.get(Uri.parse(url));
-      if (res.statusCode != 200) return null;
-      final archive = zip.ZipDecoder().decodeBytes(
-        res.bodyBytes,
-        verify: false,
-      );
-      final candidates = [
-        'word/media/image1.jpeg',
-        'word/media/image1.jpg',
-        'word/media/image1.png',
-        'word/media/image2.jpeg',
-        'word/media/image2.jpg',
-        'word/media/image2.png',
-      ];
-      for (final name in candidates) {
-        final f = archive.files.firstWhere(
-          (af) => af.name == name,
-          orElse: () => zip.ArchiveFile('', 0, null),
-        );
-        if (f.isFile && f.content is List<int>) {
-          return Uint8List.fromList(f.content as List<int>);
-        }
-      }
-      return null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// Auto-Thumb für Dokumente erzeugen: Preview laden, automatisch auf 9:16 oder 16:9 croppen
-  // ignore: unused_element
-  Future<void> _autoGenerateDocThumb(AvatarMedia media) async {
-    try {
-      if (media.type != AvatarMediaType.document) return;
-
-      // 1) Preview-Bytes laden
-      Uint8List? bytes;
-      final lower = (media.originalFileName ?? media.url).toLowerCase();
-      debugPrint('🖼️ Lade Preview-Bytes für $lower...');
-      if (lower.endsWith('.pdf')) {
-        bytes = await _fetchPdfPreviewBytes(media.url);
-      } else if (lower.endsWith('.pptx')) {
-        bytes = await _fetchPptxPreviewBytes(media.url);
-      } else if (lower.endsWith('.docx')) {
-        bytes = await _fetchDocxPreviewBytes(media.url);
-      }
-      if (bytes == null) {
-        debugPrint('❌ Keine Preview-Bytes für $lower verfügbar');
-        return;
-      }
-      debugPrint('✅ Preview-Bytes geladen: ${bytes.length} bytes');
-
-      // 2) Bildmaße bestimmen
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      final src = frame.image;
-      final srcW = src.width.toDouble();
-      final srcH = src.height.toDouble();
-      final srcAR = srcW / srcH;
-
-      // 3) Zielverhältnis: Portrait 9:16 wenn hochkant, sonst 16:9
-      final bool wantPortrait = srcAR < 1.0;
-      final double targetAR = wantPortrait ? (9 / 16) : (16 / 9);
-
-      // 4) Crop-Rechteck berechnen: cover-Logik
-      // Wir wollen möglichst viel vom Bild behalten, daher schneiden wir nur die überstehende Seite ab
-      double cropW, cropH;
-      if (srcAR > targetAR) {
-        // Quelle zu breit → beschneide Breite
-        cropH = srcH;
-        cropW = cropH * targetAR;
-      } else {
-        // Quelle zu hoch → beschneide Höhe
-        cropW = srcW;
-        cropH = cropW / targetAR;
-      }
-      final cropLeft = ((srcW - cropW) / 2).clamp(0, srcW);
-      final cropTop = ((srcH - cropH) / 2).clamp(0, srcH);
-
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder);
-      final dstRect = Rect.fromLTWH(0, 0, cropW.toDouble(), cropH.toDouble());
-      final srcRect = Rect.fromLTWH(
-        cropLeft.toDouble(),
-        cropTop.toDouble(),
-        cropW.toDouble(),
-        cropH.toDouble(),
-      );
-      final paint = Paint();
-      canvas.drawImageRect(src, srcRect, dstRect, paint);
-      final cropped = await recorder.endRecording().toImage(
-        cropW.toInt(),
-        cropH.toInt(),
-      );
-      final byteData = await cropped.toByteData(format: ui.ImageByteFormat.png);
-      final out = byteData!.buffer.asUint8List();
-      src.dispose();
-      cropped.dispose();
-
-      // 5) Upload Thumb
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final ref = FirebaseStorage.instance.ref().child(
-        'avatars/$_effectiveAvatarId/documents/thumbs/${media.id}_$ts.png',
-      );
-      final task = await ref.putData(
-        out,
-        SettableMetadata(contentType: 'image/png'),
-      );
-      final thumbUrl = await task.ref.getDownloadURL();
-
-      // 6) Firestore aktualisieren
-      await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_effectiveAvatarId)
-          .collection(_getCollectionNameForMediaType(media.type))
-          .doc(media.id)
-          .update({'thumbUrl': thumbUrl, 'aspectRatio': targetAR});
-
-      // 7) lokal aktualisieren
-      final idx = _items.indexWhere((m) => m.id == media.id);
-      if (idx != -1) {
-        _items[idx] = AvatarMedia(
-          id: media.id,
-          avatarId: media.avatarId,
-          type: media.type,
-          url: media.url,
-          thumbUrl: thumbUrl,
-          createdAt: media.createdAt,
-          durationMs: media.durationMs,
-          aspectRatio: targetAR,
-          tags: media.tags,
-          originalFileName: media.originalFileName,
-          isFree: media.isFree,
-          useGlobalPrice: media.useGlobalPrice,
-          price: media.price,
-          currency: media.currency,
-        );
-      }
-      if (mounted) setState(() {});
-    } catch (e) {
-      debugPrint('Auto-Thumb Fehler: $e');
-    }
-  }
-
-  // Filename-Sanitizer für sichere Speicherung
-  String _sanitizeName(String name) =>
-      name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-
-  // Magic-Bytes Validierung für Dokumente (PDF, DOCX/PPTX, RTF, TXT/MD)
-  Future<bool> _validateDocumentFile(File file) async {
-    try {
-      final stream = file.openRead(0, 512);
-      final builder = BytesBuilder();
-      await for (final chunk in stream) {
-        builder.add(chunk);
-        if (builder.length >= 512) break;
-      }
-      final head = builder.takeBytes();
-      if (head.isEmpty) return false;
-
-      // Harte Blockade: klassische Windows-EXE (MZ Header)
-      if (head.length >= 2 && head[0] == 0x4D && head[1] == 0x5A) {
-        return false;
-      }
-
-      // PDF: %PDF-
-      final isPdf =
-          head.length >= 5 &&
-          String.fromCharCodes(head.sublist(0, 5)) == '%PDF-';
-      if (isPdf) return true;
-
-      // RTF: {\rtf
-      final isRtf =
-          head.length >= 5 &&
-          String.fromCharCodes(head.sublist(0, 5)) == '{\\rtf';
-      if (isRtf) return true;
-
-      // Office OpenXML (docx/pptx): ZIP Header (PK\x03\x04|PK\x05\x06|PK\x07\x08)
-      final isZip =
-          head.length >= 4 &&
-          head[0] == 0x50 &&
-          head[1] == 0x4B &&
-          ((head[2] == 0x03 && head[3] == 0x04) ||
-              (head[2] == 0x05 && head[3] == 0x06) ||
-              (head[2] == 0x07 && head[3] == 0x08));
-      if (isZip) {
-        // Beliebige ZIP-basierten Dokumente erlauben (docx, pptx, odt, odp, ...)
-        return true;
-      }
-
-      // Text/Markdown: keine Null-Bytes im Anfangsblock
-      final lower = file.path.toLowerCase();
-      if (lower.endsWith('.txt') || lower.endsWith('.md')) {
-        final hasNull = head.any((b) => b == 0x00);
-        return !hasNull;
-      }
-      // Alle anderen Typen im Dokument-Upload explizit ablehnen
-      return false;
-    } catch (_) {
-      // Im Zweifel nicht blockieren, damit alle Dokument-Typen hochgeladen werden können
-      return true;
-    }
-  }
-
-  // Magic-Bytes Validierung für Dokumente (Web-Variante mit Bytes)
-  Future<bool> _validateDocumentBytes(Uint8List bytes, String fileName) async {
-    try {
-      if (bytes.isEmpty) return false;
-      final head = bytes.length > 512 ? bytes.sublist(0, 512) : bytes;
-
-      // Harte Blockade: klassische Windows-EXE (MZ Header)
-      if (head.length >= 2 && head[0] == 0x4D && head[1] == 0x5A) {
-        return false;
-      }
-
-      // PDF: %PDF-
-      final isPdf =
-          head.length >= 5 &&
-          String.fromCharCodes(head.sublist(0, 5)) == '%PDF-';
-      if (isPdf) return true;
-
-      // RTF: {\rtf
-      final isRtf =
-          head.length >= 5 &&
-          String.fromCharCodes(head.sublist(0, 5)) == '{\\rtf';
-      if (isRtf) return true;
-
-      // Office OpenXML (docx/pptx): ZIP Header (PK...)
-      final isZip =
-          head.length >= 4 &&
-          head[0] == 0x50 &&
-          head[1] == 0x4B &&
-          ((head[2] == 0x03 && head[3] == 0x04) ||
-              (head[2] == 0x05 && head[3] == 0x06) ||
-              (head[2] == 0x07 && head[3] == 0x08));
-      if (isZip) {
-        return true;
-      }
-
-      final lower = fileName.toLowerCase();
-      if (lower.endsWith('.txt') || lower.endsWith('.md') || lower.endsWith('.csv')) {
-        final hasNull = head.any((b) => b == 0x00);
-        return !hasNull;
-      }
-      // Alle anderen Typen im Dokument-Upload explizit ablehnen
-      return false;
-    } catch (_) {
-      return true;
-    }
-  }
-
+  String _sanitizeName(String name) => GalleryMediaUpload.sanitizeName(name);
   // Sehr einfache RTF→Text Extraktion (für Vorschau geeignet, kein vollständiger Parser)
   String _extractPlainTextFromRtf(String rtf) {
     try {
@@ -643,9 +305,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     };
     final currencies = {
       for (final type in types.keys)
-        type: _normalizeCurrencyToSymbol(
-          previous[type]?['currency'] as String?,
-        ),
+        type: mediaCurrencySymbol(previous[type]?['currency'] as String?),
     };
     final controllers = {
       for (final type in types.keys)
@@ -660,29 +320,205 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       context: context,
       builder: (ctx) {
         return StatefulBuilder(
-          builder: (ctx, setLocal) => AlertDialog(
-            backgroundColor: const Color(0xFF161616),
-            surfaceTintColor: Colors.transparent,
-            titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 8),
-            contentPadding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
-            actionsPadding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
-            title: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Globale Preise',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 16,
-                    height: 1.0,
+          builder: (ctx, setLocal) => PopScope(
+            canPop: !saving,
+            child: AbsorbPointer(
+              absorbing: saving,
+              child: AlertDialog(
+                backgroundColor: const Color(0xFF161616),
+                surfaceTintColor: Colors.transparent,
+                titlePadding: const EdgeInsets.fromLTRB(24, 24, 24, 8),
+                contentPadding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
+                actionsPadding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
+                title: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Globale Preise',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 16,
+                        height: 1.0,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        onTap: () =>
+                            Navigator.of(ctx).pushNamed('/credits-shop'),
+                        child: ShaderMask(
+                          shaderCallback: (bounds) => const LinearGradient(
+                            colors: [
+                              Color(0xFFE91E63),
+                              AppColors.lightBlue,
+                              Color(0xFF00E5FF),
+                            ],
+                          ).createShader(bounds),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: const [
+                              Text(
+                                'Credits',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                ),
+                              ),
+                              Text(
+                                ' → ',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                ),
+                              ),
+                              Icon(
+                                Icons.diamond,
+                                color: Colors.white,
+                                size: 12,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                content: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: SizedBox(
+                          width: 232,
+                          child: Text(
+                            ctx.watch<LocalizationService>().t(
+                              'gallery.price.enableHint',
+                            ),
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      ),
+                      for (final entry in types.entries) ...[
+                        if (entry.key != types.keys.first)
+                          const SizedBox(height: 14),
+                        _buildGlobalPriceRow(
+                          label: entry.value.$1,
+                          icon: entry.value.$2,
+                          controller: controllers[entry.key]!,
+                          saving: saving,
+                          onPriceChanged: (_) => setLocal(() {}),
+                          enabled: enabled[entry.key]!,
+                          onToggle: (v) =>
+                              setLocal(() => enabled[entry.key] = v),
+                          currency: currencies[entry.key]!,
+                          onCurrency: (v) {
+                            if (v != null) {
+                              setLocal(() => currencies[entry.key] = v);
+                            }
+                          },
+                        ),
+                      ],
+                    ],
                   ),
                 ),
-                const SizedBox(height: 4),
-                MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () => Navigator.of(ctx).pushNamed('/credits-shop'),
+                actions: [
+                  GmbcTextButton(
+                    onPressed: saving ? null : () => Navigator.pop(ctx),
+                    text: 'X',
+                    width: 40,
+                    height: 32,
+                    borderRadius: 10,
+                    transparentBackground: true,
+                    outlined: true,
+                    background: const Color(0x20FFFFFF),
+                    borderColor: Colors.white24,
+                  ),
+                  ElevatedButton(
+                    onPressed:
+                        saving ||
+                            controllers.values.any(
+                              (c) => parseMediaPrice(c.text) == null,
+                            )
+                        ? null
+                        : () async {
+                            if (saving || !_currentLoad(generation)) return;
+                            final changes = <String, Map<String, dynamic>>{};
+                            for (final type in types.keys) {
+                              final amount = parseMediaPrice(
+                                controllers[type]!.text,
+                              );
+                              if (amount == null) return;
+                              final patch = changedGlobalPriceFields(
+                                previous[type],
+                                enabled: enabled[type]!,
+                                amount: amount,
+                                currency: currencies[type]!,
+                              );
+                              if (patch.isNotEmpty) changes[type] = patch;
+                            }
+                            if (changes.isEmpty) {
+                              Navigator.pop(ctx);
+                              return;
+                            }
+                            setLocal(() => saving = true);
+                            FocusScope.of(ctx).unfocus();
+                            final beforeSave = _globalPricing;
+                            try {
+                              await FirebaseFirestore.instance
+                                  .collection('avatars')
+                                  .doc(avatarId)
+                                  .update({
+                                    for (final entry in changes.entries)
+                                      for (final field in entry.value.entries)
+                                        'globalPricing.${entry.key}.${field.key}':
+                                            field.value,
+                                  });
+                              if (_currentLoad(generation)) {
+                                setState(() {
+                                  if (identical(_globalPricing, beforeSave)) {
+                                    _globalPricing = {
+                                      ..._globalPricing,
+                                      for (final entry in changes.entries)
+                                        entry.key: {
+                                          ...?_globalPricing[entry.key]
+                                              as Map<String, dynamic>?,
+                                          ...entry.value,
+                                        },
+                                    };
+                                  }
+                                  _priceRevision.value++;
+                                });
+                              }
+                              if (ctx.mounted &&
+                                  ModalRoute.of(ctx)?.isCurrent == true) {
+                                Navigator.pop(ctx);
+                              }
+                            } on FirebaseException {
+                              if (!ctx.mounted) return;
+                              setLocal(() => saving = false);
+                              ScaffoldMessenger.of(ctx).showSnackBar(
+                                buildErrorSnackBar(
+                                  ctx.read<LocalizationService>().t(
+                                    'avatars.details.saveFailed',
+                                  ),
+                                ),
+                              );
+                            }
+                          },
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      foregroundColor: Colors.black,
+                      textStyle: const TextStyle(fontWeight: FontWeight.w700),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
                     child: ShaderMask(
                       shaderCallback: (bounds) => const LinearGradient(
                         colors: [
@@ -691,163 +527,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                           Color(0xFF00E5FF),
                         ],
                       ).createShader(bounds),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: const [
-                          Text(
-                            'Credits',
-                            style: TextStyle(color: Colors.white, fontSize: 12),
-                          ),
-                          Text(
-                            ' → ',
-                            style: TextStyle(color: Colors.white, fontSize: 12),
-                          ),
-                          Icon(Icons.diamond, color: Colors.white, size: 12),
-                        ],
+                      child: const Text(
+                        'Speichern',
+                        style: TextStyle(color: Colors.white),
                       ),
                     ),
                   ),
-                ),
-              ],
-            ),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: SizedBox(
-                      width: 232,
-                      child: Text(
-                        ctx.watch<LocalizationService>().t(
-                          'gallery.price.enableHint',
-                        ),
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ),
-                  ),
-                  for (final entry in types.entries) ...[
-                    if (entry.key != types.keys.first)
-                      const SizedBox(height: 14),
-                    _buildGlobalPriceRow(
-                      label: entry.value.$1,
-                      icon: entry.value.$2,
-                      controller: controllers[entry.key]!,
-                      enabled: enabled[entry.key]!,
-                      onToggle: (v) => setLocal(() => enabled[entry.key] = v),
-                      currency: currencies[entry.key]!,
-                      onCurrency: (v) {
-                        if (v != null) {
-                          setLocal(() => currencies[entry.key] = v);
-                        }
-                      },
-                    ),
-                  ],
                 ],
               ),
             ),
-            actions: [
-              GmbcTextButton(
-                onPressed: saving ? null : () => Navigator.pop(ctx),
-                text: 'X',
-                width: 40,
-                height: 32,
-                borderRadius: 10,
-                transparentBackground: true,
-                outlined: true,
-                background: const Color(0x20FFFFFF),
-                borderColor: Colors.white24,
-              ),
-              ElevatedButton(
-                onPressed: saving
-                    ? null
-                    : () async {
-                        if (saving || !_currentLoad(generation)) return;
-                        final changes = <String, Map<String, dynamic>>{};
-                        for (final type in types.keys) {
-                          final amount =
-                              double.tryParse(
-                                controllers[type]!.text.replaceAll(',', '.'),
-                              ) ??
-                              0.0;
-                          final old = previous[type];
-                          if (enabled[type] == (old?['enabled'] == true) &&
-                              amount == (old?['price'] ?? 0) &&
-                              currencies[type] ==
-                                  _normalizeCurrencyToSymbol(
-                                    old?['currency'] as String?,
-                                  )) {
-                            continue;
-                          }
-                          changes[type] = {
-                            'enabled': enabled[type],
-                            'price': amount,
-                            'currency': currencies[type],
-                          };
-                        }
-                        if (changes.isEmpty) {
-                          Navigator.pop(ctx);
-                          return;
-                        }
-                        setLocal(() => saving = true);
-                        try {
-                          await FirebaseFirestore.instance
-                              .collection('avatars')
-                              .doc(avatarId)
-                              .update({
-                                for (final entry in changes.entries)
-                                  'globalPricing.${entry.key}': entry.value,
-                              });
-                          if (_currentLoad(generation)) {
-                            setState(() {
-                              _globalPricing = {..._globalPricing, ...changes};
-                              if (changes.containsKey('audio')) {
-                                _refreshAudioPriceFields();
-                              }
-                            });
-                          }
-                          if (ctx.mounted &&
-                              ModalRoute.of(ctx)?.isCurrent == true) {
-                            Navigator.pop(ctx);
-                          }
-                        } on FirebaseException {
-                          if (!ctx.mounted) return;
-                          setLocal(() => saving = false);
-                          ScaffoldMessenger.of(ctx).showSnackBar(
-                            buildErrorSnackBar(
-                              ctx.read<LocalizationService>().t(
-                                'avatars.details.saveFailed',
-                              ),
-                            ),
-                          );
-                        }
-                      },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.white,
-                  foregroundColor: Colors.black,
-                  textStyle: const TextStyle(fontWeight: FontWeight.w700),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-                child: ShaderMask(
-                  shaderCallback: (bounds) => const LinearGradient(
-                    colors: [
-                      Color(0xFFE91E63),
-                      AppColors.lightBlue,
-                      Color(0xFF00E5FF),
-                    ],
-                  ).createShader(bounds),
-                  child: const Text(
-                    'Speichern',
-                    style: TextStyle(color: Colors.white),
-                  ),
-                ),
-              ),
-            ],
           ),
         );
       },
@@ -859,26 +547,17 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
-  void _refreshAudioPriceFields() {
-    for (final entry in _audioPriceDrafts.entries) {
-      final controller = _priceControllers[entry.key]!;
-      final text = entry.value.fieldText(_globalPricing['audio']);
-      if (controller.text != text) controller.text = text;
-    }
-  }
-
   Widget _buildGlobalPriceRow({
     required String label,
     required bool enabled,
     required void Function(bool) onToggle,
     required TextEditingController controller,
+    required bool saving,
+    required ValueChanged<String> onPriceChanged,
     required String currency,
     required void Function(String?) onCurrency,
     required IconData icon,
   }) {
-    // Credits grob schätzen (z. B. 10 Credits je 1,00 Einheit)
-    // Hinweis: Credits werden jetzt nur noch im Header-Link angezeigt
-
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
       child: Container(
@@ -967,19 +646,19 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                     child: CustomPriceField(
                       isEditing: true,
                       controller: controller,
+                      readOnly: saving,
                       hintText: '0,00',
                       keyboardType: const TextInputType.numberWithOptions(
                         decimal: true,
                       ),
-                      onChanged:
-                          (_) {}, // Listener über ValueListenableBuilder unten
+                      onChanged: onPriceChanged,
                     ),
                   ),
                   SizedBox(
                     height: 32,
                     width: 26,
                     child: CustomCurrencySelect(
-                      value: _normalizeCurrencyToSymbol(currency),
+                      value: mediaCurrencySymbol(currency),
                       onChanged: onCurrency,
                     ),
                   ),
@@ -988,14 +667,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   ValueListenableBuilder<TextEditingValue>(
                     valueListenable: controller,
                     builder: (context, value, _) {
-                      final t = value.text.replaceAll(',', '.');
-                      final p = double.tryParse(t) ?? 0.0;
-                      final c = (p * 10).ceil();
+                      final p = parseMediaPrice(value.text);
+                      final c = p == null
+                          ? '—'
+                          : (mediaPriceCredits(p, currency)?.toString() ?? '—');
                       return Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            c.toString(),
+                            c,
                             style: const TextStyle(
                               color: Colors.white70,
                               fontSize: 13,
@@ -1041,33 +721,60 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   /// Trim Video
   Future<void> _trimVideo(AvatarMedia media) async {
-    if (media.type != AvatarMediaType.video) return;
-
-    // Zeige Trim-Dialog und trimme Video
-    final newVideoUrl = await VideoTrimService.showTrimDialogAndTrim(
-      context: context,
-      videoUrl: media.url,
-      avatarId: _effectiveAvatarId,
-    );
-
-    if (newVideoUrl == null) return; // Abbruch oder Fehler
-
-    // Lösche altes Video
-    try {
-      await VideoTrimService.deleteVideo(
-        videoUrl: media.url,
-        avatarId: _effectiveAvatarId,
-      );
-    } catch (e) {
-      debugPrint('⚠️ Fehler beim Löschen des alten Videos: $e');
+    final generation = _loadGeneration;
+    if (media.type != AvatarMediaType.video ||
+        media.avatarId != _effectiveAvatarId ||
+        !_currentLoad(generation) ||
+        !_pendingTrims.add(media.identity)) {
+      return;
     }
-
-    await _loadTab(AvatarMediaType.video, fresh: true);
+    setState(() {});
+    try {
+      int? savedDuration;
+      final url = await VideoTrimService.showTrimDialogAndTrim(
+        context: context,
+        videoUrl: media.url,
+        avatarId: media.avatarId,
+        beforeTrim: () async => _currentLoad(generation),
+        documentId: media.documentId,
+        persistResult: (replacement, durationMs, revision) async {
+          if (!_currentLoad(generation)) throw StateError('Gallery changed');
+          await _mediaSvc.replaceTrimmedVideo(
+            media,
+            replacement,
+            storagePath: FirebaseStorageService.pathFromUrl(replacement),
+            durationMs: durationMs,
+            revision: revision,
+          );
+          savedDuration = durationMs;
+        },
+      );
+      if (url == null || !_currentLoad(generation)) return;
+      final index = _items.indexWhere(media.isSameItem);
+      if (index < 0 || _items[index].url != media.url) return;
+      final row = _items[index].toMap();
+      setState(
+        () => _items[index] = AvatarMedia.fromMap({
+          ...row,
+          'url': url,
+          'durationMs': savedDuration,
+          if (FirebaseStorageService.sameObject(
+            row['thumbUrl'] as String?,
+            media.url,
+          ))
+            'thumbUrl': null,
+        }, documentId: media.documentId),
+      );
+    } finally {
+      _pendingTrims.remove(media.identity);
+      if (mounted) setState(() {});
+    }
   }
 
   @override
   void dispose() {
     _authSubscription?.cancel();
+    _gallerySettingsChanges?.cancel();
     _visitClosed?.cancel();
     _galleryChanges?.cancel();
     _searchController.dispose();
@@ -1077,11 +784,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     _uploadStatusNotifier.dispose();
     // Thumbnail-Controller aufräumen
     _disposePreviewPlayers();
-    // Preis-Controller aufräumen
-    for (final controller in _priceControllers.values) {
-      controller.dispose();
-    }
-    _priceControllers.clear();
+    _priceRevision.dispose();
     // Audio Player STOPPEN und aufräumen
     _disposeAudioPlayers();
     super.dispose();
@@ -1125,6 +828,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       _mediaToPlaylists = {};
       _globalPricing = {};
       _audioPriceDrafts.clear();
+      _priceRevision.value++;
       _heroUrls = null;
       _tabLoads.clear();
       _tabsToRevalidate.clear();
@@ -1205,11 +909,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         _heroUrls = settings;
         await _loadTab(_selectedType);
       }
+      if (_currentLoad(generation)) {
+        unawaited(_resumeUploads(avatarId, generation));
+      }
       if (_currentLoad(generation) &&
           previousAvatar.isEmpty &&
           _selectedType == AvatarMediaType.image) {
         final scope = (_galleryUid!, avatarId);
-        if (_lastImageScope == scope && !kIsWeb) unawaited(_updateExistingImageTags());
+        if (_lastImageScope == scope && !kIsWeb)
+          unawaited(_updateExistingImageTags());
         _lastImageScope = scope;
       }
     } catch (error) {
@@ -1221,8 +929,20 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   void _watchGalleryVisit(AvatarSectionSession? visit, int generation) {
     _galleryChanges?.cancel();
+    _gallerySettingsChanges?.cancel();
     _visitClosed?.cancel();
     if (visit == null) return;
+    _gallerySettingsChanges = visit.gallerySettingsChanges.listen((fields) {
+      if (!_currentLoad(generation)) return;
+      final excluded = _applyGallerySettings(fields, generation);
+      setState(() => _heroUrls = Future.value(excluded));
+      for (final type in _finishedTabs.toList()) {
+        final media =
+            _mediaSvc.loadedByType(visit, type) ??
+            visit.galleryCache.media(type);
+        if (media != null) _showTab(type, media, excluded);
+      }
+    });
     _galleryChanges = visit.galleryChanges.listen((type) {
       if (!_currentLoad(generation) || !_finishedTabs.contains(type)) return;
       final rows = _mediaSvc.loadedByType(visit, type);
@@ -1250,6 +970,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         _docPreviewTextFuture.clear();
         _docPreviewImageFuture.clear();
         _audioPriceDrafts.clear();
+        _priceRevision.value++;
         _effectiveAvatarId = '';
         _heroUrls = null;
         _loading = false;
@@ -1269,6 +990,61 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         _mediaSvc.loadedByType(visit, type) ?? visit.galleryCache.media(type);
     if (media == null) return;
     _showTab(type, media, _applyGallerySettings(fields, generation));
+  }
+
+  Future<void> _resumeUploads(
+    String avatarId,
+    int generation, {
+    bool reviewMissing = false,
+  }) async {
+    final uid = _galleryUid;
+    if (uid == null || !_currentLoad(generation)) return;
+    final recovery = GalleryUploadRecovery(avatarId: avatarId, ownerUid: uid);
+    late final List<AvatarMedia> recovered;
+    try {
+      recovered = await recovery.resume(
+        discardMissing: reviewMissing
+            ? (upload) async {
+                if (!_currentLoad(generation)) return false;
+                final loc = context.read<LocalizationService>();
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (dialog) => AlertDialog(
+                    title: Text(loc.t('errorUploadFailed')),
+                    content: Text(
+                      loc.t(
+                        'avatars.details.confirmRemoveFileContent',
+                        params: {'name': upload.originalName},
+                      ),
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(dialog, false),
+                        child: Text(loc.t('buttons.cancel')),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(dialog, true),
+                        child: Text(loc.t('avatars.details.removeTooltip')),
+                      ),
+                    ],
+                  ),
+                );
+                return confirmed == true && _currentLoad(generation);
+              }
+            : null,
+      );
+    } catch (error) {
+      // The gallery can display its cached tabs offline. Pending work stays on
+      // the server for a subsequent opening or a manual refresh.
+      if (reviewMissing && _currentLoad(generation)) {
+        _showGalleryLoadError(error);
+      }
+      return;
+    }
+    if (!_currentLoad(generation)) return;
+    for (final media in recovered) {
+      _rememberUpload(media);
+    }
   }
 
   /// Refresh the visible tab now and revalidate the others when opened.
@@ -1297,6 +1073,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             visit?.hasLiveOwner != true,
           ),
       ]);
+      await _resumeUploads(avatarId, generation, reviewMissing: true);
     } finally {
       if (_refreshGeneration == generation) _refreshGeneration = null;
     }
@@ -1325,17 +1102,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           type: {
             'enabled': pricing[type]?['enabled'] == true,
             'price': (pricing[type]?['price'] as num?)?.toDouble() ?? 0.0,
-            'currency': _normalizeCurrencyToSymbol(
+            'currency': mediaCurrencySymbol(
               pricing[type]?['currency'] as String?,
             ),
           },
       };
     }
-    if (_currentLoad(generation)) _refreshAudioPriceFields();
-    return {
-      ...?(data?['imageUrls'] as List?)?.whereType<String>(),
-      ...?(data?['videoUrls'] as List?)?.whereType<String>(),
-    };
+    if (_currentLoad(generation)) _priceRevision.value++;
+    return ProfileMedia.galleryExclusions(data);
   }
 
   Future<void> _loadTab(AvatarMediaType type, {bool fresh = false}) {
@@ -1385,7 +1159,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         heroUrls.then((urls) => excluded = urls),
       ]);
       if (!_currentLoad(generation)) return;
-      _acceptTab(type, avatarId, generation, media, excluded, fresh);
+      final latest = AvatarSectionSession.lookup(avatarId)?.avatarFields;
+      _acceptTab(
+        type,
+        avatarId,
+        generation,
+        media,
+        latest == null ? excluded : ProfileMedia.galleryExclusions(latest),
+        fresh,
+      );
     } catch (error) {
       if (!_currentLoad(generation)) return;
       _tabLoads.remove(type);
@@ -1424,13 +1206,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   ) {
     final visible = media
         .where(
-          (item) => !excluded.contains(item.url) && item.voiceClone != true,
+          (item) =>
+              !excluded.contains(ProfileMedia.galleryKey(item.url)) &&
+              item.voiceClone != true,
         )
         .toList();
     setState(() {
       _items.removeWhere((item) => item.type == type);
       _items.addAll(visible);
       _finishedTabs.add(type);
+      _priceRevision.value++;
     });
   }
 
@@ -1446,18 +1231,54 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         visit: visit,
         fresh: fresh,
       );
-      final memberships = <String, List<Playlist>>{};
+      final memberships =
+          <(String, AvatarMediaType, String), List<_PlaylistUse>>{};
+      final unresolved = <_PlaylistUse>[];
       for (final playlist in playlists) {
         if (!_currentLoad(generation)) return;
-        final entries = await _playlistSvc.listItems(
-          avatarId,
-          playlist.id,
-          visit: visit,
-          fresh: fresh,
+        final groups = await Future.wait(
+          [false, true].map((legacy) async {
+            final rows = await _playlistSvc.listMediaLinks(
+              avatarId,
+              playlist.id,
+              legacy: legacy,
+              visit: visit,
+              fresh: fresh,
+            );
+            return rows.map(
+              (row) => (playlist: playlist, row: row, legacy: legacy),
+            );
+          }),
         );
-        for (final mediaId in entries.map((entry) => entry.mediaId).toSet()) {
-          (memberships[mediaId] ??= []).add(playlist);
+        for (final link in groups.expand((rows) => rows)) {
+          final docId = link.row['mediaDocumentId'];
+          final kind = link.row['type'] ?? link.row['mediaType'];
+          if (docId is String && kind is String) {
+            final type = AvatarMediaType.values
+                .where((t) => t.name == kind)
+                .firstOrNull;
+            if (type != null) {
+              (memberships[(avatarId, type, docId)] ??= []).add(link);
+            }
+          } else if (!link.legacy ||
+              docId != null ||
+              link.row['mediaId'] != null) {
+            unresolved.add(link);
+          }
         }
+      }
+      if (!_currentLoad(generation)) return;
+      final candidates = await _mediaSvc.linkCandidates(
+        avatarId,
+        unresolved.map((link) => link.row),
+      );
+      for (final link in unresolved) {
+        final target = PlaylistMediaLinks.resolve(
+          candidates,
+          link.row,
+          link.row['id'] as String,
+        );
+        if (target != null) (memberships[target.identity] ??= []).add(link);
       }
       if (_currentLoad(generation)) {
         setState(() => _mediaToPlaylists = memberships);
@@ -1500,14 +1321,17 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         bool itemIsPortrait =
             it.isPortrait ||
             (it.aspectRatio == null && it.type == AvatarMediaType.document);
-        bool itemIsLandscape = it.isLandscape;
+        bool itemIsLandscape =
+            it.isLandscape ||
+            it.aspectRatio == 1 ||
+            (it.type == AvatarMediaType.video && it.aspectRatio == null);
 
         if (it.aspectRatio == null && it.type == AvatarMediaType.image) {
           // Prüfe Cache für bereits ermittelte Aspect Ratios
           final cachedAspectRatio = _imageAspectRatios[it.url];
           if (cachedAspectRatio != null) {
             itemIsPortrait = cachedAspectRatio < 1.0;
-            itemIsLandscape = cachedAspectRatio > 1.0;
+            itemIsLandscape = cachedAspectRatio >= 1.0;
           } else {
             // Asynchron Aspect Ratio ermitteln (lädt im Hintergrund)
             _loadImageAspectRatio(it);
@@ -1531,7 +1355,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         }
 
         // Fallback: Suche in URL/Dateiname
-        if (it.url.toLowerCase().contains(_searchTerm.toLowerCase())) {
+        final term = _searchTerm.toLowerCase();
+        if ((it.originalFileName ?? '').toLowerCase().contains(term) ||
+            it.url.toLowerCase().contains(term)) {
           return true;
         }
 
@@ -1591,16 +1417,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         );
       }
 
-      return Uint8List.fromList(
-        img.encodeJpg(resized, quality: 95),
-      );
+      return Uint8List.fromList(img.encodeJpg(resized, quality: 95));
     } catch (e) {
       debugPrint('Fehler in _prepareWebImageBytes: $e');
       return input;
     }
   }
 
-  Future<void> _pickImageFrom(ImageSource source) async {
+  Future<void> _pickImageFrom(ImageSource source, int generation) async {
     final x = await _picker.pickImage(source: source, imageQuality: 95);
     if (x == null) return;
 
@@ -1611,33 +1435,35 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       bytes = processed;
     }
 
-    final originalName = p.basename(x.path);
-    await _openCrop(bytes, p.extension(x.path), originalName);
+    if (!_currentLoad(generation)) return;
+    final originalName = x.name.isNotEmpty ? x.name : p.basename(x.path);
+    await _openCrop(bytes, p.extension(originalName), originalName);
   }
 
-  /// Zeigt Dialog für Kamera/Galerie Auswahl
-  Future<void> _showImageSourceDialog() async {
-    await showDialog(
+  Future<void> _showMediaSourceDialog(
+    AvatarMediaType type,
+    int generation,
+  ) async {
+    final image = type == AvatarMediaType.image;
+    final source = await showDialog<ImageSource>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Bildquelle wählen'),
-        content: const Text('Woher sollen die Bilder kommen?'),
+        title: Text(image ? 'Bildquelle wählen' : 'Videoquelle wählen'),
+        content: Text(
+          image
+              ? 'Woher sollen die Bilder kommen?'
+              : 'Woher sollen die Videos kommen?',
+        ),
         actions: [
           TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _pickImageFrom(ImageSource.camera); // Single für Kamera
-            },
-            child: const Text(
-              'Kamera (1 Bild)',
-              style: TextStyle(color: AppColors.lightBlue),
+            onPressed: () => Navigator.pop(ctx, ImageSource.camera),
+            child: Text(
+              image ? 'Kamera (1 Bild)' : 'Kamera (1 Video)',
+              style: const TextStyle(color: AppColors.lightBlue),
             ),
           ),
           TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _pickMultipleImages(); // Multi für Galerie
-            },
+            onPressed: () => Navigator.pop(ctx, ImageSource.gallery),
             child: const Text(
               'Galerie (Mehrere)',
               style: TextStyle(color: AppColors.lightBlue),
@@ -1645,54 +1471,57 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text(
-              'Abbrechen',
-              style: TextStyle(color: Colors.white54),
+            child: Text(
+              context.read<LocalizationService>().t('buttons.cancel'),
+              style: const TextStyle(color: Colors.white54),
             ),
           ),
         ],
       ),
+    );
+    if (source == null || !_currentLoad(generation)) return;
+    if (image) {
+      if (source == ImageSource.camera) {
+        await _pickImageFrom(source, generation);
+      } else {
+        await _pickMultipleImages(generation);
+      }
+    } else if (source == ImageSource.camera) {
+      final video = await _picker.pickVideo(source: source);
+      if (video != null && _currentLoad(generation)) {
+        await _uploadAudioOrVideo(
+          [(video, video.name)],
+          type,
+          generation,
+          camera: true,
+        );
+      }
+    } else {
+      await _pickAudioOrVideo(type, generation);
+    }
+  }
+
+  Future<void> _pickAudioOrVideo(AvatarMediaType type, int generation) async {
+    final selection = await FilePicker.platform.pickFiles(
+      type: type == AvatarMediaType.audio ? FileType.audio : FileType.video,
+      allowMultiple: true,
+      withData: kIsWeb,
+    );
+    if (selection == null || !_currentLoad(generation)) return;
+    await _uploadAudioOrVideo(
+      [for (final item in selection.files) (_pickedFile(item), item.name)],
+      type,
+      generation,
     );
   }
 
-  /// Zeigt Dialog für Video Quelle
-  Future<void> _showVideoSourceDialog() async {
-    await showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Videoquelle wählen'),
-        content: const Text('Woher sollen die Videos kommen?'),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _pickVideoFrom(ImageSource.camera); // Single für Kamera
-            },
-            child: const Text(
-              'Kamera (1 Video)',
-              style: TextStyle(color: AppColors.lightBlue),
-            ),
-          ),
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _pickMultipleVideos(); // Multi für Galerie
-            },
-            child: const Text(
-              'Galerie (Mehrere)',
-              style: TextStyle(color: AppColors.lightBlue),
-            ),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text(
-              'Abbrechen',
-              style: TextStyle(color: Colors.white54),
-            ),
-          ),
-        ],
-      ),
-    );
+  XFile? _pickedFile(PlatformFile picked) {
+    if (kIsWeb) {
+      final bytes = picked.bytes;
+      return bytes == null ? null : XFile.fromData(bytes, name: picked.name);
+    }
+    final path = picked.path;
+    return path == null ? null : XFile(path, name: picked.name);
   }
 
   int _coverSlots(List<AudioCoverImage> covers) {
@@ -1704,36 +1533,33 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   Widget _buildAudioCoverButton(AvatarMedia media) {
-    final key = (media.id, media.url);
+    final key = (media.documentId, media.url);
     final generation = _loadGeneration;
     final visit = AvatarSectionSession.lookup(media.avatarId);
     final source = ['audio', media.id, 'cover-slots', media.url];
-    Future<int> fetch() async => _coverSlots(
-      await AudioCoverService().getCoverImages(
-        avatarId: media.avatarId,
-        audioId: media.id,
-        audioUrl: media.url,
-      ),
-    );
-    final covers = _coverLoads.putIfAbsent(
-      key,
-      () =>
-          visit?.value(
-            ('covers', key),
-            () => visit.preview<int>(
-              source,
-              fetch,
-              maxAge: const Duration(minutes: 2),
-            ),
-          ) ??
-          fetch(),
-    );
+    Future<int> fetch() async =>
+        _coverSlots(await AudioCoverService().getCoverImages(media));
+    final known = media.coverImages;
+    final covers = known != null
+        ? null
+        : _coverLoads.putIfAbsent(
+            key,
+            () =>
+                visit?.value(
+                  ('covers', key),
+                  () => visit.preview<int>(
+                    source,
+                    fetch,
+                    maxAge: const Duration(minutes: 2),
+                  ),
+                ) ??
+                fetch(),
+          );
     return FutureBuilder<int?>(
       key: ValueKey((generation, key)),
       future: covers,
       builder: (context, snapshot) {
-        final mask =
-            snapshot.data ?? _coverSlots(media.coverImages ?? const []);
+        final mask = known != null ? _coverSlots(known) : snapshot.data ?? 0;
         return AudioCoverIconStack(
           coverSlots: List.generate(5, (index) => (mask & (1 << index)) != 0),
           onTap: () async {
@@ -1745,15 +1571,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 onImagesChanged: (updated) {
                   if (!_currentLoad(generation)) return;
                   final index = _items.indexWhere(
-                    (item) =>
-                        item.type == media.type &&
-                        item.id == media.id &&
-                        item.url == media.url,
+                    (item) => item.isSameItem(media) && item.url == media.url,
                   );
                   if (index < 0) return;
                   setState(() {
                     final images = List<AudioCoverImage>.of(updated);
-                    _items[index] = _withCovers(_items[index], images);
+                    _items[index] = _items[index].withCovers(images);
                     final mask = _coverSlots(images);
                     _coverLoads[key] = Future.value(mask);
                     unawaited(visit?.storePreview(source, mask));
@@ -1768,29 +1591,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
   }
 
-  AvatarMedia _withCovers(AvatarMedia media, List<AudioCoverImage> covers) =>
-      AvatarMedia(
-        id: media.id,
-        avatarId: media.avatarId,
-        type: media.type,
-        url: media.url,
-        thumbUrl: media.thumbUrl,
-        createdAt: media.createdAt,
-        durationMs: media.durationMs,
-        aspectRatio: media.aspectRatio,
-        tags: media.tags,
-        originalFileName: media.originalFileName,
-        isFree: media.isFree,
-        useGlobalPrice: media.useGlobalPrice,
-        price: media.price,
-        currency: media.currency,
-        platformFeePercent: media.platformFeePercent,
-        voiceClone: media.voiceClone,
-        coverImages: covers,
-      );
-
   /// Multi-Upload: Mehrere Bilder auf einmal auswählen
-  Future<void> _pickMultipleImages() async {
+  Future<void> _pickMultipleImages(int generation) async {
     // Web: FilePicker + Bytes → interaktives Cropping (9:16 oder 16:9) wie Hero-Image
     if (kIsWeb) {
       final result = await FilePicker.platform.pickFiles(
@@ -1812,6 +1614,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         final name = file.name.isNotEmpty ? file.name : 'image_$i.jpg';
         final ext = p.extension(name).isNotEmpty ? p.extension(name) : '.jpg';
 
+        if (!_currentLoad(generation)) return;
         await _openCrop(processed, ext, name);
       }
       return;
@@ -1819,319 +1622,57 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
     // Mobile/Desktop: bestehender Multi-Upload mit Queue
     final List<XFile> images = await _picker.pickMultiImage();
-    if (images.isEmpty) return;
+    if (images.isEmpty || !_currentLoad(generation)) return;
 
-    _uploadQueue = images.map((x) => File(x.path)).toList();
     _isUploadingNotifier.value = true;
     _uploadProgressNotifier.value = 0;
     _uploadStatusNotifier.value = 'Bilder werden hochgeladen...';
 
-    await _processUploadQueue();
-  }
-
-  /// Multi-Upload: Mehrere Videos auf einmal auswählen (nur Galerie)
-  Future<void> _pickMultipleVideos() async {
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      // 🔹 Web: 1:1 Upload-Mechanismus wie Hero-Video (Bytes + Progress-Balken)
-      if (kIsWeb) {
-        final result = await FilePicker.platform.pickFiles(
-          type: FileType.video,
-          allowMultiple: true,
-          withData: true,
-        );
-        if (!mounted) return;
-
-        if (result == null || result.files.isEmpty) return;
-
-        _isUploadingNotifier.value = true;
-        _uploadProgressNotifier.value = 0;
-        _uploadStatusNotifier.value = 'Videos werden hochgeladen...';
-
-        int uploadedCount = 0;
-        final int baseTimestamp = DateTime.now().millisecondsSinceEpoch;
-        final List<String> newlyCreatedVideoIds = [];
-
-        for (int i = 0; i < result.files.length; i++) {
-          final file = result.files[i];
-          final bytes = file.bytes;
-          if (bytes == null) continue;
-
-          final rawBase =
-              file.name.isNotEmpty ? file.name : 'video_$i.mp4';
-          final safeBase = _sanitizeName(rawBase);
-          final timestamp = baseTimestamp + i;
-          final videoPath =
-              'avatars/$_effectiveAvatarId/videos/${timestamp}_$safeBase';
-
-          final url = await FirebaseStorageService.uploadVideoBytes(
-            bytes,
-            fileName: safeBase,
-            customPath: videoPath,
-            onProgress: (progress) {
-              final perFileWeight = 1.0 / result.files.length;
-              final totalProgress =
-                  (i * perFileWeight) + (progress * perFileWeight);
-              _uploadProgressNotifier.value = (totalProgress * 100).toInt();
-              _uploadStatusNotifier.value =
-                  'Video ${i + 1}/${result.files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
-            },
-          );
-
-          if (url == null) {
-            debugPrint('❌ Video-Upload fehlgeschlagen: $rawBase');
-            continue;
-          }
-
-          // Echte Aspect Ratio bestimmen (Portrait vs Landscape korrekt speichern)
-          double videoAspectRatio = 16 / 9; // Fallback
-          try {
-            final ctrl =
-                VideoPlayerController.networkUrl(Uri.parse(url));
-            await ctrl.initialize();
-            if (ctrl.value.aspectRatio != 0) {
-              videoAspectRatio = ctrl.value.aspectRatio;
-            }
-            await ctrl.dispose();
-          } catch (e) {
-            debugPrint(
-              '❌ Fehler bei Video-Dimensionen (Web) für $rawBase: $e',
-            );
-          }
-
-          final mediaId = timestamp.toString();
-          final media = AvatarMedia(
-            id: mediaId,
-            avatarId: _effectiveAvatarId,
-            type: AvatarMediaType.video,
-            url: url,
-            createdAt: timestamp,
-            aspectRatio: videoAspectRatio,
-            tags: const ['video'],
-            originalFileName: rawBase,
-          );
-          await _mediaSvc.add(_effectiveAvatarId, media);
-          newlyCreatedVideoIds.add(mediaId);
-          uploadedCount++;
-        }
-
-        // Auf Thumbnails warten (Cloud Function) wie beim bestehenden Flow
-        try {
-          await _waitForUploadedVideoThumbs(
-            _effectiveAvatarId,
-            newlyCreatedVideoIds,
-          );
-        } catch (_) {
-          // Ignorieren – Liste wird beim nächsten _load aktualisiert
-        }
-
-        _isUploadingNotifier.value = false;
-        _uploadProgressNotifier.value = 0;
-        _uploadStatusNotifier.value = '';
-
-        await _loadTab(AvatarMediaType.video, fresh: true);
-
-        if (mounted && uploadedCount > 0) {
-          messenger.showSnackBar(
-            buildSuccessSnackBar(
-              '$uploadedCount Videos erfolgreich hochgeladen!',
-            ),
-          );
-        }
-        return;
-      }
-
-      // 🔹 Mobile/Desktop: bestehender Queue-Upload unverändert
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.video,
-        allowMultiple: true,
-      );
-      if (!mounted) return;
-
-      if (result == null || result.files.isEmpty) return;
-
-      final videos = result.files
-          .where((file) => file.path != null)
-          .map((file) => File(file.path!))
-          .toList();
-
-      if (videos.isEmpty) {
-        messenger.showSnackBar(buildErrorSnackBar('Keine Videos ausgewählt'));
-        return;
-      }
-
-      _uploadQueue = videos;
-      _isUploadingNotifier.value = true;
-      _uploadProgressNotifier.value = 0;
-      _uploadStatusNotifier.value = 'Videos werden hochgeladen...';
-
-      await _processVideoUploadQueue();
-    } catch (e) {
-      if (!mounted) return;
-      debugPrint('Fehler bei Video-Auswahl: $e');
-      messenger.showSnackBar(
-        const SnackBar(content: Text('Fehler bei Video-Auswahl')),
-      );
-    }
+    await _processUploadQueue(images, generation);
   }
 
   /// Verarbeitet die Upload-Queue
-  Future<void> _processUploadQueue() async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
-
-    int uploadedCount = 0;
-
-    for (int i = 0; i < _uploadQueue.length; i++) {
-      final file = _uploadQueue[i];
-      final ext = p.extension(file.path).toLowerCase();
-
-      _uploadProgressNotifier.value = ((i + 1) / _uploadQueue.length * 100)
-          .round();
+  Future<void> _processUploadQueue(List<XFile> files, int generation) async {
+    var uploaded = 0;
+    for (var i = 0; i < files.length && _currentLoad(generation); i++) {
+      final source = files[i];
       _uploadStatusNotifier.value =
-          'Lade Bild ${i + 1} von ${_uploadQueue.length} hoch...';
-
-      try {
-        // Direkt hochladen ohne Cropping
-        final timestamp =
-            DateTime.now().millisecondsSinceEpoch + i; // Eindeutige IDs
-
-        // KI-Bildanalyse
-        List<String> tags = [];
-        try {
-          tags = await _visionSvc.analyzeImage(file.path);
-          debugPrint('🔍 KI-Tags für Bild ${i + 1}: $tags');
-        } catch (e) {
-          debugPrint('❌ Fehler bei KI-Analyse für Bild ${i + 1}: $e');
-        }
-
-        // Upload
-        final url = await FirebaseStorageService.uploadImage(
-          file,
-          customPath: 'avatars/$_effectiveAvatarId/images/$timestamp$ext',
-        );
-
-        if (url != null) {
-          uploadedCount++;
-          // Berechne Aspect Ratio
-          final aspectRatio = await _calculateAspectRatio(file);
-
-          final media = AvatarMedia(
-            id: timestamp.toString(),
-            avatarId: _effectiveAvatarId,
-            type: AvatarMediaType.image,
-            url: url,
-            createdAt: timestamp,
-            aspectRatio: aspectRatio,
-            tags: tags.isNotEmpty ? tags : null,
-            originalFileName: p.basename(file.path),
-          );
-          await _mediaSvc.add(_effectiveAvatarId, media);
-          debugPrint('✅ Bild ${i + 1} hochgeladen mit ${tags.length} Tags');
-        }
-      } catch (e) {
-        debugPrint('Fehler beim Upload von Bild ${i + 1}: $e');
+          'Lade Bild ${i + 1} von ${files.length} hoch...';
+      final tags = await _nativeImageTags(source.path);
+      final ratio = await _calculateAspectRatio(File(source.path));
+      final saved = await _persistGalleryFile(
+        source,
+        AvatarMediaType.image,
+        generation,
+        fallbackName: p.basename(source.path),
+        imageExtension: p.extension(source.path).toLowerCase(),
+        imageTags: tags,
+        imageAspect: ratio,
+        onProgress: (progress) {
+          _uploadProgressNotifier.value = ((i + progress) / files.length * 100)
+              .round();
+        },
+      );
+      if (saved != null && _currentLoad(generation)) {
+        _rememberUpload(saved);
+        uploaded++;
       }
     }
-
-    // Upload abgeschlossen
-    _isUploadingNotifier.value = false;
-    _uploadQueue.clear();
-    _uploadProgressNotifier.value = 0;
-    _uploadStatusNotifier.value = '';
-
-    await _loadTab(AvatarMediaType.image, fresh: true);
-
-    if (mounted) {
+    if (mounted && uploaded > 0 && _currentLoad(generation)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        buildSuccessSnackBar('$uploadedCount Bilder erfolgreich hochgeladen!'),
+        buildSuccessSnackBar('$uploaded Bilder erfolgreich hochgeladen!'),
       );
     }
   }
 
-  /// Zeigt Dialog für Batch-Cropping aller hochgeladenen Bilder (derzeit ungenutzt)
-  /* Future<void> _showBatchCropDialog() async {
-    // Hole alle Bilder der letzten 5 Minuten (frisch hochgeladen)
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final recentImages = _items
-        .where(
-          (item) =>
-              item.type == AvatarMediaType.image &&
-              (now - item.createdAt) < 300000, // 5 Minuten
-        )
-        .toList();
-
-    if (recentImages.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        buildErrorSnackBar('Keine neuen Bilder zum Zuschneiden gefunden'),
-      );
-      return;
+  Future<List<String>?> _nativeImageTags(String path) async {
+    try {
+      final tags = await _visionSvc.analyzeImage(path);
+      return tags.isEmpty ? null : tags;
+    } catch (_) {
+      return null;
     }
-
-    await showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Bilder zuschneiden'),
-        content: Text(
-          '${recentImages.length} Bilder können zugeschnitten werden. Möchtest du fortfahren?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Abbrechen'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _startBatchCropping(recentImages);
-            },
-            child: const Text('Zuschneiden'),
-          ),
-        ],
-      ),
-    );
-  } */
-  /// Startet Batch-Cropping für alle Bilder (derzeit ungenutzt)
-  /* Future<void> _startBatchCropping(List<AvatarMedia> images) async {
-    for (int i = 0; i < images.length; i++) {
-      final image = images[i];
-
-      _uploadStatusNotifier.value = 'Zuschneide Bild ${i + 1} von ${images.length}...';
-      _isUploadingNotifier.value = true;
-
-      try {
-        // Lade Bild herunter
-        final source = await _downloadToTemp(image.url, suffix: '.png');
-        if (source == null) continue;
-
-        final bytes = await source.readAsBytes();
-
-        // Verwende originalen Dateinamen oder generiere einen
-        final originalName = image.originalFileName ?? 'image_${image.id}.png';
-
-        // Zeige Cropping-Dialog
-        await _openCrop(bytes, p.extension(image.url), originalName);
-
-        // Kurze Pause zwischen den Bildern
-        await Future.delayed(const Duration(milliseconds: 500));
-      } catch (e) {
-        debugPrint('Fehler beim Zuschneiden von Bild ${i + 1}: $e');
-      }
-    }
-
-    setState(() {
-      _isUploading = false;
-      _uploadStatus = '';
-    });
-
-    await _loadTab(AvatarMediaType.image, fresh: true);
-
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        buildSuccessSnackBar('Batch-Cropping abgeschlossen!'),
-      );
-    }
-  } */
+  }
 
   Future<void> _openCrop(
     Uint8List imageBytes,
@@ -2141,7 +1682,34 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     double currentAspect = _cropAspect;
     final cropController =
         cyi.CropController(); // Neuer Controller für jeden Dialog
-    bool isCropping = false; // Loading-State
+    bool isCropping = false;
+    final generation = _loadGeneration;
+    var saving = false;
+    Future<void> saveCrop(
+      BuildContext ctx,
+      StateSetter update,
+      Uint8List bytes,
+    ) async {
+      if (saving) return;
+      saving = true;
+      try {
+        if (!_currentLoad(generation)) return;
+        _cropAspect = currentAspect;
+        final saved = await _uploadImage(
+          bytes,
+          ext,
+          originalFileName,
+          currentAspect,
+          generation,
+        );
+        if (saved && ctx.mounted) Navigator.pop(ctx);
+      } catch (_) {
+        if (_currentLoad(generation)) _showUnavailableUpload();
+      } finally {
+        saving = false;
+        if (ctx.mounted) update(() => isCropping = false);
+      }
+    }
 
     await showDialog(
       context: context,
@@ -2253,22 +1821,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                           aspectRatio: currentAspect,
                           withCircleUi: false,
                           onCropped: (cropResult) async {
-                            if (!mounted) return;
+                            if (!ctx.mounted) return;
                             if (cropResult is cyi.CropSuccess) {
-                              _cropAspect = currentAspect;
-
-                              // SOFORT Loading anzeigen
-                              setLocal(() => isCropping = true);
-
-                              // Upload durchführen
-                              await _uploadImage(
+                              await saveCrop(
+                                ctx,
+                                setLocal,
                                 cropResult.croppedImage,
-                                ext,
-                                originalFileName,
                               );
-
-                              // Dialog schließen
-                              if (mounted) Navigator.of(context).pop();
+                            } else {
+                              setLocal(() => isCropping = false);
                             }
                           },
                         ),
@@ -2307,21 +1868,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                               onPressed: isCropping
                                   ? null
                                   : () {
-                                      // Force crop auch wenn nicht bewegt wurde
+                                      if (isCropping) return;
+                                      setLocal(() => isCropping = true);
                                       try {
                                         cropController.crop();
-                                      } catch (e) {
-                                        // Fallback: Croppe das ganze Bild
-                                        setLocal(() => isCropping = true);
-                                        _uploadImage(
-                                          imageBytes,
-                                          ext,
-                                          originalFileName,
-                                        ).then((_) {
-                                          if (ctx.mounted) {
-                                            Navigator.of(ctx).pop();
-                                          }
-                                        });
+                                      } catch (_) {
+                                        unawaited(
+                                          saveCrop(ctx, setLocal, imageBytes),
+                                        );
                                       }
                                     },
                               style: TextButton.styleFrom(
@@ -2390,325 +1944,219 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
   }
 
-  Future<void> _uploadImage(
+  Future<bool> _uploadImage(
     Uint8List bytes,
     String ext,
-    String originalFileName,
+    String originalName,
+    double ratio,
+    int generation,
   ) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
-
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final safeExt = (ext.isNotEmpty ? ext : '.jpg');
-    final storagePath = 'avatars/$_effectiveAvatarId/images/$timestamp$safeExt';
-
-    // Web: direkt Bytes hochladen (kein dart:io / temp File)
-    if (kIsWeb) {
-      String? url;
-      try {
-        url = await FirebaseStorageService.uploadImageBytes(
-          bytes,
-          fileName: originalFileName.isNotEmpty
-              ? originalFileName
-              : 'image_$timestamp$safeExt',
-          customPath: storagePath,
-        );
-      } catch (e) {
-        debugPrint('Fehler beim Web-Bild-Upload: $e');
-      }
-      if (url == null) return;
-
-      final m = AvatarMedia(
-        id: timestamp.toString(),
-        avatarId: _effectiveAvatarId,
-        type: AvatarMediaType.image,
-        url: url,
-        createdAt: timestamp,
-        aspectRatio: _cropAspect,
-        originalFileName: originalFileName,
-      );
-      await _mediaSvc.add(_effectiveAvatarId, m);
-
-      // Optimistisches UI-Update: Kein kompletter Reload, sondern lokal anhängen
-      if (mounted) {
-        setState(() {
-          _items = List<AvatarMedia>.from(_items)..add(m);
-          _imageAspectRatios[m.url] = _cropAspect;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Bild erfolgreich hochgeladen')),
-        );
-      }
-      return;
-    }
-
-    // Mobile/Desktop: bisheriger Pfad über temporäre Datei + Vision API
-    final dir = await getTemporaryDirectory();
-    final path = p.join(
-      dir.path,
-      'crop_$timestamp${ext.isNotEmpty ? ext : '.jpg'}',
-    );
-    final f = File(path);
-    await f.writeAsBytes(bytes, flush: true);
-
-    // KI-Bildanalyse durchführen
-    List<String> tags = [];
+    final safeExt = GalleryMediaUpload.croppedImageExtension(bytes, ext);
+    final name = originalName.isEmpty ? 'image$safeExt' : originalName;
+    Directory? temporary;
     try {
-      tags = await _visionSvc.analyzeImage(path);
-      debugPrint('KI-Tags erkannt: $tags');
-    } catch (e) {
-      debugPrint('Fehler bei KI-Analyse: $e');
-    }
-
-    final ref = FirebaseStorage.instance.ref().child(storagePath);
-    final task = await ref.putFile(
-      f,
-      SettableMetadata(
-        contentType: safeExt == '.png' ? 'image/png' : 'image/jpeg',
-        contentDisposition: 'attachment; filename="image_$timestamp$safeExt"',
-      ),
-    );
-    final url = await task.ref.getDownloadURL();
-    final m = AvatarMedia(
-      id: timestamp.toString(),
-      avatarId: _effectiveAvatarId,
-      type: AvatarMediaType.image,
-      url: url,
-      createdAt: timestamp,
-      aspectRatio: _cropAspect,
-      tags: tags.isNotEmpty ? tags : null,
-      originalFileName: originalFileName,
-    );
-    await _mediaSvc.add(_effectiveAvatarId, m);
-
-    // Optimistisches UI-Update auch für Mobile/Desktop
-    if (mounted) {
-      setState(() {
-        _items = List<AvatarMedia>.from(_items)..add(m);
-        _imageAspectRatios[m.url] = _cropAspect;
-      });
+      late final XFile source;
+      List<String>? tags;
+      if (kIsWeb) {
+        source = XFile.fromData(bytes, name: name);
+      } else {
+        // Native Vision requires a file; keep this private copy through retries.
+        final dir = await getTemporaryDirectory();
+        temporary = await dir.createTemp('gallery-crop-');
+        final file = File(p.join(temporary.path, 'crop$safeExt'));
+        await file.writeAsBytes(bytes, flush: true);
+        tags = await _nativeImageTags(file.path);
+        source = XFile(file.path);
+      }
+      final media = await _persistGalleryFile(
+        source,
+        AvatarMediaType.image,
+        generation,
+        fallbackName: name,
+        originalName: name,
+        imageExtension: safeExt,
+        imageAspect: ratio,
+        imageTags: tags,
+        attachment: !kIsWeb,
+      );
+      if (!mounted || media == null || !_currentLoad(generation)) return false;
+      _rememberUpload(media);
+      _imageAspectRatios[media.url] = ratio;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            tags.isNotEmpty
+            tags != null
                 ? 'Bild hochgeladen (${tags.length} Tags erkannt)'
                 : 'Bild erfolgreich hochgeladen',
           ),
         ),
       );
-    }
-  }
-
-  /// Verarbeitet die Video-Upload-Queue
-  Future<void> _processVideoUploadQueue() async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
-
-    // Merke IDs der neu hochgeladenen Videos, um auf Thumbnails zu warten
-    final List<String> newlyCreatedVideoIds = [];
-
-    for (int i = 0; i < _uploadQueue.length; i++) {
-      final file = _uploadQueue[i];
-
-      try {
-        final timestamp =
-            DateTime.now().millisecondsSinceEpoch + i; // Eindeutige IDs
-
-        // KI-Video-Analyse (aktuell: nur Metadaten, keine echte KI)
-        List<String> tags = ['video']; // Basis-Tag
-        debugPrint('📹 Video ${i + 1}: Basis-Tags: $tags');
-
-        // Video-Dimensionen ermitteln
-        double videoAspectRatio = 16 / 9; // Default
+      return true;
+    } finally {
+      if (temporary != null) {
         try {
-          final ctrl = VideoPlayerController.file(file);
-          await ctrl.initialize();
-          if (ctrl.value.aspectRatio != 0) {
-            videoAspectRatio = ctrl.value.aspectRatio;
-            debugPrint(
-              '📐 Video ${i + 1} Aspect Ratio: $videoAspectRatio (${videoAspectRatio > 1.0 ? "Landscape" : "Portrait"})',
-            );
-          }
-          await ctrl.dispose();
-        } catch (e) {
-          debugPrint('❌ Fehler bei Video-Dimensionen für Video ${i + 1}: $e');
+          await temporary.delete(recursive: true);
+        } on FileSystemException {
+          // The OS also cleans its temporary directory.
         }
-
-        // Upload mit Echtzeit-Progress
-        final rawBase = p.basename(file.path);
-        final videoPath =
-            'avatars/$_effectiveAvatarId/videos/${timestamp}_${_sanitizeName(rawBase)}';
-
-        final url = await FirebaseStorageService.uploadWithProgress(
-          file,
-          'video',
-          customPath: videoPath,
-          onProgress: (progress) {
-            final perFileWeight = 1.0 / _uploadQueue.length;
-            final totalProgress =
-                (i * perFileWeight) + (progress * perFileWeight);
-            _uploadProgressNotifier.value = (totalProgress * 100).toInt();
-            _uploadStatusNotifier.value =
-                'Video ${i + 1}/${_uploadQueue.length} wird hochgeladen... ${(progress * 100).toInt()}%';
-          },
-        );
-
-        if (url == null) {
-          debugPrint('❌ Video-Upload fehlgeschlagen: $rawBase');
-          continue;
-        }
-
-        final media = AvatarMedia(
-          id: timestamp.toString(),
-          avatarId: _effectiveAvatarId,
-          type: AvatarMediaType.video,
-          url: url,
-          createdAt: timestamp,
-          aspectRatio: videoAspectRatio,
-          tags: tags,
-          originalFileName: rawBase, // Original, nicht sanitized
-        );
-        await _mediaSvc.add(_effectiveAvatarId, media);
-        newlyCreatedVideoIds.add(media.id);
-
-        // Nach Upload: "Verarbeitung läuft..." anzeigen
-        _uploadProgressNotifier.value = 100;
-        _uploadStatusNotifier.value = 'Daten werden verarbeitet...';
-
-        debugPrint(
-          '✅ Video ${i + 1} gespeichert: ID=${media.id}, URL=$url, AspectRatio=$videoAspectRatio',
-        );
-      } catch (e) {
-        debugPrint('❌ Fehler beim Upload von Video ${i + 1}: $e');
       }
     }
+  }
 
-    // Auf Thumbnails für alle neu hochgeladenen Videos warten (Cloud Functions)
-    try {
-      await _waitForUploadedVideoThumbs(
-        _effectiveAvatarId,
-        newlyCreatedVideoIds,
-      );
-    } catch (_) {
-      // Fehler beim Warten ignorieren – UI wird später bei _load aktualisiert
-    }
-
-    // Upload abgeschlossen
-    final uploadedCount = _uploadQueue.length;
-    _isUploadingNotifier.value = false;
-    _uploadQueue.clear();
+  /// Single camera capture and selected files share the same identity, metadata
+  /// and commit. Only a gallery batch waits for background posters.
+  Future<void> _uploadAudioOrVideo(
+    List<(XFile?, String)> files,
+    AvatarMediaType type,
+    int generation, {
+    bool camera = false,
+  }) async {
+    if (files.isEmpty || !_currentLoad(generation)) return;
+    final audio = type == AvatarMediaType.audio;
+    final loc = context.read<LocalizationService>();
+    final saved = <AvatarMedia>[];
+    _isUploadingNotifier.value = true;
     _uploadProgressNotifier.value = 0;
-    _uploadStatusNotifier.value = '';
-
-    await _loadTab(AvatarMediaType.video, fresh: true);
-
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        buildSuccessSnackBar('$uploadedCount Videos erfolgreich hochgeladen!'),
+    _uploadStatusNotifier.value = audio
+        ? loc.t('avatars.details.uploadAudioTitle')
+        : 'Videos werden hochgeladen...';
+    for (var i = 0; i < files.length && _currentLoad(generation); i++) {
+      final (file, name) = files[i];
+      if (file == null) {
+        _showUnavailableUpload();
+        continue;
+      }
+      final media = await _persistGalleryFile(
+        file,
+        type,
+        generation,
+        fallbackName: audio ? 'audio_$i.mp3' : 'video_$i.mp4',
+        originalName: name.isEmpty ? null : name,
+        attachment: camera,
+        onProgress: (progress) {
+          _uploadProgressNotifier.value = ((i + progress) / files.length * 100)
+              .toInt();
+          _uploadStatusNotifier.value =
+              '${audio ? 'Audio' : 'Video'} ${i + 1}/${files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
+        },
+      );
+      if (media != null && _currentLoad(generation)) {
+        saved.add(media);
+        _rememberUpload(media);
+      }
+    }
+    if (saved.isEmpty || !_currentLoad(generation)) return;
+    if (!camera) {
+      _uploadProgressNotifier.value = 100;
+      _uploadStatusNotifier.value = 'Daten werden verarbeitet...';
+      await _waitForUploadedThumbs(
+        saved,
+        generation,
+        Duration(seconds: audio ? 15 : 30),
       );
     }
-  }
-
-  /// Wartet (kurz) darauf, dass für neu hochgeladene Videos die thumbUrl
-  /// in den Media-Dokumenten gesetzt wird (Cloud Functions), bevor der
-  /// Upload-Dialog verschwindet.
-  Future<void> _waitForUploadedVideoThumbs(
-    String avatarId,
-    List<String> mediaIds,
-  ) async {
-    if (mediaIds.isEmpty) return;
-    final remaining = mediaIds.toSet();
-    const int maxTries = 60; // ~30s bei 500ms Delay
-
-    for (int attempt = 0;
-        attempt < maxTries && remaining.isNotEmpty && mounted;
-        attempt++) {
-      await Future.delayed(const Duration(milliseconds: 500));
-      try {
-        final col = FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(avatarId)
-            .collection('videos');
-
-        final snaps = await Future.wait(
-          remaining.map((id) => col.doc(id).get()),
-        );
-
-        int idx = 0;
-        for (final snap in snaps) {
-          final mediaId = remaining.elementAt(idx);
-          idx++;
-          if (!snap.exists) continue;
-          final data = snap.data();
-          final thumb = (data?['thumbUrl'] as String?) ?? '';
-          if (thumb.isNotEmpty) {
-            remaining.remove(mediaId);
-          }
-        }
-      } catch (_) {
-        // Ignorieren und im nächsten Versuch erneut probieren
-      }
-    }
-  }
-
-  Future<void> _pickVideoFrom(ImageSource source) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
-
-    final x = await _picker.pickVideo(source: source);
-    if (x == null) return;
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
-
-    // KI-Video-Analyse (aktuell: nur Metadaten, keine echte KI)
-    List<String> tags = ['video']; // Basis-Tag
-
-    // Video-Dimensionen ermitteln
-    double videoAspectRatio = 16 / 9; // Default
-    try {
-      final ctrl = VideoPlayerController.file(File(x.path));
-      await ctrl.initialize();
-      if (ctrl.value.aspectRatio != 0) {
-        videoAspectRatio = ctrl.value.aspectRatio;
-        debugPrint(
-          '📐 Video Aspect Ratio: $videoAspectRatio (${videoAspectRatio > 1.0 ? "Landscape" : "Portrait"})',
-        );
-      }
-      await ctrl.dispose();
-    } catch (e) {
-      debugPrint('❌ Fehler bei Video-Dimensionen: $e');
-    }
-
-    final rawBase = p.basename(x.path);
-    final base = _sanitizeName(rawBase);
-    final ref = FirebaseStorage.instance.ref().child(
-      'avatars/$_effectiveAvatarId/videos/${timestamp}_$base',
-    );
-    final task = await ref.putFile(
-      File(x.path),
-      SettableMetadata(
-        contentType: 'video/mp4',
-        contentDisposition: 'attachment; filename="$base"',
+    if (!mounted || !_currentLoad(generation)) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      buildSuccessSnackBar(
+        audio
+            ? loc.t(
+                'avatars.details.audioUploadedMulti',
+                params: {'count': '${saved.length}'},
+              )
+            : camera
+            ? 'Video erfolgreich hochgeladen'
+            : '${saved.length} Videos erfolgreich hochgeladen!',
       ),
     );
-    final url = await task.ref.getDownloadURL();
-    final m = AvatarMedia(
-      id: timestamp.toString(),
-      avatarId: _effectiveAvatarId,
-      type: AvatarMediaType.video,
-      url: url,
-      createdAt: timestamp,
-      aspectRatio: videoAspectRatio,
-      tags: tags,
-      originalFileName: rawBase, // Original, nicht sanitized
-    );
-    await _mediaSvc.add(_effectiveAvatarId, m);
-    await _loadTab(AvatarMediaType.video, fresh: true);
+  }
 
-    if (mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(buildSuccessSnackBar('Video erfolgreich hochgeladen'));
+  Future<double?> _videoAspectRatio(XFile source) async {
+    // Use the picked browser Blob when available; it is already local.
+    final path = Uri.tryParse(source.path);
+    if (kIsWeb && path?.scheme != 'blob') return null;
+    final controller = kIsWeb
+        ? VideoPlayerController.networkUrl(path!)
+        : VideoPlayerController.file(File(source.path));
+    try {
+      await controller.initialize().timeout(const Duration(seconds: 15));
+      final ratio = controller.value.aspectRatio;
+      return ratio.isFinite && ratio > 0 ? ratio : null;
+    } catch (_) {
+      // The poster function fills missing dimensions after the upload.
+      return null;
+    } finally {
+      await controller.dispose();
     }
+  }
+
+  void _rememberUpload(AvatarMedia media) {
+    // A live snapshot may already contain this item, including its first poster.
+    if (_items.any(media.isSameItem)) return;
+    final index = _items.indexWhere(
+      (item) => item.type == media.type && item.createdAt < media.createdAt,
+    );
+    setState(() => _items.insert(index < 0 ? _items.length : index, media));
+  }
+
+  void _showUnavailableUpload() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      buildErrorSnackBar(
+        context.read<LocalizationService>().t('errorUploadFailed'),
+      ),
+    );
+  }
+
+  Future<void> _waitForUploadedThumbs(
+    List<AvatarMedia> media,
+    int generation,
+    Duration timeout,
+  ) async {
+    final collection = _mediaSvc.collection(
+      media.first.avatarId,
+      media.first.type,
+    );
+    await Future.wait(
+      media.map((item) async {
+        if (_items.any(
+          (current) =>
+              current.isSameItem(item) && (current.thumbUrl ?? '').isNotEmpty,
+        ))
+          return;
+        final done = Completer<void>();
+        void finish() {
+          if (!done.isCompleted) done.complete();
+        }
+
+        final listener = collection.doc(item.documentId).snapshots().listen((
+          snapshot,
+        ) {
+          final data = snapshot.data();
+          if (data == null && snapshot.metadata.isFromCache) return;
+          if (!_currentLoad(generation) || data == null) {
+            finish();
+            return;
+          }
+          if ((data['thumbUrl'] as String? ?? '').isEmpty) return;
+          final index = _items.indexWhere(item.isSameItem);
+          if (index >= 0 && _items[index].url == data['url']) {
+            setState(
+              () => _items[index] = AvatarMedia.fromMap({
+                ..._items[index].toMap(),
+                'thumbUrl': data['thumbUrl'],
+                if (data['aspectRatio'] != null)
+                  'aspectRatio': data['aspectRatio'],
+              }, documentId: item.documentId),
+            );
+          }
+          finish();
+        }, onError: (Object _) => finish());
+        try {
+          await done.future.timeout(timeout, onTimeout: () {});
+        } finally {
+          await listener.cancel();
+        }
+      }),
+    );
   }
 
   void _handleBackNavigation(BuildContext context) async {
@@ -2747,98 +2195,108 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     if (_audioBusy) return;
     _audioBusy = true;
     try {
-    // Wenn dasselbe Audio bereits spielt → Pause
-    if (_playingAudioUrl == media.url && _audioPlayer != null) {
-      await _audioPlayer!.pause();
-      setState(() => _playingAudioUrl = null);
-      return;
-    }
-
-    // Wenn dasselbe Audio pausiert ist → Resume (nur wenn kein anderes Audio!)
-    if (_playingAudioUrl == null &&
-        _audioPlayer != null &&
-        _currentAudioUrl == media.url &&
-        (_audioCurrentTime[media.url]?.inMilliseconds ?? 0) > 0) {
-      try {
-        await _audioPlayer!.resume();
-        setState(() => _playingAudioUrl = media.url);
+      // Wenn dasselbe Audio bereits spielt → Pause
+      if (_playingAudioUrl == media.url && _audioPlayer != null) {
+        await _audioPlayer!.pause();
+        setState(() => _playingAudioUrl = null);
         return;
-      } catch (e) {
-        // Fallback: Neuen Player erstellen
       }
-    }
 
-    // Anderes Audio oder erstes Mal → Stop aktuelles und starte neues
-    // WICHTIG: Listener canceln bevor Player disposed wird!
-    await _positionSubscription?.cancel();
-    await _completeSubscription?.cancel();
-    await _durationSubscription?.cancel();
+      // Wenn dasselbe Audio pausiert ist → Resume (nur wenn kein anderes Audio!)
+      if (_playingAudioUrl == null &&
+          _audioPlayer != null &&
+          _currentAudioUrl == media.url &&
+          (_audioCurrentTime[media.url]?.inMilliseconds ?? 0) > 0) {
+        try {
+          await _audioPlayer!.resume();
+          setState(() => _playingAudioUrl = media.url);
+          return;
+        } catch (e) {
+          // Fallback: Neuen Player erstellen
+        }
+      }
 
-    if (_audioPlayer != null) {
+      // Anderes Audio oder erstes Mal → Stop aktuelles und starte neues
+      // WICHTIG: Listener canceln bevor Player disposed wird!
+      await _positionSubscription?.cancel();
+      await _completeSubscription?.cancel();
+      await _durationSubscription?.cancel();
+
+      if (_audioPlayer != null) {
+        try {
+          await _audioPlayer!.stop();
+          await _audioPlayer!.dispose();
+          _audioPlayer = null;
+        } catch (_) {}
+      }
+
+      _audioPlayer = AudioPlayer();
+      await _audioPlayer!.setReleaseMode(ReleaseMode.stop);
+      _globalAudioPlayer = _audioPlayer;
+
+      // Speichere aktuelle URL
+      _currentAudioUrl = media.url;
+
+      // Listener für Fortschritt (mit StreamSubscription speichern!)
+      _positionSubscription = _audioPlayer!.onPositionChanged.listen((
+        position,
+      ) {
+        if (mounted) {
+          setState(() {
+            _audioCurrentTime[media.url] = position;
+            final total = _audioTotalTime[media.url];
+            if (total != null && total.inMilliseconds > 0) {
+              _audioProgress[media.url] =
+                  position.inMilliseconds / total.inMilliseconds;
+            }
+          });
+        }
+      });
+
+      // Listener für Ende (mit StreamSubscription speichern!)
+      _completeSubscription = _audioPlayer!.onPlayerComplete.listen((_) {
+        if (mounted) {
+          setState(() {
+            _playingAudioUrl = null;
+            _currentAudioUrl = null;
+            _audioProgress[media.url] = 0.0;
+            _audioCurrentTime[media.url] = Duration.zero;
+          });
+        }
+      });
+
+      // Listener für Dauer (mit StreamSubscription speichern!)
+      _durationSubscription = _audioPlayer!.onDurationChanged.listen((
+        duration,
+      ) {
+        if (mounted) {
+          setState(() => _audioTotalTime[media.url] = duration);
+        }
+      });
+
       try {
-        await _audioPlayer!.stop();
-        await _audioPlayer!.dispose();
-        _audioPlayer = null;
-      } catch (_) {}
-    }
-
-    _audioPlayer = AudioPlayer();
-    await _audioPlayer!.setReleaseMode(ReleaseMode.stop);
-    _globalAudioPlayer = _audioPlayer;
-
-    // Speichere aktuelle URL
-    _currentAudioUrl = media.url;
-
-    // Listener für Fortschritt (mit StreamSubscription speichern!)
-    _positionSubscription = _audioPlayer!.onPositionChanged.listen((position) {
-      if (mounted) {
-        setState(() {
-          _audioCurrentTime[media.url] = position;
-          final total = _audioTotalTime[media.url];
-          if (total != null && total.inMilliseconds > 0) {
-            _audioProgress[media.url] =
-                position.inMilliseconds / total.inMilliseconds;
-          }
-        });
+        // Wenn vorher komplett abgespielt war → sauber neu starten
+        final ct = _audioCurrentTime[media.url];
+        final tt = _audioTotalTime[media.url];
+        final wasCompleted =
+            ct != null &&
+            tt != null &&
+            tt.inMilliseconds > 0 &&
+            ct.inMilliseconds >= tt.inMilliseconds;
+        if (wasCompleted) {
+          try {
+            await _audioPlayer!.stop();
+          } catch (_) {}
+        }
+        await _audioPlayer!.play(UrlSource(media.url));
+        setState(() => _playingAudioUrl = media.url);
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text('Fehler beim Abspielen: $e')));
+        }
       }
-    });
-
-    // Listener für Ende (mit StreamSubscription speichern!)
-    _completeSubscription = _audioPlayer!.onPlayerComplete.listen((_) {
-      if (mounted) {
-        setState(() {
-          _playingAudioUrl = null;
-          _currentAudioUrl = null;
-          _audioProgress[media.url] = 0.0;
-          _audioCurrentTime[media.url] = Duration.zero;
-        });
-      }
-    });
-
-    // Listener für Dauer (mit StreamSubscription speichern!)
-    _durationSubscription = _audioPlayer!.onDurationChanged.listen((duration) {
-      if (mounted) {
-        setState(() => _audioTotalTime[media.url] = duration);
-      }
-    });
-
-    try {
-      // Wenn vorher komplett abgespielt war → sauber neu starten
-      final ct = _audioCurrentTime[media.url];
-      final tt = _audioTotalTime[media.url];
-      final wasCompleted = ct != null && tt != null && tt.inMilliseconds > 0 && ct.inMilliseconds >= tt.inMilliseconds;
-      if (wasCompleted) {
-        try { await _audioPlayer!.stop(); } catch (_) {}
-      }
-      await _audioPlayer!.play(UrlSource(media.url));
-      setState(() => _playingAudioUrl = media.url);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Abspielen: $e')));
-      }
-    }
     } finally {
       _audioBusy = false;
     }
@@ -2847,20 +2305,24 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   /// Audio von Anfang an starten
   Future<void> _restartAudio(AvatarMedia media) async {
     if (_audioBusy) return;
+    if (_audioPlayer == null || _currentAudioUrl != media.url) {
+      await _toggleAudioPlayback(media);
+      return;
+    }
     _audioBusy = true;
     try {
-      if (_audioPlayer == null) {
-        await _toggleAudioPlayback(media);
-        return;
-      }
-      try { await _audioPlayer!.stop(); } catch (_) {}
+      try {
+        await _audioPlayer!.stop();
+      } catch (_) {}
       setState(() {
         _audioProgress[media.url] = 0.0;
         _audioCurrentTime[media.url] = Duration.zero;
         _playingAudioUrl = null;
         _currentAudioUrl = media.url;
       });
-      await _audioPlayer!.seek(Duration.zero).timeout(const Duration(seconds: 5));
+      await _audioPlayer!
+          .seek(Duration.zero)
+          .timeout(const Duration(seconds: 5));
       await _audioPlayer!.play(UrlSource(media.url));
       if (mounted) setState(() => _playingAudioUrl = media.url);
     } catch (_) {
@@ -2870,141 +2332,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
-  /// Formatiere Duration für Anzeige
-  String _formatDuration(Duration duration) {
-    final minutes = duration.inMinutes.toString().padLeft(2, '0');
-    final seconds = (duration.inSeconds % 60).toString().padLeft(2, '0');
-    return '$minutes:$seconds';
-  }
-
-  Future<void> _pickAudio() async {
-    try {
-      // File Picker für Audio-Dateien
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.audio,
-        allowMultiple: true,
-      );
-
-      if (result == null || result.files.isEmpty) return;
-
-      _isUploadingNotifier.value = true;
-      _uploadProgressNotifier.value = 0;
-      _uploadStatusNotifier.value = 'Audio-Dateien werden hochgeladen...';
-
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) {
-        throw Exception('Benutzer nicht angemeldet');
-      }
-
-      int uploaded = 0;
-      int baseTimestamp = DateTime.now().millisecondsSinceEpoch;
-      for (int i = 0; i < result.files.length; i++) {
-        final file = result.files[i];
-        if (file.path == null && file.bytes == null) continue;
-
-        final rawBase =
-            file.name.isNotEmpty ? file.name : (file.path != null ? p.basename(file.path!) : 'audio_$i.mp3');
-        final safeBase = _sanitizeName(rawBase);
-        // Dateiendung wird aktuell nur geloggt – alle Audio-Typen sind erlaubt
-        final ext = (file.extension ?? 'mp3').toLowerCase();
-        debugPrint('🎵 Audio-Datei: $safeBase (.$ext)');
-
-        final timestamp = DateTime.now().millisecondsSinceEpoch;
-        final audioPath =
-            'avatars/$_effectiveAvatarId/audio/${timestamp}_$safeBase';
-
-        // Upload mit Echtzeit-Progress – Web nutzt Bytes, Mobile/Desktop File
-        String? url;
-        if (kIsWeb) {
-          final bytes = file.bytes;
-          if (bytes == null) continue;
-          url = await FirebaseStorageService.uploadAudioBytes(
-            bytes,
-            fileName: safeBase,
-            customPath: audioPath,
-            onProgress: (progress) {
-              final perFileWeight = 1.0 / result.files.length;
-              final totalProgress =
-                  (i * perFileWeight) + (progress * perFileWeight);
-              _uploadProgressNotifier.value = (totalProgress * 100).toInt();
-              _uploadStatusNotifier.value =
-                  'Audio ${i + 1}/${result.files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
-            },
-          );
-        } else {
-          url = await FirebaseStorageService.uploadAudio(
-            File(file.path!),
-            customPath: audioPath,
-          );
-        }
-
-        if (url == null) {
-          debugPrint('❌ Audio-Upload fehlgeschlagen: $safeBase');
-          continue;
-        }
-
-        // Firestore speichern - eindeutige ID mit Counter
-        final mediaId = '${baseTimestamp + i}';
-        final m = AvatarMedia(
-          id: mediaId,
-          avatarId: _effectiveAvatarId,
-          type: AvatarMediaType.audio,
-          url: url,
-          createdAt: baseTimestamp + i,
-          tags: ['audio', file.name],
-          originalFileName: file.name,
-        );
-        await _mediaSvc.add(_effectiveAvatarId, m);
-
-        // Nach Upload: "Verarbeitung läuft..." anzeigen
-        _uploadProgressNotifier.value = 100;
-        _uploadStatusNotifier.value = 'Daten werden verarbeitet...';
-
-        // Warten bis Cloud Function thumbUrl gesetzt hat
-        for (int retry = 0; retry < 50; retry++) {
-          await Future.delayed(const Duration(milliseconds: 300));
-          final doc = await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(_effectiveAvatarId)
-              .collection('audios')
-              .doc(mediaId)
-              .get();
-          if (doc.exists && doc.data()?['thumbUrl'] != null) {
-            break;
-          }
-        }
-        uploaded++;
-      }
-
-      _isUploadingNotifier.value = false;
-      _uploadProgressNotifier.value = 0;
-      _uploadStatusNotifier.value = '';
-
-      await _loadTab(AvatarMediaType.audio, fresh: true);
-
-      if (mounted && uploaded > 0) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          buildSuccessSnackBar(
-            '$uploaded Audio-Dateien erfolgreich hochgeladen!',
-          ),
-        );
-      } else if (mounted && uploaded == 0) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          buildErrorSnackBar('Keine Audio-Dateien hochgeladen.'),
-        );
-      }
-    } catch (e) {
-      _isUploadingNotifier.value = false;
-      _uploadProgressNotifier.value = 0;
-      _uploadStatusNotifier.value = '';
-
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Audio-Upload: $e')));
-      }
-    }
-  }
   @override
   Widget build(BuildContext context) {
     super.build(context);
@@ -3089,7 +2416,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                       child: SizedBox(
                         height: 35,
                         child: TextButton(
-                          onPressed: _showUploadDialog,
+                          onPressed:
+                              _pickingUpload || _effectiveAvatarId.isEmpty
+                              ? null
+                              : _showUploadDialog,
                           style: ButtonStyle(
                             padding: const WidgetStatePropertyAll(
                               EdgeInsets.zero,
@@ -3169,530 +2499,491 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         ),
       ),
       body: Column(
-              children: [
-                // Info-Text/Suchfeld (centered) + Lupe (fixed right) ODER Delete-Buttons
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
-                  child: SizedBox(
-                    height: 40,
-                    child: _isDeleteMode && _selectedMediaIds.isNotEmpty
-                        ? LayoutBuilder(
-                            builder: (ctx, cons) {
-                              double measureTextWidth(
-                                String text,
-                                TextStyle style,
-                              ) {
-                                final tp = TextPainter(
-                                  text: TextSpan(text: text, style: style),
-                                  maxLines: 1,
-                                  textScaler: MediaQuery.of(ctx).textScaler,
-                                  textDirection: TextDirection.ltr,
-                                )..layout();
-                                return tp.width;
-                              }
+        children: [
+          // Info-Text/Suchfeld (centered) + Lupe (fixed right) ODER Delete-Buttons
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 20, 16, 16),
+            child: SizedBox(
+              height: 40,
+              child: _isDeleteMode && _selectedMediaIds.isNotEmpty
+                  ? LayoutBuilder(
+                      builder: (ctx, cons) {
+                        double measureTextWidth(String text, TextStyle style) {
+                          final tp = TextPainter(
+                            text: TextSpan(text: text, style: style),
+                            maxLines: 1,
+                            textScaler: MediaQuery.of(ctx).textScaler,
+                            textDirection: TextDirection.ltr,
+                          )..layout();
+                          return tp.width;
+                        }
 
-                              final TextStyle cancelStyle = TextStyle(
-                                color: Colors.grey.shade300,
-                                fontSize: 14,
-                              );
-                              const TextStyle deleteStyle = TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                              );
+                        final TextStyle cancelStyle = TextStyle(
+                          color: Colors.grey.shade300,
+                          fontSize: 14,
+                        );
+                        const TextStyle deleteStyle = TextStyle(
+                          color: Colors.white,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        );
 
-                              final double cancelWidth =
-                                  measureTextWidth('Abbrechen', cancelStyle) +
-                                  16; // padding h=8*2
-                              final double deleteWidth =
-                                  measureTextWidth(
-                                    'Endgültig löschen',
-                                    deleteStyle,
-                                  ) +
-                                  40; // padding h=20*2
-                              final bool compact =
-                                  (cancelWidth + deleteWidth) > cons.maxWidth;
+                        final double cancelWidth =
+                            measureTextWidth('Abbrechen', cancelStyle) +
+                            16; // padding h=8*2
+                        final double deleteWidth =
+                            measureTextWidth('Endgültig löschen', deleteStyle) +
+                            40; // padding h=20*2
+                        final bool compact =
+                            (cancelWidth + deleteWidth) > cons.maxWidth;
 
-                              final Widget cancelBtn = compact
-                                  ? IconButton(
-                                      tooltip: 'Abbrechen',
-                                      onPressed: () {
-                                        setState(() {
-                                          _isDeleteMode = false;
-                                          _selectedMediaIds.clear();
-                                        });
-                                      },
-                                      icon: Icon(
-                                        Icons.close,
-                                        color: Colors.grey.shade300,
-                                      ),
-                                    )
-                                  : MouseRegion(
-                                      cursor: SystemMouseCursors.click,
-                                      child: TextButton(
-                                        onPressed: () {
-                                          setState(() {
-                                            _isDeleteMode = false;
-                                            _selectedMediaIds.clear();
-                                          });
-                                        },
-                                        style: TextButton.styleFrom(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          'Abbrechen',
-                                          style: cancelStyle,
-                                        ),
-                                      ),
-                                    );
-
-                              final selectedMedia = _items
-                                  .where(
-                                    (m) => _selectedMediaIds.contains(m.id),
-                                  )
-                                  .toList();
-                              final hasImagesVideosOrDocs = selectedMedia.any(
-                                (m) =>
-                                    m.type == AvatarMediaType.image ||
-                                    m.type == AvatarMediaType.video ||
-                                    m.type == AvatarMediaType.document,
-                              );
-                              final hasAudio = selectedMedia.any(
-                                (m) => m.type == AvatarMediaType.audio,
-                              );
-
-                              // Verwende das richtige Delete-Popup basierend auf Medientypen
-                              final Widget deleteBtn = TextButton(
-                                onPressed: hasImagesVideosOrDocs && !hasAudio
-                                    ? _confirmDeleteSelectedComplete
-                                    : _confirmDeleteSelectedMinimal,
-                                style: TextButton.styleFrom(
-                                  backgroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 20,
-                                    vertical: 12,
-                                  ),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
+                        final Widget cancelBtn = compact
+                            ? IconButton(
+                                tooltip: 'Abbrechen',
+                                onPressed: () {
+                                  setState(() {
+                                    _isDeleteMode = false;
+                                    _selectedMediaIds.clear();
+                                  });
+                                },
+                                icon: Icon(
+                                  Icons.close,
+                                  color: Colors.grey.shade300,
                                 ),
-                                child: ShaderMask(
-                                  shaderCallback: (bounds) =>
-                                      const LinearGradient(
-                                        colors: [
-                                          Color(0xFFE91E63),
-                                          AppColors.lightBlue,
-                                          Color(0xFF00E5FF),
-                                        ],
-                                      ).createShader(bounds),
-                                  child: const Text(
-                                    'Endgültig löschen',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w600,
+                              )
+                            : MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: TextButton(
+                                  onPressed: () {
+                                    setState(() {
+                                      _isDeleteMode = false;
+                                      _selectedMediaIds.clear();
+                                    });
+                                  },
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
                                     ),
                                   ),
+                                  child: Text('Abbrechen', style: cancelStyle),
                                 ),
                               );
 
-                              return Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceBetween,
-                                children: [cancelBtn, deleteBtn],
-                              );
-                            },
-                          )
-                        : Stack(
-                            children: [
-                              // Zentrierter Inhalt (Infotext ODER Suchfeld)
-                              Center(
-                                child: !_showSearch
-                                    ? Text(
-                                        'Verlinkbare Medien für Deine Playlists',
-                                        style: TextStyle(
-                                          color: Colors.white.withValues(
-                                            alpha: 0.85,
+                        final Widget deleteBtn = TextButton(
+                          onPressed: _deleteDialogOpen
+                              ? null
+                              : _confirmDeleteSelected,
+                          style: TextButton.styleFrom(
+                            backgroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 20,
+                              vertical: 12,
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          child: ShaderMask(
+                            shaderCallback: (bounds) => const LinearGradient(
+                              colors: [
+                                Color(0xFFE91E63),
+                                AppColors.lightBlue,
+                                Color(0xFF00E5FF),
+                              ],
+                            ).createShader(bounds),
+                            child: const Text(
+                              'Endgültig löschen',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        );
+
+                        return Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [cancelBtn, deleteBtn],
+                        );
+                      },
+                    )
+                  : Stack(
+                      children: [
+                        // Zentrierter Inhalt (Infotext ODER Suchfeld)
+                        Center(
+                          child: !_showSearch
+                              ? Text(
+                                  'Verlinkbare Medien für Deine Playlists',
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.85),
+                                    fontSize: 12,
+                                  ),
+                                )
+                              : ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 400,
+                                  ),
+                                  child: TextField(
+                                    controller: _searchController,
+                                    autofocus: true,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                    ),
+                                    cursorColor: Colors.white,
+                                    decoration: InputDecoration(
+                                      hintText: 'Suche nach Medien',
+                                      hintStyle: TextStyle(
+                                        color: Colors.white.withValues(
+                                          alpha: 0.4,
+                                        ),
+                                        fontSize: 13,
+                                      ),
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 10,
                                           ),
-                                          fontSize: 12,
+                                      enabledBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(6),
+                                        borderSide: BorderSide(
+                                          color: Colors.white.withValues(
+                                            alpha: 0.6,
+                                          ),
+                                          width: 1,
+                                        ),
+                                      ),
+                                      focusedBorder: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(6),
+                                        borderSide: const BorderSide(
+                                          color: Colors.white,
+                                          width: 1,
+                                        ),
+                                      ),
+                                      hoverColor: Colors.transparent,
+                                      fillColor: Colors.transparent,
+                                      isDense: true,
+                                    ),
+                                    onChanged: (val) {
+                                      setState(() {
+                                        _searchTerm = val.toLowerCase();
+                                      });
+                                    },
+                                  ),
+                                ),
+                        ),
+                        // Lupe - IMMER rechts (fixed position)
+                        Positioned(
+                          right: 0,
+                          top: 0,
+                          bottom: 0,
+                          child: Center(
+                            child: InkWell(
+                              onTap: _items.isEmpty
+                                  ? null
+                                  : () {
+                                      setState(() {
+                                        _showSearch = !_showSearch;
+                                        if (!_showSearch) {
+                                          _searchController.clear();
+                                          _searchTerm = '';
+                                        }
+                                      });
+                                    },
+                              child: Padding(
+                                padding: const EdgeInsets.all(8),
+                                child: _showSearch
+                                    ? ShaderMask(
+                                        shaderCallback: (bounds) =>
+                                            const LinearGradient(
+                                              colors: [
+                                                AppColors.magenta,
+                                                AppColors.lightBlue,
+                                              ],
+                                            ).createShader(bounds),
+                                        child: const Icon(
+                                          Icons.search,
+                                          size: 18,
+                                          color: Colors.white,
                                         ),
                                       )
-                                    : ConstrainedBox(
-                                        constraints: const BoxConstraints(
-                                          maxWidth: 400,
-                                        ),
-                                        child: TextField(
-                                          controller: _searchController,
-                                          autofocus: true,
-                                          textAlign: TextAlign.center,
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 13,
-                                          ),
-                                          cursorColor: Colors.white,
-                                          decoration: InputDecoration(
-                                            hintText: 'Suche nach Medien',
-                                            hintStyle: TextStyle(
-                                              color: Colors.white.withValues(
-                                                alpha: 0.4,
-                                              ),
-                                              fontSize: 13,
-                                            ),
-                                            contentPadding:
-                                                const EdgeInsets.symmetric(
-                                                  horizontal: 12,
-                                                  vertical: 10,
-                                                ),
-                                            enabledBorder: OutlineInputBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(6),
-                                              borderSide: BorderSide(
-                                                color: Colors.white.withValues(
-                                                  alpha: 0.6,
-                                                ),
-                                                width: 1,
-                                              ),
-                                            ),
-                                            focusedBorder: OutlineInputBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(6),
-                                              borderSide: const BorderSide(
-                                                color: Colors.white,
-                                                width: 1,
-                                              ),
-                                            ),
-                                            hoverColor: Colors.transparent,
-                                            fillColor: Colors.transparent,
-                                            isDense: true,
-                                          ),
-                                          onChanged: (val) {
-                                            setState(() {
-                                              _searchTerm = val.toLowerCase();
-                                            });
-                                          },
-                                        ),
+                                    : Icon(
+                                        Icons.search,
+                                        size: 18,
+                                        color: _items.isEmpty
+                                            ? Colors.grey.shade700
+                                            : Colors.grey.shade500,
                                       ),
                               ),
-                              // Lupe - IMMER rechts (fixed position)
-                              Positioned(
-                                right: 0,
-                                top: 0,
-                                bottom: 0,
-                                child: Center(
-                                  child: InkWell(
-                                    onTap: _items.isEmpty
-                                        ? null
-                                        : () {
-                                            setState(() {
-                                              _showSearch = !_showSearch;
-                                              if (!_showSearch) {
-                                                _searchController.clear();
-                                                _searchTerm = '';
-                                              }
-                                            });
-                                          },
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(8),
-                                      child: _showSearch
-                                          ? ShaderMask(
-                                              shaderCallback: (bounds) =>
-                                                  const LinearGradient(
-                                                    colors: [
-                                                      AppColors.magenta,
-                                                      AppColors.lightBlue,
-                                                    ],
-                                                  ).createShader(bounds),
-                                              child: const Icon(
-                                                Icons.search,
-                                                size: 18,
-                                                color: Colors.white,
-                                              ),
-                                            )
-                                          : Icon(
-                                              Icons.search,
-                                              size: 18,
-                                              color: _items.isEmpty
-                                                  ? Colors.grey.shade700
-                                                  : Colors.grey.shade500,
-                                            ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                  ),
-                ),
-
-                // Upload-Fortschrittsanzeige (ValueListenableBuilder verhindert Flackern)
-                ValueListenableBuilder<bool>(
-                  valueListenable: _isUploadingNotifier,
-                  builder: (context, isUploading, child) {
-                    if (!isUploading) return const SizedBox.shrink();
-
-                    return Container(
-                      margin: const EdgeInsets.symmetric(horizontal: 16),
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: ValueListenableBuilder<String>(
-                        valueListenable: _uploadStatusNotifier,
-                        builder: (ctx, uploadStatus, _) {
-                          return ValueListenableBuilder<int>(
-                            valueListenable: _uploadProgressNotifier,
-                            builder: (ctx, uploadProgress, _) {
-                              return Column(
-                                children: [
-                                  // Animierter Text bei "Daten werden verarbeitet..."
-                                  uploadStatus.contains('verarbeitet')
-                                      ? TweenAnimationBuilder<double>(
-                                          key: ValueKey(_animationCycle),
-                                          tween: Tween(begin: 0.0, end: 1.0),
-                                          duration: const Duration(
-                                            milliseconds: 1500,
-                                          ),
-                                          builder: (context, value, child) {
-                                            // Alternierende Farben
-                                            final isReverse =
-                                                _animationCycle % 2 == 1;
-                                            final waveColors = isReverse
-                                                ? [
-                                                    AppColors.lightBlue,
-                                                    AppColors.magenta,
-                                                    AppColors.lightBlue,
-                                                  ]
-                                                : [
-                                                    AppColors.magenta,
-                                                    AppColors.lightBlue,
-                                                    AppColors.magenta,
-                                                  ];
-
-                                            return Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: uploadStatus
-                                                  .split('')
-                                                  .asMap()
-                                                  .entries
-                                                  .map((entry) {
-                                                    final index = entry.key;
-                                                    final char = entry.value;
-                                                    // Wellenförmige Bewegung pro Buchstabe
-                                                    final offset =
-                                                        (value +
-                                                            (index * 0.1)) %
-                                                        1.0;
-                                                    final dy =
-                                                        sin(offset * 2 * pi) *
-                                                        3;
-
-                                                    return Transform.translate(
-                                                      offset: Offset(0, dy),
-                                                      child: ShaderMask(
-                                                        shaderCallback: (bounds) {
-                                                          return LinearGradient(
-                                                            begin: Alignment
-                                                                .centerLeft,
-                                                            end: Alignment
-                                                                .centerRight,
-                                                            colors: waveColors,
-                                                            stops: [
-                                                              (value - 0.3)
-                                                                  .clamp(
-                                                                    0.0,
-                                                                    1.0,
-                                                                  ),
-                                                              value,
-                                                              (value + 0.3)
-                                                                  .clamp(
-                                                                    0.0,
-                                                                    1.0,
-                                                                  ),
-                                                            ],
-                                                          ).createShader(
-                                                            bounds,
-                                                          );
-                                                        },
-                                                        child: Text(
-                                                          char,
-                                                          style:
-                                                              const TextStyle(
-                                                                color: Colors
-                                                                    .white,
-                                                                fontWeight:
-                                                                    FontWeight
-                                                                        .w500,
-                                                              ),
-                                                        ),
-                                                      ),
-                                                    );
-                                                  })
-                                                  .toList(),
-                                            );
-                                          },
-                                          onEnd: () {
-                                            // Loop mit Farbwechsel
-                                            if (_isUploadingNotifier.value &&
-                                                uploadStatus.contains(
-                                                  'verarbeitet',
-                                                )) {
-                                              setState(() {
-                                                _animationCycle++;
-                                              });
-                                            }
-                                          },
-                                        )
-                                      : Text(
-                                          uploadStatus,
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                          ),
-                                        ),
-                                  const SizedBox(height: 8),
-                                  LinearProgressIndicator(
-                                    value: uploadProgress / 100,
-                                    backgroundColor: Colors.white.withValues(
-                                      alpha: 0.3,
-                                    ),
-                                    valueColor:
-                                        const AlwaysStoppedAnimation<Color>(
-                                          AppColors.lightBlue,
-                                        ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '$uploadProgress%',
-                                    style: const TextStyle(
-                                      color: Colors.white70,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ],
-                              );
-                            },
-                          );
-                        },
-                      ),
-                    );
-                  },
-                ),
-
-                // Spacing nach Upload (auch mit ValueListenableBuilder)
-                ValueListenableBuilder<bool>(
-                  valueListenable: _isUploadingNotifier,
-                  builder: (context, isUploading, child) {
-                    return isUploading
-                        ? const SizedBox(height: 16)
-                        : const SizedBox.shrink();
-                  },
-                ),
-
-                // Delete-Toolbar wurde nach oben verschoben (ersetzt Infotext/Suchfeld)
-                const SizedBox.shrink(),
-
-                // Responsive Grid wie in avatar_details_screen
-                Expanded(
-                  child: !_finishedTabs.contains(_selectedType) &&
-                          (_loading || _tabLoads.containsKey(_selectedType))
-                      ? (_galleryUid == null
-                          ? const SizedBox.shrink()
-                          : const Center(child: CircularProgressIndicator(color: AppColors.lightBlue)))
-                      : _pageItems.isEmpty
-                      ? Center(
-                          child: Text(
-                            'Keine Medien gefunden',
-                            style: TextStyle(color: Colors.grey.shade500),
-                          ),
-                        )
-                      : _mediaTab == 'audio'
-                      ? SingleChildScrollView(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          child: Center(
-                            child: Wrap(
-                              alignment: WrapAlignment.center,
-                              spacing: 12.0,
-                              runSpacing: 12.0,
-                              children: _pageItems.map((it) {
-                                return _buildResponsiveMediaCard(
-                                  it,
-                                  0, // Unused for audio
-                                  0, // Unused for audio
-                                );
-                              }).toList(),
                             ),
                           ),
-                        )
-                      : SingleChildScrollView(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          child: Center(
-                            child: LayoutBuilder(
-                              builder: (ctx, cons) {
-                                const double spacing = 16.0;
-                                const double minThumbWidth = 120.0;
-                                const double gridSpacing = 12.0;
-                                const double cardHeight = 150.0;
-
-                                // Rechts mindestens 2 Thumbs: 2 * min + Zwischenabstand
-                                final double minRightWidth =
-                                    (2 * minThumbWidth) + gridSpacing;
-                                double leftW =
-                                    cons.maxWidth - spacing - minRightWidth;
-                                // Begrenze links sinnvoll - 25% weniger als avatar_details_screen
-                                if (leftW > 180) {
-                                  leftW = 180; // 240 * 0.75 = 180
-                                }
-                                if (leftW < 120) {
-                                  leftW = 120; // 160 * 0.75 = 120
-                                }
-
-                                return Wrap(
-                                  alignment: WrapAlignment.center,
-                                  spacing: gridSpacing,
-                                  runSpacing: gridSpacing,
-                                  children: _pageItems.map((it) {
-                                    return _buildResponsiveMediaCard(
-                                      it,
-                                      leftW,
-                                      cardHeight,
-                                    );
-                                  }).toList(),
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                ),
-
-                // Pagination
-                if (_totalPages > 1)
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        IconButton(
-                          onPressed: _currentPage > 0
-                              ? () => setState(() => _currentPage--)
-                              : null,
-                          icon: const Icon(Icons.chevron_left),
-                        ),
-                        Text(
-                          '${_currentPage + 1} / $_totalPages',
-                          style: const TextStyle(color: Colors.white),
-                        ),
-                        IconButton(
-                          onPressed: _currentPage < _totalPages - 1
-                              ? () => setState(() => _currentPage++)
-                              : null,
-                          icon: const Icon(Icons.chevron_right),
                         ),
                       ],
                     ),
-                  ),
-              ],
             ),
+          ),
+
+          // Upload-Fortschrittsanzeige (ValueListenableBuilder verhindert Flackern)
+          ValueListenableBuilder<bool>(
+            valueListenable: _isUploadingNotifier,
+            builder: (context, isUploading, child) {
+              if (!isUploading) return const SizedBox.shrink();
+
+              return Container(
+                margin: const EdgeInsets.symmetric(horizontal: 16),
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: ValueListenableBuilder<String>(
+                  valueListenable: _uploadStatusNotifier,
+                  builder: (ctx, uploadStatus, _) {
+                    return ValueListenableBuilder<int>(
+                      valueListenable: _uploadProgressNotifier,
+                      builder: (ctx, uploadProgress, _) {
+                        return Column(
+                          children: [
+                            // Animierter Text bei "Daten werden verarbeitet..."
+                            uploadStatus.contains('verarbeitet')
+                                ? TweenAnimationBuilder<double>(
+                                    key: ValueKey(_animationCycle),
+                                    tween: Tween(begin: 0.0, end: 1.0),
+                                    duration: const Duration(
+                                      milliseconds: 1500,
+                                    ),
+                                    builder: (context, value, child) {
+                                      // Alternierende Farben
+                                      final isReverse =
+                                          _animationCycle % 2 == 1;
+                                      final waveColors = isReverse
+                                          ? [
+                                              AppColors.lightBlue,
+                                              AppColors.magenta,
+                                              AppColors.lightBlue,
+                                            ]
+                                          : [
+                                              AppColors.magenta,
+                                              AppColors.lightBlue,
+                                              AppColors.magenta,
+                                            ];
+
+                                      return Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: uploadStatus
+                                            .split('')
+                                            .asMap()
+                                            .entries
+                                            .map((entry) {
+                                              final index = entry.key;
+                                              final char = entry.value;
+                                              // Wellenförmige Bewegung pro Buchstabe
+                                              final offset =
+                                                  (value + (index * 0.1)) % 1.0;
+                                              final dy =
+                                                  sin(offset * 2 * pi) * 3;
+
+                                              return Transform.translate(
+                                                offset: Offset(0, dy),
+                                                child: ShaderMask(
+                                                  shaderCallback: (bounds) {
+                                                    return LinearGradient(
+                                                      begin:
+                                                          Alignment.centerLeft,
+                                                      end:
+                                                          Alignment.centerRight,
+                                                      colors: waveColors,
+                                                      stops: [
+                                                        (value - 0.3).clamp(
+                                                          0.0,
+                                                          1.0,
+                                                        ),
+                                                        value,
+                                                        (value + 0.3).clamp(
+                                                          0.0,
+                                                          1.0,
+                                                        ),
+                                                      ],
+                                                    ).createShader(bounds);
+                                                  },
+                                                  child: Text(
+                                                    char,
+                                                    style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontWeight:
+                                                          FontWeight.w500,
+                                                    ),
+                                                  ),
+                                                ),
+                                              );
+                                            })
+                                            .toList(),
+                                      );
+                                    },
+                                    onEnd: () {
+                                      // Loop mit Farbwechsel
+                                      if (_isUploadingNotifier.value &&
+                                          uploadStatus.contains(
+                                            'verarbeitet',
+                                          )) {
+                                        setState(() {
+                                          _animationCycle++;
+                                        });
+                                      }
+                                    },
+                                  )
+                                : Text(
+                                    uploadStatus,
+                                    style: const TextStyle(color: Colors.white),
+                                  ),
+                            const SizedBox(height: 8),
+                            LinearProgressIndicator(
+                              value: uploadProgress / 100,
+                              backgroundColor: Colors.white.withValues(
+                                alpha: 0.3,
+                              ),
+                              valueColor: const AlwaysStoppedAnimation<Color>(
+                                AppColors.lightBlue,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '$uploadProgress%',
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    );
+                  },
+                ),
+              );
+            },
+          ),
+
+          // Spacing nach Upload (auch mit ValueListenableBuilder)
+          ValueListenableBuilder<bool>(
+            valueListenable: _isUploadingNotifier,
+            builder: (context, isUploading, child) {
+              return isUploading
+                  ? const SizedBox(height: 16)
+                  : const SizedBox.shrink();
+            },
+          ),
+
+          // Delete-Toolbar wurde nach oben verschoben (ersetzt Infotext/Suchfeld)
+          const SizedBox.shrink(),
+
+          // Responsive Grid wie in avatar_details_screen
+          Expanded(
+            child:
+                !_finishedTabs.contains(_selectedType) &&
+                    (_loading || _tabLoads.containsKey(_selectedType))
+                ? (_galleryUid == null
+                      ? const SizedBox.shrink()
+                      : const Center(
+                          child: CircularProgressIndicator(
+                            color: AppColors.lightBlue,
+                          ),
+                        ))
+                : _pageItems.isEmpty
+                ? Center(
+                    child: Text(
+                      'Keine Medien gefunden',
+                      style: TextStyle(color: Colors.grey.shade500),
+                    ),
+                  )
+                : _mediaTab == 'audio'
+                ? SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Center(
+                      child: Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 12.0,
+                        runSpacing: 12.0,
+                        children: _pageItems.map((it) {
+                          return _buildResponsiveMediaCard(
+                            it,
+                            0, // Unused for audio
+                            0, // Unused for audio
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  )
+                : SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Center(
+                      child: LayoutBuilder(
+                        builder: (ctx, cons) {
+                          const double spacing = 16.0;
+                          const double minThumbWidth = 120.0;
+                          const double gridSpacing = 12.0;
+                          const double cardHeight = 150.0;
+
+                          // Rechts mindestens 2 Thumbs: 2 * min + Zwischenabstand
+                          final double minRightWidth =
+                              (2 * minThumbWidth) + gridSpacing;
+                          double leftW =
+                              cons.maxWidth - spacing - minRightWidth;
+                          // Begrenze links sinnvoll - 25% weniger als avatar_details_screen
+                          if (leftW > 180) {
+                            leftW = 180; // 240 * 0.75 = 180
+                          }
+                          if (leftW < 120) {
+                            leftW = 120; // 160 * 0.75 = 120
+                          }
+
+                          return Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: gridSpacing,
+                            runSpacing: gridSpacing,
+                            children: _pageItems.map((it) {
+                              return _buildResponsiveMediaCard(
+                                it,
+                                leftW,
+                                cardHeight,
+                              );
+                            }).toList(),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+          ),
+
+          // Pagination
+          if (_totalPages > 1)
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  IconButton(
+                    onPressed: _currentPage > 0
+                        ? () => setState(() => _currentPage--)
+                        : null,
+                    icon: const Icon(Icons.chevron_left),
+                  ),
+                  Text(
+                    '${_currentPage + 1} / $_totalPages',
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  IconButton(
+                    onPressed: _currentPage < _totalPages - 1
+                        ? () => setState(() => _currentPage++)
+                        : null,
+                    icon: const Icon(Icons.chevron_right),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
       bottomNavigationBar: AvatarBottomNavBar(
         avatarId: _effectiveAvatarId,
         currentScreen: 'media',
@@ -3769,361 +3060,276 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       ),
     );
   }
-  // NEU: Dokumente-Upload (atomic placeholder)
-  Future<void> _showDocumentSourceDialog() async {
-    // Minimal: FilePicker für gängige Dokumente (pdf, txt, docx, pptx)
-    try {
-      final res = await FilePicker.platform.pickFiles(
-        allowMultiple: true,
-        // Nur echte Dokument-Typen anbieten – Sicherheitscheck folgt zusätzlich per Magic Bytes
-        type: FileType.custom,
-        allowedExtensions: const ['pdf', 'docx', 'pptx', 'rtf', 'txt', 'md'],
-      );
-      if (res == null || res.files.isEmpty) return;
 
-      _isUploadingNotifier.value = true;
-      _uploadProgressNotifier.value = 0;
-      _uploadStatusNotifier.value = 'Dokumente werden hochgeladen...';
-
-      int idx = 0;
-      for (final picked in res.files) {
-        AvatarMedia? media;
-        if (kIsWeb) {
-          // Web: arbeite ausschließlich mit Bytes (kein dart:io File)
-          final bytes = picked.bytes;
-          if (bytes == null) {
-            debugPrint('⚠️ Dokument ${idx + 1}: Keine Bytes verfügbar');
-            idx++;
-            continue;
-          }
-          final name = picked.name.isNotEmpty
-              ? picked.name
-              : 'document_${DateTime.now().millisecondsSinceEpoch}.dat';
-          debugPrint(
-            '📄 (Web) Dokument ${idx + 1}/${res.files.length}: $name',
-          );
-          media = await _uploadDocumentBytes(
-            bytes,
-            fileName: name,
-            onProgress: (progress) {
-              final perFileWeight = 1.0 / res.files.length;
-              final totalProgress =
-                  (idx * perFileWeight) + (progress * perFileWeight);
-              _uploadProgressNotifier.value = (totalProgress * 100).toInt();
-              _uploadStatusNotifier.value =
-                  'Dokument ${idx + 1}/${res.files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
-            },
-          );
-        } else {
-          final path = picked.path;
-          if (path == null) {
-            debugPrint('⚠️ Dokument ${idx + 1}: Kein Pfad verfügbar');
-            idx++;
-            continue;
-          }
-          final file = File(path);
-          debugPrint(
-            '📄 Dokument ${idx + 1}/${res.files.length}: ${p.basename(path)}',
-          );
-
-          media = await _uploadDocumentFile(
-            file,
-            onProgress: (progress) {
-              // Berechne Gesamt-Progress: vorherige Dateien + aktueller Upload
-              final perFileWeight = 1.0 / res.files.length;
-              final totalProgress =
-                  (idx * perFileWeight) + (progress * perFileWeight);
-              _uploadProgressNotifier.value = (totalProgress * 100).toInt();
-              _uploadStatusNotifier.value =
-                  'Dokument ${idx + 1}/${res.files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
-            },
-          );
-        }
-        if (media != null) {
-          debugPrint(
-            '✅ Dokument ${idx + 1} in Firestore gespeichert: ${media.id}',
-          );
-          // Lokal hinzufügen (ohne Thumbnail)
-          _items.add(media);
-          setState(() {});
-
-          // SOFORT Crop-Dialog öffnen (User wählt 9:16 oder 16:9)
-          _isUploadingNotifier.value = false;
-          await _reopenCrop(media);
-          _isUploadingNotifier.value = true;
-        } else {
-          debugPrint('❌ Dokument ${idx + 1} konnte nicht hochgeladen werden');
-        }
-        idx++;
+  Future<void> _showDocumentSourceDialog(int generation) async {
+    final selection = await FilePicker.platform.pickFiles(
+      allowMultiple: true,
+      type: FileType.custom,
+      withData: kIsWeb,
+      allowedExtensions: GalleryMediaUpload.documentExtensions,
+    );
+    if (selection == null ||
+        selection.files.isEmpty ||
+        !_currentLoad(generation))
+      return;
+    final files = selection.files;
+    _isUploadingNotifier.value = true;
+    _uploadProgressNotifier.value = 0;
+    _uploadStatusNotifier.value = 'Dokumente werden hochgeladen...';
+    for (var i = 0; i < files.length && _currentLoad(generation); i++) {
+      final file = _pickedFile(files[i]);
+      if (file == null) {
+        _showUnavailableUpload();
+        continue;
       }
-
-      _isUploadingNotifier.value = false;
-      _uploadProgressNotifier.value = 100;
-      _uploadStatusNotifier.value = '';
-    } catch (e) {
-      debugPrint('Dokumentauswahl fehlgeschlagen: $e');
-    }
-  }
-
-  Future<AvatarMedia?> _uploadDocumentFile(
-    File file, {
-    Function(double)? onProgress,
-  }) async {
-    try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) {
-        debugPrint('❌ Kein User eingeloggt');
-        return null;
-      }
-
-      final base = p.basename(file.path);
-      final ext = p.extension(base).toLowerCase().replaceFirst('.', '');
-      debugPrint('📝 Prüfe Dokument: $base (.$ext)');
-
-      // Magic-Bytes Validierung – blocke getarnte Dateien
-      debugPrint('🔍 Magic-Bytes-Validierung für $base...');
-      final isValidByMagic = await _validateDocumentFile(file);
-      if (!isValidByMagic) {
-        debugPrint('❌ Magic-Bytes-Validierung fehlgeschlagen für $base');
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Dateiinhalt entspricht nicht dem Typ. Upload abgebrochen.',
-              ),
-            ),
-          );
-        }
-        return null;
-      }
-      debugPrint('✅ Magic-Bytes-Validierung erfolgreich für $base');
-      // Content-Type Mapping
-      String contentType;
-      switch (ext) {
-        case 'pdf':
-          contentType = 'application/pdf';
-          break;
-        case 'docx':
-          contentType =
-              'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-          break;
-        case 'pptx':
-          contentType =
-              'application/vnd.openxmlformats-officedocument.presentationml.presentation';
-          break;
-        case 'rtf':
-          contentType = 'text/rtf';
-          break;
-        case 'md':
-        case 'txt':
-          contentType = 'text/plain';
-          break;
-        default:
-          contentType = 'application/octet-stream';
-      }
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final storageRef = FirebaseStorage.instance.ref().child(
-        'avatars/$_effectiveAvatarId/documents/${ts}_$base',
-      );
-      debugPrint('📤 Lade $base nach Storage hoch...');
-
-      final uploadTask = storageRef.putFile(
+      final media = await _persistGalleryFile(
         file,
-        SettableMetadata(
-          contentType: contentType,
-          contentDisposition: 'attachment; filename="$base"',
-          customMetadata: {'type': 'document', 'ext': ext},
-        ),
+        AvatarMediaType.document,
+        generation,
+        fallbackName: 'document_${DateTime.now().millisecondsSinceEpoch}.dat',
+        originalName: files[i].name.isEmpty ? null : files[i].name,
+        onProgress: (progress) {
+          _uploadProgressNotifier.value = ((i + progress) / files.length * 100)
+              .toInt();
+          _uploadStatusNotifier.value =
+              'Dokument ${i + 1}/${files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
+        },
       );
-
-      // Upload-Fortschritt überwachen
-      uploadTask.snapshotEvents.listen((snapshot) {
-        final progress = snapshot.bytesTransferred / snapshot.totalBytes;
-        if (onProgress != null) {
-          onProgress(progress);
-        }
-      });
-
-      final task = await uploadTask;
-      final url = await task.ref.getDownloadURL();
-      debugPrint('✅ Storage-Upload erfolgreich: $url');
-
-      // Firestore OHNE Thumbnail erstellen (User croppt manuell!)
-      final doc = FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_effectiveAvatarId)
-          .collection('documents')
-          .doc();
-
-      debugPrint(
-        '💾 Speichere in Firestore: avatars/$_effectiveAvatarId/documents/${doc.id}',
-      );
-      await doc.set({
-        'id': doc.id,
-        'avatarId': _effectiveAvatarId,
-        'type': 'document',
-        'url': url,
-        'thumbUrl': null, // User croppt manuell!
-        'createdAt': ts,
-        'durationMs': null,
-        'aspectRatio': null, // Wird beim Crop gesetzt
-        'tags': null,
-        'originalFileName': base,
-      });
-      debugPrint('✅ Firestore-Eintrag erstellt (ohne Thumbnail): ${doc.id}');
-      return AvatarMedia(
-        id: doc.id,
-        avatarId: _effectiveAvatarId,
-        type: AvatarMediaType.document,
-        url: url,
-        thumbUrl: null,
-        createdAt: ts,
-        durationMs: null,
-        aspectRatio: null,
-        tags: null,
-        originalFileName: base,
-      );
-    } catch (e, stackTrace) {
-      debugPrint('❌ Dokument-Upload fehlgeschlagen: $e');
-      debugPrint('Stack: $stackTrace');
-      return null;
+      if (media == null || !_currentLoad(generation)) continue;
+      _rememberUpload(media);
+      _isUploadingNotifier.value = false;
+      await _reopenCrop(media);
+      if (_currentLoad(generation)) _isUploadingNotifier.value = true;
     }
   }
 
-  // Web: Dokument-Upload aus Bytes (kein dart:io File)
-  Future<AvatarMedia?> _uploadDocumentBytes(
-    Uint8List bytes, {
-    required String fileName,
-    Function(double)? onProgress,
+  Future<AvatarMedia?> _persistGalleryFile(
+    XFile source,
+    AvatarMediaType type,
+    int generation, {
+    required String fallbackName,
+    bool attachment = false,
+    String? originalName,
+    String? imageExtension,
+    double? imageAspect,
+    List<String>? imageTags,
+    void Function(double)? onProgress,
   }) async {
-    try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) {
-        debugPrint('❌ Kein User eingeloggt');
+    if (!_currentLoad(generation)) return null;
+    final avatarId = _effectiveAvatarId;
+    final uid = _galleryUid;
+    if (uid == null || avatarId.isEmpty) return null;
+    final name =
+        originalName ?? (source.name.isEmpty ? fallbackName : source.name);
+    final ext = GalleryMediaUpload.extension(name);
+    final collection = _mediaSvc.collection(avatarId, type);
+    final upload = GalleryMediaUpload(
+      avatarId: avatarId,
+      type: type,
+      originalName: name,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+      uniqueId: collection.doc().id,
+      folder: collection.id,
+      imageExtension: imageExtension,
+    );
+    final ref = FirebaseStorage.instance.ref(upload.storagePath);
+    final recovery = GalleryUploadRecovery(avatarId: avatarId, ownerUid: uid);
+    final draft = AvatarMedia(
+      id: upload.id,
+      avatarId: avatarId,
+      type: type,
+      url: '',
+      originalFileName: name,
+      createdAt: upload.createdAt,
+      coverImages: type == AvatarMediaType.audio ? const [] : null,
+      aspectRatio: type == AvatarMediaType.video
+          ? await _videoAspectRatio(source)
+          : imageAspect,
+      tags: switch (type) {
+        AvatarMediaType.video => const ['video'],
+        AvatarMediaType.audio => ['audio', name],
+        _ => imageTags,
+      },
+    );
+    final mime = switch (type) {
+      AvatarMediaType.document => GalleryMediaUpload.documentMime(ext),
+      AvatarMediaType.video => FirebaseStorageService.videoContentType(name),
+      AvatarMediaType.audio => FirebaseStorageService.audioContentType(name),
+      _ => GalleryMediaUpload.imageMime(upload.storagePath),
+    };
+    final metadata = SettableMetadata(
+      contentType: mime,
+      contentDisposition: type == AvatarMediaType.document || attachment
+          ? 'attachment; filename="${_sanitizeName(name)}"'
+          : null,
+      customMetadata: {
+        'type': type.name,
+        'mediaId': upload.id,
+        'ownerUid': uid,
+        'originalFileName': name,
+        if (type == AvatarMediaType.document) 'ext': ext,
+      },
+    );
+    String? sourceChecksum;
+    bool reserved = false;
+    bool transferStarted = false;
+    while (_currentLoad(generation)) {
+      try {
+        return await upload.save(
+          transfer: () async {
+            if (type == AvatarMediaType.document) {
+              final length = min(512, await source.length());
+              final header = BytesBuilder(copy: false);
+              await for (final bytes in source.openRead(0, length)) {
+                header.add(bytes);
+              }
+              if (!GalleryMediaUpload.acceptsDocument(
+                name,
+                header.takeBytes(),
+              )) {
+                throw const FormatException('document-header');
+              }
+            }
+            final bytes = kIsWeb ? await source.readAsBytes() : null;
+            if (!_currentLoad(generation)) {
+              throw StateError('Upload scope changed');
+            }
+            final size = bytes?.length ?? await source.length();
+            if (!reserved) {
+              sourceChecksum ??= base64Encode(
+                (bytes != null
+                        ? md5.convert(bytes)
+                        : await md5.bind(source.openRead()).first)
+                    .bytes,
+              );
+              await recovery.reserve(upload, draft, size, sourceChecksum!);
+              reserved = true;
+            }
+            if (!_currentLoad(generation)) {
+              throw StateError('Upload scope changed');
+            }
+            if (transferStarted) {
+              // A transport error can arrive after Storage persisted the original.
+              try {
+                final info = await ref.getMetadata();
+                if (!recovery.matchesObject(
+                  info,
+                  upload,
+                  size,
+                  sourceChecksum!,
+                )) {
+                  throw StateError('Upload source changed');
+                }
+                return;
+              } on FirebaseException catch (error) {
+                if (error.code != 'object-not-found') rethrow;
+              }
+            }
+            transferStarted = true;
+            final permit = await ref.reserveStorage(size, metadata);
+            final task = bytes == null
+                ? ref.putFile(File(source.path), permit)
+                : ref.putData(bytes, permit);
+            await FirebaseStorageService.finishUpload(
+              task,
+              onProgress == null
+                  ? null
+                  : (progress) {
+                      if (_currentLoad(generation)) onProgress(progress);
+                    },
+              expectedBytes: bytes?.length,
+            );
+          },
+          downloadUrl: ref.getDownloadURL,
+          describe: (url) async => AvatarMedia.fromMap({
+            ...draft.toMap(),
+            'url': url,
+          }, documentId: upload.id),
+          commit: (media) => recovery.publish(upload, media),
+        );
+      } on FormatException catch (error) {
+        if (!mounted || !_currentLoad(generation)) return null;
+        if (error.message != 'document-header') rethrow;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Dateiinhalt entspricht nicht dem Typ. Upload abgebrochen.',
+            ),
+          ),
+        );
         return null;
-      }
-
-      final base = _sanitizeName(fileName);
-      final ext = p.extension(base).toLowerCase().replaceFirst('.', '');
-      debugPrint('📝 (Web) Prüfe Dokument: $base (.$ext)');
-
-      // Magic-Bytes Validierung
-      debugPrint('🔍 (Web) Magic-Bytes-Validierung für $base...');
-      final isValidByMagic = await _validateDocumentBytes(bytes, base);
-      if (!isValidByMagic) {
-        debugPrint('❌ (Web) Magic-Bytes-Validierung fehlgeschlagen für $base');
-        if (mounted) {
+      } catch (error) {
+        if (!mounted || !_currentLoad(generation)) return null;
+        final loc = context.read<LocalizationService>();
+        if (error is FirebaseException && error.code == 'resource-exhausted') {
+          if (reserved) await recovery.cancel(upload);
+          if (!mounted || !_currentLoad(generation)) return null;
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Dateiinhalt entspricht nicht dem Typ. Upload abgebrochen.',
+            SnackBar(
+              content: Text(loc.t('storage.full')),
+              action: SnackBarAction(
+                label: loc.t('storage.plan'),
+                onPressed: () =>
+                    Navigator.of(context).pushNamed('/payment-overview'),
               ),
             ),
           );
+          return null;
         }
-        return null;
-      }
-      debugPrint('✅ (Web) Magic-Bytes-Validierung erfolgreich für $base');
-
-      String contentType;
-      switch (ext) {
-        case 'pdf':
-          contentType = 'application/pdf';
-          break;
-        case 'docx':
-          contentType =
-              'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-          break;
-        case 'pptx':
-          contentType =
-              'application/vnd.openxmlformats-officedocument.presentationml.presentation';
-          break;
-        case 'rtf':
-          contentType = 'text/rtf';
-          break;
-        case 'md':
-        case 'txt':
-        case 'csv':
-          contentType = 'text/plain';
-          break;
-        default:
-          contentType = 'application/octet-stream';
-      }
-
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final storageRef = FirebaseStorage.instance.ref().child(
-        'avatars/$_effectiveAvatarId/documents/${ts}_$base',
-      );
-      debugPrint('📤 (Web) Lade $base nach Storage hoch...');
-
-      final uploadTask = storageRef.putData(
-        bytes,
-        SettableMetadata(
-          contentType: contentType,
-          contentDisposition: 'attachment; filename="$base"',
-          customMetadata: {'type': 'document', 'ext': ext},
-        ),
-      );
-
-      uploadTask.snapshotEvents.listen((snapshot) {
-        if (snapshot.totalBytes > 0 && onProgress != null) {
-          final progress = snapshot.bytesTransferred / snapshot.totalBytes;
-          onProgress(progress);
+        final retry = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(loc.t('errorUploadFailed')),
+            content: Text(name),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(loc.t('buttons.cancel')),
+              ),
+              TextButton.icon(
+                onPressed: () => Navigator.pop(ctx, true),
+                icon: const Icon(Icons.refresh),
+                label: Text(loc.t('avatars.details.saveTooltip')),
+              ),
+            ],
+          ),
+        );
+        if (retry != true) {
+          if (retry == false && reserved && _currentLoad(generation)) {
+            await recovery.cancel(upload);
+          }
+          return null;
         }
-      });
-
-      final task = await uploadTask;
-      final url = await task.ref.getDownloadURL();
-      debugPrint('✅ (Web) Storage-Upload erfolgreich: $url');
-
-      final doc = FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_effectiveAvatarId)
-          .collection('documents')
-          .doc();
-
-      await doc.set({
-        'id': doc.id,
-        'avatarId': _effectiveAvatarId,
-        'type': 'document',
-        'url': url,
-        'thumbUrl': null,
-        'createdAt': ts,
-        'durationMs': null,
-        'aspectRatio': null,
-        'tags': null,
-        'originalFileName': base,
-      });
-
-      return AvatarMedia(
-        id: doc.id,
-        avatarId: _effectiveAvatarId,
-        type: AvatarMediaType.document,
-        url: url,
-        thumbUrl: null,
-        createdAt: ts,
-        durationMs: null,
-        aspectRatio: null,
-        tags: null,
-        originalFileName: base,
-      );
-    } catch (e) {
-      debugPrint('❌ (Web) Fehler beim Dokument-Upload: $e');
-      return null;
+      }
     }
+    return null;
   }
 
-  // Upload-Dialog öffnen (je nach aktuellem Tab)
-  void _showUploadDialog() {
-    if (_isUploadingNotifier.value) return;
-    if (_mediaTab == 'images') {
-      _showImageSourceDialog();
-    } else if (_mediaTab == 'videos') {
-      _showVideoSourceDialog();
-    } else if (_mediaTab == 'documents') {
-      _showDocumentSourceDialog();
-    } else {
-      _pickAudio();
+  Future<void> _showUploadDialog() async {
+    if (_pickingUpload ||
+        _isUploadingNotifier.value ||
+        _effectiveAvatarId.isEmpty)
+      return;
+    final generation = _loadGeneration;
+    setState(() => _pickingUpload = true);
+    try {
+      switch (_selectedType) {
+        case AvatarMediaType.image || AvatarMediaType.video:
+          await _showMediaSourceDialog(_selectedType, generation);
+        case AvatarMediaType.document:
+          await _showDocumentSourceDialog(generation);
+        case AvatarMediaType.audio:
+          await _pickAudioOrVideo(AvatarMediaType.audio, generation);
+      }
+    } catch (_) {
+      if (_currentLoad(generation)) _showUnavailableUpload();
+    } finally {
+      if (mounted) {
+        _isUploadingNotifier.value = false;
+        _uploadProgressNotifier.value = 0;
+        _uploadStatusNotifier.value = '';
+        setState(() => _pickingUpload = false);
+      }
     }
   }
 
@@ -4133,9 +3339,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     double cardWidth,
     double cardHeight,
   ) {
-    final usedInPlaylists = _mediaToPlaylists[it.id] ?? [];
+    final usedInPlaylists = _usesOf(
+      it,
+    ).map((link) => link.playlist).toSet().toList();
     final isInPlaylist = usedInPlaylists.isNotEmpty;
-    final selected = _selectedMediaIds.contains(it.id);
+    final selected = _selectedMediaIds.contains(it.identity);
 
     // Berechne echte Dimensionen basierend auf Crop-Aspekt-Verhältnis
     // cardWidth ist die responsive Basis-Breite (120-180px)
@@ -4187,7 +3395,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
     // Show the controls and the first decoded frame together, also on a disk-cache hit.
     return SizedBox(
-      key: ValueKey((it.avatarId, it.type, it.id, it.url, it.thumbUrl)),
+      key: ValueKey((it.identity, it.url, it.thumbUrl)),
       width: actualWidth,
       height: actualHeight,
       child: _buildStaticPreview(it, cardBuilder: card),
@@ -4206,13 +3414,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     return GestureDetector(
       onTap: () {
         if (_isDeleteMode) {
-          setState(() {
-            if (selected) {
-              _selectedMediaIds.remove(it.id);
-            } else {
-              _selectedMediaIds.add(it.id);
-            }
-          });
+          _toggleDeleteSelection(it);
         } else {
           _openViewer(it);
         }
@@ -4233,32 +3435,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               ),
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: it.type != AvatarMediaType.audio
-                    ? preview
-                    : Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          // Dark gradient background
-                          Container(
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: [Color(0xFF1A1A1A), Color(0xFF0A0A0A)],
-                              ),
-                            ),
-                          ),
-                          // Statische Waveform als Hintergrund
-                          Center(
-                            child: CustomPaint(
-                              size: Size(actualWidth * 0.8, actualHeight * 0.6),
-                              painter: _StaticWaveformPainter(),
-                            ),
-                          ),
-                          // Play/Pause/Reload Controls in der Mitte
-                          Center(child: _buildAudioControls(it)),
-                        ],
-                      ),
+                child: preview,
               ),
             ),
             // Dateiname unten als Overlay – nur für Dokumente
@@ -4268,8 +3445,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 right: 0,
                 bottom: 0,
                 child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                   decoration: BoxDecoration(
                     color: Colors.black.withValues(alpha: 0.6),
                     borderRadius: const BorderRadius.vertical(
@@ -4278,7 +3457,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   ),
                   child: Builder(
                     builder: (context) {
-                      String name = it.originalFileName ??
+                      String name =
+                          it.originalFileName ??
                           Uri.parse(it.url).pathSegments.last;
                       // Falls Präfix wie "123456789_name.ext" vorhanden ist, nur "name.ext" zeigen
                       final underscoreIndex = name.indexOf('_');
@@ -4300,65 +3480,26 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   ),
                 ),
               ),
-            // Preis-Badge oben rechts (Bild/Video/Dokument): Override ODER globaler Preis wenn aktiviert
-            if ((it.type == AvatarMediaType.image ||
-                    it.type == AvatarMediaType.video ||
-                    it.type == AvatarMediaType.document) &&
-                !_isDeleteMode &&
-                (it.price != null ||
-                    (((_globalPricing[(it.type == AvatarMediaType.image
-                                    ? 'image'
-                                    : (it.type == AvatarMediaType.video
-                                          ? 'video'
-                                          : 'document'))]
-                                as Map<String, dynamic>?)?['enabled']
-                            as bool?) ??
-                        false)))
+            if (!_isDeleteMode)
               Positioned(
                 right: 6,
                 top: 6,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () {
-                      // Popup öffnen
-                      _openMediaPricingDialog(it);
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [
-                            Color(0xFFE91E63), // Magenta
-                            AppColors.lightBlue, // Blue
-                            Color(0xFF00E5FF), // Cyan
-                          ],
-                        ),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.white, width: 1),
-                      ),
-                      child: Text(
-                        (() {
-                          final isFree = it.isFree ?? false;
-                          if (isFree) return 'Kostenlos';
-
-                          final price = _priceFor(it);
-                          final effectivePrice = price.amount;
-                          final symbol = _normalizeCurrencyToSymbol(price.currency);
-                          return '$symbol${effectivePrice.toStringAsFixed(2).replaceAll('.', ',')}';
-                        })(),
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          height: 1.0,
-                          letterSpacing: 0,
-                        ),
-                      ),
-                    ),
+                child: MediaPriceBadge(
+                  price: _priceFor(it),
+                  onPressed: () => _openMediaPricingDialog(it),
+                ),
+              ),
+            if (!_isDeleteMode)
+              Positioned(
+                bottom: 22,
+                right: 4,
+                child: Material(
+                  color: Colors.black54,
+                  shape: const CircleBorder(),
+                  child: PreparedAnswersEditor(
+                    avatarId: it.avatarId,
+                    scope: preparedMediaScope(it),
+                    compact: true,
                   ),
                 ),
               ),
@@ -4425,7 +3566,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                     // Immer _trimVideo aufrufen:
                     // - bei Originalvideos öffnet das den Trim-Dialog
                     // - bei bereits getrimmten Videos zeigt der Service nur den Hinweis-Snackbar
-                    onTap: () => _trimVideo(it),
+                    onTap: _pendingTrims.contains(it.identity)
+                        ? null
+                        : () => _trimVideo(it),
                     child: Container(
                       padding: const EdgeInsets.all(6),
                       decoration: BoxDecoration(
@@ -4433,11 +3576,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(color: const Color(0x66FFFFFF)),
                       ),
-                      child: (it.url.contains('_trim') ||
-                              it.url.contains('_trimmed'))
+                      child: ProfileMedia.isTrimmedVideo(it.url)
                           ? ShaderMask(
-                              shaderCallback: (bounds) =>
-                                  const LinearGradient(
+                              shaderCallback: (bounds) => const LinearGradient(
                                 colors: [
                                   AppColors.magenta,
                                   AppColors.lightBlue,
@@ -4459,15 +3600,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 ),
               ),
 
-            // Tag-Icon unten links (für Dokumente) ODER rechts oben (für Audio)
-            if ((it.type == AvatarMediaType.audio ||
-                    it.type == AvatarMediaType.document) &&
-                !_isDeleteMode)
+            if (it.type == AvatarMediaType.document && !_isDeleteMode)
               Positioned(
-                left: it.type == AvatarMediaType.audio ? null : 6,
-                right: it.type == AvatarMediaType.audio ? 6 : null,
-                top: it.type == AvatarMediaType.audio ? 6 : null,
-                bottom: it.type == AvatarMediaType.audio ? null : 6,
+                left: 6,
+                bottom: 6,
                 child: InkWell(
                   onTap: () => _showTagsDialog(it),
                   child: Container(
@@ -4522,17 +3658,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               right: 6,
               bottom: 6,
               child: InkWell(
-                onTap: () {
-                  setState(() {
-                    if (selected) {
-                      _selectedMediaIds.remove(it.id);
-                    } else {
-                      _selectedMediaIds.add(it.id);
-                    }
-                    // Delete-Mode aktiv nur solange mind. 1 Element selektiert ist
-                    _isDeleteMode = _selectedMediaIds.isNotEmpty;
-                  });
-                },
+                onTap: () => _toggleDeleteSelection(it),
                 child: Container(
                   padding: const EdgeInsets.all(6),
                   decoration: BoxDecoration(
@@ -4584,6 +3710,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   Widget _buildStaticPreview(
     AvatarMedia media, {
     Widget Function(Widget)? cardBuilder,
+    bool compact = false,
   }) {
     if (media.type == AvatarMediaType.document) {
       return _buildDocumentPreviewBackground(media);
@@ -4593,11 +3720,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       image: video
           ? GalleryVideoPoster(
               avatarId: _effectiveAvatarId,
-              mediaId: media.id,
+              mediaId: media.documentId,
               videoUrl: media.url,
               thumbnailUrl: media.thumbUrl,
             )
-          : _thumbnailProvider(media, compact: cardBuilder != null),
+          : _thumbnailProvider(media, compact: compact || cardBuilder != null),
       fit: BoxFit.cover,
       frameBuilder: cardBuilder == null
           ? null
@@ -4644,24 +3771,39 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   // Video Thumbnail Auswahl Dialog
   Future<void> _selectVideoThumbnail(AvatarMedia media) async {
     if (media.type != AvatarMediaType.video) return;
-
-    await showDialog(
+    final generation = _loadGeneration;
+    await showVideoThumbnailSelector(
       context: context,
-      barrierDismissible: false,
-      builder: (ctx) => _VideoThumbnailSelectorDialog(
-        videoUrl: media.url,
-        avatarId: _effectiveAvatarId,
-        mediaId: media.id,
-        onComplete: () async {
-          await _loadTab(media.type, fresh: true);
-        },
-      ),
+      videoUrl: media.url,
+      avatarId: _effectiveAvatarId,
+      mediaId: media.documentId,
+      onComplete: (thumbUrl) {
+        if (!_currentLoad(generation)) return;
+        final index = _items.indexWhere(media.isSameItem);
+        if (index < 0) return;
+        final current = _items[index];
+        if (current.url != media.url || current.thumbUrl != media.thumbUrl) {
+          return;
+        }
+        setState(
+          () => _items[index] = AvatarMedia.fromMap({
+            ...current.toMap(),
+            'thumbUrl': thumbUrl,
+          }, documentId: media.documentId),
+        );
+      },
     );
   }
+
+  Iterable<_PlaylistUse> _usesOf(AvatarMedia media) =>
+      _mediaToPlaylists[media.identity] ?? const <_PlaylistUse>[];
+
   Future<void> _showPlaylistsDialog(
     AvatarMedia media,
     List<Playlist> playlists,
   ) async {
+    final generation = _loadGeneration;
+    bool pending = false;
     await showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -4681,6 +3823,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                     color: Colors.redAccent,
                   ),
                   onPressed: () async {
+                    if (pending || !_currentLoad(generation)) return;
+                    pending = true;
                     final nav = Navigator.of(ctx);
                     final messenger = ScaffoldMessenger.of(context);
                     final confirmed = await showDialog<bool>(
@@ -4705,35 +3849,67 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         ],
                       ),
                     );
-                    if (confirmed != true) return;
                     try {
-                      final items = await _playlistSvc.listItems(
-                        _effectiveAvatarId,
-                        pl.id,
-                      );
-                      final itemToRemove = items.firstWhere(
-                        (item) => item.mediaId == media.id,
-                      );
-                      await _playlistSvc.deleteItem(
-                        _effectiveAvatarId,
-                        pl.id,
-                        itemToRemove.id,
-                      );
-                      await _loadPlaylistMemberships(
-                        _effectiveAvatarId,
-                        _loadGeneration,
-                        true,
-                      );
-                      if (!mounted) return;
+                      if (confirmed != true || !_currentLoad(generation))
+                        return;
+                      final links = _usesOf(
+                        media,
+                      ).where((link) => link.playlist.id == pl.id).toList();
+                      for (final link in links) {
+                        if (!_currentLoad(generation)) return;
+                        // Other tabs may still be unloaded. Disambiguate legacy
+                        // links against the actual media collections before removal.
+                        if (link.row['mediaDocumentId'] == null ||
+                            (link.row['type'] ?? link.row['mediaType']) ==
+                                null) {
+                          final candidates = await _mediaSvc.linkCandidates(
+                            media.avatarId,
+                            [link.row],
+                          );
+                          final target = PlaylistMediaLinks.resolve(
+                            candidates,
+                            link.row,
+                            link.row['id'] as String,
+                          );
+                          if (target?.isSameItem(media) != true) {
+                            throw StateError(
+                              'Playlist-Zuordnung ist nicht eindeutig.',
+                            );
+                          }
+                        }
+                        if (!_currentLoad(generation)) return;
+                        await _playlistSvc.changeAsset(
+                          media.avatarId,
+                          pl.id,
+                          link.row,
+                          remove: true,
+                          legacy: link.legacy,
+                        );
+                        if (!mounted || !_currentLoad(generation)) return;
+                        setState(
+                          () => _mediaToPlaylists[media.identity]?.remove(link),
+                        );
+                      }
+                      if (!mounted ||
+                          !_currentLoad(generation) ||
+                          !ctx.mounted) {
+                        return;
+                      }
                       nav.pop();
                       messenger.showSnackBar(
                         buildSuccessSnackBar('Aus Playlist entfernt'),
                       );
-                    } catch (e) {
-                      if (!mounted) return;
+                    } catch (_) {
+                      if (!mounted || !_currentLoad(generation)) return;
                       messenger.showSnackBar(
-                        SnackBar(content: Text('Fehler: $e')),
+                        buildErrorSnackBar(
+                          this.context.read<LocalizationService>().t(
+                            'avatars.details.deleteFailed',
+                          ),
+                        ),
                       );
+                    } finally {
+                      pending = false;
                     }
                   },
                 ),
@@ -4751,846 +3927,204 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
   }
 
-  // ignore: unused_element
+  void _toggleDeleteSelection(AvatarMedia media) {
+    if (_deleteDialogOpen) return;
+    setState(() {
+      if (!_selectedMediaIds.add(media.identity)) {
+        _selectedMediaIds.remove(media.identity);
+      }
+      _isDeleteMode = _selectedMediaIds.isNotEmpty;
+    });
+  }
+
   Future<void> _confirmDeleteSelected() async {
-    final count = _selectedMediaIds.length;
-    // Sammle Previews für Bestätigungsdialog
-    final selectedMedia = _items
-        .where((m) => _selectedMediaIds.contains(m.id))
+    final generation = _loadGeneration;
+    final selected = _items
+        .where((media) => _selectedMediaIds.contains(media.identity))
         .toList(growable: false);
-
-    // Vor dem Öffnen des Dialogs: laufende Audiowiedergabe kurz pausieren,
-    // um konkurrierende Kommandos (Pause/Stop/Dispose) zu vermeiden
-    bool pausedForDialog = false;
-    try {
-      if (_audioPlayer != null && _playingAudioUrl != null) {
-        await _audioPlayer!.pause();
-        pausedForDialog = true;
-      }
-    } catch (_) {}
-
-    if (!mounted) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          return AlertDialog(
-            title: const Text('Medien löschen?'),
-            actionsAlignment:
-                MainAxisAlignment.spaceBetween, // Buttons weit auseinander
-            content: SizedBox(
-              width:
-                  MediaQuery.of(context).size.width * 0.95, // responsive Breite
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(
-                  maxWidth: 760,
-                ), // Maximalbreite
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Möchtest du $count ${count == 1 ? 'Medium' : 'Medien'} wirklich löschen?',
-                    ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      height: 170, // Erhöht für Play Controls + Zeit + Name
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: selectedMedia.length,
-                        separatorBuilder: (context, index) =>
-                            const SizedBox(width: 8),
-                        itemBuilder: (_, i) {
-                          final m = selectedMedia[i];
-                          final double h = 120.0;
-                          final double ar =
-                              (m.aspectRatio ??
-                              (m.type == AvatarMediaType.document
-                                  ? (9 / 16)
-                                  : (16 / 9)));
-                          Widget thumb;
-                          if (m.type != AvatarMediaType.audio) {
-                            thumb = SizedBox(
-                              height: h,
-                              child: AspectRatio(
-                                aspectRatio: ar,
-                                child: _buildStaticPreview(m),
-                              ),
-                            );
-                          } else {
-                            // Audio: Nur statischer Preview + Dateiname (keine Player/Status-Bezüge)
-                            final audioFileName =
-                                m.originalFileName ??
-                                Uri.parse(
-                                  m.url,
-                                ).pathSegments.last.split('?').first;
-                            thumb = SizedBox(
-                              width: h * 2.0,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  SizedBox(
-                                    height: h * 0.7,
-                                    child: ClipRRect(
-                                      borderRadius: BorderRadius.circular(4),
-                                      child: (m.thumbUrl != null)
-                                          ? Image.network(
-                                              _effectiveMediaUrl(m),
-                                              fit: BoxFit.cover,
-                                              width: double.infinity,
-                                              errorBuilder:
-                                                  (context, error, s) =>
-                                                      Container(
-                                                        color: Colors.black26,
-                                                        child: const Icon(
-                                                          Icons.audiotrack,
-                                                          color: Colors.white54,
-                                                        ),
-                                                      ),
-                                            )
-                                          : Container(
-                                              color: Colors.black26,
-                                              child: const Icon(
-                                                Icons.audiotrack,
-                                                color: Colors.white54,
-                                              ),
-                                            ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    audioFileName,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            );
-                          }
-                          return ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: thumb,
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              LayoutBuilder(
-                builder: (ctx2, cons) {
-                  final bool stackVertical = cons.maxWidth < 380;
-
-                  final Widget cancel = TextButton(
-                    onPressed: () => Navigator.pop(ctx, false),
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 12,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      overlayColor: Colors.transparent,
-                    ),
-                    child: Text(
-                      'Abbrechen',
-                      style: TextStyle(
-                        color: Colors.grey.shade300,
-                        fontSize: 14,
-                      ),
-                    ),
-                  );
-
-                  final Widget delete = TextButton(
-                    onPressed: () => Navigator.pop(ctx, true),
-                    style: TextButton.styleFrom(
-                      backgroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 12,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    child: ShaderMask(
-                      shaderCallback: (bounds) => const LinearGradient(
-                        colors: [
-                          Color(0xFFE91E63),
-                          AppColors.lightBlue,
-                          Color(0xFF00E5FF),
-                        ],
-                      ).createShader(bounds),
-                      child: const Text(
-                        'Löschen',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  );
-
-                  if (stackVertical) {
-                    return SizedBox(
-                      width: double.infinity,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          SizedBox(height: 44, child: cancel),
-                          const SizedBox(height: 10),
-                          SizedBox(height: 44, child: delete),
-                        ],
-                      ),
-                    );
-                  }
-
-                  return Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [cancel, delete],
-                  );
-                },
-              ),
-            ],
-          );
-        },
-      ),
-    );
-
-    // Timer entfernt – keine Dialog-Rebuild-Ticks mehr
-
-    if (confirmed != true) {
-      // Falls wir nur pausiert hatten: Wiedergabe fortsetzen
-      if (pausedForDialog) {
-        try {
-          await _audioPlayer?.resume();
-        } catch (_) {}
-      }
-      // Bei Abbrechen: Delete-Mode beenden
-      setState(() {
-        _isDeleteMode = false;
-        _selectedMediaIds.clear();
-      });
+    if (_deleteDialogOpen || selected.isEmpty || !_currentLoad(generation)) {
       return;
     }
-
+    setState(() => _deleteDialogOpen = true);
+    final loc = context.read<LocalizationService>();
+    bool deleting = false;
     try {
-      bool playerTouched = false;
-      // Lösche alle selected Medien (robust, ohne auf _items.first zu fallen)
-      for (final mediaId in _selectedMediaIds.toList()) {
-        // Prüfe ob dieses Medium in der Liste existiert
-        final int mediaIndex = _items.indexWhere((m) => m.id == mediaId);
-        if (mediaIndex == -1) {
-          continue; // bereits entfernt/neu geladen
-        }
-        final media = _items[mediaIndex];
-        if (_playingAudioUrl == media.url || _currentAudioUrl == media.url) {
-          // Merke: Player muss nach dem Löschen einmalig sauber entsorgt werden
-          playerTouched = true;
-          setState(() {
-            _playingAudioUrl = null;
-            _currentAudioUrl = null;
-            _audioProgress.remove(media.url);
-            _audioCurrentTime.remove(media.url);
-            _audioTotalTime.remove(media.url);
-          });
-        }
-
-        try {
-          await _mediaSvc.delete(_effectiveAvatarId, mediaId, media.type);
-        } catch (_) {}
-        // Konsistenz: Entferne Referenzen in allen Playlists (Assets + Items)
-        try {
-          final pls = await FirebaseFirestore.instance
-              .collection('avatars')
-              .doc(_effectiveAvatarId)
-              .collection('playlists')
-              .get();
-          for (final p in pls.docs) {
-            final pid = p.id;
-            // 1) timelineAssets mit mediaId == mediaId löschen und zugehörige timelineItems entfernen
-            final assetsQs = await FirebaseFirestore.instance
-                .collection('avatars')
-                .doc(_effectiveAvatarId)
-                .collection('playlists')
-                .doc(pid)
-                .collection('timelineAssets')
-                .where('mediaId', isEqualTo: mediaId)
-                .get();
-            if (assetsQs.docs.isNotEmpty) {
-              final batch = FirebaseFirestore.instance.batch();
-              for (final a in assetsQs.docs) {
-                // zugehörige timelineItems mit assetId == a.id
-                final itemsQs = await FirebaseFirestore.instance
-                    .collection('avatars')
-                    .doc(_effectiveAvatarId)
-                    .collection('playlists')
-                    .doc(pid)
-                    .collection('timelineItems')
-                    .where('assetId', isEqualTo: a.id)
-                    .get();
-                for (final it in itemsQs.docs) {
-                  batch.delete(it.reference);
-                }
-                batch.delete(a.reference);
-              }
-              await batch.commit();
-            }
-            // 2) Direkte timelineItems mit mediaId == mediaId (falls vorhanden)
-            final directItems = await FirebaseFirestore.instance
-                .collection('avatars')
-                .doc(_effectiveAvatarId)
-                .collection('playlists')
-                .doc(pid)
-                .collection('timelineItems')
-                .where('mediaId', isEqualTo: mediaId)
-                .get();
-            if (directItems.docs.isNotEmpty) {
-              final batch = FirebaseFirestore.instance.batch();
-              for (final d in directItems.docs) {
-                batch.delete(d.reference);
-              }
-              await batch.commit();
-            }
-          }
-        } catch (e) {
-          debugPrint('⚠️ Playlist-Referenz-Löschung Fehler: $e');
-        }
-
-        // Lokalen Zustand sofort aktualisieren (kein Full-Reload)
-        _items.removeWhere((m) => m.id == mediaId);
-        _mediaToPlaylists.remove(mediaId);
-      }
-      setState(() {
-        _selectedMediaIds.clear();
-        _isDeleteMode = false;
-      });
-      // Falls das gelöschte Medium gerade spielte: Player sauber aufräumen (einmalig)
-      if (playerTouched) {
-        await _disposeAudioPlayers();
-      }
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '$count ${count == 1 ? 'Medium' : 'Medien'} erfolgreich gelöscht',
-            ),
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Löschen: $e')));
-      }
-    }
-  }
-
-  /// Minimaler Delete-Flow ohne Previews – Dialog bleibt offen, bis das Löschen fertig ist
-  Future<void> _confirmDeleteSelectedMinimal() async {
-    final count = _selectedMediaIds.length;
-    if (count == 0) return;
-
-    Future<void> performDelete() async {
-      try {
-        bool playerTouched = false;
-        for (final mediaId in _selectedMediaIds.toList()) {
-          final int mediaIndex = _items.indexWhere((m) => m.id == mediaId);
-          if (mediaIndex == -1) {
-            continue;
-          }
-          final media = _items[mediaIndex];
-          if (_playingAudioUrl == media.url || _currentAudioUrl == media.url) {
-            playerTouched = true;
-            setState(() {
-              _playingAudioUrl = null;
-              _currentAudioUrl = null;
-              _audioProgress.remove(media.url);
-              _audioCurrentTime.remove(media.url);
-              _audioTotalTime.remove(media.url);
-            });
-          }
-          try {
-            await _mediaSvc.delete(_effectiveAvatarId, mediaId, media.type);
-          } catch (_) {}
-          _items.removeWhere((m) => m.id == mediaId);
-          _mediaToPlaylists.remove(mediaId);
-        }
-        if (playerTouched) {
-          await _disposeAudioPlayers();
-        }
-        setState(() {
-          _selectedMediaIds.clear();
-          _isDeleteMode = false;
-        });
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                '$count ${count == 1 ? 'Medium' : 'Medien'} erfolgreich gelöscht',
-              ),
-            ),
-          );
-        }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text('Fehler beim Löschen: $e')));
-        }
-      }
-    }
-
-    bool isDeleting = false;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setStateDialog) => AlertDialog(
-            title: const Text('Medien löschen?'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Möchtest du $count ${count == 1 ? 'Medium' : 'Medien'} wirklich löschen?',
+      final confirmed = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => PopScope(
+            canPop: !deleting,
+            child: AlertDialog(
+              title: Text(
+                loc.t(
+                  'avatars.details.deleteSelectedTitle',
+                  params: {'total': selected.length.toString()},
                 ),
-                if (isDeleting) ...[
-                  const SizedBox(height: 16),
-                  const SizedBox(
-                    height: 20,
-                    width: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              content: SizedBox(
+                width: 360,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final media in selected)
+                            Tooltip(
+                              message: media.originalFileName ?? media.id,
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: SizedBox(
+                                  width: 54,
+                                  height: 96,
+                                  child: media.type == AvatarMediaType.audio
+                                      ? Column(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          children: [
+                                            const Icon(Icons.audiotrack),
+                                            Text(
+                                              media.originalFileName ??
+                                                  media.id,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              textAlign: TextAlign.center,
+                                            ),
+                                          ],
+                                        )
+                                      : _buildStaticPreview(
+                                          media,
+                                          compact: true,
+                                        ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      if (deleting)
+                        const Padding(
+                          padding: EdgeInsets.only(top: 16),
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                    ],
                   ),
-                ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: deleting ? null : () => Navigator.pop(ctx, false),
+                  style: TextButton.styleFrom(foregroundColor: Colors.white70),
+                  child: Text(loc.t('buttons.cancel')),
+                ),
+                ElevatedButton(
+                  onPressed: deleting
+                      ? null
+                      : () async {
+                          if (deleting) return;
+                          setDialogState(() => deleting = true);
+                          await _deleteConfirmedMedia(
+                            selected,
+                            generation,
+                            loc,
+                          );
+                          if (ctx.mounted) Navigator.pop(ctx, true);
+                        },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    shadowColor: Colors.transparent,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 12,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  child: ShaderMask(
+                    shaderCallback: (bounds) => const LinearGradient(
+                      colors: [AppColors.magenta, AppColors.lightBlue],
+                    ).createShader(bounds),
+                    child: Text(
+                      loc.t('avatars.details.delete'),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
               ],
             ),
-            actions: [
-              TextButton(
-                onPressed: isDeleting
-                    ? null
-                    : () {
-                        Navigator.pop(ctx);
-                        setState(() {
-                          _isDeleteMode = false;
-                          _selectedMediaIds.clear();
-                        });
-                      },
-                child: Text(
-                  'Abbrechen',
-                  style: TextStyle(color: Colors.grey.shade300),
-                ),
-              ),
-              TextButton(
-                onPressed: isDeleting
-                    ? null
-                    : () async {
-                        setStateDialog(() {
-                          isDeleting = true;
-                        });
-                        await performDelete();
-                        if (ctx.mounted) {
-                          Navigator.pop(ctx);
-                        }
-                      },
-                style: TextButton.styleFrom(
-                  backgroundColor: Colors.white,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
-                child: ShaderMask(
-                  shaderCallback: (bounds) => const LinearGradient(
-                    colors: [
-                      Color(0xFFE91E63),
-                      AppColors.lightBlue,
-                      Color(0xFF00E5FF),
-                    ],
-                  ).createShader(bounds),
-                  child: const Text(
-                    'Löschen',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-            ],
           ),
-        );
-      },
-    );
-  }
-  /// Neue gekapselte Delete-Funktion für Bilder/Videos/Dokumente
-  /// Dialog bleibt offen, bis das komplette Löschen (inkl. Storage/Cleanup) fertig ist.
-  Future<void> _confirmDeleteSelectedComplete() async {
-    // Selektierte Medien sammeln
-    final selectedMedia = _items
-        .where((m) => _selectedMediaIds.contains(m.id))
-        .toList();
-    final images = selectedMedia
-        .where((m) => m.type == AvatarMediaType.image)
-        .toList();
-    final videos = selectedMedia
-        .where((m) => m.type == AvatarMediaType.video)
-        .toList();
-    final documents = selectedMedia
-        .where((m) => m.type == AvatarMediaType.document)
-        .toList();
-    final count = selectedMedia.length;
-
-    if (count == 0) return;
-
-    final loc = context.read<LocalizationService>();
-
-    Future<void> performDelete() async {
-      try {
-        // Avatar-Daten laden
-        final avatarService = AvatarService();
-        final avatar = await avatarService.getAvatar(_effectiveAvatarId);
-        if (avatar == null) {
-          throw Exception('Avatar nicht gefunden');
-        }
-
-        List<String> imageUrls = List.from(avatar.imageUrls);
-        List<String> videoUrls = List.from(avatar.videoUrls);
-
-        // BILDER löschen
-        for (final media in images) {
-          try {
-            debugPrint('DEL img start: ${media.url}');
-            // ERST: thumbUrl aus Firestore holen und löschen
-            String? thumbUrl;
-            try {
-              debugPrint('DEL images query for avatar=$_effectiveAvatarId');
-              final qs = await FirebaseFirestore.instance
-                  .collection('avatars')
-                  .doc(_effectiveAvatarId)
-                  .collection('images')
-                  .where('url', isEqualTo: media.url)
-                  .get();
-              debugPrint('DEL images docs: ${qs.docs.length}');
-              for (final d in qs.docs) {
-                final data = d.data();
-                thumbUrl = (data['thumbUrl'] as String?);
-                if (thumbUrl != null && thumbUrl.isNotEmpty) {
-                  debugPrint('DEL: Lösche Thumbnail: $thumbUrl');
-                  try {
-                    await FirebaseStorageService.deleteFile(thumbUrl);
-                    debugPrint('DEL: Thumbnail gelöscht ✓');
-                  } catch (e) {
-                    debugPrint('DEL: Thumbnail-Fehler: $e');
-                  }
-                }
-                await d.reference.delete();
-              }
-            } catch (e) {
-              debugPrint('DEL: Firestore-Fehler: $e');
-            }
-            // Original löschen
-            await FirebaseStorageService.deleteFile(media.url);
-            debugPrint('DEL img storage OK');
-          } catch (e) {
-            debugPrint('DEL img error: $e');
-          }
-          imageUrls.remove(media.url);
-        }
-
-        // VIDEOS löschen
-        for (final media in videos) {
-          try {
-            debugPrint('🗑️ Lösche Video: ${media.url}');
-            await FirebaseStorageService.deleteFile(media.url);
-            final originalPath = FirebaseStorageService.pathFromUrl(media.url);
-            if (originalPath.isNotEmpty) {
-              final dir = p.dirname(originalPath); // avatars/<id>/videos
-              final base = p.basenameWithoutExtension(originalPath);
-              final prefix = '$dir/thumbs/${base}_';
-              debugPrint('🗑️ Video-Thumbs Prefix: $prefix');
-              try {
-                await FirebaseStorageService.deleteByPrefix(prefix);
-                debugPrint('🗑️ Video-Thumbs gelöscht: $prefix');
-              } catch (e) {
-                debugPrint('⚠️ Fehler beim Löschen der Video-Thumbs: $e');
-              }
-            }
-            try {
-              final qs = await FirebaseFirestore.instance
-                  .collection('avatars')
-                  .doc(_effectiveAvatarId)
-                  .collection('videos')
-                  .where('url', isEqualTo: media.url)
-                  .get();
-              for (final d in qs.docs) {
-                await d.reference.delete();
-                debugPrint('🗑️ Firestore Video-Doc gelöscht: ${d.id}');
-              }
-            } catch (e) {
-              debugPrint('⚠️ Fehler beim Löschen des Video-Docs: $e');
-            }
-          } catch (e) {
-            debugPrint('❌ Fehler beim Löschen des Videos: $e');
-          }
-          videoUrls.remove(media.url);
-        }
-
-        // DOKUMENTE löschen
-        for (final media in documents) {
-          try {
-            debugPrint('📄 Lösche Dokument: ${media.url}');
-            // Thumbnail löschen
-            if (media.thumbUrl != null && media.thumbUrl!.isNotEmpty) {
-              try {
-                await FirebaseStorageService.deleteFile(media.thumbUrl!);
-                debugPrint('📄 Dokument-Thumb gelöscht ✓');
-              } catch (e) {
-                debugPrint('⚠️ Fehler beim Löschen des Dokument-Thumbs: $e');
-              }
-            }
-            // Original löschen
-            await FirebaseStorageService.deleteFile(media.url);
-            debugPrint('📄 Dokument Storage gelöscht ✓');
-            // Firestore löschen
-            try {
-              final qs = await FirebaseFirestore.instance
-                  .collection('avatars')
-                  .doc(_effectiveAvatarId)
-                  .collection('documents')
-                  .where('url', isEqualTo: media.url)
-                  .get();
-              for (final d in qs.docs) {
-                await d.reference.delete();
-                debugPrint('📄 Firestore Dokument-Doc gelöscht: ${d.id}');
-              }
-            } catch (e) {
-              debugPrint('⚠️ Fehler beim Löschen des Dokument-Docs: $e');
-            }
-          } catch (e) {
-            debugPrint('❌ Fehler beim Löschen des Dokuments: $e');
-          }
-        }
-
-        // Hero-Video prüfen und aktualisieren
-        String? newHeroVideoUrl;
-        try {
-          final currentHero = avatar.training?['heroVideoUrl'] as String?;
-          debugPrint(
-            '🎬 Hero-Video-Check: currentHero=$currentHero, videoUrls=${videoUrls.length}',
-          );
-
-          // Prüfe ob Hero noch existiert
-          final heroExists =
-              currentHero != null && videoUrls.contains(currentHero);
-
-          if (!heroExists) {
-            if (videoUrls.isNotEmpty) {
-              // Hero fehlt, aber Videos da → erstes Video als neues Hero merken
-              newHeroVideoUrl = videoUrls.first;
-              debugPrint('🎬 Neues Hero-Video wird gesetzt: $newHeroVideoUrl');
-            } else {
-              // Keine Videos mehr → heroVideoUrl wird gelöscht (null)
-              newHeroVideoUrl = null;
-              debugPrint('🎬 HeroVideoUrl wird gelöscht (keine Videos mehr)');
-            }
-          } else {
-            // Hero existiert noch → behalten
-            newHeroVideoUrl = currentHero;
-          }
-        } catch (e) {
-          debugPrint('❌ Fehler bei Hero-Video-Check: $e');
-        }
-
-        // Avatar-Daten aktualisieren
-        final tr = Map<String, dynamic>.from(avatar.training ?? {});
-        if (newHeroVideoUrl != null) {
-          tr['heroVideoUrl'] = newHeroVideoUrl;
-          debugPrint(
-            '🎬 Training: heroVideoUrl wird gesetzt auf $newHeroVideoUrl',
-          );
-        } else {
-          // newHeroVideoUrl ist null → heroVideoUrl muss gelöscht werden
-          tr.remove('heroVideoUrl');
-          debugPrint('🎬 Training: heroVideoUrl wird entfernt');
-        }
-
-        // Profilbild prüfen (falls ein Bild gelöscht wurde, das als avatarImageUrl verwendet wird)
-        String? newAvatarImageUrl = avatar.avatarImageUrl;
-        if (newAvatarImageUrl != null &&
-            !imageUrls.contains(newAvatarImageUrl)) {
-          newAvatarImageUrl = imageUrls.isNotEmpty ? imageUrls.first : null;
-          debugPrint('🖼️ AvatarImageUrl wird aktualisiert: $newAvatarImageUrl');
-        }
-
-        final updated = avatar.copyWith(
-          imageUrls: imageUrls,
-          videoUrls: videoUrls,
-          avatarImageUrl: newAvatarImageUrl,
-          clearAvatarImageUrl: newAvatarImageUrl == null && imageUrls.isEmpty,
-          training: tr,
-          updatedAt: DateTime.now(),
-        );
-        final success = await avatarService.updateAvatar(updated);
-        if (success) {
-          debugPrint(
-            '✅ Avatar nach Delete aktualisiert: ${videoUrls.length} Videos, heroVideoUrl=$newHeroVideoUrl',
-          );
-        }
-
-        // Audio-Player aufräumen falls nötig
-        bool playerTouched = false;
-        for (final media in selectedMedia) {
-          if (_playingAudioUrl == media.url ||
-              _currentAudioUrl == media.url) {
-            playerTouched = true;
-            setState(() {
-              _playingAudioUrl = null;
-              _currentAudioUrl = null;
-              _audioProgress.remove(media.url);
-              _audioCurrentTime.remove(media.url);
-              _audioTotalTime.remove(media.url);
-            });
-          }
-        }
-        if (playerTouched) {
-          await _disposeAudioPlayers();
-        }
-
-        // Lokale Listen aktualisieren
-        _items.removeWhere((m) => _selectedMediaIds.contains(m.id));
-        for (final mediaId in _selectedMediaIds) {
-          _mediaToPlaylists.remove(mediaId);
-        }
-
+        ),
+      );
+      if (confirmed != true && _currentLoad(generation)) {
         setState(() {
           _selectedMediaIds.clear();
           _isDeleteMode = false;
         });
+      }
+    } finally {
+      if (mounted) setState(() => _deleteDialogOpen = false);
+    }
+  }
 
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                '$count ${count == 1 ? 'Medium' : 'Medien'} erfolgreich gelöscht',
-              ),
-            ),
-          );
-        }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text('Fehler beim Löschen: $e')));
-        }
+  Future<void> _deleteConfirmedMedia(
+    List<AvatarMedia> selected,
+    int generation,
+    LocalizationService loc,
+  ) async {
+    final deleted = <AvatarMedia>[];
+    final failed = <String>[];
+    for (final media in selected) {
+      if (!_currentLoad(generation) || media.avatarId != _effectiveAvatarId) {
+        return;
+      }
+      try {
+        await _mediaSvc.delete(media);
+        deleted.add(media);
+      } catch (_) {
+        failed.add(media.originalFileName ?? media.id);
       }
     }
-
-    bool isDeleting = false;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setStateDialog) => AlertDialog(
-            title: Text('$count ${count == 1 ? 'Medium' : 'Medien'} löschen?'),
-            content: SizedBox(
-              width: 360,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final item in [...images, ...videos, ...documents])
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: SizedBox(
-                              width: 54,
-                              height: 96,
-                              child: _buildStaticPreview(item),
-                            ),
-                          ),
-                      ],
-                    ),
-                    if (isDeleting) ...[
-                      const SizedBox(height: 16),
-                      const SizedBox(
-                        height: 20,
-                        width: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: isDeleting
-                    ? null
-                    : () {
-                        Navigator.pop(ctx);
-                        setState(() {
-                          _isDeleteMode = false;
-                          _selectedMediaIds.clear();
-                        });
-                      },
-                style:
-                    TextButton.styleFrom(foregroundColor: Colors.white70),
-                child: Text(loc.t('buttons.cancel')),
-              ),
-              ElevatedButton(
-                onPressed: isDeleting
-                    ? null
-                    : () async {
-                        setStateDialog(() {
-                          isDeleting = true;
-                        });
-                        await performDelete();
-                        if (ctx.mounted) {
-                          Navigator.pop(ctx);
-                        }
-                      },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.white,
-                  foregroundColor: Colors.white,
-                  shadowColor: Colors.transparent,
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 24, vertical: 12),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                ),
-                child: ShaderMask(
-                  shaderCallback: (bounds) => const LinearGradient(
-                    colors: [AppColors.magenta, AppColors.lightBlue],
-                  ).createShader(bounds),
-                  child: const Text(
-                    'Löschen',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
+    if (!_currentLoad(generation)) return;
+    final deletedKeys = deleted.map((m) => m.identity).toSet();
+    final playingDeleted = deleted.any(
+      (m) =>
+          m.type == AvatarMediaType.audio &&
+          (m.url == _playingAudioUrl || m.url == _currentAudioUrl),
     );
+    setState(() {
+      _selectedMediaIds.removeAll(deletedKeys);
+      _items.removeWhere((m) => deletedKeys.contains(m.identity));
+      _mediaToPlaylists.removeWhere((key, _) => deletedKeys.contains(key));
+      _isDeleteMode = _selectedMediaIds.isNotEmpty;
+      for (final media in deleted.where(
+        (m) => m.type == AvatarMediaType.audio,
+      )) {
+        _audioProgress.remove(media.url);
+        _audioCurrentTime.remove(media.url);
+        _audioTotalTime.remove(media.url);
+        _audioPriceDrafts.removeWhere((key, _) => key.$1 == media.documentId);
+      }
+      if (playingDeleted) {
+        _playingAudioUrl = _currentAudioUrl = null;
+      }
+      _priceRevision.value++;
+    });
+    if (playingDeleted) await _disposeAudioPlayers();
+    if (!mounted || !_currentLoad(generation)) return;
+    final feedback = failed.isEmpty
+        ? buildSuccessSnackBar(
+            deleted.map((m) => m.originalFileName ?? m.id).join(', '),
+          )
+        : buildErrorSnackBar(
+            "${loc.t('avatars.details.deleteFailed')}: ${failed.join(', ')}",
+          );
+    ScaffoldMessenger.of(context).showSnackBar(feedback);
   }
 
   Future<File?> _downloadToTemp(String url, {String? suffix}) async {
@@ -5685,54 +4219,67 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   // Cache für Thumbnail-Controller
   final _thumbControllers = <String, Future<VideoPlayerController?>>{};
   // Caches für Dokument-Previews, um erneute Netzwerk-Loads zu vermeiden
-  final Map<String, Future<Uint8List?>> _docPreviewImageFuture = {};
+  final _docPreviewImageFuture =
+      <(String, DocumentPreviewFormat), Future<Uint8List?>>{};
   final Map<String, Future<String?>> _docPreviewTextFuture = {};
-  // Ermitteltes Seitenverhältnis der Dokument-Preview-Bilder (aus Bytes)
-  // ignore: unused_field
-  final Map<String, double> _docAspectRatios = {};
 
   Future<Uint8List?> _documentImagePreview(
     AvatarMedia media,
-    String format,
-    Future<Uint8List?> Function(String) read,
+    DocumentPreviewFormat format,
   ) {
     final visit = AvatarSectionSession.lookup(media.avatarId);
     Future<Uint8List?> fetch() =>
         visit?.preview<Uint8List>([
           media.type.name,
           media.id,
-          format,
+          format.name,
           media.url,
-        ], () => read(media.url)) ??
-        read(media.url);
-    return _docPreviewImageFuture[media.url] ??=
-        visit?.value(('preview', format, media.url), fetch) ?? fetch();
+        ], () => format.read(media.url)) ??
+        format.read(media.url);
+    return _docPreviewImageFuture[(media.url, format)] ??=
+        visit?.value(('preview', format.name, media.url), fetch) ?? fetch();
   }
 
-  /// Dokument-Preview: PDF erste Seite als Bild; TXT/MD/RTF Snippet; PPTX/DOCX erste eingebettete Grafik
-  Widget _buildDocumentPreview(AvatarMedia it) {
-    final lower = (it.originalFileName ?? it.url).toLowerCase();
-    if (lower.endsWith('.pdf')) {
-      final f = _documentImagePreview(it, 'pdf', _fetchPdfPreviewBytes);
+  Widget _buildDocumentPreview(AvatarMedia it, {bool background = false}) {
+    final lower = it.fileName.toLowerCase();
+    final format = DocumentPreviewFormat.forFile(lower);
+    if (format != null) {
       return FutureBuilder<Uint8List?>(
-        future: f,
-        builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
+        future: _documentImagePreview(it, format),
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
             return const Center(
               child: CircularProgressIndicator(strokeWidth: 2),
             );
           }
-          final data = snap.data;
+          final data = snapshot.data;
           if (data == null || data.isEmpty) {
-            return const Center(
+            final icon = switch (format) {
+              DocumentPreviewFormat.pdf => Icons.picture_as_pdf,
+              DocumentPreviewFormat.pptx => Icons.slideshow,
+              DocumentPreviewFormat.docx => Icons.description,
+            };
+            return Center(
               child: Icon(
-                Icons.picture_as_pdf,
-                color: Colors.white54,
+                icon,
+                color: format == DocumentPreviewFormat.pdf
+                    ? Colors.white54
+                    : Colors.white70,
                 size: 40,
               ),
             );
           }
-          return Image.memory(data, fit: BoxFit.cover);
+          if (!background) return Image.memory(data, fit: BoxFit.cover);
+          return DecoratedBox(
+            decoration: BoxDecoration(
+              color: Colors.blueAccent.withValues(alpha: 0.15),
+              image: DecorationImage(
+                image: MemoryImage(data),
+                fit: BoxFit.cover,
+              ),
+            ),
+            child: const SizedBox.expand(),
+          );
         },
       );
     }
@@ -5782,49 +4329,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         },
       );
     }
-    // PPTX: erste eingebettete Grafik als Vorschau
-    if (lower.endsWith('.pptx')) {
-      final f = _documentImagePreview(it, 'pptx', _fetchPptxPreviewBytes);
-      return FutureBuilder<Uint8List?>(
-        future: f,
-        builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
-            return const Center(
-              child: CircularProgressIndicator(strokeWidth: 2),
-            );
-          }
-          final img = snap.data;
-          if (img == null) {
-            return const Center(
-              child: Icon(Icons.slideshow, color: Colors.white70, size: 40),
-            );
-          }
-          return Image.memory(img, fit: BoxFit.cover);
-        },
-      );
-    }
-    // DOCX: erste eingebettete Grafik
-    if (lower.endsWith('.docx')) {
-      final f = _documentImagePreview(it, 'docx', _fetchDocxPreviewBytes);
-      return FutureBuilder<Uint8List?>(
-        future: f,
-        builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
-            return const Center(
-              child: CircularProgressIndicator(strokeWidth: 2),
-            );
-          }
-          final img = snap.data;
-          if (img == null) {
-            return const Center(
-              child: Icon(Icons.description, color: Colors.white70, size: 40),
-            );
-          }
-          return Image.memory(img, fit: BoxFit.cover);
-        },
-      );
-    }
-    // RTF/DOCX/PPTX – Platzhalter-Icon
     return Container(
       color: Colors.black26,
       alignment: Alignment.center,
@@ -5842,45 +4346,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         errorBuilder: (context, error, stack) => _buildDocumentPreview(it),
       );
     }
-    final lower = (it.originalFileName ?? it.url).toLowerCase();
-    Future<Uint8List?>? f;
-    if (lower.endsWith('.pdf')) {
-      f = _documentImagePreview(it, 'pdf', _fetchPdfPreviewBytes);
-    } else if (lower.endsWith('.pptx')) {
-      f = _documentImagePreview(it, 'pptx', _fetchPptxPreviewBytes);
-    } else if (lower.endsWith('.docx')) {
-      f = _documentImagePreview(it, 'docx', _fetchDocxPreviewBytes);
-    }
-
-    if (f == null) {
-      // Für Text-Formate etc. auf Standard-Preview zurückfallen
-      return _buildDocumentPreview(it);
-    }
-
-    return FutureBuilder<Uint8List?>(
-      future: f,
-      builder: (context, snap) {
-        if (snap.connectionState != ConnectionState.done) {
-          return const Center(child: CircularProgressIndicator(strokeWidth: 2));
-        }
-        final data = snap.data;
-        if (data == null || data.isEmpty) {
-          return _buildDocumentPreview(it);
-        }
-        // Hintergrundbild mit cover+center, Container sichtbar (blau) machen
-        return Container(
-          decoration: BoxDecoration(
-            color: Colors.blueAccent.withValues(alpha: 0.15),
-            image: DecorationImage(
-              image: MemoryImage(data),
-              fit: BoxFit.cover,
-              alignment: Alignment.center,
-            ),
-          ),
-          child: const SizedBox.expand(),
-        );
-      },
-    );
+    return _buildDocumentPreview(it, background: true);
   }
 
   Future<VideoPlayerController?> _videoControllerForThumb(String url) =>
@@ -5914,23 +4380,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       // Quelle beschaffen: Für Dokumente das generierte Preview-Bild verwenden
       Uint8List? bytes;
       if (media.type == AvatarMediaType.document) {
-        final lower = (media.originalFileName ?? media.url).toLowerCase();
-        if (lower.endsWith('.pdf')) {
-          bytes = await _fetchPdfPreviewBytes(media.url);
-        } else if (lower.endsWith('.pptx')) {
-          bytes = await _fetchPptxPreviewBytes(media.url);
-        } else if (lower.endsWith('.docx')) {
-          bytes = await _fetchDocxPreviewBytes(media.url);
-        } else {
-          // Für reine Textformate (txt/md/rtf) kein Bild-Preview → Zuschneiden nicht möglich
-          bytes = null;
-        }
+        final format = DocumentPreviewFormat.forFile(media.fileName);
+        if (format != null) bytes = await _documentImagePreview(media, format);
       } else {
         // Bilder/Videos: Quelle je nach Plattform holen
         if (kIsWeb) {
           // 🔹 Web: direkt Bytes über HTTP laden (kein dart:io / temp File)
           try {
-            final sourceUrl = media.type == AvatarMediaType.video ? _effectiveMediaUrl(media) : media.url;
+            final sourceUrl = media.type == AvatarMediaType.video
+                ? _effectiveMediaUrl(media)
+                : media.url;
             final resp = await http.get(Uri.parse(sourceUrl));
             if (resp.statusCode == 200) {
               bytes = resp.bodyBytes;
@@ -5941,7 +4400,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           }
         } else {
           // Mobile/Desktop: bestehender Pfad über temporäre Datei
-          final sourceUrl = media.type == AvatarMediaType.video ? _effectiveMediaUrl(media) : media.url;
+          final sourceUrl = media.type == AvatarMediaType.video
+              ? _effectiveMediaUrl(media)
+              : media.url;
           final source = await _downloadToTemp(sourceUrl, suffix: '.png');
           bytes = await source?.readAsBytes();
         }
@@ -5951,22 +4412,17 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         // Fallback: Für reine Text-Dokumente (txt/md/rtf/csv) kein visuelles Cropping,
         // aber Aspect-Ratio einmalig auf 9:16 setzen, damit sie wie Portrait behandelt werden.
         if (media.type == AvatarMediaType.document) {
-          final lower = (media.originalFileName ?? media.url).toLowerCase();
+          final lower = media.fileName.toLowerCase();
           if (lower.endsWith('.txt') ||
               lower.endsWith('.md') ||
               lower.endsWith('.rtf') ||
               lower.endsWith('.csv')) {
             try {
-              await FirebaseFirestore.instance
-                  .collection('avatars')
-                  .doc(_effectiveAvatarId)
-                  .collection('documents')
-                  .doc(media.id)
-                  .set(
-                {
-                  'aspectRatio': 9 / 16,
-                },
-                SetOptions(merge: true),
+              await _mediaSvc.update(
+                avatarId,
+                media.documentId,
+                media.type,
+                aspectRatio: 9 / 16,
               );
             } catch (_) {}
             return;
@@ -6214,52 +4670,139 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         AvatarMediaType.audio => throw StateError('Unsupported crop'),
       };
       final collection = avatarRef.collection(folder);
-      final doc = collection.doc(media.id);
+      final doc = collection.doc(media.documentId);
       final version = collection.doc().id;
       final decoded = img.decodeImage(crop);
       if (decoded == null) throw const FormatException('Invalid crop');
       final image = Uint8List.fromList(img.encodeJpg(decoded, quality: 95));
-      final thumbnail = Uint8List.fromList(img.encodeJpg(
-        img.copyResize(decoded, width: decoded.width > 360 ? 360 : decoded.width), quality: 75));
+      final thumbnail = Uint8List.fromList(
+        img.encodeJpg(
+          img.copyResize(
+            decoded,
+            width: decoded.width > 360 ? 360 : decoded.width,
+          ),
+          quality: 75,
+        ),
+      );
       if (!_currentLoad(generation)) return;
-      final storageFolder = FirebaseStorage.instance.ref('avatars/$avatarId/$folder');
-      final thumb = storageFolder.child('thumbs/${media.id}_$version.jpg');
-      await thumb.putData(media.type == AvatarMediaType.document ? image : thumbnail, SettableMetadata(contentType: 'image/jpeg'));
-      final thumbnailUrl = await thumb.getDownloadURL();
-      String? replacement;
-      List<String> newTags = [];
-      if (media.type == AvatarMediaType.image) {
-        final original = storageFolder.child('recrop_$version.jpg');
-        await original.putData(image, SettableMetadata(contentType: 'image/jpeg'));
-        replacement = await original.getDownloadURL();
-        if (!kIsWeb) newTags = await _visionSvc.analyzeImageBytes(image);
-      }
-      await db.runTransaction((tx) async {
-        final latest = await tx.get(doc);
-        final row = latest.data();
-        if (row == null || row['url'] != media.url || row['thumbUrl'] != media.thumbUrl) {
+      final storageFolder = FirebaseStorage.instance.ref(
+        'avatars/$avatarId/$folder',
+      );
+      final thumb = storageFolder.child(
+        'thumbs/${media.documentId}_$version.jpg',
+      );
+      final original = media.type == AvatarMediaType.image
+          ? storageFolder.child('recrop_$version.jpg')
+          : null;
+      final job = await MediaRevision.start(
+        avatarId: avatarId,
+        id: version,
+        collection: folder,
+        documentId: media.documentId,
+        paths: [thumb.fullPath, if (original != null) original.fullPath],
+      );
+      try {
+        final metadata = SettableMetadata(
+          contentType: 'image/jpeg',
+          customMetadata: {
+            'mediaRevision': version,
+            'mediaDocumentId': media.documentId,
+            'mediaId': media.id,
+            'type': media.type.name,
+          },
+        );
+        await thumb.putOwnerData(
+          media.type == AvatarMediaType.document ? image : thumbnail,
+          metadata,
+        );
+        final thumbnailUrl = await thumb.getDownloadURL();
+        String? replacement;
+        if (original != null) {
+          await original.putOwnerData(image, metadata);
+          replacement = await original.getDownloadURL();
+        }
+        if (!_currentLoad(generation)) throw StateError('Gallery changed');
+        final saved = await db.runTransaction<bool>((tx) async {
+          final row = (await tx.get(doc)).data();
+          if (row == null ||
+              (row['id'] ?? doc.id) != media.id ||
+              AvatarMedia.fromMap(row).createdAt != media.createdAt) {
+            return false;
+          }
+          if (row['thumbUrl'] == thumbnailUrl &&
+              (original == null ||
+                  (row['url'] == replacement &&
+                      row['storagePath'] == original.fullPath))) {
+            return true;
+          }
+          if (row['url'] != media.url || row['thumbUrl'] != media.thumbUrl) {
+            return false;
+          }
+          if (replacement != null) {
+            final profile = (await tx.get(avatarRef)).data();
+            final urls = profile?['imageUrls'];
+            bool matches(Object? url) =>
+                url is String &&
+                FirebaseStorageService.sameObject(url, media.url);
+            final updates = <String, dynamic>{};
+            if (urls is List && urls.any(matches)) {
+              updates['imageUrls'] = [
+                for (final url in urls) matches(url) ? replacement : url,
+              ];
+            }
+            if (matches(profile?['avatarImageUrl'])) {
+              updates['avatarImageUrl'] = replacement;
+            }
+            final timeline = profile?['imageTimeline'];
+            if (timeline is Map) {
+              for (final field in ['durations', 'active', 'explorerVisible']) {
+                final settings = timeline[field];
+                if (settings is! Map<String, dynamic>) continue;
+                final matchingKeys = settings.keys.where(matches).toList();
+                if (matchingKeys.isEmpty) continue;
+                final next = Map.of(settings);
+                for (final key in matchingKeys) {
+                  next[replacement] = next.remove(key);
+                }
+                updates['imageTimeline.$field'] = next;
+              }
+            }
+            if (updates.isNotEmpty) tx.update(avatarRef, updates);
+          }
+          job.publish(tx);
+          tx.update(doc, {
+            'thumbUrl': thumbnailUrl,
+            if (original != null) ...{
+              'url': replacement,
+              'storagePath': original.fullPath,
+              'cropSourceUrl': media.url,
+              'cropOriginalUrl':
+                  row['cropOriginalUrl'] ?? row['cropSourceUrl'] ?? media.url,
+            },
+            if (media.type != AvatarMediaType.video)
+              'aspectRatio': currentAspect,
+          });
+          return true;
+        });
+        if (!saved) {
           throw StateError('Medium wurde inzwischen geändert.');
         }
-        if (replacement != null) {
-          final avatar = await tx.get(avatarRef);
-          final urls = avatar.data()?['imageUrls'];
-          if (urls is List && urls.contains(media.url)) {
-            tx.update(avatarRef, {'imageUrls': [for (final url in urls) url == media.url ? replacement : url]});
-          }
-        }
-        tx.update(doc, {
-          'thumbUrl': thumbnailUrl,
-          if (replacement != null) 'url': replacement,
-          if (media.type != AvatarMediaType.video) 'aspectRatio': currentAspect,
-          if (newTags.isNotEmpty && listEquals((row['tags'] as List?)?.cast<String>(), media.tags)) 'tags': newTags,
-        });
-      });
+      } catch (_) {
+        unawaited(job.cancel());
+        rethrow;
+      }
       if (!_currentLoad(generation)) return;
-      if (replacement != null) _heroUrls = _readGallerySettings(avatarId, generation, fresh: true);
+      if (original != null) {
+        _heroUrls = _readGallerySettings(avatarId, generation, fresh: true);
+      }
       await _loadTab(media.type, fresh: true);
       if (!mounted || media.type == AvatarMediaType.document) return;
-      final mediaTypeName = media.type == AvatarMediaType.image ? 'Bild' : 'Video';
-      ScaffoldMessenger.of(context).showSnackBar(buildSuccessSnackBar('$mediaTypeName erfolgreich neu zugeschnitten'));
+      final mediaTypeName = media.type == AvatarMediaType.image
+          ? 'Bild'
+          : 'Video';
+      ScaffoldMessenger.of(context).showSnackBar(
+        buildSuccessSnackBar('$mediaTypeName erfolgreich neu zugeschnitten'),
+      );
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -6286,7 +4829,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }).toList();
 
     // Finde Index in gefilterter Liste
-    final currentIndex = filteredMedia.indexOf(media);
+    final currentIndex = filteredMedia.indexWhere(media.isSameItem);
+    if (currentIndex < 0) return;
 
     await showDialog(
       context: context,
@@ -6298,16 +4842,18 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           Navigator.pop(context);
           _reopenCrop(m);
         },
-        globalPricing: _globalPricing,
-        onPricingRequest: (m, refreshInViewer) async {
-          await _openMediaPricingDialog(m);
-          // Nach dem Dialog den aktualisierten Datensatz aus _items holen
-          final updated = _items.firstWhere(
-            m.isSameItem,
-            orElse: () => m,
-          );
-          refreshInViewer(updated);
-        },
+        buildPriceBadge: (item) => ValueListenableBuilder<int>(
+          valueListenable: _priceRevision,
+          builder: (context, _, _) {
+            final current = _items.where(item.isSameItem).firstOrNull;
+            if (current == null) return const SizedBox.shrink();
+            return MediaPriceBadge(
+              price: _priceFor(current),
+              inViewer: true,
+              onPressed: () => _openMediaPricingDialog(current),
+            );
+          },
+        ),
         buildPreview: _buildStaticPreview,
       ),
     );
@@ -6333,8 +4879,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   /// Nutzt bevorzugt `thumbUrl` und wandelt gs://-Pfade in HTTPS-URLs um,
   /// damit Web-Clients Thumbnails nach dem Bucket-Wechsel sicher laden können.
   String _effectiveMediaUrl(AvatarMedia media) {
-    final raw =
-        (media.thumbUrl != null && media.thumbUrl!.isNotEmpty) ? media.thumbUrl! : media.url;
+    final raw = (media.thumbUrl != null && media.thumbUrl!.isNotEmpty)
+        ? media.thumbUrl!
+        : media.url;
     return _resolveStorageUrl(raw);
   }
 
@@ -6344,66 +4891,52 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   ResolvedMediaPrice _priceFor(AvatarMedia media) =>
       media.resolvePrice(_globalPricing[media.type.name]);
 
-  String _formatPrice(num amount, String? currency, LocalizationService loc) {
-    return NumberFormat.currency(
-      locale: NumberFormat.localeExists(loc.activeCode) ? loc.activeCode : 'en',
-      symbol: _normalizeCurrencyToSymbol(currency),
-      decimalDigits: 2,
-    ).format(amount);
-  }
-
-  String _describePrice(ResolvedMediaPrice price) {
-    final loc = context.read<LocalizationService>();
-    final key = switch (price.source) {
-      MediaPriceSource.global => 'gallery.audioPrice.usingGlobal',
-      MediaPriceSource.individual => 'gallery.audioPrice.ownActive',
-      _ => 'gallery.audioPrice.unset',
-    };
-    return loc.t(
-      key,
-      params: {'price': _formatPrice(price.amount, price.currency, loc)},
-    );
-  }
-
-  Future<bool> _savePriceSelection(
-    AvatarMedia media, {
-    double? amount,
-    String? currency,
-  }) async {
-    if (amount == null && _globalPricing[media.type.name]?['enabled'] != true) {
+  Future<bool> _saveMediaPricing(
+    AvatarMedia media,
+    Map<String, dynamic> changes,
+  ) async {
+    final generation = _loadGeneration;
+    if (!_currentLoad(generation) ||
+        media.avatarId != _effectiveAvatarId ||
+        !_items.any(media.isSamePriceSource)) {
       return false;
     }
-    final key = (media.avatarId, media.type, media.id);
+    if (changes['useGlobalPrice'] == true &&
+        _globalPricing[media.type.name]?['enabled'] != true) {
+      return false;
+    }
+
+    final key = media.identity;
     if (!_pendingPrices.add(key)) return false;
-    setState(() {});
-    final generation = _loadGeneration;
-    final updates = <String, dynamic>{
-      'useGlobalPrice': amount == null,
-      'price': ?amount,
-      if (amount != null) 'currency': currency,
-    };
     try {
-      await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_effectiveAvatarId)
-          .collection(_getCollectionNameForMediaType(media.type))
-          .doc(media.id)
-          .update(updates);
+      final before = _items.firstWhere(media.isSamePriceSource);
+      await _mediaSvc.savePrice(media, changes);
       if (!mounted || !_currentLoad(generation)) return false;
-      final index = _items.indexWhere(media.isSameItem);
+      final index = _items.indexWhere(media.isSamePriceSource);
       if (index < 0) return false;
-      final saved = AvatarMedia.fromMap({..._items[index].toMap(), ...updates});
-      setState(() {
-        _items[index] = saved;
-        if (media.type == AvatarMediaType.audio) {
-          _audioPriceDrafts.remove(media.id);
-        }
-      });
-      ScaffoldMessenger.of(context)
-        ..removeCurrentSnackBar()
-        ..showSnackBar(buildSuccessSnackBar(_describePrice(_priceFor(saved))));
+      final saved = identical(before, _items[index])
+          ? AvatarMedia.fromMap({
+              ..._items[index].toMap(),
+              ...changes,
+            }, documentId: media.documentId)
+          : _items[index];
+      setState(() => _items[index] = saved);
+      _priceRevision.value++;
+      if (changes.containsKey('useGlobalPrice')) {
+        ScaffoldMessenger.of(context)
+          ..removeCurrentSnackBar()
+          ..showSnackBar(
+            buildSuccessSnackBar(
+              describeMediaPrice(
+                _priceFor(saved),
+                context.read<LocalizationService>(),
+              ),
+            ),
+          );
+      }
       return true;
-    } on FirebaseException {
+    } catch (error) {
+      if (error is! FirebaseException && error is! StateError) rethrow;
       if (mounted && _currentLoad(generation)) {
         ScaffoldMessenger.of(context).showSnackBar(
           buildErrorSnackBar(
@@ -6414,719 +4947,49 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       return false;
     } finally {
       _pendingPrices.remove(key);
-      if (mounted) setState(() {});
     }
   }
 
-  /// Preis-Setup Container: Klickbar, zeigt Input-Ansicht
-  Widget _buildPriceSetupContainer(AvatarMedia media) {
-    final draft = _audioPriceDrafts[media.id];
-    final resolved = _priceFor(media);
-    final isFree = media.isFree ?? false;
-
-    // Wenn EDITING: Zeige Input-Container mit GMBC-Gradient
-    if (draft != null) {
-      final standard = _globalPricing[media.type.name];
-      final loc = context.watch<LocalizationService>();
-      final showsGlobal = draft.showsGlobal(standard);
-      final globalCurrency = _normalizeCurrencyToSymbol(
-        standard?['currency'] as String?,
-      );
-      final ownAmount = draft.ownAmount;
-      final ownLabel = loc.t('gallery.price.myPrice');
-      final globalLabel = loc.t('gallery.price.global');
-      return Container(
-        height: 40,
-        decoration: const BoxDecoration(
-          borderRadius: BorderRadius.only(
-            bottomLeft: Radius.circular(7),
-            bottomRight: Radius.circular(7),
-          ),
-          gradient: LinearGradient(
-            begin: Alignment.centerLeft,
-            end: Alignment.centerRight,
-            colors: [
-              Color(0xFFE91E63), // Magenta
-              AppColors.lightBlue, // Blue
-              Color(0xFF00E5FF), // Cyan
-            ],
-            stops: [0.0, 0.5, 1.0],
-          ),
-        ),
-        padding: EdgeInsets.zero,
-        child: Row(
-          textDirection: TextDirection.ltr,
-          children: [
-            // LINKS: Input-Feld für Preis-Bearbeitung
-            Expanded(
-              child: _buildPriceField(
-                media.id,
-                draft,
-                showsGlobal ? globalLabel : ownLabel,
-                showsGlobal ? globalCurrency : draft.ownCurrency,
-              ),
-            ),
-            if (standard?['enabled'] == true)
-              Semantics(
-                button: true,
-                child: InkWell(
-                  onTap: () => setState(() {
-                    draft.useGlobal = !showsGlobal;
-                    _priceControllers[media.id]!.text = draft.fieldText(
-                      standard,
-                    );
-                  }),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    height: 40,
-                    alignment: Alignment.center,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          Icons.swap_horiz,
-                          size: 16,
-                          color: Colors.white70,
-                        ),
-                        const SizedBox(width: 4),
-                        _AudioPriceComparison(
-                          label: showsGlobal ? ownLabel : globalLabel,
-                          value: showsGlobal
-                              ? (ownAmount == null
-                                    ? '—'
-                                    : _formatPrice(
-                                        ownAmount,
-                                        draft.ownCurrency,
-                                        loc,
-                                      ))
-                              : _formatPrice(
-                                  (standard?['price'] as num?) ?? 0,
-                                  globalCurrency,
-                                  loc,
-                                ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            // RECHTS: X-Button (Abbrechen) + Hook (Speichern)
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // X-Button (Abbrechen)
-                MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () {
-                      _audioPriceDrafts.remove(media.id);
-                      setState(() {});
-                    },
-                    child: Container(
-                      width: 40,
-                      height: 40,
-                      alignment: Alignment.center,
-                      decoration: const BoxDecoration(
-                        color: Colors.transparent,
-                      ),
-                      child: const Icon(
-                        Icons.close,
-                        size: 20,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
-                // Hook Icon (Speichern)
-                MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () => _savePriceSelection(
-                      media,
-                      amount: showsGlobal ? null : draft.ownAmount ?? 0,
-                      currency: showsGlobal ? null : draft.ownCurrency,
-                    ),
-                    child: Container(
-                      width: 40,
-                      height: 40,
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            Color(0xFFE91E63), // Magenta
-                            AppColors.lightBlue, // Blue
-                            Color(0xFF00E5FF), // Cyan
-                          ],
-                        ),
-                        borderRadius: BorderRadius.only(
-                          bottomRight: Radius.circular(7),
-                        ),
-                      ),
-                      child: const Icon(
-                        Icons.check,
-                        size: 24,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      );
-    }
-
-    // STANDARD-ANSICHT: Preis + "Kostenpflichtig/Kostenlos" Toggle + Credits + Edit-Stift
-    final effectivePrice = resolved.amount;
-    final effectiveCurrency = _normalizeCurrencyToSymbol(resolved.currency);
-    final symbol = effectiveCurrency;
-    final credits = (effectivePrice * 10).ceil();
-    final hasIndividualPrice = resolved.source == MediaPriceSource.individual;
-
-    return Container(
-      height: 40,
-      decoration: BoxDecoration(
-        color: const Color(0x20FFFFFF), // Leichter transparenter Hintergrund
-        borderRadius: const BorderRadius.only(
-          bottomLeft: Radius.circular(7),
-          bottomRight: Radius.circular(7),
-        ),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: Stack(
-        children: [
-          // MITTE (absolut zentriert): "Kostenpflichtig" / "Kostenlos" Toggle
-          Positioned.fill(
-            child: MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: () async {
-                  // Toggle isFree
-                  final newIsFree = !isFree;
-                  try {
-                    await FirebaseFirestore.instance
-                        .collection('avatars')
-                        .doc(_effectiveAvatarId)
-                        .collection(_getCollectionNameForMediaType(media.type))
-                        .doc(media.id)
-                        .update({'isFree': newIsFree});
-
-                    // Lokale Liste aktualisieren
-                    final index = _items.indexWhere(media.isSameItem);
-                    if (index != -1) {
-                      _items[index] = AvatarMedia(
-                        id: media.id,
-                        avatarId: media.avatarId,
-                        type: media.type,
-                        url: media.url,
-                        thumbUrl: media.thumbUrl,
-                        createdAt: media.createdAt,
-                        durationMs: media.durationMs,
-                        aspectRatio: media.aspectRatio,
-                        tags: media.tags,
-                        originalFileName: media.originalFileName,
-                        isFree: newIsFree,
-                        useGlobalPrice: media.useGlobalPrice,
-                        price: media.price,
-                        currency: media.currency,
-                        platformFeePercent: media.platformFeePercent,
-                        voiceClone: media.voiceClone,
-                        coverImages: media.coverImages,
-                      );
-                    }
-                    setState(() {});
-                  } catch (e) {
-                    debugPrint('Fehler beim Toggle isFree: $e');
-                  }
-                },
-                child: Center(
-                  child: isFree
-                      ? const Text(
-                          'Kostenlos',
-                          style: TextStyle(
-                            color: Colors.white54, // lightgrey
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                          ),
-                          textAlign: TextAlign.center,
-                        )
-                      : ShaderMask(
-                          shaderCallback: (bounds) => const LinearGradient(
-                            colors: [
-                              Color(0xFFE91E63), // Magenta
-                              AppColors.lightBlue, // Blue
-                              Color(0xFF00E5FF), // Cyan
-                            ],
-                          ).createShader(bounds),
-                          child: const Text(
-                            'Kostenpflichtig',
-                            style: TextStyle(
-                              color: Colors.white, // GMBC-Farbe
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                            ),
-                            textAlign: TextAlign.center,
-                          ),
-                        ),
-                ),
-              ),
-            ),
-          ),
-          // LINKS: Preis-Anzeige (über Toggle-Layer)
-          Positioned(
-            left: 0,
-            top: 0,
-            bottom: 0,
-            child: IgnorePointer(
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: MediaPriceAmount(
-                  amount: effectivePrice,
-                  symbol: symbol,
-                  isGlobal: resolved.source == MediaPriceSource.global,
-                ),
-              ),
-            ),
-          ),
-          // RECHTS: Credits (GMBC) + Edit-Stift (nur wenn NICHT kostenlos)
-          if (!isFree)
-            Positioned(
-              right: 0,
-              top: 0,
-              bottom: 0,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // Credits mit GMBC-Farbe und Diamant
-                  if (resolved.source != MediaPriceSource.unset) ...[
-                    IgnorePointer(
-                      child: ShaderMask(
-                        shaderCallback: (bounds) => const LinearGradient(
-                          colors: [
-                            Color(0xFFE91E63), // Magenta
-                            AppColors.lightBlue, // Blue
-                            Color(0xFF00E5FF), // Cyan
-                          ],
-                        ).createShader(bounds),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              '$credits',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(width: 3),
-                            const Icon(
-                              Icons.diamond,
-                              size: 12,
-                              color: Colors.white,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
-                  // Edit-Stift mit optionalem farbigem Punkt (individueller Preis)
-                  MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: GestureDetector(
-                      onTap: () {
-                        ScaffoldMessenger.of(context).removeCurrentSnackBar();
-                        setState(() {
-                          final controller = _priceControllers.putIfAbsent(
-                            media.id,
-                            TextEditingController.new,
-                          );
-                          final own = media.resolvePrice(null);
-                          final hasOwn =
-                              own.source == MediaPriceSource.individual;
-                          final draft = _AudioPriceDraft(
-                            useGlobal: media.useGlobalPrice || !hasOwn,
-                            ownText: hasOwn
-                                ? own.amount
-                                      .toStringAsFixed(2)
-                                      .replaceAll('.', ',')
-                                : null,
-                            ownCurrency: _normalizeCurrencyToSymbol(
-                              own.currency,
-                            ),
-                          );
-                          _audioPriceDrafts[media.id] = draft;
-                          controller.text = draft.fieldText(
-                            _globalPricing['audio'],
-                          );
-                        });
-                      },
-                      child: Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          const Icon(
-                            Icons.edit_outlined,
-                            size: 18,
-                            color: Colors.white70,
-                          ),
-                          // Farbiger Punkt (GMBC) oben rechts, wenn individueller Preis
-                          if (hasIndividualPrice)
-                            Positioned(
-                              top: -2,
-                              right: -2,
-                              child: Container(
-                                width: 6,
-                                height: 6,
-                                decoration: const BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  gradient: LinearGradient(
-                                    colors: [
-                                      Color(0xFFE91E63), // Magenta
-                                      AppColors.lightBlue, // Blue
-                                      Color(0xFF00E5FF), // Cyan
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// Öffnet Pricing-Dialog für Bild/Video
   Future<void> _openMediaPricingDialog(AvatarMedia media) async {
-    // Edit-Mode State
-    bool isEditing = false;
-    final priceController = TextEditingController();
-    Future<void>? dialogClosed;
-    bool saving = false;
-    String? tempCurrency;
-
-    await showDialog(
+    final generation = _loadGeneration;
+    final draft = MediaPriceDraft();
+    await showDialog<void>(
       context: context,
-      builder: (ctx) {
-        dialogClosed = ModalRoute.of(ctx)?.completed;
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            // WICHTIG: Aktuelles media aus _items holen (wegen Updates)
-            final currentMedia = _items.firstWhere(
-              media.isSameItem,
-              orElse: () => media,
-            );
-
-            final resolved = _priceFor(currentMedia);
-            final gpEnabled =
-                _globalPricing[currentMedia.type.name]?['enabled'] == true;
-            final isFree = currentMedia.isFree ?? false;
-            final effectivePrice = resolved.amount;
-            final effectiveCurrency = _normalizeCurrencyToSymbol(
-              resolved.currency,
-            );
-            final symbol = effectiveCurrency;
-            final credits = (effectivePrice * 10).ceil();
-            final hasIndividualPrice =
-                resolved.source == MediaPriceSource.individual;
-            final draftChanged =
-                isEditing &&
-                (double.tryParse(priceController.text.replaceAll(',', '.')) !=
-                        effectivePrice ||
-                    tempCurrency != effectiveCurrency);
-            final showGlobal =
-                gpEnabled && (hasIndividualPrice || draftChanged);
-
-            Future<void> commit({double? amount, String? currency}) async {
-              if (saving) return;
-              setDialogState(() => saving = true);
-              try {
-                final saved = await _savePriceSelection(
-                  currentMedia,
-                  amount: amount,
-                  currency: currency,
-                );
-                if (!saved ||
-                    !context.mounted ||
-                    ModalRoute.of(context)?.isCurrent != true) {
-                  return;
-                }
-                if (amount == null) {
-                  setDialogState(() => isEditing = false);
-                } else {
-                  Navigator.of(context).pop();
-                }
-              } finally {
-                if (context.mounted) setDialogState(() => saving = false);
+      builder: (ctx) => ValueListenableBuilder<int>(
+        valueListenable: _priceRevision,
+        child: _buildStaticPreview(media, compact: true),
+        builder: (ctx, _, preview) {
+          final current = _items.where(media.isSamePriceSource).firstOrNull;
+          if (!_currentLoad(generation) || current == null) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (ctx.mounted && ModalRoute.of(ctx)?.isCurrent == true) {
+                Navigator.of(ctx).pop();
               }
-            }
-
-            // Vorschauhöhe: wenn Global unten erscheint, 30px weniger
-            final double previewHeight = 328 - (showGlobal ? 30 : 0);
-
-            return AlertDialog(
-              backgroundColor: const Color(0xFF1E1E1E),
-              contentPadding: EdgeInsets.zero,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(28),
-              ),
-              content: SizedBox(
-                width: 328,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    // Header mit Close Button
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              switch (currentMedia.type) {
-                                AvatarMediaType.image => 'Bildpreis',
-                                AvatarMediaType.document =>
-                                  context.read<LocalizationService>().t(
-                                    'gallery.price.documentTitle',
-                                  ),
-                                _ => 'Videopreis',
-                              },
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 18,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                          // Close Button
-                          IconButton(
-                            icon: const Icon(
-                              Icons.close,
-                              color: Colors.white70,
-                              size: 24,
-                            ),
-                            onPressed: () => Navigator.of(context).pop(),
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(),
-                          ),
-                        ],
-                      ),
-                    ),
-                    // Bild/Video mit 16:9 oder 9:16 Darstellung
-                    (() {
-                      final mediaAR = currentMedia.aspectRatio ?? (9 / 16);
-                      final isLandscape = mediaAR >= 1.0;
-
-                      final imageWidget = _buildStaticPreview(currentMedia);
-
-                      // Für Landscape: volle Breite (328), 16:9-Höhe
-                      if (isLandscape) {
-                        return SizedBox(
-                          width: 328,
-                          child: AspectRatio(
-                            aspectRatio: 16 / 9,
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.zero,
-                              child: imageWidget,
-                            ),
-                          ),
-                        );
-                      }
-
-                      // Für Portrait: volle Höhe (previewHeight), 9:16-Breite
-                      return SizedBox(
-                        height: previewHeight,
-                        child: AspectRatio(
-                          aspectRatio: 9 / 16,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.zero,
-                            child: imageWidget,
-                          ),
-                        ),
-                      );
-                    })(),
-                    // Pricing Box
-                    AbsorbPointer(
-                      absorbing: saving,
-                      child: ImageVideoPricingBox(
-                        isFree: isFree,
-                        effectivePrice: effectivePrice,
-                        symbol: symbol,
-                        credits: credits,
-                        hasIndividualPrice: hasIndividualPrice,
-                        globalPriceEnabled: gpEnabled,
-                        isEditing: isEditing,
-                        priceController: priceController,
-                        tempCurrency: tempCurrency,
-                        showGlobalButton: showGlobal,
-                        onToggleFree: () async {
-                          // Toggle isFree
-                          final newIsFree = !isFree;
-                          try {
-                            await FirebaseFirestore.instance
-                                .collection('avatars')
-                                .doc(_effectiveAvatarId)
-                                .collection(
-                                  _getCollectionNameForMediaType(
-                                    currentMedia.type,
-                                  ),
-                                )
-                                .doc(currentMedia.id)
-                                .update({'isFree': newIsFree});
-
-                            // Lokale Liste aktualisieren
-                            final index = _items.indexWhere(
-                              currentMedia.isSameItem,
-                            );
-                            if (index != -1) {
-                              _items[index] = AvatarMedia(
-                                id: currentMedia.id,
-                                avatarId: currentMedia.avatarId,
-                                type: currentMedia.type,
-                                url: currentMedia.url,
-                                thumbUrl: currentMedia.thumbUrl,
-                                createdAt: currentMedia.createdAt,
-                                durationMs: currentMedia.durationMs,
-                                aspectRatio: currentMedia.aspectRatio,
-                                tags: currentMedia.tags,
-                                originalFileName: currentMedia.originalFileName,
-                                isFree: newIsFree,
-                                useGlobalPrice: currentMedia.useGlobalPrice,
-                                price: currentMedia.price,
-                                currency: currentMedia.currency,
-                                platformFeePercent:
-                                    currentMedia.platformFeePercent,
-                                voiceClone: currentMedia.voiceClone,
-                                coverImages: currentMedia.coverImages,
-                              );
-                            }
-                            setState(() {});
-                            setDialogState(() {});
-                          } catch (e) {
-                            debugPrint('Fehler beim Toggle isFree: $e');
-                          }
-                        },
-                        onEdit: () {
-                          // Edit-Mode aktivieren
-                          setDialogState(() {
-                            isEditing = true;
-                            priceController.text = effectivePrice
-                                .toStringAsFixed(2)
-                                .replaceAll('.', ',');
-                            tempCurrency = effectiveCurrency;
-                          });
-                        },
-                        onCancel: () {
-                          // Abbrechen - zurück zu Standard-Mode
-                          setDialogState(() {
-                            isEditing = false;
-                          });
-                        },
-                        onSave: () async {
-                          final value =
-                              double.tryParse(
-                                priceController.text.replaceAll(',', '.'),
-                              ) ??
-                              0.0;
-                          await commit(
-                            amount: value,
-                            currency: tempCurrency ?? effectiveCurrency,
-                          );
-                        },
-                        onCurrencyChanged: (newCur) {
-                          setDialogState(() {
-                            tempCurrency = newCur;
-                          });
-                        },
-                        onPriceChanged: () {
-                          setDialogState(() {
-                            // Trigger rebuild um showGlobal neu zu berechnen
-                          });
-                        },
-                        onGlobal: () => commit(),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-    await dialogClosed;
-    priceController.dispose();
-  }
-
-  /// Preis-Feld: Zeigt Preis + Credits oder Input
-  Widget _buildPriceField(
-    String mediaId,
-    _AudioPriceDraft draft,
-    String sourceLabel,
-    String currency,
-  ) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 12),
-      child: Row(
-        children: [
-          Flexible(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox(
-                  height: 22,
-                  child: CustomPriceField(
-                    isEditing: true,
-                    hintText: '0,00',
-                    autofocus: true,
-                    controller: _priceControllers[mediaId],
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    onChanged: (text) {
-                      draft.ownText = text;
-                      if (draft.useGlobal) {
-                        setState(() {
-                          draft.useGlobal = false;
-                          draft.ownCurrency = currency;
-                        });
-                      }
-                    },
-                  ),
-                ),
-                Text(
-                  sourceLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.black87,
-                    fontSize: 8,
-                    height: 1,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          CustomCurrencySelect(
-            value: currency,
-            onChanged: (value) {
-              if (value == null || value == currency) return;
-              setState(() {
-                draft.useGlobal = false;
-                draft.ownText = _priceControllers[mediaId]!.text;
-                draft.ownCurrency = value;
-              });
+            });
+            return const SizedBox.shrink();
+          }
+          return MediaPriceDialog(
+            media: current,
+            standard: _globalPricing[current.type.name],
+            draft: draft,
+            preview:
+                current.url == media.url &&
+                    current.thumbUrl == media.thumbUrl &&
+                    current.originalFileName == media.originalFileName
+                ? preview!
+                : _buildStaticPreview(current, compact: true),
+            onSave: (changes) async {
+              final saved = await _saveMediaPricing(current, changes);
+              if (saved &&
+                  changes['useGlobalPrice'] == false &&
+                  ctx.mounted &&
+                  ModalRoute.of(ctx)?.isCurrent == true) {
+                Navigator.of(ctx).pop();
+              }
+              return saved;
             },
-          ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -7137,9 +5000,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final progress = _audioProgress[media.url] ?? 0.0;
     final currentTime = _audioCurrentTime[media.url] ?? Duration.zero;
     final totalTime = _audioTotalTime[media.url] ?? Duration.zero;
-    final fileName =
-        media.originalFileName ??
-        Uri.parse(media.url).pathSegments.last.split('?').first;
+    final fileName = media.fileName;
 
     return Container(
       height: 180,
@@ -7214,78 +5075,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             top: 0,
             bottom: 32, // Minimaler Platz für Name/Zeit unten (32px total)
             child: Center(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // Play/Pause Button
-                  GestureDetector(
-                    onTap: () {
-                      _toggleAudioPlayback(media);
-                      // Timer wird Dialog automatisch aktualisieren
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: const BoxDecoration(
-                        shape: BoxShape.circle,
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            Color(0xFFE91E63), // Magenta
-                            AppColors.lightBlue, // Blau
-                            Color(0xFF00E5FF), // Cyan
-                          ],
-                          stops: [0.0, 0.6, 1.0],
-                        ),
-                      ),
-                      child: Icon(
-                        isPlaying ? Icons.pause : Icons.play_arrow,
-                        size: 20,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                  // Restart Button (nur wenn Audio läuft oder pausiert)
-                  if (progress > 0.0 || isPlaying)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 12),
-                      child: GestureDetector(
-                        onTap: () {
-                          _restartAudio(media);
-                          // Timer wird Dialog automatisch aktualisieren
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.all(6),
-                          decoration: const BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: Color(0x50000000),
-                          ),
-                          child: const Icon(
-                            Icons.replay,
-                            size: 16,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ),
-                    ),
-                  // Symmetrischer Spacer + unsichtbarer Platzhalter für exakte Zentrierung
-                  const SizedBox(width: 8),
-                  Opacity(
-                    opacity: 0,
-                    child: Container(
-                      padding: const EdgeInsets.all(6),
-                      decoration: const BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: Color(0x50000000),
-                      ),
-                      child: const Icon(
-                        Icons.replay,
-                        size: 16,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ],
+              child: GalleryAudioControls(
+                playing: isPlaying,
+                progress: progress,
+                inDialog: true,
+                onToggle: () => _toggleAudioPlayback(media),
+                onRestart: () => _restartAudio(media),
               ),
             ),
           ),
@@ -7312,15 +5107,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 ),
                 const SizedBox(height: 1),
                 // Zeit UNTEN
-                Text(
-                  '${_formatDuration(currentTime)} / ${_formatDuration(totalTime)}',
-                  style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
+                GalleryAudioTime(elapsed: currentTime, total: totalTime),
               ],
             ),
           ),
@@ -7332,9 +5119,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   /// Generiere intelligente Tag-Vorschläge aus Dateinamen
   List<String> _generateSmartTags(AvatarMedia media) {
     // Dateiname extrahieren
-    final fileName =
-        media.originalFileName ??
-        Uri.parse(media.url).pathSegments.last.split('?').first;
+    final fileName = media.fileName;
 
     // Stopp-Wörter Liste (case-insensitive)
     final stopWords = [
@@ -7414,6 +5199,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
     return tags;
   }
+
   /// Zeigt Dialog zum Anzeigen und Bearbeiten der Tags
   Future<void> _showTagsDialog(AvatarMedia media) async {
     // Ursprüngliche Tags (falls vorhanden) oder intelligente Vorschläge
@@ -7443,13 +5229,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         return StatefulBuilder(
           builder: (context, setDialogState) {
             // Timer starten für kontinuierliche Updates (mit setDialogState)
-            if (media.type == AvatarMediaType.audio) updateTimer ??= Timer.periodic(const Duration(milliseconds: 100), (
-              _,
-            ) {
-              if (context.mounted) {
-                setDialogState(() {});
-              }
-            });
+            if (media.type == AvatarMediaType.audio)
+              updateTimer ??= Timer.periodic(
+                const Duration(milliseconds: 100),
+                (_) {
+                  if (context.mounted) {
+                    setDialogState(() {});
+                  }
+                },
+              );
             final hasChanged = controller.text != initialText && !saving;
 
             return Align(
@@ -7468,7 +5256,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                     decoration: BoxDecoration(
                       color:
                           Theme.of(context).dialogTheme.backgroundColor ??
-                              Theme.of(context).cardColor,
+                          Theme.of(context).cardColor,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: SingleChildScrollView(
@@ -7486,7 +5274,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                 MouseRegion(
                                   cursor: SystemMouseCursors.click,
                                   child: TextButton(
-                                    onPressed: saving ? null : () => Navigator.pop(ctx),
+                                    onPressed: saving
+                                        ? null
+                                        : () => Navigator.pop(ctx),
                                     style: TextButton.styleFrom(
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 8,
@@ -7519,11 +5309,32 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
                                           final generation = _loadGeneration;
                                           try {
-                                            await _mediaSvc.update(_effectiveAvatarId, media.id, media.type, tags: newTags);
+                                            await _mediaSvc.update(
+                                              _effectiveAvatarId,
+                                              media.documentId,
+                                              media.type,
+                                              tags: newTags,
+                                            );
                                           } catch (error) {
                                             if (context.mounted) {
-                                              setDialogState(() => saving = false);
-                                              messenger.showSnackBar(buildErrorSnackBar(context.read<LocalizationService>().t('avatars.details.saveError', params: {'msg': error.toString()})));
+                                              setDialogState(
+                                                () => saving = false,
+                                              );
+                                              messenger.showSnackBar(
+                                                buildErrorSnackBar(
+                                                  context
+                                                      .read<
+                                                        LocalizationService
+                                                      >()
+                                                      .t(
+                                                        'avatars.details.saveError',
+                                                        params: {
+                                                          'msg': error
+                                                              .toString(),
+                                                        },
+                                                      ),
+                                                ),
+                                              );
                                             }
                                             return;
                                           }
@@ -7532,17 +5343,19 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                                             return;
                                           }
                                           final index = _items.indexWhere(
-                                            (item) =>
-                                                item.id == media.id &&
-                                                item.type == media.type,
+                                            (item) => item.isSameItem(media),
                                           );
                                           if (index >= 0) {
                                             setState(() {
                                               _items[index] =
-                                                  AvatarMedia.fromMap({
-                                                    ..._items[index].toMap(),
-                                                    'tags': newTags,
-                                                  });
+                                                  AvatarMedia.fromMap(
+                                                    {
+                                                      ..._items[index].toMap(),
+                                                      'tags': newTags,
+                                                    },
+                                                    documentId:
+                                                        media.documentId,
+                                                  );
                                             });
                                           }
                                           nav.pop();
@@ -7724,9 +5537,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final totalTime = _audioTotalTime[it.url] ?? Duration.zero;
 
     // Verwende originalen Dateinamen (OHNE Pfad) oder Fallback aus URL
-    final fileName =
-        it.originalFileName ??
-        Uri.parse(it.url).pathSegments.last.split('?').first;
+    final fileName = it.fileName;
 
     return SizedBox(
       width: width,
@@ -7758,6 +5569,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           child: Column(
             mainAxisSize: MainAxisSize.min, // Auto-Height!
             children: [
+              if (!_isDeleteMode)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: PreparedAnswersEditor(
+                    avatarId: it.avatarId,
+                    scope: preparedMediaScope(it),
+                    compact: true,
+                  ),
+                ),
               // OBERER CONTAINER: Waveform + Controls
               SizedBox(
                 height: 78,
@@ -7811,50 +5631,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         top: 0,
                         bottom: 0,
                         child: Center(
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              GestureDetector(
-                                onTap: () => _toggleAudioPlayback(it),
-                                child: Container(
-                                  padding: const EdgeInsets.all(8),
-                                  decoration: const BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    gradient: LinearGradient(
-                                      colors: [
-                                        Color(0xFFE91E63),
-                                        AppColors.lightBlue,
-                                        Color(0xFF00E5FF),
-                                      ],
-                                    ),
-                                  ),
-                                  child: Icon(
-                                    isPlaying ? Icons.pause : Icons.play_arrow,
-                                    size: 24,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ),
-                              if (progress > 0.0 || isPlaying)
-                                Padding(
-                                  padding: const EdgeInsets.only(left: 4),
-                                  child: GestureDetector(
-                                    onTap: () => _restartAudio(it),
-                                    child: Container(
-                                      padding: const EdgeInsets.all(6),
-                                      decoration: const BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: Color(0x40FFFFFF),
-                                      ),
-                                      child: const Icon(
-                                        Icons.replay,
-                                        size: 16,
-                                        color: Colors.white70,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
+                          child: GalleryAudioControls(
+                            playing: isPlaying,
+                            progress: progress,
+                            onToggle: () => _toggleAudioPlayback(it),
+                            onRestart: () => _restartAudio(it),
                           ),
                         ),
                       ),
@@ -7869,18 +5650,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                             children: [
                               // DELETE ICON ZUERST (ganz rechts)
                               InkWell(
-                                onTap: () {
-                                  setState(() {
-                                    if (selected) {
-                                      _selectedMediaIds.remove(it.id);
-                                    } else {
-                                      _selectedMediaIds.add(it.id);
-                                    }
-                                    // Delete-Mode nur aktiv, wenn mind. 1 Element ausgewählt ist
-                                    _isDeleteMode =
-                                        _selectedMediaIds.isNotEmpty;
-                                  });
-                                },
+                                onTap: () => _toggleDeleteSelection(it),
                                 child: Container(
                                   padding: const EdgeInsets.all(6),
                                   decoration: BoxDecoration(
@@ -8002,15 +5772,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                       ],
                     ),
                     const SizedBox(height: 2),
-                    Text(
-                      '${_formatDuration(currentTime)} / ${_formatDuration(totalTime)}',
-                      style: const TextStyle(
-                        color: Colors.white70,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
+                    GalleryAudioTime(elapsed: currentTime, total: totalTime),
                     if (it.tags != null && it.tags!.isNotEmpty) ...[
                       const SizedBox(height: 2),
                       ShaderMask(
@@ -8041,21 +5803,27 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 ),
               ),
               const SizedBox(height: 15),
-              AbsorbPointer(
-                absorbing: _pendingPrices.contains((it.avatarId, it.type, it.id)),
-                child: _buildPriceSetupContainer(it),
+              MediaPriceEditor(
+                key: ValueKey((
+                  _loadGeneration,
+                  it.identity,
+                  it.priceSourceVersion,
+                )),
+                media: it,
+                standard: _globalPricing[it.type.name],
+                draft: _audioPriceDrafts.putIfAbsent((
+                  it.documentId,
+                  it.priceSourceVersion,
+                ), MediaPriceDraft.new),
+                onSave: (changes) => _saveMediaPricing(it, changes),
               ),
-              if (_audioPriceDrafts.containsKey(it.id))
-                _AudioPriceHelp(
-                  status: _describePrice(_priceFor(it)),
-                  globalEnabled: _globalPricing['audio']?['enabled'] == true,
-                ),
             ],
           ),
         ),
       ),
     );
   }
+
   /// Kompakte Waveform für Audio-Cards (1:1 wie im Timeline-Overlay)
   Widget _buildCompactWaveform({
     required double availableWidth,
@@ -8154,171 +5922,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
   }
 
-  /// Audio Controls (Play/Pause/Reload) - zentriert auf Waveform
-  Widget _buildAudioControls(AvatarMedia it) {
-    final isPlaying = _playingAudioUrl == it.url;
-    final progress = _audioProgress[it.url] ?? 0.0;
-
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        // Play/Pause Button (größer, da zentral)
-        GestureDetector(
-          onTap: () => _toggleAudioPlayback(it),
-          child: Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: const LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  Color(0xFFE91E63), // Magenta
-                  AppColors.lightBlue, // Blue
-                  Color(0xFF00E5FF), // Cyan
-                ],
-                stops: [0.0, 0.5, 1.0],
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.5),
-                  blurRadius: 8,
-                  spreadRadius: 2,
-                ),
-              ],
-            ),
-            child: Icon(
-              isPlaying ? Icons.pause : Icons.play_arrow,
-              size: 32,
-              color: Colors.white,
-            ),
-          ),
-        ),
-        // Reload Button (nur wenn bereits gespielt)
-        if (progress > 0.0 || isPlaying) ...[
-          const SizedBox(width: 12),
-          GestureDetector(
-            onTap: () => _restartAudio(it),
-            child: Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: Colors.black.withValues(alpha: 0.6),
-                border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.3),
-                  width: 2,
-                ),
-              ),
-              child: const Icon(Icons.replay, size: 20, color: Colors.white),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  /// Waveform-Visualisierung für Audio-Karten (Tag-Dialog)
-  // ignore: unused_element
-  Widget _buildWaveform() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: List.generate(20, (index) {
-        // Pseudo-zufällige Höhen für Waveform-Effekt
-        final heights = [
-          0.3,
-          0.5,
-          0.7,
-          0.9,
-          0.6,
-          0.4,
-          0.8,
-          0.5,
-          0.7,
-          0.3,
-          0.6,
-          0.8,
-          0.4,
-          0.9,
-          0.5,
-          0.7,
-          0.3,
-          0.6,
-          0.4,
-          0.8,
-        ];
-        final height = heights[index % heights.length];
-
-        return Container(
-          width: 3,
-          height: 60 * height,
-          margin: const EdgeInsets.symmetric(horizontal: 1.5),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(2),
-            gradient: LinearGradient(
-              begin: Alignment.bottomCenter,
-              end: Alignment.topCenter,
-              colors: [
-                Color(0xFFE91E63).withValues(alpha: 0.3), // Magenta
-                AppColors.lightBlue.withValues(alpha: 0.3), // Blue
-                Color(0xFF00E5FF).withValues(alpha: 0.3), // Cyan
-              ],
-              stops: [0.0, 0.5, 1.0],
-            ),
-          ),
-        );
-      }),
-    );
-  }
-
-  /// Aktualisiert Preis-Einstellungen für ein Media-Element
-  // ignore: unused_element
-  Future<void> _updateMediaPrice(
-    AvatarMedia media, {
-    required bool isFree,
-    double? price,
-  }) async {
-    try {
-      // Aktualisiere lokal
-      final updatedMedia = AvatarMedia(
-        id: media.id,
-        avatarId: media.avatarId,
-        type: media.type,
-        url: media.url,
-        thumbUrl: media.thumbUrl,
-        createdAt: media.createdAt,
-        durationMs: media.durationMs,
-        aspectRatio: media.aspectRatio,
-        tags: media.tags,
-        originalFileName: media.originalFileName,
-        isFree: isFree,
-        price: isFree ? null : price,
-      );
-
-      // Aktualisiere in Firestore
-      await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(media.avatarId)
-          .collection(_getCollectionNameForMediaType(media.type))
-          .doc(media.id)
-          .update({
-            'isFree': isFree,
-            if (price != null && !isFree) 'price': price,
-            if (isFree) 'price': FieldValue.delete(),
-          });
-
-      // Aktualisiere Liste
-      setState(() {
-        final index = _items.indexWhere(media.isSameItem);
-        if (index != -1) {
-          _items[index] = updatedMedia;
-        }
-      });
-    } catch (e) {
-      debugPrint('Fehler beim Aktualisieren des Preises: $e');
-    }
-  }
-
   /// Aktualisiert Tags für bestehende Bilder ohne Tags
   Future<void> _updateExistingImageTags() async {
     final generation = _loadGeneration;
@@ -8357,7 +5960,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
           Future<List<String>> analyze() async {
             if (kIsWeb) {
-              final response = await http.get(Uri.parse(_resolveStorageUrl(image.url)));
+              final response = await http.get(
+                Uri.parse(_resolveStorageUrl(image.url)),
+              );
               if (response.statusCode != 200) return [];
               return _visionSvc.analyzeImageBytes(response.bodyBytes);
             }
@@ -8377,7 +5982,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
           if (tags.isNotEmpty && _currentLoad(generation)) {
             // Aktualisiere in Firestore
-            await _mediaSvc.update(avatarId, image.id, image.type, tags: tags);
+            await _mediaSvc.update(
+              avatarId,
+              image.documentId,
+              image.type,
+              tags: tags,
+            );
             updatedTags[(image.id, image.url)] = tags;
             debugPrint('✅ Tags für Bild ${image.id} gespeichert: $tags');
           } else {
@@ -8397,7 +6007,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             final tags = updatedTags[(item.id, item.url)];
             return tags == null
                 ? item
-                : AvatarMedia.fromMap({...item.toMap(), 'tags': tags});
+                : AvatarMedia.fromMap({
+                    ...item.toMap(),
+                    'tags': tags,
+                  }, documentId: item.documentId);
           }).toList();
         });
       }
@@ -8410,102 +6023,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 }
 
-class _AudioPriceComparison extends StatelessWidget {
-  const _AudioPriceComparison({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) => ConstrainedBox(
-    constraints: const BoxConstraints(maxWidth: 64),
-    child: FittedBox(
-      fit: BoxFit.scaleDown,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            label,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 11,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          Text(
-            value,
-            style: const TextStyle(
-              color: Colors.black87,
-              fontSize: 9,
-              height: 1.1,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
-class _AudioPriceHelp extends StatelessWidget {
-  const _AudioPriceHelp({required this.status, required this.globalEnabled});
-
-  final String status;
-  final bool globalEnabled;
-
-  @override
-  Widget build(BuildContext context) {
-    final loc = context.watch<LocalizationService>();
-
-    Widget line(IconData icon, String text) => Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Icon(icon, size: 16, color: Colors.white70),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            text,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 12,
-              height: 1.35,
-            ),
-          ),
-        ),
-      ],
-    );
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (!globalEnabled)
-            line(
-              Icons.visibility_off,
-              '$status ${loc.t('gallery.price.enableHint')}',
-            )
-          else
-            line(Icons.swap_horiz, loc.t('gallery.audioPrice.switch')),
-          const SizedBox(height: 4),
-          line(Icons.close, loc.t('gallery.audioPrice.discard')),
-          const SizedBox(height: 4),
-          line(Icons.check, loc.t('gallery.audioPrice.save')),
-        ],
-      ),
-    );
-  }
-}
-
 // Neue Media Viewer Dialog mit Navigation
 class _MediaViewerDialog extends StatefulWidget {
   final AvatarMedia initialMedia;
   final List<AvatarMedia> allMedia;
   final int initialIndex;
   final void Function(AvatarMedia) onCropRequest;
-  final Map<String, dynamic> globalPricing;
-  final Future<void> Function(AvatarMedia, void Function(AvatarMedia))
-  onPricingRequest;
+  final Widget Function(AvatarMedia) buildPriceBadge;
   final Widget Function(AvatarMedia) buildPreview;
 
   const _MediaViewerDialog({
@@ -8513,8 +6037,7 @@ class _MediaViewerDialog extends StatefulWidget {
     required this.allMedia,
     required this.initialIndex,
     required this.onCropRequest,
-    required this.globalPricing,
-    required this.onPricingRequest,
+    required this.buildPriceBadge,
     required this.buildPreview,
   });
 
@@ -8539,7 +6062,7 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
     // Wenn allMedia sich ändert, aktualisiere _currentMedia
     // Suche das Medium mit der gleichen ID (falls es aktualisiert wurde)
     final updatedMedia = widget.allMedia.firstWhere(
-      (m) => m.id == _currentMedia.id,
+      _currentMedia.isSameItem,
       orElse: () => widget.allMedia[_currentIndex],
     );
     if (updatedMedia != _currentMedia) {
@@ -8588,7 +6111,7 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
               child: InteractiveViewer(
                 child: Image.network(
                   _currentMedia.url,
-                  key: ValueKey(_currentMedia.id), // Key für Rebuild
+                  key: ValueKey(_currentMedia.identity),
                   fit: BoxFit.contain,
                 ),
               ),
@@ -8606,15 +6129,12 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
               poster: widget.buildPreview(_currentMedia),
             ),
 
-          // Preis-Badge unten mittig (nur Bild/Video)
-          if ((_currentMedia.type == AvatarMediaType.image ||
-              _currentMedia.type == AvatarMediaType.video))
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 12,
-              child: Center(child: _buildViewerPriceBadge(_currentMedia)),
-            ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 12,
+            child: Center(child: widget.buildPriceBadge(_currentMedia)),
+          ),
 
           // Left Arrow
           if (hasPrevious)
@@ -8702,62 +6222,6 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildViewerPriceBadge(AvatarMedia it) {
-    final price = it.resolvePrice(widget.globalPricing[it.type.name]);
-    final isFree = price.source == MediaPriceSource.free;
-    if (price.source == MediaPriceSource.unset) return const SizedBox.shrink();
-    final effectivePrice = price.amount;
-
-    String sym(String c) {
-      final u = c.toUpperCase();
-      return (u == 'USD' || c == '\$' || u == 'US\$')
-          ? String.fromCharCode(0x24)
-          : String.fromCharCode(0x20AC);
-    }
-
-    final symbol = sym(price.currency);
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: () => widget.onPricingRequest(it, (updated) {
-          // Refresh in Viewer: ersetze _currentMedia, falls gleiche ID
-          if (mounted && updated.isSameItem(_currentMedia)) {
-            setState(() {
-              _currentMedia = updated;
-            });
-          }
-        }),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [
-                Color(0xFFE91E63),
-                AppColors.lightBlue,
-                Color(0xFF00E5FF),
-              ],
-            ),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: Colors.white, width: 1),
-          ),
-          child: Text(
-            isFree
-                ? 'Kostenlos'
-                : '$symbol${effectivePrice.toStringAsFixed(2).replaceAll('.', ',')}',
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              height: 1.0,
-              letterSpacing: 0,
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -8879,30 +6343,99 @@ class _VideoDialogState extends State<_VideoDialog> {
 }
 
 // Video Thumbnail Selector Dialog Widget
+Future<void> showVideoThumbnailSelector({
+  required BuildContext context,
+  required String videoUrl,
+  String? previewUrl,
+  web.ProfileClipPreview? previewCache,
+  required String avatarId,
+  String? mediaId,
+  Future<String> Function()? resolveMediaId,
+  required ValueChanged<String> onComplete,
+  void Function(Duration position, Uint8List? frame)? onSelected,
+  int? initialPositionMs,
+  ValueChanged<int>? onPositionChanged,
+}) async {
+  assert((mediaId != null) != (resolveMediaId != null));
+  Future<void> save(Duration position) async {
+    final id = mediaId ?? await resolveMediaId!();
+    final token = await FirebaseAuth.instance.currentUser?.getIdToken();
+    if (token == null) throw StateError('Anmeldung erforderlich.');
+    final response = await http.post(
+      Uri.parse(
+        '${EnvService.cloudFunctionsBaseUrl()}/extractVideoFrameAtPosition',
+      ),
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $token',
+      },
+      body: jsonEncode({
+        'avatarId': avatarId,
+        'mediaId': id,
+        'videoUrl': videoUrl,
+        'timeInSeconds': position.inMilliseconds / 1000,
+      }),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('HTTP ${response.statusCode}');
+    }
+    final data = jsonDecode(response.body);
+    if (data['success'] != true || data['thumbUrl'] is! String) {
+      throw Exception(data['error'] ?? 'Unbekannter Fehler');
+    }
+    onComplete(data['thumbUrl'] as String);
+  }
+
+  final position = await showDialog<Duration>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => _VideoThumbnailSelectorDialog(
+      videoUrl: videoUrl,
+      previewUrl: previewUrl,
+      previewCache: previewCache,
+      onSave: save,
+      onSelected: onSelected,
+      initialPositionMs: initialPositionMs,
+      onPositionChanged: onPositionChanged,
+    ),
+  );
+  if (position != null) await save(position);
+}
+
 class _VideoThumbnailSelectorDialog extends StatefulWidget {
+  final String? previewUrl;
+  final web.ProfileClipPreview? previewCache;
+  final int? initialPositionMs;
+  final ValueChanged<int>? onPositionChanged;
   final String videoUrl;
-  final String avatarId;
-  final String mediaId;
-  final VoidCallback onComplete;
+  final Future<void> Function(Duration) onSave;
+  final void Function(Duration position, Uint8List? frame)? onSelected;
 
   const _VideoThumbnailSelectorDialog({
+    this.previewUrl,
+    this.previewCache,
+    this.initialPositionMs,
+    this.onPositionChanged,
     required this.videoUrl,
-    required this.avatarId,
-    required this.mediaId,
-    required this.onComplete,
+    required this.onSave,
+    this.onSelected,
   });
 
   @override
   State<_VideoThumbnailSelectorDialog> createState() =>
       _VideoThumbnailSelectorDialogState();
 }
+
 class _VideoThumbnailSelectorDialogState
     extends State<_VideoThumbnailSelectorDialog> {
+  late final _guidePreview = widget.previewCache ?? web.ProfileClipPreview();
   VideoPlayerController? _controller;
   bool _isLoading = true;
   bool _isGenerating = false;
-  double _currentPosition = 0.0;
-  String _currentTimeLabel = '0:00';
+  Duration _position = Duration.zero;
+  Duration? _pendingSeek;
+  bool _seeking = false;
+  bool _dragging = false;
   bool _showInfo = false;
 
   @override
@@ -8913,27 +6446,58 @@ class _VideoThumbnailSelectorDialogState
 
   Future<void> _initVideo() async {
     try {
-      _controller = VideoPlayerController.networkUrl(
-        Uri.parse(widget.videoUrl),
-      );
-      await _controller!.initialize();
+      final source = Uri.parse(widget.previewUrl ?? widget.videoUrl);
+      // The guide keeps a second player on the same video. A client-only
+      // fragment lets the frame surface identify this editor's HTML element.
+      final editorSource =
+          kIsWeb &&
+              widget.onSelected != null &&
+              source.fragment.isEmpty &&
+              (source.scheme == 'https' || source.scheme == 'http')
+          ? source.replace(fragment: 'hauau-poster-editor')
+          : source;
+      _controller = VideoPlayerController.networkUrl(editorSource);
+      try {
+        await _controller!.initialize();
+      } catch (_) {
+        if (!mounted ||
+            !kIsWeb ||
+            widget.onSelected == null ||
+            widget.previewUrl != null) {
+          rethrow;
+        }
+        final failed = _controller!;
+        _controller = null;
+        await failed.dispose();
+        if (!mounted) return;
+        final blob = await _guidePreview.prepare(widget.videoUrl);
+        if (!mounted) return;
+        _controller = VideoPlayerController.networkUrl(Uri.parse(blob));
+        await _controller!.initialize();
+      }
       if (!mounted) return;
       setState(() {
         _isLoading = false;
       });
 
-      // Listen to position changes
       _controller!.addListener(() {
-        if (mounted && _controller!.value.isInitialized) {
-          final pos = _controller!.value.position.inMilliseconds.toDouble();
-          final duration = _controller!.value.duration.inMilliseconds
-              .toDouble();
+        if (mounted && !_dragging && !_seeking && !_isGenerating) {
           setState(() {
-            _currentPosition = duration > 0 ? pos / duration : 0.0;
-            _currentTimeLabel = _formatDuration(_controller!.value.position);
+            _position = _controller!.value.position;
           });
         }
       });
+      final ms = widget.initialPositionMs;
+      if (ms != null && ms > 0) {
+        await _seek(
+          Duration(
+            milliseconds: ms.clamp(
+              0,
+              _controller!.value.duration.inMilliseconds,
+            ),
+          ),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       debugPrint('❌ Video-Initialisierung fehlgeschlagen: $e');
@@ -8949,6 +6513,25 @@ class _VideoThumbnailSelectorDialogState
     return '$minutes:${seconds.toString().padLeft(2, '0')}';
   }
 
+  Future<void> _seek(Duration position) async {
+    setState(() => _position = position);
+    _pendingSeek = position;
+    if (_seeking) return;
+    _seeking = true;
+    final player = _controller!;
+    try {
+      if (player.value.isPlaying) await player.pause();
+      while (mounted && _pendingSeek != null) {
+        final target = _pendingSeek!;
+        _pendingSeek = null;
+        await player.seekTo(target);
+      }
+    } finally {
+      _seeking = false;
+      if (mounted) setState(() {});
+    }
+  }
+
   Future<void> _generateThumbnail() async {
     if (_isGenerating ||
         _controller == null ||
@@ -8959,42 +6542,26 @@ class _VideoThumbnailSelectorDialogState
     setState(() {
       _isGenerating = true;
     });
-
     try {
-      final timeInSeconds = _controller!.value.position.inMilliseconds / 1000;
-      final token = await FirebaseAuth.instance.currentUser?.getIdToken();
-      if (token == null) throw StateError('Anmeldung erforderlich.');
-      final response = await http.post(
-        Uri.parse(
-          '${EnvService.cloudFunctionsBaseUrl()}/extractVideoFrameAtPosition',
-        ),
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer $token',
-        },
-        body: jsonEncode({
-          'avatarId': widget.avatarId,
-          'mediaId': widget.mediaId,
-          'videoUrl': widget.videoUrl,
-          'timeInSeconds': timeInSeconds,
-        }),
-      );
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        if (data['success'] == true) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              buildSuccessSnackBar('Vorschaubild erfolgreich erstellt!'),
-            );
-            widget.onComplete();
-            Navigator.pop(context);
-          }
-        } else {
-          throw Exception(data['error'] ?? 'Unbekannter Fehler');
-        }
-      } else {
-        throw Exception('HTTP ${response.statusCode}');
+      final player = _controller!;
+      await player.pause();
+      final position = await player.position ?? _position;
+      if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+      final onSelected = widget.onSelected;
+      if (onSelected != null) {
+        onSelected(
+          position,
+          web.currentVideoPoster(player.dataSource, position),
+        );
+        Navigator.pop(context, position);
+        return;
+      }
+      await widget.onSave(position);
+      if (mounted && ModalRoute.isCurrentOf(context) == true) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          buildSuccessSnackBar('Vorschaubild erfolgreich erstellt!'),
+        );
+        Navigator.pop(context);
       }
     } catch (e) {
       debugPrint('❌ Thumbnail-Generierung fehlgeschlagen: $e');
@@ -9015,6 +6582,7 @@ class _VideoThumbnailSelectorDialogState
   @override
   void dispose() {
     _controller?.dispose();
+    if (widget.previewCache == null) _guidePreview.dispose();
     super.dispose();
   }
 
@@ -9219,7 +6787,13 @@ class _VideoThumbnailSelectorDialogState
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              VideoPlayer(_controller!),
+                              if (widget.onPositionChanged != null)
+                                web.profileClipSurface(
+                                  _controller!.dataSource,
+                                  VideoPlayer(_controller!),
+                                )
+                              else
+                                VideoPlayer(_controller!),
                               Positioned(
                                 right: 12,
                                 bottom: 12,
@@ -9267,7 +6841,8 @@ class _VideoThumbnailSelectorDialogState
                                 right: 0,
                                 child: Center(
                                   child: TextButton(
-                                    onPressed: _isGenerating
+                                    onPressed:
+                                        _isGenerating || _dragging || _seeking
                                         ? null
                                         : _generateThumbnail,
                                     style: TextButton.styleFrom(
@@ -9294,12 +6869,12 @@ class _VideoThumbnailSelectorDialogState
                                         : ShaderMask(
                                             shaderCallback: (bounds) =>
                                                 const LinearGradient(
-                                              colors: [
-                                                Color(0xFFE91E63),
-                                                AppColors.lightBlue,
-                                                Color(0xFF00E5FF),
-                                              ],
-                                            ).createShader(bounds),
+                                                  colors: [
+                                                    Color(0xFFE91E63),
+                                                    AppColors.lightBlue,
+                                                    Color(0xFF00E5FF),
+                                                  ],
+                                                ).createShader(bounds),
                                             child: const Text(
                                               'Verwenden',
                                               style: TextStyle(
@@ -9351,15 +6926,24 @@ class _VideoThumbnailSelectorDialogState
                         trackHeight: 4.0,
                       ),
                       child: Slider(
-                        value: _currentPosition.clamp(0.0, 1.0),
-                        min: 0.0,
-                        max: 1.0,
-                        onChanged: (value) {
-                          if (_controller!.value.isInitialized) {
-                            final duration = _controller!.value.duration;
-                            final newPosition = duration * value;
-                            _controller!.seekTo(newPosition);
-                          }
+                        max: max(
+                          1,
+                          _controller!.value.duration.inMilliseconds,
+                        ).toDouble(),
+                        value: _position.inMilliseconds
+                            .clamp(
+                              0,
+                              _controller!.value.duration.inMilliseconds,
+                            )
+                            .toDouble(),
+                        onChangeStart: (_) => setState(() => _dragging = true),
+                        onChanged: _isGenerating
+                            ? null
+                            : (value) =>
+                                  _seek(Duration(milliseconds: value.round())),
+                        onChangeEnd: (value) {
+                          setState(() => _dragging = false);
+                          widget.onPositionChanged?.call(value.round());
                         },
                       ),
                     ),
@@ -9367,7 +6951,7 @@ class _VideoThumbnailSelectorDialogState
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Text(
-                          _currentTimeLabel,
+                          _formatDuration(_position),
                           style: const TextStyle(
                             color: Colors.white70,
                             fontSize: 12,
@@ -9392,59 +6976,4 @@ class _VideoThumbnailSelectorDialogState
       ),
     );
   }
-}
-
-// CustomPainter für statische Waveform (WIE Original-Thumbnail!)
-class _StaticWaveformPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = Colors.black.withValues(alpha: 0.6)
-      ..strokeWidth = 1.0
-      ..strokeCap = StrokeCap.square;
-
-    // Wie Original: Sehr dünn, sehr eng, viele Bars
-    final barWidth = 1.0;
-    final spacing = 1.5;
-    final totalBars = (size.width / (barWidth + spacing)).floor();
-
-    // Fixed seed für konsistentes Aussehen (wie ein echtes Audio-Thumbnail)
-    final random = Random(12345);
-
-    // Generiere Waveform-Muster mit realistischer Variation
-    for (int i = 0; i < totalBars; i++) {
-      final x = i * (barWidth + spacing);
-
-      // Realistische Höhenverteilung (wie echte Audio-Wellen)
-      double heightFactor;
-      final randomVal = random.nextDouble();
-
-      // Meistens mittlere bis niedrige Höhen (wie echte Audioformen)
-      if (randomVal < 0.05) {
-        // 5% sehr hohe Peaks
-        heightFactor = 0.85 + random.nextDouble() * 0.15;
-      } else if (randomVal < 0.15) {
-        // 10% hohe Peaks
-        heightFactor = 0.65 + random.nextDouble() * 0.2;
-      } else if (randomVal < 0.40) {
-        // 25% mittlere Höhen
-        heightFactor = 0.4 + random.nextDouble() * 0.25;
-      } else if (randomVal < 0.70) {
-        // 30% niedrig-mittlere Höhen
-        heightFactor = 0.25 + random.nextDouble() * 0.15;
-      } else {
-        // 30% sehr niedrige Höhen
-        heightFactor = 0.1 + random.nextDouble() * 0.15;
-      }
-
-      final barHeight = size.height * heightFactor;
-      final y1 = (size.height - barHeight) / 2;
-      final y2 = y1 + barHeight;
-
-      canvas.drawLine(Offset(x, y1), Offset(x, y2), paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

@@ -461,6 +461,8 @@ if __name__ == "__main__":
 @app.function(secrets=secrets)
 @modal.fastapi_endpoint(method="POST")
 def join(data: dict):
+    if os.getenv("LIVE_VOICE_CHAT") != "1":
+        return {"status": "ignored"}
     """
     Webhook: Startet Agent ODER Health Check
     

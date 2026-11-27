@@ -18,7 +18,8 @@
 
   <meta charset="UTF-8">
   <script>
-    if (location.hash.split('?')[0] === '#/media-gallery') {
+    const initialRoute = location.hash.split('?')[0];
+    if (['#/media-gallery', '#/avatar-list', '#/home', '#/explore'].includes(initialRoute)) {
       document.documentElement.style.backgroundColor = '#000';
     }
   </script>
@@ -36,28 +37,67 @@
   <link rel="icon" type="image/png" href="/favicon.png"/>
 
   <title>hauau - HOW•ARE•U</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
+  <link rel="preload" href="avatar-list-start.js" as="script">
+  <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
+  <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="manifest" href="manifest.json">
   
   <!-- Google Sign-In Client ID -->
   <meta name="google-signin-client_id" content="590744030274-d2dcc5434d73cb483b31db.apps.googleusercontent.com">
   
-  <!-- Google Sign-In Script -->
-  <script src="https://apis.google.com/js/platform.js" async defer></script>
 </head>
 <body>
-  <script src='https://cdn.jsdelivr.net/npm/pdfjs-dist@4.6.82/build/pdf.min.mjs' type='module'></script>
-  <script type='module'>
-  var { pdfjsLib } = globalThis;
-  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.6.82/build/pdf.worker.mjs';
-
-  var pdfRenderOptions = {
-    cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.6.82/cmaps/',
-    cMapPacked: true,
-  }
+  <script>
+    if (['#/avatar-list', '#/home', '#/explore'].includes(initialRoute)) {
+      const host = document.createElement('div');
+      host.id = initialRoute === '#/avatar-list' ? 'avatar-list-start' : 'home-start';
+      document.body.append(host);
+    }
   </script>
-  
-  <!-- Web Audio Recording für STT -->
-  <script src="stt_recorder.js"></script>
+  <script src="avatar-list-start.js" defer></script>
+  <script>
+    function loadOnDemand(url, configure) {
+      let pending;
+      let attempts = 0;
+      return () => {
+        if (!pending) {
+          const src = new URL(url, document.baseURI);
+          // A browser can remember a failed module import for the whole page.
+          if (attempts > 0) src.searchParams.set('retry', String(attempts));
+          attempts++;
+          pending = import(src.href).then(configure).catch(error => {
+            pending = undefined;
+            throw error;
+          });
+        }
+        return pending;
+      };
+    }
+
+    const pdfBase = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.6.82/';
+    window.hauauLoadPdfJs = loadOnDemand(pdfBase + 'build/pdf.min.mjs', pdf => {
+      pdf.GlobalWorkerOptions.workerSrc = pdfBase + 'build/pdf.worker.mjs';
+      window.pdfjsLib = pdf;
+      window.pdfRenderOptions = {cMapUrl: pdfBase + 'cmaps/', cMapPacked: true};
+    });
+
+    const loadHeifDecoder = loadOnDemand('profile-heif.js', module => module.decodeProfileHeif);
+    window.hauauDecodeProfileHeif = async (bytes, maxEdge) =>
+      (await loadHeifDecoder())(bytes, maxEdge);
+
+    const loadProfileCut = loadOnDemand('profile-video-cut.js', module => module.cutProfileVideo);
+    window.hauauCutProfileVideo = async (...args) => (await loadProfileCut())(...args);
+
+    const loadRecorder = loadOnDemand('stt_recorder.js');
+    window.isWebAudioRecordingSupported = () =>
+      !!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
+    window.startWebAudioRecording = async () =>
+      (await loadRecorder()).startWebAudioRecording();
+    window.stopWebAudioRecording = async () =>
+      (await loadRecorder()).stopWebAudioRecording();
+  </script>
   
   <script src="flutter_bootstrap.js" async></script>
 </body>

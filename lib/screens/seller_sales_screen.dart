@@ -4,6 +4,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import '../theme/app_theme.dart';
 import '../models/earnings_model.dart';
 import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
 
 /// Verkäufe des Users (nach Avatar filterbar)
 class SellerSalesScreen extends StatefulWidget {
@@ -33,6 +35,7 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
         .where('userId', isEqualTo: userId)
         .get();
 
+    if (!mounted || FirebaseAuth.instance.currentUser?.uid != userId) return;
     setState(() {
       _avatars = {
         for (var doc in snapshot.docs)
@@ -140,6 +143,11 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
   }
 
   Widget _buildSaleCard(Sale sale) {
+    final locale = context.watch<LocalizationService>();
+    final money = NumberFormat.simpleCurrency(
+      locale: locale.activeCode,
+      name: 'EUR',
+    );
     final avatarName = _avatars[sale.avatarId] ?? 'Unbekannt';
 
     return Container(
@@ -190,7 +198,7 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Text(
-                      '+${sale.sellerEarnings.toStringAsFixed(2)} €',
+                      money.format(sale.sellerEarnings),
                       style: const TextStyle(
                         color: Colors.green,
                         fontSize: 18,
@@ -198,7 +206,7 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
                       ),
                     ),
                     Text(
-                      '${sale.credits} Credits',
+                      '${sale.stripeFee == null ? sale.credits : (sale.sellerEarnings * 100).round()} Credits',
                       style: TextStyle(
                         color: Colors.white.withValues(alpha: 0.6),
                         fontSize: 12,
@@ -219,6 +227,16 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
               ),
             ),
             const SizedBox(height: 8),
+            if (sale.stripeFee != null) ...[
+              Text('${locale.t('wallet.gross')}  ${money.format(sale.amount)}'),
+              Text(
+                '${locale.t('wallet.processingFee')}  ${money.format(sale.adjustedStripeFeeCents == null ? sale.stripeFee! : sale.adjustedStripeFeeCents! / 100)}',
+              ),
+              if (sale.reversedGrossCents != 0)
+                Text(
+                  '${locale.t('wallet.reversal')}  ${money.format(sale.reversedGrossCents / 100)}',
+                ),
+            ],
             // Details
             Row(
               children: [
@@ -243,7 +261,7 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
                 ),
                 const SizedBox(width: 4),
                 Text(
-                  'Provision: ${sale.platformFee.toStringAsFixed(2)} €',
+                  'Hauau  ${money.format(sale.adjustedPlatformFeeCents == null ? sale.platformFee : sale.adjustedPlatformFeeCents! / 100)}',
                   style: TextStyle(
                     color: Colors.red.withValues(alpha: 0.8),
                     fontSize: 13,

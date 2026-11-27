@@ -79,6 +79,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
 
   // Optional: Mapping URL -> thumbUrl aus Media-Dokumenten (Backend-Thumbs)
   final String? Function(String url)? thumbUrlForMedia;
+  final bool posterMetadataReady;
 
   const DetailsVideoMediaSection({
     super.key,
@@ -103,6 +104,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
     this.onTrimHeroVideo,
     this.onTrimVideo,
     this.thumbUrlForMedia,
+    this.posterMetadataReady = true,
   });
 
   @override
@@ -307,36 +309,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
                                               )
                                             : AspectRatio(
                                                 aspectRatio: 9 / 16,
-                                                child: kIsWeb
-                                                    ? _buildWebThumbnail(hero)
-                                                    : FutureBuilder<Uint8List?>(
-                                                        future:
-                                                            thumbnailForRemote(
-                                                              hero,
-                                                            ),
-                                                        builder: (context, snapshot) {
-                                                          if (snapshot
-                                                                  .hasData &&
-                                                              snapshot.data !=
-                                                                  null) {
-                                                            return Image.memory(
-                                                              snapshot.data!,
-                                                              fit: BoxFit.cover,
-                                                            );
-                                                          }
-                                                          return Container(
-                                                            color:
-                                                                Colors.black26,
-                                                            child: const Icon(
-                                                              Icons
-                                                                  .play_circle_outline,
-                                                              color: Colors
-                                                                  .white70,
-                                                              size: 64,
-                                                            ),
-                                                          );
-                                                        },
-                                                      ),
+                                                child: _buildThumbnail(hero),
                                               ),
                                       );
                                     },
@@ -633,23 +606,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                // Hero-Thumbnail als statisches Bild
-                // Web: nutze Backend-ThumbUrl (Image.network),
-                // native: weiterhin lokales Video-Thumbnail (Image.memory)
-                if (kIsWeb)
-                  _buildWebThumbnail(url)
-                else
-                  FutureBuilder<Uint8List?>(
-                    future: thumbnailForRemote(url),
-                    builder: (context, snapshot) {
-                      if (snapshot.hasData &&
-                          snapshot.data != null &&
-                          snapshot.data!.isNotEmpty) {
-                        return Image.memory(snapshot.data!, fit: BoxFit.cover);
-                      }
-                      return Container(color: Colors.black26);
-                    },
-                  ),
+                _buildThumbnail(url),
                 // Trash Icon (unten rechts) – Hero immer mit Trash, unabhängig von Trim-Status
                 Positioned(
                   right: 6,
@@ -771,22 +728,7 @@ class DetailsVideoMediaSection extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // Thumbnail: Web nutzt Backend-ThumbUrl (Image.network),
-            // native Plattformen weiterhin lokales Video-Thumbnail (Image.memory)
-            if (kIsWeb)
-              _buildWebThumbnail(url)
-            else
-              FutureBuilder<Uint8List?>(
-                future: thumbnailForRemote(url),
-                builder: (context, snapshot) {
-                  if (snapshot.hasData &&
-                      snapshot.data != null &&
-                      snapshot.data!.isNotEmpty) {
-                    return Image.memory(snapshot.data!, fit: BoxFit.cover);
-                  }
-                  return Container(color: Colors.black26);
-                },
-              ),
+            _buildThumbnail(url),
             Positioned.fill(
               child: Material(
                 color: Colors.transparent,
@@ -878,18 +820,65 @@ class DetailsVideoMediaSection extends StatelessWidget {
     return '${twoDigits(minutes)}:${twoDigits(seconds)}';
   }
 
-  Widget _buildWebThumbnail(String url) {
+  Widget _buildThumbnail(String url) => DetailsVideoThumbnail(
+    url: url,
+    avatarId: avatarId,
+    candidate: thumbUrlForMedia?.call(url),
+    posterMetadataReady: posterMetadataReady,
+    thumbnailForRemote: thumbnailForRemote,
+    videoControllerForThumb: videoControllerForThumb,
+  );
+}
+
+class DetailsVideoThumbnail extends StatelessWidget {
+  const DetailsVideoThumbnail({
+    super.key,
+    required this.url,
+    required this.avatarId,
+    required this.candidate,
+    required this.posterMetadataReady,
+    required this.thumbnailForRemote,
+    required this.videoControllerForThumb,
+  });
+
+  final String url, avatarId;
+  final String? candidate;
+  final bool posterMetadataReady;
+  final Future<Uint8List?> Function(String) thumbnailForRemote;
+  final Future<VideoPlayerController?> Function(String) videoControllerForThumb;
+
+  @override
+  Widget build(BuildContext context) {
+    final poster = candidate?.split('?').first == url.split('?').first
+        ? null
+        : candidate;
+    if (!kIsWeb && (poster == null || poster.isEmpty)) {
+      return posterMetadataReady
+          ? _nativeFrame(url)
+          : Container(color: Colors.black26);
+    }
     return Image(
       image: GalleryVideoPoster(
         avatarId: avatarId,
         mediaId: url,
         videoUrl: url,
-        thumbnailUrl: thumbUrlForMedia?.call(url),
+        thumbnailUrl: poster,
       ),
       fit: BoxFit.cover,
-      errorBuilder: (context, error, stack) => _buildPlayerFallback(url),
+      errorBuilder: (context, error, stack) =>
+          kIsWeb ? _buildPlayerFallback(url) : _nativeFrame(url),
     );
   }
+
+  Widget _nativeFrame(String url) => FutureBuilder<Uint8List?>(
+    future: thumbnailForRemote(url),
+    builder: (context, snapshot) {
+      final bytes = snapshot.data;
+      return bytes != null && bytes.isNotEmpty
+          ? Image.memory(bytes, fit: BoxFit.cover)
+          : Container(color: Colors.black26);
+    },
+  );
 
   Widget _buildPlayerFallback(String url) {
     return FutureBuilder<VideoPlayerController?>(

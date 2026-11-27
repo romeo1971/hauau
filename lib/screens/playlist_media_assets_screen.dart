@@ -2,12 +2,16 @@ import 'package:flutter/material.dart';
 import 'dart:async';
 import 'package:video_player/video_player.dart';
 import 'package:firebase_storage/firebase_storage.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import '../services/doc_thumb_service.dart';
 import '../services/avatar_section_session.dart';
 import '../widgets/media/gallery_video_poster.dart';
+import '../widgets/media/playlist_audio.dart';
 import '../models/media_models.dart';
-import '../models/avatar_data.dart';
+import '../models/playlist_media_links.dart';
+import '../widgets/media/confirm_playlist_asset_removal.dart';
+import '../services/localization_service.dart';
+import 'package:provider/provider.dart';
+import '../models/profile_media.dart';
 import '../services/media_service.dart';
 import '../services/playlist_service.dart';
 import '../theme/app_theme.dart';
@@ -31,8 +35,12 @@ class PlaylistMediaAssetsScreen extends StatefulWidget {
 class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
   final _mediaSvc = MediaService();
   final _playlistSvc = PlaylistService();
+  // Shared by this picker visit. Firebase lists a directory, never a filename prefix.
+  final _thumbFolders = <(String, AvatarMediaType), Future<ListResult>>{};
   List<AvatarMedia> _all = [];
-  final List<String> _selected = [];
+  final _selected = <(String, AvatarMediaType, String)>{};
+  late PlaylistMediaLinks _links;
+  bool _saving = false;
   String _tab = 'images';
   bool _portrait = true;
   final TextEditingController _search = TextEditingController();
@@ -40,13 +48,8 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
   final Map<String, VideoPlayerController> _videoCtrls = {};
   final _thumbnailLookups =
       <(String, AvatarMediaType, String, String), Future<String?>>{};
-  final Map<String, VideoPlayerController> _audioCtrls = {};
-  final Map<String, Duration> _audioDurations = {};
-  String? _playingAudioUrl;
-  final Map<String, Duration> _audioCurrent = {};
-  final Set<String> _audioHasListener = {};
-  Timer? _audioTicker;
-  bool _isDirty = false; // Trackt ob Änderungen vorgenommen wurden
+  final _audio = PlaylistAudio();
+  StreamSubscription<Map<String, dynamic>>? _settingsChanges;
 
   @override
   void initState() {
@@ -59,40 +62,23 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
 
   @override
   void dispose() {
+    _settingsChanges?.cancel();
     for (final c in _videoCtrls.values) {
       c.dispose();
     }
     _videoCtrls.clear();
-    for (final c in _audioCtrls.values) {
-      c.dispose();
-    }
-    _audioCtrls.clear();
-    try {
-      _audioTicker?.cancel();
-    } catch (_) {}
+    _audio.dispose();
     _search.dispose();
     super.dispose();
   }
 
   Future<void> _load() async {
-    // Optional: Inkonsistenzen bereinigen (Assets ohne Media)
-    if (widget.playlistId != null) {
-      try {
-        await _playlistSvc.pruneTimelineData(
-          widget.avatarId,
-          widget.playlistId!,
-        );
-      } catch (_) {}
-    }
-
     // Hero-URLs laden (imageUrls/videoUrls aus AvatarData)
     Set<String> heroUrls = {};
     try {
       final doc = await AvatarSectionSession.avatar(widget.avatarId);
       if (doc.exists) {
-        final data = AvatarData.fromMap({'id': doc.id, ...doc.data()!});
-        heroUrls.addAll(data.imageUrls);
-        heroUrls.addAll(data.videoUrls);
+        heroUrls = ProfileMedia.galleryExclusions(doc.data());
       }
     } catch (e) {
       debugPrint('❌ Fehler beim Laden der Hero-URLs: $e');
@@ -102,18 +88,37 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
       widget.avatarId,
       visit: AvatarSectionSession.lookup(widget.avatarId),
     );
+    final rows = widget.playlistId == null
+        ? <Map<String, dynamic>>[]
+        : await _playlistSvc.listAssets(widget.avatarId, widget.playlistId!);
     if (!mounted) return;
-    // Filtere Hero-Images/Videos und voiceClone-Audios heraus
-    final filtered = list
-        .where(
-          (m) =>
-              !heroUrls.contains(m.url) &&
-              m.voiceClone != true, // Filtere voiceClone-Audios
-        )
-        .toList();
+    _links = PlaylistMediaLinks(list, rows);
+    final visit = AvatarSectionSession.lookup(widget.avatarId);
+    void showEligible(Set<String> excluded) {
+      _all = list
+          .where(
+            (m) =>
+                m.voiceClone != true &&
+                !excluded.contains(ProfileMedia.galleryKey(m.url)),
+          )
+          .toList();
+    }
+
+    _settingsChanges = visit?.gallerySettingsChanges.listen((fields) {
+      if (mounted) {
+        setState(() => showEligible(ProfileMedia.galleryExclusions(fields)));
+      }
+    });
     setState(() {
-      _all = filtered;
-      _selected.addAll(widget.preselected.map((e) => e.id));
+      showEligible(
+        visit?.avatarFields == null
+            ? heroUrls
+            : ProfileMedia.galleryExclusions(visit!.avatarFields),
+      );
+      final selected = widget.playlistId == null
+          ? widget.preselected
+          : _links.rows.keys.map(_links.forAsset).whereType<AvatarMedia>();
+      _selected.addAll(selected.map((e) => e.identity));
     });
   }
 
@@ -122,7 +127,10 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     return WillPopScope(
       onWillPop: () async {
         // Beim Zurückgehen aktuelle Auswahl als Ergebnis zurückgeben
-        final result = _all.where((m) => _selected.contains(m.id)).toList();
+        if (_saving) return false;
+        final result = _all
+            .where((m) => _selected.contains(m.identity))
+            .toList();
         Navigator.pop(context, result);
         return false;
       },
@@ -343,18 +351,9 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
           itemCount: items.length,
           itemBuilder: (ctx, i) {
             final m = items[i];
-            final sel = _selected.contains(m.id);
+            final sel = _selected.contains(m.identity);
             return GestureDetector(
-              onTap: () async {
-                setState(() {
-                  if (sel) {
-                    _selected.remove(m.id);
-                  } else {
-                    _selected.insert(0, m.id);
-                  }
-                });
-                await _persistSelection();
-              },
+              onTap: _saving ? null : () => _toggleAsset(m, selected: sel),
               child: Column(
                 children: [
                   // Kachel oben
@@ -391,65 +390,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
                   if (_tab == 'audio')
                     Padding(
                       padding: const EdgeInsets.only(top: 6),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Builder(
-                            builder: (_) {
-                              final isPlaying =
-                                  _playingAudioUrl == m.url &&
-                                  ((_audioCtrls[m.url]?.value.isPlaying) ==
-                                      true);
-                              if (isPlaying) {
-                                return IconButton(
-                                  icon: const Icon(Icons.pause, size: 18),
-                                  color: Colors.white70,
-                                  onPressed: () => _pauseAudio(m),
-                                  tooltip: 'Pause',
-                                );
-                              }
-                              // Play: benutze das gewohnte runde Gradient-Icon
-                              return Tooltip(
-                                message: 'Abspielen',
-                                child: InkWell(
-                                  onTap: () => _playAudio(m),
-                                  borderRadius: BorderRadius.circular(20),
-                                  child: Container(
-                                    width: 28,
-                                    height: 28,
-                                    decoration: const BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      gradient: LinearGradient(
-                                        begin: Alignment.topLeft,
-                                        end: Alignment.bottomRight,
-                                        colors: [
-                                          Color(0xFFE91E63),
-                                          AppColors.lightBlue,
-                                          Color(0xFF00E5FF),
-                                        ],
-                                        stops: [0.0, 0.6, 1.0],
-                                      ),
-                                    ),
-                                    child: const Center(
-                                      child: Icon(
-                                        Icons.play_arrow,
-                                        size: 16,
-                                        color: Colors.white,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.replay, size: 18),
-                            color: Colors.white54,
-                            onPressed: () => _restartAudio(m),
-                            tooltip: 'Neu starten',
-                          ),
-                        ],
-                      ),
+                      child: PlaylistAudioControls(_audio, m.url),
                     ),
                 ],
               ),
@@ -467,7 +408,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
         Image(
           image: GalleryVideoPoster(
             avatarId: widget.avatarId,
-            mediaId: media.id,
+            mediaId: media.documentId,
             videoUrl: media.url,
             thumbnailUrl: thumbUrl,
           ),
@@ -500,6 +441,14 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     );
   }
 
+  Future<String?> _thumbnailFor(AvatarMedia media) =>
+      _thumbnailLookups.putIfAbsent((
+        media.avatarId,
+        media.type,
+        media.documentId,
+        media.url,
+      ), () => _missingThumbnail(media));
+
   Widget _buildMediaCard(AvatarMedia m) {
     switch (m.type) {
       case AvatarMediaType.image:
@@ -507,12 +456,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
       case AvatarMediaType.video:
         if ((m.thumbUrl ?? '').isNotEmpty) return _videoPreview(m, m.thumbUrl);
         return FutureBuilder<String?>(
-          future: _thumbnailLookups.putIfAbsent((
-            widget.avatarId,
-            m.type,
-            m.id,
-            m.url,
-          ), () => _findVideoThumbFromStorage(widget.avatarId, m.id)),
+          future: _thumbnailFor(m),
           builder: (context, snapshot) => _videoPreview(m, snapshot.data),
         );
       case AvatarMediaType.document:
@@ -525,12 +469,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
         }
         // Kein Thumb: Erzeuge live und speichere dauerhaft
         return FutureBuilder<String?>(
-          future: _thumbnailLookups.putIfAbsent((
-            widget.avatarId,
-            m.type,
-            m.id,
-            m.url,
-          ), () => _generateAndStoreDocThumb(m)),
+          future: _thumbnailFor(m),
           builder: (ctx, snap) {
             final url = snap.data;
             if (url != null && url.isNotEmpty) {
@@ -566,20 +505,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
                   style: const TextStyle(color: Colors.white70, fontSize: 12),
                 ),
                 const SizedBox(height: 4),
-                Builder(
-                  builder: (_) {
-                    final cur = _audioCurrent[m.url] ?? Duration.zero;
-                    final tot = _audioDurations[m.url] ?? Duration.zero;
-                    return Text(
-                      '${_fmtDur(cur)} / ${_fmtDur(tot)}',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Colors.white60,
-                        fontSize: 12,
-                      ),
-                    );
-                  },
-                ),
+                PlaylistAudioTime(_audio, m.url),
               ],
             ),
           ),
@@ -612,91 +538,6 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     );
   }
 
-  Future<VideoPlayerController> _audioControllerFor(String url) async {
-    if (_audioCtrls.containsKey(url)) return _audioCtrls[url]!;
-    final c = VideoPlayerController.networkUrl(Uri.parse(url));
-    await c.initialize();
-    c.setVolume(1);
-    _audioCtrls[url] = c;
-    _audioDurations[url] = c.value.duration;
-    if (!_audioHasListener.contains(url)) {
-      c.addListener(() {
-        final v = c.value;
-        _audioCurrent[url] = v.position;
-        _audioDurations[url] = v.duration;
-        if (mounted) setState(() {});
-        if (!v.isPlaying && v.position >= v.duration && mounted) {
-          if (_playingAudioUrl == url) {
-            setState(() => _playingAudioUrl = null);
-          }
-        }
-      });
-      _audioHasListener.add(url);
-    }
-    return c;
-  }
-
-  Future<void> _stopAllAudiosExcept(String? keepUrl) async {
-    for (final entry in _audioCtrls.entries) {
-      if (keepUrl != null && entry.key == keepUrl) continue;
-      try {
-        await entry.value.pause();
-      } catch (_) {}
-    }
-    if (keepUrl == null) {
-      _playingAudioUrl = null;
-    } else if (_playingAudioUrl != keepUrl) {
-      _playingAudioUrl = keepUrl;
-    }
-  }
-
-  Future<void> _playAudio(AvatarMedia m) async {
-    final c = await _audioControllerFor(m.url);
-    await _stopAllAudiosExcept(m.url);
-    await c.play();
-    _audioTicker ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
-      final url = _playingAudioUrl;
-      if (url == null) return;
-      final c = _audioCtrls[url];
-      if (c != null) {
-        _audioCurrent[url] = c.value.position;
-        _audioDurations[url] = c.value.duration;
-      }
-      if (!mounted) return;
-      setState(() {});
-    });
-    setState(() => _playingAudioUrl = m.url);
-  }
-
-  Future<void> _pauseAudio(AvatarMedia m) async {
-    final c = await _audioControllerFor(m.url);
-    await c.pause();
-    setState(() {
-      if (_playingAudioUrl == m.url) _playingAudioUrl = null;
-    });
-    if (_playingAudioUrl == null) {
-      try {
-        _audioTicker?.cancel();
-      } catch (_) {}
-      _audioTicker = null;
-    }
-  }
-
-  Future<void> _restartAudio(AvatarMedia m) async {
-    final c = await _audioControllerFor(m.url);
-    await _stopAllAudiosExcept(m.url);
-    await c.seekTo(Duration.zero);
-    await c.play();
-    setState(() => _playingAudioUrl = m.url);
-  }
-
-  String _fmtDur(Duration d) {
-    final s = d.inSeconds;
-    final mm = (s ~/ 60).toString().padLeft(2, '0');
-    final ss = (s % 60).toString().padLeft(2, '0');
-    return '$mm:$ss';
-  }
-
   Future<VideoPlayerController> _videoControllerFor(String url) async {
     if (_videoCtrls.containsKey(url)) return _videoCtrls[url]!;
     final c = VideoPlayerController.networkUrl(Uri.parse(url));
@@ -706,102 +547,121 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     return c;
   }
 
-  Future<String?> _findVideoThumbFromStorage(
-    String avatarId,
-    String mediaId,
-  ) async {
+  Future<String?> _missingThumbnail(AvatarMedia media) async {
+    final type = media.type;
+    final avatar = media.avatarId;
+    final folder = FirebaseStorage.instance.ref(
+      'avatars/$avatar/${MediaService.collectionName(type)}/thumbs',
+    );
+    final key = (avatar, type);
+    final pending = _thumbFolders.putIfAbsent(key, folder.listAll);
     try {
-      final prefix = 'avatars/$avatarId/videos/thumbs/$mediaId';
-      final bucket = FirebaseStorage.instance.ref();
-      final list = await bucket.child(prefix).listAll();
-      if (list.items.isEmpty) return null;
-      final ref = list.items.first;
-      final url = await ref.getDownloadURL();
-      try {
-        await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(avatarId)
-            .collection('media')
-            .doc(mediaId)
-            .set({'thumbUrl': url}, SetOptions(merge: true));
-      } catch (_) {}
-      return url;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<String?> _findDocThumbFromStorage(
-    String avatarId,
-    String mediaId,
-  ) async {
-    try {
-      final prefix = 'avatars/$avatarId/documents/thumbs/$mediaId';
-      final bucket = FirebaseStorage.instance.ref();
-      final list = await bucket.child(prefix).listAll();
-      if (list.items.isEmpty) return null;
-      // wähle erstes (oder bestes) Element
-      final ref = list.items.first;
-      final url = await ref.getDownloadURL();
-      // Persistiere thumbUrl in Firestore, damit UI und Filter konsistent sind
-      try {
-        await FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(avatarId)
-            .collection('media')
-            .doc(mediaId)
-            .set({'thumbUrl': url}, SetOptions(merge: true));
-      } catch (_) {}
-      return url;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  // Generiert fehlende Dokument-Thumbs (gleiche Pipeline wie Galerie)
-  Future<String?> _generateAndStoreDocThumb(AvatarMedia m) async {
-    try {
-      if ((m.thumbUrl ?? '').isNotEmpty) return m.thumbUrl;
-      // 1) vorhandene Thumb-Datei?
-      final existing = await _findDocThumbFromStorage(widget.avatarId, m.id);
-      if (existing != null && existing.isNotEmpty) return existing;
-      // 2) neu generieren und speichern
-      final result = await DocThumbService.generateAndStoreThumb(
-        widget.avatarId,
-        m,
-      );
-      return result?['thumbUrl'] as String?;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<void> _persistSelection() async {
-    if (widget.playlistId == null) {
-      return; // ohne Playlist kein direktes Speichern
-    }
-    final docs = _all
-        .where((m) => _selected.contains(m.id))
-        .map(
-          (m) => {
-            'id': m.id,
-            'mediaId': m.id,
-            'thumbUrl': m.thumbUrl ?? m.url,
-            'aspectRatio': m.aspectRatio,
-            'type': m.type.name,
-            'createdAt': DateTime.now().millisecondsSinceEpoch,
-          },
-        )
-        .toList();
-    try {
-      await _playlistSvc.setAssets(widget.avatarId, widget.playlistId!, docs);
-      if (mounted) setState(() => _isDirty = false);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Speichern: $e')));
+      final listing = await pending;
+      // Legacy uploads can have an embedded ID distinct from their document key.
+      // A flat basename may also match two IDs (e.g. "x" and "x_123").
+      final neighbours = _links.media
+          .where((m) => m.type == type && !m.isSameItem(media))
+          .expand((m) => [m.id, m.documentId])
+          .toSet();
+      final ids = {media.id, media.documentId}..removeAll(neighbours);
+      final candidates = listing.items
+          .where(
+            (file) =>
+                ids.any(
+                  (id) => DocThumbService.matchesThumbnail(file.name, id),
+                ) &&
+                !neighbours.any(
+                  (id) => DocThumbService.matchesThumbnail(file.name, id),
+                ),
+          )
+          .toList();
+      for (final dir in listing.prefixes.where(
+        (dir) => ids.contains(dir.name),
+      )) {
+        final nested = await dir.listAll();
+        candidates.addAll(
+          nested.items.where(
+            (file) => RegExp(
+              r'\.(png|jpe?g|webp)$',
+              caseSensitive: false,
+            ).hasMatch(file.name),
+          ),
+        );
       }
+      if (candidates.isNotEmpty) {
+        Reference winner = candidates.first;
+        if (candidates.length > 1) {
+          final dated = await Future.wait(
+            candidates.map(
+              (file) async => (
+                file,
+                (await file.getMetadata()).updated?.millisecondsSinceEpoch ?? 0,
+              ),
+            ),
+          );
+          dated.sort((a, b) => b.$2.compareTo(a.$2));
+          winner = dated.first.$1;
+        }
+        return await _mediaSvc.attachMissingThumbnail(
+          media,
+          await winner.getDownloadURL(),
+        );
+      }
+      if (type == AvatarMediaType.document) {
+        return await DocThumbService.generateAndStoreThumb(media);
+      }
+      return null;
+    } on FirebaseException {
+      if (identical(_thumbFolders[key], pending)) _thumbFolders.remove(key);
+      return null;
+    }
+  }
+
+  Future<void> _toggleAsset(AvatarMedia media, {required bool selected}) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      final playlist = widget.playlistId;
+      if (playlist != null) {
+        if (selected && !await confirmPlaylistAssetRemoval(context, media))
+          return;
+        final rows = selected
+            ? [for (final key in _links.keysFor(media)) _links.rows[key]!]
+            : [_links.newAsset(media)];
+        for (final row in rows) {
+          await _playlistSvc.changeAsset(
+            widget.avatarId,
+            playlist,
+            row,
+            remove: selected,
+          );
+          if (selected) {
+            _links.rows.remove(row['id']);
+          } else {
+            _links.rows[row['id'] as String] = row;
+          }
+        }
+      }
+      if (!mounted) return;
+      setState(
+        () => selected
+            ? _selected.remove(media.identity)
+            : _selected.add(media.identity),
+      );
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.read<LocalizationService>().t(
+                'avatars.details.saveFailed',
+              ),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 }

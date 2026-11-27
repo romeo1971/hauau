@@ -4,10 +4,15 @@ library;
 
 import 'dart:io';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'user_service.dart';
 import '../models/user_profile.dart';
+
+bool isPrincipalAdminEmail(String? email) =>
+    email?.trim().toLowerCase() == 'struppilog@gmail.com';
 
 class AuthService {
   static final AuthService _instance = AuthService._internal();
@@ -37,81 +42,108 @@ class AuthService {
   /// User Display Name
   String? get userDisplayName => currentUser?.displayName;
 
+  // A same-tab handoff must let verification mail and profile writes finish.
+  Future<UserCredential?>? _pendingSignIn;
+  Future<UserCredential?>? get pendingSignIn => _pendingSignIn;
+
+  Future<UserCredential?> _completeSignIn(
+    Future<UserCredential?> Function() submit,
+  ) {
+    final work = submit();
+    _pendingSignIn = work;
+    return work.whenComplete(() {
+      if (identical(work, _pendingSignIn)) _pendingSignIn = null;
+    });
+  }
+
   /// E-Mail/Passwort Login
   Future<UserCredential?> signInWithEmailAndPassword({
     required String email,
     required String password,
-  }) async {
-    try {
-      final userCredential = await _auth.signInWithEmailAndPassword(
-        email: email,
-        password: password,
-      );
+  }) => _completeSignIn(() async {
+    final userCredential = await _auth.signInWithEmailAndPassword(
+      email: email,
+      password: password,
+    );
 
-      // E-Mail-Verifizierung prüfen
-      if (!userCredential.user!.emailVerified) {
-        await signOut();
-        throw FirebaseAuthException(
-          code: 'email-not-verified',
-          message: 'Bitte bestätige zuerst deine E-Mail-Adresse.',
-        );
+    // E-Mail-Verifizierung prüfen
+    if (!userCredential.user!.emailVerified) {
+      // The admin entry verifies the email before the server grants any role.
+      if (isPrincipalAdminEmail(userCredential.user!.email)) {
+        return userCredential;
       }
-      // Sicherstellen, dass ein User-Dokument existiert (Backfill für Alt-Accounts)
-      await createUserProfile(userCredential.user!);
-      return userCredential;
-    } on FirebaseAuthException {
-      rethrow;
+      await signOut();
+      throw FirebaseAuthException(
+        code: 'email-not-verified',
+        message: 'Bitte bestätige zuerst deine E-Mail-Adresse.',
+      );
     }
-  }
+    // Sicherstellen, dass ein User-Dokument existiert (Backfill für Alt-Accounts)
+    await createUserProfile(userCredential.user!);
+    return userCredential;
+  });
 
   /// E-Mail/Passwort Registrierung
   Future<UserCredential?> createUserWithEmailAndPassword({
     required String email,
     required String password,
-  }) async {
-    try {
-      final userCredential = await _auth.createUserWithEmailAndPassword(
-        email: email,
-        password: password,
-      );
+    String? registrationLanguage,
+  }) => _completeSignIn(() async {
+    final userCredential = await _auth.createUserWithEmailAndPassword(
+      email: email,
+      password: password,
+    );
 
-      // E-Mail-Verifizierung senden
-      await userCredential.user?.sendEmailVerification();
+    // E-Mail-Verifizierung senden
+    await userCredential.user?.sendEmailVerification();
 
-      // User-Daten in Firestore speichern
-      await createUserProfile(userCredential.user!);
+    // User-Daten in Firestore speichern
+    await createUserProfile(
+      userCredential.user!,
+      registrationLanguage: registrationLanguage,
+    );
 
-      return userCredential;
-    } on FirebaseAuthException {
-      rethrow;
-    }
-  }
+    return userCredential;
+  });
 
   /// Google Sign-In
-  Future<UserCredential?> signInWithGoogle() async {
-    try {
-      // Google Sign-In durchführen (7.x)
-      final GoogleSignInAccount googleUser = await _googleSignIn.authenticate();
-
-      // Google Sign-In Credentials abrufen (v7: authentication ist sync)
-      final GoogleSignInAuthentication googleAuth = googleUser.authentication;
-
-      // Firebase Auth Credentials erstellen (7.x: accessToken ggf. nicht verfügbar)
-      final credential = GoogleAuthProvider.credential(
-        idToken: googleAuth.idToken,
-      );
-
-      // Mit Firebase anmelden
-      final userCredential = await _auth.signInWithCredential(credential);
-
-      // User-Daten in Firestore speichern/aktualisieren
-      await createUserProfile(userCredential.user!);
-
-      return userCredential;
-    } on FirebaseAuthException {
-      rethrow;
+  Future<UserCredential?> signInWithGoogle({
+    String? registrationLanguage,
+  }) => _completeSignIn(() async {
+    if (kIsWeb) {
+      final provider = GoogleAuthProvider()
+        ..setCustomParameters({'prompt': 'select_account'});
+      final result = await _auth.signInWithPopup(provider);
+      if (result.user != null) {
+        await createUserProfile(
+          result.user!,
+          registrationLanguage: registrationLanguage,
+        );
+      }
+      return result;
     }
-  }
+    // Google Sign-In durchführen (7.x)
+    final GoogleSignInAccount googleUser = await _googleSignIn.authenticate();
+
+    // Google Sign-In Credentials abrufen (v7: authentication ist sync)
+    final GoogleSignInAuthentication googleAuth = googleUser.authentication;
+
+    // Firebase Auth Credentials erstellen (7.x: accessToken ggf. nicht verfügbar)
+    final credential = GoogleAuthProvider.credential(
+      idToken: googleAuth.idToken,
+    );
+
+    // Mit Firebase anmelden
+    final userCredential = await _auth.signInWithCredential(credential);
+
+    // User-Daten in Firestore speichern/aktualisieren
+    await createUserProfile(
+      userCredential.user!,
+      registrationLanguage: registrationLanguage,
+    );
+
+    return userCredential;
+  });
 
   /// Passwort zurücksetzen
   Future<void> sendPasswordResetEmail(String email) async {
@@ -134,7 +166,7 @@ class AuthService {
   /// User ausloggen
   Future<void> signOut() async {
     try {
-      await _googleSignIn.signOut();
+      if (!kIsWeb) await _googleSignIn.signOut();
       await _auth.signOut();
     } catch (e) {
       rethrow;
@@ -142,41 +174,15 @@ class AuthService {
   }
 
   /// User-Profil in Firestore erstellen/aktualisieren (Struppi-System)
-  Future<void> createUserProfile(User user) async {
-    try {
-      final userDoc = _firestore.collection('users').doc(user.uid);
-      final now = DateTime.now().millisecondsSinceEpoch;
-
-      // Prüfe ob User bereits existiert
-      final snap = await userDoc.get();
-      if (snap.exists) {
-        // Update bestehender User
-        await userDoc.update({
-          'email': user.email,
-          'displayName': user.displayName ?? '',
-          'photoURL': user.photoURL ?? '',
-          'emailVerified': user.emailVerified,
-          'lastLoginAt': now,
-          'updatedAt': now,
-        });
-      } else {
-        // Erstelle neuen User (Struppi-System)
-        await userDoc.set({
-          'uid': user.uid,
-          'email': user.email,
-          'displayName': user.displayName ?? '',
-          'photoURL': user.photoURL ?? '',
-          'emailVerified': user.emailVerified,
-          'isOnboarded': false,
-          'createdAt': now,
-          'lastLoginAt': now,
-          'updatedAt': now,
-        });
-      }
-    } catch (e) {
-      // debugPrint('Fehler beim Erstellen des User-Profils: $e');
-      // Nicht rethrow, da Login trotzdem funktionieren soll
-    }
+  Future<void> createUserProfile(
+    User user, {
+    String? registrationLanguage,
+  }) async {
+    await _userService.upsertCurrentUserProfile(
+      user: user,
+      recordLogin: true,
+      registrationLanguage: registrationLanguage,
+    );
   }
 
   /// User-Profil aktualisieren
@@ -275,17 +281,41 @@ class AuthService {
 
   /// User-Daten löschen
   Future<void> deleteUserAccount() async {
+    final user = currentUser;
+    if (user == null) return;
+    final profile = _firestore.collection('users').doc(user.uid);
     try {
-      if (currentUser == null) return;
-
-      // Firestore-Daten löschen
-      await _firestore.collection('users').doc(currentUser!.uid).delete();
-
-      // Firebase Auth Account löschen
-      await currentUser!.delete();
-    } catch (e) {
-      rethrow;
+      await profile.delete();
+    } on FirebaseException catch (error) {
+      if (error.code != 'permission-denied' || currentUser?.uid != user.uid) {
+        rethrow;
+      }
+      // Ein abgelaufener Checkout kann noch auf die Bestätigung warten.
+      // Der Statusabgleich kündigt ein laufendes Abo nicht.
+      final result = await FirebaseFunctions.instance
+          .httpsCallable('manageCreditSubscription')
+          .call({'action': 'status'});
+      if (currentUser?.uid != user.uid) {
+        throw FirebaseAuthException(code: 'user-mismatch');
+      }
+      if (result.data['status'] != 'none') {
+        throw FirebaseAuthException(code: 'active-credit-subscription');
+      }
+      final storage = await FirebaseFunctions.instance
+          .httpsCallable('manageStorageSubscription')
+          .call({'action': 'accountDeletion'});
+      if (currentUser?.uid != user.uid) {
+        throw FirebaseAuthException(code: 'user-mismatch');
+      }
+      if (storage.data['status'] != 'none') {
+        throw FirebaseAuthException(code: 'active-storage-subscription');
+      }
+      await profile.delete();
     }
+    if (currentUser?.uid != user.uid) {
+      throw FirebaseAuthException(code: 'user-mismatch');
+    }
+    await user.delete();
   }
 
   /// Deutsche Fehlermeldungen

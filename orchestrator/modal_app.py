@@ -17,6 +17,7 @@ image = (
         "echo 'REBUILD: 2025-10-31-19:30'",  # ← Change date/time to force rebuild
     )
     .add_local_file("orchestrator/py_asgi_app.py", "/app/py_asgi_app.py")
+    .add_local_file("backend/app/training_proxy.py", "/app/training_proxy.py")
 )
 
 app = modal.App("lipsync-orchestrator", image=image)

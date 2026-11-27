@@ -12,14 +12,15 @@ from bithuman import AsyncBithuman
 import asyncio
 
 # API Token aus Environment Variable
-API_SECRET = os.getenv("BITHUMAN_API_SECRET", "DxGRMKb9fuMDiNHMO648VgU3MA81zP4hSZvdLFFV43nKYeMelG6x5QfrSH8UyvIRZ")
+API_SECRET = os.environ.get("BITHUMAN_API_SECRET")
 
 async def create_imx_model(image_path: str, output_path: str):
     """Erstelle .imx-Modell aus Bild"""
     
     print(f"🎭 Erstelle .imx-Modell aus: {image_path}")
     print(f"💾 Output: {output_path}")
-    print(f"🔑 API Secret: {API_SECRET[:20]}...")
+    if not API_SECRET:
+        raise RuntimeError("BITHUMAN_API_SECRET ist nicht gesetzt")
     
     # Überprüfe ob Bild existiert
     if not Path(image_path).exists():

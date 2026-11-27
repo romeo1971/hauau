@@ -175,6 +175,9 @@ LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "").strip()
 
 @app.websocket("/")
 async def ws_root(ws: WebSocket):
+    if os.getenv("LIVE_VOICE_CHAT") != "1":
+        await ws.close(code=1008)
+        return
     await ws.accept()
     try:
         # Timeout: WS schließen nach 5 Min Inaktivität
@@ -214,8 +217,14 @@ async def ws_root(ws: WebSocket):
         return
 
 
+def require_live_voice():
+    if os.getenv("LIVE_VOICE_CHAT") != "1":
+        raise HTTPException(status_code=404)
+
+
 @app.post("/livekit/token")
 async def mint_livekit_token(req: Request):
+    require_live_voice()
     if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
         raise HTTPException(status_code=500, detail="LiveKit env missing")
     body = await req.json()
@@ -244,6 +253,7 @@ async def mint_livekit_token(req: Request):
 
 @app.get("/livekit/token")
 async def mint_livekit_token_get(room: Optional[str] = None, user_id: Optional[str] = None, avatar_id: Optional[str] = None):
+    require_live_voice()
     if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
         raise HTTPException(status_code=500, detail="LiveKit env missing")
     room = (room or "").strip()
@@ -328,6 +338,7 @@ async def _mt_idle_watcher(room: str, ws: Any, idle_seconds: int = 20):
 
 @app.post("/publisher/start")
 async def publisher_start(req: Request):
+    require_live_voice()
     """Start LiveKit publisher und optional BitHuman-Agent (falls konfiguriert)."""
     body = await req.json()
     room = body.get("room")
@@ -561,6 +572,7 @@ async def stream_eleven(ws: WebSocket, voice_id: str, text: str, mp3_needed: boo
 
 @app.post("/avatar/tts")
 async def avatar_tts(req: Request):
+    require_live_voice()
     """TTS Endpoint für Flutter (POST) - gibt MP3 als base64 zurück"""
     if not ELEVEN_KEY:
         raise HTTPException(status_code=500, detail="ELEVENLABS_API_KEY missing")
@@ -601,6 +613,7 @@ async def avatar_tts(req: Request):
 
 @app.get("/tts/stream")
 async def tts_stream(voice_id: str, text: str):
+    require_live_voice()
     if not ELEVEN_KEY:
         raise HTTPException(status_code=500, detail="ELEVENLABS_API_KEY missing")
     url_mp3 = (
@@ -646,6 +659,7 @@ async def _safe_send(ws: WebSocket, obj: dict):
         pass
 @app.post("/agent/join")
 async def agent_join(req: Request):
+    require_live_voice()
     """Proxy: BitHuman Agent in Room joinen lassen"""
     try:
         body = await req.json()
@@ -668,6 +682,7 @@ async def agent_join(req: Request):
 
 @app.post("/speak")
 async def speak(req: Request):
+    require_live_voice()
     """Triggert optional einen BitHuman-Agenten für Lipsync im Raum."""
     try:
         body = await req.json()
@@ -683,11 +698,24 @@ async def speak(req: Request):
 
         import httpx
         payload = {"text": text, "room": room, "agent_id": agent_id}
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(bh_url, json=payload)
+        turn_id = body.get("turn_id")
+        if isinstance(turn_id, str) and 16 <= len(turn_id) <= 80:
+            payload["turn_id"] = turn_id
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            response = await asyncio.wait_for(client.post(bh_url, json=payload), timeout=3.0)
+            if response.status_code in (400, 401, 403, 404, 405, 415, 422, 429):
+                return {"status": "rejected"}
+            response.raise_for_status()
+            if response.content and "json" in response.headers.get("content-type", ""):
+                accepted = response.json()
+                if isinstance(accepted, dict):
+                    if accepted.get("status") in ("ignored", "rejected"):
+                        return {"status": "rejected"}
+                    if accepted.get("status") in ("unknown", "error", "failed") or accepted.get("success") is False or accepted.get("ok") is False:
+                        return {"status": "unknown"}
         return {"status": "ok"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    except Exception:
+        return {"status": "unknown"}
 
 
 # MuseTalk Debug-Endpoint entfernt
@@ -730,114 +758,10 @@ async def elevenlabs_voices_proxy():
 
 
 @app.post("/api/elevenlabs/clone")
-async def elevenlabs_clone_proxy(req: Request):
-    """Proxy für ElevenLabs Voice Clone API - umgeht Flutter SSL-Problem"""
-    if not ELEVEN_KEY:
-        raise HTTPException(status_code=500, detail="ELEVENLABS_API_KEY not configured")
-    
-    try:
-        body = await req.json()
-        import httpx
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                f"https://{ELEVEN_BASE}/v1/voices/add",
-                headers={
-                    "xi-api-key": ELEVEN_KEY,
-                    "Content-Type": "application/json"
-                },
-                json=body
-            )
-            resp.raise_for_status()
-            return resp.json()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"ElevenLabs API error: {str(e)}")
-
-
 @app.post("/avatar/voice/create")
-async def create_eleven_voice(req: Request):
-    """Voice Cloning Endpoint - lädt Audio von URLs und erstellt ElevenLabs Stimme"""
-    if not ELEVEN_KEY:
-        raise HTTPException(status_code=400, detail="ELEVENLABS_API_KEY fehlt")
-    
+async def create_eleven_voice(request: Request):
     try:
-        body = await req.json()
-        user_id = body.get("user_id")
-        avatar_id = body.get("avatar_id")
-        audio_urls = body.get("audio_urls", [])
-        name = body.get("name")
-        voice_id = body.get("voice_id")
-        dialect = body.get("dialect")
-        tempo = body.get("tempo")
-        stability = body.get("stability")
-        similarity = body.get("similarity")
-        
-        if not (user_id and avatar_id and audio_urls):
-            raise HTTPException(status_code=400, detail="user_id, avatar_id und audio_urls erforderlich")
-        
-        import httpx
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            # Lade Audios herunter (max 3)
-            files = []
-            for i, url in enumerate(audio_urls[:3]):
-                resp = await client.get(url, timeout=60.0)
-                resp.raise_for_status()
-                ctype = resp.headers.get('content-type', 'application/octet-stream')
-                ext = '.wav' if 'wav' in ctype else ('.m4a' if ('mp4' in ctype or 'm4a' in ctype) else '.mp3')
-                files.append(("files", (f"sample_{i}{ext}", resp.content, ctype)))
-            
-            voice_name = name or f"avatar_{avatar_id}"
-            canonical_name = f"avatar_{avatar_id}"
-            headers_eleven = {"xi-api-key": ELEVEN_KEY}
-            
-            # Alte Stimme löschen falls vorhanden
-            if voice_id and voice_id.strip() and voice_id != "__CLONE__":
-                try:
-                    del_resp = await client.delete(
-                        f"https://{ELEVEN_BASE}/v1/voices/{voice_id.strip()}",
-                        headers=headers_eleven,
-                        timeout=30.0
-                    )
-                    if 200 <= del_resp.status_code < 300:
-                        print(f"✅ Alte Stimme gelöscht: {voice_id}")
-                except Exception:
-                    pass
-            
-            # Labels für Metadaten
-            labels = {}
-            if dialect:
-                labels["dialect"] = str(dialect)
-            if tempo is not None:
-                labels["tempo"] = f"{float(tempo):.2f}"
-            if stability is not None:
-                labels["stability"] = f"{float(stability):.2f}"
-            if similarity is not None:
-                labels["similarity"] = f"{float(similarity):.2f}"
-            
-            # Neue Stimme erstellen
-            data = {"name": canonical_name}
-            if labels:
-                import json as json_lib
-                data["labels"] = json_lib.dumps(labels)
-            
-            # Multipart Request
-            create_resp = await client.post(
-                f"https://{ELEVEN_BASE}/v1/voices/add",
-                headers={**headers_eleven, "Accept": "application/json"},
-                data=data,
-                files=files,
-                timeout=120.0
-            )
-            create_resp.raise_for_status()
-            res_data = create_resp.json()
-            new_voice_id = res_data.get("voice_id") or res_data.get("id")
-            result_name = res_data.get("name") or canonical_name
-            
-            if not new_voice_id:
-                raise HTTPException(status_code=500, detail="ElevenLabs: voice_id fehlt in Antwort")
-            
-            return {"voice_id": new_voice_id, "name": result_name}
-            
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=e.response.status_code, detail=f"ElevenLabs: {e.response.text}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Voice Create Fehler: {str(e)}")
+        from training_proxy import forward_voice_order  # Modal image
+    except ImportError:
+        from backend.app.training_proxy import forward_voice_order  # repository launch
+    return await forward_voice_order(request)

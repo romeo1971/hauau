@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'purchase_receipt_button.dart';
 
 class PurchaseSuccessData {
   final String mediaName;
   final String avatarName;
   final String source; // z.B. 'timeline', 'chat', 'home'
   final String variant; // 'credits' | 'cash' | 'accept'
+  final String? transactionId;
   final String? downloadUrl; // optional
 
   const PurchaseSuccessData({
@@ -13,6 +16,7 @@ class PurchaseSuccessData {
     required this.avatarName,
     required this.source,
     required this.variant,
+    this.transactionId,
     this.downloadUrl,
   });
 }
@@ -21,7 +25,10 @@ Future<void> showPurchaseSuccessDialog({
   required BuildContext context,
   required PurchaseSuccessData data,
 }) async {
-  final String title = data.variant == 'accept' ? 'Annahme bestätigt' : 'Zahlung bestätigt ✓';
+  final buyer = FirebaseAuth.instance.currentUser?.uid;
+  final String title = data.variant == 'accept'
+      ? 'Annahme bestätigt'
+      : 'Zahlung bestätigt ✓';
 
   String actionText;
   switch (data.variant) {
@@ -36,7 +43,8 @@ Future<void> showPurchaseSuccessDialog({
       actionText = 'kostenlos hinzugefügt';
   }
 
-  final String body = '"${data.mediaName}" von "${data.avatarName}" wurde $actionText und zu deinen Momenten hinzugefügt.';
+  final String body =
+      '"${data.mediaName}" von "${data.avatarName}" wurde $actionText und zu deinen Momenten hinzugefügt.';
 
   await showDialog(
     context: context,
@@ -46,7 +54,13 @@ Future<void> showPurchaseSuccessDialog({
       title: Row(
         children: [
           Expanded(
-            child: Text(title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            child: Text(
+              title,
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
           ),
           IconButton(
             icon: const Icon(Icons.close, color: Colors.white70),
@@ -54,15 +68,22 @@ Future<void> showPurchaseSuccessDialog({
           ),
         ],
       ),
-      content: Text(
-        body,
-        style: const TextStyle(color: Colors.white70),
-      ),
+      content: Text(body, style: const TextStyle(color: Colors.white70)),
       actions: [
+        if (buyer != null &&
+            data.variant != 'accept' &&
+            data.transactionId != null)
+          PurchaseReceiptButton(
+            buyerId: buyer,
+            transactionId: data.transactionId!,
+          ),
         if (data.downloadUrl != null && data.downloadUrl!.isNotEmpty)
           TextButton.icon(
             icon: const Icon(Icons.download),
-            label: const Text('Download', style: TextStyle(color: Color(0xFF00FF94))),
+            label: const Text(
+              'Download',
+              style: TextStyle(color: Color(0xFF00FF94)),
+            ),
             onPressed: () async {
               try {
                 final uri = Uri.parse(data.downloadUrl!);
@@ -74,16 +95,14 @@ Future<void> showPurchaseSuccessDialog({
                   );
                 }
               } catch (_) {}
-              Navigator.of(dialogContext).pop();
+              if (dialogContext.mounted) Navigator.of(dialogContext).pop();
             },
           ),
         TextButton(
           onPressed: () => Navigator.of(dialogContext).pop(),
           child: const Text('Schließen', style: TextStyle(color: Colors.white)),
-          ),
+        ),
       ],
     ),
   );
 }
-
-

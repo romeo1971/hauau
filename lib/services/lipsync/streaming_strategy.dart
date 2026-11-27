@@ -154,8 +154,6 @@ class StreamingStrategy implements LipsyncStrategy {
       final uri = Uri.parse(_orchestratorUrl);
       _channel = WebSocketChannel.connect(uri);
 
-      debugPrint('✅ WS connecting: $_orchestratorUrl');
-
       // Stream-Listener SOFORT!
       if (_channel == null) {
         _isConnecting = false;
@@ -182,12 +180,12 @@ class StreamingStrategy implements LipsyncStrategy {
                 break;
               case 'error':
                 // ignore: avoid_print
-                print('❌ Orchestrator error: ${data['message']}');
+                debugPrint('Lipsync-Anfrage fehlgeschlagen');
                 break;
             }
           } catch (e) {
             // ignore: avoid_print
-            print('❌ JSON parse error: $e');
+            debugPrint('Ungültige Lipsync-Antwort');
           }
         },
         onDone: () {
@@ -285,7 +283,6 @@ class StreamingStrategy implements LipsyncStrategy {
       if (lkRoom != null && lkRoom.isNotEmpty) 'room': lkRoom,
       if (lkRoom != null && lkRoom.isNotEmpty) 'pcm': true,
     };
-    debugPrint('📤 Sending WS speak: ${jsonEncode(msg)}');
     _channel!.sink.add(jsonEncode(msg));
 
     return;
@@ -301,7 +298,6 @@ class StreamingStrategy implements LipsyncStrategy {
         final playUrl = httpBase.endsWith('/')
             ? '${httpBase}tts/stream?voice_id=$voiceId&text=${Uri.encodeComponent(text)}'
             : '$httpBase/tts/stream?voice_id=$voiceId&text=${Uri.encodeComponent(text)}';
-        debugPrint('🎵 HTTP Audio starting: ${playUrl.substring(0, 80)}...');
         await _audioPlayer?.stop();
         _audioPlayer ??= AudioPlayer();
         await _audioPlayer!.setUrl(playUrl);
@@ -311,15 +307,28 @@ class StreamingStrategy implements LipsyncStrategy {
 
         // Zusätzlich Orchestrator /speak triggern (BitHuman Lipsync)
         try {
-          final speakUrl = httpBase.endsWith('/') ? '${httpBase}speak' : '$httpBase/speak';
-          final String? room = await _awaitRoomName(timeout: const Duration(milliseconds: 500));
-          final payload = <String, dynamic>{'text': text, if (room != null && room.isNotEmpty) 'room': room};
+          final speakUrl = httpBase.endsWith('/')
+              ? '${httpBase}speak'
+              : '$httpBase/speak';
+          final String? room = await _awaitRoomName(
+            timeout: const Duration(milliseconds: 500),
+          );
+          final payload = <String, dynamic>{
+            'text': text,
+            if (room != null && room.isNotEmpty) 'room': room,
+          };
           // Fire-and-forget
           // ignore: unawaited_futures
-          http.post(Uri.parse(speakUrl), headers: {'Content-Type': 'application/json'}, body: jsonEncode(payload)).timeout(const Duration(seconds: 2));
+          http
+              .post(
+                Uri.parse(speakUrl),
+                headers: {'Content-Type': 'application/json'},
+                body: jsonEncode(payload),
+              )
+              .timeout(const Duration(seconds: 2));
         } catch (_) {}
       } catch (e) {
-        debugPrint('❌ HTTP Audio failed: $e');
+        debugPrint('HTTP-Audiowiedergabe fehlgeschlagen');
       }
     }();
   }

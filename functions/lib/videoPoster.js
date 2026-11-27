@@ -81,8 +81,9 @@ async function currentVideo(tx, avatarId, mediaId, uid) {
     const db = admin.firestore();
     const avatar = db.collection('avatars').doc(avatarId);
     const owner = await tx.get(avatar);
-    if (owner.exists ? owner.get('userId') !== uid :
-        !(await tx.get(db.collection('users').doc(uid).collection('avatars').doc(avatarId))).exists) {
+    const binding = owner.exists ? owner :
+        await tx.get(db.collection('users').doc(uid).collection('avatars').doc(avatarId));
+    if (binding.get('userId') !== uid || (!owner.exists && binding.get('id') !== avatarId)) {
         throw new PosterError(403, 'Kein Zugriff auf diesen Avatar.');
     }
     const video = await tx.get(avatar.collection('videos').doc(mediaId));

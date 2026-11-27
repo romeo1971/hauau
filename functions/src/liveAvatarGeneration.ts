@@ -1,6 +1,9 @@
+import { liveVoiceChat } from './chatCapabilities';
 import * as admin from 'firebase-admin';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
-import { generationRef, liveAvatarCost, ownedAvatar } from './serviceCredits';
+import { onSchedule } from 'firebase-functions/v2/scheduler';
+import { generationRef, liveAvatarCost, ownedAvatar, refundLiveAvatar } from './serviceCredits';
+import { reconcileTraining } from './avatarTraining';
 
 const options = { region: 'us-central1', secrets: ['BITHUMAN_API_SECRET'], timeoutSeconds: 120 };
 const provider = 'https://public.api.bithuman.ai/v1/agent';
@@ -23,54 +26,171 @@ function avatarAsset(value: unknown, avatarId: string, uid: string) {
   throw new HttpsError('invalid-argument', 'Select media belonging to this avatar.');
 }
 
+type Generation = { status: string; agentId?: string };
+const stamp = () => admin.firestore.FieldValue.serverTimestamp();
+
+function recorded(receipt: FirebaseFirestore.DocumentSnapshot): Generation {
+  const agentId = receipt.get('agentId');
+  return {status:receipt.get('state'), ...(typeof agentId === 'string' && {agentId})};
+}
+
+function expired(receipt: FirebaseFirestore.DocumentSnapshot, now: number) {
+  const state = receipt.get('state');
+  if (state === 'submitted') {
+    // Give accepted jobs the full 30-minute recovery window, beyond the five-minute interactive poll.
+    const accepted = receipt.get('submittedAt') ?? receipt.updateTime!;
+    return now - accepted.toMillis() >= 30 * 60_000;
+  }
+  if (state !== 'paid' && state !== 'submitting') return false;
+  // updateTime also covers older 'submitting' receipts without a claim timestamp.
+  const touched = receipt.get('submittingAt') ?? receipt.updateTime;
+  return touched && now - touched.toMillis() >= (state === 'paid' ? 30 : 5) * 60_000;
+}
+
+function publishAvatar(tx: FirebaseFirestore.Transaction, avatar: FirebaseFirestore.DocumentSnapshot, receipt: FirebaseFirestore.DocumentSnapshot) {
+  const version = receipt.get('createdAt') ?? receipt.createTime!;
+  const current = avatar.get('liveAvatar');
+  const previous = current?.requestedAt ?? current?.createdAt;
+  if (!previous?.toMillis || previous.toMillis() <= version.toMillis()) {
+    tx.update(avatar.ref, {liveAvatar:{agentId:receipt.get('agentId'), model:receipt.get('model'), createdAt:stamp(), requestedAt:version}});
+  }
+}
+
+async function settleExpired(receipt: FirebaseFirestore.DocumentSnapshot, tx: FirebaseFirestore.Transaction,
+    now: number, avatar: FirebaseFirestore.DocumentSnapshot) {
+  if (expired(receipt, now)) return refundLiveAvatar(tx, receipt, 'handoff_expired');
+  // Older clients published the model after a separate status write. Recover an interrupted handoff on replay.
+  if (receipt.get('state') === 'ready' && receipt.get('agentId') && !receipt.get('avatarPublished')) {
+    publishAvatar(tx, avatar, receipt);
+    tx.update(receipt.ref, {avatarPublished:true});
+  }
+  return recorded(receipt);
+}
+
 export const createPaidLiveAvatar = onCall(options, async ({ auth, data }) => {
+  if (!liveVoiceChat()) throw new HttpsError('unavailable', 'Live voice unavailable.');
   if (!auth) throw new HttpsError('unauthenticated', 'Sign in to create an avatar.');
   const db = admin.firestore();
   const payment = generationRef(auth.uid, data?.requestId);
   const claim = await db.runTransaction(async tx => {
     const avatar = await ownedAvatar(tx, auth.uid, data?.avatarId);
     const receipt = await tx.get(payment);
-    if (!receipt.exists || receipt.get('avatarId') !== avatar.id || receipt.get('credits') !== liveAvatarCost) {
+    if (!receipt.exists || receipt.get('avatarId') !== avatar.id || (receipt.get('creditUnit')==='cent'?receipt.get('credits'):receipt.get('credits')*10) !== liveAvatarCost) {
       throw new HttpsError('failed-precondition', 'Payment required.');
     }
-    if (receipt.get('agentId')) return { agentId: receipt.get('agentId') as string };
-    if (receipt.get('state') !== 'paid') throw new HttpsError('aborted', 'Generation is already pending.');
+    if (expired(receipt, Date.now()) || receipt.get('state') !== 'paid') {
+      return {existing:await settleExpired(receipt, tx, Date.now(), avatar)};
+    }
     const image = avatarAsset(data.imageUrl, avatar.id, auth.uid);
     const audio = avatarAsset(data.audioUrl, avatar.id, auth.uid);
-    tx.update(payment, { state: 'submitting' });
+    tx.update(payment, {state:'submitting', submittingAt:stamp()});
     const name = [avatar.get('firstName'), avatar.get('lastName')].filter(Boolean).join(' ');
-    return { input: { image, audio, prompt: 'Du bist ' + name + '. Antworte in einem freundlichen und hilfsbereiten Ton.' } };
+    return {input:{image, audio, prompt:'Du bist ' + name + '. Antworte in einem freundlichen und hilfsbereiten Ton.'}};
   });
-  if (claim.agentId) return { agentId: claim.agentId };
-  // After a lost response the provider may already have accepted a paid job.
-  // Keep the reservation pending until its outcome is known.
-  const response = await fetch(provider + '/generate', {
-    method: 'POST', headers: { ...secretHeader(), 'Content-Type': 'application/json' },
-    body: JSON.stringify(claim.input),
-  });
-  if (!response.ok) {
-    if ([400, 401, 403, 422, 429].includes(response.status)) await payment.update({ state: 'paid' });
-    throw new HttpsError('unavailable', 'Avatar generation unavailable.');
+  if (claim.existing) return claim.existing;
+
+  // Only the transaction that claimed the payment sends the POST. Replays either
+  // see the saved provider ID, wait for this claim, or observe the credit refund.
+  let agentId: string | undefined;
+  try {
+    const response = await fetch(provider + '/generate', {
+      method:'POST', headers:{...secretHeader(), 'Content-Type':'application/json'},
+      body:JSON.stringify(claim.input), signal:AbortSignal.timeout(90_000),
+    });
+    if (response.ok) {
+      const result = await response.json() as {agent_id?: unknown};
+      if (typeof result.agent_id === 'string' && result.agent_id.trim()) agentId = result.agent_id;
+    }
+  } catch {
+    // A lost response and an accepted job without an ID are indistinguishable.
   }
-  const { agent_id: agentId } = await response.json() as { agent_id?: string };
-  if (!agentId) throw new HttpsError('unavailable', 'Provider confirmation missing.');
-  await payment.update({ state: 'submitted', agentId });
-  return { agentId };
+  return db.runTransaction(async tx => {
+    const receipt = await tx.get(payment);
+    if (receipt.get('state') !== 'submitting') return recorded(receipt);
+    if (!agentId) return refundLiveAvatar(tx, receipt, 'missing_provider_confirmation');
+    tx.update(payment, {state:'submitted', agentId, submittedAt:stamp()});
+    return {status:'submitted', agentId};
+  });
 });
 
 export const getPaidLiveAvatarStatus = onCall(options, async ({ auth, data }) => {
   if (!auth) throw new HttpsError('unauthenticated', 'Sign in to check the avatar.');
+  const db = admin.firestore();
   const payment = generationRef(auth.uid, data?.requestId);
-  const agentId = await admin.firestore().runTransaction(async tx => {
+  const saved = await db.runTransaction(async tx => {
     const avatar = await ownedAvatar(tx, auth.uid, data?.avatarId);
     const receipt = await tx.get(payment);
-    if (receipt.get('avatarId') !== avatar.id || typeof receipt.get('agentId') !== 'string') {
-      throw new HttpsError('not-found', 'Generation not found.');
-    }
-    return receipt.get('agentId') as string;
-  });
-  const response = await fetch(provider + '/status/' + encodeURIComponent(agentId), { headers: secretHeader() });
-  if (!response.ok) throw new HttpsError('unavailable', 'Avatar status unavailable.');
-  const result = await response.json() as { data: {status?: string} };
-  return { status: result.data?.status ?? 'pending' };
+    if (!receipt.exists || receipt.get('avatarId') !== avatar.id) throw new HttpsError('not-found', 'Generation not found.');
+    return settleExpired(receipt, tx, Date.now(), avatar);
+  }) as Generation;
+  if (saved.status !== 'submitted' || !saved.agentId) return saved;
+  return finishSubmittedAvatar(payment, saved.agentId);
 });
+
+async function finishSubmittedAvatar(payment: FirebaseFirestore.DocumentReference, agentId: string) {
+  const db = payment.firestore;
+  const response = await fetch(provider + '/status/' + encodeURIComponent(agentId), {
+    headers:secretHeader(), signal:AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) throw new HttpsError('unavailable', 'Avatar status unavailable.');
+  const result = await response.json() as {data?: {status?: string}};
+  const status = result.data?.status ?? 'pending';
+  if (status !== 'ready' && status !== 'failed') return {status, agentId};
+  return db.runTransaction(async tx => {
+    const receipt = await tx.get(payment);
+    if (receipt.get('state') !== 'submitted' || receipt.get('agentId') !== agentId) return recorded(receipt);
+    if (expired(receipt, Date.now())) return refundLiveAvatar(tx, receipt, 'confirmation_expired');
+    if (status === 'failed') return refundLiveAvatar(tx, receipt, 'provider_failed');
+    const avatar = await tx.get(db.collection('avatars').doc(receipt.get('avatarId')));
+    if (!avatar.exists || avatar.get('deleting') || avatar.get('userId') !== payment.parent.parent!.id) {
+      return refundLiveAvatar(tx, receipt, 'avatar_unavailable');
+    }
+    publishAvatar(tx, avatar, receipt);
+    tx.update(payment, {state:'ready', avatarPublished:true, readyAt:stamp()});
+    return {status, agentId};
+  });
+}
+
+// Payments also settle when the client never reopens the screen.
+export async function reconcileLiveAvatarPayments(now: number) {
+  const db = admin.firestore();
+  const query = db.collectionGroup('requests').where('state', 'in', ['paid','submitting','submitted','trainingRunning'])
+    .orderBy(admin.firestore.FieldPath.documentId()).limit(100);
+  let cursor: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+  let failure: unknown;
+  do {
+    const page = await (cursor ? query.startAfter(cursor) : query).get();
+    const processCandidate = async (candidate: FirebaseFirestore.QueryDocumentSnapshot) => {
+      const parts = candidate.ref.path.split('/');
+      if (parts.length !== 4) return;
+      try {
+        if (parts[0] === 'avatarTrainingPayments') {
+          if (candidate.get('state') === 'trainingRunning') await reconcileTraining(candidate, now);
+          return;
+        }
+        if (parts[0] !== 'liveAvatarPayments') return;
+        if (candidate.get('state') === 'submitted' && !expired(candidate, now)) {
+          await finishSubmittedAvatar(candidate.ref, candidate.get('agentId'));
+          return;
+        }
+        if (!expired(candidate, now)) return;
+        await db.runTransaction(async tx => {
+          const current = await tx.get(candidate.ref);
+          if (current.exists && expired(current, now)) await refundLiveAvatar(tx, current, 'handoff_expired');
+        });
+      } catch (error) {
+        // A corrupt historical payment must not prevent other users' refunds.
+        failure = error;
+      }
+    };
+    for (let i = 0; i < page.docs.length; i += 8) {
+      await Promise.all(page.docs.slice(i, i + 8).map(processCandidate));
+    }
+    cursor = page.size === 100 ? page.docs[page.size - 1] : undefined;
+  } while (cursor);
+  if (failure) throw failure;
+}
+
+export const releaseStalledLiveAvatarPayments = onSchedule({
+  schedule:'every 5 minutes', region:'us-central1', timeoutSeconds:300, secrets:['BITHUMAN_API_SECRET'],
+}, async () => { await reconcileLiveAvatarPayments(Date.now()); });

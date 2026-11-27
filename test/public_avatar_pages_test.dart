@@ -1,0 +1,377 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sunriza26/models/avatar_data.dart';
+import 'package:sunriza26/services/public_avatar_service.dart';
+
+Map<String, dynamic> profile(String id) => {'id': id, 'firstName': id};
+
+PublicAvatarPage page(List<String> ids, [String? next]) => (
+  items: ids.map((id) => AvatarData.fromMap(profile(id))).toList(),
+  next: next,
+);
+
+Future<void> drain() => Future<void>.delayed(Duration.zero);
+
+void main() {
+  late StreamController<bool> changes;
+  late List<String?> cursors;
+  late List<Completer<PublicAvatarPage>> requests;
+  late List<List<String>?> output;
+  late List<Object> errors;
+  late PublicAvatarPages feed;
+  late StreamSubscription<List<AvatarData>?> subscription;
+  void listen({
+    bool complete = false,
+    bool oneRequestPerPage = false,
+    bool checkEmptyImmediately = false,
+    PublicDirectoryEmptyHint? hint,
+  }) {
+    feed = PublicAvatarPages(
+      () => changes.stream,
+      (after) {
+        cursors.add(after);
+        requests.add(Completer<PublicAvatarPage>());
+        return requests.last.future;
+      },
+      complete: complete,
+      oneRequestPerPage: oneRequestPerPage,
+      checkEmptyImmediately: checkEmptyImmediately,
+      emptyHint: hint,
+    );
+    subscription = feed.results.listen(
+      (rows) => output.add(rows?.map((p) => p.id).toList()),
+      onError: errors.add,
+    );
+  }
+
+  setUp(() {
+    changes = StreamController<bool>.broadcast(sync: true);
+    cursors = [];
+    requests = [];
+    output = [];
+    errors = [];
+  });
+  tearDown(() => changes.close());
+
+  for (final baselineFirst in [false, true]) {
+    test(
+      'first Home empty page overlaps baseline, baselineFirst=$baselineFirst',
+      () async {
+        listen(checkEmptyImmediately: true);
+        expect(requests, hasLength(1));
+        if (baselineFirst) changes.add(false);
+        requests.single.complete(page([]));
+        await drain();
+        expect(output.last, isEmpty);
+        if (!baselineFirst) changes.add(false);
+        await drain();
+        expect(requests, hasLength(1));
+        changes.add(true);
+        await drain();
+        expect(output.last, isNull);
+        requests.last.complete(page(['published']));
+        await drain();
+        expect(output.last, ['published']);
+        await subscription.cancel();
+      },
+    );
+  }
+
+  test(
+    'Home keeps an early empty preview while checking an existing baseline',
+    () async {
+      listen(checkEmptyImmediately: true);
+      requests.single.complete(page([]));
+      await drain();
+      changes.add(true);
+      expect(requests, hasLength(2));
+      expect(feed.initialData, isEmpty);
+      requests.last.complete(page(['published-between-requests']));
+      await drain();
+      expect(output.last, ['published-between-requests']);
+      await subscription.cancel();
+    },
+  );
+
+  test(
+    'Home drops speculative profiles and pages racing actual revisions',
+    () async {
+      listen(checkEmptyImmediately: true);
+      requests.single.complete(page(['revoked']));
+      await drain();
+      expect(output, isEmpty);
+      changes.add(true);
+      expect(requests, hasLength(2));
+      changes.add(true);
+      requests.last.complete(page(['obsolete']));
+      await drain();
+      expect(requests, hasLength(3));
+      requests.last.complete(page(['live']));
+      await drain();
+      expect(output.whereType<List<String>>(), [
+        ['live'],
+      ]);
+      await subscription.cancel();
+    },
+  );
+
+  test(
+    'an old Home probe cannot publish a result after retry or revocation',
+    () async {
+      listen(checkEmptyImmediately: true);
+      requests.single.completeError(StateError('offline'));
+      await drain();
+      expect(errors, hasLength(1));
+      feed.retry();
+      changes.add(false);
+      changes.add(true);
+      expect(requests, hasLength(3));
+      requests[2].complete(page(['live']));
+      await drain();
+      requests[1].complete(page([]));
+      await drain();
+      expect(feed.initialData!.single.id, 'live');
+      await subscription.cancel();
+    },
+  );
+
+  test(
+    'search pauses at empty intermediate pages and discards old in-flight pages',
+    () async {
+      listen(oneRequestPerPage: true);
+      changes.add(true);
+      requests.single.complete(page([], 'continue-here'));
+      await drain();
+      expect(requests, hasLength(1));
+      expect(output.last, isEmpty);
+      expect(feed.hasMore, isTrue);
+      feed.loadMore();
+      expect(cursors, [null, 'continue-here']);
+      requests.last.complete(page(['match'], 'next'));
+      await drain();
+      expect(output.last, ['match']);
+      feed.loadMore();
+      await subscription.cancel();
+      requests.last.complete(page(['obsolete']));
+      await drain();
+      expect(output.last, ['match']);
+      expect(feed.hasMore, isFalse);
+      expect(requests, hasLength(3));
+    },
+  );
+
+  test(
+    'overlapping subscribers reuse only a live validated page and drop it on revocation or exit',
+    () async {
+      listen();
+      changes.add(true);
+      requests.single.complete(page(['live']));
+      await drain();
+      final copy = <List<String>?>[];
+      final second = feed.results.listen(
+        (rows) => copy.add(rows?.map((row) => row.id).toList()),
+      );
+      await drain();
+      expect(copy.single, ['live']);
+      expect(requests, hasLength(1));
+      await subscription.cancel();
+      changes.add(true);
+      expect(feed.initialData, isNull);
+      await drain();
+      expect(copy.last, isNull);
+      requests.last.complete(page(['new']));
+      await drain();
+      expect(copy.last, ['new']);
+      await second.cancel();
+      expect(feed.initialData, isNull);
+    },
+  );
+
+  test(
+    'confirmed empty survives the first revision on reload, until fresh data arrives',
+    () async {
+      String? stamp;
+      final hint = PublicDirectoryEmptyHint(
+        () => stamp,
+        (value) => stamp = value,
+      );
+      listen(hint: hint);
+      expect(feed.initialData, isNull);
+      changes.add(true);
+      requests[0].complete(page([], 'deleted'));
+      await drain();
+      expect(hint.hasConfirmedEmpty, isFalse);
+      requests[1].complete(page([]));
+      await drain();
+      expect(hint.hasConfirmedEmpty, isTrue);
+      await subscription.cancel();
+
+      output.clear();
+      listen(hint: hint);
+      expect(feed.initialData, isEmpty);
+      changes.add(true);
+      await drain();
+      expect(output, [
+        <String>[],
+      ]); // No spinner during mandatory first revalidation.
+      requests[2].complete(page(['first']));
+      await drain();
+      expect(output.last, ['first']);
+      expect(hint.hasConfirmedEmpty, isFalse);
+
+      changes.add(true);
+      await drain();
+      expect(output.last, isNull);
+      requests[3].complete(page([]));
+      await drain();
+      expect(hint.hasConfirmedEmpty, isTrue);
+      changes.add(true);
+      expect(hint.hasConfirmedEmpty, isFalse);
+      requests[4].completeError(StateError('offline'));
+      await drain();
+      expect(errors, hasLength(1));
+      await subscription.cancel();
+
+      hint.confirm();
+      listen(hint: hint);
+      changes.add(true);
+      requests[5].completeError(StateError('offline'));
+      await drain();
+      expect(hint.hasConfirmedEmpty, isFalse);
+      expect(errors, hasLength(2));
+      await subscription.cancel();
+    },
+  );
+
+  test(
+    'confirmed empty survives a ten-minute absence and rejects invalid timestamps',
+    () {
+      var now = DateTime.utc(2026, 1, 1);
+      String? stamp;
+      final hint = PublicDirectoryEmptyHint(
+        () => stamp,
+        (value) => stamp = value,
+        now: () => now,
+      );
+      hint.confirm();
+      now = now.add(const Duration(minutes: 10));
+      expect(hint.hasConfirmedEmpty, isTrue);
+      for (final value in [
+        'invalid',
+        now.add(const Duration(seconds: 1)).millisecondsSinceEpoch.toString(),
+      ]) {
+        stamp = value;
+        expect(hint.hasConfirmedEmpty, isFalse);
+        expect(stamp, isNull);
+      }
+    },
+  );
+
+  test(
+    'first page is visible before demand and repeated scrolls share one request',
+    () async {
+      listen();
+      changes.add(true);
+      requests[0].complete(page(['a', 'b'], 'b'));
+      await drain();
+      expect(output.last, ['a', 'b']);
+      expect(cursors, [null]);
+      feed.loadMore();
+      feed.loadMore();
+      expect(cursors, [null, 'b']);
+      requests[1].complete(page([], 'd')); // Both records are being deleted.
+      await drain();
+      expect(cursors, [null, 'b', 'd']);
+      requests[2].complete(page(['e']));
+      await drain();
+      expect(output.last, ['a', 'b', 'e']);
+      feed.loadMore();
+      expect(requests, hasLength(3));
+      await subscription.cancel();
+    },
+  );
+
+  test(
+    'revision hides revoked rows immediately and rejects queued stale pages',
+    () async {
+      listen();
+      changes.add(true);
+      requests[0].complete(page(['old'], 'old'));
+      await drain();
+      feed.loadMore();
+      changes.add(true);
+      changes.add(true);
+      await drain();
+      expect(output.last, isNull);
+      expect(cursors, [null, 'old']);
+      requests[1].complete(page(['stale']));
+      await drain();
+      expect(cursors, [null, 'old', null]);
+      requests[2].complete(page(['current']));
+      await drain();
+      expect(output.last, ['current']);
+      expect(
+        output.whereType<List<String>>().expand((rows) => rows),
+        isNot(contains('stale')),
+      );
+      await subscription.cancel();
+    },
+  );
+
+  test(
+    'search reads all pages only while subscribed; error permits a fresh retry',
+    () async {
+      listen(complete: true);
+      changes.add(true);
+      requests[0].complete(page(['a'], 'a'));
+      await drain();
+      expect(cursors, [null, 'a']);
+      requests[1].completeError(StateError('offline'));
+      await drain();
+      expect(errors, hasLength(1));
+      feed.retry();
+      changes.add(true);
+      requests[2].complete(page(['c'], 'c'));
+      await drain();
+      requests[3].complete(page(['z']));
+      await drain();
+      expect(output.last, ['c', 'z']);
+      changes.add(true);
+      await subscription.cancel();
+      requests[4].complete(page(['obsolete'], 'obsolete'));
+      await drain();
+      expect(cursors.last, isNull);
+      expect(requests, hasLength(5));
+    },
+  );
+
+  test(
+    'favorites resolve at most the first ten IDs, using directory order and public rows',
+    () async {
+      final requested = <String>[];
+      Future<Map<String, dynamic>?> lookup(String id) async {
+        requested.add(id);
+        return id == 'private' ? null : profile(id);
+      }
+
+      expect(await PublicAvatarService.favoriteProfiles([], lookup), isEmpty);
+      expect(requested, isEmpty);
+      final rows = await PublicAvatarService.favoriteProfiles([
+        'z',
+        'a',
+        'z',
+        'private',
+        'bad/id',
+        '',
+        '𐀀',
+        '\uE000',
+        'c',
+        'd',
+        'eleventh',
+      ], lookup);
+      expect(requested, ['a', 'c', 'd', 'private', 'z', '\uE000', '𐀀']);
+      expect(rows.map((r) => r.id), ['a', 'c', 'd', 'z', '\uE000', '𐀀']);
+    },
+  );
+}

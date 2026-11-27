@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -12,32 +13,51 @@ class UserService {
 
   CollectionReference<Map<String, dynamic>> get _col => _fs.collection('users');
 
-  Future<UserProfile> upsertCurrentUserProfile({String? displayName}) async {
-    final u = _auth.currentUser!;
+  Future<UserProfile> upsertCurrentUserProfile({
+    String? displayName,
+    String? language,
+    String? registrationLanguage,
+    User? user,
+    bool recordLogin = false,
+  }) async {
+    final u = user ?? _auth.currentUser!;
     final now = DateTime.now().millisecondsSinceEpoch;
 
     final doc = _col.doc(u.uid);
-    final snap = await doc.get();
-    if (snap.exists) {
-      final updateData = <String, dynamic>{
+    final data = await _fs.runTransaction((tx) async {
+      final snapshot = await tx.get(doc);
+      final current = snapshot.data() ?? {};
+      final patch = {
+        'uid': u.uid,
+        if (!snapshot.exists) 'walletVersion': 2,
         'email': u.email,
+        if (language != null)
+          'language': language
+        else if (!snapshot.exists && registrationLanguage != null)
+          'language': registrationLanguage,
+        if (displayName != null || current['displayName'] == null)
+          'displayName': displayName ?? u.displayName,
+        if (current['createdAt'] == null)
+          'createdAt': u.metadata.creationTime?.millisecondsSinceEpoch ?? now,
+        if (current['isOnboarded'] == null) 'isOnboarded': false,
+        if (recordLogin) ...{
+          'emailVerified': u.emailVerified,
+          'lastLoginAt': now,
+          if (current['photoURL'] == null && u.photoURL != null)
+            'photoURL': u.photoURL,
+        },
         'updatedAt': now,
       };
-      if (displayName != null) {
-        updateData['displayName'] = displayName;
-      }
-      await doc.update(updateData);
-    } else {
-      await doc.set({
-        'uid': u.uid,
-        'email': u.email,
-        'displayName': displayName ?? u.displayName,
-        'isOnboarded': false,
-        'createdAt': now,
-        'updatedAt': now,
-      });
+      tx.set(doc, patch, SetOptions(merge: true));
+      return {...current, ...patch};
+    });
+    if (recordLogin &&
+        data['walletVersion'] != 2 &&
+        _auth.currentUser?.uid == u.uid) {
+      await FirebaseFunctions.instance
+          .httpsCallable('normalizeCreditWallet')
+          .call();
     }
-    final data = (await doc.get()).data()!;
     return UserProfile.fromMap(data);
   }
 
@@ -46,13 +66,15 @@ class UserService {
     if (u == null) return null;
     final snap = await _col.doc(u.uid).get();
     if (!snap.exists) return null;
-    return UserProfile.fromMap(snap.data()!);
+    return UserProfile.fromMap({...snap.data()!, 'uid': snap.id});
   }
 
   Future<String?> uploadProfileImage(File file) async {
     final u = _auth.currentUser!;
 
-    debugPrint('🔍 Deleting old photos from: users/${u.uid}/images/profileImage/');
+    debugPrint(
+      '🔍 Deleting old photos from: users/${u.uid}/images/profileImage/',
+    );
 
     // 1. Lösche ALLE alten Fotos im profileImage/ Ordner
     final profileImageDir = _st.ref('users/${u.uid}/images/profileImage/');

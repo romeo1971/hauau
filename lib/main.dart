@@ -1,11 +1,8 @@
-import 'services/media_service.dart';
+import 'services/media_checkout_return.dart';
 
 import 'package:flutter/material.dart';
+import 'widgets/campaign_entry.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:cloud_functions/cloud_functions.dart';
-import 'package:url_launcher/url_launcher.dart';
-import 'models/media_models.dart';
-import 'services/moments_service.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
@@ -15,29 +12,31 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'config/public_client_settings.dart';
 import 'auth_gate.dart';
 import 'widgets/password_gate.dart';
+import 'widgets/deferred_route.dart';
 import 'widgets/responsive_content_wrapper.dart';
 import 'screens/auth_screen.dart';
 import 'services/video_stream_service.dart';
 import 'services/auth_service.dart';
 import 'services/language_service.dart';
 import 'services/localization_service.dart';
+import 'web/web_helpers.dart' as web;
 import 'screens/avatar_upload_memories_screen.dart';
-import 'screens/avatar_details_screen.dart';
-import 'screens/avatar_chat_screen.dart';
-import 'screens/media_gallery_screen.dart';
-import 'screens/playlist_list_screen.dart';
-import 'screens/playlist_scheduler_screen.dart';
-import 'screens/playlist_timeline_screen.dart';
+import 'screens/avatar_details_screen.dart' deferred as details;
+import 'screens/deferred_avatar_chat.dart';
+import 'screens/media_gallery_screen.dart' deferred as gallery;
+import 'screens/playlist_list_screen.dart' deferred as playlists;
+import 'screens/playlist_scheduler_screen.dart' deferred as scheduler;
+import 'screens/playlist_timeline_screen.dart' deferred as timeline;
 import 'screens/bol_screen.dart';
 import 'screens/avatar_review_facts_screen.dart';
-import 'screens/credits_shop_screen.dart';
-import 'screens/payment_overview_screen.dart';
-import 'screens/seller_sales_screen.dart';
-import 'screens/payment_methods_screen.dart';
+import 'screens/credits_shop_screen.dart' deferred as credits;
+import 'screens/payment_overview_screen.dart' deferred as payments;
+import 'screens/seller_sales_screen.dart' deferred as sales;
+import 'screens/payment_methods_screen.dart' deferred as payment_methods;
 import 'screens/home_navigation_screen.dart';
 import 'screens/explore_screen.dart';
-import 'screens/favorites_screen.dart';
 import 'screens/user_profile_public_screen.dart';
+import 'screens/user_profile_screen.dart' deferred as seller_profile;
 import 'screens/public_avatar_entry_screen.dart';
 import 'models/playlist_models.dart';
 import 'widgets/legal/privacy.dart';
@@ -46,14 +45,10 @@ import 'widgets/legal/imprint.dart';
 import 'screens/firebase_test_screen.dart';
 import 'screens/avatar_creation_screen.dart';
 import 'screens/language_screen.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'theme/app_theme.dart';
-import 'package:flutter/foundation.dart'
-    show defaultTargetPlatform, TargetPlatform;
+import 'package:flutter/foundation.dart' show kIsWeb, TargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
-import 'package:flutter_localized_locales/flutter_localized_locales.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 /// Deaktiviert jegliche Page-Transitions (kein Slide/Fade) für Navigator-Routen - das ist gut ok sehr gut!!
 class NoAnimationPageTransitionsBuilder extends PageTransitionsBuilder {
@@ -80,17 +75,22 @@ Future<void> bootstrapHauauApp({
   dotenv.loadFromString(mergeWith: publicClientSettings, isOptional: true);
 
   // Orientierung global auf Portrait fixieren (immer "Mobile View")
-  await SystemChrome.setPreferredOrientations([
-    DeviceOrientation.portraitUp,
-  ]);
+  await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
 
   // Firebase immer initialisieren (nur wenn noch nicht initialisiert)
   try {
     await Firebase.initializeApp(options: firebaseOptions);
-  } catch (e) {
-    // Firebase bereits initialisiert (z.B. bei Hot Reload) - ignorieren
-    if (!e.toString().contains('duplicate-app')) rethrow;
+  } on FirebaseException catch (error) {
+    if (error.code != 'duplicate-app') rethrow;
   }
+  final native = Firebase.app().options;
+  if (native.projectId != firebaseOptions.projectId ||
+      native.appId != firebaseOptions.appId) {
+    throw StateError(
+      'Firebase build configuration does not match the Dart entry point',
+    );
+  }
+  if (kIsWeb) web.recordStartupFirebaseApp();
 
   // Firestore: Offline-Persistenz deaktivieren, um LevelDB-LOCKs zu vermeiden (z.B. bei parallel laufenden Instanzen)
   try {
@@ -101,8 +101,8 @@ Future<void> bootstrapHauauApp({
     // still starten – falls Settings bereits gesetzt wurden
   }
 
-  // Google Sign-In initialisieren (7.x)
-  await GoogleSignIn.instance.initialize();
+  // Web uses Firebase Auth's popup directly. Only native login uses this SDK.
+  if (!kIsWeb) await GoogleSignIn.instance.initialize();
 
   // Firebase Auth Sprache auf Gerätesprache setzen
   await FirebaseAuth.instance.setLanguageCode(null);
@@ -123,13 +123,114 @@ Future<void> main() async {
   );
 }
 
+final _deferredRoutes = <String, WidgetBuilder>{
+  '/avatar-details': DeferredRoute(
+    details.loadLibrary,
+    (_) => details.AvatarDetailsScreen(),
+  ).build,
+  '/credits-shop': DeferredRoute(
+    credits.loadLibrary,
+    (_) => credits.CreditsShopScreen(),
+  ).build,
+  '/payment-overview': DeferredRoute(
+    payments.loadLibrary,
+    (_) => payments.PaymentOverviewScreen(),
+  ).build,
+  '/seller-onboarding': DeferredRoute(
+    seller_profile.loadLibrary,
+    (_) => StreamBuilder<User?>(
+      stream: FirebaseAuth.instance.authStateChanges(),
+      initialData: FirebaseAuth.instance.currentUser,
+      builder: (_, account) =>
+          account.connectionState == ConnectionState.waiting &&
+              account.data == null
+          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+          : account.data == null
+          ? const AuthScreen()
+          : seller_profile.UserProfileScreen(key: ValueKey(account.data!.uid)),
+    ),
+  ).build,
+  '/seller-sales': DeferredRoute(
+    sales.loadLibrary,
+    (_) => sales.SellerSalesScreen(),
+  ).build,
+  '/payment-methods': DeferredRoute(
+    payment_methods.loadLibrary,
+    (_) => payment_methods.PaymentMethodsScreen(),
+  ).build,
+  '/media-gallery': DeferredRoute(gallery.loadLibrary, (context) {
+    final args = ModalRoute.of(context)!.settings.arguments as Map?;
+    return gallery.MediaGalleryScreen(
+      avatarId: args?['avatarId'] as String? ?? '',
+      fromScreen: args?['fromScreen'] as String?,
+    );
+  }).build,
+  '/playlist-list': DeferredRoute(playlists.loadLibrary, (context) {
+    final args = ModalRoute.of(context)!.settings.arguments as Map?;
+    return playlists.PlaylistListScreen(
+      avatarId: args?['avatarId'] as String? ?? '',
+      fromScreen: args?['fromScreen'] as String?,
+    );
+  }).build,
+  '/playlist-edit': DeferredRoute(scheduler.loadLibrary, (context) {
+    final playlist = ModalRoute.of(context)!.settings.arguments as Playlist;
+    return scheduler.PlaylistSchedulerScreen(playlist: playlist);
+  }).build,
+  '/playlist-timeline': DeferredRoute(timeline.loadLibrary, (context) {
+    final playlist = ModalRoute.of(context)!.settings.arguments as Playlist;
+    return timeline.PlaylistTimelineScreen(playlist: playlist);
+  }).build,
+};
 
 class HauauApp extends StatelessWidget {
   const HauauApp({super.key});
 
+  static const _supportedLocales = <Locale>[
+    Locale('en'),
+    Locale('de'),
+    Locale('es'),
+    Locale('fr'),
+    Locale('it'),
+    Locale('pt'),
+    Locale('ro'),
+    Locale('ru'),
+    Locale('sv'),
+    Locale('pl'),
+    Locale('cs'),
+    Locale('da'),
+    Locale('fi'),
+    Locale('nl'),
+    Locale('no'),
+    Locale('hu'),
+    Locale('el'),
+    Locale('he'),
+    Locale('ar'),
+    Locale('fa'),
+    Locale('hi'),
+    Locale('bn'),
+    Locale('id'),
+    Locale('ms'),
+    Locale('ta'),
+    Locale('te'),
+    Locale('th'),
+    Locale('tr'),
+    Locale('uk'),
+    Locale('vi'),
+    Locale('ja'),
+    Locale('ko'),
+    Locale('pa'),
+    Locale('mr'),
+    Locale('tl'),
+    Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
+    Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hant'),
+  ];
+
   @override
   Widget build(BuildContext context) {
-    final bool isMacOS = defaultTargetPlatform == TargetPlatform.macOS;
+    final initialCode = basicLocaleListResolution(
+      WidgetsBinding.instance.platformDispatcher.locales,
+      _supportedLocales,
+    ).toLanguageTag();
 
     final Widget app = Consumer<LanguageService>(
       builder: (context, langSvc, _) {
@@ -152,8 +253,8 @@ class HauauApp extends StatelessWidget {
         }
         // LocalizationService mit der aktuell gewählten Sprache synchronisieren
         final locSvc = context.read<LocalizationService>();
-        final desiredCode = lc ?? 'en';
-        if (locSvc.activeCode != desiredCode) {
+        final desiredCode = lc ?? initialCode;
+        if (langSvc.isReady && locSvc.requestedCode != desiredCode) {
           // außerhalb des Builds ausführen
           Future.microtask(() => locSvc.useLanguageCode(desiredCode));
         }
@@ -163,47 +264,8 @@ class HauauApp extends StatelessWidget {
             GlobalMaterialLocalizations.delegate,
             GlobalWidgetsLocalizations.delegate,
             GlobalCupertinoLocalizations.delegate,
-            LocaleNamesLocalizationsDelegate(),
           ],
-          supportedLocales: const [
-            Locale('en'),
-            Locale('de'),
-            Locale('es'),
-            Locale('fr'),
-            Locale('it'),
-            Locale('pt'),
-            Locale('ro'),
-            Locale('ru'),
-            Locale('sv'),
-            Locale('pl'),
-            Locale('cs'),
-            Locale('da'),
-            Locale('fi'),
-            Locale('nl'),
-            Locale('no'),
-            Locale('hu'),
-            Locale('el'),
-            Locale('he'),
-            Locale('ar'),
-            Locale('fa'),
-            Locale('hi'),
-            Locale('bn'),
-            Locale('id'),
-            Locale('ms'),
-            Locale('ta'),
-            Locale('te'),
-            Locale('th'),
-            Locale('tr'),
-            Locale('uk'),
-            Locale('vi'),
-            Locale('ja'),
-            Locale('ko'),
-            Locale('pa'),
-            Locale('mr'),
-            Locale('tl'),
-            Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans'),
-            Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hant'),
-          ],
+          supportedLocales: _supportedLocales,
           locale: forced,
           theme: ThemeData(
             useMaterial3: true,
@@ -234,54 +296,48 @@ class HauauApp extends StatelessWidget {
               },
             ),
             extensions: <ThemeExtension<dynamic>>[AppGradients.defaultDark()],
-            // Näher am Google‑Sans Look (fällt auf Plus Jakarta zurück, Headlines versuchen 'GoogleSans')
-            textTheme: GoogleFonts.plusJakartaSansTextTheme(
-              const TextTheme(
-                headlineLarge: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
-                  fontSize: 40,
-                  fontFamily: 'GoogleSans',
-                ),
-                headlineMedium: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.2,
-                  fontSize: 30,
-                  fontFamily: 'GoogleSans',
-                ),
-                headlineSmall: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w700,
-                  fontSize: 22,
-                  fontFamily: 'GoogleSans',
-                ),
-                titleLarge: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w700,
-                  fontSize: 20,
-                  fontFamily: 'GoogleSans',
-                ),
-                titleMedium: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w600,
-                  fontSize: 16,
-                ),
-                bodyLarge: TextStyle(
-                  color: Color(0xFFEAEAEA),
-                  height: 1.4,
-                  fontSize: 16,
-                ),
-                bodyMedium: TextStyle(
-                  color: Color(0xFFCCCCCC),
-                  height: 1.4,
-                  fontSize: 14,
-                ),
-                labelLarge: TextStyle(
-                  color: Colors.black,
-                  fontWeight: FontWeight.w700,
-                ),
+            fontFamily: 'Plus Jakarta Sans',
+            textTheme: const TextTheme(
+              headlineLarge: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -0.5,
+                fontSize: 40,
+              ),
+              headlineMedium: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.2,
+                fontSize: 30,
+              ),
+              headlineSmall: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+                fontSize: 22,
+              ),
+              titleLarge: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
+                fontSize: 20,
+              ),
+              titleMedium: TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w600,
+                fontSize: 16,
+              ),
+              bodyLarge: TextStyle(
+                color: Color(0xFFEAEAEA),
+                height: 1.4,
+                fontSize: 16,
+              ),
+              bodyMedium: TextStyle(
+                color: Color(0xFFCCCCCC),
+                height: 1.4,
+                fontSize: 14,
+              ),
+              labelLarge: TextStyle(
+                color: Colors.black,
+                fontWeight: FontWeight.w700,
               ),
             ),
             elevatedButtonTheme: ElevatedButtonThemeData(
@@ -302,10 +358,7 @@ class HauauApp extends StatelessWidget {
             outlinedButtonTheme: OutlinedButtonThemeData(
               style: OutlinedButton.styleFrom(
                 foregroundColor: AppColors.magenta,
-                side: const BorderSide(
-                  color: AppColors.magenta,
-                  width: 1.5,
-                ),
+                side: const BorderSide(color: AppColors.magenta, width: 1.5),
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
                   vertical: 14,
@@ -344,9 +397,7 @@ class HauauApp extends StatelessWidget {
               overlayColor: Color(0x22FF2EC8),
             ),
             iconButtonTheme: IconButtonThemeData(
-              style: IconButton.styleFrom(
-                foregroundColor: AppColors.magenta,
-              ),
+              style: IconButton.styleFrom(foregroundColor: AppColors.magenta),
             ),
             inputDecorationTheme: InputDecorationTheme(
               filled: true,
@@ -390,19 +441,25 @@ class HauauApp extends StatelessWidget {
             ),
           ),
           builder: (context, child) {
-            return ResponsiveContentWrapper(
-              child: child ?? const SizedBox(),
-            );
+            return ResponsiveContentWrapper(child: child ?? const SizedBox());
           },
-          home: const _ResumeRouter(
-            child: PasswordGate(child: AuthGate()),
-          ),
+          home: const _ResumeRouter(child: PasswordGate(child: AuthGate())),
           debugShowCheckedModeBanner: false,
           onGenerateRoute: (settings) {
             final name = settings.name ?? '';
             // Public Avatar Route: /avatar/<slug>
             try {
               final uri = Uri.parse(name);
+              if (uri.pathSegments.length == 3 &&
+                  uri.pathSegments.first == 'kampagne') {
+                return MaterialPageRoute(
+                  settings: settings,
+                  builder: (_) => CampaignProduct(
+                    id: uri.pathSegments[1],
+                    index: int.tryParse(uri.pathSegments[2]) ?? -1,
+                  ),
+                );
+              }
               if (uri.pathSegments.length == 2 &&
                   uri.pathSegments[0] == 'avatar') {
                 final slug = uri.pathSegments[1];
@@ -415,47 +472,18 @@ class HauauApp extends StatelessWidget {
             return null; // Standard-Routing benutzen
           },
           routes: {
+            ..._deferredRoutes,
             '/home': (context) => const HomeNavigationScreen(),
             // Embed-Route: erwartet avatarId via Query (?avatarId=...) oder Route-Args
             '/embed': (context) => const _EmbedAvatarPage(),
             '/explore': (context) => const ExploreScreen(),
-            '/favorites': (context) => const FavoritesScreen(),
+            '/favorites': (context) =>
+                const HomeNavigationScreen(initialIndex: 2),
             '/profile': (context) => const UserProfilePublicScreen(),
             '/avatar-upload': (context) => const AvatarUploadMemoriesScreen(),
-            '/avatar-details': (context) => const AvatarDetailsScreen(),
-            '/avatar-chat': (context) => const AvatarChatScreen(),
+            '/avatar-chat': avatarChatRoute.build,
             '/avatar-list': (context) =>
                 const HomeNavigationScreen(initialIndex: 1),
-            '/credits-shop': (context) => const CreditsShopScreen(),
-            '/payment-overview': (context) => const PaymentOverviewScreen(),
-            '/seller-sales': (context) => const SellerSalesScreen(),
-            '/payment-methods': (context) => const PaymentMethodsScreen(),
-            '/media-gallery': (context) {
-              final args = ModalRoute.of(context)!.settings.arguments as Map?;
-              final avatarId = (args?['avatarId'] as String?) ?? '';
-              final fromScreen = args?['fromScreen'] as String?;
-              return MediaGalleryScreen(
-                avatarId: avatarId,
-                fromScreen: fromScreen,
-              );
-            },
-            '/playlist-list': (context) {
-              final args = ModalRoute.of(context)!.settings.arguments as Map?;
-              final avatarId = (args?['avatarId'] as String?) ?? '';
-              final fromScreen = args?['fromScreen'] as String?;
-              return PlaylistListScreen(
-                avatarId: avatarId,
-                fromScreen: fromScreen,
-              );
-            },
-            '/playlist-edit': (context) {
-              final p = ModalRoute.of(context)!.settings.arguments as Playlist;
-              return PlaylistSchedulerScreen(playlist: p);
-            },
-            '/playlist-timeline': (context) {
-              final p = ModalRoute.of(context)!.settings.arguments as Playlist;
-              return PlaylistTimelineScreen(playlist: p);
-            },
             // BOL – Book of Life
             '/bol': (context) {
               final args = ModalRoute.of(context)!.settings.arguments as Map?;
@@ -464,7 +492,8 @@ class HauauApp extends StatelessWidget {
               return BolScreen(avatarId: avatarId, fromScreen: fromScreen);
             },
             '/moments': (context) => const HomeNavigationScreen.moments(),
-            '/shared-moments': (context) => const HomeNavigationScreen.moments(),
+            '/shared-moments': (context) =>
+                const HomeNavigationScreen.moments(),
             // Stripe-Return-Ziel – wichtig, damit Uri (inkl. session_id) NICHT verloren geht
             '/media/checkout': (context) => const _MediaCheckoutPage(),
             '/avatar-review-facts': (context) {
@@ -493,13 +522,13 @@ class HauauApp extends StatelessWidget {
         Provider<VideoStreamService>(create: (_) => VideoStreamService()),
         Provider<AuthService>(create: (_) => AuthService()),
         ChangeNotifierProvider<LanguageService>(
-          create: (_) => LanguageService(initialLanguageCode: 'en'),
+          create: (_) => LanguageService(initialLanguageCode: initialCode),
         ),
         ChangeNotifierProvider<LocalizationService>(
-          create: (_) => LocalizationService()..useLanguageCode('en'),
+          create: (_) => LocalizationService(preloadLanguageCode: initialCode),
         ),
       ],
-      child: isMacOS ? ExcludeSemantics(child: app) : app,
+      child: app,
     );
   }
 }
@@ -513,15 +542,19 @@ class _ResumeRouter extends StatefulWidget {
   State<_ResumeRouter> createState() => _ResumeRouterState();
 }
 
-class _ResumeRouterState extends State<_ResumeRouter> with WidgetsBindingObserver {
+class _ResumeRouterState extends State<_ResumeRouter>
+    with WidgetsBindingObserver {
   String? _lastHandledSessionId;
+  bool _homeWasVisible = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     // Direkt nach Build einmal prüfen (Kaltstart)
-    WidgetsBinding.instance.addPostFrameCallback((_) => _handleResumeDeepLink());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _handleResumeDeepLink(),
+    );
   }
 
   @override
@@ -540,39 +573,43 @@ class _ResumeRouterState extends State<_ResumeRouter> with WidgetsBindingObserve
   void _handleResumeDeepLink() {
     try {
       final uri = Uri.base;
-      // ignore: avoid_print
-      print('🔵🔵🔵 [ResumeRouter] current URI: $uri');
       final sessionId = uri.queryParameters['session_id'];
-      // ignore: avoid_print
-      print('🔵🔵🔵 [ResumeRouter] session_id: $sessionId');
       if (sessionId == null || sessionId.isEmpty) return;
-      if (_lastHandledSessionId == sessionId) return; // doppelte Navigation vermeiden
+      if (uri.path == '/credits-shop' ||
+          Uri.tryParse(uri.fragment)?.path == '/credits-shop') {
+        return;
+      }
+      if (_lastHandledSessionId == sessionId) {
+        return; // doppelte Navigation vermeiden
+      }
       _lastHandledSessionId = sessionId;
 
       final flowType = uri.queryParameters['type'];
-      // ignore: avoid_print
-      print('🔵🔵🔵 [ResumeRouter] flowType: $flowType, path: ${uri.path}');
-      if (uri.path.contains('/media/checkout') || flowType == 'media') {
-        // ignore: avoid_print
-        print('✅✅✅ [ResumeRouter] Media-Checkout erkannt, Route /media/checkout übernimmt');
+      if (MediaCheckoutReturn.mediaSessionId(uri) != null ||
+          flowType == 'media') {
         // NICHT hier verarbeiten - lasse _MediaCheckoutPage das übernehmen
         return;
       }
 
-      // ignore: avoid_print
-      print('🔵🔵🔵 [ResumeRouter] Standard Payment Overview Navigation');
       final navigator = Navigator.of(context);
-      navigator.pushNamed('/payment-overview', arguments: { 'sessionId': sessionId });
-    } catch (e, st) {
-      // ignore: avoid_print
-      print('🔴🔴🔴 [ResumeRouter] Fehler: $e');
-      print(st);
+      navigator.pushNamed(
+        '/payment-overview',
+        arguments: {'sessionId': sessionId},
+      );
+    } catch (_) {
+      debugPrint('Zahlungsrückkehr konnte nicht geöffnet werden.');
     }
   }
 
-
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) {
+    // Navigator keeps '/' under a direct link. Start its home subscriptions
+    // on first display, while continuing to observe checkout returns above.
+    if (!_homeWasVisible) {
+      _homeWasVisible = ModalRoute.isCurrentOf(context) ?? true;
+    }
+    return _homeWasVisible ? widget.child : const SizedBox.shrink();
+  }
 }
 
 class _MediaCheckoutPage extends StatefulWidget {
@@ -590,123 +627,15 @@ class _MediaCheckoutPageState extends State<_MediaCheckoutPage> {
   }
 
   Future<void> _process() async {
-    try {
-      final uri = Uri.base;
-      final sessionId = uri.queryParameters['session_id'];
-      final avatarId = uri.queryParameters['avatarId'] ?? '';
-      final mediaId = uri.queryParameters['mediaId'] ?? '';
-      final mediaType = uri.queryParameters['mediaType'] ?? '';
-      final mediaUrlParam = uri.queryParameters['mediaUrl'];
-
-      if (sessionId == null || sessionId.isEmpty) {
-        if (mounted) Navigator.of(context).pushReplacementNamed('/home');
-        return;
-      }
-
-      AvatarMedia? media;
-      if (avatarId.isNotEmpty && mediaId.isNotEmpty && mediaType.isNotEmpty) {
-        final folder = switch (mediaType) {
-          'image' => 'images',
-          'video' => 'videos',
-          'audio' => 'audios',
-          'document' => 'documents',
-          _ => 'images',
-        };
-        final snap = await FirebaseFirestore.instance
-            .collection('avatars').doc(avatarId)
-            .collection(folder).doc(mediaId).get();
-        if (snap.exists) {
-          final map = {'id': snap.id, ...snap.data()!};
-          media = AvatarMedia.fromMap(
-            map,
-            globalPricing: await MediaService.globalPrices(avatarId),
-          );
-        }
-      }
-
-      if (media == null && mediaUrlParam != null && mediaUrlParam.isNotEmpty) {
-        final type = switch (mediaType) {
-          'video' => AvatarMediaType.video,
-          'audio' => AvatarMediaType.audio,
-          'document' => AvatarMediaType.document,
-          _ => AvatarMediaType.image,
-        };
-        media = AvatarMedia(
-          id: mediaId.isNotEmpty ? mediaId : DateTime.now().millisecondsSinceEpoch.toString(),
-          avatarId: avatarId,
-          type: type,
-          url: mediaUrlParam,
-          createdAt: DateTime.now().millisecondsSinceEpoch,
-        );
-      }
-
-      String? storedUrl;
-      String mediaName = 'Media';
-      String avatarName = 'Avatar';
-      if (media != null) {
-        mediaName = media.originalFileName ?? _guessNameFromUrl(media.url) ?? mediaName;
-        final moment = await MomentsService().saveMoment(
-          media: media,
-          price: media.price ?? 0.0,
-          paymentMethod: 'stripe',
-          stripePaymentIntentId: sessionId,
-        );
-        storedUrl = moment.storedUrl;
-        
-        // Rechnung für Stripe-Transaktion generieren
-        try {
-          final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
-          await fns.httpsCallable('ensureInvoiceFiles').call({'transactionId': sessionId});
-          debugPrint('✅ Rechnung generiert für Stripe-Kauf');
-        } catch (e) {
-          debugPrint('⚠️ Rechnung-Generierung fehlgeschlagen: $e');
-        }
-      }
-
-      if (avatarId.isNotEmpty) {
-        try {
-          final doc = await FirebaseFirestore.instance.collection('avatars').doc(avatarId).get();
-          if (doc.exists) {
-            final d = doc.data()!;
-            final nickname = (d['nickname'] as String?)?.trim();
-            final firstName = (d['firstName'] as String?)?.trim();
-            avatarName = (nickname != null && nickname.isNotEmpty) ? nickname : (firstName ?? avatarName);
-          }
-        } catch (_) {}
-      }
-
-      if (storedUrl != null && storedUrl.isNotEmpty) {
-        try {
-          final dUri = Uri.parse(storedUrl);
-          if (await canLaunchUrl(dUri)) {
-            await launchUrl(dUri, mode: LaunchMode.externalApplication, webOnlyWindowName: '_blank');
-          }
-        } catch (_) {}
-      }
-
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        debugPrint('🔵🔵🔵 [MediaCheckout] Speichere avatarId: $avatarId');
-        if (avatarId.isNotEmpty) {
-          await prefs.setString('pending_open_chat_avatar_id', avatarId);
-          await prefs.setString('pending_media_success_name', mediaName);
-          await prefs.setString('pending_media_success_avatar', avatarName);
-          await prefs.setString('pending_media_success_url', storedUrl ?? '');
-          debugPrint('✅✅✅ [MediaCheckout] Daten gespeichert');
-        } else {
-          debugPrint('🔴🔴🔴 [MediaCheckout] avatarId ist LEER!');
-        }
-      } catch (e) {
-        debugPrint('🔴🔴🔴 [MediaCheckout] Fehler beim Speichern: $e');
-      }
-
-      if (mounted) {
-        debugPrint('🔵🔵🔵 [MediaCheckout] Navigiere zu /home');
-        Navigator.of(context).pushNamedAndRemoveUntil('/home', (route) => false);
-      }
-    } catch (e) {
-      debugPrint('🔴🔴🔴 [MediaCheckout] Fehler in _process: $e');
-      if (mounted) Navigator.of(context).pushNamedAndRemoveUntil('/home', (route) => false);
+    final session = MediaCheckoutReturn.mediaSessionId(
+      Uri.base,
+      checkoutPage: true,
+    );
+    if (session != null) {
+      await MediaCheckoutReturn.remember(session);
+    }
+    if (mounted) {
+      Navigator.of(context).pushNamedAndRemoveUntil('/home', (_) => false);
     }
   }
 
@@ -792,18 +721,5 @@ class _EmbedAvatarPageState extends State<_EmbedAvatarPage> {
         );
       },
     );
-  }
-}
-
-// Hilfsfunktion: Dateiname aus URL ableiten
-String? _guessNameFromUrl(String url) {
-  try {
-    final u = Uri.parse(url);
-    final path = u.path;
-    if (path.isEmpty) return null;
-    final last = path.split('/').last;
-    return last.isEmpty ? null : last;
-  } catch (_) {
-    return null;
   }
 }

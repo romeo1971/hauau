@@ -1,0 +1,154 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {promisify} = require('node:util');
+const run = promisify(require('node:child_process').execFile);
+const ffmpeg = require('ffmpeg-static');
+const fs = require('node:fs/promises');
+const {join} = require('node:path');
+const {tmpdir} = require('node:os');
+const admin = require('firebase-admin');
+const sharp = require('sharp');
+const {getMediaOfferPreview, previewSeconds} = require('../lib/mediaOfferPreview');
+const {getMediaTimelineOffers} = require('../lib/mediaTimeline');
+const {offerPreviewPath} = require('../lib/mediaPricing');
+const {cleanupDeletedMedia} = require('../lib/mediaDeletion');
+
+test('preview duration matches the original player bounds including short clips', () => {
+  assert.deepEqual([2, 12, 80, 240].map(previewSeconds), [2, 5, 12, 25]);
+});
+
+test('real paid samples are playable, clipped, source-versioned and only made on opening',
+  {skip:!process.env.FIRESTORE_EMULATOR_HOST || !process.env.FIREBASE_STORAGE_EMULATOR_HOST}, async () => {
+  assert.match(process.env.FIRESTORE_EMULATOR_HOST, /^127\.0\.0\.1:\d+$/);
+  assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST, /^127\.0\.0\.1:\d+$/);
+  admin.initializeApp({projectId:'demo-media-actions', storageBucket:'demo-media-actions.appspot.com'});
+  const bucket = admin.storage().bucket(), db = admin.firestore();
+  const work = await fs.mkdtemp(join(tmpdir(),'hauau-preview-test-'));
+  const avatar = db.collection('avatars').doc(), owner = db.collection('users').doc(), buyer = db.collection('users').doc();
+  const auth = {auth:{uid:buyer.id}};
+  const list = avatar.collection('playlists').doc('list');
+  const source = name => bucket.file('avatars/' + avatar.id + '/' + name);
+  const stored = file => 'gs://' + bucket.name + '/' + file.name;
+  const file = name => join(work,name);
+  const ready = [];
+  try {
+    await avatar.set({userId:owner.id, isPublic:true});
+    await db.doc('ownerStorage/'+owner.id).set({plan:'month',paidUntil:Date.now()+86400000});
+    await buyer.set({credits:2});
+    await list.set({weeklySchedules:[{weekday:new Date().getUTCDay() || 7}]});
+    async function publish(type, name, thumbUrl) {
+      const input = source(name);
+      const key = name.split('/').pop();
+      const doc = avatar.collection(type + 's').doc(key);
+      const row = {id:'legacy-' + key, mediaId:'legacy-' + key, type, mediaDocumentId:doc.id};
+      await doc.set({id:row.id, url:stored(input), price:2, ...(thumbUrl ? {thumbUrl} : {})});
+      await list.collection('timelineAssets').doc(key).set(row);
+      await list.collection('timelineItems').doc(key).set({...row, order:ready.length, assetId:key});
+      const args = {avatarId:avatar.id, mediaType:type, mediaId:row.id, documentId:doc.id, playlistId:list.id,itemId:key};
+      const entry = {doc, input, args, cache:bucket.file(offerPreviewPath(avatar.id,type,doc.id))};
+      ready.push(entry);
+      return entry;
+    }
+    const audio = await publish('audio','audio/original.wav');
+    const video = await publish('video','videos/original.mp4');
+    const picture = await publish('image','images/original.png');
+    const doc = await publish('document','documents/private.pdf',
+      'https://storage.googleapis.com/' + bucket.name + '/avatars/' + avatar.id + '/documents/private.pdf?token=another');
+    const media = (await getMediaTimelineOffers.run({avatarId:avatar.id}, auth)).map(row=>row.media);
+    assert.equal(media.length,4);
+    assert.ok(media.every(row => !row.url && !row.thumbUrl));
+    assert.ok((await Promise.all(ready.map(row => row.cache.exists()))).every(([exists]) => !exists));
+    await assert.rejects(getMediaOfferPreview.run(audio.args, {}), /Anmeldung/);
+    await assert.rejects(getMediaOfferPreview.run({...audio.args,itemId:video.doc.id}, auth), /veröffentlicht/);
+    await assert.rejects(getMediaOfferPreview.run(doc.args, auth), /nicht verfügbar/);
+
+    const generate = (...args) => run(ffmpeg, ['-hide_banner','-loglevel','error','-y',...args]);
+    const sine = length => generate('-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t',String(length),file('input.wav'));
+    await sine(80);
+    await generate('-f','lavfi','-i','color=c=green:s=160x90:r=5','-f','lavfi','-i','sine=frequency=222:sample_rate=16000',
+      '-t','240','-c:v','libx264','-threads','2','-preset','ultrafast','-c:a','aac','-pix_fmt','yuv420p',file('input.mp4'));
+    await sharp({create:{width:600,height:400,channels:3,background:'orange'}}).png().toFile(file('input.png'));
+    await Promise.all([['input.wav',audio], ['input.mp4',video], ['input.png',picture]].map(([name,row]) =>
+      bucket.upload(file(name),{destination:row.input.name})));
+    const request = row => getMediaOfferPreview.run(row.args, auth);
+    const [left,right,videoPreview,imagePreview] = await Promise.all([request(audio), request(audio), request(video), request(picture)]);
+    assert.equal(left.url,right.url);
+    async function fetchTo(url, output) {
+      const r = await fetch(url);
+      assert.equal(r.status,200);
+      await fs.writeFile(output,Buffer.from(await r.arrayBuffer()));
+    }
+    async function seconds(path) {
+      // Decode the returned bytes independently and read the last output timestamp.
+      const {stdout} = await run(ffmpeg,['-hide_banner','-loglevel','error','-i',path,'-progress','pipe:1','-f','null','-']);
+      return Number([...stdout.matchAll(/out_time_us=(\d+)/g)].pop()[1])/1e6;
+    }
+    await Promise.all([fetchTo(left.url,file('a.mp3')), fetchTo(videoPreview.url,file('v.mp4')), fetchTo(imagePreview.url,file('pic.jpg'))]);
+    assert.ok(Math.abs((await seconds(file('a.mp3')))-12) < .15);
+    assert.ok(Math.abs((await seconds(file('v.mp4')))-25) < .15);
+    assert.equal((await sharp(file('pic.jpg')).metadata()).width,480);
+    assert.equal((await sharp(file('pic.jpg')).metadata()).format,'jpeg');
+    const old = (await audio.cache.getMetadata())[0].generation;
+    await request(audio);
+    assert.equal((await audio.cache.getMetadata())[0].generation,old);
+    await sine(12);
+    await bucket.upload(file('input.wav'),{destination:audio.input.name});
+    const replacement = await request(audio);
+    assert.notEqual((await audio.cache.getMetadata())[0].generation,old);
+    await fetchTo(replacement.url,file('new.mp3'));
+    assert.ok(Math.abs((await seconds(file('new.mp3')))-5) < .15);
+    await list.update({timelineEnabled:false});
+    await assert.rejects(request(video), /veröffentlicht/);
+    await list.update({timelineEnabled:true});
+    await list.collection('timelineAssets').doc(video.doc.id).delete();
+    await assert.rejects(request(video), /veröffentlicht/);
+    const deleted = await audio.doc.get();
+    await audio.doc.delete();
+    await cleanupDeletedMedia(deleted,bucket,Date.now()+1);
+    assert.equal((await audio.cache.exists())[0],false);
+  } finally {
+    // All Firebase fixtures use this run's unique avatar. The emulator owns them.
+    await fs.rm(work,{recursive:true,force:true});
+    await admin.app().delete();
+  }
+});
+
+test('admin image preview survives a new client and follows source, role and document changes',
+  {skip:!process.env.FIRESTORE_EMULATOR_HOST || !process.env.FIREBASE_STORAGE_EMULATOR_HOST || !process.env.FIREBASE_AUTH_EMULATOR_HOST}, async () => {
+  for (const host of [process.env.FIRESTORE_EMULATOR_HOST,process.env.FIREBASE_STORAGE_EMULATOR_HOST,process.env.FIREBASE_AUTH_EMULATOR_HOST]) {
+    assert.match(host,/^127\.0\.0\.1:\d+$/);
+  }
+  const app=admin.initializeApp({projectId:'demo-media-actions',storageBucket:'demo-media-actions.appspot.com'});
+  try {
+    const db=admin.firestore(), bucket=admin.storage().bucket(), avatar=db.collection('avatars').doc();
+    const photo=avatar.collection('images').doc('photo'), source=bucket.file('avatars/'+avatar.id+'/images/photo.jpg');
+    const user=await admin.auth().createUser({email:avatar.id+'@example.invalid',emailVerified:true});
+    const role=db.doc('campaignAdmins/'+user.uid);
+    await role.set({appointedBy:'fixture'});
+    await avatar.set({userId:'fixture-owner'});
+    const data={id:photo.id,url:'gs://'+bucket.name+'/'+source.name};
+    await photo.set(data);
+    const upload=async color=>source.save(await sharp({create:{width:640,height:480,channels:3,background:color}}).jpeg().toBuffer());
+    const preview=knownVersion=>getMediaOfferPreview.run({avatarId:avatar.id,mediaType:'image',mediaId:photo.id,
+      documentId:photo.id,adminMediaView:true,adminPreview:true,knownVersion},{auth:{uid:user.uid}});
+    await upload('red');
+    const [first,parallel]=await Promise.all([preview(),preview()]);
+    assert.equal(first.url,parallel.url);
+    const cache=bucket.file(offerPreviewPath(avatar.id,'image',photo.id,'admin-image'));
+    const [stored]=await cache.getMetadata();
+    assert.equal((await preview()).url,first.url);
+    assert.equal((await cache.getMetadata())[0].generation,stored.generation);
+    assert.deepEqual(await preview(first.version),{unchanged:true,version:first.version});
+    assert.equal((await bucket.file(offerPreviewPath(avatar.id,'image',photo.id)).exists())[0],false);
+    await upload('blue');
+    const updated=await preview(first.version);
+    assert.notEqual(updated.url,first.url);
+    await role.delete();
+    await assert.rejects(preview(updated.version),/Admin required/);
+    const deleted=await photo.get();
+    await photo.delete();
+    await photo.set(data);
+    await cleanupDeletedMedia(deleted,bucket,Date.now());
+    assert.equal((await cache.exists())[0],false);
+  } finally { await app.delete(); }
+});

@@ -23,35 +23,78 @@ service firebase.storage {
       return request.resource.size < 50 * 1024 * 1024; // 50MB limit
     }
 
-    // Avatar Files (Struppi-System)
-    // Allgemein für alle Avatar-Uploads (Images/Videos/Audio/etc.)
-    match /avatars/{avatarId}/{allPaths=**} {
-      allow read: if true;
-      allow write: if signedIn() &&
-                      (
-                        (firestore.exists(/databases/(default)/documents/avatars/$(avatarId)) &&
-                         firestore.get(/databases/(default)/documents/avatars/$(avatarId)).data.userId == request.auth.uid) ||
-                        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)/avatars/$(avatarId))
-                      ) &&
-                      isValidFileType() && isValidFileSize();
-      allow delete: if signedIn() &&
-                      (
-                        (firestore.exists(/databases/(default)/documents/avatars/$(avatarId)) &&
-                         firestore.get(/databases/(default)/documents/avatars/$(avatarId)).data.userId == request.auth.uid) ||
-                        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)/avatars/$(avatarId))
-                      );
+    function ownsAvatar(avatarId) {
+      let root = /databases/(default)/documents/avatars/$(avatarId);
+      let legacy = /databases/(default)/documents/users/$(request.auth.uid)/avatars/$(avatarId);
+      return signedIn() && (firestore.exists(root)
+        ? firestore.get(root).data.get('userId', '') == request.auth.uid && !firestore.get(root).data.get('deleting', false)
+        : firestore.get(legacy).data.get('userId', '') == request.auth.uid
+          && firestore.get(legacy).data.get('id', '') == avatarId);
     }
 
-    // Zusätzliche Auflage NUR für Dokumente: Content-Disposition muss gesetzt sein
-    match /avatars/{avatarId}/documents/{file} {
-      allow read: if true;
-      allow write, delete: if signedIn() &&
-                      (
-                        (firestore.exists(/databases/(default)/documents/avatars/$(avatarId)) &&
-                         firestore.get(/databases/(default)/documents/avatars/$(avatarId)).data.userId == request.auth.uid) ||
-                        firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)/avatars/$(avatarId))
-                      ) &&
-                      (request.operation == 'delete' || (isValidFileType() && isValidFileSize() && request.resource.metadata.contentDisposition.matches('attachment; filename=.*')));
+    function ownsReservation(avatarId, job) {
+      let root = /databases/(default)/documents/avatars/$(avatarId);
+      // Firestore verified canonical or legacy ownership at reservation time.
+      return signedIn() && job.ownerUid == request.auth.uid
+        && (!firestore.exists(root) || (firestore.get(root).data.get('userId', '') == request.auth.uid
+          && !firestore.get(root).data.get('deleting', false)));
+    }
+
+    function currentPermit(permit) {
+      return permit.path == request.resource.name && permit.size == request.resource.size
+        && permit.writeUntil > request.time && permit.token == request.resource.metadata.get('storageToken', '');
+    }
+
+    function storageReservation() {
+      let key = request.resource.metadata.get('storageKey', '');
+      return firestore.get(/databases/(default)/documents/ownerStorage/$(request.auth.uid)/reservations/$(key)).data;
+    }
+
+    function pendingRevision(avatarId, revision) {
+      let job = firestore.get(/databases/(default)/documents/avatars/$(avatarId)/mediaRevisionJobs/$(revision)).data;
+      return ownsReservation(avatarId, job) && job.state == 'pending'
+        && job.expiresAt > request.time && request.resource.name in job.paths
+        && currentPermit(job.storagePermits[request.resource.metadata.storageKey]);
+    }
+
+    function galleryOriginal(metadata) {
+      return metadata.get('ownerUid', '') != '' && metadata.get('mediaId', '') != ''
+        && metadata.get('type', '') in ['image','video','audio','document'];
+    }
+
+    function preservesGalleryOriginal() {
+      return request.resource.md5Hash == resource.md5Hash && request.resource.size == resource.size
+          && request.resource.metadata.get('ownerUid', '') == resource.metadata.ownerUid
+          && request.resource.metadata.get('mediaId', '') == resource.metadata.mediaId
+          && request.resource.metadata.get('type', '') == resource.metadata.type;
+    }
+
+    function pendingGalleryUpload(avatarId) {
+      let id = request.resource.metadata.mediaId;
+      let job = firestore.get(/databases/(default)/documents/avatars/$(avatarId)/galleryUploads/$(id)).data;
+      return ownsReservation(avatarId, job) && job.state == 'pending'
+        && request.resource.metadata.ownerUid == request.auth.uid
+        && job.type == request.resource.metadata.type && job.storagePath == request.resource.name
+        && job.byteLength == request.resource.size && job.contentMd5 == request.resource.md5Hash
+        && currentPermit(job.storagePermit);
+    }
+
+    // Gallery originals share folders with profile media. Publishing an avatar
+    // exposes its chosen profile URLs, not the entire owner's Storage tree.
+    match /avatars/{avatarId}/{allPaths=**} {
+      allow read: if ownsAvatar(avatarId);
+      allow create: if galleryOriginal(request.resource.metadata) && isValidFileType() && isValidFileSize()
+        && request.resource.metadata.get('mediaRevision', '') == '' && pendingGalleryUpload(avatarId);
+      allow update: if galleryOriginal(resource.metadata) && ownsAvatar(avatarId)
+        && isValidFileType() && isValidFileSize() && preservesGalleryOriginal()
+        && request.resource.metadata.get('mediaRevision', '') == '';
+      allow create, update: if !galleryOriginal(request.resource.metadata)
+        && (resource == null || !galleryOriginal(resource.metadata))
+        && isValidFileType() && isValidFileSize() && (request.resource.metadata.get('mediaRevision', '') == ''
+          ? (ownsReservation(avatarId, storageReservation()) && currentPermit(storageReservation()))
+          : pendingRevision(avatarId, request.resource.metadata.mediaRevision));
+      // Marked originals are released by the gallery's reference-checked deletion service.
+      allow delete: if !galleryOriginal(resource.metadata) && ownsAvatar(avatarId);
     }
 
     // User Profile Images (Struppi-System)
@@ -62,8 +105,9 @@ service firebase.storage {
 
     // User Uploads (Legacy-Fallback ohne avatarId)
     match /users/{userId}/uploads/{allPaths=**} {
-      allow read: if true; // Public read
-      allow write, delete: if isOwner(userId) && isValidFileType() && isValidFileSize();
+      allow read, delete: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidFileType() && isValidFileSize()
+        && currentPermit(storageReservation());
     }
 
     // User Moments (angenommene/gekaufte Media-Kopien)
@@ -72,6 +116,11 @@ service firebase.storage {
       allow read: if isOwner(userId);
       // Owner darf schreiben/löschen, mit Typ-/Größen-Checks
       allow write, delete: if isOwner(userId) && isValidFileType() && isValidFileSize();
+    }
+
+    // Buyer confirmations are written by the backend and remain private to the buyer.
+    match /invoices/{uid}/{filename} {
+      allow get: if isOwner(uid) && filename.matches('.*[.](pdf|xml)');
     }
 
     // Chat Files (Struppi-System)

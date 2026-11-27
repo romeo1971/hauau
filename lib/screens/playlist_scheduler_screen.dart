@@ -35,11 +35,12 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
 
   // Cover Image State (nur Anzeige)
   String? _coverImageUrl;
-  String? _coverOriginalFileName;
+  late final Map<String, dynamic> _savedFields;
+  Future<void> _pendingSave = Future.value();
 
   // Dirty State (für Save-Button Anzeige)
   bool _isDirty = false;
-  
+
   // Auto-Save Debounce
   Timer? _autoSaveTimer;
 
@@ -96,7 +97,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
         final key = DateTime(c.year, c.month, c.day);
         dayToSlots.putIfAbsent(key, () => <TimeSlot>{});
         dayToSlots[key]!.addAll(sp.timeSlots);
-        c = c.add(const Duration(days: 1));
+        c = DateTime(c.year, c.month, c.day + 1);
       }
     }
     final out = <SpecialSchedule>[];
@@ -325,14 +326,13 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       text: widget.playlist.highlightTag ?? '',
     )..addListener(() => setState(() => _isDirty = true));
     _coverImageUrl = widget.playlist.coverImageUrl;
-    _coverOriginalFileName = widget.playlist.coverOriginalFileName;
 
     // Initialize weekly schedule from playlist
     for (final ws in widget.playlist.weeklySchedules) {
       _weeklySchedule[ws.weekday] = Set.from(ws.timeSlots);
     }
 
-    _specialSchedules = List.from(widget.playlist.specialSchedules);
+    _specialSchedules = _normalizeSpecials(widget.playlist.specialSchedules);
 
     // Setze Modus: bevorzugt gespeicherten Modus nutzen
     _playlistType =
@@ -398,16 +398,6 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       _isCustomTag = true;
     }
 
-    _load();
-  }
-
-  Future<void> _load() async {
-    final items = await _svc.listItems(
-      widget.playlist.avatarId,
-      widget.playlist.id,
-    );
-    final medias = await _mediaSvc.list(widget.playlist.avatarId);
-
     // Initialize targeting controllers (mit Listeners für _isDirty)
     final tg = widget.playlist.targeting;
     _tgActiveDays = TextEditingController(
@@ -427,10 +417,22 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
     // Lade Targeting-State
     if (tg != null) {
       _targetingEnabled = true;
-      if (tg['gender'] != null) _tgGender = tg['gender'] as String;
+      if (tg['gender'] is String) _tgGender = tg['gender'] as String;
       if (tg['matchUserDob'] == true) _tgMatchDob = true;
     }
 
+    _savedFields = _schedulerFields(includeDetails: true);
+    _load();
+  }
+
+  Future<void> _load() async {
+    final items = await _svc.listItems(
+      widget.playlist.avatarId,
+      widget.playlist.id,
+    );
+    final medias = await _mediaSvc.list(widget.playlist.avatarId);
+
+    if (!mounted) return;
     setState(() {
       _items = items;
       _mediaMap = {for (final m in medias) m.id: m};
@@ -585,104 +587,81 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
     }
   }
 
-  Future<void> _save() async {
-    final highlightText = _highlightTag.text.trim();
-
-    // Convert Map to List<WeeklySchedule>, FILTER OUT empty timeslots
-    final weeklySchedules = _weeklySchedule.entries
+  Map<String, dynamic> _schedulerFields({required bool includeDetails}) {
+    final weekly = _weeklySchedule.entries
         .where((e) => e.value.isNotEmpty)
-        .map((e) {
-          final sorted = e.value.toList()
-            ..sort((a, b) => a.index.compareTo(b.index));
-          return WeeklySchedule(weekday: e.key, timeSlots: sorted);
-        })
-        .toList();
-
-    debugPrint(
-      '🔍 DEBUG: Saving weeklySchedules: ${weeklySchedules.length} entries',
-    );
-    for (final ws in weeklySchedules) {
-      debugPrint(
-        '   - Weekday ${ws.weekday}: ${ws.timeSlots.map((t) => t.index).toList()}',
-      );
-    }
-    // Sondertermine aus Inline-Auswahl generieren (pro Kalendertag 1 Eintrag)
-    List<SpecialSchedule> specialFromInline = [];
-    if (_specialDaySlots.isNotEmpty) {
-      DateTime endOfDay(DateTime d) =>
-          DateTime(d.year, d.month, d.day, 23, 59, 59, 999);
-      for (final entry in _specialDaySlots.entries) {
-        if (entry.value.isEmpty) continue;
-        final day = entry.key;
-        final slots = entry.value.toList()
-          ..sort((a, b) => a.index.compareTo(b.index));
-        specialFromInline.add(
-          SpecialSchedule(
-            startDate: DateTime(
-              day.year,
-              day.month,
-              day.day,
-            ).millisecondsSinceEpoch,
-            endDate: endOfDay(day).millisecondsSinceEpoch,
-            timeSlots: slots,
+        .map(
+          (e) => WeeklySchedule(
+            weekday: e.key,
+            timeSlots: e.value.toList()
+              ..sort((a, b) => a.index.compareTo(b.index)),
           ),
-        );
-      }
-    }
+        )
+        .toList();
+    final special =
+        _specialDaySlots.entries
+            .where((e) => e.value.isNotEmpty)
+            .map(
+              (e) => SpecialSchedule(
+                startDate: e.key.millisecondsSinceEpoch,
+                endDate: DateTime(
+                  e.key.year,
+                  e.key.month,
+                  e.key.day,
+                  23,
+                  59,
+                  59,
+                  999,
+                ).millisecondsSinceEpoch,
+                timeSlots: e.value.toList()
+                  ..sort((a, b) => a.index.compareTo(b.index)),
+              ),
+            )
+            .toList()
+          ..sort((a, b) => a.startDate.compareTo(b.startDate));
+    final tag = _highlightTag.text.trim();
+    return {
+      'weeklySchedules': weekly.map((s) => s.toMap()).toList(),
+      'specialSchedules': special.map((s) => s.toMap()).toList(),
+      'scheduleMode': _playlistType,
+      'highlightTag': tag.isEmpty ? null : tag,
+      if (includeDetails) ...{
+        'name': _name.text.trim().isEmpty
+            ? widget.playlist.name
+            : _name.text.trim(),
+        'targeting': _targetingEnabled
+            ? {
+                if (_tgGender != 'any') 'gender': _tgGender,
+                if (_tgMatchDob) 'matchUserDob': true,
+                if (_tgActiveDays.text.trim().isNotEmpty)
+                  'activeWithinDays': int.tryParse(_tgActiveDays.text.trim()),
+                if (_tgNewUserDays.text.trim().isNotEmpty)
+                  'newUserWithinDays': int.tryParse(_tgNewUserDays.text.trim()),
+              }
+            : null,
+        'priority': _targetingEnabled
+            ? int.tryParse(_tgPriority.text.trim())
+            : null,
+      },
+    };
+  }
 
-    final specialSchedules = specialFromInline.isNotEmpty
-        ? specialFromInline
-        : _specialSchedules; // Fallback auf bestehende Liste
-    // Specials robust normalisieren (keine Duplikate, pro Tag 1 Eintrag)
-    final ssOut = _normalizeSpecials(specialSchedules);
-    final wsOut =
-        weeklySchedules; // Weekly immer mit-speichern (keine Löschung)
+  Future<void> _persist(Playlist playlist, Map<String, dynamic> fields) {
+    final write = _pendingSave.then((_) async {
+      await _svc.updateScheduler(playlist, _savedFields, fields);
+      _savedFields.addAll(fields);
+    });
+    _pendingSave = write.catchError((Object _) {});
+    return write;
+  }
 
-    debugPrint(
-      '🔍 DEBUG: Saving specialSchedules: ${specialSchedules.length} entries',
-    );
-
-    final p = Playlist(
-      id: widget.playlist.id,
-      avatarId: widget.playlist.avatarId,
-      name: _name.text.trim(),
-      showAfterSec: widget.playlist.showAfterSec, // wird in Timeline gesetzt
-      highlightTag: highlightText.isNotEmpty ? highlightText : null,
-      coverImageUrl: _coverImageUrl,
-      coverOriginalFileName: _coverOriginalFileName,
-      weeklySchedules: wsOut,
-      specialSchedules: ssOut,
-      targeting: _targetingEnabled
-          ? {
-              if (_tgGender != 'any') 'gender': _tgGender,
-              if (_tgMatchDob) 'matchUserDob': true,
-              if ((_tgActiveDays.text.trim()).isNotEmpty)
-                'activeWithinDays': int.tryParse(_tgActiveDays.text.trim()),
-              if ((_tgNewUserDays.text.trim()).isNotEmpty)
-                'newUserWithinDays': int.tryParse(_tgNewUserDays.text.trim()),
-            }
-          : null,
-      priority: _targetingEnabled
-          ? int.tryParse(_tgPriority.text.trim())
-          : null,
-      scheduleMode: _playlistType,
-      createdAt: widget.playlist.createdAt,
-      updatedAt: DateTime.now().millisecondsSinceEpoch,
-    );
-
-    debugPrint('🔍 DEBUG: Playlist.toMap() keys: ${p.toMap().keys}');
-    debugPrint(
-      '🔍 DEBUG: weeklySchedules in map: ${p.toMap()['weeklySchedules']}',
-    );
-
+  Future<void> _save() async {
     if (_saving) return;
     setState(() => _saving = true);
+    _autoSaveTimer?.cancel();
     try {
-      await _svc.update(p);
-      if (mounted) {
-        setState(() => _isDirty = false);
-        Navigator.pop(context, true); // Return true to trigger refresh
-      }
+      await _persist(widget.playlist, _schedulerFields(includeDetails: true));
+      if (mounted) Navigator.pop(context, true);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -693,52 +672,32 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       if (mounted) setState(() => _saving = false);
     }
   }
-  
-  // Auto-Save nur für Scheduler-Änderungen (ohne Screen zu schließen)
+
   void _scheduleAutoSave() {
     _autoSaveTimer?.cancel();
-    _autoSaveTimer = Timer(const Duration(milliseconds: 600), _autoSaveNow);
+    final playlist = widget.playlist;
+    final fields = _schedulerFields(includeDetails: false);
+    _autoSaveTimer = Timer(
+      const Duration(milliseconds: 600),
+      () => _autoSaveNow(playlist, fields),
+    );
   }
-  
-  Future<void> _autoSaveNow() async {
+
+  Future<void> _autoSaveNow(
+    Playlist playlist,
+    Map<String, dynamic> fields,
+  ) async {
     try {
-      final weeklySchedules = _weeklySchedule.entries
-          .where((e) => e.value.isNotEmpty)
-          .map((e) {
-            final sorted = e.value.toList()
-              ..sort((a, b) => a.index.compareTo(b.index));
-            return WeeklySchedule(weekday: e.key, timeSlots: sorted);
-          })
-          .toList();
-      final ssOut = _normalizeSpecials(_specialSchedules);
-      final p = Playlist(
-        id: widget.playlist.id,
-        avatarId: widget.playlist.avatarId,
-        name: _name.text.trim(),
-        showAfterSec: widget.playlist.showAfterSec,
-        highlightTag: _highlightTag.text.trim().isNotEmpty
-            ? _highlightTag.text.trim()
-            : null,
-        coverImageUrl: _coverImageUrl,
-        coverOriginalFileName: _coverOriginalFileName,
-        weeklySchedules: weeklySchedules,
-        specialSchedules: ssOut,
-        targeting: widget.playlist.targeting,
-        priority: widget.playlist.priority,
-        scheduleMode: _playlistType,
-        createdAt: widget.playlist.createdAt,
-        updatedAt: DateTime.now().millisecondsSinceEpoch,
-      );
-      await _svc.update(p);
+      await _persist(playlist, fields);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Scheduler gespeichert')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Scheduler gespeichert')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Auto-Save fehlgeschlagen: $e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Auto-Save fehlgeschlagen: $e')));
     }
   }
 
@@ -825,7 +784,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
         actions: [
           if (_isDirty)
             IconButton(
-              onPressed: _save,
+              onPressed: _saving ? null : _save,
               icon: const Icon(Icons.save_outlined, color: Colors.white),
               tooltip: 'Speichern',
             ),
@@ -1675,7 +1634,9 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
             _specialDaySlots[key]!.remove(slot);
           }
         }
+        _isDirty = true;
       });
+      _scheduleAutoSave();
     }
 
     return LayoutBuilder(

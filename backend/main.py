@@ -1,14 +1,12 @@
-from fastapi import FastAPI, BackgroundTasks, HTTPException
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import uvicorn
-import subprocess
-import sys
+import base64
+import json
 import os
-import tempfile
 import requests
-import shutil
 
 app = FastAPI()
 
@@ -21,10 +19,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-class DynamicsRequest(BaseModel):
-    avatar_id: str
-    dynamics_id: str
-    parameters: dict
+
 
 class TrimVideoRequest(BaseModel):
     video_url: str
@@ -60,139 +55,43 @@ async def get_elevenlabs_voices():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/generate-dynamics")
-async def generate_dynamics(request: DynamicsRequest, background_tasks: BackgroundTasks):
-    """Generiere Dynamics für einen Avatar (Live Avatar Animation)"""
-    
-    # Schätze Generierungszeit basierend auf source_max_dim
-    source_max_dim = request.parameters.get('source_max_dim', 1600)
-    estimated_seconds = _estimate_generation_time(source_max_dim)
-    
-    # Starte Dynamics-Generierung im Hintergrund
-    background_tasks.add_task(
-        _run_dynamics_generation,
-        request.avatar_id,
-        request.dynamics_id,
-        request.parameters
-    )
-    
-    return {
-        "status": "generating",
-        "avatar_id": request.avatar_id,
-        "dynamics_id": request.dynamics_id,
-        "estimated_seconds": estimated_seconds,
-        "message": f"Dynamics-Generierung gestartet (geschätzt: {estimated_seconds // 60} Min {estimated_seconds % 60} Sek)"
-    }
+async def generate_dynamics(request: Request):
+    from app.training_proxy import forward_training_order
+    return await forward_training_order(request, "dynamics")
 
-def _estimate_generation_time(source_max_dim: int) -> int:
-    """
-    Schätzt die Generierungszeit basierend auf Bildgröße
-    
-    Returns: Geschätzte Zeit in Sekunden
-    """
-    # Empirische Werte (müssen angepasst werden basierend auf deinem System)
-    # GPU: ~180s für 1600px, CPU: ~600s für 1600px
-    
-    base_time = 180  # Sekunden für 1600px (mit GPU)
-    
-    # Skaliere basierend auf source_max_dim
-    # Größere Bilder = länger
-    if source_max_dim <= 512:
-        return int(base_time * 0.5)  # ~90s
-    elif source_max_dim <= 1024:
-        return int(base_time * 0.7)  # ~126s
-    elif source_max_dim <= 1600:
-        return int(base_time * 1.0)  # ~180s
-    else:  # 2048+
-        return int(base_time * 1.5)  # ~270s
-    
-    # TODO: CPU-Erkennung und längere Zeit für CPU
-    # if not has_gpu():
-    #     base_time *= 3  # 3x länger ohne GPU
-
-def _run_dynamics_generation(avatar_id: str, dynamics_id: str, parameters: dict):
-    """Hintergrund-Task für Dynamics-Generierung"""
-    try:
-        cmd = [
-            sys.executable,
-            'generate_dynamics_endpoint.py',
-            avatar_id,
-            dynamics_id,
-            str(parameters.get('driving_multiplier', 0.41)),
-            str(parameters.get('scale', 1.7)),
-            str(parameters.get('source_max_dim', 1600)),
-        ]
-        
-        subprocess.run(cmd, check=True, cwd='/app')
-        print(f"✅ Dynamics '{dynamics_id}' für Avatar {avatar_id} erfolgreich generiert")
-    except Exception as e:
-        print(f"❌ Fehler bei Dynamics-Generierung: {e}")
 
 
 @app.post("/trim-video")
-async def trim_video(request: TrimVideoRequest):
-    """Trimmt ein Video von start_time bis end_time (in Sekunden)"""
-    
-    # 1. Prüfe ob ffmpeg verfügbar ist
-    if shutil.which('ffmpeg') is None:
-        raise HTTPException(status_code=500, detail="ffmpeg nicht installiert")
-    
-    # 2. Video von URL herunterladen
-    temp_dir = tempfile.gettempdir()
-    input_filename = f"input_{os.urandom(8).hex()}.mp4"
-    output_filename = f"trimmed_{os.urandom(8).hex()}.mp4"
-    input_path = os.path.join(temp_dir, input_filename)
-    output_path = os.path.join(temp_dir, output_filename)
-    
+def trim_video(payload: TrimVideoRequest, request: Request):
+    """Forward the legacy request to the project's authenticated Storage trimmer."""
+    bearer = request.headers.get("Authorization", "")
+    if not bearer.startswith("Bearer "):
+        raise HTTPException(401, "Firebase sign-in required")
     try:
-        print(f"📥 Lade Video herunter: {request.video_url}")
-        response = requests.get(request.video_url, timeout=120)
-        response.raise_for_status()
-        
-        with open(input_path, 'wb') as f:
-            f.write(response.content)
-        
-        # 3. Video mit ffmpeg trimmen
-        duration = request.end_time - request.start_time
-        print(f"✂️ Trimme Video: {request.start_time}s bis {request.end_time}s (Dauer: {duration}s)")
-        
-        cmd = [
-            'ffmpeg',
-            '-i', input_path,
-            '-ss', str(request.start_time),
-            '-t', str(duration),
-            '-c:v', 'libx264',
-            '-c:a', 'aac',
-            '-y',
-            output_path
-        ]
-        
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        
-        if result.returncode != 0:
-            print(f"❌ ffmpeg Fehler: {result.stderr}")
-            raise HTTPException(status_code=500, detail=f"ffmpeg Fehler: {result.stderr}")
-        
-        print(f"✅ Video getrimmt: {output_filename}")
-        
-        # 4. Datei zum Download bereitstellen
-        return FileResponse(
-            path=output_path,
-            media_type='video/mp4',
-            filename=output_filename,
-            headers={
-                "Content-Disposition": f"attachment; filename={output_filename}"
-            }
+        segment = bearer[7:].split(".")[1]
+        project = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))["aud"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(401, "Invalid Firebase token") from None
+    # The audience selects a known endpoint. Only that endpoint verifies the token
+    # and resolves a Storage object in its own project before encoding the clip.
+    if project not in ("hauau-dev", "hauau-prod"):
+        raise HTTPException(403, "Invalid Firebase project")
+    try:
+        response = requests.post(
+            f"https://us-central1-{project}.cloudfunctions.net/trimVideo",
+            headers={"Authorization": bearer},
+            json={"video_url": payload.video_url, "start_time": payload.start_time, "end_time": payload.end_time},
+            timeout=185, allow_redirects=False,
         )
-        
-    except requests.RequestException as e:
-        raise HTTPException(status_code=400, detail=f"Video konnte nicht heruntergeladen werden: {str(e)}")
-    except Exception as e:
-        print(f"❌ Fehler beim Video-Trimming: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        # Cleanup Input-Datei
-        if os.path.exists(input_path):
-            os.remove(input_path)
+    except requests.RequestException:
+        raise HTTPException(502, "Video trim unavailable") from None
+    if response.status_code != 200:
+        status = response.status_code if response.status_code in (400, 401, 403, 404) else 502
+        raise HTTPException(status, "Video trim request rejected")
+    if response.headers.get("Content-Type", "").split(";")[0] != "video/mp4":
+        raise HTTPException(502, "Video trim unavailable")
+    return Response(content=response.content, media_type="video/mp4",
+                    headers={"Content-Disposition": 'attachment; filename="trimmed_video.mp4"'})
 
 
 if __name__ == "__main__":

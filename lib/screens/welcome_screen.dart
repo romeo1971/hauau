@@ -7,7 +7,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'dart:math' as math;
-import 'package:google_fonts/google_fonts.dart';
 import '../theme/app_theme.dart';
 // import 'ai_assistant_screen.dart';
 import '../services/auth_service.dart';
@@ -145,7 +144,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                           key: const ValueKey('headline_alt'),
                           textAlign: TextAlign.center,
                           text: TextSpan(
-                            style: GoogleFonts.plusJakartaSans(
+                            style: TextStyle(
+                              fontFamily: 'Plus Jakarta Sans',
                               color: Colors.white,
                               fontSize: _headlineSize(context),
                               height: 1.1,
@@ -158,7 +158,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                                 baseline: TextBaseline.alphabetic,
                                 child: _gradientWord(
                                   'Sunriza',
-                                  GoogleFonts.plusJakartaSans(
+                                  TextStyle(
+                                    fontFamily: 'Plus Jakarta Sans',
                                     fontSize: _headlineSize(context),
                                     fontWeight: FontWeight.w300,
                                   ),
@@ -174,7 +175,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                           key: const ValueKey('headline_default'),
                           textAlign: TextAlign.center,
                           text: TextSpan(
-                            style: GoogleFonts.plusJakartaSans(
+                            style: TextStyle(
+                              fontFamily: 'Plus Jakarta Sans',
                               color: Colors.white,
                               fontSize: _headlineSize(context),
                               height: 1.1,
@@ -187,7 +189,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                                 baseline: TextBaseline.alphabetic,
                                 child: _gradientWord(
                                   'Sunriza',
-                                  GoogleFonts.plusJakartaSans(
+                                  TextStyle(
+                                    fontFamily: 'Plus Jakarta Sans',
                                     fontSize: _headlineSize(context),
                                     fontWeight: FontWeight.w300,
                                   ),
@@ -214,8 +217,9 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                     loc.t(_rotatingMessageKeys[_messageIndex]),
                     key: ValueKey<int>(_messageIndex),
                     textAlign: TextAlign.center,
-                    style: GoogleFonts.plusJakartaSans(
-                      color: const Color(0xFFCFE1DA),
+                    style: const TextStyle(
+                      fontFamily: 'Plus Jakarta Sans',
+                      color: Color(0xFFCFE1DA),
                       height: 1.3,
                       fontSize: 14,
                       fontWeight: FontWeight.w300,

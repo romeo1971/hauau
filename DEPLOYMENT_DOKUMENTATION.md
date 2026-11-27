@@ -643,6 +643,22 @@ flutter build apk --release -t lib/main_prod.dart  # Android
 flutter build ios --release -t lib/main_prod.dart  # iOS
 ```
 
+#### Native Firebase- und Signierkonfiguration
+
+Die Flutter-Einstiegspunkte `lib/main.dart` und `lib/main_dev.dart` wählen `hauau-dev`. `lib/main_prod.dart` wählt `hauau-prod`. Android und Xcode prüfen die gewählte native Firebase-App-ID gegen die Plattformregistrierung in `firebase.json`.
+
+| Plattform | DEV-Konfiguration | PROD-Konfiguration |
+| --- | --- | --- |
+| Android | `android/app/google-services.json` | `android/app/src/prod/google-services.json` |
+| iOS | `ios/Runner/GoogleService-Info.plist` | `ios/Firebase/prod/GoogleService-Info.plist` |
+| macOS | `macos/Runner/GoogleService-Info.plist` | `macos/Firebase/prod/GoogleService-Info.plist` |
+
+Android-Releases benötigen die Gradle-Properties bzw. Build-Umgebungsvariablen `HAUAU_ANDROID_KEYSTORE` (Dateipfad), `HAUAU_ANDROID_STORE_PASSWORD`, `HAUAU_ANDROID_KEY_ALIAS` und `HAUAU_ANDROID_KEY_PASSWORD`. Die Signierdaten kommen aus der lokalen Signierumgebung oder dem geheimen CI-Speicher. Für Google-Anmeldung muss der Fingerabdruck des verwendeten Signierzertifikats im jeweiligen Firebase-Projekt für `com.example.sunriza26` registriert sein.
+
+Die nativen SDK-Dateien im Repository enthalten bisher keine Google-OAuth-Clients. Für Release-Builds die offiziellen SDK-Dateien mit aktivierter Google-Anmeldung für die jeweilige Plattform und Umgebung einsetzen. Alternativ akzeptiert Android die zugehörige Web-Client-ID in `HAUAU_ANDROID_DEV_WEB_CLIENT_ID` oder `HAUAU_ANDROID_PROD_WEB_CLIENT_ID`. Xcode akzeptiert die registrierte Apple-OAuth-Client-ID als Build-Einstellung `HAUAU_IOS_DEV_GOOGLE_CLIENT_ID`, `HAUAU_IOS_PROD_GOOGLE_CLIENT_ID`, `HAUAU_MACOS_DEV_GOOGLE_CLIENT_ID` oder `HAUAU_MACOS_PROD_GOOGLE_CLIENT_ID`. Der Build prüft die Projektnummer und erzeugt den passenden Apple-Rücksprungpfad.
+
+Der macOS-Runner verwendet die Bundle-ID `de.hauau.hauauapp`. Die hinterlegten eigenständigen macOS-Registrierungen nennen für DEV und PROD `com.example.sunriza26`. Beide benötigen eine zu `de.hauau.hauauapp` passende macOS-SDK-Datei und die zugehörige macOS-App-ID in `firebase.json` und den jeweiligen Dart-Optionen. Bis dahin meldet die Xcode-Prüfung den Konflikt.
+
 ---
 
 ## 7. Wichtige Versionen - Zusammenfassung

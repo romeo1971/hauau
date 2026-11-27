@@ -1,3 +1,7 @@
+import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
+
+import 'media_money.dart';
+
 class UserProfile {
   final String uid;
   final String? email;
@@ -96,14 +100,19 @@ class UserProfile {
   });
 
   factory UserProfile.fromMap(Map<String, dynamic> map) {
+    int millis(dynamic value) => switch (value) {
+      Timestamp ts => ts.millisecondsSinceEpoch,
+      num n => n.toInt(),
+      _ => 0,
+    };
     return UserProfile(
       uid: map['uid'] as String,
       email: map['email'] as String?,
       displayName: map['displayName'] as String?,
       profileImageUrl: map['profileImageUrl'] as String?,
       isOnboarded: (map['isOnboarded'] as bool?) ?? false,
-      createdAt: (map['createdAt'] as num).toInt(),
-      updatedAt: (map['updatedAt'] as num).toInt(),
+      createdAt: millis(map['createdAt']),
+      updatedAt: millis(map['updatedAt']),
       // Erweiterte Felder
       firstName: map['firstName'] as String?,
       lastName: map['lastName'] as String?,
@@ -117,10 +126,10 @@ class UserProfile {
       defaultPaymentMethodId: map['defaultPaymentMethodId'] as String?,
       language: map['language'] as String?,
       dob: map['dob'] as int?,
-      credits: (map['credits'] as num?)?.toInt() ?? 0,
-      creditsPurchased: (map['creditsPurchased'] as num?)?.toInt() ?? 0,
-      creditsSpent: (map['creditsSpent'] as num?)?.toInt() ?? 0,
-      creditsEarned: (map['creditsEarned'] as num?)?.toInt() ?? 0,
+      credits: walletCredits(map, 'credits'),
+      creditsPurchased: walletCredits(map, 'creditsPurchased'),
+      creditsSpent: walletCredits(map, 'creditsSpent'),
+      creditsEarned: walletCredits(map, 'creditsEarned'),
       favoriteAvatarIds:
           (map['favoriteAvatarIds'] as List<dynamic>?)
               ?.map((e) => e as String)
@@ -167,6 +176,7 @@ class UserProfile {
       'defaultPaymentMethodId': defaultPaymentMethodId,
       'language': language,
       'dob': dob,
+      'walletVersion': 2,
       'credits': credits,
       'creditsPurchased': creditsPurchased,
       'creditsSpent': creditsSpent,

@@ -1,4 +1,4 @@
-import 'firebase_options.dart';
+import 'firebase_options_hauau_prod.dart';
 import 'main.dart' show bootstrapHauauApp;
 
 Future<void> main() async {
@@ -6,5 +6,3 @@ Future<void> main() async {
     firebaseOptions: DefaultFirebaseOptions.currentPlatform,
   );
 }
-
-

@@ -1,3 +1,4 @@
+import '../../models/media_money.dart';
 import 'package:flutter/material.dart';
 import '../../models/media_models.dart';
 import '../../theme/app_theme.dart';
@@ -68,7 +69,7 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
     // Audio-Cover ggf. lazy laden
     if (widget.media.type == AvatarMediaType.audio) {
       _covers = widget.media.coverImages;
-      if ((_covers == null || _covers!.isEmpty) && widget.avatarId != null) {
+      if (_covers == null && widget.avatarId != null && widget.media.url.isNotEmpty) {
         _loadCovers();
       }
     }
@@ -326,7 +327,7 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    '${price.toStringAsFixed(2)} €',
+                    '${price.toStringAsFixed(2)} ${mediaCurrencySymbol(widget.media.currency)}',
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 10,
@@ -350,7 +351,7 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
                   ),
                   const SizedBox(width: 2),
                   Text(
-                    '${(price / 0.1).round()}',
+                    widget.media.priceInCredits?.toString() ?? '—',
           style: const TextStyle(
             color: Colors.white,
             fontSize: 10,
@@ -368,11 +369,7 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
     _loadingCovers = true;
     try {
       final svc = AudioCoverService();
-      final list = await svc.getCoverImages(
-        avatarId: widget.avatarId!,
-        audioId: widget.media.id,
-        audioUrl: widget.media.url,
-      );
+      final list = await svc.getCoverImages(widget.media, avatarId: widget.avatarId);
       if (list.isNotEmpty && mounted) {
         setState(() => _covers = list);
       }

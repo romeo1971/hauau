@@ -3,6 +3,9 @@ import 'package:provider/provider.dart';
 
 import '../services/localization_service.dart';
 
+String mediaPriceAmountText(double amount, String symbol) =>
+    '$symbol${amount.toStringAsFixed(2).replaceAll('.', ',')}';
+
 class MediaPriceAmount extends StatelessWidget {
   const MediaPriceAmount({
     super.key,
@@ -18,7 +21,7 @@ class MediaPriceAmount extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final price = Text(
-      '$symbol${amount.toStringAsFixed(2).replaceAll('.', ',')}',
+      mediaPriceAmountText(amount, symbol),
       style: const TextStyle(
         color: Colors.white,
         fontSize: 13,

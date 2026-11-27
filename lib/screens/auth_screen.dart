@@ -5,6 +5,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../widgets/legal/contract_links.dart';
 import 'package:flutter/foundation.dart'
     show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:firebase_auth/firebase_auth.dart' hide EmailAuthProvider;
@@ -910,6 +911,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       await _authService.createUserWithEmailAndPassword(
         email: _enteredEmail,
         password: _enteredPassword,
+        registrationLanguage: context.read<LanguageService>().languageCode,
       );
 
       if (mounted) {
@@ -995,23 +997,15 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   }
 
   void _handleGoogleSignIn(BuildContext dialogContext) async {
+    final registrationLanguage = context.read<LanguageService>().languageCode;
     setState(() {
       _isLoading = true;
     });
 
     try {
-      if (kIsWeb) {
-        // Web: immer Popup nutzen, Redirect macht auf iOS/Safari Probleme
-        final provider = GoogleAuthProvider()
-          ..setCustomParameters({'prompt': 'select_account'});
-        final result = await FirebaseAuth.instance.signInWithPopup(provider);
-        if (result.user != null) {
-          await _authService.createUserProfile(result.user!);
-        }
-      } else {
-        // Mobile: zentral über AuthService (legt User-Dokument in Firestore an)
-        await _authService.signInWithGoogle();
-      }
+      await _authService.signInWithGoogle(
+        registrationLanguage: registrationLanguage,
+      );
 
       if (mounted) {
         final loc = Provider.of<LocalizationService>(context, listen: false);
@@ -1361,6 +1355,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                       ),
                     ),
                   ),
+                  const ContractLinks(),
                   const SizedBox(height: 60),
                 ],
               ),
