@@ -30,6 +30,26 @@ Uri ownerOfferPage() {
   return origin.resolve('/promotion.html');
 }
 
+class CreatorPagesButton extends StatelessWidget {
+  const CreatorPagesButton({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final locale = context.watch<LocalizationService>();
+    final title = locale.t('creatorLanding.heading');
+    return ListTile(
+      leading: const Icon(Icons.web_outlined),
+      title: Text(title == 'creatorLanding.heading' ? 'Landingpages' : title),
+      onTap: () => launchUrl(
+        ownerOfferPage()
+            .resolve('/creator-landing.html')
+            .replace(queryParameters: {'lang': locale.activeCode}),
+        mode: LaunchMode.externalApplication,
+      ),
+    );
+  }
+}
+
 class OwnerOffersButton extends StatefulWidget {
   const OwnerOffersButton({super.key});
   @override

@@ -1,3 +1,7 @@
+import {paintLook,sceneFor,sceneUrl,analyzeScene,defaultLead,defaultAccent} from './campaign-look.js';
+import {themePreset} from './campaign-themes.js';
+import {euroOrder} from './campaign-euro-price.js';
+
 // A saved campaign keeps its edition and custom copy for the lifetime of its offer.
 export const genres = [
   {id:'pop', name:'Pop', photo:0, ink:'#431029', paper:'#fff1e8', accent:'#ff659f', editions:['Pop Panorama','Pink Room','Studio Diary']},
@@ -12,7 +16,7 @@ export const presets=genres.flatMap(genre=>genre.editions.map((name,index)=>({
   id:genre.id+'-'+formats[index], name, genre, format:formats[index],
   page:{preset:genre.id+'-'+formats[index],title:name,description:'',color:genre.accent,layout:'grid'}
 })));
-export const findPreset=id=>presets.find(p=>p.id===id);
+export const findPreset=id=>presets.find(p=>p.id===id)||themePreset(id);
 export const artwork=genre=>'campaign-art/sleeve-'+genre.photo+'.webp';
 export function element(tag,style,text){
   const n=document.createElement(tag);
@@ -21,64 +25,257 @@ export function element(tag,style,text){
   return n;
 }
 export function setTheme(container,preset,color){
+  if(preset.tags){
+    container.classList.add('topic-edition');container.style.setProperty('--focus',preset.focus+'%');
+    container.style.setProperty('--tone',preset.angle+'deg');
+  }
   container.style.setProperty('--ink',preset.genre.ink);
   container.style.setProperty('--paper',preset.genre.paper);
   container.style.setProperty('--tint',color||preset.genre.accent);
-  container.style.setProperty('--photo','url("'+artwork(preset.genre)+'")');
+  container.style.setProperty('--photo','url("'+(preset.art||artwork(preset.genre))+'")');
 }
+export const themeName=p=>({sleeve:'Galerie',neon:'Neon-Glas',poster:'Panorama',notes:'Journal'})[p.format];
 export function thumbnail(p){
-  const box=element('span','edition-thumb '+p.format);
-  setTheme(box,p);
-  box.append(element('span','thumb-photo'),element('span','thumb-name',p.name));
+  const box=element('span','edition-thumb scene-thumb');
+  box.style.setProperty('--photo','url("'+sceneUrl(p.page.look||{scene:sceneFor(p)})+'")');
+  box.append(element('span','thumb-photo'),element('span','thumb-name',p.tags?p.tags.join(' · '):p.name));
   return box;
 }
-const mediaTypes={image:'Bild',audio:'Audio',video:'Video',document:'Dokument'};
-export const priceLabel=i=>i.cents===0?'Kostenlos':new Intl.NumberFormat('de-DE',{style:'currency',currency:i.currency}).format(i.cents/100);
+const mediaTypes={image:'Foto',audio:'Audio',video:'Video',document:'Dokument'};
+export const priceLabel=(i,labels={})=>i.cents===0?(labels['campaignShop.free']||'Kostenlos'):new Intl.NumberFormat(labels.locale||'de-DE',{style:'currency',currency:i.currency}).format(i.cents/100);
 
-// Used by the admin preview, the stand-alone specimen and the published campaign.
-export function renderEdition(page,items,{preview=false,actions,share,places=4}={}){
-  const selected=findPreset(page.preset);
-  const preset=selected||presets[page.layout==='editorial'?2:0];
-  const root=element('div','music-edition '+preset.format+(selected?'':' legacy-edition'));
-  setTheme(root,preset,page.color);
-  const head=element('div','edition-top');
-  const brand=element(preview&&!share?'b':'a','wordmark','hauau');if(brand.tagName==='A')brand.href='/';
-  head.append(brand,element('span','',preview?'Kampagnenvorschau':'Anzeige · Hauau-Auswahl'));
-  const hero=element('div','edition-hero'),copy=element('div','edition-copy');
-  if(selected)copy.append(element('p','genre-label',preset.genre.name));
-  copy.append(element('h1','edition-title',page.title||preset.name));
-  if(page.description)copy.append(element('p','edition-description',page.description));
-  const nav=element('button','jump','Medien entdecken ↓');
-  nav.type='button';
-  const collection=element('div','edition-collection');
-  nav.onclick=()=>collection.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
-  copy.append(nav);
-  const photo=element('div','edition-photo');photo.setAttribute('aria-hidden','true');
-  hero.append(copy,photo);
-  const sub=element('div','collection-head');
-  sub.append(element('h2','','Die Auswahl'));
-  if(share)sub.append(share);
-  collection.append(sub);
-  const list=element('div','release-list');
-  const rows=preview?Array.from({length:places},(_,index)=>items[index]||null):items;
-  rows.forEach((i,index)=>{
-    const card=element('article','release-card'+(i?'':' vacant'));
-    const sleeve=element('div','release-art art-'+index);
-    sleeve.setAttribute('aria-hidden','true');
-    // A typographic sleeve stands in for artwork until the visitor requests a media preview.
-    sleeve.append(element('span','sleeve-index',String(index+1).padStart(2,'0')));
-    if(i?.thumbnail){
-      const img=element('img','release-cover');img.alt='';img.loading='lazy';img.referrerPolicy='no-referrer';
-      img.onload=()=>sleeve.replaceChildren(img);img.src=i.thumbnail;
-    }
-    const body=element('div','release-body');
-    body.append(element('small','',i?[i.owner,mediaTypes[i.mediaType]].filter(Boolean).join(' · '):'Freier Platz'),
-      element('h3','',i?.name||'Medium '+(index+1)));
-    if(i&&Number.isFinite(i.cents))body.append(element('p','release-price',priceLabel(i)));
-    card.append(sleeve,body);
-    if(i&&actions)actions({card,sleeve,body,item:i,index});
-    list.append(card);
+export function showMediaPrice(host,item,labels={},detail){
+  host.replaceChildren();
+  if(detail)detail.textContent='';
+  if(!Number.isSafeInteger(item?.cents)||!item.currency)return;
+  const euro=item.currency==='eur'&&item.cents>0;
+  const quote=euro&&euroOrder([item]);
+  host.append(document.createTextNode(quote?priceLabel({cents:quote.total,currency:'eur'},labels):priceLabel(item,labels)));
+  if(euro&&detail){
+    const label=labels['campaignShop.processingFee']||'Stripe-Abwicklungskosten';
+    const percent=new Intl.NumberFormat(labels.locale||'de',{style:'percent',maximumFractionDigits:1}).format(.015);
+    detail.textContent=quote?priceLabel(item,labels)+' + '+priceLabel({cents:quote.processing,currency:'eur'},labels)+' '+label:
+      (labels['campaignShop.cardMinimum']||'Kartenzahlung ab 0,50 € Warenwert.')+' '+label+' · '+percent+' + '+priceLabel({cents:25,currency:'eur'},labels);
+  }
+  if(Number.isSafeInteger(item.creditPriceEurCents)&&item.creditPriceEurCents>0){
+    const caption=(labels['campaignShop.orCredits']||'oder {count} Credits').replace('{count}',String(item.creditPriceEurCents));
+    host.append(element('small','shop-credit-price',caption));
+  }
+}
+
+const interviewContents=new WeakMap();
+const answerPlayback=new WeakMap();
+
+function answerPlayer(row,panel,entry,loadAudio,t){
+  const play=element('button','shop-listen'),icon=element('span','shop-listen-icon');
+  play.type='button';icon.setAttribute('aria-hidden','true');play.append(icon);row.append(play);
+  let player,pending,expires=0,failed=false;
+  function update(){
+    const playing=!!player&&!player.paused&&!player.ended;
+    const action=failed?t('retryAudio','Aufnahme erneut laden'):playing?t('pauseOriginal','Originalaufnahme pausieren'):t('listenOriginal','Originalaufnahme anhören');
+    const question=panel.querySelector('summary strong').textContent;
+    play.dataset.playing=String(playing);play.title=action;play.setAttribute('aria-label',action+' · '+question);
+    player?.setAttribute('aria-label',question);
+  }
+  play.onclick=async()=>{
+    if(play.disabled)return;
+    const edition=panel.closest('.music-edition');
+    const intent={};pending=intent;answerPlayback.set(edition,intent);
+    if(player&&!player.paused){player.pause();update();return;}
+    if(player&&Date.now()>=expires){player.remove();player=null;}
+    edition.querySelectorAll('audio,video').forEach(other=>{if(other!==player)other.pause();});
+    panel.open=true;failed=false;play.disabled=true;play.setAttribute('aria-busy','true');
+    try{
+      if(!player){
+        const recording=await loadAudio(entry);
+        if(!recording?.url||(recording.text!=null&&recording.text!==entry.answer))throw Error();
+        if(answerPlayback.get(edition)!==intent||!row.isConnected||!panel.open||document.hidden||panel.closest('[hidden],dialog:not([open])'))return;
+        expires=Number.isFinite(recording.expires)?recording.expires:Date.now()+300000;
+        player=element('audio');player.controls=true;player.preload='none';player.src=recording.url;
+        player.onplay=()=>{
+          edition.querySelectorAll('audio,video').forEach(other=>{if(other!==player)other.pause();});
+          update();
+        };
+        player.onpause=player.onended=update;
+        player.onerror=event=>{if(event.target===player){player.remove();player=null;failed=true;update();}};
+        panel.append(player);
+      }
+      // A browser may require a second gesture after fetching the original.
+      player.play().catch(update);
+    }catch{failed=true;}
+    finally{play.disabled=false;play.removeAttribute('aria-busy');update();}
+  };
+  panel.ontoggle=()=>{
+    if(panel.open)return;
+    const edition=panel.closest('.music-edition');
+    if(edition&&answerPlayback.get(edition)===pending)answerPlayback.delete(edition);
+    player?.pause();
+  };
+  return update;
+}
+
+export function renderQuestions(host,entries=[],loadAudio,labels={}){
+  const t=(k,f)=>labels['campaignShop.'+k]||f;
+  let rows=entries.filter(q=>typeof q.question==='string'&&q.question.trim()&&typeof q.answer==='string'&&q.answer.trim()).slice(0,5);
+  const samples=!rows.length&&host.dataset.samples==='true';
+  const signature=JSON.stringify([samples,!!loadAudio,rows.map(q=>[q.id,q.revision,q.avatarScope,q.question,q.answer,q.audio])]);
+  if(interviewContents.get(host)===signature){host.refreshQuestions?.();return;}
+  interviewContents.set(host,signature);
+  host.querySelectorAll('audio').forEach(a=>a.pause());
+  if(samples)rows=Array.from({length:5},(_,i)=>({
+    question:t('sampleQuestion'+(i+1),''),answer:t('sampleAnswer'+(i+1),'')
+  })).filter(q=>q.question&&q.answer);
+  host.refreshQuestions=undefined;
+  host.replaceChildren();
+  host.hidden=!rows.length&&host.dataset.draft!=='true';
+  if(host.hidden)return;
+  const title=element('h2'),intro=element('p','shop-interview-intro');
+  host.append(title,intro);
+  const refreshers=[];
+  host.refreshQuestions=()=>{
+    title.textContent=rows.length?t('interviewTitle','Wußtest Du das schon?'):t('questions','Fragen & Antworten');
+    const name=host.dataset.publicName;
+    if(!rows.length)intro.textContent=t('previewNoAnswers','Für diese Vorschau sind keine Antworten verfügbar.');
+    else if(name)intro.textContent=t('interviewIntro','Hier kannst Du ein paar Hintergrundinfos direkt von {name} hören.').replace('{name}',()=>name);
+    else intro.textContent=t('interviewIntroAnonymous','Hier kannst Du ein paar Hintergrundinfos direkt vom Avatar hören.');
+    refreshers.forEach(update=>update());
+  };
+  rows.forEach((entry,i)=>{
+    const row=element('div','shop-answer-row');
+    const panel=element('details','shop-answer'),summary=element('summary');
+    summary.append(element('span','shop-question-no',String(i+1).padStart(2,'0')),element('strong','',entry.question));
+    panel.open=i===0;
+    panel.append(summary,element('p','',entry.answer));
+    row.append(panel);
+    const controls=entry.audio===true&&loadAudio?answerPlayer(row,panel,entry,loadAudio,t):null;
+    refreshers.push(()=>{
+      const text=host.translateText||(value=>value);
+      summary.querySelector('strong').textContent=samples?t('sampleQuestion'+(i+1),''):text(entry.question);
+      panel.querySelector('p').textContent=samples?t('sampleAnswer'+(i+1),''):text(entry.answer);
+      controls?.();
+    });
+    host.append(row);
   });
-  collection.append(list);root.append(head,hero,collection);
+  host.refreshQuestions();
+}
+
+export function renderEdition(page,items,{preview=false,sampleInterview=false,actions,share,account,initialSlot,places=4,labels={},language,answerAudio,pageKind,creatorName}={}){
+  const t=(k,f)=>labels['campaignShop.'+k]||f;
+  const look=page.look||{};
+  const root=element('div','music-edition scene-shop');
+  root.classList.toggle('shop-photo-scene',!!look.background||!!look.scene&&look.scene!=='coast');
+  paintLook(root,look);
+  if(!look.colors)analyzeScene(sceneUrl(look)).then(colors=>paintLook(root,look,colors)).catch(()=>{});
+  const hero=element('header','shop-hero'),brand=element('a','shop-brand');brand.href='/';
+  const mark=element('img');mark.src='assets/assets/logo/logo_hauau.png';mark.alt='Hauau';brand.append(mark);
+  if(look.artist){const artist=element('img','shop-artist');artist.src=look.artist;artist.alt='';hero.append(artist);}
+  const copy=element('div','shop-head-copy'),title=element('h1');
+  const preset=findPreset(page.preset);
+  const oldTitle=!page.look&&page.title&&page.title!==preset?.name&&page.title!==preset?.page.title&&!page.title.endsWith(' · Hauau-Auswahl');
+  const first=look.lead??(oldTitle?page.title:t('defaultLead',defaultLead));
+  const last=look.accentText??(oldTitle?'':t('defaultAccent',defaultAccent));
+  title.append(document.createTextNode(first+(first&&last?' ':'')),element('em','',last));
+  copy.append(brand);
+  const byline=pageKind==='creator'?element('div','shop-byline'):null;
+  const showCreator=()=>{
+    if(!byline)return;
+    const name=creatorName?.trim();
+    byline.textContent=name&&name!=='Avatar'?t('creatorByline','Von {name}').replace('{name}',()=>name):t('creatorPage','Creator-Seite');
+  };
+  if(byline){showCreator();copy.append(byline);}
+  copy.append(title,element('p','',page.description||t('creatorLine','Direkt vom Creator. Echt. Persönlich. Einzigartig.')));
+  hero.append(copy);
+  if(account||share||language){
+    const controls=element('div','shop-hero-actions');
+    if(account)controls.append(account);
+    if(share)controls.append(share);
+    hero.append(controls);
+  }
+  const rows=preview?Array.from({length:places},(_,i)=>items[i]||null):items;
+  const rail=element('nav','shop-rail');rail.setAttribute('aria-label',t('campaignMedia','Kampagnenmedien'));
+  const deck=element('div','shop-deck'),left=element('div','shop-left'),products=element('div'),cart=element('div','shop-cart-outlet'),interviews=element('div','shop-interviews');
+  const shopping=element('div','shop-shopping'),offers=element('div','shop-offers'),cartToggle=element('div','shop-cart-switch');
+  shopping.append(offers,cartToggle);left.append(products,shopping,cart);
+  deck.append(left,interviews);root.append(hero,rail,deck);
+  const slots=[],relabel=[];
+  let selectedIndex;
+  const translate=language?.text||(value=>value);
+  function select(index){
+    if(index!==selectedIndex){answerPlayback.delete(root);selectedIndex=index;}
+    slots.forEach((slot,i)=>{
+      const active=i===index;
+      slot.tab.setAttribute('aria-pressed',String(active));slot.product.hidden=!active;slot.aside.hidden=!active;slot.body.hidden=!active;
+      if(!active)slot.aside.querySelectorAll('audio').forEach(a=>a.pause());
+    });
+  }
+  rows.forEach((item,index)=>{
+    const type=item?t(item.mediaType,mediaTypes[item.mediaType]):t('vacant','Freier Platz');
+    const tab=element('button','shop-tab'),thumb=element('span','shop-mini'),caption=element('span','shop-tab-label');
+    tab.type='button';tab.setAttribute('aria-label',[t('position','Platz')+' '+(index+1),type,item?.name].filter(Boolean).join(' · '));
+    const number=String(index+1).padStart(2,'0');
+    const glyph=element('span','shop-kind-icon',({image:'▧',video:'▷',audio:'∿',document:'▤'})[item?.mediaType]||'');glyph.setAttribute('aria-hidden','true');
+    caption.append(glyph,document.createTextNode(number+'  '+type));tab.append(thumb,caption);rail.append(tab);
+    const product=element('div','shop-product'),aside=element('div','shop-aside');
+    const frame=element('div','shop-frame'),sleeve=element('div','shop-art');
+    const fallback=item?.mediaType==='audio'?'∿':item?.mediaType==='document'?'Aa':number;
+    sleeve.append(element('span','shop-placeholder',fallback));thumb.append(element('span','shop-placeholder',fallback));
+    const price=element('strong','shop-price'),priceDetail=element('small','shop-price-detail');
+    showMediaPrice(price,item,labels,priceDetail);
+    const body=element('div','shop-offer'),credit=element('span','shop-credit');
+    const questions=element('div','tip-questions shop-questions');
+    const updateAttribution=()=>{
+      const name=item?.publicName?.trim()||'';
+      credit.textContent=name==='Avatar'?'':name;credit.hidden=!credit.textContent;
+      questions.dataset.publicName=credit.textContent;questions.refreshQuestions?.();
+    };
+    updateAttribution();
+    const captionBar=element('div','shop-media-caption');
+    captionBar.append(price);
+    if(item?.name)captionBar.append(element('span','shop-file',item.name));
+    frame.append(sleeve,element('span','shop-format',type),captionBar);
+    questions.dataset.draft=String(preview&&!!item);
+    questions.dataset.samples=String(sampleInterview&&!!item);
+    const listen=answerAudio?(entry=>answerAudio(item,entry)):undefined;
+    questions.translateText=translate;
+    renderQuestions(questions,item?.questions,listen,labels);
+    product.append(frame,credit,priceDetail);offers.append(body);aside.append(questions);products.append(product);interviews.append(aside);
+    const paintArtwork=source=>{
+      if(source.tagName==='IMG'){
+        const img=source.cloneNode(false);img.className='';img.alt='';thumb.replaceChildren(img);
+      }else{
+        const canvas=element('canvas');canvas.width=source.width;canvas.height=source.height;
+        canvas.getContext('2d').drawImage(source,0,0);thumb.replaceChildren(canvas);
+      }
+    };
+    if(item?.thumbnail){
+      const img=element('img');img.alt='';img.referrerPolicy='no-referrer';
+      img.onload=()=>{sleeve.replaceChildren(img);paintArtwork(img);};img.src=item.thumbnail;
+    }
+    if(item&&actions)actions({card:frame,sleeve,body,item,index,price,priceDetail,credit,questions,listen,paintArtwork,updateAttribution,tab});
+    relabel.push(()=>{
+      const kind=item?t(item.mediaType,mediaTypes[item.mediaType]):t('vacant','Freier Platz');
+      caption.lastChild.nodeValue=number+'  '+kind;
+      tab.setAttribute('aria-label',[t('position','Platz')+' '+(index+1),kind,item?.name].filter(Boolean).join(' · '));
+      frame.querySelector('.shop-format').textContent=kind;
+      frame.querySelector('.release-cover-link')?.refreshLanguage?.();
+      showMediaPrice(price,item,labels,priceDetail);questions.refreshQuestions?.();
+    });
+    slots.push({tab,product,aside,body});tab.onclick=()=>select(index);
+  });
+  select(rows[initialSlot]?initialSlot:Math.max(0,rows.findIndex(Boolean)));
+  rail.style.setProperty('--slot-count',String(Math.max(1,Math.min(4,rows.length))));
+  const footer=element('footer','shop-legal');
+  for(const [href,key,name] of [['/#/legal-imprint','imprint','Impressum'],['/#/legal-terms','terms','AGB'],['/#/legal-privacy','privacy','Datenschutz']]){
+    const a=element('a','',t(key,name));a.href=href;a.target='_blank';a.rel='noopener';footer.append(a);relabel.push(()=>{a.textContent=t(key,name);});
+  }
+  root.refreshLanguage=()=>{
+    showCreator();
+    const lead=look.lead!=null||oldTitle?translate(first):t('defaultLead',defaultLead);
+    const accent=look.accentText!=null?translate(last):oldTitle?'':t('defaultAccent',defaultAccent);
+    title.firstChild.nodeValue=lead+(lead&&accent?' ':'');title.querySelector('em').textContent=accent;
+    copy.querySelector('p').textContent=page.description?translate(page.description):t('creatorLine','Direkt vom Creator. Echt. Persönlich. Einzigartig.');
+    rail.setAttribute('aria-label',t('campaignMedia','Kampagnenmedien'));relabel.forEach(update=>update());
+  };
+  root.append(footer);
   return root;
 }

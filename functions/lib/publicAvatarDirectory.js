@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.notifyPublicAvatarChange = exports.getPublicAvatars = void 0;
 exports.projectPublicAvatar = projectPublicAvatar;
+exports.releasedAvatarName = releasedAvatarName;
 exports.projectChatPlayback = projectChatPlayback;
 exports.publicNameGrams = publicNameGrams;
 exports.searchPublicNames = searchPublicNames;
@@ -64,6 +65,11 @@ function projectPublicAvatar(id, data) {
         greetingText: typeof data.greetingText === 'string' ? data.greetingText : null,
         avatarImageUrl: hero, imageUrls: images,
     };
+}
+function releasedAvatarName(profile) {
+    var _a, _b;
+    const first = (profile === null || profile === void 0 ? void 0 : profile.firstNamePublic) ? profile.firstName.trim() : '', last = (_a = profile === null || profile === void 0 ? void 0 : profile.lastName) === null || _a === void 0 ? void 0 : _a.trim(), nick = (_b = profile === null || profile === void 0 ? void 0 : profile.nickname) === null || _b === void 0 ? void 0 : _b.trim();
+    return [first, nick && (first || last ? '„' + nick + '“' : nick), last].filter(Boolean).join(' ') || 'Avatar';
 }
 const playbackFields = [
     'liveAvatar.agentId', 'dynamics.basic.idleVideoUrl', 'dynamics.basic.heroImageChunkUrl',

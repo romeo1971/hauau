@@ -6,6 +6,7 @@ import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import * as functions from 'firebase-functions/v1';
 import Stripe from 'stripe';
 import * as admin from 'firebase-admin';
+import {settleCampaignCart} from './campaignCart';
 import { expireMediaCheckout, handleMediaPurchaseWebhook } from './mediaCheckout';
 import {reconcileSaleEvent} from './mediaSettlementAdjustments';
 
@@ -13,17 +14,13 @@ import {mediaKey,runMediaTransaction} from './mediaPricing';
 import {recoverShopCheckout} from './shopCheckoutRecovery';
 import {customerForUser} from './stripeAccountOwner';
 import {activeProjectId} from './config';
+import {ownsStripeSession, signingSecret, stripeKey, stripeModeMatches} from './stripeEnvironment';
 import {manageCreditPlan, settleCreditSubscriptionInvoice} from './creditSubscriptions';
 import {reconcileStorageEnd,settleStorageInvoice,settleStorageYear} from './storageSubscription';
 
 // Stripe nur initialisieren wenn Secret Key vorhanden (env)
 const getStripe = () => {
-  const secretKey = (process.env.STRIPE_SECRET_KEY || functions.config().stripe?.secret_key || '').trim();
-  if (!secretKey) {
-    throw new HttpsError('failed-precondition', 'Stripe Secret Key nicht konfiguriert');
-  }
-  // Verwende die Stripe-Standardversion (keine API-Version erzwingen)
-  return new Stripe(secretKey);
+  return new Stripe(stripeKey());
 };
 
 // Prices already offered by the shop, including its 25-cent fee and USD rounding.
@@ -221,10 +218,12 @@ export const getCreditsCheckoutDetails = onCall({ region: 'us-central1' }, async
 
 // Webhook auf v1 wegen besserer Raw Body Support
 export const stripeWebhook = functions
+  .runWith({secrets:['HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET']})
   .region('us-central1')
   .https.onRequest(async (req, res) => {
     const sig = req.headers['stripe-signature'] as string;
-    const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || functions.config().stripe?.webhook_secret || '').trim();
+    const webhookSecret = signingSecret(process.env.HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET,
+      () => process.env.STRIPE_WEBHOOK_SECRET || functions.config().stripe?.webhook_secret);
     if (!webhookSecret) { res.status(500).send('Webhook Secret nicht konfiguriert'); return; }
     const stripe = getStripe();
     let event: Stripe.Event;
@@ -234,6 +233,15 @@ export const stripeWebhook = functions
     } catch (err: any) {
       console.warn('Stripe webhook signature check failed');
       res.status(400).send('Invalid webhook signature');
+      return;
+    }
+    if (!stripeModeMatches(event.livemode) || (event.data.object.object === 'checkout.session' &&
+        !(await ownsStripeSession(event.data.object,stripe)))) {
+      res.json({received:true}); return;
+    }
+    if ((event.type==='checkout.session.completed'||event.type==='checkout.session.expired')&&event.data.object.metadata?.type==='campaign_cart'){
+      try {await settleCampaignCart(event.data.object,stripe);res.json({received:true});}
+      catch {res.status(500).send('Cart settlement pending');}
       return;
     }
     try { await reconcileSaleEvent(event, stripe); await reconcileStorageEnd(stripe,event); }

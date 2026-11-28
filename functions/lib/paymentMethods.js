@@ -38,6 +38,7 @@ const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const cardSetup_1 = require("./cardSetup");
 const savedCardIntent_1 = require("./savedCardIntent");
 const config_1 = require("./config");
+const stripeEnvironment_1 = require("./stripeEnvironment");
 const functions = __importStar(require("firebase-functions/v1"));
 /**
  * Payment Methods Management
@@ -48,12 +49,7 @@ const functions = __importStar(require("firebase-functions/v1"));
  */
 // Stripe initialisieren (conditional)
 function getStripe() {
-    var _a;
-    const secretKey = (process.env.STRIPE_SECRET_KEY || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.secret_key) || '').trim();
-    if (!secretKey) {
-        throw new functions.https.HttpsError('failed-precondition', 'Stripe Secret Key nicht konfiguriert');
-    }
-    const stripe = require('stripe')(secretKey, { apiVersion: '2025-09-30.clover' });
+    const stripe = require('stripe')((0, stripeEnvironment_1.stripeKey)(), { apiVersion: '2025-09-30.clover' });
     return stripe;
 }
 // Kept for clients that already confirm a SetupIntent through an SDK.

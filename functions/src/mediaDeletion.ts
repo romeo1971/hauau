@@ -272,7 +272,8 @@ export async function cleanupDeletedMedia(snap: DocumentSnapshot, bucket: Bucket
   const avatar = snap.ref.parent.parent!;
   const removed = {docId: snap.id, type, data: snap.data()!};
   const recreated = (await snap.ref.get()).exists;
-  const variants: ('preview' | 'admin-image')[] = recreated ? [] : ['preview'];
+  const variants: ('preview' | 'admin-image' | 'campaign-audio')[] = recreated ? [] : ['preview'];
+  if (type === 'audio') variants.push('campaign-audio');
   if (type === 'image') variants.push('admin-image');
   await Promise.all(variants.map(async variant => {
     const cached = offerPreviewPath(avatar.id, type, snap.id, variant);

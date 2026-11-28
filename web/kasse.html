@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Kasse · Hauau</title>
+  <link rel="icon" href="/favicon.png">
+  <link rel="stylesheet" href="./campaign-checkout.css">
+</head>
+<body>
+  <header class="checkout-brand">
+    <div class="checkout-width">
+      <img src="/assets/assets/logo/logo_hauau.png" width="1077" height="339" alt="Hauau">
+      <a id="checkoutBack" href="/">Zurück zur Landingpage</a>
+    </div>
+  </header>
+  <main class="checkout-width">
+    <div id="purchaseDialog"></div>
+    <section id="checkoutAccount" hidden>
+      <form id="signin" hidden>
+        <h2>Anmelden</h2>
+        <label>E-Mail<input name="email" type="email" autocomplete="username" required></label>
+        <label>Passwort<input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Anmelden</button>
+      </form>
+      <div id="account" hidden></div>
+      <button type="button" id="checkoutAccountBack">Zurück</button>
+    </section>
+    <p id="status" role="status"></p>
+  </main>
+  <footer id="checkoutFooter">
+    <nav class="checkout-width">
+      <a href="/#/legal-imprint" data-text="imprint" target="_blank" rel="noopener">Impressum</a>
+      <a href="/#/legal-terms" data-text="terms" target="_blank" rel="noopener">AGB</a>
+      <a href="/vertrag.html?aktion=widerrufen" data-text="withdrawal" target="_blank" rel="noopener">Widerruf</a>
+      <a href="/#/legal-privacy" data-text="privacy" target="_blank" rel="noopener">Datenschutz</a>
+    </nav>
+  </footer>
+  <script type="module" src="./campaign-checkout-page.js"></script>
+</body>
+</html>

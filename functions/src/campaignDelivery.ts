@@ -3,18 +3,30 @@ import {onDocumentCreated} from 'firebase-functions/v2/firestore';
 import {adJobs,readCampaignClip,runAdJob} from './campaignAdBooking';
 import {getAutomaticConnection} from './adConnections';
 import {campaigns,currentItems,problem,stamp} from './campaignOffers';
-import {advanceCampaign,expireOffer,reconcilePromotionRefunds} from './campaignPayments';
+import {advanceCampaign,expireOffer,promotionCheckout,reconcilePromotionRefunds} from './campaignPayments';
 
-import {loadAdAccount,changeAdState,creativeVersion,readAd,Channel,adMetrics} from './adPlatforms';
+import {loadAdAccount,changeAdState,creativeVersion,readAd,adMetrics} from './adPlatforms';
 import {onCall,HttpsError} from 'firebase-functions/v2/https';
 import {campaignRole} from './campaignCatalog';
 import {campaignRef,createOffer} from './campaignOffers';
 import {prices} from './campaignPrices';
 import {capacity} from './campaignSeats';
+import {creatorAdStatus,reserveCreatorAd} from './creatorAdvertising';
+import {bookingChannels,bookingProvider,BookingChannel} from './adProvisionTypes';
 
 export const paidPromotion=onCall({region:'us-central1',timeoutSeconds:120},async({auth,data})=>{
   if(!auth)throw new HttpsError('unauthenticated','Sign in.');
   const ref=campaignRef(data.id);
+  if(data.action==='creatorAdStatus')return creatorAdStatus(auth.uid,ref.id);
+  if(data.action==='creatorAdBook'){
+    const order=await reserveCreatorAd(auth.uid,data);
+    return promotionCheckout(auth.uid,order.id,false);
+  }
+  if(data.action==='creatorAdPay'){
+    const {booking}=await creatorAdStatus(auth.uid,ref.id);
+    if(!booking?.payable||booking.id!==data.orderId)throw problem('Dieser Auftrag ist nicht mehr zur Zahlung offen.');
+    return promotionCheckout(auth.uid,booking.id,false);
+  }
   const role=await campaignRole(auth.uid);
   if(data.action==='adPreview'){
     if(role==='none')throw new HttpsError('permission-denied','Admin required.');
@@ -23,11 +35,15 @@ export const paidPromotion=onCall({region:'us-central1',timeoutSeconds:120},asyn
   const c=await ref.get();
   if(data.action==='metrics'){
     if(!c.exists||!c.get('paid')||(role==='none'&&!c.get('owners').includes(auth.uid)))throw problem('Campaign access required.');
-    const result=await Promise.allSettled((['meta','tiktok'] as const).map(k=>c.get(k)?adMetrics(k,c.get(k),c.get('start'),c.get('end'),c.get('adConnections.'+k)):null));
-    return {meta:result[0].status==='fulfilled'?result[0].value:null,tiktok:result[1].status==='fulfilled'?result[1].value:null};
+    const channels=bookingChannels(c);
+    const result=await Promise.allSettled(channels.map(k=>{
+      const provider=bookingProvider(k);
+      return c.get(k)?adMetrics(provider,c.get(k),c.get('start'),c.get('end'),c.get('adConnections.'+provider)):null;
+    }));
+    return Object.fromEntries(result.map((row,i)=>[channels[i],row.status==='fulfilled'?row.value:null]));
   }
   const attaching=data.action==='bindAds';
-  if(role==='none'||(!attaching&&(data.action!=='create'||data.paid!==true)))throw new HttpsError('permission-denied','Admin required.');
+  if(role==='none'||(!attaching&&(!['create','createWithPlacements','createWithPlatformBudgets'].includes(data.action)||data.paid!==true)))throw new HttpsError('permission-denied','Admin required.');
   if(attaching){
     if(!c.exists||!c.get('seatLimit')||!c.get('paid')||!['recruiting','funded'].includes(c.get('status')))throw problem('Keine offene Anzeigenplanung.');
     if(c.get('adMode')==='automatic')throw problem('Für diese Kampagne bucht Hauau die Anzeigen automatisch.');
@@ -37,7 +53,7 @@ export const paidPromotion=onCall({region:'us-central1',timeoutSeconds:120},asyn
     }
   }else{
     if(c.exists)return createOffer(auth.uid,data,c.get('creativeVersions'));
-    if(data.seatLimit!==undefined&&!data.meta&&!data.tiktok)return createOffer(auth.uid,data);
+    if(data.action==='createWithPlatformBudgets'||(data.seatLimit!==undefined&&!data.meta&&!data.tiktok))return createOffer(auth.uid,data);
   }
   const seats=attaching?capacity(c.get('seatLimit')):data.seatLimit===undefined?4:capacity(data.seatLimit);
   const metaBudget=attaching?c.get('metaBudget'):data.metaBudget;
@@ -60,16 +76,17 @@ export const paidPromotion=onCall({region:'us-central1',timeoutSeconds:120},asyn
   return createOffer(auth.uid,data,{meta,tiktok});
 });
 
-async function provider(c:FirebaseFirestore.DocumentSnapshot,channel:Channel,enable:boolean){
-  const account=c.get('adMode')==='automatic' ? await getAutomaticConnection(channel,c.get('adConnections.'+channel))
-    :await loadAdAccount(channel);
+async function provider(c:FirebaseFirestore.DocumentSnapshot,channel:BookingChannel,enable:boolean){
+  const backend=bookingProvider(channel);
+  const account=c.get('adMode')==='automatic' ? await getAutomaticConnection(backend,c.get('adConnections.'+backend))
+    :await loadAdAccount(backend);
   const id=c.get(channel), remote=await readAd(account,id);
   if(remote.state==='unavailable')throw problem('Platform campaign unavailable.');
   if(!enable){
     if(remote.state!=='paused')await changeAdState(account,id,false);
     return;
   }
-  if(remote.budget!==c.get(channel+'Budget') || await creativeVersion(account,id,c.id,c.get('adMode')==='automatic')!==c.get('creativeVersions.'+channel))
+  if(remote.budget!==c.get(channel+'Budget') || await creativeVersion(account,id,c.get('creatorLandingId')||c.id,c.get('adMode')==='automatic',channel==='facebook'||channel==='instagram'?channel:undefined)!==c.get('creativeVersions.'+channel))
     throw problem('Approved budget or advertisement changed.');
   if(remote.state==='active'){
     if(c.get(channel+'State')!=='submitting')throw problem('Campaign was already active before booking.');

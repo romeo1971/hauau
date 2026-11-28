@@ -26,6 +26,18 @@ test('every genre has three validated editions and old custom templates remain u
   assert.throws(()=>design({...legacy,preset:'missing'}));
 });
 
+test('master copy saves once per revision and rejects a stale change',async t=>{
+  t.mock.method(catalog,'campaignRole',async uid=>uid==='editor'?'admin':'none');
+  const id='showcase-master-text-v1',ref=db.collection('campaignTemplates').doc(id);
+  const change=(revision,uid='editor')=>promotionAction.run({auth:{uid},data:{action:'saveTemplate',id,revision,
+    page:{title:'Master',description:'Unterzeile',color:'#ee3388',layout:'grid',look:{lead:'Lead',accentText:'Akzent'}}}});
+  await assert.rejects(change(0,'buyer'));
+  const revision=(await ref.get()).get('revision')||0;
+  const results=await Promise.allSettled([change(revision),change(revision)]);
+  assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
+  const saved=await ref.get();assert.equal(saved.get('revision'),revision+1);assert.equal(saved.get('page.description'),'Unterzeile');
+});
+
 test('four owner messages, consent, separate payment states, timed publication and idempotent retries',async t=>{
   const ref=db.collection('ownerCampaigns').doc(),now=Date.now(),id=ref.id;
   const owners=Array.from({length:4},()=>randomUUID());
@@ -277,4 +289,406 @@ test('curation, actual recipients, 24-hour FIFO replacement, paid lineup and reu
   await runAdJob(job,()=>assert.fail('Testanzeigen dürfen nicht geschaltet werden'));
   await assert.rejects(clip(adminId),/keine Videoanzeige/);
   if(storageHost)assert.equal((await admin.storage().bucket().getFiles({prefix:'campaignAdRenditions/'+id+'/'}))[0].length,0);
+});
+
+test('one invitation and one per-slot checkout cover repeated files in their exact positions',async t=>{
+  const {paidPromotion}=require('../lib/campaignDelivery');
+  const {promotionCheckout}=require('../lib/campaignPayments');
+  const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
+  const accounts=require('../lib/adConnections'),stripe=localMediaStripe();
+  const uid=randomUUID(),curator=randomUUID(),id=randomUUID(),now=Date.now(),day=86400000;
+  const ref=db.doc('ownerCampaigns/'+id),batch=db.batch();
+  t.mock.method(catalog,'campaignRole',async who=>who===curator?'admin':'none');
+  t.mock.method(accounts,'getAutomaticRevision',async c=>'local-'+c);
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',()=>stripe.adapter);
+  const pay=stripe.adapter.checkout.sessions.create,charges=[];
+  stripe.adapter.checkout.sessions.create=(params,options)=>{
+    charges.push(params.line_items.map(i=>i.price_data.unit_amount));
+    return pay(params,options);
+  };
+  const files=['A.jpg','B.jpg'].map((name,i)=>({avatarId:uid,expectedOwnerId:uid,mediaType:'image',documentId:name,mediaId:name,positions:i?[3,4]:[1,2]}));
+  batch.set(db.doc('users/'+uid),localMediaSeller());
+  batch.set(db.doc('ownerStorage/'+uid),{plan:'month',paidUntil:now+30*day});
+  batch.set(db.doc('avatars/'+uid),{userId:uid,name:'Testavatar',isPublic:true});
+  for(const f of files)batch.set(db.doc('avatars/'+uid+'/images/'+f.documentId),{url:'https://example.invalid/'+f.documentId,originalFileName:f.documentId,price:0});
+  await batch.commit();
+  const input={action:'createWithPlatformBudgets',id,seatLimit:4,items:files,genre:'pop',paid:true,priceRevision:0,facebookBudget:25000,instagramBudget:25000,tiktokBudget:50000,
+    design:{title:'Platzprüfung',color:'#885577',layout:'grid'},deadline:now+day,start:now+4*day,end:now+11*day};
+  const issue=(data,who=curator)=>paidPromotion.run({auth:{uid:who},data});
+  const act=(action,who,extra={})=>promotionAction.run({auth:who?{uid:who}:undefined,data:{action,id,...extra}});
+  await assert.rejects(issue(input,uid));
+  for(const invalid of [{facebookBudget:-1},{instagramBudget:1.5},{tiktokBudget:null},{tiktokBudget:0},{tiktokBudget:49999},{metaBudget:50000}])
+    await assert.rejects(issue({...input,...invalid}));
+  for(const changed of [{expectedOwnerId:randomUUID()},{expectedVersion:'stale'}])
+    await assert.rejects(issue({...input,items:[{...files[0],...changed},files[1]]}),/erneut belegen/);
+  for(const positions of [[1,4],[5],[],['3'],[3,3]])await assert.rejects(issue({...input,items:[files[0],{...files[1],positions}]}));
+  await issue(input);await issue(input);
+  const signature=(await ref.get()).get('signature');
+  await assert.rejects(issue({...input,facebookBudget:24999,instagramBudget:25001}),/already exists/);
+  await assert.rejects(issue({...input,items:[{...files[0],positions:[3,4]},{...files[1],positions:[1,2]}]}));
+  const inbox=await db.collection('users/'+uid+'/campaignInvitations').get();
+  assert.equal(inbox.size,1);assert.deepEqual(inbox.docs[0].get('media'),['A.jpg · Platz 1, Platz 2','B.jpg · Platz 3, Platz 4']);
+  const offer=(await act('invitations',uid)).items.find(c=>c.id===id);
+  assert.deepEqual(offer.items.map(i=>[i.name,i.positions]),[['A.jpg',[1,2]],['B.jpg',[3,4]]]);
+  assert.deepEqual([offer.quantity,offer.ownerBudget,offer.ownerFee,offer.net],[4,100000,7600,107600]);
+  assert.deepEqual([offer.facebookBudget,offer.instagramBudget,offer.tiktokBudget],[25000,25000,50000]);
+  const lineup=['A.jpg','A.jpg','B.jpg','B.jpg'];
+  assert.deepEqual((await act('landing',uid,{includeDraftSlots:true})).items.map(i=>i.name),lineup);
+  await assert.rejects(act('consent',uid,{signature}));
+  await assert.rejects(act('consentWithPlacements',randomUUID(),{signature}));
+  const accept=()=>act('consentWithPlacements',uid,{signature});
+  assert.equal((await accept()).state,'reserved');await accept();
+  const receipt=await ref.collection('consents').doc(uid).get();
+  assert.deepEqual(receipt.get('placements').map(i=>i.positions),[[1,2],[3,4]]);assert.equal(receipt.get('net'),107600);
+  assert.deepEqual((await ref.get()).get('seats')[0].positions,[1,2,3,4]);
+  const checkout=await promotionCheckout(uid,id,false);assert.deepEqual(await promotionCheckout(uid,id,false),checkout);
+  assert.deepEqual(charges,[[100000,7600]]);assert.equal(stripe.sessions.size,1);
+  const sess={...stripe.pay([...stripe.sessions.keys()][0]),mode:'payment',client_reference_id:uid,currency:'eur',amount_subtotal:107600,
+    amount_total:128044,automatic_tax:{status:'complete'},livemode:false};
+  await settlePromotion(sess);await settlePromotion(sess);assert.equal((await accept()).state,'paid');
+  const campaign=await ref.get();assert.deepEqual(campaign.get('confirmed'),[uid]);assert.equal(campaign.get('status'),'funded');
+  assert.deepEqual(campaign.get('items').map(i=>i.name),lineup);assert.equal(isLandingLive(campaign,input.start),true);
+  const job=db.doc('campaignAdJobs/'+id);
+  const asset=t.mock.method(require('../lib/campaignAdMedia'),'adAsset',async(_id,i)=>({key:mediaKey([i.version]),title:i.name,owner:i.owner}));
+  await require('../lib/campaignAdBooking').runAdJob(job,()=>assert.fail('external ad activation'));
+  assert.equal((await ref.get()).get('adBooking'),'test');assert.equal(asset.mock.callCount(),2);
+  assert.equal((await job.get()).get('clips').length,4);
+  await ref.update({start:now-1000});assert.deepEqual((await act('landing')).items.map(i=>i.name),lineup);
+});
+
+test('a standby owner cannot take a proposed position before its owner answers',()=>{
+  const {initialSeat,occupyPositions,confirmedLineup}=require('../lib/campaignSeats');
+  const a=initialSeat('a'),b=initialSeat('b'),standby=initialSeat('w');
+  const files=[{ownerId:'a',name:'A',positions:[1,4]},{ownerId:'b',name:'B',positions:[2,3]},{ownerId:'w',name:'W',positions:[]}];
+  const seats=[a,b,standby],allocate=()=>occupyPositions(seats,files,4,10,false,100,50);
+  standby.state='waiting';standby.sequence=1;allocate();assert.equal(standby.state,'waiting');
+  b.state='waiting';b.sequence=2;allocate();assert.deepEqual(b.positions,[2,3]);assert.equal(standby.state,'waiting');
+  a.state='declined';allocate();assert.deepEqual(standby.positions,[1]);
+  assert.deepEqual(confirmedLineup(seats,files,4).map(f=>f.name),['W','B','B']);
+});
+
+test('two owners confirm disjoint slot groups in reverse order without checkout',async t=>{
+  const now=Date.now(),day=86400000,id=randomUUID(),curator=randomUUID(),a=randomUUID(),b=randomUUID();
+  const items=[],seed=db.batch(),ref=db.doc('ownerCampaigns/'+id);
+  t.mock.method(catalog,'campaignRole',async uid=>uid===curator?'admin':'none');
+  for(const [uid,positions] of [[a,[1,4]],[b,[2,3]]]){
+    seed.set(db.doc('users/'+uid),require('./localMediaStripe.cjs').localMediaSeller());
+    seed.set(db.doc('ownerStorage/'+uid),{plan:'month',paidUntil:now+30*day});
+    seed.set(db.doc('avatars/'+uid),{userId:uid,name:'Avatar',isPublic:true});
+    for(const n of positions){
+      const name='Bild '+n;
+      seed.set(db.doc('avatars/'+uid+'/images/'+name),{url:'https://example.invalid/'+n,originalFileName:name,price:0});
+      items.push({avatarId:uid,mediaId:name,documentId:name,mediaType:'image',expectedOwnerId:uid,positions:[n]});
+    }
+  }
+  await seed.commit();
+  const act=(action,uid,extra={})=>promotionAction.run({data:{id,action,...extra},auth:uid?{uid}:undefined});
+  await act('createWithPlacements',curator,{seatLimit:4,items,genre:'pop',paid:false,
+    design:{title:'Freie Plätze',color:'#885577',layout:'grid'},deadline:now+day,start:now+2*day,end:now+4*day});
+  const signature=(await ref.get()).get('signature');
+  for(const [uid,positions] of [[a,[1,4]],[b,[2,3]]]){
+    const inbox=await db.collection('users/'+uid+'/campaignInvitations').get();
+    assert.equal(inbox.size,1);assert.deepEqual(inbox.docs[0].get('media'),positions.map(n=>'Bild '+n+' · Platz '+n));
+    const own=(await act('landing',uid,{includeDraftSlots:true})).items;
+    assert.deepEqual((await act('landing',uid)).items.map(i=>i.name),positions.map(n=>'Bild '+n));
+    assert.deepEqual(own.map(i=>i?.name??null),[1,2,3,4].map(n=>positions.includes(n)?'Bild '+n:null));
+  }
+  await act('consentWithPlacements',b,{signature});
+  assert.deepEqual((await ref.get()).get('confirmed'),[b]);await assert.rejects(act('landing'));
+  await Promise.all([act('consentWithPlacements',a,{signature}),act('consentWithPlacements',a,{signature})]);
+  const final=await ref.get();assert.equal(final.get('status'),'published');
+  assert.equal((await ref.collection('consents').get()).size,2);
+  assert.equal((await db.collection('promotionPayments').where('offerId','==',id).get()).size,0);
+  await ref.update({start:now-1000});assert.deepEqual((await act('landing')).items.map(i=>i.name),['Bild 1','Bild 2','Bild 3','Bild 4']);
+});
+
+test('campaign interview shows up to five approved answers and plays the stored recording only',async t=>{
+  assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
+  const {scopeKey,recordingRef}=require('../lib/preparedContent');
+  const id=randomUUID(),uid=randomUUID(),avatar=db.collection('avatars').doc(),now=Date.now(),day=86400000;
+  const media={avatarId:avatar.id,documentId:'photo',mediaId:'photo',mediaType:'image'};
+  const campaign=db.doc('ownerCampaigns/'+id);
+  await db.doc('users/'+uid).set(require('./localMediaStripe.cjs').localMediaSeller());
+  await db.doc('ownerStorage/'+uid).set({plan:'month',paidUntil:now+10*day});
+  await avatar.set({userId:uid,isPublic:true,nickname:'M',nicknamePublic:true,training:{voice:{cloneVoiceId:'existing-voice'}}});
+  const file=avatar.collection('images').doc('photo');
+  await file.set({url:'https://example.invalid/photo',originalFileName:'Photo',isFree:true});
+  const stamp=(await file.get()).createTime,version=stamp.seconds+'.'+stamp.nanoseconds;
+  const answers=avatar.collection('preparedAnswers');
+  const base={ownerId:uid,scopeKey:scopeKey(media),sourceVersion:version,revision:1};
+  const batch=db.batch();
+  batch.set(answers.doc('product'),{...base,question:'Product?',answer:'Product answer'});
+  for(let i=0;i<5;i++)batch.set(answers.doc('profile'+i),{...base,scopeKey:'avatar',sourceVersion:'avatar',question:'Profile '+i,answer:'Profile answer'});
+  batch.set(answers.doc('stale'),{...base,sourceVersion:'older',question:'Old',answer:'Private'});
+  batch.set(answers.doc('foreign'),{...base,ownerId:'elsewhere',question:'Foreign',answer:'Private'});
+  const path='avatars/'+avatar.id+'/voice_previews/test.mp3';
+  batch.set(recordingRef(await avatar.get(),'product','Product answer','existing-voice'),{path});
+  await batch.commit();
+  const stored=Buffer.from('recorded-audio-fixture');
+  await admin.storage().bucket().file(path).save(stored,{resumable:false,contentType:'audio/mpeg'});
+  t.mock.method(catalog,'campaignRole',async u=>u==='curator'||u===uid?'admin':'none');
+  const act=(action,user,extra={})=>promotionAction.run({data:{action,id,...extra},auth:user?{uid:user}:undefined});
+  const quotes=user=>act('previewMediaPrices',user,{items:[media]});
+  const {avatarPreparedContent}=require('../lib/preparedContent');
+  const previewAudio=user=>avatarPreparedContent.run({auth:{uid:user},data:{avatarId:avatar.id,scope:media,action:'audio',answerId:'product'}});
+  assert.equal((await quotes(uid))[0].questions.find(q=>q.id==='product').audio,true);
+  assert.deepEqual((await quotes('curator'))[0].questions,[]);
+  await assert.rejects(quotes('guest'),/Admin required/);
+  assert.equal((await previewAudio(uid)).url,'data:audio/mpeg;base64,'+stored.toString('base64'));
+  await assert.rejects(previewAudio('curator'),/Unavailable/);
+  await act('createWithPlacements','curator',{seatLimit:2,items:[{...media,expectedOwnerId:uid,positions:[1,2]}],genre:'pop',paid:false,
+    design:{title:'Interview',preset:'thema1~neon~12345678~modern',color:'#ff3497',layout:'grid'},deadline:now+day,start:now+2*day,end:now+4*day});
+  const audio={item:media,answerId:'product',revision:1};
+  await assert.rejects(act('campaignAnswerAudio',null,audio));
+  const preview=await act('landing',uid,{includeDraftSlots:true});
+  assert.equal(preview.items.length,2);assert.equal(preview.items[0].questions.length,5);
+  assert.deepEqual(preview.items.map(i=>[i.cents,i.currency,i.creditPriceEurCents]),[[29,'eur',29],[29,'eur',29]]);
+  assert.equal(preview.items[0].questions[0].id,'product');assert.equal(preview.items[0].publicName,'M');
+  assert.equal(preview.items[0].questions[0].audio,true);assert.equal(preview.items[0].questions[1].audio,false);
+  const signature=(await campaign.get()).get('signature');
+  await act('consentWithPlacements',uid,{signature,includeQuestions:true});
+  await campaign.update({start:now-1000});
+  assert.deepEqual((await act('landing')).items[0].questions,preview.items[0].questions);
+  assert.equal((await act('campaignAnswerAudio',null,audio)).url,'data:audio/mpeg;base64,'+stored.toString('base64'));
+  await assert.rejects(act('campaignAnswerAudio',null,{...audio,answerId:'foreign'}));
+  const receipt=campaign.collection('consents').doc(uid);
+  const translation={language:'fr',texts:['Product?','Product answer']};
+  const originalFetch=global.fetch;
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'demo-hauau-campaigns');
+  t.mock.method(admin.app().options.credential,'getAccessToken',async()=>({access_token:'local-test',expires_in:60}));
+  let calls=0;
+  const targets=[];
+  t.mock.method(global,'fetch',async(url,options)=>{
+    if(!String(url).startsWith('https://translation.googleapis.com/'))return originalFetch(url,options);
+    const translated=JSON.parse(options.body);targets.push(translated.targetLanguageCode);
+    assert.deepEqual(translated.contents,translation.texts);calls++;
+    return {ok:true,json:async()=>({translations:[{translatedText:'Produit ?'},{translatedText:'Réponse'}]})};
+  });
+  assert.deepEqual((await act('landingTranslation',null,translation)).translations,['Produit ?','Réponse']);
+  await act('landingTranslation',null,translation);assert.equal(calls,1);
+  await assert.rejects(act('landingTranslation',null,{language:'fr',texts:['Private']}));
+  await receipt.update({includeQuestions:false});
+  await assert.rejects(act('landingTranslation',null,translation));assert.equal(calls,1);
+  assert.deepEqual((await act('landing')).items[0].questions,[]);
+  await assert.rejects(act('campaignAnswerAudio',null,audio));
+  await receipt.update({includeQuestions:true});
+  for(const [language,expected] of [['zh-Hant','zh-TW'],['zh-Hans','zh-CN'],['ta','ta'],['he','iw']]){
+    await act('landingTranslation',null,{...translation,language});assert.equal(targets.at(-1),expected);
+  }
+  await answers.doc('product').update({answer:'Edited',revision:2});
+  assert.ok(!(await act('landing')).items[0].questions.some(q=>q.id==='product'));
+  await assert.rejects(act('campaignAnswerAudio',null,audio));
+});
+
+test('campaign media charge 19 community credits or the cash price with a 50-cent cart minimum',async t=>{
+  assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
+  const {startCampaignCart,settleCampaignCart}=require('../lib/campaignCart');
+  const {readMediaOffer}=require('../lib/mediaPricing');
+  const {sourceVersion}=require('../lib/campaignSeats');
+  const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
+  const stripe=localMediaStripe(),seller=localMediaSeller(),owner=randomUUID(),buyer=randomUUID(),id=randomUUID();
+  const bucket=admin.storage().bucket(),avatar=db.collection('avatars').doc(),now=Date.now();
+  await avatar.set({userId:owner,isPublic:true});
+  await db.doc('users/'+owner).set({...seller,walletVersion:2,credits:0});
+  await db.doc('users/'+buyer).set({walletVersion:2,credits:100});
+  await db.doc('ownerStorage/'+owner).set({plan:'month',paidUntil:now+86400000});
+  const inputs=[],items=[];
+  for(const name of ['first','second']){
+    const object=bucket.file('avatars/'+avatar.id+'/images/'+name+'.jpg');
+    await object.save('local test image',{resumable:false,contentType:'image/jpeg'});
+    const input={avatarId:avatar.id,mediaId:name,documentId:name,mediaType:'image'};
+    await avatar.collection('images').doc(name).set({url:'gs://'+bucket.name+'/'+object.name,originalFileName:name+'.jpg',
+      ...(name==='first'&&{price:0.29,creditPriceEurCents:19})});
+    const offer=await db.runTransaction(tx=>readMediaOffer(tx,input));
+    items.push({...input,ownerId:owner,name,version:sourceVersion(offer)});
+    inputs.push({...input,amount:29,currency:'eur',expectedCredits:name==='first'?19:29,sellerRevision:seller.sellerDisclosure.revision,deliveryConsent:'digital-media-v1'});
+  }
+  await db.doc('ownerCampaigns/'+id).set({published:true,status:'published',paid:false,start:now-1000,end:now+86400000,owners:[owner],confirmed:[owner],items,page:{title:'Shop'}});
+  const shop=await promotionAction.run({data:{action:'landing',id}});
+  assert.deepEqual(shop.items.map(i=>[i.cents,i.creditPriceEurCents]),[[29,19],[29,29]]);
+  const buy=(uid,method,lines,requestId=randomUUID())=>startCampaignCart(uid,{campaignId:id,method,items:lines,requestId,
+    expectedTotal:({50:76,58:84})[lines.reduce((sum,l)=>sum+l.amount,0)]},stripe.client);
+  await assert.rejects(buy(undefined,'credits',[inputs[0]]));
+  await assert.rejects(buy(buyer,'credits',[{...inputs[0],expectedCredits:29}]),/MEDIA_PRICE_CHANGED/);
+  await assert.rejects(buy(undefined,'stripe',[inputs[0]]),/0,50/);
+  assert.equal(stripe.sessions.size,0);
+  const request=randomUUID(),paid=await buy(buyer,'credits',[inputs[0]],request);
+  assert.deepEqual(await buy(buyer,'credits',[inputs[0]],request),paid);
+  assert.equal((await db.doc('users/'+buyer).get()).get('credits'),81);
+  const sales=db.collection('users/'+owner+'/sales');
+  const sale=(await sales.get()).docs[0].data();
+  assert.deepEqual([sale.grossCents,sale.platformFeeCents,sale.netCents],[19,7,12]);
+  const guestRequest=randomUUID();
+  await buy(undefined,'stripe',inputs,guestRequest);
+  const session={...stripe.pay([...stripe.sessions.keys()][0]),customer_details:{email:'guest@example.invalid'}};
+  t.mock.method(admin.auth(),'getUserByEmail',async()=>{throw Object.assign(new Error('Local guest'),{code:'auth/user-not-found'});});
+  assert.equal(session.amount_total,84);
+  await settleCampaignCart(session,stripe.adapter);
+  await settleCampaignCart(session,stripe.adapter);
+  const cash=(await sales.where('method','==','stripe').get()).docs.map(d=>d.data());
+  assert.equal(cash.length,2);
+  assert.ok(cash.every(s=>s.grossCents===29&&s.platformFeeCents===7));
+  assert.equal(cash.reduce((sum,s)=>sum+s.stripeFeeCents,0),0);
+  assert.equal(cash.reduce((sum,s)=>sum+s.netCents,0),44);
+  const settlement=await db.doc('mediaChargeSettlements/ch_'+session.id).get();
+  assert.equal(settlement.get('processingCents'),26);
+  assert.equal(settlement.get('actualStripeFeeCents'),31);
+
+  const {campaignMediaCheckout}=require('../lib/campaignCart');
+  const {campaignFile}=require('../lib/campaignDownloads');
+  const {CRC32C}=require('@google-cloud/storage');
+  const guest=randomUUID(), order=session.metadata.orderKey;
+  const documentRequest={action:'documents',order,session:session.id,requestId:guestRequest};
+  const pdf='https://pay.stripe.com/invoice/local-test/pdf';
+  Object.assign(stripe.sessions.get(session.id),{invoice:{status:'paid',invoice_pdf:pdf}});
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',()=>stripe.adapter);
+  assert.deepEqual((await campaignMediaCheckout.run(documentRequest,{})).documents,[{kind:'invoice',url:pdf}]);
+  await assert.rejects(campaignMediaCheckout.run({...documentRequest,requestId:randomUUID()},{}),/Zugriff/);
+  await assert.rejects(campaignMediaCheckout.run({action:'documents',order},{auth:{uid:buyer}}),/Zugriff/);
+  const account={uid:guest,email:'guest@example.invalid',emailVerified:false};
+  t.mock.method(admin.auth(),'getUser',async()=>account);
+  const claim=()=>campaignMediaCheckout.run({action:'claim',order},{auth:{uid:guest}});
+  await assert.rejects(claim(),/Konto/);
+  account.emailVerified=true;
+  assert.equal((await claim()).items.length,2);
+  assert.equal((await campaignMediaCheckout.run({action:'documents',order},{auth:{uid:guest}})).documents[0].url,pdf);
+  await assert.rejects(campaignMediaCheckout.run(documentRequest,{auth:{uid:buyer}}),/Zugriff/);
+  assert.equal((await claim()).items.length,2);
+  await assert.rejects(campaignFile(buyer,{action:'begin',order,index:0}),/Konto/);
+  for(const index of [0,1]){
+    const request={order,index};
+    const {attempt}=await campaignFile(guest,{...request,action:'begin'});
+    const args={...request,attempt};
+    const {bytes}=await campaignFile(guest,{...args,action:'chunk',offset:0});
+    const content=Buffer.from(bytes,'base64');
+    assert.equal(content.toString(),'local test image');
+    const crc=new CRC32C();crc.update(content);
+    await assert.rejects(campaignFile(guest,{...args,action:'finish',crc32c:'invalid'}));
+    const finish={...args,action:'finish',crc32c:crc.toString()};
+    await campaignFile(guest,finish);await campaignFile(guest,finish);
+    const delivery=db.doc('campaignMediaOrders/'+order+'/downloads/'+index);
+    assert.equal((await delivery.get()).get('count'),1);
+    assert.equal((await delivery.collection('receipts').get()).size,1);
+  }
+  await avatar.collection('images').doc('first').update({price:0.50});
+  const updated=await promotionAction.run({data:{action:'landing',id}});
+  assert.equal(updated.items[0].cents,50);
+  assert.equal(updated.items[0].creditPriceEurCents,19);
+  await buy(undefined,'stripe',[{...inputs[0],amount:50}]);
+  assert.equal([...stripe.sessions.values()].at(-1).amount_total,76);
+  const {reconcileSaleEvent}=require('../lib/mediaSettlementAdjustments');
+  const charge='ch_'+session.id;
+  for(const [i,amount] of [-1,-83].entries()){
+    const id='re_local_'+i;
+    const event={type:'refund.updated',data:{object:{object:'refund',id,charge}}};
+    const client={refunds:{retrieve:async()=>({charge,status:'succeeded',balance_transaction:{
+      id:'balance_'+id,amount,currency:'eur',fee:0,source:id,type:'refund'}})}};
+    await reconcileSaleEvent(event,client);
+    await reconcileSaleEvent(event,client);
+  }
+  const reversed=(await sales.where('method','==','stripe').get()).docs;
+  assert.ok(reversed.every(doc=>doc.get('reversedGrossCents')===29&&doc.get('sellerEarnings')===0));
+  assert.equal((await settlement.ref.get()).get('processingChange'),-26);
+});
+
+test('each published position is a separately billable and downloadable product even with repeated files',async t=>{
+  const storageHost=process.env.FIREBASE_STORAGE_EMULATOR_HOST;
+  if(!storageHost)return t.skip('Storage emulator required.');
+  assert.match(storageHost,/^127\.0\.0\.1:\d+$/);
+  const {startCampaignCart,settleCampaignCart,claimCart}=require('../lib/campaignCart');
+  const {campaignFile}=require('../lib/campaignDownloads');
+  const {CRC32C}=require('@google-cloud/storage');
+  const {readMediaOffer}=require('../lib/mediaPricing');
+  const {sourceVersion}=require('../lib/campaignSeats');
+  const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
+  const owner=randomUUID(),buyer=randomUUID(),guest=randomUUID(),avatar=db.collection('avatars').doc();
+  const campaign=db.collection('ownerCampaigns').doc(),bucket=admin.storage().bucket(),stripe=localMediaStripe(),seller=localMediaSeller();
+  const b=db.batch();
+  b.set(avatar,{userId:owner,isPublic:true});
+  b.set(db.doc('users/'+owner),{...seller,walletVersion:2,credits:0});
+  b.set(db.doc('users/'+buyer),{walletVersion:2,credits:250});
+  b.set(db.doc('ownerStorage/'+owner),{plan:'month',paidUntil:Date.now()+86400000});
+  for(const name of ['a','b']){
+    const file=bucket.file('avatars/'+avatar.id+'/images/'+name+'.jpg');
+    await file.save('original '+name,{resumable:false,contentType:'image/jpeg'});
+    b.set(avatar.collection('images').doc(name),{originalFileName:name+'.jpg',url:'gs://'+bucket.name+'/'+file.name,price:.29,creditPriceEurCents:19});
+  }
+  await b.commit();
+  const products=await Promise.all(['a','b'].map(async name=>{
+    const ref={avatarId:avatar.id,mediaType:'image',documentId:name,mediaId:name};
+    const o=await db.runTransaction(tx=>readMediaOffer(tx,ref));
+    return {...ref,version:sourceVersion(o),ownerId:owner,name:name+'.jpg'};
+  }));
+  const lineup=[products[0],products[0],products[1],products[1]];
+  await campaign.set({published:true,paid:false,start:Date.now()-1000,end:Date.now()+86400000,status:'published',
+    owners:[owner],confirmed:[owner],items:lineup,page:{title:'Vier Plätze'}});
+  const publicPage=await promotionAction.run({data:{action:'landing',id:campaign.id}});
+  const entries=publicPage.items.map(i=>({...i,amount:i.cents,expectedCredits:i.creditPriceEurCents,
+    sellerRevision:i.sellerDisclosure.revision,deliveryConsent:'digital-media-v1'}));
+  assert.deepEqual(entries.map(i=>[i.position,i.version]),lineup.map((item,i)=>[i+1,item.version]));
+  const start=(uid,method,items,requestId=randomUUID(),confirmRepeat=false)=>startCampaignCart(uid,
+    {campaignId:campaign.id,requestId,items,method,confirmRepeat,expectedTotal:84},stripe.client);
+  await assert.rejects(start(buyer,'credits',[entries[0],entries[0]]),/mehrfach/);
+  await assert.rejects(start(buyer,'credits',[entries[0],{...entries[1],position:undefined}]),/Platzzuordnung/);
+  await assert.rejects(start(buyer,'credits',[{...entries[0],position:3}]),/Platz/);
+  await assert.rejects(start(buyer,'credits',[{...entries[0],version:entries[2].version}]),/geändert/);
+  await assert.rejects(start(buyer,'credits',[{...entries[0],position:4.5}]),/Platzzuordnung/);
+  const old=entries.map(({position,version,...rest})=>rest);
+  await assert.rejects(start(buyer,'credits',[old[0],old[1]]),/mehrfach/);
+  await campaign.update({items:[products[1],products[1],products[0],products[0]]});
+  await assert.rejects(start(buyer,'credits',[entries[0]]),/Platz/);
+  await campaign.update({items:lineup});
+  const request=randomUUID(),credits=await start(buyer,'credits',[...entries].reverse(),request);
+  assert.deepEqual(await start(buyer,'credits',entries,request),credits);
+  await assert.rejects(start(buyer,'credits',entries.slice(0,3),request),/geändert/);
+  assert.equal((await db.doc('users/'+buyer).get()).get('credits'),174);
+  await assert.rejects(start(buyer,'credits',[entries[1]]),e=>e.details?.reason==='recent_purchase');
+  async function checkGrants(uid,positions,order){
+    const buyerRef=db.doc('users/'+uid),receiptIds=new Set();
+    for(const [index,position] of positions.entries()){
+      const lineId=order+'_'+index,moment=await buyerRef.collection('moments').doc(lineId).get();
+      const receipt=await buyerRef.collection('purchased_media').doc(moment.get('receiptId')).get();
+      const tr=await buyerRef.collection('transactions').doc(lineId).get(),sale=await campaign.collection('sales').doc(lineId).get();
+      assert.deepEqual([moment.get('position'),receipt.get('position'),tr.get('position'),sale.get('position')],Array(4).fill(position));
+      assert.equal(receipt.get('momentId'),lineId);
+      receiptIds.add(receipt.id);
+      const sellerSale=await db.doc('users/'+owner+'/sales/'+lineId).get();
+      assert.deepEqual([sellerSale.get('position'),sellerSale.get('platformFeeCents')],[position,7]);
+    }
+    assert.equal(receiptIds.size,positions.length);
+  }
+  await checkGrants(buyer,[1,2,3,4],credits.order);
+  const cardId=randomUUID(),chosen=[entries[1],entries[0]];
+  const card=await start(undefined,'stripe',chosen,cardId);
+  assert.deepEqual(await start(undefined,'stripe',chosen.reverse(),cardId),card);
+  const session={...stripe.pay([...stripe.sessions.keys()][0]),customer_details:{email:'slot-buyer@example.invalid'}};
+  assert.equal(session.amount_total,84);
+  t.mock.method(admin.auth(),'getUserByEmail',async()=>{throw Object.assign(Error('Guest'),{code:'auth/user-not-found'});});
+  await settleCampaignCart(session,stripe.adapter);
+  await settleCampaignCart(session,stripe.adapter);
+  const claim=()=>claimCart(guest,card.order,'slot-buyer@example.invalid');
+  const items=(await claim()).items;
+  assert.deepEqual(items.map(i=>[i.index,i.position]),[[0,1],[1,2]]);
+  assert.deepEqual((await claim()).items,items);
+  await checkGrants(guest,[1,2],card.order);
+  const member=randomUUID();
+  await db.doc('users/'+member).set({walletVersion:2,credits:0});
+  const memberCart=await start(member,'stripe',entries.slice(2));
+  const memberSession=stripe.pay([...stripe.sessions.keys()].at(-1));
+  await settleCampaignCart(memberSession,stripe.adapter);
+  await settleCampaignCart(memberSession,stripe.adapter);
+  await checkGrants(member,[3,4],memberCart.order);
+  const repeats=await start(buyer,'credits',[entries[1]],randomUUID(),true);
+  await checkGrants(buyer,[2],repeats.order);
+  for(const index of [0,1]){
+    const args={order:card.order,index};
+    const {attempt}=await campaignFile(guest,{...args,action:'begin'});
+    const {bytes}=await campaignFile(guest,{...args,attempt,action:'chunk',offset:0});
+    const content=Buffer.from(bytes,'base64'),crc=new CRC32C();crc.update(content);
+    assert.equal(content.toString(),'original a');
+    const finish={...args,action:'finish',attempt,crc32c:crc.toString()};
+    await campaignFile(guest,finish);await campaignFile(guest,finish);
+    assert.equal((await db.doc('users/'+guest+'/moments/'+card.order+'_'+index).get()).get('downloadCount'),1);
+    if(index===0)assert.equal((await db.doc('users/'+guest+'/moments/'+card.order+'_1').get()).get('downloadCount'),0);
+  }
 });

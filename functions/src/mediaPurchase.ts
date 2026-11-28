@@ -6,7 +6,7 @@ import {campaignAccess,campaignRef} from './campaignOffers';
 import * as functions from 'firebase-functions/v1';
 import * as admin from 'firebase-admin';
 import { requireCreditStage, reserveCreditStage } from './mediaCreditStaging';
-import { checkMediaQuote, checkedCreditPrice, legacyOwnership, MediaOffer, mediaKey, readMediaOffer, runMediaTransaction, scopedReceipt, validMediaId } from './mediaPricing';
+import { campaignPrice, checkMediaQuote, checkedCreditPrice, legacyOwnership, MediaOffer, mediaKey, readMediaOffer, runMediaTransaction, scopedReceipt, validMediaId } from './mediaPricing';
 import { copyPurchasedAsset, invoicePreviewPath, creditSourceMetadata, creditSourcePath, PurchasedAsset, purchasedMoment, releaseCheckoutFiles, stageCheckoutOriginal } from './mediaMoment';
 import { publishedItems, requireReadySeller } from './mediaTimeline';
 import { closeOrder, currentOrder, orderRef, StripeClient } from './mediaCheckoutReservation';
@@ -156,6 +156,7 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot)
     }
     const promoted=await campaignAccess(tx,data.campaignId,offer);
     if(data.campaignId && !promoted) throw new functions.https.HttpsError('failed-precondition','Kampagnenangebot nicht verfügbar.');
+    if(promoted) offer=campaignPrice(offer);
     if (offer.sellerId !== uid && !promoted && !(await publishedItems(tx, uid, offer.avatar, data, offer)).length) {
       throw new functions.https.HttpsError('permission-denied', 'Media is not published');
     }

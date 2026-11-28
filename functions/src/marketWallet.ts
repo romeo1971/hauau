@@ -40,18 +40,28 @@ export function postSellerFunds(profile: Profile, cents: number, earned = 0) {
   };
 }
 
+export const mediaMinimumFeeCents = 7;
+
+// Amounts are EUR cents, including credit sales. A fully reversed sale has no commission.
+export function mediaCommission(grossCents: number, minimumCents: number) {
+  return grossCents === 0 ? 0 : Math.max(minimumCents, Math.round(grossCents / 10));
+}
+
 export function bookMediaSale(tx: FirebaseFirestore.Transaction, seller: FirebaseFirestore.DocumentSnapshot,
     input: {id:string; buyerId:string; avatarId:string; mediaId:string; mediaName:string; gross:number;
-      stripeFee:number; method:'stripe'|'credits'; balanceTransaction?:string; chargeId?:string}) {
+      stripeFee:number; minimumFeeCents?:number; method:'stripe'|'credits'; position?:number; balanceTransaction?:string; chargeId?:string}, balances?:Map<string,Profile>, route?:FirebaseFirestore.DocumentReference) {
   const {id, buyerId, avatarId, mediaId, mediaName, gross, stripeFee, method} = input;
   if (!seller.exists || seller.id === buyerId || !Number.isSafeInteger(gross) || gross <= 0 ||
       !Number.isSafeInteger(stripeFee) || stripeFee < 0) throw Error('Invalid sale');
-  const fee = Math.round(gross / 10);
+  const minimumFeeCents = input.minimumFeeCents ?? mediaMinimumFeeCents;
+  const fee = mediaCommission(gross, minimumFeeCents);
   const net = gross - fee - stripeFee;
-  const funds = postSellerFunds(seller.data()!, net, net);
+  const profile=balances?.get(seller.id)??seller.data()!;
+  const funds = postSellerFunds(profile, net, net);
+  balances?.set(seller.id,{...profile,...funds.changes});
   const createdAt = admin.firestore.FieldValue.serverTimestamp();
-  const fields = {sellerId:seller.id, buyerId, avatarId, mediaId, mediaName, transactionId:id, method,
-    grossCents:gross, platformFeeCents:fee, stripeFeeCents:stripeFee, netCents:net, creditUnit:'cent',
+  const fields = {sellerId:seller.id, buyerId, avatarId, mediaId, mediaName, transactionId:id, method,...(input.position&&{position:input.position}),
+    grossCents:gross, minimumFeeCents, platformFeeCents:fee, stripeFeeCents:stripeFee, netCents:net, creditUnit:'cent',
     currency:'eur', createdAt, status:'completed', ...(input.balanceTransaction && {balanceTransaction:input.balanceTransaction, chargeId:input.chargeId})};
   tx.create(seller.ref.collection('sales').doc(id), {...fields, amount:gross/100, platformFee:fee/100,
     sellerEarnings:net/100, credits:net});
@@ -59,8 +69,8 @@ export function bookMediaSale(tx: FirebaseFirestore.Transaction, seller: Firebas
     type:'credit_earned', credits:funds.walletDelta});
   tx.update(seller.ref, {...funds.changes, totalEarnings:admin.firestore.FieldValue.increment(net/100)});
   if (input.chargeId) {
-    tx.create(seller.ref.firestore.collection('mediaChargeSettlements').doc(input.chargeId),
-      {sellerId:seller.id, saleId:id, gross, saleFee:stripeFee, grossChange:0, refundFee:0, net});
+    tx.create(route ?? seller.ref.firestore.collection('mediaChargeSettlements').doc(input.chargeId),
+      {sellerId:seller.id, saleId:id, gross, minimumFeeCents, saleFee:stripeFee, grossChange:0, refundFee:0, net});
   }
 }
 

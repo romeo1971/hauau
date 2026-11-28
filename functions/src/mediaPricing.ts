@@ -16,6 +16,11 @@ export function mediaCurrency(value: unknown): string {
   }
 }
 
+function configuredCredits(media: FirebaseFirestore.DocumentData): number | null {
+  const value=media.creditPriceEurCents;
+  return Number.isSafeInteger(value)&&value>0?value:null;
+}
+
 export function mediaPrice(media: FirebaseFirestore.DocumentData, standard?: FirebaseFirestore.DocumentData) {
   const global = standard?.enabled === true && (media.useGlobalPrice === true || media.price == null);
   const price = media.isFree === true ? 0 : (global ? standard?.price : media.price) ?? 0;
@@ -27,9 +32,7 @@ export function mediaPrice(media: FirebaseFirestore.DocumentData, standard?: Fir
   const currency = mediaCurrency(media.isFree === true ? media.currency ?? standard?.currency :
     global || media.price == null ? standard?.currency : media.currency);
   // Hauau credits are denominated in EUR cents. A foreign cash price is independent.
-  const alternate = media.creditPriceEurCents;
-  const credits: number | null = cents === 0 || currency === 'eur' ? cents :
-    Number.isSafeInteger(alternate) && alternate > 0 ? alternate : null;
+  const credits = cents === 0 ? 0 : configuredCredits(media) ?? (currency === 'eur' ? cents : null);
   return {price: cents / 100, cents, currency, credits};
 }
 
@@ -46,7 +49,7 @@ export function offerPreviewVersion(path: string, generation: string | number, c
   return mediaKey([type === 'video' ? 'fragmented-video-v2' : 'v1', path, String(generation), String(created)]);
 }
 
-export function offerPreviewPath(avatarId: string, type: string, documentId: string, variant: 'preview' | 'admin-image' = 'preview') {
+export function offerPreviewPath(avatarId: string, type: string, documentId: string, variant: 'preview' | 'admin-image' | 'campaign-audio' = 'preview') {
   return 'mediaOfferPreviews/' + mediaKey([avatarId, type, documentId]) + '/' + variant;
 }
 
@@ -96,6 +99,7 @@ export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: a
   }
   return {
     ...mediaPrice(media, avatar.data()?.globalPricing?.[mediaType]),
+    configuredCredits: configuredCredits(media),
     avatar,
     avatarId, mediaId: media.id || snap.id, documentId: snap.id, mediaType, sellerId, mediaUrl: media.url as string,
     mediaName: String(media.originalFileName || 'Media'),
@@ -107,6 +111,13 @@ export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: a
 }
 
 export type MediaOffer = Awaited<ReturnType<typeof readMediaOffer>>;
+
+// The campaign storefront has a minimum sale price. Other gallery and attachment
+// flows may still offer the same file for free.
+export function campaignPrice(offer: MediaOffer): MediaOffer {
+  if (offer.cents > 0 && (offer.currency !== 'eur' || offer.cents >= 29)) return offer;
+  return {...offer, price:0.29, cents:29, currency:'eur', credits:offer.configuredCredits??29};
+}
 
 // An older purchase can predate a new document which reuses its logical ID.
 export function historicalMatch(row: FirebaseFirestore.DocumentData, documentId: string, created: number | undefined,
@@ -165,14 +176,14 @@ export function checkedCreditPrice(offer: MediaOffer, expected: unknown): number
   if (offer.credits === null) {
     throw new https.HttpsError('failed-precondition', 'MEDIA_CREDIT_PRICE_UNAVAILABLE');
   }
-  if ((expected != null || (offer.cents > 0 && offer.currency !== 'eur')) && expected !== offer.credits) {
+  if ((expected != null || (offer.cents > 0 && (offer.currency !== 'eur' || offer.credits !== offer.cents))) && expected !== offer.credits) {
     throw new https.HttpsError('failed-precondition', 'MEDIA_PRICE_CHANGED');
   }
   return offer.credits;
 }
 
-export function stripeUnitAmount(offer: MediaOffer) {
-  if (offer.cents < 200 || (offer.currency === 'jpy' && offer.cents % 100 !== 0)) {
+export function stripeUnitAmount(offer: MediaOffer, minimum = 200) {
+  if (offer.cents < minimum || (offer.currency === 'jpy' && offer.cents % 100 !== 0)) {
     throw new https.HttpsError('failed-precondition', 'Card payment unavailable for this amount');
   }
   return offer.currency === 'jpy' ? offer.cents / 100 : offer.cents;

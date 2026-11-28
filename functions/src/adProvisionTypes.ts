@@ -6,7 +6,20 @@ export interface AdAsset {
   cover: Buffer;
 }
 
+export type MetaPlacement = 'facebook'|'instagram';
+export type BookingChannel = MetaPlacement|'meta'|'tiktok';
+
+export function bookingChannels(c:FirebaseFirestore.DocumentSnapshot):BookingChannel[]{
+  if(c.get('facebookBudget')==null)return ['meta','tiktok'];
+  const channels:BookingChannel[]=['facebook','instagram','tiktok'];
+  return channels.filter(key=>c.get(key+'Budget')>0);
+}
+export function bookingProvider(channel:BookingChannel):'meta'|'tiktok'{
+  return channel==='tiktok'?'tiktok':'meta';
+}
+
 export interface AdPlan {
+  placement?: MetaPlacement;
   key: string;
   title: string;
   message: string;

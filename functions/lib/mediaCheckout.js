@@ -47,6 +47,7 @@ const invoiceBasis_1 = require("./invoiceBasis");
 const functions = __importStar(require("firebase-functions/v1"));
 const stripe_1 = __importDefault(require("stripe"));
 const admin = __importStar(require("firebase-admin"));
+const campaignCart_1 = require("./campaignCart");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaMoment_1 = require("./mediaMoment");
 const mediaCheckoutReservation_1 = require("./mediaCheckoutReservation");
@@ -56,15 +57,10 @@ const campaignOffers_1 = require("./campaignOffers");
 const mediaDeletion_1 = require("./mediaDeletion");
 const mediaDuplicatePayment_1 = require("./mediaDuplicatePayment");
 const mediaSettlementAdjustments_1 = require("./mediaSettlementAdjustments");
+const stripeEnvironment_1 = require("./stripeEnvironment");
 // Stripe nur initialisieren wenn Secret Key vorhanden
-const getMediaStripe = () => {
-    var _a;
-    const secretKey = (process.env.STRIPE_SECRET_KEY || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.secret_key) || '').trim();
-    if (!secretKey) {
-        throw new functions.https.HttpsError('failed-precondition', 'Stripe Secret Key nicht konfiguriert');
-    }
-    // Verwende die Stripe-Standardversion (keine API-Version erzwingen)
-    return new stripe_1.default(secretKey);
+const getMediaStripe = (testOnly = false) => {
+    return new stripe_1.default((0, stripeEnvironment_1.stripeKey)(testOnly));
 };
 exports.getMediaStripe = getMediaStripe;
 /**
@@ -83,8 +79,10 @@ async function startMediaCheckout(uid, data, client) {
     for (let attempt = 0; attempt < 5; attempt++) {
         const action = await (0, mediaPricing_1.runMediaTransaction)(db, async (tx) => {
             var _a, _b, _c;
-            const offer = await (0, mediaPricing_1.readMediaOffer)(tx, data !== null && data !== void 0 ? data : {});
+            let offer = await (0, mediaPricing_1.readMediaOffer)(tx, data !== null && data !== void 0 ? data : {});
             const promoted = await (0, campaignOffers_1.campaignAccess)(tx, data.campaignId, offer);
+            if (promoted)
+                offer = (0, mediaPricing_1.campaignPrice)(offer);
             if (data.campaignId && !promoted)
                 throw new functions.https.HttpsError('failed-precondition', 'Kampagnenangebot nicht verfügbar.');
             if (offer.sellerId !== uid && !promoted && !(await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer)).length) {
@@ -104,7 +102,7 @@ async function startMediaCheckout(uid, data, client) {
             const seller = (await tx.get(db.collection('users').doc(offer.sellerId))).data();
             (0, mediaTimeline_1.requireReadySeller)(seller);
             const consent = (0, marketWallet_1.digitalConsent)(data, (0, sellerDisclosure_1.quotedSeller)(seller, data.sellerRevision));
-            const amount = (0, mediaPricing_1.stripeUnitAmount)(offer);
+            const amount = (0, mediaPricing_1.stripeUnitAmount)(offer, promoted && offer.currency === 'eur' ? 50 : 200);
             let deadline = await (0, avatarPublication_1.publicationDeadline)(offer.avatar, tx);
             if (promoted)
                 deadline = Math.min(deadline, (await tx.get((0, campaignOffers_1.campaignRef)(data.campaignId))).get('end'));
@@ -174,7 +172,7 @@ exports.cancelMediaCheckout = functions.region('us-central1').https.onCall((data
 exports.mediaCheckoutWebhook = functions
     .region('us-central1')
     .https.onRequest(async (req, res) => {
-    var _a, _b;
+    var _a, _b, _c;
     const sig = req.headers['stripe-signature'];
     const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.webhook_secret) || '').trim();
     if (!webhookSecret) {
@@ -190,21 +188,36 @@ exports.mediaCheckoutWebhook = functions
         res.status(400).send(`Webhook Error: ${err.message}`);
         return;
     }
+    if (!(0, stripeEnvironment_1.stripeModeMatches)(event.livemode) ||
+        (event.data.object.object === 'checkout.session' && !(await (0, stripeEnvironment_1.ownsStripeSession)(event.data.object, stripe)))) {
+        res.json({ received: true });
+        return;
+    }
+    if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired') && ((_b = event.data.object.metadata) === null || _b === void 0 ? void 0 : _b.type) === 'campaign_cart') {
+        try {
+            await (0, campaignCart_1.settleCampaignCart)(event.data.object, stripe);
+            res.json({ received: true });
+        }
+        catch (_d) {
+            res.status(500).send('Cart settlement pending');
+        }
+        return;
+    }
     try {
         await (0, mediaSettlementAdjustments_1.reconcileSaleEvent)(event, stripe);
     }
-    catch (_c) {
+    catch (_e) {
         res.status(500).send('Seller settlement pending');
         return;
     }
-    if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired') && ((_b = event.data.object.metadata) === null || _b === void 0 ? void 0 : _b.type) === 'media_purchase') {
+    if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired') && ((_c = event.data.object.metadata) === null || _c === void 0 ? void 0 : _c.type) === 'media_purchase') {
         try {
             if (event.type === 'checkout.session.expired')
                 await expireMediaCheckout(event.data.object);
             else
                 await handleMediaPurchaseWebhook(event.data.object);
         }
-        catch (_d) {
+        catch (_f) {
             res.status(500).send('Media fulfillment pending');
             return;
         }
@@ -253,7 +266,7 @@ async function handleMediaPurchaseWebhook(session, firebase = admin, client = ex
         settlement = { gross: balance.amount, stripeFee: balance.fee, balanceTransaction: balance.id, chargeId: charge.id };
     }
     const result = await (0, mediaPricing_1.runMediaTransaction)(db, async (tx) => {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o;
         const saved = order ? (await tx.get(order)).data() : undefined;
         if (order && (!saved || saved.userId !== md.userId || saved.avatarId !== md.avatarId ||
             saved.mediaId !== md.mediaId || saved.mediaType !== md.mediaType ||
@@ -320,7 +333,7 @@ async function handleMediaPurchaseWebhook(session, firebase = admin, client = ex
         if (saved === null || saved === void 0 ? void 0 : saved.deliveryConsent) {
             if (!settlement || !sellerProfile)
                 throw Error('Missing seller settlement');
-            (0, marketWallet_1.bookMediaSale)(tx, sellerProfile, { ...settlement, id: session.id, buyerId: md.userId, avatarId: md.avatarId,
+            (0, marketWallet_1.bookMediaSale)(tx, sellerProfile, { ...settlement, minimumFeeCents: (_o = saved.minimumFeeCents) !== null && _o !== void 0 ? _o : 0, id: session.id, buyerId: md.userId, avatarId: md.avatarId,
                 mediaId: md.mediaId, mediaName: asset.mediaName, method: 'stripe' });
         }
         if (saved === null || saved === void 0 ? void 0 : saved.campaignId)
@@ -379,6 +392,8 @@ exports.copyMediaToMoments = functions
         if (offer.sellerId !== userId) {
             const purchases = admin.firestore().collection('users').doc(userId).collection('purchased_media');
             const [receipt, legacy] = await Promise.all([(0, mediaPricing_1.scopedReceipt)(tx, purchases, offer.key, offer.documentId, offer.sourceCreated, [offer.mediaUrl, ...offer.historicalUrls], offer.sourceCreatedAt), tx.get(purchases.doc(offer.mediaId))]);
+            if (receipt.get('cartOrder'))
+                throw new functions.https.HttpsError('failed-precondition', 'Bitte die Datei über den geschützten Kampagnenkauf abrufen.');
             const owned = receipt.exists || await (0, mediaPricing_1.legacyOwnership)(tx, legacy, offer);
             if (!owned && (offer.cents > 0 || !(await (0, mediaTimeline_1.publishedItems)(tx, userId, offer.avatar, {}, offer)).length)) {
                 throw new functions.https.HttpsError('permission-denied', 'Media is not available');

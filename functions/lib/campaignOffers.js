@@ -39,6 +39,7 @@ exports.design = design;
 exports.createOffer = createOffer;
 exports.inviteMore = inviteMore;
 exports.currentItems = currentItems;
+exports.isEditorialCampaign = isEditorialCampaign;
 exports.isLandingLive = isLandingLive;
 exports.mayPreview = mayPreview;
 exports.campaignAccess = campaignAccess;
@@ -66,15 +67,47 @@ function campaignRef(id) {
         throw new https_1.HttpsError('invalid-argument', 'Invalid campaign.');
     return (0, exports.campaigns)().doc(id);
 }
+function landingLook(input) {
+    var _a;
+    if (input == null)
+        return undefined;
+    const invalid = () => new https_1.HttpsError('invalid-argument', 'Ungültige Gestaltung der Landingpage.');
+    if (typeof input !== 'object' || Array.isArray(input) || (input.master != null && input.master !== 'showcase-v1'))
+        throw invalid();
+    const scene = (_a = input.scene) !== null && _a !== void 0 ? _a : 'coast';
+    if (!['coast', 'forest', 'city', 'blossoms', 'countryside', 'studio', 'pop'].includes(scene))
+        throw invalid();
+    function headline(value) {
+        if (typeof value !== 'string' || value.length > 120)
+            throw invalid();
+        return value.trim();
+    }
+    function raster(value) {
+        if (typeof value !== 'string' || value.length > 180000 || !/^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/.test(value))
+            throw invalid();
+        const data = Buffer.from(value.slice(23), 'base64');
+        if (data.length < 20 || data.toString('ascii', 0, 4) !== 'RIFF' || data.toString('ascii', 8, 12) !== 'WEBP' || data.readUInt32LE(4) + 8 !== data.length)
+            throw invalid();
+        return value;
+    }
+    const colors = input.colors;
+    if (colors !== undefined && (!Array.isArray(colors) || colors.length !== 6 || colors.some(c => typeof c !== 'string' || !/^#[a-f0-9]{6}$/i.test(c))))
+        throw invalid();
+    return { master: 'showcase-v1', scene, ...(colors && { colors }), ...(input.lead !== undefined && { lead: headline(input.lead) }),
+        ...(input.accentText !== undefined && { accentText: headline(input.accentText) }), ...(input.artist && { artist: raster(input.artist) }),
+        ...(input.background && { background: raster(input.background) }) };
+}
 function design(input) {
     const title = (0, campaignCatalog_1.clean)(input === null || input === void 0 ? void 0 : input.title), description = (0, campaignCatalog_1.clean)(input === null || input === void 0 ? void 0 : input.description, 1600);
     const color = (0, campaignCatalog_1.clean)(input === null || input === void 0 ? void 0 : input.color, 7), layout = input === null || input === void 0 ? void 0 : input.layout;
     if (!title || !/^#[0-9a-f]{6}$/i.test(color) || !['grid', 'editorial'].includes(layout))
         throw new https_1.HttpsError('invalid-argument', 'Invalid landing page.');
     const preset = input === null || input === void 0 ? void 0 : input.preset;
-    if (preset != null && !/^(pop|hiphop|electronic|rock|jazz|classical)-(sleeve|poster|notes)$/.test(typeof preset === 'string' ? preset : ''))
-        throw new https_1.HttpsError('invalid-argument', 'Unbekannte Musikvorlage.');
-    return { title, description, color, layout, ...(preset && { preset }) };
+    const theme = typeof preset === 'string' && /^thema1~(sleeve|poster|notes|neon)~[a-f0-9]{8}(?:~[\p{L}\p{N}][\p{L}\p{N} -]{0,31}){1,8}$/u.test(preset);
+    if (preset != null && !theme && !/^(pop|hiphop|electronic|rock|jazz|classical)-(sleeve|poster|notes)$/.test(typeof preset === 'string' ? preset : ''))
+        throw new https_1.HttpsError('invalid-argument', 'Unbekannte Landingpage-Vorlage.');
+    const look = landingLook(input === null || input === void 0 ? void 0 : input.look);
+    return { title, description, color, layout, ...(look && { look }), ...(preset && { preset }) };
 }
 var campaignSeats_2 = require("./campaignSeats");
 Object.defineProperty(exports, "sourceVersion", { enumerable: true, get: function () { return campaignSeats_2.sourceVersion; } });
@@ -82,18 +115,27 @@ async function createOffer(uid, data, creativeVersions) {
     const ref = campaignRef(data.id), page = design(data.design), db = ref.firestore;
     const round = data.seatLimit !== undefined, limit = round ? (0, campaignSeats_1.capacity)(data.seatLimit) : 4;
     const preset = round ? (0, campaignSeats_1.randomPreset)(data.genre) : null;
-    if (!Array.isArray(data.items) || data.items.length < 1 || data.items.length > (round ? 10 : 4))
+    const separate = data.action === 'createWithPlatformBudgets';
+    const positioned = separate || data.action === 'createWithPlacements';
+    if (positioned && !round)
+        throw (0, exports.problem)('Anzahl der Plätze fehlt.');
+    if (!Array.isArray(data.items) || data.items.length < 1 || data.items.length > (positioned ? 10 + limit - 1 : round ? 10 : 4))
         throw (0, exports.problem)('Kandidatenauswahl prüfen.');
     const paid = data.paid === true;
     if (paid && (!round || data.meta || data.tiktok) && (!(creativeVersions === null || creativeVersions === void 0 ? void 0 : creativeVersions.meta) || !creativeVersions.tiktok))
         throw (0, exports.problem)('Verify advertisements before inviting owners.');
+    if (separate && (!paid || !round || data.meta || data.tiktok || data.metaBudget != null))
+        throw (0, exports.problem)('Separate Kanalbudgets benötigen eine automatische Werbebuchung.');
+    const split = separate ? { facebookBudget: data.facebookBudget, instagramBudget: data.instagramBudget, tiktokBudget: data.tiktokBudget } : null;
+    if (split && (!Object.values(split).every(n => Number.isSafeInteger(n) && n >= 0) || split.tiktokBudget === 0 || split.facebookBudget + split.instagramBudget === 0))
+        throw (0, exports.problem)('Bitte die Budgets aller drei Kanäle prüfen.');
     const deadline = Number(data.deadline), start = Number(data.start), end = Number(data.end);
     if (![deadline, start, end].every(Number.isSafeInteger) || start < deadline || end <= start)
         throw (0, exports.problem)('Check the invitation deadline and campaign dates.');
     return db.runTransaction(async (tx) => {
-        var _a;
+        var _a, _b;
         const existing = await tx.get(ref);
-        const signature = (0, mediaPricing_1.mediaKey)([JSON.stringify({ page, items: data.items, paid, start, end, deadline, meta: data.meta, tiktok: data.tiktok, metaBudget: data.metaBudget, creative: data.creative, feeDiscount: data.feeDiscount, ...(round && { limit, genre: data.genre }) })]);
+        const signature = (0, mediaPricing_1.mediaKey)([JSON.stringify({ page, items: data.items, paid, start, end, deadline, meta: data.meta, tiktok: data.tiktok, metaBudget: data.metaBudget, ...split, creative: data.creative, feeDiscount: data.feeDiscount, ...(round && { limit, genre: data.genre }), ...(positioned && { positioned: true }) })]);
         if (existing.exists) {
             if (existing.get('creator') !== uid || existing.get('signature') !== signature)
                 throw (0, exports.problem)('Campaign already exists.');
@@ -112,7 +154,9 @@ async function createOffer(uid, data, creativeVersions) {
         if (new Set(offers.map(o => o.key)).size !== offers.length)
             throw (0, exports.problem)('Duplicate media.');
         const owners = [...new Set(offers.map(o => o.sellerId))];
-        if (round && owners.length !== offers.length)
+        if (owners.length > 10)
+            throw (0, exports.problem)('Bis zu zehn Owner pro Kampagne.');
+        if (round && !positioned && owners.length !== offers.length)
             throw (0, exports.problem)('Pro Owner ist ein Medium möglich.');
         if (!round && paid && owners.length !== 4)
             throw (0, exports.problem)('Four different owners are required.');
@@ -123,17 +167,27 @@ async function createOffer(uid, data, creativeVersions) {
         if (!Number.isInteger(discount) || discount < 0 || discount > 100)
             throw (0, exports.problem)('Invalid discount.');
         const budget = paid ? tariff.values.ownerBudget : 0, fee = paid ? (0, campaignPrices_1.discountCents)(tariff.values.ownerFee, discount) : 0;
-        const meta = (0, campaignCatalog_1.clean)(data.meta), tiktok = (0, campaignCatalog_1.clean)(data.tiktok), metaBudget = Number((_a = data.metaBudget) !== null && _a !== void 0 ? _a : 0);
+        const meta = (0, campaignCatalog_1.clean)(data.meta), tiktok = (0, campaignCatalog_1.clean)(data.tiktok), metaBudget = split ? split.facebookBudget + split.instagramBudget : Number((_a = data.metaBudget) !== null && _a !== void 0 ? _a : 0);
+        if (split && metaBudget + split.tiktokBudget !== budget * limit)
+            throw (0, exports.problem)('Die Kanalbudgets müssen zusammen das Werbebudget ergeben.');
         const creative = (0, campaignCatalog_1.clean)(data.creative, 2000);
         if (paid && ((!round || meta || tiktok) && (!/^\d+$/.test(meta) || !/^\d+$/.test(tiktok)) || (!round || creative) && !/^https:\/\//.test(creative) ||
             !Number.isInteger(metaBudget) || metaBudget <= 0 || metaBudget >= budget * limit))
             throw (0, exports.problem)('Anzeigenvorschau, pausierte Anzeigen und Budgetaufteilung prüfen.');
-        const items = offers.map(o => {
+        const items = offers.map((o, index) => {
             var _a;
-            return ({ avatarId: o.avatarId, mediaId: o.mediaId, mediaType: o.mediaType, documentId: o.documentId,
+            return ({ ...(positioned && { positions: data.items[index].positions }), avatarId: o.avatarId, mediaId: o.mediaId, mediaType: o.mediaType, documentId: o.documentId,
                 name: o.mediaName, owner: (0, campaignCatalog_1.clean)(o.avatar.get('name')) || (0, campaignCatalog_1.clean)([o.avatar.get('firstName'), o.avatar.get('lastName')].filter(Boolean).join(' ')) || (0, campaignCatalog_1.clean)(o.avatar.get('nickname')) || o.avatarId,
                 ownerId: o.sellerId, version: (0, campaignSeats_1.sourceVersion)(o), ...(round && { picture: (0, campaignCatalog_1.clean)(o.avatar.get('avatarImageUrl'), 3000) || (0, campaignCatalog_1.clean)((_a = o.avatar.get('imageUrls')) === null || _a === void 0 ? void 0 : _a[0], 3000), tags: o.tags.filter((t) => typeof t === 'string').slice(0, 20) }) });
         });
+        if (positioned) {
+            (0, campaignSeats_1.validatePositions)(items, limit);
+            if (items.some((item, index) => {
+                const selected = data.items[index];
+                return selected.expectedOwnerId !== item.ownerId || (selected.expectedVersion != null && selected.expectedVersion !== item.version);
+            }))
+                throw (0, exports.problem)('Owner oder Medium hat sich geändert. Bitte die betroffenen Plätze erneut belegen.');
+        }
         if (round) {
             const applications = await (0, campaignApplications_1.openApplications)(tx, offers, data.genre, data.items);
             const releases = [];
@@ -159,14 +213,14 @@ async function createOffer(uid, data, creativeVersions) {
             }
         for (const owner of owners) {
             tx.create(db.collection('users').doc(owner).collection('campaignInvitations').doc(ref.id), {
-                title: round ? 'Hi ' + items.find(i => i.ownerId === owner).owner + ' – möchtest du einen Kampagnenplatz?' : page.title,
-                media: items.filter(i => i.ownerId === owner).map(i => i.name), deadline, createdAt: (0, exports.stamp)(),
+                title: positioned ? page.title : round ? 'Hi ' + items.find(i => i.ownerId === owner).owner + ' – möchtest du einen Kampagnenplatz?' : page.title,
+                media: (0, campaignSeats_1.invitationMedia)(items.filter(i => i.ownerId === owner)), deadline, createdAt: (0, exports.stamp)(),
             });
         }
         tx.create(ref, { creator: uid, signature, page, items: round ? [] : items, owners, paid, deadline, start, end, creative, ...(creativeVersions && { creativeVersions }),
             ...(adConnections && { adMode: 'automatic', adConnections, adBooking: 'waiting' }),
-            ownerBudget: budget, ownerFee: fee, feeDiscount: discount, net: fee + budget, meta, tiktok, metaBudget, tiktokBudget: budget * limit - metaBudget,
-            ...(round && { seatLimit: limit, seats: owners.map(campaignSeats_1.initialSeat), candidates: items, genre: data.genre, finalPreset: preset, nextSeatAt: start }),
+            ownerBudget: budget, ownerFee: fee, feeDiscount: discount, net: fee + budget, meta, tiktok, metaBudget, tiktokBudget: budget * limit - metaBudget, ...split,
+            ...(positioned && { positioned: true }), ...(round && { seatLimit: limit, seats: owners.map(campaignSeats_1.initialSeat), candidates: items, genre: data.genre, finalPreset: ((_b = page.preset) === null || _b === void 0 ? void 0 : _b.startsWith('thema1~')) ? page.preset : preset, nextSeatAt: start }),
             status: round ? 'recruiting' : 'invited', confirmed: [], createdAt: (0, exports.stamp)(), priceRevision: tariff.revision });
         return { id: ref.id };
     });
@@ -177,20 +231,20 @@ async function inviteMore(uid, data) {
         throw (0, exports.problem)('Ein bis zehn Kandidaten auswählen.');
     return ref.firestore.runTransaction(async (tx) => {
         const c = await tx.get(ref);
-        if (!c.exists || !(0, campaignSeats_1.isRound)(c) || c.get('status') !== 'recruiting' || Date.now() >= c.get('deadline'))
+        if (!isEditorialCampaign(c) || !(0, campaignSeats_1.isRound)(c) || c.get('status') !== 'recruiting' || Date.now() >= c.get('deadline'))
             throw (0, exports.problem)('Einladungsrunde geschlossen.');
         const previous = (0, campaignSeats_1.candidatesOf)(c), seats = (0, campaignSeats_1.seatsOf)(c);
         const offers = await Promise.all(data.items.map((i) => (0, mediaPricing_1.readMediaOffer)(tx, i)));
         if (new Set(offers.map(o => o.sellerId)).size !== offers.length)
             throw (0, exports.problem)('Pro Owner ein Medium auswählen.');
         const additions = offers.filter(o => {
-            const prior = previous.find(p => p.ownerId === o.sellerId);
-            if (prior && prior.version !== (0, campaignSeats_1.sourceVersion)(o))
+            const prior = previous.filter(p => p.ownerId === o.sellerId);
+            if (prior.length && !prior.some(p => p.version === (0, campaignSeats_1.sourceVersion)(o)))
                 throw (0, exports.problem)('Dieser Owner wurde mit einem anderen Medium eingeladen.');
-            return !prior;
+            return !prior.length;
         });
         const applications = await (0, campaignApplications_1.openApplications)(tx, additions, c.get('genre'), additions.map(o => data.items[offers.indexOf(o)]));
-        if (previous.length + additions.length > 10)
+        if (seats.length + additions.length > 10)
             throw (0, exports.problem)('Pro Kampagne sind bis zu zehn Kandidaten möglich.');
         const candidates = additions.map(campaignApplications_1.requestItem);
         (0, campaignApplications_1.inviteApplicants)(tx, applications, ref.id);
@@ -204,7 +258,7 @@ async function inviteMore(uid, data) {
     });
 }
 async function currentItems(tx, c, publicRelease = true, items = c.get('items'), checkSeller = false) {
-    const offers = await Promise.all(items.map(i => (0, mediaPricing_1.readMediaOffer)(tx, i)));
+    const offers = (await Promise.all(items.map(i => (0, mediaPricing_1.readMediaOffer)(tx, i)))).map(mediaPricing_1.campaignPrice);
     if (offers.some((o, i) => (0, campaignSeats_1.sourceVersion)(o) !== items[i].version || o.avatar.get('deleting')))
         throw (0, exports.problem)('Selected media changed.');
     if (publicRelease && (await Promise.all(offers.map(o => (0, avatarPublication_1.publicationDeadline)(o.avatar, tx)))).some(until => !until))
@@ -219,45 +273,62 @@ async function currentItems(tx, c, publicRelease = true, items = c.get('items'),
     }
     return offers;
 }
+function isEditorialCampaign(c) {
+    return c.exists && !c.get('creatorLandingId') && c.get('pageKind') !== 'creator';
+}
 function isLandingLive(c, now = Date.now()) {
-    if (!c.exists || c.get('published') !== true)
+    if (!c.exists || c.get('published') !== true || c.get('creatorLandingId'))
         return false;
+    if (c.get('pageKind') === 'creator') {
+        const items = c.get('items');
+        return c.get('status') === 'creatorPublished' && Array.isArray(items) && items.length >= 1 && items.length <= 4 &&
+            items.every(i => i.ownerId === c.get('creator') && i.avatarId === c.get('avatarId'));
+    }
     const start = c.get('start'), end = c.get('end');
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || now < start || now >= end)
         return false;
     const owners = c.get('owners'), confirmed = c.get('confirmed');
     return (c.get('paid') ? ['funded', 'submitted'] : ['published']).includes(c.get('status')) &&
-        ((0, campaignSeats_1.isRound)(c) ? confirmed.length === c.get('seatLimit') && c.get('items').length === confirmed.length && c.get('items').every((i) => confirmed.includes(i.ownerId)) :
+        ((0, campaignSeats_1.isRound)(c) ? c.get('items').length === c.get('seatLimit') && (c.get('positioned') || confirmed.length === c.get('seatLimit')) && c.get('items').every((i) => confirmed.includes(i.ownerId)) :
             (!c.get('paid') || owners.length === 4) && owners.every(id => confirmed.includes(id)));
 }
 function mayPreview(c, uid, now = Date.now()) {
+    if (!isEditorialCampaign(c))
+        return false;
     if (uid && c.exists && (0, campaignSeats_1.isRound)(c) && c.get('status') === 'recruiting')
         return c.get('owners').includes(uid) && now < c.get('start');
     return !!uid && c.exists && ((0, campaignSeats_1.isRound)(c) ? c.get('confirmed') : c.get('owners')).includes(uid) &&
         ((c.get('status') === 'invited' && now < c.get('deadline')) ||
             (['funded', 'published', 'submitted'].includes(c.get('status')) && now < c.get('start')));
 }
-async function campaignAccess(tx, campaignId, offer, previewUid) {
-    if (!campaignId)
+async function campaignAccess(tx, campaignId, offer, previewUid, position) {
+    var _a;
+    if (!campaignId || offer.avatar.get('deleting'))
         return false;
     const c = await tx.get(campaignRef(campaignId));
-    return c.exists && (mayPreview(c, previewUid) || (isLandingLive(c) && await (0, avatarPublication_1.publicationDeadline)(offer.avatar, tx))) && !offer.avatar.get('deleting') &&
-        ((0, campaignSeats_1.isRound)(c) && c.get('status') === 'recruiting' ? (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === previewUid) : c.get('items')).some((i) => i.version === (0, campaignSeats_1.sourceVersion)(offer));
+    if (!c.exists || !(mayPreview(c, previewUid) || (isLandingLive(c) && await (0, avatarPublication_1.publicationDeadline)(offer.avatar, tx))))
+        return false;
+    const lineup = (0, campaignSeats_1.isRound)(c) && c.get('status') === 'recruiting' ? (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === previewUid) : c.get('items');
+    const version = (0, campaignSeats_1.sourceVersion)(offer);
+    return position === undefined ? lineup.some((i) => i.version === version) :
+        Number.isInteger(position) && position >= 1 && position <= 4 && ((_a = lineup[position - 1]) === null || _a === void 0 ? void 0 : _a.version) === version;
 }
 function summary(c) {
     const x = c.data();
     return { id: c.id, page: x.page, items: x.items.map(({ version, ownerId, ...item }) => item), status: x.status,
         paid: x.paid, ownerBudget: x.ownerBudget, ownerFee: x.ownerFee, net: x.net, deadline: x.deadline, start: x.start, end: x.end,
-        creative: x.creative, metaBudget: x.metaBudget, tiktokBudget: x.tiktokBudget, confirmed: x.confirmed.length,
+        creative: x.creative, metaBudget: x.metaBudget, tiktokBudget: x.tiktokBudget, ...(x.facebookBudget != null && { facebookBudget: x.facebookBudget, instagramBudget: x.instagramBudget }), confirmed: x.positioned ? (0, campaignSeats_1.seatsOf)(c).filter(s => s.state === 'paid').reduce((n, s) => { var _a; return n + (((_a = s.positions) === null || _a === void 0 ? void 0 : _a.length) || 0); }, 0) : x.confirmed.length, ...(x.positioned && { positioned: true }),
         ...((0, campaignSeats_1.isRound)(c) && { seatLimit: x.seatLimit, genre: x.genre, invitedCount: x.owners.length }) };
 }
-async function consent(uid, id, signature, reply = 'accept', nextRound = false) {
+async function consent(uid, id, signature, reply = 'accept', nextRound = false, withPlacements = false, includeQuestions = false) {
     const ref = campaignRef(id);
     return ref.firestore.runTransaction(async (tx) => {
         const c = await tx.get(ref);
-        if (!c.exists || !c.get('owners').includes(uid))
+        if (!isEditorialCampaign(c) || !c.get('owners').includes(uid))
             throw new https_1.HttpsError('permission-denied', 'Invitation required.');
         if ((0, campaignSeats_1.isRound)(c)) {
+            if (reply === 'accept' && c.get('positioned') === true && !withPlacements)
+                throw (0, exports.problem)('Bitte die Einladung mit allen Plätzen neu öffnen.');
             if (c.get('signature') !== signature)
                 throw (0, exports.problem)('Das Angebot hat sich geändert.');
             const now = Date.now(), seats = (0, campaignSeats_1.seatsOf)(c), seat = seats.find(s => s.uid === uid);
@@ -266,6 +337,8 @@ async function consent(uid, id, signature, reply = 'accept', nextRound = false) 
                     throw (0, exports.problem)('Die Plätze sind inzwischen belegt. Bitte die Vormerkung wählen.');
                 return (0, campaignSeats_1.updatePoolChoice)(uid, c, tx, reply === 'pool');
             }
+            if (reply === 'accept' && ['paid', 'reserved', 'waiting'].includes(seat.state))
+                return { state: seat.state, until: seat.until, paid: c.get('paid') };
             if (c.get('status') !== 'recruiting')
                 throw (0, exports.problem)('Die Runde ist geschlossen.');
             if (reply === 'decline') {
@@ -279,15 +352,14 @@ async function consent(uid, id, signature, reply = 'accept', nextRound = false) 
             else {
                 if (reply !== 'accept')
                     throw (0, exports.problem)('Ungültige Antwort.');
-                if (['paid', 'reserved', 'waiting'].includes(seat.state))
-                    return { state: seat.state, until: seat.until, paid: c.get('paid') };
                 if (seat.state !== 'invited' || now >= c.get('deadline'))
                     throw (0, exports.problem)('Die Zusagefrist ist abgelaufen.');
                 await currentItems(tx, c, true, (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === uid), true);
                 seat.state = 'waiting';
                 seat.sequence = 1 + Math.max(0, ...seats.map(s => s.sequence));
                 seat.nextRound = nextRound;
-                tx.create(ref.collection('consents').doc(uid), { uid, signature, acceptedAt: (0, exports.stamp)(), net: c.get('net'), mediaVersion: (0, campaignSeats_1.candidatesOf)(c).find(i => i.ownerId === uid).version, nextRound });
+                tx.create(ref.collection('consents').doc(uid), { uid, signature, includeQuestions, acceptedAt: (0, exports.stamp)(), net: (0, campaignSeats_1.ownerQuote)(c, uid).net, mediaVersion: (0, campaignSeats_1.candidatesOf)(c).find(i => i.ownerId === uid).version,
+                    ...(c.get('positioned') && { placements: (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === uid).map(i => ({ version: i.version, positions: i.positions || [] })) }), nextRound });
             }
             (0, campaignSeats_1.writeSeats)(tx, c, seats, now);
             return { state: seat.state, until: seat.until, paid: c.get('paid') };
@@ -299,7 +371,7 @@ async function consent(uid, id, signature, reply = 'accept', nextRound = false) 
         await currentItems(tx, c);
         const receipt = ref.collection('consents').doc(uid), saved = await tx.get(receipt);
         if (!saved.exists)
-            tx.create(receipt, { uid, signature, acceptedAt: (0, exports.stamp)(), net: c.get('net') });
+            tx.create(receipt, { uid, signature, includeQuestions, acceptedAt: (0, exports.stamp)(), net: c.get('net') });
         if (!c.get('paid')) {
             const confirmed = [...new Set([...c.get('confirmed'), uid])];
             tx.update(ref, { confirmed, ...(confirmed.length === c.get('owners').length && { published: true, status: 'published' }) });

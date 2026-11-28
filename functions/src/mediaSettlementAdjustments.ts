@@ -1,11 +1,45 @@
 import * as admin from 'firebase-admin';
 import type Stripe from 'stripe';
-import {postSellerFunds} from './marketWallet';
+import {splitCartAmount} from './campaignCartAmounts';
+import {mediaCommission, postSellerFunds} from './marketWallet';
 
 const idOf = (value: string | {id:string} | null) => typeof value === 'string' ? value : value?.id;
 
+// An order may be partially refunded more than once. Allocate cumulative
+// movements so the last refunded cent reconciles with the original purchase.
+async function splitEuroMovement(route:FirebaseFirestore.DocumentReference,row:Stripe.BalanceTransaction,weights:number[]){
+  if(row.currency!=='eur'||!Number.isSafeInteger(row.amount)||!Number.isSafeInteger(row.fee))throw Error('Invalid euro settlement');
+  return route.firestore.runTransaction(async tx=>{
+    const allocation=route.collection('allocations').doc(row.id);
+    const [previous,order]=await tx.getAll(allocation,route);
+    if(previous.exists)return previous.get('shares') as number[];
+    const before=Number(order.get('grossChange')||0),after=before+row.amount;
+    const prior=splitCartAmount(before,weights);
+    const shares=splitCartAmount(after,weights).map((n,i)=>n-prior[i]);
+    tx.create(allocation,{shares,amount:row.amount,fee:row.fee,currency:row.currency});
+    tx.update(route,{grossChange:after,processingChange:admin.firestore.FieldValue.increment(shares[shares.length-1]),
+      stripeFeeChange:admin.firestore.FieldValue.increment(row.fee)});
+    return shares;
+  });
+}
+
 async function applyMovements(route: FirebaseFirestore.DocumentReference,
     amounts: Stripe.BalanceTransaction[], refund: boolean) {
+  const settlement=(await route.get()).data();
+  const parts=settlement?.cartLines as {id:string;weight:number}[]|undefined;
+  if(parts?.length){
+    const weights=parts.map(line=>line.weight);
+    const shares:number[][]=[];
+    if(settlement?.processingCents){
+      for(const row of amounts)shares.push(await splitEuroMovement(route,row,[...weights,settlement.processingCents]));
+    }
+    for(let i=0;i<parts.length;i++){
+      const adjusted=amounts.map((row,k)=>({...row,amount:shares[k]?.[i]??splitCartAmount(row.amount,weights)[i],
+        fee:settlement?.processingCents?0:splitCartAmount(row.fee,weights)[i]}));
+      await applyMovements(route.collection('lines').doc(parts[i].id),adjusted,refund);
+    }
+    return;
+  }
   const unique = [...new Map(amounts.map(row => [row.id, row])).values()];
   if (!unique.length) return;
   if (unique.some(row => row.currency !== 'eur' || !Number.isSafeInteger(row.amount) || !Number.isSafeInteger(row.fee))) {
@@ -30,7 +64,7 @@ async function applyMovements(route: FirebaseFirestore.DocumentReference,
         amount:row.amount, stripeFee:row.fee, kind:row.type, createdAt:now});
     }
     const retained = Math.max(0, Math.min(original.gross, original.gross + grossChange));
-    const platformFee = Math.round(retained / 10);
+    const platformFee = mediaCommission(retained, original.minimumFeeCents ?? 0);
     const net = retained - platformFee - original.saleFee - refundFee;
     const correction = net - original.net;
     tx.update(route, {grossChange, refundFee, net});
@@ -41,7 +75,7 @@ async function applyMovements(route: FirebaseFirestore.DocumentReference,
     if (correction) {
       const funds = postSellerFunds(account.data()!, correction);
       tx.update(seller, {...funds.changes, totalEarnings:admin.firestore.FieldValue.increment(correction/100)});
-      tx.create(seller.collection('transactions').doc('adj_'+fresh[0].id), {type:'wallet_adjustment',
+      tx.create(seller.collection('transactions').doc('adj_'+fresh[0].id+(route.parent.id==='lines'?'_'+route.id:'')), {type:'wallet_adjustment',
         action:correction < 0 ? 'sale_reversal' : 'sale_reinstated', credits:funds.walletDelta, creditUnit:'cent',
         sellerAdjustmentCents:correction, saleId:original.saleId, userId:seller.id, status:'completed', createdAt:now});
     }
@@ -79,6 +113,11 @@ export async function reconcileSaleEvent(event: Stripe.Event, stripe: Stripe) {
     if (!intent) return;
     const session = (await stripe.checkout.sessions.list({payment_intent:intent, limit:1})).data[0];
     const orderKey = session?.metadata?.orderKey;
+    if(session?.metadata?.type==='campaign_cart'&&orderKey){
+      const cart=await db.collection('campaignMediaOrders').doc(orderKey).get();
+      if(!cart.exists || ['refunding','refunded'].includes(cart.get('state')))return;
+      throw Error('Awaiting cart settlement');
+    }
     if (session?.metadata?.type !== 'media_purchase' || !orderKey) return;
     const order = await db.collection('mediaCheckoutOrders').doc(orderKey).get();
     if (!order.exists || !order.get('deliveryConsent') || order.get('duplicate')) return;

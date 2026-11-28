@@ -45,11 +45,18 @@ const v1_1 = require("firebase-functions/v1");
 const mediaPricing_1 = require("./mediaPricing");
 const config_1 = require("./config");
 const mediaMoment_1 = require("./mediaMoment");
+const marketWallet_1 = require("./marketWallet");
 const db = () => admin.firestore();
 const orderRef = (key) => db().collection('mediaCheckoutOrders').doc(key);
 exports.orderRef = orderRef;
 const slotRef = (uid, key) => db().collection('mediaCheckoutReservations').doc((0, mediaPricing_1.mediaKey)([uid, key]));
 async function currentOrder(tx, uid, offer) {
+    const cartLock = await tx.get(db().collection('campaignBuyerReservations').doc((0, mediaPricing_1.mediaKey)([uid, offer.key])));
+    if (cartLock.exists && cartLock.get('expires') > Date.now() / 1000) {
+        const cart = await tx.get(db().collection('campaignMediaOrders').doc(cartLock.get('order')));
+        if (cart.get('state') === 'open')
+            throw new v1_1.https.HttpsError('failed-precondition', 'Für diese Datei ist ein Warenkorb-Checkout offen.');
+    }
     const slot = await tx.get(slotRef(uid, offer.key));
     if (slot.exists) {
         const order = (await tx.get((0, exports.orderRef)(slot.get('orderKey')))).data();
@@ -79,7 +86,7 @@ function reserveOrder(tx, uid, offer, amount, publishedUntil, campaignId, delive
     if (expires <= started + 1800)
         throw new v1_1.https.HttpsError('failed-precondition', 'The offer ends in less than 30 minutes. You can still pay with credits.', { reason: 'card_window' });
     const orderKey = (0, mediaPricing_1.mediaKey)([uid, offer.key, db().collection('mediaCheckoutOrders').doc().id]);
-    const order = { ...snapshot, userId: uid, orderKey, amount, managed: (0, mediaMoment_1.managedOriginal)(offer),
+    const order = { ...snapshot, minimumFeeCents: marketWallet_1.mediaMinimumFeeCents, userId: uid, orderKey, amount, managed: (0, mediaMoment_1.managedOriginal)(offer),
         started, expires, returnBase: process.env.APP_URL || 'https://' + (0, config_1.activeProjectId)() + '.web.app',
         ...(campaignId && { campaignId }), ...(campaignId && returnToLanding && { returnToLanding: true }), ...(deliveryConsent && { deliveryConsent }) };
     tx.create((0, exports.orderRef)(orderKey), { ...order, createdAt: admin.firestore.FieldValue.serverTimestamp() });

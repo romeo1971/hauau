@@ -40,29 +40,31 @@ export async function campaignReport(id,paid) {
     rows.push(channel+' · '+(m?m.reach+' erreichte Konten · '+money(m.spend)+' ausgegeben':'Plattformdaten noch nicht verfügbar'));
   return rows.join('\n');
 }
-export function login(callback,{adminEntry=false}={}){
+export function login(callback,{adminEntry=false,registration=false,labels=null,allowSignOut=true}={}){
   const f=el('signin'), submit=f.querySelector('[type=submit]');
   let registering=false, submitting=false;
+  const t=(key,fallback)=>labels?.['campaignShop.'+key]||fallback;
+  let toggle;
   const verificationRequests=new Map();
   function sendVerification(user){
     if(!verificationRequests.has(user.uid)){
       const request=sendEmailVerification(user).then(()=>{
-        if(auth.currentUser?.uid===user.uid)status('Bestätigungsmail gesendet.');
+        if(auth.currentUser?.uid===user.uid)status(t('verificationSent','Bestätigungsmail gesendet.'));
       }).finally(()=>verificationRequests.delete(user.uid));
       verificationRequests.set(user.uid,request);
     }
     return verificationRequests.get(user.uid);
   }
   const google=new GoogleAuthProvider();
-  if(adminEntry){
+  if(adminEntry||registration){
     google.setCustomParameters({prompt:'select_account'});
-    const toggle=button('Konto registrieren',()=>{
+    toggle=button('Konto registrieren',()=>{
       registering=!registering;
       f.querySelector('h2').textContent=registering?'Hauau-Konto registrieren':'Anmelden';
       submit.textContent=registering?'Registrieren':'Anmelden';
       toggle.textContent=registering?'Zur Anmeldung':'Konto registrieren';
       f.password.autocomplete=registering?'new-password':'current-password';
-      f.password.value='';f.email.focus();
+      f.refreshLanguage?.();f.password.value='';f.email.focus();
     });
     f.append(toggle);
   }
@@ -77,11 +79,18 @@ export function login(callback,{adminEntry=false}={}){
       }else await signInWithEmailAndPassword(auth,email,password);
       f.reset();
     }catch(err){
-      status(err.code==='auth/email-already-in-use'?'Für diese E-Mail gibt es bereits ein Konto. Wähle „Zur Anmeldung“ oder melde dich mit Google an.':err.message);
+      status(err.code==='auth/email-already-in-use'?(labels?.['auth.errorEmailInUse']||'Für diese E-Mail gibt es bereits ein Konto. Wähle „Zur Anmeldung“ oder melde dich mit Google an.'):err.message);
     }finally{submitting=false;f.inert=false;}
   };
-  f.append(button('Mit Google anmelden',()=>signInWithPopup(auth,google)));
-  el('account').append(button('Abmelden',()=>signOut(auth)));
+  const googleButton=button('Mit Google anmelden',()=>signInWithPopup(auth,google)),signout=allowSignOut?button('Abmelden',()=>signOut(auth)):null;
+  f.append(googleButton);if(signout)el('account').append(signout);
+  if(labels)f.refreshLanguage=()=>{
+    f.querySelector('h2').textContent=registering?t('createAccount','Hauau-Konto registrieren'):t('signIn','Anmelden');
+    submit.textContent=registering?t('register','Registrieren'):t('signIn','Anmelden');
+    if(toggle)toggle.textContent=registering?t('backToSignIn','Zur Anmeldung'):t('registerAccount','Konto registrieren');
+    f.email.parentNode.firstChild.nodeValue=t('email','E-Mail');f.password.parentNode.firstChild.nodeValue=t('password','Passwort');
+    googleButton.textContent=t('googleSignIn','Mit Google anmelden');if(signout)signout.textContent=t('signOut','Abmelden');
+  };
 
   async function show(user){
     if(user!==auth.currentUser)return;
@@ -107,4 +116,4 @@ export function login(callback,{adminEntry=false}={}){
   }
   return onAuthStateChanged(auth,show);
 }
-export async function copyLink(path){const url=new URL(path,location.origin);await navigator.clipboard.writeText(url.href);status('Link kopiert.');}
+export async function copyLink(path,message='Link kopiert.'){const url=new URL(path,location.origin);await navigator.clipboard.writeText(url.href);status(message);}

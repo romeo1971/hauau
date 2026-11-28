@@ -47,6 +47,28 @@ test('card settlement, partial refunds, chargebacks and reinstatements book each
   await expectWallet(1450,450);
 });
 
+test('the commission floor follows each sale through partial and full refunds, including older terms', async () => {
+  const seller=db.collection('users').doc();
+  await seller.set({walletVersion:2,credits:0,redeemableCredits:0});
+  for (const minimum of [7,0]) {
+    const id=seller.id+'_'+minimum, charge='ch_'+id, sale=seller.collection('sales').doc(id);
+    await db.runTransaction(async tx => {
+      bookMediaSale(tx,await tx.get(seller),{id,buyerId:'buyer',avatarId:'avatar',mediaId:'file',
+        mediaName:'Media',gross:100,stripeFee:0,minimumFeeCents:minimum,method:'stripe',chargeId:charge});
+    });
+    const route=db.collection('mediaChargeSettlements').doc(charge);
+    if (!minimum) await route.update({minimumFeeCents:admin.firestore.FieldValue.delete()});
+    const refund={id:'re_'+id,object:'refund',charge,status:'succeeded'};
+    const stripe={refunds:{retrieve:async()=>refund}};
+    const apply=()=>reconcileSaleEvent({type:'refund.updated',data:{object:refund}},stripe);
+    for(const [movement,amount,expectedFee] of [['partial',-71,minimum||3],['full',-29,0],['failed',29,minimum||3]]){
+      refund.balance_transaction={id:id+movement,amount,fee:0,currency:'eur',type:'refund'};
+      await apply();await apply();
+      assert.equal((await sale.get()).get('adjustedPlatformFeeCents'),expectedFee);
+    }
+  }
+});
+
 test('withdrawal releases a rejected transfer and reconciles a lost response without a second transfer', async t => {
   const user=db.collection('users').doc(), uid=user.id,destination='acct_'+uid;
   await user.set({walletVersion:2,credits:1200,redeemableCredits:200,payoutsEnabled:true,stripeConnectAccountId:destination});

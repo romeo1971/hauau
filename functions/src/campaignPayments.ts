@@ -6,10 +6,11 @@ import {getMediaStripe} from './mediaCheckout';
 import {mediaKey,validMediaId} from './mediaPricing';
 import {activeProjectId} from './config';
 import {recoverShopCheckout} from './shopCheckoutRecovery';
+import {matchesAdPage} from './creatorAdvertising';
 import {campaignRef,problem,stamp,currentItems} from './campaignOffers';
 import {clean} from './campaignCatalog';
 import {prices} from './campaignPrices';
-import {isRound,mySeat,seatsOf,candidatesOf,writeSeats} from './campaignSeats';
+import {isRound,mySeat,seatsOf,candidatesOf,ownerQuote,writeSeats} from './campaignSeats';
 
 export const sponsors=()=>admin.firestore().collection('chatSponsorships');
 const orders=()=>admin.firestore().collection('promotionPayments');
@@ -36,6 +37,8 @@ export async function promotionCheckout(uid:string,id:string,sponsor:boolean) {
     const offer=await tx.get(c), old=await tx.get(ref);
     if(!offer.exists) throw problem('Offer unavailable.');
     if(old.exists && old.get('uid')!==uid) throw problem('Booking already reserved.');
+    if(offer.get('creatorLandingId')&&!matchesAdPage(offer,await tx.get(campaignRef(offer.get('creatorLandingId')))))
+      throw problem('Die beworbene Landingpage hat sich geändert.');
     if(sponsor){
       if(offer.get('status')!=='offered') throw problem('Sponsorship unavailable.');
     }else{
@@ -52,9 +55,11 @@ export async function promotionCheckout(uid:string,id:string,sponsor:boolean) {
         await currentItems(tx,offer);
       }
     }
+    const quote=sponsor?{ownerBudget:0,ownerFee:offer.get('amount')}:ownerQuote(offer,uid);
     if(!old.exists) tx.create(ref,{uid,offerId:id,sponsor,started:Math.floor(Date.now()/1000),attempt:0,
       ...(!sponsor&&isRound(offer)&&{seatUntil:mySeat(offer,uid)!.until}),
-      budget:sponsor?0:offer.get('ownerBudget'),fee:sponsor?offer.get('amount'):offer.get('ownerFee'),
+      ...(offer.get('creatorLandingId')&&{creatorLandingId:offer.get('creatorLandingId')}),
+      budget:quote.ownerBudget,fee:quote.ownerFee,
       state:'open',returnBase:baseUrl()});
     return ref;
   });
@@ -64,7 +69,8 @@ export async function promotionCheckout(uid:string,id:string,sponsor:boolean) {
   const line=(cents:number,name:string)=>({quantity:1,price_data:{currency:'eur',unit_amount:cents,tax_behavior:'exclusive' as const,product_data:{name}}});
   const items=sponsor?[line(o.get('fee'),'Hauau · 100 Sponsoreneinblendungen')]:
     [line(o.get('budget'),'Hauau · Werbebudget'),...(o.get('fee')?[line(o.get('fee'),'Hauau · Kampagnengebühr')]:[])];
-  const returnUrl=o.get('returnBase')+'/promotion.html?'+(sponsor?'sponsor':'offer')+'='+encodeURIComponent(id);
+  const returnUrl=o.get('returnBase')+(o.get('creatorLandingId')?'/creator-landing.html?page='+encodeURIComponent(o.get('creatorLandingId')):
+    '/promotion.html?'+(sponsor?'sponsor':'offer')+'='+encodeURIComponent(id));
   const session=await recoverShopCheckout(stripe,o,{mode:'payment',client_reference_id:uid,payment_method_types:['card'],
     ...(o.get('seatUntil')&&{expires_at:Math.min(o.get('started')+86400,Math.max(o.get('started')+1920,Math.floor(o.get('seatUntil')/1000)))}),
     line_items:items,automatic_tax:{enabled:true},billing_address_collection:'required',tax_id_collection:{enabled:true},
@@ -142,10 +148,13 @@ export async function settlePromotion(session:Stripe.Checkout.Session) {
     const seat=round?mySeat(c,uid):undefined;
     const available=round?c.get('status')==='recruiting'&&seat?.state==='reserved'&&paidAt<seat.until:
       c.exists&&c.get('status')==='invited'&&Date.now()<c.get('deadline');
-    const accept=c.exists && (sponsor ? c.get('status')==='offered' :
+    const landing=c.get('creatorLandingId')?await tx.get(campaignRef(c.get('creatorLandingId'))):null;
+    const sameLanding=!landing||matchesAdPage(c,landing);
+    const accept=c.exists && sameLanding && (sponsor ? c.get('status')==='offered' :
       available&&c.get('owners').includes(uid) && (await tx.get(offer.collection('consents').doc(uid))).get('signature')===c.get('signature'));
     tx.update(order,{state:accept?'paid':'refundPending',sessionId:session.id,intent,paidAt:stamp(),gross:session.amount_total,livePayment:session.livemode===true});
     if(!accept) return true;
+    if(landing)tx.update(landing.ref,{creatorAdUntil:c.get('end')});
     if(sponsor) tx.update(offer,{status:'active',buyer:uid});
     else if(round){
       const seats=seatsOf(c),paid=seats.find(s=>s.uid===uid)!;

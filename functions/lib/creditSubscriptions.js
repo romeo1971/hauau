@@ -190,7 +190,10 @@ async function settleCreditSubscriptionInvoice(stripe, invoice) {
     if (!uid || uid.includes('/') || !/^[A-Za-z0-9]{20}$/.test(md.orderId) || !isPlan(plan))
         throw invalid();
     const order = await refFor(uid).collection('orders').doc(md.orderId).get();
-    if (!order.exists || order.get('uid') !== uid || order.get('plan') !== plan || invoice.customer !== order.get('customer'))
+    // Orders exist before Stripe creates a subscription. A shared sandbox also delivers the other project's invoices.
+    if (!order.exists)
+        return;
+    if (order.get('uid') !== uid || order.get('plan') !== plan || invoice.customer !== order.get('customer'))
         throw invalid();
     const subscriptionId = idOf(detail.subscription);
     if (!subscriptionId)

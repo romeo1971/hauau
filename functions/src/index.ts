@@ -51,6 +51,8 @@ export * from './stripeConnect';
 export {sellerWithdrawal} from './sellerWithdrawal';
 export * from './paymentMethods';
 export * from './mediaPurchase';
+export {campaignMediaCheckout} from './campaignCart';
+export {campaignMediaDownload} from './campaignDownloads';
 export { onCreditMediaStageExpired } from './mediaCreditStaging';
 export { getMediaTimelineOffers } from './mediaTimeline';
 export { getMediaOfferPreview } from './mediaOfferPreview';

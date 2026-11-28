@@ -18,7 +18,7 @@ export function showPurchase(item,campaignId){
     summary.className='purchase-summary';dialog.append(summary);
     if(privateSale)dialog.append(node('p','Der Anbieter hat sich als Privatverkäufer erklärt. Die besonderen EU-Verbraucherrechte für Käufe bei Unternehmen gelten für diesen Kauf nicht.'));
     const links=node('p');links.className='purchase-links';
-    for(const [text,url] of [['AGB','/terms.html'],['Widerruf','/vertrag.html?aktion=widerrufen']]){
+    for(const [text,url] of [['AGB','/#/legal-terms'],['Widerruf','/vertrag.html?aktion=widerrufen']]){
       const a=actionLink(text,url);a.target='_blank';a.rel='noopener';links.append(a);
     }
     const label=node('label');label.append(check,document.createTextNode(privateSale?'Ich möchte den digitalen Inhalt sofort erhalten.':

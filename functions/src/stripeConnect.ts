@@ -3,18 +3,12 @@ import * as admin from 'firebase-admin';
 import { payConfirmedCredits } from './creditPayout';
 import {startSellerOnboarding} from './sellerOnboarding';
 import { ownedStripeAccount } from './stripeAccountOwner';
+import {signingSecret, stripeKey, stripeModeMatches} from './stripeEnvironment';
 
 // Stripe nur initialisieren wenn Secret Key vorhanden
 const getStripe = () => {
-  const secretKey = (process.env.STRIPE_SECRET_KEY || functions.config().stripe?.secret_key || '').trim();
-  if (!secretKey) {
-    throw new functions.https.HttpsError(
-      'failed-precondition',
-      'Stripe Secret Key nicht konfiguriert',
-    );
-  }
   const Stripe = require('stripe');
-  return new Stripe(secretKey);
+  return new Stripe(stripeKey());
 };
 
 /**
@@ -34,15 +28,13 @@ export const createConnectedAccount = functions
   });
 
 export const stripeConnectWebhook = functions
+  .runWith({secrets:['HAUAU_STRIPE_CONNECT_SIGNING_SECRET']})
   .region('us-central1')
   .https.onRequest(async (req: functions.https.Request, res: functions.Response<any>) => {
     const sig = req.headers['stripe-signature'] as string;
     // Eigener Secret für CONNECT‑Webhook, damit Checkout und Connect getrennte Secrets nutzen können
-    const webhookSecret = (
-      process.env.STRIPE_CONNECT_WEBHOOK_SECRET
-      || functions.config().stripe?.connect_webhook_secret
-      || ''
-    ).trim();
+    const webhookSecret = signingSecret(process.env.HAUAU_STRIPE_CONNECT_SIGNING_SECRET,
+      () => process.env.STRIPE_CONNECT_WEBHOOK_SECRET || functions.config().stripe?.connect_webhook_secret);
     if (!webhookSecret) {
       res.status(500).send('Webhook Secret nicht konfiguriert');
       return;
@@ -54,11 +46,12 @@ export const stripeConnectWebhook = functions
       // @ts-ignore rawBody bei v1 vorhanden, in Emulator aufsetzen
       event = stripe.webhooks.constructEvent((req as any).rawBody || (req as any).raw || req.body, sig, webhookSecret);
     } catch (err: any) {
-      res.status(400).send(`Webhook Error: ${err.message}`);
+      res.status(400).send('Invalid webhook signature');
       return;
     }
 
     try {
+      if (!stripeModeMatches(event.livemode)) { res.json({received:true}); return; }
       const t = String(event.type || '');
       if (
         t === 'account.updated' ||

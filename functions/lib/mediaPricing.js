@@ -43,6 +43,7 @@ exports.offerPreviewPath = offerPreviewPath;
 exports.runMediaTransaction = runMediaTransaction;
 exports.mediaCandidates = mediaCandidates;
 exports.readMediaOffer = readMediaOffer;
+exports.campaignPrice = campaignPrice;
 exports.historicalMatch = historicalMatch;
 exports.scopedReceipt = scopedReceipt;
 exports.legacyOwnership = legacyOwnership;
@@ -69,8 +70,12 @@ function mediaCurrency(value) {
         default: throw new v1_1.https.HttpsError('failed-precondition', 'Unsupported media currency');
     }
 }
+function configuredCredits(media) {
+    const value = media.creditPriceEurCents;
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
 function mediaPrice(media, standard) {
-    var _a, _b;
+    var _a, _b, _c;
     const global = (standard === null || standard === void 0 ? void 0 : standard.enabled) === true && (media.useGlobalPrice === true || media.price == null);
     const price = media.isFree === true ? 0 : (_a = (global ? standard === null || standard === void 0 ? void 0 : standard.price : media.price)) !== null && _a !== void 0 ? _a : 0;
     if (typeof price !== 'number' || !Number.isFinite(price) || price < 0 || !Number.isSafeInteger(Math.round(price * 100))) {
@@ -82,9 +87,7 @@ function mediaPrice(media, standard) {
     const currency = mediaCurrency(media.isFree === true ? (_b = media.currency) !== null && _b !== void 0 ? _b : standard === null || standard === void 0 ? void 0 : standard.currency :
         global || media.price == null ? standard === null || standard === void 0 ? void 0 : standard.currency : media.currency);
     // Hauau credits are denominated in EUR cents. A foreign cash price is independent.
-    const alternate = media.creditPriceEurCents;
-    const credits = cents === 0 || currency === 'eur' ? cents :
-        Number.isSafeInteger(alternate) && alternate > 0 ? alternate : null;
+    const credits = cents === 0 ? 0 : (_c = configuredCredits(media)) !== null && _c !== void 0 ? _c : (currency === 'eur' ? cents : null);
     return { price: cents / 100, cents, currency, credits };
 }
 function validMediaId(input) {
@@ -146,6 +149,7 @@ async function readMediaOffer(tx, input) {
     }
     return {
         ...mediaPrice(media, (_b = (_a = avatar.data()) === null || _a === void 0 ? void 0 : _a.globalPricing) === null || _b === void 0 ? void 0 : _b[mediaType]),
+        configuredCredits: configuredCredits(media),
         avatar,
         avatarId, mediaId: media.id || snap.id, documentId: snap.id, mediaType, sellerId, mediaUrl: media.url,
         mediaName: String(media.originalFileName || 'Media'),
@@ -154,6 +158,14 @@ async function readMediaOffer(tx, input) {
         historicalUrls: [media.trimOriginalUrl, media.trimSourceUrl, media.cropOriginalUrl, media.cropSourceUrl].filter((url) => typeof url === 'string' && !!url),
         key: mediaKey([avatarId, mediaType, snap.id]), sourceCreated: snap.createTime.toMillis(), sourceCreatedAt: snap.createTime,
     };
+}
+// The campaign storefront has a minimum sale price. Other gallery and attachment
+// flows may still offer the same file for free.
+function campaignPrice(offer) {
+    var _a;
+    if (offer.cents > 0 && (offer.currency !== 'eur' || offer.cents >= 29))
+        return offer;
+    return { ...offer, price: 0.29, cents: 29, currency: 'eur', credits: (_a = offer.configuredCredits) !== null && _a !== void 0 ? _a : 29 };
 }
 // An older purchase can predate a new document which reuses its logical ID.
 function historicalMatch(row, documentId, created, urls, createdAt) {
@@ -218,13 +230,13 @@ function checkedCreditPrice(offer, expected) {
     if (offer.credits === null) {
         throw new v1_1.https.HttpsError('failed-precondition', 'MEDIA_CREDIT_PRICE_UNAVAILABLE');
     }
-    if ((expected != null || (offer.cents > 0 && offer.currency !== 'eur')) && expected !== offer.credits) {
+    if ((expected != null || (offer.cents > 0 && (offer.currency !== 'eur' || offer.credits !== offer.cents))) && expected !== offer.credits) {
         throw new v1_1.https.HttpsError('failed-precondition', 'MEDIA_PRICE_CHANGED');
     }
     return offer.credits;
 }
-function stripeUnitAmount(offer) {
-    if (offer.cents < 200 || (offer.currency === 'jpy' && offer.cents % 100 !== 0)) {
+function stripeUnitAmount(offer, minimum = 200) {
+    if (offer.cents < minimum || (offer.currency === 'jpy' && offer.cents % 100 !== 0)) {
         throw new v1_1.https.HttpsError('failed-precondition', 'Card payment unavailable for this amount');
     }
     return offer.currency === 'jpy' ? offer.cents / 100 : offer.cents;

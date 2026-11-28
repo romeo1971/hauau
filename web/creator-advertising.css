@@ -1,0 +1,9 @@
+.creator-ads {margin-block:1rem;max-width:48rem;}
+.creator-ads summary {width:fit-content;cursor:pointer;font-weight:650;}
+.creator-ad-budgets,.creator-ad-dates {display:flex;flex-wrap:wrap;gap:.6rem 1rem;margin:.65rem 0;}
+.creator-ad-form label:not(.creator-ad-consent) {display:grid;gap:.25rem;}
+.creator-ad-budgets input {width:8rem;max-width:100%;}
+.creator-ad-dates input {width:10.5rem;max-width:100%;}
+.creator-ad-consent {display:flex;align-items:flex-start;gap:.55rem;margin:.85rem 0;}
+.creator-ad-consent input {width:auto;flex:none;margin-top:.25rem;}
+.creator-ads [role=status]:empty {display:none;}

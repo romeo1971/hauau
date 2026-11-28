@@ -38,6 +38,8 @@ Diese Datei gilt ausschließlich für das Repository `hauau`.
 
 ## UI, Gestaltung und Internationalisierung
 
+- Formularfelder nach Inhalt und Aufgabe dimensionieren. Kurze Auswahlen, Datums- und Uhrzeitfelder, Beträge, Prozente und Farbwähler kompakt halten. Zusammengehörige Felder nebeneinander anordnen und bei Platzmangel umbrechen. Lange Texte erhalten ausreichend Schreibfläche. Bei schmaler Ansicht den vollständigen Wert, die Beschriftung und die Bedienbarkeit prüfen.
+
 - Technische Änderungen an Kosten, Sicherheit, Performance, Daten oder Infrastruktur dürfen das sichtbare Layout, Texte, Farben, Navigation, Abstände, Breakpoints oder UI-Zustände nicht beiläufig verändern.
 - Bei ausdrücklich beauftragten UI-Änderungen alle direkt betroffenen Zustände und Darstellungen prüfen: Eingabe, gespeicherter Wert, Anzeige in Karte/Detail/Liste, Navigation sowie relevante Bildschirmgrößen. Wenn ein visueller Browser-/Screenshot-Check nicht ausgeführt wurde, das Ergebnis nicht als visuell verifiziert bezeichnen.
 - Neue oder geänderte sichtbare Texte über Hauaus vorhandenen Lokalisierungsweg pflegen: `LocalizationService` und `assets/lang`. Die in Hauau unterstützten Sprachen und vorhandene Übersetzungsabläufe erhalten; keine Struppilog-Sprachbegrenzung oder Markerregel übernehmen.

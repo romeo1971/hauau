@@ -70,6 +70,12 @@ class _Users extends CollectionReferencePlatform {
 class _Profile extends DocumentReferencePlatform {
   _Profile(super.firestore, super.path);
   @override
+  Stream<DocumentSnapshotPlatform> snapshots({
+    bool includeMetadataChanges = false,
+    required ListenSource listenSource,
+  }) => Stream.fromFuture(get());
+
+  @override
   Future<DocumentSnapshotPlatform> get([
     GetOptions options = const GetOptions(),
   ]) async => DocumentSnapshotPlatform(

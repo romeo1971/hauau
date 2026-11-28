@@ -1,4 +1,5 @@
 import * as admin from 'firebase-admin';
+import {File,FileMetadata} from '@google-cloud/storage';
 import {sourcePath} from './mediaMoment';
 import {mediaPrice, offerPreviewPath, offerPreviewVersion, validMediaId} from './mediaPricing';
 
@@ -15,13 +16,17 @@ export async function storedVideoPreview(avatar: FirebaseFirestore.DocumentSnaps
     if (!original.generation || !preview.generation || preview.contentType !== 'video/mp4') return null;
     const version = offerPreviewVersion(path, original.generation, video.createTime.toMillis(), 'video');
     if (preview.metadata?.previewVersion !== version) return null;
-    const start = Number(preview.metadata?.startBytes), duration = Number(preview.metadata?.duration);
-    const codecs = preview.metadata?.codecs;
-    if (!Number.isSafeInteger(start) || start <= 0 || start > Number(preview.size) || !codecs || !(duration > 0)) return null;
-    const [bytes] = await bucket.file(clip.name, {generation:preview.generation}).download({start:0,end:start-1,validation:false});
-    return {documentId:video.id, version, duration, mime:'video/mp4; codecs="' + codecs + '"', head:bytes.toString('base64')};
+    const head=await videoStart(bucket.file(clip.name,{generation:preview.generation}),preview,version);
+    return head && {documentId:video.id,...head};
   } catch (error) {
     if (Number((error as {code?:number}).code) !== 404) console.warn('Prepared video unavailable', (error as {code?:unknown}).code);
     return null;
   }
+}
+
+export async function videoStart(file:File,preview:FileMetadata,version:string){
+  const start=Number(preview.metadata?.startBytes),duration=Number(preview.metadata?.duration),codecs=preview.metadata?.codecs;
+  if(!Number.isSafeInteger(start)||start<=0||start>Number(preview.size)||!codecs||!(duration>0))return null;
+  const [bytes]=await file.download({start:0,end:start-1,validation:false});
+  return {version,duration,mime:'video/mp4; codecs="'+codecs+'"',head:bytes.toString('base64')};
 }

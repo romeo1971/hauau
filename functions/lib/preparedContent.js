@@ -37,6 +37,7 @@ exports.avatarPreparedContent = exports.preparedVoice = exports.scopeKey = void 
 exports.parseScope = parseScope;
 exports.recordingRef = recordingRef;
 exports.readableScope = readableScope;
+exports.productQuestions = productQuestions;
 const avatarPublication_1 = require("./avatarPublication");
 const admin = __importStar(require("firebase-admin"));
 const campaignPrices_1 = require("./campaignPrices");
@@ -73,6 +74,25 @@ async function readableScope(tx, avatar, uid, s, offset = 0) {
     if (receipt.exists || await (0, mediaPricing_1.legacyOwnership)(tx, await tx.get(purchases.doc(offer.mediaId)), offer))
         return source;
     return (await (0, mediaTimeline_1.publishedItems)(tx, uid, avatar, { utcOffsetMinutes: offset }, s)).length ? source : null;
+}
+// Prefer the product's own questions, then fill the interview from the same avatar.
+async function productQuestions(tx, offer, approvedAt) {
+    const key = (0, exports.scopeKey)(offer), version = offer.sourceCreatedAt.seconds + '.' + offer.sourceCreatedAt.nanoseconds;
+    const beforeApproval = (row) => !approvedAt || !!row.updateTime &&
+        (row.updateTime.seconds < approvedAt.seconds || row.updateTime.seconds === approvedAt.seconds && row.updateTime.nanoseconds <= approvedAt.nanoseconds);
+    const rows = await tx.get(offer.avatar.ref.collection('preparedAnswers').where('scopeKey', 'in', [key, 'avatar']));
+    const valid = rows.docs.filter(row => row.get('ownerId') === offer.sellerId && beforeApproval(row) &&
+        row.get('sourceVersion') === (row.get('scopeKey') === 'avatar' ? 'avatar' : version) &&
+        typeof row.get('question') === 'string' && row.get('question').trim() && typeof row.get('answer') === 'string' && row.get('answer').trim());
+    valid.sort((a, b) => Number(a.get('scopeKey') === 'avatar') - Number(b.get('scopeKey') === 'avatar') || a.createTime.toMillis() - b.createTime.toMillis() || a.id.localeCompare(b.id));
+    const voice = (0, exports.preparedVoice)(offer.avatar);
+    return Promise.all(valid.slice(0, 5).map(async (row) => {
+        const clip = voice ? await tx.get(recordingRef(offer.avatar, row.id, row.get('answer'), voice)) : undefined;
+        const path = clip === null || clip === void 0 ? void 0 : clip.get('path');
+        const audio = !!(clip === null || clip === void 0 ? void 0 : clip.exists) && beforeApproval(clip) && typeof path === 'string' && path.startsWith('avatars/' + offer.avatarId + '/voice_previews/');
+        return { id: row.id, avatarScope: row.get('scopeKey') === 'avatar', question: row.get('question'),
+            answer: row.get('answer'), revision: row.get('revision'), audio };
+    }));
 }
 async function responseAttachment(tx, avatar, source) {
     const offer = await (0, mediaPricing_1.readMediaOffer)(tx, { avatarId: avatar.id, ...source });

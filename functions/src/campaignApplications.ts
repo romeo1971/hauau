@@ -68,11 +68,12 @@ export async function participation<T extends {ownerId:string;avatarId:string;do
     const page=await admin.firestore().collection('ownerCampaigns').where('confirmed','array-contains-any',group).select('page.title','start','end','items','confirmed','published','status').get();
     for(const c of page.docs){
       if(c.get('published')!==true||!['published','funded','submitted','finished'].includes(c.get('status')))continue;
-      const lineup=c.get('items') as Candidate[];
+      const lineup=c.get('items') as Candidate[],seen=new Set<string>();
       for(const i of lineup){
         if(!group.includes(i.ownerId)||!c.get('confirmed').includes(i.ownerId))continue;
         const k=mediaKey([i.ownerId,i.avatarId,i.mediaType,i.documentId,i.version]);
-        const history=byMedium.get(k)??[];
+        if(seen.has(k))continue;
+        seen.add(k);const history=byMedium.get(k)??[];
         history.push({title:c.get('page').title,start:c.get('start'),end:c.get('end')});byMedium.set(k,history);
       }
     }

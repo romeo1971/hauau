@@ -9,7 +9,7 @@ if(query.has('template')&&!query.has('campaign')&&!query.has('offer')&&!query.ha
     document.getElementById('content').append(renderEdition(preset.page,[],{preview:true}));
   }else document.getElementById('heading').textContent='Vorlage nicht gefunden';
 }else{
-  import('./promotion-page.js').catch(()=>{
+  import('./promotion-page.js?shop=scene-8').catch(()=>{
     document.getElementById('status').textContent='Hauau konnte nicht geladen werden. Bitte erneut öffnen.';
   });
 }

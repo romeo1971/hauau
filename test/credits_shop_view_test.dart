@@ -47,17 +47,28 @@ class _Shop extends FirebaseFunctionsPlatform {
     String name,
     HttpsCallableOptions options,
   ) {
-    expect(name, 'manageCreditSubscription');
-    return _Call(this, options);
+    return _Call(this, name, options);
   }
 }
 
 class _Call extends HttpsCallablePlatform {
   final _Shop backend;
-  _Call(this.backend, HttpsCallableOptions options)
-    : super(backend, null, 'manageCreditSubscription', options, null);
+  final String operation;
+  _Call(this.backend, this.operation, HttpsCallableOptions options)
+    : super(backend, null, operation, options, null);
   @override
   Future<dynamic> call([dynamic params]) {
+    if (operation == 'promotionAction') {
+      expect(params['action'], 'prices');
+      return Future.value({
+        'values': {
+          'packages': [
+            {'credits': 100, 'cents': 125, 'discount': 0},
+          ],
+        },
+      });
+    }
+    expect(operation, 'manageCreditSubscription');
     expect(params['action'], 'status');
     return backend.result.future;
   }
@@ -68,7 +79,7 @@ void main() {
   setupFirebaseCoreMocks();
   setUpAll(() => Firebase.initializeApp());
   testWidgets(
-    'shop displays the actual euro renewal rates and never restores a signed-out subscription',
+    'shop displays the current credit package and never restores a signed-out subscription',
     (tester) async {
       final auth = _Auth(), backend = _Shop();
       FirebaseAuthPlatform.instance = auth;
@@ -87,12 +98,10 @@ void main() {
       );
       auth.changes.add(auth.currentUser);
       await tester.pump();
-      expect(find.text('Jahresabo'), findsOneWidget);
-      expect(find.text('108 €'), findsOneWidget);
-      expect(find.text('1200 Credits'), findsOneWidget);
-      expect(find.text('Monatsabo'), findsOneWidget);
-      expect(find.text('10 €'), findsOneWidget);
-      expect(find.text('100 Credits'), findsWidgets);
+      expect(find.text('100'), findsOneWidget);
+      expect(find.text('Gesamt: 1.25 €'), findsOneWidget);
+      expect(find.text('Jahresabo'), findsNothing);
+      expect(find.text('Monatsabo'), findsNothing);
       auth.currentUser = null;
       auth.changes.add(null);
       await tester.pump();

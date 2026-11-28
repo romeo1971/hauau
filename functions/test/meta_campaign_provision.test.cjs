@@ -4,9 +4,9 @@ const {provisionMetaCampaign}=require('../lib/metaCampaignProvision');
 const {RejectedAdWrite}=require('../lib/adProvisionTypes');
 
 const connection={accountId:'1',token:'mock-access',pageId:'2',instagramId:'3',countries:['DE'],beneficiary:'Test Media',payor:'Test Media'};
-function fixture(t){
+function fixture(t,placement){
   const owner='act_1',rows=new Map(),calls=[];
-  const plan={key:'demo/offer/selection',title:'Konzert',message:'Zum Medienangebot',
+  const plan={key:'demo/offer/selection',placement,title:'Konzert',message:'Zum Medienangebot',
     landingUrl:'https://example.invalid/promotion.html?campaign=abc',start:Date.now()+3600000,end:Date.now()+7*86400000,
     budgetCents:25000,assets:['A','B'].map(k=>({key:k,owner:'Band '+k,title:'Song '+k,video:Buffer.from(k),cover:Buffer.from(k)}))};
   let sequence=10,lost='',notReady=false,reject='';
@@ -32,7 +32,7 @@ function fixture(t){
         assert.equal(rows.get(body.campaign_id).status,'PAUSED');
         assert.equal(body.status,'ACTIVE');row.configured_status=body.status;row.targeting=JSON.parse(body.targeting);
         assert.deepEqual(row.targeting.geo_locations.countries,['DE']);
-        assert.deepEqual(row.targeting.publisher_platforms,['facebook','instagram']);
+        assert.deepEqual(row.targeting.publisher_platforms,placement?[placement]:['facebook','instagram']);
         assert.equal(body.lifetime_budget,undefined);break;
       case 'advideos':
         assert.ok(body.source.size>0);break;
@@ -84,3 +84,17 @@ test('Meta records explicit parameter rejection separately from an ambiguous los
   const f=fixture(t);f.reject('campaigns');await assert.rejects(f.run(),RejectedAdWrite);
   assert.equal(f.rows.size,0);
 });
+
+for(const placement of ['facebook','instagram']){
+  test('Meta verifies a separate lifetime budget and exclusive '+placement+' feed',async t=>{
+    const f=fixture(t,placement);
+    f.plan.budgetCents=placement==='facebook'?19001:30999;
+    const id=await f.run();
+    const group=[...f.rows.values()].find(r=>r.edge==='adsets');
+    assert.equal(Number(f.rows.get(id).lifetime_budget),f.plan.budgetCents);
+    assert.deepEqual(group.targeting.facebook_positions,placement==='facebook'?['feed']:undefined);
+    assert.deepEqual(group.targeting.instagram_positions,placement==='instagram'?['stream']:undefined);
+    group.targeting.publisher_platforms=['facebook','instagram'];
+    await assert.rejects(f.run(),/Anzeigengruppe/);
+  });
+}

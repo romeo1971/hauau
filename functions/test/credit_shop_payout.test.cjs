@@ -86,6 +86,49 @@ test('a verified session books once, historical random receipts survive and inco
   assert.equal((await rows.get()).size,2);
 });
 
+test('a signed Stripe callback credits only its own project, once, and rejects a wrong signature', async t => {
+  const Stripe = require('stripe');
+  const {stripeWebhook} = require('../lib/stripeCheckout');
+  const client = new Stripe('sk_test_fixture');
+  const key = 'HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET';
+  const prior = [process.env[key],process.env.STRIPE_SECRET_KEY];
+  t.after(()=>[key,'STRIPE_SECRET_KEY'].forEach((k,i)=>{
+    if(prior[i]===undefined)delete process.env[k];else process.env[k]=prior[i];
+  }));
+  process.env[key]=JSON.stringify({endpoint:'we_fixture',secret:'whsec_fixture'});
+  process.env.STRIPE_SECRET_KEY='sk_test_fixture';
+  const project=t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  const user=db.collection('users').doc();
+  await user.set({credits:0,creditUnit:'cent',creditsPurchased:0});
+  const order=db.collection('creditPackageOrders').doc(user.id).collection('orders').doc();
+  const session={object:'checkout.session',id:'cs_test_'+order.id,mode:'payment',client_reference_id:user.id,
+    metadata:{type:'credits_purchase',userId:user.id,bookingVersion:'3',credits:'100',orderId:order.id},
+    amount_total:125,payment_status:'paid',currency:'eur',payment_intent:'pi_local',customer:'cus_local',
+    success_url:'https://hauau-prod.web.app/?success=true'};
+  await order.set({uid:user.id,amount:125,credits:100,currency:'eur',slot:'package',customerId:'cus_local',requiresCustomer:true});
+  const {ownsStripeSession}=require('../lib/stripeEnvironment');
+  const oldDomain={...session,success_url:'https://old.example/pay'};
+  assert.equal(await ownsStripeSession(oldDomain,client),true);
+  assert.equal(await ownsStripeSession({...oldDomain,metadata:{...session.metadata,orderId:'absent'}},client),false);
+  async function deliver(live=false,secret='whsec_fixture'){
+    const payload=JSON.stringify({type:'checkout.session.completed',livemode:live,data:{object:session}});
+    const sig=client.webhooks.generateTestHeaderString({payload,secret});
+    const res={code:200,status(code){this.code=code;return this;},send(){},json(){}};
+    await stripeWebhook({headers:{'stripe-signature':sig},rawBody:Buffer.from(payload)},res);
+    return res.code;
+  }
+  assert.equal(await deliver(),200);
+  assert.equal((await user.get()).get('credits'),0);
+  project.mock.mockImplementation(()=> 'hauau-prod');
+  assert.equal(await deliver(true),200);
+  assert.equal(await deliver(false,'whsec_another'),400);
+  assert.equal((await user.get()).get('credits'),0);
+  assert.equal(await deliver(),200);
+  assert.equal(await deliver(),200);
+  assert.equal((await user.get()).get('credits'),100);
+  assert.equal((await user.collection('transactions').get()).size,1);
+});
+
 function stripeFixture(sellerId) {
   const issued = new Map();
   return {issued, accounts:{retrieve:async id => ({id,metadata:{userId:sellerId}})}, transfers:{

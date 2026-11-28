@@ -5,11 +5,11 @@ import { MediaOffer, mediaKey, runMediaTransaction } from './mediaPricing';
 import {activeProjectId} from './config';
 import { managedOriginal, releaseCheckoutFiles, stageCheckoutOriginal } from './mediaMoment';
 
-import {digitalConsent} from './marketWallet';
+import {digitalConsent, mediaMinimumFeeCents} from './marketWallet';
 
 export type StripeClient = () => Stripe;
 export type CheckoutOrder = Omit<MediaOffer, 'avatar'> & {
-  deliveryConsent?:ReturnType<typeof digitalConsent>; userId: string; orderKey: string; amount: number; managed: boolean; campaignId?:string; returnToLanding?:boolean;
+  minimumFeeCents?: number; deliveryConsent?:ReturnType<typeof digitalConsent>; userId: string; orderKey: string; amount: number; managed: boolean; campaignId?:string; returnToLanding?:boolean;
   started: number; expires: number; returnBase: string;
   legacySession?: boolean;
   sessionId?: string; prepared?: boolean; staged?: boolean; closing?: boolean; expired?: boolean; fulfilled?: boolean;
@@ -19,6 +19,11 @@ export const orderRef = (key: string) => db().collection('mediaCheckoutOrders').
 const slotRef = (uid: string, key: string) => db().collection('mediaCheckoutReservations').doc(mediaKey([uid, key]));
 
 export async function currentOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer) {
+  const cartLock=await tx.get(db().collection('campaignBuyerReservations').doc(mediaKey([uid,offer.key])));
+  if(cartLock.exists && cartLock.get('expires')>Date.now()/1000){
+    const cart=await tx.get(db().collection('campaignMediaOrders').doc(cartLock.get('order')));
+    if(cart.get('state')==='open')throw new https.HttpsError('failed-precondition','Für diese Datei ist ein Warenkorb-Checkout offen.');
+  }
   const slot = await tx.get(slotRef(uid, offer.key));
   if (slot.exists) {
     const order = (await tx.get(orderRef(slot.get('orderKey')))).data() as CheckoutOrder | undefined;
@@ -47,7 +52,7 @@ export function reserveOrder(tx: FirebaseFirestore.Transaction, uid: string, off
   // existing shorter-lived checkout can still be resumed until its deadline.
   if (expires <= started + 1800) throw new https.HttpsError('failed-precondition','The offer ends in less than 30 minutes. You can still pay with credits.', {reason:'card_window'});
   const orderKey = mediaKey([uid, offer.key, db().collection('mediaCheckoutOrders').doc().id]);
-  const order = {...snapshot, userId:uid, orderKey, amount, managed:managedOriginal(offer),
+  const order = {...snapshot, minimumFeeCents:mediaMinimumFeeCents, userId:uid, orderKey, amount, managed:managedOriginal(offer),
     started, expires, returnBase:process.env.APP_URL || 'https://'+activeProjectId()+'.web.app',
     ...(campaignId && {campaignId}), ...(campaignId && returnToLanding && {returnToLanding:true}), ...(deliveryConsent && {deliveryConsent})};
   tx.create(orderRef(orderKey), {...order, createdAt:admin.firestore.FieldValue.serverTimestamp()});

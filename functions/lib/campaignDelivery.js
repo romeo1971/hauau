@@ -13,10 +13,24 @@ const campaignCatalog_1 = require("./campaignCatalog");
 const campaignOffers_2 = require("./campaignOffers");
 const campaignPrices_1 = require("./campaignPrices");
 const campaignSeats_1 = require("./campaignSeats");
+const creatorAdvertising_1 = require("./creatorAdvertising");
+const adProvisionTypes_1 = require("./adProvisionTypes");
 exports.paidPromotion = (0, https_1.onCall)({ region: 'us-central1', timeoutSeconds: 120 }, async ({ auth, data }) => {
     if (!auth)
         throw new https_1.HttpsError('unauthenticated', 'Sign in.');
     const ref = (0, campaignOffers_2.campaignRef)(data.id);
+    if (data.action === 'creatorAdStatus')
+        return (0, creatorAdvertising_1.creatorAdStatus)(auth.uid, ref.id);
+    if (data.action === 'creatorAdBook') {
+        const order = await (0, creatorAdvertising_1.reserveCreatorAd)(auth.uid, data);
+        return (0, campaignPayments_1.promotionCheckout)(auth.uid, order.id, false);
+    }
+    if (data.action === 'creatorAdPay') {
+        const { booking } = await (0, creatorAdvertising_1.creatorAdStatus)(auth.uid, ref.id);
+        if (!(booking === null || booking === void 0 ? void 0 : booking.payable) || booking.id !== data.orderId)
+            throw (0, campaignOffers_1.problem)('Dieser Auftrag ist nicht mehr zur Zahlung offen.');
+        return (0, campaignPayments_1.promotionCheckout)(auth.uid, booking.id, false);
+    }
     const role = await (0, campaignCatalog_1.campaignRole)(auth.uid);
     if (data.action === 'adPreview') {
         if (role === 'none')
@@ -27,11 +41,15 @@ exports.paidPromotion = (0, https_1.onCall)({ region: 'us-central1', timeoutSeco
     if (data.action === 'metrics') {
         if (!c.exists || !c.get('paid') || (role === 'none' && !c.get('owners').includes(auth.uid)))
             throw (0, campaignOffers_1.problem)('Campaign access required.');
-        const result = await Promise.allSettled(['meta', 'tiktok'].map(k => c.get(k) ? (0, adPlatforms_1.adMetrics)(k, c.get(k), c.get('start'), c.get('end'), c.get('adConnections.' + k)) : null));
-        return { meta: result[0].status === 'fulfilled' ? result[0].value : null, tiktok: result[1].status === 'fulfilled' ? result[1].value : null };
+        const channels = (0, adProvisionTypes_1.bookingChannels)(c);
+        const result = await Promise.allSettled(channels.map(k => {
+            const provider = (0, adProvisionTypes_1.bookingProvider)(k);
+            return c.get(k) ? (0, adPlatforms_1.adMetrics)(provider, c.get(k), c.get('start'), c.get('end'), c.get('adConnections.' + provider)) : null;
+        }));
+        return Object.fromEntries(result.map((row, i) => [channels[i], row.status === 'fulfilled' ? row.value : null]));
     }
     const attaching = data.action === 'bindAds';
-    if (role === 'none' || (!attaching && (data.action !== 'create' || data.paid !== true)))
+    if (role === 'none' || (!attaching && (!['create', 'createWithPlacements', 'createWithPlatformBudgets'].includes(data.action) || data.paid !== true)))
         throw new https_1.HttpsError('permission-denied', 'Admin required.');
     if (attaching) {
         if (!c.exists || !c.get('seatLimit') || !c.get('paid') || !['recruiting', 'funded'].includes(c.get('status')))
@@ -47,7 +65,7 @@ exports.paidPromotion = (0, https_1.onCall)({ region: 'us-central1', timeoutSeco
     else {
         if (c.exists)
             return (0, campaignOffers_2.createOffer)(auth.uid, data, c.get('creativeVersions'));
-        if (data.seatLimit !== undefined && !data.meta && !data.tiktok)
+        if (data.action === 'createWithPlatformBudgets' || (data.seatLimit !== undefined && !data.meta && !data.tiktok))
             return (0, campaignOffers_2.createOffer)(auth.uid, data);
     }
     const seats = attaching ? (0, campaignSeats_1.capacity)(c.get('seatLimit')) : data.seatLimit === undefined ? 4 : (0, campaignSeats_1.capacity)(data.seatLimit);
@@ -76,8 +94,9 @@ exports.paidPromotion = (0, https_1.onCall)({ region: 'us-central1', timeoutSeco
     return (0, campaignOffers_2.createOffer)(auth.uid, data, { meta, tiktok });
 });
 async function provider(c, channel, enable) {
-    const account = c.get('adMode') === 'automatic' ? await (0, adConnections_1.getAutomaticConnection)(channel, c.get('adConnections.' + channel))
-        : await (0, adPlatforms_1.loadAdAccount)(channel);
+    const backend = (0, adProvisionTypes_1.bookingProvider)(channel);
+    const account = c.get('adMode') === 'automatic' ? await (0, adConnections_1.getAutomaticConnection)(backend, c.get('adConnections.' + backend))
+        : await (0, adPlatforms_1.loadAdAccount)(backend);
     const id = c.get(channel), remote = await (0, adPlatforms_1.readAd)(account, id);
     if (remote.state === 'unavailable')
         throw (0, campaignOffers_1.problem)('Platform campaign unavailable.');
@@ -86,7 +105,7 @@ async function provider(c, channel, enable) {
             await (0, adPlatforms_1.changeAdState)(account, id, false);
         return;
     }
-    if (remote.budget !== c.get(channel + 'Budget') || await (0, adPlatforms_1.creativeVersion)(account, id, c.id, c.get('adMode') === 'automatic') !== c.get('creativeVersions.' + channel))
+    if (remote.budget !== c.get(channel + 'Budget') || await (0, adPlatforms_1.creativeVersion)(account, id, c.get('creatorLandingId') || c.id, c.get('adMode') === 'automatic', channel === 'facebook' || channel === 'instagram' ? channel : undefined) !== c.get('creativeVersions.' + channel))
         throw (0, campaignOffers_1.problem)('Approved budget or advertisement changed.');
     if (remote.state === 'active') {
         if (c.get(channel + 'State') !== 'submitting')

@@ -143,13 +143,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
       'useGlobalPrice': global,
       if (!global) 'price': amount,
       if (!global) 'currency': draft._currency,
-      if (mediaCurrencyCode(
-                global
-                    ? (widget.standard?['currency'] as String?)
-                    : draft._currency,
-              ) !=
-              'eur' &&
-          draft._creditPrice != draft._initialCreditPrice)
+      if (draft._creditPrice != draft._initialCreditPrice)
         'creditPriceEurCents': draft._creditPrice,
     });
   }
@@ -426,10 +420,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
           icon: const Icon(Icons.check),
           tooltip: loc.t('avatars.details.saveTooltip'),
           onPressed:
-              _saving ||
-                  (!global && own == null) ||
-                  (mediaCurrencyCode(currency) != 'eur' &&
-                      !draft._validCreditPrice)
+              _saving || (!global && own == null) || !draft._validCreditPrice
               ? null
               : _saveSelection,
         ),
@@ -453,18 +444,23 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
                     if (!wrap) actions,
                   ],
                 ),
-                if (mediaCurrencyCode(currency) != 'eur')
-                  TextFormField(
-                    initialValue: draft._creditText,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    decoration: InputDecoration(
-                      labelText: loc.t('gallery.price.creditAmount'),
-                      helperText: loc.t('campaign.creditValue'),
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 210),
+                    child: TextFormField(
+                      initialValue: draft._creditText,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      decoration: InputDecoration(
+                        labelText: loc.t('gallery.price.creditAmount'),
+                        helperText: loc.t('campaign.creditValue'),
+                      ),
+                      onChanged: (value) =>
+                          setState(() => draft._creditText = value),
                     ),
-                    onChanged: (value) =>
-                        setState(() => draft._creditText = value),
                   ),
+                ),
                 if (wrap)
                   Align(alignment: Alignment.centerRight, child: actions),
               ],
@@ -514,6 +510,8 @@ class _PriceHelp extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          line(Icons.sell_outlined, loc.t('gallery.price.commission')),
+          const SizedBox(height: 4),
           if (!globalEnabled)
             line(
               Icons.visibility_off,

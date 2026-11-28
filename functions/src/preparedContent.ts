@@ -34,6 +34,26 @@ export async function readableScope(tx: Tx, avatar: Doc, uid: string, s: AnswerS
   return (await publishedItems(tx, uid, avatar, {utcOffsetMinutes:offset}, s)).length ? source : null;
 }
 
+// Prefer the product's own questions, then fill the interview from the same avatar.
+export async function productQuestions(tx:Tx,offer:Awaited<ReturnType<typeof readMediaOffer>>,approvedAt?:FirebaseFirestore.Timestamp){
+  const key=scopeKey(offer),version=offer.sourceCreatedAt.seconds+'.'+offer.sourceCreatedAt.nanoseconds;
+  const beforeApproval=(row:FirebaseFirestore.QueryDocumentSnapshot|Doc)=>!approvedAt||!!row.updateTime&&
+    (row.updateTime.seconds<approvedAt.seconds||row.updateTime.seconds===approvedAt.seconds&&row.updateTime.nanoseconds<=approvedAt.nanoseconds);
+  const rows=await tx.get(offer.avatar.ref.collection('preparedAnswers').where('scopeKey','in',[key,'avatar']));
+  const valid=rows.docs.filter(row=>row.get('ownerId')===offer.sellerId&&beforeApproval(row)&&
+    row.get('sourceVersion')===(row.get('scopeKey')==='avatar'?'avatar':version)&&
+    typeof row.get('question')==='string'&&row.get('question').trim()&&typeof row.get('answer')==='string'&&row.get('answer').trim());
+  valid.sort((a,b)=>Number(a.get('scopeKey')==='avatar')-Number(b.get('scopeKey')==='avatar')||a.createTime.toMillis()-b.createTime.toMillis()||a.id.localeCompare(b.id));
+  const voice=preparedVoice(offer.avatar);
+  return Promise.all(valid.slice(0,5).map(async row=>{
+    const clip=voice?await tx.get(recordingRef(offer.avatar,row.id,row.get('answer'),voice)):undefined;
+    const path=clip?.get('path');
+    const audio=!!clip?.exists&&beforeApproval(clip)&&typeof path==='string'&&path.startsWith('avatars/'+offer.avatarId+'/voice_previews/');
+    return {id:row.id,avatarScope:row.get('scopeKey')==='avatar',question:row.get('question') as string,
+      answer:row.get('answer') as string,revision:row.get('revision'),audio};
+  }));
+}
+
 async function responseAttachment(tx:Tx, avatar:Doc, source:AnswerScope) {
   const offer = await readMediaOffer(tx,{avatarId:avatar.id,...source});
   // Reply media are playable with the product description. A paid original must

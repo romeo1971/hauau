@@ -49,23 +49,19 @@ const https_1 = require("firebase-functions/v2/https");
 const functions = __importStar(require("firebase-functions/v1"));
 const stripe_1 = __importDefault(require("stripe"));
 const admin = __importStar(require("firebase-admin"));
+const campaignCart_1 = require("./campaignCart");
 const mediaCheckout_1 = require("./mediaCheckout");
 const mediaSettlementAdjustments_1 = require("./mediaSettlementAdjustments");
 const mediaPricing_1 = require("./mediaPricing");
 const shopCheckoutRecovery_1 = require("./shopCheckoutRecovery");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const config_1 = require("./config");
+const stripeEnvironment_1 = require("./stripeEnvironment");
 const creditSubscriptions_1 = require("./creditSubscriptions");
 const storageSubscription_1 = require("./storageSubscription");
 // Stripe nur initialisieren wenn Secret Key vorhanden (env)
 const getStripe = () => {
-    var _a;
-    const secretKey = (process.env.STRIPE_SECRET_KEY || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.secret_key) || '').trim();
-    if (!secretKey) {
-        throw new https_1.HttpsError('failed-precondition', 'Stripe Secret Key nicht konfiguriert');
-    }
-    // Verwende die Stripe-Standardversion (keine API-Version erzwingen)
-    return new stripe_1.default(secretKey);
+    return new stripe_1.default((0, stripeEnvironment_1.stripeKey)());
 };
 // Prices already offered by the shop, including its 25-cent fee and USD rounding.
 const creditPackages = new Map([[50, 5], [100, 10], [250, 25], [500, 50], [1000, 100], [1200, 108]]);
@@ -285,11 +281,12 @@ exports.getCreditsCheckoutDetails = (0, https_1.onCall)({ region: 'us-central1' 
 });
 // Webhook auf v1 wegen besserer Raw Body Support
 exports.stripeWebhook = functions
+    .runWith({ secrets: ['HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET'] })
     .region('us-central1')
     .https.onRequest(async (req, res) => {
     var _a, _b, _c;
     const sig = req.headers['stripe-signature'];
-    const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.webhook_secret) || '').trim();
+    const webhookSecret = (0, stripeEnvironment_1.signingSecret)(process.env.HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET, () => { var _a; return process.env.STRIPE_WEBHOOK_SECRET || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.webhook_secret); });
     if (!webhookSecret) {
         res.status(500).send('Webhook Secret nicht konfiguriert');
         return;
@@ -305,11 +302,26 @@ exports.stripeWebhook = functions
         res.status(400).send('Invalid webhook signature');
         return;
     }
+    if (!(0, stripeEnvironment_1.stripeModeMatches)(event.livemode) || (event.data.object.object === 'checkout.session' &&
+        !(await (0, stripeEnvironment_1.ownsStripeSession)(event.data.object, stripe)))) {
+        res.json({ received: true });
+        return;
+    }
+    if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired') && ((_a = event.data.object.metadata) === null || _a === void 0 ? void 0 : _a.type) === 'campaign_cart') {
+        try {
+            await (0, campaignCart_1.settleCampaignCart)(event.data.object, stripe);
+            res.json({ received: true });
+        }
+        catch (_d) {
+            res.status(500).send('Cart settlement pending');
+        }
+        return;
+    }
     try {
         await (0, mediaSettlementAdjustments_1.reconcileSaleEvent)(event, stripe);
         await (0, storageSubscription_1.reconcileStorageEnd)(stripe, event);
     }
-    catch (_d) {
+    catch (_e) {
         res.status(500).send('Seller settlement pending');
         return;
     }
@@ -318,7 +330,7 @@ exports.stripeWebhook = functions
             await (0, creditSubscriptions_1.settleCreditSubscriptionInvoice)(stripe, event.data.object);
             await (0, storageSubscription_1.settleStorageInvoice)(stripe, event.data.object);
         }
-        catch (_e) {
+        catch (_f) {
             res.status(500).send('Subscription invoice pending');
             return;
         }
@@ -327,7 +339,7 @@ exports.stripeWebhook = functions
         try {
             await (0, mediaCheckout_1.expireMediaCheckout)(event.data.object);
         }
-        catch (_f) {
+        catch (_g) {
             res.status(500).send('Media checkout cleanup pending');
             return;
         }
@@ -340,7 +352,7 @@ exports.stripeWebhook = functions
             try {
                 await (0, storageSubscription_1.settleStorageYear)(stripe, session);
             }
-            catch (_g) {
+            catch (_h) {
                 res.status(500).send('Yearly storage payment pending');
                 return;
             }
@@ -351,7 +363,7 @@ exports.stripeWebhook = functions
             try {
                 await (0, campaignPayments_1.settlePromotion)(session);
             }
-            catch (_h) {
+            catch (_j) {
                 res.status(500).send('Promotion payment pending');
                 return;
             }
@@ -362,7 +374,7 @@ exports.stripeWebhook = functions
             try {
                 await (0, mediaCheckout_1.handleMediaPurchaseWebhook)(session);
             }
-            catch (_j) {
+            catch (_k) {
                 res.status(500).send('Media fulfillment pending');
                 return;
             }

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Meine Landingpages · Hauau</title>
+  <link rel="stylesheet" href="promotion.css"><link rel="stylesheet" href="campaign-editions.css?shop=scene-8">
+  <link rel="stylesheet" href="campaign-scene.css?v=8"><link rel="stylesheet" href="creator-landing.css"><link rel="stylesheet" href="creator-advertising.css">
+</head>
+<body>
+<header class="creator-bar"><a href="/"><img src="assets/assets/logo/logo_hauau.png" alt="Hauau"></a><div id="account" hidden></div></header>
+<main class="creator-main">
+<h1 data-creator="heading">Meine Landingpages</h1>
+<form id="signin" hidden><h2>Anmelden</h2><label>E-Mail<input name="email" type="email" autocomplete="username" required></label><label>Passwort<input name="password" type="password" autocomplete="current-password" required></label><button type="submit">Anmelden</button></form>
+<p id="status" role="status"></p><button id="reloadWorkspace" hidden data-creator="retry">Erneut laden</button>
+<p id="localNotice" class="muted" hidden></p><a id="adminFallback" href="/kampagnen-admin.html#catalog" hidden data-creator="campaignPreview">Zur Kampagnenvorschau</a>
+<div id="workspace" hidden>
+  <div class="creator-toolbar"><label><span data-creator="choosePage">Landingpage</span><select id="creatorPages"></select></label><button id="newPage" data-creator="new">Neue Landingpage</button></div>
+  <div id="editor">
+    <nav class="creator-steps"><button id="selectionTab" aria-controls="selection" data-creator="selection">Auswahl</button><button id="styleTab" aria-controls="style" data-creator="style">Stilvorschau</button></nav>
+    <div id="selection">
+      <div class="creator-toolbar"><label><span data-creator="avatar">Dein Avatar</span><select id="creatorAvatar"></select></label>
+        <label><span data-creator="slotCount">Plätze</span><select id="slotCount"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+        <label><span data-creator="title">Seitentitel</span><input id="pageTitle" maxlength="180"></label></div>
+      <div id="ownerSlots" class="owner-slots"></div>
+      <h2 data-creator="library">Eigene Medien</h2><p class="muted" data-creator="assignHint">Datei auf einen Platz ziehen oder erst den Platz und dann den Dateinamen antippen.</p>
+      <div id="ownerLibrary"></div><button id="moreMedia" hidden data-creator="more">Weitere Medien laden</button>
+      <label class="creator-consent"><input id="includeQuestions" type="checkbox"><span data-creator="questionConsent">Meine aktuellen Interviewantworten mit ihren vorhandenen Aufnahmen auf dieser Seite veröffentlichen.</span></label>
+    </div>
+    <div id="style" class="shop-style" hidden>
+      <div class="creator-toolbar"><label><span data-creator="initialLanguage">Startsprache</span><select id="pageLanguage"></select></label></div>
+      <p class="muted" data-look="inheritCopy"></p>
+      <div class="look-headlines"><label><span data-look="leadLabel"></span><input id="headerLead" maxlength="120"></label><label><span data-look="accentLabel"></span><input id="headerAccent" maxlength="120"></label></div>
+      <label><span data-look="subline"></span><textarea id="description" rows="2" maxlength="1600"></textarea></label>
+      <h2 data-look="backgroundTitle"></h2><div id="sceneOptions" class="scene-options"></div>
+      <div class="look-uploads"><label class="look-upload"><span data-look="uploadBackground"></span><input id="sceneUpload" type="file" accept="image/*"></label>
+        <label class="look-upload"><span data-look="uploadArtist"></span><input id="artistUpload" type="file" accept="image/*"></label><button id="removeArtist" type="button" hidden data-look="removeArtist"></button></div>
+      <div class="palette-edit"><div id="paletteSample" class="palette-sample"><img id="paletteArtist" alt="" hidden><div><span class="sample-lead"></span><strong></strong><span class="sample-cta" data-look="sample"></span></div></div><div id="paletteFields"></div></div>
+      <div class="palette-actions"><span id="paletteState" role="status"></span><button id="applyPalette" type="button" data-look="apply"></button></div>
+    </div>
+    <div class="creator-actions"><button id="ownerPreview" data-creator="preview">Landingpage ansehen</button><button id="saveDraft" data-creator="save">Entwurf speichern</button><button class="creator-primary" id="publishPage" data-creator="publish">Veröffentlichen</button></div>
+    <p id="saveState" role="status"></p>
+  </div>
+  <div id="publicActions" hidden><a id="publicPage" target="_blank" rel="noopener" data-creator="openPage">Öffentliche Landingpage öffnen</a><button id="sharePage" data-creator="copy">Link kopieren</button></div>
+  <div id="ownerAds"></div>
+</div></main>
+<dialog id="ownerPreviewDialog"><div class="dialog-bar"><strong data-creator="previewTitle">Landingpage-Vorschau</strong><button data-close data-shop="close">Schließen</button></div><div id="ownerPreviewBody"></div></dialog>
+<dialog id="landingMedia" aria-labelledby="landingMediaTitle"><div class="dialog-bar"><strong id="landingMediaTitle"></strong><button id="landingMediaClose" data-shop="close">Schließen</button></div><div id="landingMediaBody"></div></dialog>
+<script type="module" src="creator-landing.js?v=9"></script>
+</body></html>

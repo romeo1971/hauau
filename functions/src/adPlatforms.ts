@@ -5,6 +5,8 @@ import {mediaKey} from './mediaPricing';
 import {activeProjectId} from './config';
 import type {SecretManagerServiceClient} from '@google-cloud/secret-manager';
 
+import type {MetaPlacement} from './adProvisionTypes';
+
 export type Channel='meta'|'tiktok';
 type AdAccount = {channel: Channel; accountId: string; token: string};
 let client: SecretManagerServiceClient | undefined;
@@ -71,7 +73,7 @@ export async function readAd({channel,accountId,token}:AdAccount,id:string) {
     state:c.operation_status==='ENABLE'?'active':c.operation_status==='DISABLE'?'paused':'unavailable'};
 }
 
-export async function creativeVersion({channel,accountId,token}:AdAccount,id:string,offerId:string,automatic=false) {
+export async function creativeVersion({channel,accountId,token}:AdAccount,id:string,offerId:string,automatic=false,placement?:MetaPlacement) {
   const expected=new URL('/promotion.html',baseUrl());
   const check=(s:unknown)=>{
     let url:URL;
@@ -116,6 +118,8 @@ export async function creativeVersion({channel,accountId,token}:AdAccount,id:str
       const group=r.data?.[0];
       if(r.paging?.next||r.data?.length!==1||!group?.start_time||!group.end_time||group.configured_status!=='ACTIVE')
         throw problem('Die geplante Meta-Anzeigengruppe ist nicht verfügbar.');
+      if(placement&&(group.targeting?.publisher_platforms?.length!==1||group.targeting.publisher_platforms[0]!==placement))
+        throw problem('Die Meta-Platzierung weicht von der freigegebenen Budgetaufteilung ab.');
       parts.push(mediaKey([group.id,group.start_time,group.end_time,...(group.targeting?.geo_locations?.countries??[]).sort(),
         ...(group.targeting?.publisher_platforms??[]).sort(),...(group.targeting?.facebook_positions??[]).sort(),
         ...(group.targeting?.instagram_positions??[]).sort(),String(group.targeting?.age_min),group.dsa_payor??'',group.dsa_beneficiary??'']));

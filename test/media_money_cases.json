@@ -1,5 +1,6 @@
 [
   {"amount":0,"credits":0,"input":"€","code":"eur","symbol":"€"},
+  {"amount":0.29,"creditPriceEurCents":19,"credits":19,"input":"EUR","code":"eur","symbol":"€"},
   {"amount":0.01,"credits":null,"input":"USD","code":"usd","symbol":"$"},
   {"amount":0.04,"creditPriceEurCents":7,"credits":7,"input":"$","code":"usd","symbol":"$"},
   {"amount":0.15,"credits":null,"input":" US$ ","code":"usd","symbol":"$"},

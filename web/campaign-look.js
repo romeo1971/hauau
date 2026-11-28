@@ -1,0 +1,94 @@
+// Image files remain same-origin assets or raster derivatives stored with this design.
+export const scenes = {
+  coast: ['Küste', 'neon-coast.png'], forest: ['Wald', 'theme-3.png'],
+  city: ['Großstadt', 'theme-4.png'], blossoms: ['Blüten', 'theme-0.png'],
+  countryside: ['Land', 'theme-5.png'], studio: ['Studio', 'theme-2.png'], pop: ['Pop', 'theme-1.png']
+};
+export const roles = ['surface','panel','text','accent','glow','edge'];
+export const initialColors = ['#170b1b','#321428','#fff4fa','#f51c84','#ff9a37','#dc568d'];
+export const defaultLead='Exklusive Medien mit', defaultAccent='Geschichte, Stimme und Herz.';
+export function sceneUrl(look) {
+  return look?.background || 'campaign-art/'+(scenes[look?.scene]||scenes.coast)[1];
+}
+export function sceneFor(preset) {
+  const art=Object.keys(scenes).find(key=>'campaign-art/'+scenes[key][1]===preset?.art);
+  if(art)return art;
+  const choices={pop:['blossoms','pop','coast'],hiphop:['city','studio','coast'],electronic:['studio','city','pop'],
+    rock:['forest','city','countryside'],jazz:['countryside','coast','blossoms'],classical:['coast','forest','blossoms']};
+  return choices[preset?.genre?.id]?.[['sleeve','poster','notes'].indexOf(preset?.format)]||'coast';
+}
+const hex=rgb=>'#'+rgb.map(n=>Math.round(n).toString(16).padStart(2,'0')).join('');
+const rgb=color=>[1,3,5].map(i=>parseInt(color.slice(i,i+2),16));
+const mix=(a,b,t)=>a.map((v,i)=>v*(1-t)+b[i]*t);
+const light=c=>c.map(v=>{v/=255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4}).reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
+const distance=(a,b)=>Math.hypot(...a.map((v,i)=>v-b[i]));
+// Quantize pixels, then rank substantial colour families by frequency and chroma.
+// Very dark margins and specular whites still inform surfaces, but do not dominate accents.
+export function extractColors(pixels) {
+  const bins=new Map();
+  for(let i=0;i<pixels.length;i+=4) {
+    if(pixels[i+3]<128)continue;
+    const [r,g,b]=pixels.subarray(i,i+3),key=(r>>5)*64+(g>>5)*8+(b>>5);
+    const bin=bins.get(key)||{count:0,sum:[0,0,0]};
+    bin.count++;bin.sum[0]+=r;bin.sum[1]+=g;bin.sum[2]+=b;bins.set(key,bin);
+  }
+  const samples=[...bins.values()].map(bin=>{
+    const c=bin.sum.map(v=>v/bin.count),chroma=(Math.max(...c)-Math.min(...c))/255;
+    return {c,chroma,score:Math.sqrt(bin.count)*(.08+chroma)**1.25*Math.min(1,Math.max(...c)/160)};
+  }).sort((a,b)=>b.score-a.score);
+  if(!samples.length)throw Error('image');
+  const primary=samples[0].c;
+  const second=samples.reduce((best,row)=>row.score*Math.min(1,distance(row.c,primary)/180)**2>best.weight?
+    {c:row.c,weight:row.score*Math.min(1,distance(row.c,primary)/180)**2}:best,{c:primary,weight:0}).c;
+  const dark=samples.reduce((a,b)=>light(a.c)<light(b.c)?a:b).c;
+  const ordered=[primary,second].sort((a,b)=>light(a)-light(b));
+  function vivid(c) {
+    const peak=Math.max(...c);
+    if(peak===0)return [145,145,145];
+    const scaled=c.map(v=>v*Math.max(1,240/peak));
+    // Bring deep blues into a usable range for type and the dark button label.
+    let result=scaled;
+    for(let i=1;light(result)<.23&&i<=10;i++)result=mix(scaled,[255,255,255],i/16);
+    return result;
+  }
+  const accent=vivid(ordered[0]);
+  const glow=distance(primary,second)<40?mix(accent,[255,255,255],.36):vivid(ordered[1]);
+  return [mix(dark,ordered[0],.07),mix(dark,ordered[0],.17),mix(ordered[0],[255,255,255],.96),accent,glow,mix(accent,glow,.3)].map(hex);
+}
+const analyzed=new Map();
+export function analyzeScene(source) {
+  if(analyzed.has(source))return analyzed.get(source);
+  const task=(async()=>{
+    const img=new Image();img.src=source;await img.decode();
+    const canvas=document.createElement('canvas');canvas.width=80;canvas.height=80;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});
+    ctx.drawImage(img,0,0,80,80);return extractColors(ctx.getImageData(0,0,80,80).data);
+  })();
+  if(!source.startsWith('data:')){analyzed.set(source,task);task.catch(()=>analyzed.delete(source));}
+  return task;
+}
+export function paintLook(element,look,colors=look?.colors||initialColors) {
+  roles.forEach((key,index)=>element.style.setProperty('--shop-'+key,colors[index]));
+  const endpoints=[colors[3],colors[4]].map(c=>light(rgb(c)));
+  const darkContrast=(Math.min(...endpoints)+.05)/.05;
+  const whiteContrast=1.05/(Math.max(...endpoints)+.05);
+  element.style.setProperty('--shop-button-text',darkContrast>=whiteContrast?'#09070a':'#ffffff');
+  element.style.setProperty('--shop-scene','url("'+sceneUrl(look)+'")');
+}
+export async function imageDerivative(file) {
+  const url=URL.createObjectURL(file);
+  try{
+    const img=new Image();img.src=url;await img.decode();
+    let scale=Math.min(1,1400/Math.max(img.naturalWidth,img.naturalHeight));
+    // Keep both presentation derivatives together well inside a Firestore document.
+    while(scale>0){
+      const canvas=document.createElement('canvas');
+      canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+      canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+      const data=canvas.toDataURL('image/webp',.83);
+      if(!data.startsWith('data:image/webp;base64,'))throw Error('format');
+      if(data.length<=180000)return data;
+      scale*=.8;
+    }
+  }finally{URL.revokeObjectURL(url);}
+}

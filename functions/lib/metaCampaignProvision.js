@@ -83,6 +83,12 @@ async function provisionMetaCampaign(plan, account, step) {
         !landing.searchParams.get('campaign') || !plan.key || !plan.assets.length || plan.assets.length > 4 ||
         new Set(plan.assets.map(a => a.key)).size !== plan.assets.length || plan.assets.some(a => !a.key || !a.cover.length || !a.video.length))
         throw fail('Kampagnendaten oder Anzeigenkonto sind unvollständig.');
+    const platforms = plan.placement ? [plan.placement] : ['facebook', 'instagram'];
+    const locations = {
+        publisher_platforms: platforms,
+        ...(platforms.includes('facebook') && { facebook_positions: ['feed'] }),
+        ...(platforms.includes('instagram') && { instagram_positions: ['stream'] }),
+    };
     const act = 'act_' + accountId, scope = 'Hauau ' + digest(plan.key);
     const billing = await graph(token, act, { fields: 'id,account_status,currency' });
     if (billing.id !== act || billing.currency !== 'EUR' || billing.account_status !== 1)
@@ -96,8 +102,7 @@ async function provisionMetaCampaign(plan, account, step) {
     const adset = createdId(await step('adset', () => findNamed(token, campaign + '/adsets', setName), () => makeId('adsets', { name: setName, campaign_id: campaign, status: 'ACTIVE', destination_type: 'WEBSITE',
         billing_event: 'IMPRESSIONS', optimization_goal: 'LINK_CLICKS', start_time: new Date(startSecond(plan.start)).toISOString(), end_time: new Date(endSecond(plan.end)).toISOString(),
         dsa_beneficiary: beneficiary, dsa_payor: payor, targeting: JSON.stringify({
-            geo_locations: { countries }, age_min: 18, publisher_platforms: ['facebook', 'instagram'],
-            facebook_positions: ['feed'], instagram_positions: ['stream'],
+            geo_locations: { countries }, age_min: 18, ...locations,
         }) })));
     const checkSet = async () => {
         var _a, _b, _c, _d, _e, _f, _g, _h, _j;
@@ -105,8 +110,8 @@ async function provisionMetaCampaign(plan, account, step) {
         const same = (a, b) => Array.isArray(a) && a.length === b.length && b.every(x => a.includes(x));
         if (set.name !== setName || set.campaign_id !== campaign || set.configured_status !== 'ACTIVE' ||
             Date.parse((_a = set.start_time) !== null && _a !== void 0 ? _a : '') !== startSecond(plan.start) || Date.parse((_b = set.end_time) !== null && _b !== void 0 ? _b : '') !== endSecond(plan.end) || !same((_d = (_c = set.targeting) === null || _c === void 0 ? void 0 : _c.geo_locations) === null || _d === void 0 ? void 0 : _d.countries, countries) ||
-            !same((_e = set.targeting) === null || _e === void 0 ? void 0 : _e.publisher_platforms, ['facebook', 'instagram']) || !same((_f = set.targeting) === null || _f === void 0 ? void 0 : _f.facebook_positions, ['feed']) ||
-            !same((_g = set.targeting) === null || _g === void 0 ? void 0 : _g.instagram_positions, ['stream']) || ((_j = (_h = set.targeting) === null || _h === void 0 ? void 0 : _h.age_min) !== null && _j !== void 0 ? _j : 0) < 18 ||
+            !same((_e = set.targeting) === null || _e === void 0 ? void 0 : _e.publisher_platforms, platforms) || !same(((_f = set.targeting) === null || _f === void 0 ? void 0 : _f.facebook_positions) || [], locations.facebook_positions || []) ||
+            !same(((_g = set.targeting) === null || _g === void 0 ? void 0 : _g.instagram_positions) || [], locations.instagram_positions || []) || ((_j = (_h = set.targeting) === null || _h === void 0 ? void 0 : _h.age_min) !== null && _j !== void 0 ? _j : 0) < 18 ||
             (set.dsa_beneficiary && set.dsa_beneficiary !== beneficiary) || (set.dsa_payor && set.dsa_payor !== payor))
             throw fail('Zeitplan, Zielgruppe oder Anzeigengruppe wurde verändert.');
     };

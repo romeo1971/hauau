@@ -126,11 +126,14 @@ async function participation(rows) {
         for (const c of page.docs) {
             if (c.get('published') !== true || !['published', 'funded', 'submitted', 'finished'].includes(c.get('status')))
                 continue;
-            const lineup = c.get('items');
+            const lineup = c.get('items'), seen = new Set();
             for (const i of lineup) {
                 if (!group.includes(i.ownerId) || !c.get('confirmed').includes(i.ownerId))
                     continue;
                 const k = (0, mediaPricing_1.mediaKey)([i.ownerId, i.avatarId, i.mediaType, i.documentId, i.version]);
+                if (seen.has(k))
+                    continue;
+                seen.add(k);
                 const history = (_a = byMedium.get(k)) !== null && _a !== void 0 ? _a : [];
                 history.push({ title: c.get('page').title, start: c.get('start'), end: c.get('end') });
                 byMedium.set(k, history);

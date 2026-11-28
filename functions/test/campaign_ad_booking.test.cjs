@@ -15,7 +15,7 @@ const app=admin.initializeApp({projectId:'demo-hauau-campaigns'});
 const db=admin.firestore();
 after(()=>app.delete());
 
-test('paid edition schedules both providers before start and reconciles lost create and activation responses',async t=>{
+for(const split of [false,true])test((split?'separate Facebook, Instagram and TikTok':'legacy Meta and TikTok')+' budgets survive booking, retries and shutdown',async t=>{
   const now=Date.now(),day=86400000,id=randomUUID(),creator=randomUUID();
   const ref=db.doc('ownerCampaigns/'+id),job=db.doc('campaignAdJobs/'+id);
   const owners=[randomUUID(),randomUUID()];
@@ -43,14 +43,15 @@ test('paid edition schedules both providers before start and reconciles lost cre
     return expectedAssets[i];
   });
   const idPrefix=BigInt('0x'+id.replaceAll('-','').slice(0,16)).toString();
-  const ids={meta:idPrefix+'0',tiktok:idPrefix+'1'};
-  const objects={},creates={meta:0,tiktok:0},enableCalls={meta:0,tiktok:0},disableCalls={meta:0,tiktok:0};
-  let tiktokVisible=false,versionKey;
+  const ids=split?{facebook:idPrefix+'2',instagram:idPrefix+'3',tiktok:idPrefix+'1'}:{meta:idPrefix+'0',tiktok:idPrefix+'1'};
+  const channels=Object.keys(ids),counts=n=>Object.fromEntries(channels.map(ch=>[ch,n])),byId=id=>channels.find(ch=>ids[ch]===id);
+  const objects={},creates=counts(0),enableCalls=counts(0),disableCalls=counts(0);
+  let tiktokVisible=false;const planKeys=new Map();
   const provision=async (plan,account,step)=>{
-    const channel=account.channel;
-    if(versionKey===undefined)versionKey=plan.key;
-    assert.equal(plan.key,versionKey);
-    assert.equal(plan.budgetCents,channel==='meta'?metaBudget:tiktokBudget);
+    const channel=plan.placement||account.channel;
+    assert.equal(account.channel,channel==='tiktok'?'tiktok':'meta');
+    assert.equal(plan.key,planKeys.get(channel)||plan.key);planKeys.set(channel,plan.key);
+    assert.equal(plan.budgetCents,{meta:metaBudget,tiktok:tiktokBudget,facebook:11001,instagram:12999}[channel]);
     assert.equal(plan.landingUrl,'https://landing.example.invalid/promotion.html?campaign='+id);
     assert.equal(plan.title,'Die Live-Runde');assert.equal(plan.message,'Zwei neue Titel');
     assert.equal(plan.start,start);assert.equal(plan.end,end);
@@ -65,15 +66,19 @@ test('paid edition schedules both providers before start and reconciles lost cre
   };
   const meta=t.mock.method(require('../lib/metaCampaignProvision'),'provisionMetaCampaign',provision);
   const tiktok=t.mock.method(require('../lib/tiktokCampaignProvision'),'provisionTikTokCampaign',provision);
-  t.mock.method(platforms,'readAd',async ({channel},remoteId)=>{
+  t.mock.method(platforms,'readAd',async (_account,remoteId)=>{
+    const channel=byId(remoteId);
     assert.equal(remoteId,objects[channel].id);
     return {...objects[channel]};
   });
-  t.mock.method(platforms,'creativeVersion',async ({channel},remoteId,edition,automatic)=>{
+  t.mock.method(platforms,'creativeVersion',async (_account,remoteId,edition,automatic,placement)=>{
+    const channel=byId(remoteId);
+    assert.equal(placement,split&&channel!=='tiktok'?channel:undefined);
     assert.equal(edition,id);assert.equal(remoteId,ids[channel]);assert.equal(automatic,true);
     return 'approved-'+channel;
   });
-  t.mock.method(platforms,'changeAdState',async ({channel},remoteId,enable)=>{
+  t.mock.method(platforms,'changeAdState',async (_account,remoteId,enable)=>{
+    const channel=byId(remoteId);
     assert.equal(remoteId,ids[channel]);
     if(!enable){disableCalls[channel]++;objects[channel].state='paused';return;}
     assert.ok(Date.now()<start,'providers must receive the native schedule before the window opens');
@@ -93,11 +98,11 @@ test('paid edition schedules both providers before start and reconciles lost cre
     batch.set(db.doc('avatars/'+uid+'/audios/track'),{url:'https://example.invalid/'+uid,originalFileName:'Track '+i,price:3,currency:'EUR'});
   }
   await batch.commit();
-  await paidPromotion.run({auth:{uid:creator},data:{action:'create',id,paid:true,seatLimit:2,genre:'jazz',priceRevision:0,
-    items,deadline:now+day,start,end,metaBudget,design:{title:'Die Live-Runde',description:'Zwei neue Titel',layout:'grid',color:'#cab690'}}});
+  await paidPromotion.run({auth:{uid:creator},data:{action:split?'createWithPlatformBudgets':'create',id,paid:true,seatLimit:2,genre:'jazz',priceRevision:0,
+    items:items.map((item,i)=>split?{...item,positions:[i+1],expectedOwnerId:owners[i]}:item),deadline:now+day,start,end,...(split?{facebookBudget:11001,instagramBudget:12999,tiktokBudget}:{metaBudget}),design:{title:'Die Live-Runde',description:'Zwei neue Titel',layout:'grid',color:'#cab690'}}});
   const signature=(await ref.get()).get('signature');
   for(const uid of owners){
-    await consent(uid,id,signature);
+    await consent(uid,id,signature,'accept',false,split);
     const order=db.doc('promotionPayments/'+mediaKey(['owner',id,uid]));
     await order.set({uid,offerId:id,sponsor:false,budget:25000,fee:1900,state:'open'});
     assert.equal((await job.get()).exists,false);
@@ -111,43 +116,44 @@ test('paid edition schedules both providers before start and reconciles lost cre
   await Promise.all([run(),run()]);
   assert.equal((await job.get()).get('attempt'),1);
   assert.equal((await ref.get()).get('adBooking'),'attention');
-  assert.equal((await ref.get()).get('meta'),ids.meta);
+  for(const k of channels.filter(k=>k!=='tiktok'))assert.equal((await ref.get()).get(k),ids[k]);
   assert.equal((await ref.get()).get('tiktok'),'');
-  assert.deepEqual(await states(),{meta:'done',tiktok:'pending'});
-  assert.deepEqual(enableCalls,{meta:0,tiktok:0});
+  assert.deepEqual(await states(),{...counts('done'),tiktok:'pending'});
+  assert.deepEqual(enableCalls,counts(0));
   await due();
-  assert.deepEqual(creates,{meta:1,tiktok:1});
-  assert.deepEqual(await states(),{meta:'done',tiktok:'pending'});
-  assert.equal(meta.mock.callCount(),1);
+  assert.deepEqual(creates,counts(1));
+  assert.deepEqual(await states(),{...counts('done'),tiktok:'pending'});
+  assert.equal(meta.mock.callCount(),channels.length-1);
 
   tiktokVisible=true;
   await due();
   let c=await ref.get();
-  assert.deepEqual(await states(),{meta:'done',tiktok:'done'});
-  assert.equal(c.get('metaState'),'submitted');assert.equal(c.get('tiktokState'),'submitting');
+  assert.deepEqual(await states(),counts('done'));
+  for(const k of channels.filter(k=>k!=='tiktok'))assert.equal(c.get(k+'State'),'submitted');assert.equal(c.get('tiktokState'),'submitting');
   assert.equal(c.get('status'),'funded');
-  assert.deepEqual(enableCalls,{meta:1,tiktok:1});
+  assert.deepEqual(enableCalls,counts(1));
   await due();
   c=await ref.get();
   assert.equal(c.get('status'),'submitted');assert.equal(c.get('adBooking'),'scheduled');
-  assert.equal(c.get('tiktokState'),'submitted');assert.deepEqual(c.get('creativeVersions'),{meta:'approved-meta',tiktok:'approved-tiktok'});
+  assert.equal(c.get('tiktokState'),'submitted');assert.deepEqual(c.get('creativeVersions'),Object.fromEntries(channels.map(ch=>[ch,'approved-'+ch])));
   assert.equal((await job.get()).get('nextAttemptAt'),start);
   assert.equal(isLandingLive(c,now),false);assert.equal(isLandingLive(c,start),true);
-  for(const [channel,remoteId] of Object.entries(ids))assert.equal((await db.doc('campaignProviderBindings/'+channel+'_'+remoteId).get()).get('campaignId'),id);
+  for(const [channel,remoteId] of Object.entries(ids))assert.equal((await db.doc('campaignProviderBindings/'+(channel==='tiktok'?channel:'meta')+'_'+remoteId).get()).get('campaignId'),id);
   await run();
   assert.equal((await job.get()).get('attempt'),4);
-  assert.deepEqual(creates,{meta:1,tiktok:1});assert.deepEqual(enableCalls,{meta:1,tiktok:1});
+  assert.deepEqual(creates,counts(1));assert.deepEqual(enableCalls,counts(1));
   assert.equal(tiktok.mock.callCount(),3);assert.ok(asset.mock.callCount()>=owners.length);
 
   const launchClock=t.mock.method(Date,'now',()=>start+1);
   try{await run();}finally{launchClock.mock.restore();}
   assert.equal((await job.get()).get('nextAttemptAt'),end);
-  assert.deepEqual(enableCalls,{meta:1,tiktok:1});
-  // At the end the scheduled worker closes the same two provider objects.
+  assert.deepEqual(enableCalls,counts(1));
+  // At the end the scheduled worker closes every booked platform campaign.
   const clock=t.mock.method(Date,'now',()=>end+1);
   try{await run();}finally{clock.mock.restore();}
   c=await ref.get();
   assert.equal(c.get('status'),'finished');assert.equal(c.get('published'),false);
-  assert.deepEqual(disableCalls,{meta:1,tiktok:1});assert.equal((await job.get()).get('nextAttemptAt'),undefined);
+  assert.deepEqual(disableCalls,counts(1));assert.equal((await job.get()).get('nextAttemptAt'),undefined);
+  if(split)assert.notEqual(planKeys.get('facebook'),planKeys.get('instagram'));
   assert.equal(external.mock.callCount(),0);
 });

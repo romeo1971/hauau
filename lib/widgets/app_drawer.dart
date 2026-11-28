@@ -135,6 +135,7 @@ class AppDrawer extends StatelessWidget {
 
                 const Divider(color: Colors.grey),
 
+                if (user != null) const CreatorPagesButton(),
                 if (user != null) OwnerOffersButton(key: ValueKey(user.uid)),
                 _buildDrawerItem(
                   context,

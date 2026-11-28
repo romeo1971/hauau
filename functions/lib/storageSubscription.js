@@ -146,7 +146,9 @@ async function reconcileStorageEnd(stripe, event) {
     if (!uid || uid.includes('/') || !/^[A-Za-z0-9]{20}$/.test(orderId))
         throw invalid();
     const order = await rootFor(uid).collection('orders').doc(orderId).get();
-    if (!order.exists || order.get('customer') !== refId(source.customer) || order.get('plan') !== plan)
+    if (!order.exists)
+        return;
+    if (order.get('customer') !== refId(source.customer) || order.get('plan') !== plan)
         throw invalid();
     const session = await sessionFor(stripe, order);
     if (!session)
@@ -196,7 +198,9 @@ async function settleStorageInvoice(stripe, incoming) {
         throw invalid();
     const order = await rootFor(uid).collection('orders').doc(orderId).get();
     const line = invoice.lines.data[0];
-    if (!order.exists || order.get('uid') !== uid || order.get('plan') !== plan || invoice.customer !== order.get('customer') ||
+    if (!order.exists)
+        return;
+    if (order.get('uid') !== uid || order.get('plan') !== plan || invoice.customer !== order.get('customer') ||
         invoice.currency !== 'eur' || invoice.amount_paid !== exports.storagePlans[plan].cents || invoice.total !== invoice.amount_paid ||
         invoice.lines.has_more || invoice.lines.data.length !== 1 || line.amount !== invoice.total || line.quantity !== 1 ||
         !Number.isSafeInteger(line.period.end) || line.period.end <= line.period.start)

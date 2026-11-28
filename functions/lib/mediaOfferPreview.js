@@ -55,6 +55,7 @@ const campaignOffers_1 = require("./campaignOffers");
 const campaignCatalog_1 = require("./campaignCatalog");
 const campaignSeats_1 = require("./campaignSeats");
 const mediaMoment_1 = require("./mediaMoment");
+const storedVideoPreview_1 = require("./storedVideoPreview");
 const exec = (0, node_util_1.promisify)(node_child_process_1.execFile);
 const renders = new Map();
 const previewError = () => new functions.https.HttpsError('failed-precondition', 'Vorschau nicht verfügbar');
@@ -67,7 +68,7 @@ function previewSeconds(duration) {
 }
 // ffmpeg-static ships the encoder but no ffprobe. For containers without a duration
 // header (notably MediaRecorder/WebM), 167 seconds of decoded timestamps suffice.
-async function encode(input, output, type) {
+async function encode(input, output, type, campaignAudio = false) {
     if (!ffmpeg_static_1.default)
         throw previewError();
     const args = ['-nostdin', '-hide_banner', '-protocol_whitelist', 'file,pipe',
@@ -97,9 +98,10 @@ async function encode(input, output, type) {
             '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-crf', '30', '-maxrate', '700k', '-bufsize', '350k',
             '-c:a', 'aac', '-b:a', '80k', '-movflags', '+empty_moov+default_base_moof+frag_keyframe+negative_cts_offsets',
             '-frag_duration', '500000', '-f', 'mp4'];
-    await exec(ffmpeg_static_1.default, [...args, '-loglevel', 'error', '-t', String(previewSeconds(duration)), '-map', stream,
+    const seconds = campaignAudio ? Math.min(20, duration) : previewSeconds(duration);
+    await exec(ffmpeg_static_1.default, [...args, '-loglevel', 'error', '-t', String(seconds), '-map', stream,
         '-map_metadata', '-1', '-map_chapters', '-1', '-sn', '-dn', ...codec, '-threads', '2', '-y', output], limits);
-    return previewSeconds(duration);
+    return seconds;
 }
 // Read the actual first complete MP4 fragment emitted by our encoder. Its
 // boundary follows the media and includes the initialization and keyframe.
@@ -154,7 +156,7 @@ async function previewImage(input) {
         frames.dispose();
     }
 }
-async function render(source, cache, type, version, created, previous, adminImage, beforeUpload) {
+async function render(source, cache, type, version, created, previous, adminImage, campaignAudio, beforeUpload) {
     var _a, _b;
     const work = await node_fs_1.promises.mkdtemp((0, node_path_1.join)((0, node_os_1.tmpdir)(), 'hauau-offer-'));
     try {
@@ -170,11 +172,11 @@ async function render(source, cache, type, version, created, previous, adminImag
         else {
             await source.download({ destination: input });
             if (type === 'image') {
-                await (0, sharp_1.default)(input, { limitInputPixels: 50000000, pages: 1 }).rotate()
+                await (await previewImage(await node_fs_1.promises.readFile(input)))
                     .resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true }).blur(6).jpeg({ quality: 55 }).toFile(output);
             }
             else {
-                const duration = await encode(input, output, type);
+                const duration = await encode(input, output, type, campaignAudio);
                 if (type === 'video')
                     videoInfo = videoHeader(await node_fs_1.promises.readFile(output), duration);
             }
@@ -187,7 +189,7 @@ async function render(source, cache, type, version, created, previous, adminImag
                 preconditionOpts: { ifGenerationMatch: (_a = previous === null || previous === void 0 ? void 0 : previous.generation) !== null && _a !== void 0 ? _a : 0 },
                 metadata: { contentType, cacheControl: 'private,max-age=300',
                     metadata: { previewVersion: version, sourceCreated: String(created.toMillis()), ...videoInfo,
-                        ...(adminImage && { sourceNanoseconds: String(created.nanoseconds) }),
+                        ...((adminImage || campaignAudio) && { sourceNanoseconds: String(created.nanoseconds) }),
                         ...(!adminImage && process.env.FIREBASE_STORAGE_EMULATOR_HOST ? { firebaseStorageDownloadTokens: (0, node_crypto_1.randomUUID)() } : {}) } }
             };
             if (bytes)
@@ -214,12 +216,18 @@ async function publishedOffer(uid, data) {
         throw new functions.https.HttpsError('permission-denied', 'Admin required.');
     if (!uid && !(data === null || data === void 0 ? void 0 : data.campaignId))
         throw new functions.https.HttpsError('unauthenticated', 'Anmeldung erforderlich');
-    if (!curator && !(data === null || data === void 0 ? void 0 : data.campaignId) && (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.playlistId) || !(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.itemId)))
+    const creator = !!uid && (data === null || data === void 0 ? void 0 : data.creatorPreview) === true;
+    if (!creator && !curator && !(data === null || data === void 0 ? void 0 : data.campaignId) && (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.playlistId) || !(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.itemId)))
         throw previewError();
     return admin.firestore().runTransaction(async (tx) => {
         const offer = await (0, mediaPricing_1.readMediaOffer)(tx, data);
         if (data.adminMediaView === true && (offer.avatar.get('deleting') || (data.version && data.version !== (0, campaignSeats_1.sourceVersion)(offer))))
             throw previewError();
+        if (creator) {
+            if (offer.sellerId !== uid || offer.avatar.get('deleting') || data.version !== (0, campaignSeats_1.sourceVersion)(offer))
+                throw previewError();
+            return offer;
+        }
         const available = curator || (data.campaignId
             ? await (0, campaignOffers_1.campaignAccess)(tx, data.campaignId, offer, uid)
             : uid && (await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer)).length > 0);
@@ -229,7 +237,7 @@ async function publishedOffer(uid, data) {
         return offer;
     }, { readOnly: true });
 }
-async function preparePreview(offer, recheck, adminImage = false, knownVersion) {
+async function preparePreview(offer, recheck, adminImage = false, knownVersion, campaignAudio = false) {
     var _a, _b;
     if (offer.mediaType === 'document')
         throw previewError(); // Document tiles use a separate thumbnail or file details.
@@ -237,7 +245,7 @@ async function preparePreview(offer, recheck, adminImage = false, knownVersion) 
     if (!path)
         throw previewError();
     const bucket = admin.storage().bucket();
-    const variant = adminImage ? 'admin-image' : 'preview';
+    const variant = adminImage ? 'admin-image' : campaignAudio ? 'campaign-audio' : 'preview';
     const cache = bucket.file((0, mediaPricing_1.offerPreviewPath)(offer.avatarId, offer.mediaType, offer.documentId, variant));
     // A browser holding this version needs only the current source generation.
     const [[original], stored] = await Promise.all([bucket.file(path).getMetadata(), knownVersion ? undefined : cachedMetadata(cache)]);
@@ -246,7 +254,8 @@ async function preparePreview(offer, recheck, adminImage = false, knownVersion) 
     if (Number(original.size) > 1024 * 1024 * 100)
         throw new UnsupportedPreviewSource();
     const version = adminImage ? (0, mediaPricing_1.mediaKey)(['admin-image-v1', path, String(original.generation), (0, campaignSeats_1.sourceVersion)(offer)]) :
-        (0, mediaPricing_1.offerPreviewVersion)(path, original.generation, offer.sourceCreated, offer.mediaType);
+        campaignAudio ? (0, mediaPricing_1.mediaKey)(['campaign-audio-20-v1', path, String(original.generation), (0, campaignSeats_1.sourceVersion)(offer)]) :
+            (0, mediaPricing_1.offerPreviewVersion)(path, original.generation, offer.sourceCreated, offer.mediaType);
     if (knownVersion === version)
         return { version, unchanged: true };
     let metadata = stored === undefined ? await cachedMetadata(cache) : stored;
@@ -261,7 +270,7 @@ async function preparePreview(offer, recheck, adminImage = false, knownVersion) 
         const job = cache.name + ':' + version;
         let pending = renders.get(job);
         if (!pending) {
-            pending = render(bucket.file(path, { generation: original.generation }), cache, offer.mediaType, version, offer.sourceCreatedAt, metadata, adminImage, offer.mediaType === 'video' ? confirmSource : undefined)
+            pending = render(bucket.file(path, { generation: original.generation }), cache, offer.mediaType, version, offer.sourceCreatedAt, metadata, adminImage, campaignAudio, offer.mediaType === 'video' ? confirmSource : undefined)
                 .finally(() => renders.delete(job));
             renders.set(job, pending);
         }
@@ -312,6 +321,11 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
         if (data.knownVersion === version)
             return { version, unchanged: true };
         const file = cache.bucket.file(cache.name, { generation: metadata.generation });
+        if (offer.mediaType === 'video' && data.firstFragment === true) {
+            const start = await (0, storedVideoPreview_1.videoStart)(file, metadata, version);
+            if (start)
+                return start;
+        }
         if (offer.mediaType === 'video' && data.continueVersion === version) {
             const start = Number((_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.startBytes);
             if (Number.isSafeInteger(start) && start > 0 && start <= Number(metadata.size)) {
@@ -326,7 +340,22 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
         const bytes = (_b = sample.bytes) !== null && _b !== void 0 ? _b : (await file.download())[0];
         return { version, url: 'data:' + metadata.contentType + ';base64,' + bytes.toString('base64') };
     }
-    const { cache, metadata } = await preparedOfferPreview(await recheck(), recheck);
+    const offer = await recheck();
+    if (offer.mediaType === 'document' && (data.campaignId || data.creatorPreview === true)) {
+        const thumbnail = (0, mediaTimeline_1.separatePreviewUrl)(offer.thumbUrl, offer.mediaUrl);
+        const path = thumbnail && (0, mediaMoment_1.sourcePath)(offer, thumbnail);
+        if (!(path === null || path === void 0 ? void 0 : path.startsWith('avatars/' + offer.avatarId + '/documents/thumbs/')))
+            return { details: true };
+        const file = admin.storage().bucket().file(path), meta = await cachedMetadata(file);
+        if (!(meta === null || meta === void 0 ? void 0 : meta.generation) || !/^image\/(jpeg|png|webp)$/i.test(String(meta.contentType)))
+            return { details: true };
+        const [url] = await file.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + 600000, queryParams: { generation: String(meta.generation) } });
+        return { url };
+    }
+    const sample = await preparePreview(offer, recheck, false, undefined, (!!data.campaignId || data.creatorPreview === true) && offer.mediaType === 'audio');
+    if ('unchanged' in sample)
+        throw previewError();
+    const { cache, metadata } = sample;
     const emulator = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
     if (emulator && /^(localhost|127\.0\.0\.1):\d+$/.test(emulator)) {
         return { url: 'http://' + emulator + '/v0/b/' + cache.bucket.name + '/o/' + encodeURIComponent(cache.name) +

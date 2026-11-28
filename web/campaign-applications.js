@@ -18,9 +18,9 @@ async function readAll(action,params={}){
   do{const p=await call(action,{...params,...(after&&{after})});rows.push(...p.items);after=p.next;}while(after);
   return rows;
 }
-export function ownerApplications(){
+export function ownerApplications(labels={}){
   const section=node('section'),heading=node('h2','Kampagne anfragen'),content=node('div');
-  section.append(heading,content);let loaded=false;
+  section.append(actionLink(labels['creatorLanding.heading']||'Meine Landingpages','/creator-landing.html'),heading,content);let loaded=false;
   const open=button('Eigenes Medium vorschlagen',async()=>{
     if(loaded){content.hidden=!content.hidden;return;}
     const [avatars,requests]=await Promise.all([readAll('myAvatars'),readAll('myApplications')]);

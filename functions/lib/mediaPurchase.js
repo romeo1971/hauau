@@ -211,6 +211,8 @@ async function purchaseAction(uid, data, snapshot) {
         const promoted = await (0, campaignOffers_1.campaignAccess)(tx, data.campaignId, offer);
         if (data.campaignId && !promoted)
             throw new functions.https.HttpsError('failed-precondition', 'Kampagnenangebot nicht verfügbar.');
+        if (promoted)
+            offer = (0, mediaPricing_1.campaignPrice)(offer);
         if (offer.sellerId !== uid && !promoted && !(await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer)).length) {
             throw new functions.https.HttpsError('permission-denied', 'Media is not published');
         }

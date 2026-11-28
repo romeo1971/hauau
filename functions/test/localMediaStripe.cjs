@@ -9,7 +9,7 @@ function localMediaStripe() {
         const id = 'cs_local_' + randomUUID();
         const price = params.line_items[0].price_data;
         const row = {id, url:'https://checkout.invalid/' + id, metadata:params.metadata,
-          amount_total:price.unit_amount, currency:price.currency, status:'open', payment_status:'unpaid',
+          amount_total:params.line_items.reduce((total,line)=>total+line.price_data.unit_amount*line.quantity,0), currency:price.currency, status:'open', payment_status:'unpaid',
           created:Math.floor(Date.now()/1000), expires_at:params.expires_at};
         keys.set(options.idempotencyKey,id);
         sessions.set(id,row);
@@ -29,7 +29,7 @@ function localMediaStripe() {
     paymentIntents:{async retrieve(intent) {
       const row = [...sessions.values()].find(s=>s.payment_intent===intent);
       if(!row) throw Error('Unknown payment intent');
-      return {id:intent,latest_charge:{id:'ch_'+row.id,paid:true,amount:row.amount_total,currency:row.currency,
+      return {id:intent,latest_charge:{id:'ch_'+row.id,created:row.created,paid:true,amount:row.amount_total,currency:row.currency,
         balance_transaction:{id:'txn_'+row.id,amount:row.amount_total,currency:'eur',fee:31}}};
     }},
     refunds:{

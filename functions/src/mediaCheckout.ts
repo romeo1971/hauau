@@ -4,7 +4,8 @@ import {invoiceBasis} from './invoiceBasis';
 import * as functions from 'firebase-functions/v1';
 import Stripe from 'stripe';
 import * as admin from 'firebase-admin';
-import { checkMediaQuote, historicalMatch, legacyOwnership, mediaKey, readMediaOffer, runMediaTransaction, scopedReceipt, stripeUnitAmount } from './mediaPricing';
+import {settleCampaignCart} from './campaignCart';
+import { campaignPrice, checkMediaQuote, historicalMatch, legacyOwnership, mediaKey, readMediaOffer, runMediaTransaction, scopedReceipt, stripeUnitAmount } from './mediaPricing';
 import { copyPurchasedAsset, invoicePreviewPath, purchasedMoment, releaseCheckoutFiles } from './mediaMoment';
 import { closeOrder, currentOrder, markExpired, orderRef, prepareOrder, reserveOrder, stripeSession, StripeClient } from './mediaCheckoutReservation';
 import { publishedItems, requireReadySeller } from './mediaTimeline';
@@ -13,15 +14,11 @@ import {campaignAccess,campaignRef} from './campaignOffers';
 import { storageObjectPath } from './mediaDeletion';
 import { refundDuplicate } from './mediaDuplicatePayment';
 import {reconcileSaleEvent} from './mediaSettlementAdjustments';
+import {ownsStripeSession, stripeKey, stripeModeMatches} from './stripeEnvironment';
 
 // Stripe nur initialisieren wenn Secret Key vorhanden
-export const getMediaStripe = () => {
-  const secretKey = (process.env.STRIPE_SECRET_KEY || functions.config().stripe?.secret_key || '').trim();
-  if (!secretKey) {
-    throw new functions.https.HttpsError('failed-precondition', 'Stripe Secret Key nicht konfiguriert');
-  }
-  // Verwende die Stripe-Standardversion (keine API-Version erzwingen)
-  return new Stripe(secretKey);
+export const getMediaStripe = (testOnly = false) => {
+  return new Stripe(stripeKey(testOnly));
 };
 
 /**
@@ -41,8 +38,9 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
   const db = admin.firestore();
   for (let attempt = 0; attempt < 5; attempt++) {
     const action = await runMediaTransaction(db, async tx => {
-      const offer = await readMediaOffer(tx, data ?? {});
+      let offer = await readMediaOffer(tx, data ?? {});
       const promoted=await campaignAccess(tx,data.campaignId,offer);
+      if(promoted) offer=campaignPrice(offer);
       if (data.campaignId && !promoted) throw new functions.https.HttpsError('failed-precondition','Kampagnenangebot nicht verfügbar.');
       if (offer.sellerId !== uid && !promoted && !(await publishedItems(tx, uid, offer.avatar, data, offer)).length) {
         throw new functions.https.HttpsError('permission-denied', 'Media is not published');
@@ -60,7 +58,7 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
       const seller=(await tx.get(db.collection('users').doc(offer.sellerId))).data();
       requireReadySeller(seller);
       const consent=digitalConsent(data,quotedSeller(seller,data.sellerRevision));
-      const amount = stripeUnitAmount(offer);
+      const amount = stripeUnitAmount(offer, promoted && offer.currency==='eur' ? 50 : 200);
       let deadline = await publicationDeadline(offer.avatar,tx);
       if(promoted)deadline=Math.min(deadline,(await tx.get(campaignRef(data.campaignId))).get('end'));
       if (!deadline) throw new functions.https.HttpsError('permission-denied','Avatar is private');
@@ -145,6 +143,15 @@ export const mediaCheckoutWebhook = functions
       return;
     }
 
+    if (!stripeModeMatches(event.livemode) ||
+        (event.data.object.object === 'checkout.session' && !(await ownsStripeSession(event.data.object,stripe)))) {
+      res.json({received:true}); return;
+    }
+    if ((event.type==='checkout.session.completed'||event.type==='checkout.session.expired')&&event.data.object.metadata?.type==='campaign_cart'){
+      try {await settleCampaignCart(event.data.object,stripe);res.json({received:true});}
+      catch {res.status(500).send('Cart settlement pending');}
+      return;
+    }
     try { await reconcileSaleEvent(event, stripe); }
     catch { res.status(500).send('Seller settlement pending'); return; }
     if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired') && event.data.object.metadata?.type === 'media_purchase') {
@@ -258,7 +265,7 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
     const invoice = invoiceBasis({...ledger, ...(saved?.deliveryConsent && {deliveryConsent:saved.deliveryConsent}), previewStoragePath:invoicePreviewPath(md.userId, moment.id, asset, staged)}, number, paymentDate, md.userId, buyerProfile.data(), sellerProfile?.data());
     if(saved?.deliveryConsent){
       if(!settlement || !sellerProfile)throw Error('Missing seller settlement');
-      bookMediaSale(tx,sellerProfile,{...settlement,id:session.id,buyerId:md.userId,avatarId:md.avatarId,
+      bookMediaSale(tx,sellerProfile,{...settlement,minimumFeeCents:saved.minimumFeeCents??0,id:session.id,buyerId:md.userId,avatarId:md.avatarId,
         mediaId:md.mediaId,mediaName:asset.mediaName,method:'stripe'});
     }
     if(saved?.campaignId) tx.create(campaignRef(saved.campaignId).collection('sales').doc(session.id),{ownerId:asset.sellerId,cents:amount,currency,at:timestamp});
@@ -311,6 +318,7 @@ export const copyMediaToMoments = functions
         const purchases = admin.firestore().collection('users').doc(userId).collection('purchased_media');
         const [receipt, legacy] = await Promise.all([scopedReceipt(tx, purchases, offer.key, offer.documentId, offer.sourceCreated,
         [offer.mediaUrl, ...offer.historicalUrls], offer.sourceCreatedAt), tx.get(purchases.doc(offer.mediaId))]);
+        if(receipt.get('cartOrder'))throw new functions.https.HttpsError('failed-precondition','Bitte die Datei über den geschützten Kampagnenkauf abrufen.');
         const owned = receipt.exists || await legacyOwnership(tx, legacy, offer);
         if (!owned && (offer.cents > 0 || !(await publishedItems(tx, userId, offer.avatar, {}, offer)).length)) {
           throw new functions.https.HttpsError('permission-denied', 'Media is not available');

@@ -120,42 +120,47 @@ Finder get switchPrice => find.descendant(
 );
 
 void main() {
-  testWidgets(
-    'owner sets, reopens and removes the credit price of a Yen offer',
-    (tester) async {
-      final fixture = Fixture(AvatarMediaType.audio, {
-        'price': 3.0,
-        'currency': '¥',
-      });
-      await fixture.mount(tester);
-      await edit(tester);
-      final alternate = find.descendant(
-        of: find.byType(TextFormField),
-        matching: find.byType(TextField),
-      );
-      final confirm = find.byTooltip('saveTooltip');
-      await tester.enterText(alternate, '0');
-      await tester.pump();
-      expect(
-        tester
-            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.check))
-            .onPressed,
-        isNull,
-      );
-      await tester.enterText(alternate, '4');
-      await tester.pump();
-      await tap(tester, confirm);
-      expect(fixture.data['creditPriceEurCents'], 4);
-      expect(fixture.data['price'], 3);
-      await edit(tester);
-      expect(tester.widget<TextField>(alternate).controller!.text, '4');
-      await tester.enterText(alternate, '');
-      await tester.pump();
-      await tap(tester, confirm);
-      expect(fixture.data['creditPriceEurCents'], isNull);
-      expect(fixture.data['price'], 3);
-    },
-  );
+  for (final (currency, cash, credits) in [('€', 0.29, 19), ('¥', 3.0, 4)]) {
+    testWidgets(
+      'owner sets, reopens and removes the credit price of a $currency offer',
+      (tester) async {
+        final fixture = Fixture(AvatarMediaType.audio, {
+          'price': cash,
+          'currency': currency,
+        });
+        await fixture.mount(tester);
+        await edit(tester);
+        final alternate = find.descendant(
+          of: find.byType(TextFormField),
+          matching: find.byType(TextField),
+        );
+        final confirm = find.byTooltip('saveTooltip');
+        await tester.enterText(alternate, '0');
+        await tester.pump();
+        expect(
+          tester
+              .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.check))
+              .onPressed,
+          isNull,
+        );
+        await tester.enterText(alternate, credits.toString());
+        await tester.pump();
+        await tap(tester, confirm);
+        expect(fixture.data['creditPriceEurCents'], credits);
+        expect(fixture.data['price'], cash);
+        await edit(tester);
+        expect(
+          tester.widget<TextField>(alternate).controller!.text,
+          credits.toString(),
+        );
+        await tester.enterText(alternate, '');
+        await tester.pump();
+        await tap(tester, confirm);
+        expect(fixture.data['creditPriceEurCents'], isNull);
+        expect(fixture.data['price'], cash);
+      },
+    );
+  }
 
   for (final type in AvatarMediaType.values) {
     testWidgets(

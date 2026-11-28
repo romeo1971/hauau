@@ -2,24 +2,30 @@ import * as admin from 'firebase-admin';
 import {randomUUID} from 'node:crypto';
 import {getAutomaticConnection,getAutomaticRevision} from './adConnections';
 import {Channel,creativeVersion,readAd} from './adPlatforms';
-import {AdPlan,ProvisionStep,RejectedAdWrite} from './adProvisionTypes';
+import {AdPlan,bookingChannels,bookingProvider,BookingChannel,ProvisionStep,RejectedAdWrite} from './adProvisionTypes';
 import {adAsset,releaseAdAssets} from './campaignAdMedia';
-import {campaigns,currentItems,problem,stamp} from './campaignOffers';
+import {matchesAdPage} from './creatorAdvertising';
+import {campaignRef,campaigns,currentItems,problem,stamp} from './campaignOffers';
 import {baseUrl,expireOffer} from './campaignPayments';
-import {Candidate} from './campaignSeats';
+import {Candidate,ownerQuote} from './campaignSeats';
 import {activeProjectId} from './config';
 import {getMediaStripe} from './mediaCheckout';
 import {mediaKey} from './mediaPricing';
 import {provisionMetaCampaign} from './metaCampaignProvision';
 import {provisionTikTokCampaign} from './tiktokCampaignProvision';
 
-const channels=['meta','tiktok'] as const;
 type Doc=FirebaseFirestore.DocumentReference;
 type Snap=FirebaseFirestore.DocumentSnapshot;
-type SwitchAd=(campaign:Snap,channel:Channel,enable:boolean)=>Promise<void>;
+type SwitchAd=(campaign:Snap,channel:BookingChannel,enable:boolean)=>Promise<void>;
 const minutes=(n:number)=>n*60000;
 const del=()=>admin.firestore.FieldValue.delete();
 export const adJobs=()=>admin.firestore().collection('campaignAdJobs');
+
+async function checkedAdItems(tx:FirebaseFirestore.Transaction,c:Snap,items:Candidate[]=c.get('items')){
+  if(c.get('creatorLandingId')&&!matchesAdPage(c,await tx.get(campaignRef(c.get('creatorLandingId')))))
+    throw problem('Die beworbene Landingpage wurde geändert oder zurückgezogen.');
+  return currentItems(tx,c,true,items,true);
+}
 
 // Only the admin callable serves the private rendition. No public Storage token is issued.
 export async function readCampaignClip(ref:Doc,index:number,knownKey?:string,offset=0,partKey?:string) {
@@ -31,7 +37,7 @@ export async function readCampaignClip(ref:Doc,index:number,knownKey?:string,off
       throw problem('Für diese Kampagne ist keine Videoanzeige verfügbar.');
     const items=c.get('items') as Candidate[], item=items[index];
     if(!Number.isInteger(index)||!item||!c.get('confirmed').includes(item.ownerId))throw problem('Unbekannter Kampagnenplatz.');
-    await currentItems(tx,c,true,[item],true);
+    await checkedAdItems(tx,c,[item]);
     const clip=state.get('clips')?.[index];
     if(!clip){
       if(c.get('adBooking')==='attention')throw problem(c.get('deliveryError')||'Die Vorbereitung der Videoanzeigen ist noch offen.');
@@ -65,7 +71,7 @@ function requireLease(job:Snap,lease:string) {
 
 // Persist an intent before every POST. An ambiguous result permits only a lookup
 // by the same provider object name. Even a lost HTTP response cannot double-book a budget.
-export function provisionJournal(job:Doc,lease:string,channel:Channel):ProvisionStep {
+export function provisionJournal(job:Doc,lease:string,channel:BookingChannel):ProvisionStep {
   return async (key,find,create)=>{
     const ref=job.collection('operations').doc(mediaKey([channel,key]));
     const initial=await ref.get();
@@ -96,14 +102,15 @@ export function provisionJournal(job:Doc,lease:string,channel:Channel):Provision
 async function verifyFunding(c:Snap) {
   const items=c.get('items') as Candidate[],confirmed=c.get('confirmed') as string[];
   if(c.get('paid')!==true || !Array.isArray(items) || items.length!==c.get('seatLimit') ||
-     items.length<1||items.length>4||confirmed.length!==items.length||new Set(confirmed).size!==items.length||
+     items.length<1||items.length>4||new Set(confirmed).size!==confirmed.length||new Set(items.map(i=>i.ownerId)).size!==confirmed.length||
      !confirmed.every(uid=>items.some(i=>i.ownerId===uid)))throw problem('Die bezahlte Besetzung ist unvollständig.');
   const db=c.ref.firestore,orders=await db.getAll(...confirmed.map(uid=>db.doc('promotionPayments/'+mediaKey(['owner',c.id,uid]))));
   const consents=await db.getAll(...confirmed.map(uid=>c.ref.collection('consents').doc(uid)));
   const modes=new Set<boolean>();
   for(const [i,o] of orders.entries()){
+    const quote=ownerQuote(c,confirmed[i]);
     if(o.get('state')!=='paid'||o.get('uid')!==confirmed[i]||o.get('offerId')!==c.id||o.get('sponsor')===true||
-      o.get('budget')!==c.get('ownerBudget')||!o.get('intent')||consents[i].get('signature')!==c.get('signature'))
+      o.get('budget')!==quote.ownerBudget||(c.get('positioned')&&(o.get('fee')!==quote.ownerFee||consents[i].get('net')!==quote.net))||!o.get('intent')||consents[i].get('signature')!==c.get('signature'))
       throw problem('Zahlung oder Werbefreigabe eines Platzes fehlt.');
     let live=o.get('livePayment');
     if(typeof live!=='boolean'){
@@ -116,7 +123,11 @@ async function verifyFunding(c:Snap) {
     modes.add(live);
   }
   const meta=c.get('metaBudget'),tiktok=c.get('tiktokBudget');
-  if(![meta,tiktok].every(n=>Number.isSafeInteger(n)&&n>0)||meta+tiktok!==items.length*c.get('ownerBudget')||modes.size!==1)
+  if(c.get('facebookBudget')!=null){
+    const amounts=[c.get('facebookBudget'),c.get('instagramBudget')];
+    if(!amounts.every(n=>Number.isSafeInteger(n)&&n>=0)||amounts[0]+amounts[1]!==meta)throw problem('Die Budgets für Facebook und Instagram stimmen nicht mit der Finanzierung überein.');
+  }
+  if(![meta,tiktok].every(n=>Number.isSafeInteger(n)&&(c.get('creatorLandingId')?n>=0:n>0))||meta+tiktok!==items.length*c.get('ownerBudget')||modes.size!==1)
     throw problem('Budgetaufteilung oder Zahlungsmodus ist inkonsistent.');
   return modes.has(true);
 }
@@ -125,17 +136,18 @@ async function verifyFunding(c:Snap) {
 // An unbound edition already collecting payments pins them upon first delivery.
 async function pinnedAccounts(c:Snap) {
   if(c.get('adConnections'))return c.get('adConnections') as Record<Channel,string>;
-  const [meta,tiktok]=await Promise.all(channels.map(ch=>getAutomaticRevision(ch)));
+  const [meta,tiktok]=await Promise.all([getAutomaticRevision('meta'),getAutomaticRevision('tiktok')]);
   await c.ref.update({adConnections:{meta,tiktok}});
   return {meta,tiktok};
 }
 
 async function prepareClips(c:Snap,job:Doc,lease:string) {
-  const freshItems=()=>c.ref.firestore.runTransaction(tx=>currentItems(tx,c,true,c.get('items'),true),{readOnly:true});
+  const freshItems=()=>c.ref.firestore.runTransaction(tx=>checkedAdItems(tx,c),{readOnly:true});
   const offers=await freshItems(), items=c.get('items') as Candidate[];
   const assets:AdPlan['assets']=[];
   for(const [i,offer] of offers.entries()){
-    assets.push(await adAsset(c.id,items[i],offer,c.get('page.color'),async()=>(await freshItems())[i]));
+    const prior=items.findIndex(item=>item.version===items[i].version);
+    assets.push(prior<i?assets[prior]:await adAsset(c.id,items[i],offer,c.get('page.color'),async()=>(await freshItems())[i]));
   }
   await job.firestore.runTransaction(async tx=>{
     const [lock,latest]=await tx.getAll(job,c.ref);
@@ -144,42 +156,45 @@ async function prepareClips(c:Snap,job:Doc,lease:string) {
     if(latest.get('status')!=='funded'||latest.get('signature')!==c.get('signature')||Date.now()>=latest.get('end')||
        lineup.length!==items.length||lineup.some((item,i)=>item.version!==items[i].version))
       throw problem('Die bestätigte Besetzung hat sich geändert.');
-    await currentItems(tx,latest,true,lineup,true);
+    await checkedAdItems(tx,latest,lineup);
     const clips=assets.map((asset,i)=>({key:asset.key,version:items[i].version}));
     const prior=lock.get('clips') as typeof clips|undefined;
     if(prior && clips.some((clip,i)=>prior[i]?.key!==clip.key))throw problem('Die freigegebenen Anzeigenmedien haben sich geändert.');
     tx.update(job,{clips});
   });
-  return assets;
+  return [...new Map(assets.map(asset=>[asset.key,asset])).values()];
 }
 
 async function supply(c:Snap,job:Doc,lease:string,assets:AdPlan['assets']) {
   const revisions=await pinnedAccounts(c);
-  const landing=new URL('/promotion.html',baseUrl());landing.searchParams.set('campaign',c.id);
+  const landingId=c.get('creatorLandingId')||c.id;
+  const landing=new URL('/promotion.html',baseUrl());landing.searchParams.set('campaign',landingId);
   if(landing.protocol!=='https:')throw problem('Eine öffentliche HTTPS-Onepager-URL ist erforderlich.');
-  const planKey=mediaKey([activeProjectId(),c.id,c.get('signature'),landing.href,revisions.meta,revisions.tiktok,...assets.map(a=>a.key)]);
+  const planKey=mediaKey([activeProjectId(),c.id,c.get('signature'),landing.href,revisions.meta||'',revisions.tiktok||'',...assets.map(a=>a.key)]);
   await job.firestore.runTransaction(async tx=>{
     const lock=await tx.get(job);requireLease(lock,lease);
     if(lock.get('planKey')&&lock.get('planKey')!==planKey)throw problem('Die freigegebenen Anzeigenmedien haben sich während der Buchung geändert.');
     tx.update(job,{planKey});
   });
-  const prepared=await Promise.allSettled(channels.map(async channel=>{
+  const prepared=await Promise.allSettled(bookingChannels(c).map(async channel=>{
     if(c.get(channel)&&c.get('creativeVersions.'+channel))return;
-    const plan:AdPlan={key:planKey,title:c.get('page.title'),message:c.get('page.description')||c.get('page.title'),
+    const provider=bookingProvider(channel);
+    const placement=channel==='facebook'||channel==='instagram'?channel:undefined;
+    const plan:AdPlan={key:placement?mediaKey([planKey,placement]):planKey,placement,title:c.get('page.title'),message:c.get('page.description')||c.get('page.title'),
       landingUrl:landing.href,start:c.get('start'),end:c.get('end'),budgetCents:c.get(channel+'Budget'),assets};
     if(Date.now()>=plan.end)throw problem('Die Kampagnenlaufzeit ist beendet.');
     const journal=provisionJournal(job,lease,channel);
-    const account=await getAutomaticConnection(channel,revisions[channel]);
+    const account=await getAutomaticConnection(provider,revisions[provider]);
     const id=account.channel==='meta'?await provisionMetaCampaign(plan,account,journal):await provisionTikTokCampaign(plan,account,journal);
     const remote=await readAd(account,id);
     if(remote.state!=='paused'||remote.budget!==plan.budgetCents)throw problem('Anzeigenbudget oder Plattformstatus weicht vom Auftrag ab.');
-    const version=await creativeVersion(account,id,c.id,true);
+    const version=await creativeVersion(account,id,landingId,true,placement);
     await job.firestore.runTransaction(async tx=>{
-      const binding=c.ref.firestore.doc('campaignProviderBindings/'+channel+'_'+id);
+      const binding=c.ref.firestore.doc('campaignProviderBindings/'+provider+'_'+id);
       const [lock,latest,prior]=await tx.getAll(job,c.ref,binding);requireLease(lock,lease);
-      if(latest.get('status')!=='funded'||(latest.get(channel)&&latest.get(channel)!==id)||(prior.exists&&prior.get('campaignId')!==c.id))
+      if(latest.get('status')!=='funded'||(latest.get(channel)&&latest.get(channel)!==id)||(prior.exists&&(prior.get('campaignId')!==c.id||(placement&&prior.get('placement')!==placement))))
         throw problem('Diese Anzeigen gehören zu einer anderen Buchung.');
-      tx.set(binding,{campaignId:c.id});
+      tx.set(binding,{campaignId:c.id,...(placement&&{placement})});
       tx.update(c.ref,{[channel]:id,['creativeVersions.'+channel]:version,[channel+'Error']:null});
     });
   }));
@@ -188,7 +203,7 @@ async function supply(c:Snap,job:Doc,lease:string,assets:AdPlan['assets']) {
 
 async function finishWindow(c:Snap,switchAd:SwitchAd) {
   let activated=0;
-  for(const channel of channels){
+  for(const channel of bookingChannels(c)){
     if(!c.get(channel+'State'))continue;
     // A lost acknowledgement can conceal spend. Keep its payment for review.
     activated++;
@@ -228,10 +243,10 @@ async function processJob(job:Doc,lease:string,switchAd:SwitchAd):Promise<number
     if(Date.now()<c.get('start'))return c.get('start');
     // Native scheduling was accepted before launch. Check that a medium or
     // seller has not been withdrawn in the intervening days.
-    try{await ref.firestore.runTransaction(tx=>currentItems(tx,c,true,c.get('items'),true),{readOnly:true});}
+    try{await ref.firestore.runTransaction(tx=>checkedAdItems(tx,c),{readOnly:true});}
     catch(error){
       if(!['failed-precondition','not-found','permission-denied'].includes(String((error as {code?:string}).code)))throw error;
-      for(const channel of channels){
+      for(const channel of bookingChannels(c)){
         await switchAd(c,channel,false);
         await ref.update({[channel+'State']:'stopped'});
       }
@@ -247,12 +262,12 @@ async function processJob(job:Doc,lease:string,switchAd:SwitchAd):Promise<number
     if(!jobState.get('clips'))await prepareClips(c,job,lease);
     await ref.update({adBooking:'test',deliveryError:null});return end;
   }
-  if(!channels.every(ch=>c.get(ch)&&c.get('creativeVersions.'+ch))){
+  if(!bookingChannels(c).every(ch=>c.get(ch)&&c.get('creativeVersions.'+ch))){
     await supply(c,job,lease,await prepareClips(c,job,lease));
     c=await ref.get();
   }
-  await ref.firestore.runTransaction(tx=>currentItems(tx,c,true,c.get('items'),true),{readOnly:true});
-  for(const channel of channels){
+  await ref.firestore.runTransaction(tx=>checkedAdItems(tx,c),{readOnly:true});
+  for(const channel of bookingChannels(c)){
     c=await ref.get();
     if(Date.now()>=end)throw problem('Die Kampagnenlaufzeit ist beendet.');
     if(c.get(channel+'State')==='submitted')continue;

@@ -43,18 +43,24 @@ const adConnections_1 = require("./adConnections");
 const adPlatforms_1 = require("./adPlatforms");
 const adProvisionTypes_1 = require("./adProvisionTypes");
 const campaignAdMedia_1 = require("./campaignAdMedia");
+const creatorAdvertising_1 = require("./creatorAdvertising");
 const campaignOffers_1 = require("./campaignOffers");
 const campaignPayments_1 = require("./campaignPayments");
+const campaignSeats_1 = require("./campaignSeats");
 const config_1 = require("./config");
 const mediaCheckout_1 = require("./mediaCheckout");
 const mediaPricing_1 = require("./mediaPricing");
 const metaCampaignProvision_1 = require("./metaCampaignProvision");
 const tiktokCampaignProvision_1 = require("./tiktokCampaignProvision");
-const channels = ['meta', 'tiktok'];
 const minutes = (n) => n * 60000;
 const del = () => admin.firestore.FieldValue.delete();
 const adJobs = () => admin.firestore().collection('campaignAdJobs');
 exports.adJobs = adJobs;
+async function checkedAdItems(tx, c, items = c.get('items')) {
+    if (c.get('creatorLandingId') && !(0, creatorAdvertising_1.matchesAdPage)(c, await tx.get((0, campaignOffers_1.campaignRef)(c.get('creatorLandingId')))))
+        throw (0, campaignOffers_1.problem)('Die beworbene Landingpage wurde geändert oder zurückgezogen.');
+    return (0, campaignOffers_1.currentItems)(tx, c, true, items, true);
+}
 // Only the admin callable serves the private rendition. No public Storage token is issued.
 async function readCampaignClip(ref, index, knownKey, offset = 0, partKey) {
     const job = (0, exports.adJobs)().doc(ref.id);
@@ -67,7 +73,7 @@ async function readCampaignClip(ref, index, knownKey, offset = 0, partKey) {
         const items = c.get('items'), item = items[index];
         if (!Number.isInteger(index) || !item || !c.get('confirmed').includes(item.ownerId))
             throw (0, campaignOffers_1.problem)('Unbekannter Kampagnenplatz.');
-        await (0, campaignOffers_1.currentItems)(tx, c, true, [item], true);
+        await checkedAdItems(tx, c, [item]);
         const clip = (_a = state.get('clips')) === null || _a === void 0 ? void 0 : _a[index];
         if (!clip) {
             if (c.get('adBooking') === 'attention')
@@ -149,15 +155,16 @@ async function verifyFunding(c) {
     var _a;
     const items = c.get('items'), confirmed = c.get('confirmed');
     if (c.get('paid') !== true || !Array.isArray(items) || items.length !== c.get('seatLimit') ||
-        items.length < 1 || items.length > 4 || confirmed.length !== items.length || new Set(confirmed).size !== items.length ||
+        items.length < 1 || items.length > 4 || new Set(confirmed).size !== confirmed.length || new Set(items.map(i => i.ownerId)).size !== confirmed.length ||
         !confirmed.every(uid => items.some(i => i.ownerId === uid)))
         throw (0, campaignOffers_1.problem)('Die bezahlte Besetzung ist unvollständig.');
     const db = c.ref.firestore, orders = await db.getAll(...confirmed.map(uid => db.doc('promotionPayments/' + (0, mediaPricing_1.mediaKey)(['owner', c.id, uid]))));
     const consents = await db.getAll(...confirmed.map(uid => c.ref.collection('consents').doc(uid)));
     const modes = new Set();
     for (const [i, o] of orders.entries()) {
+        const quote = (0, campaignSeats_1.ownerQuote)(c, confirmed[i]);
         if (o.get('state') !== 'paid' || o.get('uid') !== confirmed[i] || o.get('offerId') !== c.id || o.get('sponsor') === true ||
-            o.get('budget') !== c.get('ownerBudget') || !o.get('intent') || consents[i].get('signature') !== c.get('signature'))
+            o.get('budget') !== quote.ownerBudget || (c.get('positioned') && (o.get('fee') !== quote.ownerFee || consents[i].get('net') !== quote.net)) || !o.get('intent') || consents[i].get('signature') !== c.get('signature'))
             throw (0, campaignOffers_1.problem)('Zahlung oder Werbefreigabe eines Platzes fehlt.');
         let live = o.get('livePayment');
         if (typeof live !== 'boolean') {
@@ -171,7 +178,12 @@ async function verifyFunding(c) {
         modes.add(live);
     }
     const meta = c.get('metaBudget'), tiktok = c.get('tiktokBudget');
-    if (![meta, tiktok].every(n => Number.isSafeInteger(n) && n > 0) || meta + tiktok !== items.length * c.get('ownerBudget') || modes.size !== 1)
+    if (c.get('facebookBudget') != null) {
+        const amounts = [c.get('facebookBudget'), c.get('instagramBudget')];
+        if (!amounts.every(n => Number.isSafeInteger(n) && n >= 0) || amounts[0] + amounts[1] !== meta)
+            throw (0, campaignOffers_1.problem)('Die Budgets für Facebook und Instagram stimmen nicht mit der Finanzierung überein.');
+    }
+    if (![meta, tiktok].every(n => Number.isSafeInteger(n) && (c.get('creatorLandingId') ? n >= 0 : n > 0)) || meta + tiktok !== items.length * c.get('ownerBudget') || modes.size !== 1)
         throw (0, campaignOffers_1.problem)('Budgetaufteilung oder Zahlungsmodus ist inkonsistent.');
     return modes.has(true);
 }
@@ -180,16 +192,17 @@ async function verifyFunding(c) {
 async function pinnedAccounts(c) {
     if (c.get('adConnections'))
         return c.get('adConnections');
-    const [meta, tiktok] = await Promise.all(channels.map(ch => (0, adConnections_1.getAutomaticRevision)(ch)));
+    const [meta, tiktok] = await Promise.all([(0, adConnections_1.getAutomaticRevision)('meta'), (0, adConnections_1.getAutomaticRevision)('tiktok')]);
     await c.ref.update({ adConnections: { meta, tiktok } });
     return { meta, tiktok };
 }
 async function prepareClips(c, job, lease) {
-    const freshItems = () => c.ref.firestore.runTransaction(tx => (0, campaignOffers_1.currentItems)(tx, c, true, c.get('items'), true), { readOnly: true });
+    const freshItems = () => c.ref.firestore.runTransaction(tx => checkedAdItems(tx, c), { readOnly: true });
     const offers = await freshItems(), items = c.get('items');
     const assets = [];
     for (const [i, offer] of offers.entries()) {
-        assets.push(await (0, campaignAdMedia_1.adAsset)(c.id, items[i], offer, c.get('page.color'), async () => (await freshItems())[i]));
+        const prior = items.findIndex(item => item.version === items[i].version);
+        assets.push(prior < i ? assets[prior] : await (0, campaignAdMedia_1.adAsset)(c.id, items[i], offer, c.get('page.color'), async () => (await freshItems())[i]));
     }
     await job.firestore.runTransaction(async (tx) => {
         const [lock, latest] = await tx.getAll(job, c.ref);
@@ -198,22 +211,23 @@ async function prepareClips(c, job, lease) {
         if (latest.get('status') !== 'funded' || latest.get('signature') !== c.get('signature') || Date.now() >= latest.get('end') ||
             lineup.length !== items.length || lineup.some((item, i) => item.version !== items[i].version))
             throw (0, campaignOffers_1.problem)('Die bestätigte Besetzung hat sich geändert.');
-        await (0, campaignOffers_1.currentItems)(tx, latest, true, lineup, true);
+        await checkedAdItems(tx, latest, lineup);
         const clips = assets.map((asset, i) => ({ key: asset.key, version: items[i].version }));
         const prior = lock.get('clips');
         if (prior && clips.some((clip, i) => { var _a; return ((_a = prior[i]) === null || _a === void 0 ? void 0 : _a.key) !== clip.key; }))
             throw (0, campaignOffers_1.problem)('Die freigegebenen Anzeigenmedien haben sich geändert.');
         tx.update(job, { clips });
     });
-    return assets;
+    return [...new Map(assets.map(asset => [asset.key, asset])).values()];
 }
 async function supply(c, job, lease, assets) {
     const revisions = await pinnedAccounts(c);
+    const landingId = c.get('creatorLandingId') || c.id;
     const landing = new URL('/promotion.html', (0, campaignPayments_1.baseUrl)());
-    landing.searchParams.set('campaign', c.id);
+    landing.searchParams.set('campaign', landingId);
     if (landing.protocol !== 'https:')
         throw (0, campaignOffers_1.problem)('Eine öffentliche HTTPS-Onepager-URL ist erforderlich.');
-    const planKey = (0, mediaPricing_1.mediaKey)([(0, config_1.activeProjectId)(), c.id, c.get('signature'), landing.href, revisions.meta, revisions.tiktok, ...assets.map(a => a.key)]);
+    const planKey = (0, mediaPricing_1.mediaKey)([(0, config_1.activeProjectId)(), c.id, c.get('signature'), landing.href, revisions.meta || '', revisions.tiktok || '', ...assets.map(a => a.key)]);
     await job.firestore.runTransaction(async (tx) => {
         const lock = await tx.get(job);
         requireLease(lock, lease);
@@ -221,27 +235,29 @@ async function supply(c, job, lease, assets) {
             throw (0, campaignOffers_1.problem)('Die freigegebenen Anzeigenmedien haben sich während der Buchung geändert.');
         tx.update(job, { planKey });
     });
-    const prepared = await Promise.allSettled(channels.map(async (channel) => {
+    const prepared = await Promise.allSettled((0, adProvisionTypes_1.bookingChannels)(c).map(async (channel) => {
         if (c.get(channel) && c.get('creativeVersions.' + channel))
             return;
-        const plan = { key: planKey, title: c.get('page.title'), message: c.get('page.description') || c.get('page.title'),
+        const provider = (0, adProvisionTypes_1.bookingProvider)(channel);
+        const placement = channel === 'facebook' || channel === 'instagram' ? channel : undefined;
+        const plan = { key: placement ? (0, mediaPricing_1.mediaKey)([planKey, placement]) : planKey, placement, title: c.get('page.title'), message: c.get('page.description') || c.get('page.title'),
             landingUrl: landing.href, start: c.get('start'), end: c.get('end'), budgetCents: c.get(channel + 'Budget'), assets };
         if (Date.now() >= plan.end)
             throw (0, campaignOffers_1.problem)('Die Kampagnenlaufzeit ist beendet.');
         const journal = provisionJournal(job, lease, channel);
-        const account = await (0, adConnections_1.getAutomaticConnection)(channel, revisions[channel]);
+        const account = await (0, adConnections_1.getAutomaticConnection)(provider, revisions[provider]);
         const id = account.channel === 'meta' ? await (0, metaCampaignProvision_1.provisionMetaCampaign)(plan, account, journal) : await (0, tiktokCampaignProvision_1.provisionTikTokCampaign)(plan, account, journal);
         const remote = await (0, adPlatforms_1.readAd)(account, id);
         if (remote.state !== 'paused' || remote.budget !== plan.budgetCents)
             throw (0, campaignOffers_1.problem)('Anzeigenbudget oder Plattformstatus weicht vom Auftrag ab.');
-        const version = await (0, adPlatforms_1.creativeVersion)(account, id, c.id, true);
+        const version = await (0, adPlatforms_1.creativeVersion)(account, id, landingId, true, placement);
         await job.firestore.runTransaction(async (tx) => {
-            const binding = c.ref.firestore.doc('campaignProviderBindings/' + channel + '_' + id);
+            const binding = c.ref.firestore.doc('campaignProviderBindings/' + provider + '_' + id);
             const [lock, latest, prior] = await tx.getAll(job, c.ref, binding);
             requireLease(lock, lease);
-            if (latest.get('status') !== 'funded' || (latest.get(channel) && latest.get(channel) !== id) || (prior.exists && prior.get('campaignId') !== c.id))
+            if (latest.get('status') !== 'funded' || (latest.get(channel) && latest.get(channel) !== id) || (prior.exists && (prior.get('campaignId') !== c.id || (placement && prior.get('placement') !== placement))))
                 throw (0, campaignOffers_1.problem)('Diese Anzeigen gehören zu einer anderen Buchung.');
-            tx.set(binding, { campaignId: c.id });
+            tx.set(binding, { campaignId: c.id, ...(placement && { placement }) });
             tx.update(c.ref, { [channel]: id, ['creativeVersions.' + channel]: version, [channel + 'Error']: null });
         });
     }));
@@ -251,7 +267,7 @@ async function supply(c, job, lease, assets) {
 }
 async function finishWindow(c, switchAd) {
     let activated = 0;
-    for (const channel of channels) {
+    for (const channel of (0, adProvisionTypes_1.bookingChannels)(c)) {
         if (!c.get(channel + 'State'))
             continue;
         // A lost acknowledgement can conceal spend. Keep its payment for review.
@@ -302,12 +318,12 @@ async function processJob(job, lease, switchAd) {
         // Native scheduling was accepted before launch. Check that a medium or
         // seller has not been withdrawn in the intervening days.
         try {
-            await ref.firestore.runTransaction(tx => (0, campaignOffers_1.currentItems)(tx, c, true, c.get('items'), true), { readOnly: true });
+            await ref.firestore.runTransaction(tx => checkedAdItems(tx, c), { readOnly: true });
         }
         catch (error) {
             if (!['failed-precondition', 'not-found', 'permission-denied'].includes(String(error.code)))
                 throw error;
-            for (const channel of channels) {
+            for (const channel of (0, adProvisionTypes_1.bookingChannels)(c)) {
                 await switchAd(c, channel, false);
                 await ref.update({ [channel + 'State']: 'stopped' });
             }
@@ -325,12 +341,12 @@ async function processJob(job, lease, switchAd) {
         await ref.update({ adBooking: 'test', deliveryError: null });
         return end;
     }
-    if (!channels.every(ch => c.get(ch) && c.get('creativeVersions.' + ch))) {
+    if (!(0, adProvisionTypes_1.bookingChannels)(c).every(ch => c.get(ch) && c.get('creativeVersions.' + ch))) {
         await supply(c, job, lease, await prepareClips(c, job, lease));
         c = await ref.get();
     }
-    await ref.firestore.runTransaction(tx => (0, campaignOffers_1.currentItems)(tx, c, true, c.get('items'), true), { readOnly: true });
-    for (const channel of channels) {
+    await ref.firestore.runTransaction(tx => checkedAdItems(tx, c), { readOnly: true });
+    for (const channel of (0, adProvisionTypes_1.bookingChannels)(c)) {
         c = await ref.get();
         if (Date.now() >= end)
             throw (0, campaignOffers_1.problem)('Die Kampagnenlaufzeit ist beendet.');

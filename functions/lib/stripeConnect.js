@@ -39,15 +39,11 @@ const admin = __importStar(require("firebase-admin"));
 const creditPayout_1 = require("./creditPayout");
 const sellerOnboarding_1 = require("./sellerOnboarding");
 const stripeAccountOwner_1 = require("./stripeAccountOwner");
+const stripeEnvironment_1 = require("./stripeEnvironment");
 // Stripe nur initialisieren wenn Secret Key vorhanden
 const getStripe = () => {
-    var _a;
-    const secretKey = (process.env.STRIPE_SECRET_KEY || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.secret_key) || '').trim();
-    if (!secretKey) {
-        throw new functions.https.HttpsError('failed-precondition', 'Stripe Secret Key nicht konfiguriert');
-    }
     const Stripe = require('stripe');
-    return new Stripe(secretKey);
+    return new Stripe((0, stripeEnvironment_1.stripeKey)());
 };
 /**
  * Erstellt Stripe Connected Account für Verkäufer (Seller Onboarding)
@@ -61,14 +57,12 @@ exports.createConnectedAccount = functions
     return (0, sellerOnboarding_1.startSellerOnboarding)(getStripe(), context.auth.uid, data !== null && data !== void 0 ? data : {}, context.rawRequest.get('origin'));
 });
 exports.stripeConnectWebhook = functions
+    .runWith({ secrets: ['HAUAU_STRIPE_CONNECT_SIGNING_SECRET'] })
     .region('us-central1')
     .https.onRequest(async (req, res) => {
-    var _a;
     const sig = req.headers['stripe-signature'];
     // Eigener Secret für CONNECT‑Webhook, damit Checkout und Connect getrennte Secrets nutzen können
-    const webhookSecret = (process.env.STRIPE_CONNECT_WEBHOOK_SECRET
-        || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.connect_webhook_secret)
-        || '').trim();
+    const webhookSecret = (0, stripeEnvironment_1.signingSecret)(process.env.HAUAU_STRIPE_CONNECT_SIGNING_SECRET, () => { var _a; return process.env.STRIPE_CONNECT_WEBHOOK_SECRET || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.connect_webhook_secret); });
     if (!webhookSecret) {
         res.status(500).send('Webhook Secret nicht konfiguriert');
         return;
@@ -80,10 +74,14 @@ exports.stripeConnectWebhook = functions
         event = stripe.webhooks.constructEvent(req.rawBody || req.raw || req.body, sig, webhookSecret);
     }
     catch (err) {
-        res.status(400).send(`Webhook Error: ${err.message}`);
+        res.status(400).send('Invalid webhook signature');
         return;
     }
     try {
+        if (!(0, stripeEnvironment_1.stripeModeMatches)(event.livemode)) {
+            res.json({ received: true });
+            return;
+        }
         const t = String(event.type || '');
         if (t === 'account.updated' ||
             t.startsWith('v2.core.account.updated') ||

@@ -35,9 +35,48 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.reconcileSaleEvent = reconcileSaleEvent;
 const admin = __importStar(require("firebase-admin"));
+const campaignCartAmounts_1 = require("./campaignCartAmounts");
 const marketWallet_1 = require("./marketWallet");
 const idOf = (value) => typeof value === 'string' ? value : value === null || value === void 0 ? void 0 : value.id;
+// An order may be partially refunded more than once. Allocate cumulative
+// movements so the last refunded cent reconciles with the original purchase.
+async function splitEuroMovement(route, row, weights) {
+    if (row.currency !== 'eur' || !Number.isSafeInteger(row.amount) || !Number.isSafeInteger(row.fee))
+        throw Error('Invalid euro settlement');
+    return route.firestore.runTransaction(async (tx) => {
+        const allocation = route.collection('allocations').doc(row.id);
+        const [previous, order] = await tx.getAll(allocation, route);
+        if (previous.exists)
+            return previous.get('shares');
+        const before = Number(order.get('grossChange') || 0), after = before + row.amount;
+        const prior = (0, campaignCartAmounts_1.splitCartAmount)(before, weights);
+        const shares = (0, campaignCartAmounts_1.splitCartAmount)(after, weights).map((n, i) => n - prior[i]);
+        tx.create(allocation, { shares, amount: row.amount, fee: row.fee, currency: row.currency });
+        tx.update(route, { grossChange: after, processingChange: admin.firestore.FieldValue.increment(shares[shares.length - 1]),
+            stripeFeeChange: admin.firestore.FieldValue.increment(row.fee) });
+        return shares;
+    });
+}
 async function applyMovements(route, amounts, refund) {
+    const settlement = (await route.get()).data();
+    const parts = settlement === null || settlement === void 0 ? void 0 : settlement.cartLines;
+    if (parts === null || parts === void 0 ? void 0 : parts.length) {
+        const weights = parts.map(line => line.weight);
+        const shares = [];
+        if (settlement === null || settlement === void 0 ? void 0 : settlement.processingCents) {
+            for (const row of amounts)
+                shares.push(await splitEuroMovement(route, row, [...weights, settlement.processingCents]));
+        }
+        for (let i = 0; i < parts.length; i++) {
+            const adjusted = amounts.map((row, k) => {
+                var _a, _b;
+                return ({ ...row, amount: (_b = (_a = shares[k]) === null || _a === void 0 ? void 0 : _a[i]) !== null && _b !== void 0 ? _b : (0, campaignCartAmounts_1.splitCartAmount)(row.amount, weights)[i],
+                    fee: (settlement === null || settlement === void 0 ? void 0 : settlement.processingCents) ? 0 : (0, campaignCartAmounts_1.splitCartAmount)(row.fee, weights)[i] });
+            });
+            await applyMovements(route.collection('lines').doc(parts[i].id), adjusted, refund);
+        }
+        return;
+    }
     const unique = [...new Map(amounts.map(row => [row.id, row])).values()];
     if (!unique.length)
         return;
@@ -45,7 +84,7 @@ async function applyMovements(route, amounts, refund) {
         throw Error('Non-EUR or invalid seller settlement');
     }
     await route.firestore.runTransaction(async (tx) => {
-        var _a;
+        var _a, _b;
         const original = (await tx.get(route)).data();
         if (!original)
             throw Error('Sale settlement not recorded');
@@ -68,7 +107,7 @@ async function applyMovements(route, amounts, refund) {
                 amount: row.amount, stripeFee: row.fee, kind: row.type, createdAt: now });
         }
         const retained = Math.max(0, Math.min(original.gross, original.gross + grossChange));
-        const platformFee = Math.round(retained / 10);
+        const platformFee = (0, marketWallet_1.mediaCommission)(retained, (_b = original.minimumFeeCents) !== null && _b !== void 0 ? _b : 0);
         const net = retained - platformFee - original.saleFee - refundFee;
         const correction = net - original.net;
         tx.update(route, { grossChange, refundFee, net });
@@ -79,7 +118,7 @@ async function applyMovements(route, amounts, refund) {
         if (correction) {
             const funds = (0, marketWallet_1.postSellerFunds)(account.data(), correction);
             tx.update(seller, { ...funds.changes, totalEarnings: admin.firestore.FieldValue.increment(correction / 100) });
-            tx.create(seller.collection('transactions').doc('adj_' + fresh[0].id), { type: 'wallet_adjustment',
+            tx.create(seller.collection('transactions').doc('adj_' + fresh[0].id + (route.parent.id === 'lines' ? '_' + route.id : '')), { type: 'wallet_adjustment',
                 action: correction < 0 ? 'sale_reversal' : 'sale_reinstated', credits: funds.walletDelta, creditUnit: 'cent',
                 sellerAdjustmentCents: correction, saleId: original.saleId, userId: seller.id, status: 'completed', createdAt: now });
         }
@@ -105,7 +144,7 @@ async function applyDispute(stripe, route, id) {
 /** Both supported signed webhook endpoints share the same immutable movement IDs.
  * A reversal may arrive before its checkout webhook, in which case Stripe retries. */
 async function reconcileSaleEvent(event, stripe) {
-    var _a, _b;
+    var _a, _b, _c;
     const object = event.data.object;
     let charge;
     if (object.object === 'refund')
@@ -123,7 +162,13 @@ async function reconcileSaleEvent(event, stripe) {
             return;
         const session = (await stripe.checkout.sessions.list({ payment_intent: intent, limit: 1 })).data[0];
         const orderKey = (_a = session === null || session === void 0 ? void 0 : session.metadata) === null || _a === void 0 ? void 0 : _a.orderKey;
-        if (((_b = session === null || session === void 0 ? void 0 : session.metadata) === null || _b === void 0 ? void 0 : _b.type) !== 'media_purchase' || !orderKey)
+        if (((_b = session === null || session === void 0 ? void 0 : session.metadata) === null || _b === void 0 ? void 0 : _b.type) === 'campaign_cart' && orderKey) {
+            const cart = await db.collection('campaignMediaOrders').doc(orderKey).get();
+            if (!cart.exists || ['refunding', 'refunded'].includes(cart.get('state')))
+                return;
+            throw Error('Awaiting cart settlement');
+        }
+        if (((_c = session === null || session === void 0 ? void 0 : session.metadata) === null || _c === void 0 ? void 0 : _c.type) !== 'media_purchase' || !orderKey)
             return;
         const order = await db.collection('mediaCheckoutOrders').doc(orderKey).get();
         if (!order.exists || !order.get('deliveryConsent') || order.get('duplicate'))

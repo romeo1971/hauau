@@ -50,6 +50,28 @@ export function mediaViewer(){
   // server checks current access and object generation before we display them.
   const reuseMs=30_000;
   let active,turn=0,session=0,scope=0,closing=false,pressedOutside=false;
+  const observedTiles=new WeakMap(),tiles=new WeakMap(),inView=new Set(),tileQueue=new Set();
+  let loadingTiles=0;
+  function pumpTiles(){
+    while(loadingTiles<2&&tileQueue.size&&!document.hidden){
+      const target=tileQueue.values().next().value;tileQueue.delete(target);
+      const row=tiles.get(target);if(!row||!inView.has(target))continue;
+      loadingTiles++;
+      row.paint().catch(()=>{}).finally(()=>{loadingTiles--;pumpTiles();});
+    }
+  }
+  const tileVisibility=new IntersectionObserver(entries=>{
+    for(const {target,isIntersecting} of entries){
+      if(!tiles.has(target))continue;
+      if(isIntersecting){inView.add(target);tileQueue.add(target);}
+      else{inView.delete(target);tileQueue.delete(target);}
+    }
+    pumpTiles();
+  });
+  function unbindTile(trigger){
+    trigger=observedTiles.get(trigger)||trigger;
+    tileVisibility.unobserve(trigger);inView.delete(trigger);tileQueue.delete(trigger);tiles.delete(trigger);
+  }
   const visibility=new IntersectionObserver(entries=>{
     for(const {target,isIntersecting} of entries){
       const row=videoRows.get(target);
@@ -63,6 +85,7 @@ export function mediaViewer(){
     }
   }
   function clearRecent(){
+    document.querySelectorAll('.file-thumb canvas').forEach(canvas=>canvas.remove());
     for(const entry of recent.values())dispose(entry);
     recent.clear();
   }
@@ -75,9 +98,13 @@ export function mediaViewer(){
   }
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden){
+      document.querySelectorAll('.file-thumb canvas').forEach(canvas=>canvas.remove());
       scope++;pending.clear();
       if(dialog.open){detach();body.textContent=loading();}
-    }else if(dialog.open){active?.();}
+    }else{
+      for(const target of inView)tileQueue.add(target);pumpTiles();
+      if(dialog.open)active?.();
+    }
   });
 
   function detach(){
@@ -127,19 +154,24 @@ export function mediaViewer(){
     recent.delete(id);recent.set(id,entry);
     for(const [key,value] of recent){
       if(recent.size<=4)break;
-      if(key!==id && !body.contains(value.media??null) && (value.media?.tagName!=='VIDEO'||value.scope!==scope)){
+      if(key!==id && !body.contains(value.media??null) && ![...inView].some(target=>tiles.get(target)?.id===key) && (value.media?.tagName!=='VIDEO'||value.scope!==scope)){
         recent.delete(key);dispose(value);
       }
     }
     return entry;
   }
-  function request(id,item,ref){
+  function request(id,item,ref,firstFragment=false){
     if(pending.has(id))return pending.get(id);
     const generation=session,view=scope,prior=recent.get(id);
     const known=prior?.expires>Date.now()?prior.version:null;
-    const job=invoke('getMediaOfferPreview',{...ref,version:item.version??null,adminPreview:true,adminMediaView:true,knownVersion:known})
-      .then(result=>{
+    const input={...ref,version:item.version??null,adminPreview:true,adminMediaView:true,knownVersion:known};
+    const job=invoke('getMediaOfferPreview',{...input,firstFragment})
+      .then(async result=>{
         if(session!==generation||pending.get(id)!==job)return null;
+        if(result.head&&!globalThis.MediaSource?.isTypeSupported(result.mime)){
+          result=await invoke('getMediaOfferPreview',input);
+          if(session!==generation||pending.get(id)!==job)return null;
+        }
         return remember(id,item,result,known?prior:null,view,performance.now());
       }).catch(error=>{
         if(generation===session && pending.get(id)===job){
@@ -155,7 +187,7 @@ export function mediaViewer(){
     return job;
   }
 
-  function bind(trigger,item,ref,label,prepared,listScope,requestedAt){
+  function bind(trigger,item,ref,label,prepared,listScope,requestedAt,options={}){
     const id=JSON.stringify([ref.avatarId,ref.mediaType,ref.documentId,ref.mediaId,item.version]);
     const canWarmVideo=item.mediaType==='video';
     if(prepared?.head&&!globalThis.MediaSource?.isTypeSupported(prepared.mime))prepared=null;
@@ -176,6 +208,34 @@ export function mediaViewer(){
         if(dialog.open&&body.contains(entry.media))show();
       };
       return entry;
+    }
+    if(options.tile&&item.mediaType!=='audio'){
+      const tile=options.tile,target=options.observerTarget||trigger;
+      const paint=async()=>{
+        const login=session,view=scope;
+        const entry=initial()||await request(id,item,ref,canWarmVideo&&!!globalThis.MediaSource);
+        const media=entry?.media;
+        const valid=()=>login===session&&view===scope&&!document.hidden&&inView.has(target)&&recent.get(id)===entry;
+        if(!valid()||!media){tile.querySelector('canvas')?.remove();return;}
+        const frame=()=>{
+          if(!valid())return;
+          const w=media.videoWidth||media.naturalWidth,h=media.videoHeight||media.naturalHeight;
+          if(!w||!h)return;
+          const density=window.devicePixelRatio||1;
+          const scale=Math.min(1,(tile.clientWidth||target.clientWidth)*density/w,(tile.clientHeight||target.clientHeight)*density/h);
+          if(!scale)return;
+          const canvas=node('canvas');
+          canvas.width=Math.max(1,Math.round(w*scale));
+          canvas.height=Math.max(1,Math.round(h*scale));
+          canvas.getContext('2d').drawImage(media,0,0,canvas.width,canvas.height);
+          tile.querySelector('canvas')?.remove();tile.append(canvas);
+          if(options.poster)options.poster(media.tagName==='IMG'?media:canvas);
+        };
+        if(media.tagName==='IMG'){await media.decode();frame();}
+        else if(media.readyState>=2)frame();
+        else media.addEventListener('loadeddata',frame,{once:true});
+      };
+      observedTiles.set(trigger,target);tiles.set(target,{id,paint});tileVisibility.observe(target);
     }
     function complete(entry){
       if(!entry.appendTail||entry.completing)return;
@@ -237,7 +297,7 @@ export function mediaViewer(){
     trigger.onblur=leave;
     trigger.onpointerdown=event=>{if(event.pointerType==='mouse'&&event.isPrimary&&event.button===0)prepare();};
     trigger.onkeydown=event=>{if(event.key==='Enter'||event.key===' ')prepare();};
-    async function show(){
+    async function show(event){
       clearTimeout(dwell);
       detach();const token=turn;
       active=show;
@@ -248,7 +308,8 @@ export function mediaViewer(){
       if(cached?.media)body.replaceChildren(cached.media);
       else body.textContent=loading();
       if(!dialog.open)dialog.showModal();
-      if(cached){cached.opened=true;complete(cached);}
+      const play=media=>{if(event&&options.play&&media?.play)media.play().catch(()=>{});};
+      if(cached){cached.opened=true;complete(cached);play(cached.media);}
       // Start a conditional check on reuse without holding the decoded frame
       // behind the round trip. Rapid close/open shares the last check.
       const validate=cached && !cached.completing && performance.now()-cached.checkedAt>1200;
@@ -264,6 +325,7 @@ export function mediaViewer(){
         }else{
           if(!body.contains(entry.media)){body.querySelector('video,audio')?.pause();body.replaceChildren(entry.media);}
           complete(entry);
+          if(entry!==cached)play(entry.media);
         }
       }catch(error){
         if(turn===token&&dialog.open){detach();failure(error.code==='functions/internal'?unavailable():error.message);}
@@ -305,5 +367,5 @@ export function mediaViewer(){
     }
     await Promise.all([worker(),worker()]);
   }
-  return {bind,leaveList,reset,warmVisible,get scope(){return scope;}};
+  return {bind,unbindTile,close,leaveList,reset,warmVisible,get scope(){return scope;}};
 }

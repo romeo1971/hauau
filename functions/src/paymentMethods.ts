@@ -3,6 +3,7 @@ import {startCardSetup} from './cardSetup';
 import {savedCardIntent} from './savedCardIntent';
 import type Stripe from 'stripe';
 import {activeProjectId} from './config';
+import {stripeKey} from './stripeEnvironment';
 import * as functions from 'firebase-functions/v1';
 
 /**
@@ -15,11 +16,7 @@ import * as functions from 'firebase-functions/v1';
 
 // Stripe initialisieren (conditional)
 function getStripe() {
-  const secretKey = (process.env.STRIPE_SECRET_KEY || functions.config().stripe?.secret_key || '').trim();
-  if (!secretKey) {
-    throw new functions.https.HttpsError('failed-precondition', 'Stripe Secret Key nicht konfiguriert');
-  }
-  const stripe = require('stripe')(secretKey, { apiVersion: '2025-09-30.clover' });
+  const stripe = require('stripe')(stripeKey(), { apiVersion: '2025-09-30.clover' });
   return stripe;
 }
 

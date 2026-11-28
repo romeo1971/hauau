@@ -93,6 +93,12 @@ export async function provisionMetaCampaign(plan:AdPlan,account:MetaConnection,s
       !landing.searchParams.get('campaign')||!plan.key||!plan.assets.length||plan.assets.length>4||
       new Set(plan.assets.map(a=>a.key)).size!==plan.assets.length||plan.assets.some(a=>!a.key||!a.cover.length||!a.video.length))
     throw fail('Kampagnendaten oder Anzeigenkonto sind unvollständig.');
+  const platforms=plan.placement?[plan.placement]:['facebook','instagram'];
+  const locations={
+    publisher_platforms:platforms,
+    ...(platforms.includes('facebook')&&{facebook_positions:['feed']}),
+    ...(platforms.includes('instagram')&&{instagram_positions:['stream']}),
+  };
   const act='act_'+accountId, scope='Hauau '+digest(plan.key);
   const billing=await graph(token,act,{fields:'id,account_status,currency'});
   if(billing.id!==act||billing.currency!=='EUR'||billing.account_status!==1)throw fail('Ein aktives EUR-Werbekonto ist erforderlich.');
@@ -108,16 +114,15 @@ export async function provisionMetaCampaign(plan:AdPlan,account:MetaConnection,s
     ()=>makeId('adsets',{name:setName,campaign_id:campaign,status:'ACTIVE',destination_type:'WEBSITE',
       billing_event:'IMPRESSIONS',optimization_goal:'LINK_CLICKS',start_time:new Date(startSecond(plan.start)).toISOString(),end_time:new Date(endSecond(plan.end)).toISOString(),
       dsa_beneficiary:beneficiary,dsa_payor:payor,targeting:JSON.stringify({
-        geo_locations:{countries},age_min:18,publisher_platforms:['facebook','instagram'],
-        facebook_positions:['feed'],instagram_positions:['stream'],
+        geo_locations:{countries},age_min:18,...locations,
       })})));
   const checkSet=async()=>{
     const set=await graph(token,adset,{fields:'name,campaign_id,configured_status,start_time,end_time,targeting,dsa_payor,dsa_beneficiary'});
     const same=(a:string[]|undefined,b:string[])=>Array.isArray(a)&&a.length===b.length&&b.every(x=>a.includes(x));
     if(set.name!==setName||set.campaign_id!==campaign||set.configured_status!=='ACTIVE'||
       Date.parse(set.start_time??'')!==startSecond(plan.start)||Date.parse(set.end_time??'')!==endSecond(plan.end)||!same(set.targeting?.geo_locations?.countries,countries)||
-      !same(set.targeting?.publisher_platforms,['facebook','instagram'])||!same(set.targeting?.facebook_positions,['feed'])||
-      !same(set.targeting?.instagram_positions,['stream'])||(set.targeting?.age_min??0)<18||
+      !same(set.targeting?.publisher_platforms,platforms)||!same(set.targeting?.facebook_positions||[],locations.facebook_positions||[])||
+      !same(set.targeting?.instagram_positions||[],locations.instagram_positions||[])||(set.targeting?.age_min??0)<18||
       (set.dsa_beneficiary && set.dsa_beneficiary!==beneficiary)||(set.dsa_payor && set.dsa_payor!==payor))
       throw fail('Zeitplan, Zielgruppe oder Anzeigengruppe wurde verändert.');
   };

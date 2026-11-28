@@ -9,6 +9,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sunriza26/main.dart';
 import 'package:sunriza26/widgets/legal/imprint.dart';
+import 'package:sunriza26/widgets/legal/privacy.dart';
+import 'package:sunriza26/widgets/legal/terms.dart';
 import 'package:sunriza26/widgets/password_gate.dart';
 
 class _SignedOutAuth extends FirebaseAuthPlatform {
@@ -35,21 +37,27 @@ void main() {
   SharedPreferences.setMockInitialValues({});
   setUpAll(() => Firebase.initializeApp());
 
-  testWidgets('opens the public imprint without mounting the hidden home', (
-    tester,
-  ) async {
-    tester.platformDispatcher.defaultRouteNameTestValue = '/legal-imprint';
-    addTearDown(tester.platformDispatcher.clearDefaultRouteNameTestValue);
+  for (final (route, widgetType, title) in [
+    ('/legal-imprint', ImprintWidget, ImprintWidget.title),
+    ('/legal-terms', TermsWidget, TermsWidget.title),
+    ('/legal-privacy', PrivacyWidget, PrivacyWidget.title),
+  ]) {
+    testWidgets('opens $route for a guest without mounting the hidden home', (
+      tester,
+    ) async {
+      tester.platformDispatcher.defaultRouteNameTestValue = route;
+      addTearDown(tester.platformDispatcher.clearDefaultRouteNameTestValue);
 
-    await tester.pumpWidget(const HauauApp());
-    await tester.pump();
+      await tester.pumpWidget(const HauauApp());
+      await tester.pump();
 
-    expect(
-      tester.widget<MaterialApp>(find.byType(MaterialApp)).title,
-      'hauau - HOW•ARE•U',
-    );
-    expect(find.byType(ImprintWidget), findsOneWidget);
-    expect(find.text(ImprintWidget.title), findsOneWidget);
-    expect(find.byType(PasswordGate, skipOffstage: false), findsNothing);
-  });
+      expect(
+        tester.widget<MaterialApp>(find.byType(MaterialApp)).title,
+        'hauau - HOW•ARE•U',
+      );
+      expect(find.byType(widgetType), findsOneWidget);
+      expect(find.text(title), findsOneWidget);
+      expect(find.byType(PasswordGate, skipOffstage: false), findsNothing);
+    });
+  }
 }

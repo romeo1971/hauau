@@ -64,8 +64,8 @@ int? mediaPriceCredits(
   int? creditPriceEurCents,
 ]) {
   if (price == 0) return 0;
-  if (mediaCurrencyCode(currency) == 'eur') return mediaPriceCents(price);
-  return readCreditPriceEurCents(creditPriceEurCents);
+  return readCreditPriceEurCents(creditPriceEurCents) ??
+      (mediaCurrencyCode(currency) == 'eur' ? mediaPriceCents(price) : null);
 }
 
 int walletCredits(Map<String, dynamic> data, [String field = 'credits']) {

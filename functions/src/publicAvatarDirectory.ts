@@ -27,6 +27,11 @@ export function projectPublicAvatar(id: string, data?: FirebaseFirestore.Documen
   };
 }
 
+export function releasedAvatarName(profile:ReturnType<typeof projectPublicAvatar>){
+  const first=profile?.firstNamePublic?profile.firstName.trim():'',last=profile?.lastName?.trim(),nick=profile?.nickname?.trim();
+  return [first,nick&&(first||last?'„'+nick+'“':nick),last].filter(Boolean).join(' ')||'Avatar';
+}
+
 const playbackFields = [
   'liveAvatar.agentId', 'dynamics.basic.idleVideoUrl', 'dynamics.basic.heroImageChunkUrl',
   'dynamics.basic.idleChunk1Url', 'dynamics.basic.idleChunk2Url', 'dynamics.basic.idleChunk3Url',

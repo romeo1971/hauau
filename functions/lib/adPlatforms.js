@@ -118,8 +118,8 @@ async function readAd({ channel, accountId, token }, id) {
     return { budget: c.budget_mode === 'BUDGET_MODE_TOTAL' ? Math.round(Number(c.budget) * 100) : NaN,
         state: c.operation_status === 'ENABLE' ? 'active' : c.operation_status === 'DISABLE' ? 'paused' : 'unavailable' };
 }
-async function creativeVersion({ channel, accountId, token }, id, offerId, automatic = false) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19;
+async function creativeVersion({ channel, accountId, token }, id, offerId, automatic = false, placement) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z, _0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, _21;
     const expected = new URL('/promotion.html', (0, campaignPayments_1.baseUrl)());
     const check = (s) => {
         let url;
@@ -175,17 +175,19 @@ async function creativeVersion({ channel, accountId, token }, id, offerId, autom
             const group = (_0 = r.data) === null || _0 === void 0 ? void 0 : _0[0];
             if (((_1 = r.paging) === null || _1 === void 0 ? void 0 : _1.next) || ((_2 = r.data) === null || _2 === void 0 ? void 0 : _2.length) !== 1 || !(group === null || group === void 0 ? void 0 : group.start_time) || !group.end_time || group.configured_status !== 'ACTIVE')
                 throw (0, campaignOffers_1.problem)('Die geplante Meta-Anzeigengruppe ist nicht verfügbar.');
-            parts.push((0, mediaPricing_1.mediaKey)([group.id, group.start_time, group.end_time, ...((_5 = (_4 = (_3 = group.targeting) === null || _3 === void 0 ? void 0 : _3.geo_locations) === null || _4 === void 0 ? void 0 : _4.countries) !== null && _5 !== void 0 ? _5 : []).sort(),
-                ...((_7 = (_6 = group.targeting) === null || _6 === void 0 ? void 0 : _6.publisher_platforms) !== null && _7 !== void 0 ? _7 : []).sort(), ...((_9 = (_8 = group.targeting) === null || _8 === void 0 ? void 0 : _8.facebook_positions) !== null && _9 !== void 0 ? _9 : []).sort(),
-                ...((_11 = (_10 = group.targeting) === null || _10 === void 0 ? void 0 : _10.instagram_positions) !== null && _11 !== void 0 ? _11 : []).sort(), String((_12 = group.targeting) === null || _12 === void 0 ? void 0 : _12.age_min), (_13 = group.dsa_payor) !== null && _13 !== void 0 ? _13 : '', (_14 = group.dsa_beneficiary) !== null && _14 !== void 0 ? _14 : '']));
+            if (placement && (((_4 = (_3 = group.targeting) === null || _3 === void 0 ? void 0 : _3.publisher_platforms) === null || _4 === void 0 ? void 0 : _4.length) !== 1 || group.targeting.publisher_platforms[0] !== placement))
+                throw (0, campaignOffers_1.problem)('Die Meta-Platzierung weicht von der freigegebenen Budgetaufteilung ab.');
+            parts.push((0, mediaPricing_1.mediaKey)([group.id, group.start_time, group.end_time, ...((_7 = (_6 = (_5 = group.targeting) === null || _5 === void 0 ? void 0 : _5.geo_locations) === null || _6 === void 0 ? void 0 : _6.countries) !== null && _7 !== void 0 ? _7 : []).sort(),
+                ...((_9 = (_8 = group.targeting) === null || _8 === void 0 ? void 0 : _8.publisher_platforms) !== null && _9 !== void 0 ? _9 : []).sort(), ...((_11 = (_10 = group.targeting) === null || _10 === void 0 ? void 0 : _10.facebook_positions) !== null && _11 !== void 0 ? _11 : []).sort(),
+                ...((_13 = (_12 = group.targeting) === null || _12 === void 0 ? void 0 : _12.instagram_positions) !== null && _13 !== void 0 ? _13 : []).sort(), String((_14 = group.targeting) === null || _14 === void 0 ? void 0 : _14.age_min), (_15 = group.dsa_payor) !== null && _15 !== void 0 ? _15 : '', (_16 = group.dsa_beneficiary) !== null && _16 !== void 0 ? _16 : '']));
         }
         else {
             const r = await tiktok(token, 'adgroup/get', { advertiser_id: accountId, filtering: { campaign_ids: [id] }, page_size: 2 });
-            const group = (_15 = r.list) === null || _15 === void 0 ? void 0 : _15[0];
-            if (((_16 = r.list) === null || _16 === void 0 ? void 0 : _16.length) !== 1 || Number((_17 = r.page_info) === null || _17 === void 0 ? void 0 : _17.total_page) > 1 || !(group === null || group === void 0 ? void 0 : group.schedule_start_time) || !group.schedule_end_time || group.operation_status !== 'ENABLE')
+            const group = (_17 = r.list) === null || _17 === void 0 ? void 0 : _17[0];
+            if (((_18 = r.list) === null || _18 === void 0 ? void 0 : _18.length) !== 1 || Number((_19 = r.page_info) === null || _19 === void 0 ? void 0 : _19.total_page) > 1 || !(group === null || group === void 0 ? void 0 : group.schedule_start_time) || !group.schedule_end_time || group.operation_status !== 'ENABLE')
                 throw (0, campaignOffers_1.problem)('Die geplante TikTok-Anzeigengruppe ist nicht verfügbar.');
             parts.push((0, mediaPricing_1.mediaKey)([group.adgroup_id, group.schedule_start_time, group.schedule_end_time, group.schedule_type,
-                group.budget_mode, String(group.budget), ...((_18 = group.location_ids) !== null && _18 !== void 0 ? _18 : []).sort(), ...((_19 = group.placements) !== null && _19 !== void 0 ? _19 : []).sort()]));
+                group.budget_mode, String(group.budget), ...((_20 = group.location_ids) !== null && _20 !== void 0 ? _20 : []).sort(), ...((_21 = group.placements) !== null && _21 !== void 0 ? _21 : []).sort()]));
         }
     }
     return (0, mediaPricing_1.mediaKey)(parts.sort());

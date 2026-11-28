@@ -1,0 +1,110 @@
+import {node,el,button,invoke} from './promotion-client.js';
+import {recentGuestItem,rememberCartOrder,completeCartOrder} from './campaign-cart.js';
+import {euroOrder} from './campaign-euro-price.js';
+
+// A storefront keeps a short-lived preview per file so repeated placements share one read.
+export function campaignPreviews(campaignId,{creatorPreview=false}={}){
+  const cache=new Map(),tiles=new WeakMap();
+  const visible=new IntersectionObserver(entries=>{
+    for(const entry of entries)if(entry.isIntersecting){
+      visible.unobserve(entry.target);tiles.get(entry.target)?.();
+    }
+  });
+  function fetchPreview(item){
+    const id=JSON.stringify([item.avatarId,item.mediaType,item.documentId,creatorPreview?item.version:null]);
+    const saved=cache.get(id);
+    if(saved&&Date.now()<saved.until)return saved.result;
+    const result=invoke('getMediaOfferPreview',{avatarId:item.avatarId,mediaType:item.mediaType,documentId:item.documentId,mediaId:item.mediaId,
+      ...(creatorPreview?{creatorPreview:true,version:item.version}:{campaignId})})
+      .catch(error=>{if(cache.get(id)?.result===result)cache.delete(id);throw error;});
+    cache.set(id,{until:Date.now()+30000,result});return result;
+  }
+  function observe(cover,item,sleeve,paintArtwork){
+    if(item.thumbnail||item.mediaType==='audio')return;
+    tiles.set(cover,async()=>{
+      try{
+        const {url}=await fetchPreview(item);
+        if(!url||!cover.isConnected)return;
+        if(item.mediaType==='video'){
+          const video=node('video');video.muted=true;video.playsInline=true;video.preload='auto';video.src=url;
+          video.addEventListener('loadeddata',()=>{
+            if(cover.isConnected){
+              const canvas=node('canvas');canvas.width=video.videoWidth;canvas.height=video.videoHeight;
+              if(canvas.width&&canvas.height){canvas.getContext('2d').drawImage(video,0,0);canvas.className='release-cover';sleeve.replaceChildren(canvas);paintArtwork(canvas);}
+            }
+            video.removeAttribute('src');video.load();
+          },{once:true});
+        }else{
+          const image=node('img');image.className='release-cover';image.alt='';image.src=url;
+          await image.decode();
+          if(cover.isConnected){sleeve.replaceChildren(image);paintArtwork(image);}
+        }
+      }catch{/* The artwork button retries through the regular preview action. */}
+    });
+    visible.observe(cover);
+  }
+  return {fetchPreview,observe,close(){visible.disconnect();cache.clear();}};
+}
+export function landingMedia(item,previews,sleeve,labels={}){
+  const t=(key,fallback)=>labels['campaignShop.'+key]||fallback;
+  const open=button('',async()=>{
+    const dialog=el('landingMedia'),host=el('landingMediaBody');
+    el('landingMediaTitle').textContent=item.name;host.replaceChildren();dialog.showModal();
+    const waiting=node('p',t('loadingPreview','Vorschau wird geladen …'));host.append(waiting);
+    const valid=()=>dialog.open&&waiting.parentNode===host;
+    try{
+      const data=await previews.fetchPreview(item);
+      if(!valid())return;
+      const source=data.url||(item.mediaType==='document'?item.thumbnail:null);
+      if(!source){waiting.textContent=t('missingDocument','Für dieses Dokument ist kein Vorschaubild hinterlegt.');return;}
+      const playable=['audio','video'].includes(item.mediaType);
+      const media=node(playable?item.mediaType:'img');
+      if(playable){media.controls=true;media.playsInline=true;}
+      else media.alt=item.name;
+      media.src=source;host.replaceChildren(media);
+      if(playable){
+        if(item.mediaType==='audio')media.ontimeupdate=()=>{if(media.currentTime>=20){media.pause();media.currentTime=0;}};
+        await media.play().catch(()=>{});
+      }
+    }catch(error){if(valid())waiting.textContent=error.message;}
+  });
+  open.className='release-cover-link';
+  open.refreshLanguage=()=>open.setAttribute('aria-label',[item.name,labels['campaignShop.'+item.mediaType]].filter(Boolean).join(' · '));
+  open.refreshLanguage();
+  open.append(sleeve);return open;
+}
+export function bindLandingMedia(){
+  const dialog=el('landingMedia');
+  const pause=()=>dialog.querySelectorAll('video,audio').forEach(m=>m.pause());
+  el('landingMediaClose').onclick=()=>dialog.close();
+  dialog.onclose=()=>{pause();el('landingMediaBody').replaceChildren();};
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)pause();});
+  window.addEventListener('pagehide',pause);
+}
+export function cartPayment(items,campaignId,uid,labels={}){
+  const input=items.map(i=>({avatarId:i.avatarId,documentId:i.documentId,mediaId:i.mediaId,mediaType:i.mediaType,position:i.position,version:i.version,amount:i.cents,currency:i.currency,
+    expectedCredits:i.creditPriceEurCents,...(i.cents>0&&{sellerRevision:i.sellerDisclosure?.revision,deliveryConsent:i.sellerDisclosure?.kind==='private'?'digital-private-v1':'digital-media-v1'})}));
+  return async function pay(method){
+    const expectedTotal=method==='stripe'?euroOrder(items)?.total:undefined;
+    const key='hauau.cart.attempt.'+JSON.stringify([campaignId,uid,method,input,...(expectedTotal?[expectedTotal]:[])]);
+    let requestId=sessionStorage.getItem(key);
+    if(!requestId){requestId=crypto.randomUUID();sessionStorage.setItem(key,requestId);}
+    try{
+      const repeatPrompt=name=>window.confirm(name+' — '+(labels['campaignShop.repeat']||'In den letzten fünf Minuten gekauft. Erneut kaufen?'));
+      const recent=!uid&&recentGuestItem(items);
+      if(recent&&!repeatPrompt(recent.name))return;
+      const start=confirmRepeat=>invoke('campaignMediaCheckout',{action:'start',campaignId,method,requestId,items:input,confirmRepeat,...(expectedTotal&&{expectedTotal})});
+      let result;
+      try{result=await start(!!recent);}catch(error){
+        if(error.details?.reason!=='recent_purchase')throw error;
+        if(!repeatPrompt(error.details.name))return;
+        result=await start(true);
+      }
+      if(expectedTotal&&result.quotedTotal!==expectedTotal)throw Error(labels['campaignShop.unavailable']||'Bitte die Kasse neu laden.');
+      rememberCartOrder(result.order,key,items,!uid,campaignId);
+      if(result.url){const url=new URL(result.url);if(url.protocol!=='https:')throw Error('Ungültiger Checkout.');location.assign(url.href);return true;}
+      if(!result.ok)throw Error('Zahlung noch offen.');
+      completeCartOrder(result.order);location.assign('/promotion.html?order='+encodeURIComponent(result.order));return true;
+    }catch(e){if(e.code==='functions/failed-precondition')sessionStorage.removeItem(key);throw e;}
+  };
+}

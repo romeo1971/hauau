@@ -309,6 +309,8 @@ async function cleanupDeletedMedia(snap, bucket, cutoff) {
     const removed = { docId: snap.id, type, data: snap.data() };
     const recreated = (await snap.ref.get()).exists;
     const variants = recreated ? [] : ['preview'];
+    if (type === 'audio')
+        variants.push('campaign-audio');
     if (type === 'image')
         variants.push('admin-image');
     await Promise.all(variants.map(async (variant) => {
