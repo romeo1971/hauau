@@ -166,8 +166,10 @@ async function render(source, cache, type, version, created, previous, adminImag
         let videoInfo = {};
         if (adminImage) {
             const [original] = await source.download();
-            bytes = await (await previewImage(original)).resize({ width: 960, height: 960, fit: 'inside', withoutEnlargement: true })
-                .jpeg({ quality: 80 }).toBuffer();
+            const image = await previewImage(original);
+            bytes = adminImage === 'display'
+                ? await image.jpeg({ quality: 92, chromaSubsampling: '4:4:4' }).toBuffer()
+                : await image.resize({ width: 960, height: 960, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
         }
         else {
             await source.download({ destination: input });
@@ -245,7 +247,7 @@ async function preparePreview(offer, recheck, adminImage = false, knownVersion, 
     if (!path)
         throw previewError();
     const bucket = admin.storage().bucket();
-    const variant = adminImage ? 'admin-image' : campaignAudio ? 'campaign-audio' : 'preview';
+    const variant = adminImage === 'display' ? 'admin-display-image' : adminImage ? 'admin-image' : campaignAudio ? 'campaign-audio' : 'preview';
     const cache = bucket.file((0, mediaPricing_1.offerPreviewPath)(offer.avatarId, offer.mediaType, offer.documentId, variant));
     // A browser holding this version needs only the current source generation.
     const [[original], stored] = await Promise.all([bucket.file(path).getMetadata(), knownVersion ? undefined : cachedMetadata(cache)]);
@@ -253,7 +255,7 @@ async function preparePreview(offer, recheck, adminImage = false, knownVersion, 
         throw previewError();
     if (Number(original.size) > 1024 * 1024 * 100)
         throw new UnsupportedPreviewSource();
-    const version = adminImage ? (0, mediaPricing_1.mediaKey)(['admin-image-v1', path, String(original.generation), (0, campaignSeats_1.sourceVersion)(offer)]) :
+    const version = adminImage ? (0, mediaPricing_1.mediaKey)([adminImage === 'display' ? 'admin-display-image-v1' : 'admin-image-v1', path, String(original.generation), (0, campaignSeats_1.sourceVersion)(offer)]) :
         campaignAudio ? (0, mediaPricing_1.mediaKey)(['campaign-audio-20-v1', path, String(original.generation), (0, campaignSeats_1.sourceVersion)(offer)]) :
             (0, mediaPricing_1.offerPreviewVersion)(path, original.generation, offer.sourceCreated, offer.mediaType);
     if (knownVersion === version)
@@ -300,7 +302,8 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
         const offer = await recheck();
         const thumbnail = (0, mediaTimeline_1.separatePreviewUrl)(offer.thumbUrl, offer.mediaUrl);
         const path = thumbnail && (0, mediaMoment_1.sourcePath)(offer, thumbnail);
-        const thumb = path && (offer.mediaType === 'document' || offer.mediaType === 'image') &&
+        const displayImage = data.displayImage === true && offer.mediaType === 'image';
+        const thumb = !displayImage && path && (offer.mediaType === 'document' || offer.mediaType === 'image') &&
             path.startsWith('avatars/' + offer.avatarId + '/' + mediaPricing_1.mediaFolders[offer.mediaType] + '/thumbs/')
             ? admin.storage().bucket().file(path) : null;
         const meta = thumb && await cachedMetadata(thumb);
@@ -312,7 +315,7 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
             return { details: true };
         }
         else {
-            const result = await preparePreview(offer, recheck, offer.mediaType === 'image', data.knownVersion);
+            const result = await preparePreview(offer, recheck, displayImage ? 'display' : offer.mediaType === 'image', data.knownVersion);
             if ('unchanged' in result)
                 return result;
             sample = result;

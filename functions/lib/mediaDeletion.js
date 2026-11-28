@@ -312,7 +312,7 @@ async function cleanupDeletedMedia(snap, bucket, cutoff) {
     if (type === 'audio')
         variants.push('campaign-audio');
     if (type === 'image')
-        variants.push('admin-image');
+        variants.push('admin-image', 'admin-display-image');
     await Promise.all(variants.map(async (variant) => {
         var _a, _b, _c;
         const cached = (0, mediaPricing_1.offerPreviewPath)(avatar.id, type, snap.id, variant);

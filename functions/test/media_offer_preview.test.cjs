@@ -128,9 +128,9 @@ test('admin image preview survives a new client and follows source, role and doc
     await avatar.set({userId:'fixture-owner'});
     const data={id:photo.id,url:'gs://'+bucket.name+'/'+source.name};
     await photo.set(data);
-    const upload=async color=>source.save(await sharp({create:{width:640,height:480,channels:3,background:color}}).jpeg().toBuffer());
-    const preview=knownVersion=>getMediaOfferPreview.run({avatarId:avatar.id,mediaType:'image',mediaId:photo.id,
-      documentId:photo.id,adminMediaView:true,adminPreview:true,knownVersion},{auth:{uid:user.uid}});
+    const upload=async color=>source.save(await sharp({create:{width:1620,height:1080,channels:3,background:color}}).jpeg().toBuffer());
+    const preview=(knownVersion,displayImage=false)=>getMediaOfferPreview.run({avatarId:avatar.id,mediaType:'image',mediaId:photo.id,
+      documentId:photo.id,adminMediaView:true,adminPreview:true,knownVersion,displayImage},{auth:{uid:user.uid}});
     await upload('red');
     const [first,parallel]=await Promise.all([preview(),preview()]);
     assert.equal(first.url,parallel.url);
@@ -143,12 +143,19 @@ test('admin image preview survives a new client and follows source, role and doc
     await upload('blue');
     const updated=await preview(first.version);
     assert.notEqual(updated.url,first.url);
+    const detail=await preview(undefined,true);
+    const dimensions=await sharp(Buffer.from(detail.url.split(',')[1],'base64')).metadata();
+    assert.equal(dimensions.width,1620);
+    assert.equal(dimensions.height,1080);
+    assert.deepEqual(await preview(detail.version,true),{unchanged:true,version:detail.version});
     await role.delete();
+    await assert.rejects(preview(detail.version,true),/Admin required/);
     await assert.rejects(preview(updated.version),/Admin required/);
     const deleted=await photo.get();
     await photo.delete();
     await photo.set(data);
     await cleanupDeletedMedia(deleted,bucket,Date.now());
     assert.equal((await cache.exists())[0],false);
+    assert.equal((await bucket.file(offerPreviewPath(avatar.id,'image',photo.id,'admin-display-image')).exists())[0],false);
   } finally { await app.delete(); }
 });

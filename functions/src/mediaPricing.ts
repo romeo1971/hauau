@@ -49,7 +49,7 @@ export function offerPreviewVersion(path: string, generation: string | number, c
   return mediaKey([type === 'video' ? 'fragmented-video-v2' : 'v1', path, String(generation), String(created)]);
 }
 
-export function offerPreviewPath(avatarId: string, type: string, documentId: string, variant: 'preview' | 'admin-image' | 'campaign-audio' = 'preview') {
+export function offerPreviewPath(avatarId: string, type: string, documentId: string, variant: 'preview' | 'admin-image' | 'admin-display-image' | 'campaign-audio' = 'preview') {
   return 'mediaOfferPreviews/' + mediaKey([avatarId, type, documentId]) + '/' + variant;
 }
 

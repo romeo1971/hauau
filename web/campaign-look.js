@@ -1,11 +1,11 @@
 // Image files remain same-origin assets or raster derivatives stored with this design.
 export const scenes = {
-  coast: ['Küste', 'neon-coast.png'], forest: ['Wald', 'theme-3.png'],
+  coast: ['Cinematic Aurora', 'cinematic-aurora.png'], forest: ['Wald', 'theme-3.png'],
   city: ['Großstadt', 'theme-4.png'], blossoms: ['Blüten', 'theme-0.png'],
   countryside: ['Land', 'theme-5.png'], studio: ['Studio', 'theme-2.png'], pop: ['Pop', 'theme-1.png']
 };
 export const roles = ['surface','panel','text','accent','glow','edge'];
-export const initialColors = ['#170b1b','#321428','#fff4fa','#f51c84','#ff9a37','#dc568d'];
+export const initialColors = ['#15091f','#100817','#ffffff','#ff009f','#ffb000','#e72bd4'];
 export const defaultLead='Exklusive Medien mit', defaultAccent='Geschichte, Stimme und Herz.';
 export function sceneUrl(look) {
   return look?.background || 'campaign-art/'+(scenes[look?.scene]||scenes.coast)[1];
@@ -57,6 +57,7 @@ export function extractColors(pixels) {
 }
 const analyzed=new Map();
 export function analyzeScene(source) {
+  if(source===sceneUrl())return Promise.resolve(initialColors);
   if(analyzed.has(source))return analyzed.get(source);
   const task=(async()=>{
     const img=new Image();img.src=source;await img.decode();
@@ -69,11 +70,25 @@ export function analyzeScene(source) {
 }
 export function paintLook(element,look,colors=look?.colors||initialColors) {
   roles.forEach((key,index)=>element.style.setProperty('--shop-'+key,colors[index]));
+  element.classList.toggle('aurora-sunset-lights',sceneUrl(look)===sceneUrl()&&[3,4,5].every(i=>colors[i].toLowerCase()===initialColors[i]));
   const endpoints=[colors[3],colors[4]].map(c=>light(rgb(c)));
   const darkContrast=(Math.min(...endpoints)+.05)/.05;
   const whiteContrast=1.05/(Math.max(...endpoints)+.05);
-  element.style.setProperty('--shop-button-text',darkContrast>=whiteContrast?'#09070a':'#ffffff');
+  element.style.setProperty('--shop-button-text',colors[3]===initialColors[3]&&colors[4]===initialColors[4]?'#ffffff':darkContrast>=whiteContrast?'#09070a':'#ffffff');
   element.style.setProperty('--shop-scene','url("'+sceneUrl(look)+'")');
+}
+// Media dialogs live outside the shop. Only carry the active storefront's theme.
+export function styleMediaDialog(dialog,trigger){
+  const shop=trigger.closest('.scene-shop');
+  dialog.classList.toggle('aurora-viewer',!!shop);
+  dialog.classList.toggle('aurora-sunset-lights',!!shop?.classList.contains('aurora-sunset-lights'));
+  for(const key of [...roles,'button-text','scene']){
+    const property='--shop-'+key;
+    if(shop)dialog.style.setProperty(property,shop.style.getPropertyValue(property));
+    else dialog.style.removeProperty(property);
+  }
+  if(shop){dialog.lang=shop.lang;dialog.dir=shop.dir;}
+  else{dialog.removeAttribute('lang');dialog.removeAttribute('dir');}
 }
 export async function imageDerivative(file) {
   const url=URL.createObjectURL(file);
@@ -91,4 +106,21 @@ export async function imageDerivative(file) {
       scale*=.8;
     }
   }finally{URL.revokeObjectURL(url);}
+}
+
+export function bindMediaDismiss(dialog,close){
+  let pressedOutside=false;
+  const outside=event=>{
+    if(event.target!==dialog)return false;
+    if(dialog.classList.contains('aurora-viewer'))return true;
+    const box=dialog.getBoundingClientRect();
+    return event.clientX<box.left||event.clientX>=box.right||event.clientY<box.top||event.clientY>=box.bottom;
+  };
+  dialog.addEventListener('pointerdown',event=>{pressedOutside=event.isPrimary&&event.button===0&&outside(event);});
+  dialog.addEventListener('pointercancel',()=>{pressedOutside=false;});
+  dialog.addEventListener('click',event=>{
+    if(pressedOutside&&outside(event))close();
+    pressedOutside=false;
+  });
+  dialog.addEventListener('close',()=>{pressedOutside=false;});
 }

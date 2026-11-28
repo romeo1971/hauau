@@ -24,6 +24,11 @@ export function element(tag,style,text){
   if(text!=null)n.textContent=text;
   return n;
 }
+export function mediaSymbol(kind){
+  const signs={video:'M8 4.5 19 12 8 19.5Z',audio:'M9 17V6l10-2v11 M9 8l10-2 M9 17a3 2.5 0 1 1-3-2.5 M19 15a3 2.5 0 1 1-3-2.5',image:'M3 4h18v16H3z M3 16l5-5 5 5 3-3 5 5 M15 8h1',document:'M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6m-6 4h6'};
+  const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+  svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');path.setAttribute('d',signs[kind]||signs.document);svg.append(path);return svg;
+}
 export function setTheme(container,preset,color){
   if(preset.tags){
     container.classList.add('topic-edition');container.style.setProperty('--focus',preset.focus+'%');
@@ -130,10 +135,11 @@ export function renderQuestions(host,entries=[],loadAudio,labels={}){
   host.hidden=!rows.length&&host.dataset.draft!=='true';
   if(host.hidden)return;
   const title=element('h2'),intro=element('p','shop-interview-intro');
-  host.append(title,intro);
+  const heading=element('div','shop-interview-heading');
+  heading.append(title,intro);host.append(heading);
   const refreshers=[];
   host.refreshQuestions=()=>{
-    title.textContent=rows.length?t('interviewTitle','Wußtest Du das schon?'):t('questions','Fragen & Antworten');
+    title.textContent=rows.length?t('interviewTitle','Wusstest Du das schon?'):t('questions','Fragen & Antworten');
     const name=host.dataset.publicName;
     if(!rows.length)intro.textContent=t('previewNoAnswers','Für diese Vorschau sind keine Antworten verfügbar.');
     else if(name)intro.textContent=t('interviewIntro','Hier kannst Du ein paar Hintergrundinfos direkt von {name} hören.').replace('{name}',()=>name);
@@ -161,7 +167,8 @@ export function renderQuestions(host,entries=[],loadAudio,labels={}){
 
 export function renderEdition(page,items,{preview=false,sampleInterview=false,actions,share,account,initialSlot,places=4,labels={},language,answerAudio,pageKind,creatorName}={}){
   const t=(k,f)=>labels['campaignShop.'+k]||f;
-  const look=page.look||{};
+  const preset=findPreset(page.preset);
+  const look=page.look||{scene:sceneFor(preset)};
   const root=element('div','music-edition scene-shop');
   root.classList.toggle('shop-photo-scene',!!look.background||!!look.scene&&look.scene!=='coast');
   paintLook(root,look);
@@ -170,11 +177,11 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
   const mark=element('img');mark.src='assets/assets/logo/logo_hauau.png';mark.alt='Hauau';brand.append(mark);
   if(look.artist){const artist=element('img','shop-artist');artist.src=look.artist;artist.alt='';hero.append(artist);}
   const copy=element('div','shop-head-copy'),title=element('h1');
-  const preset=findPreset(page.preset);
   const oldTitle=!page.look&&page.title&&page.title!==preset?.name&&page.title!==preset?.page.title&&!page.title.endsWith(' · Hauau-Auswahl');
   const first=look.lead??(oldTitle?page.title:t('defaultLead',defaultLead));
   const last=look.accentText??(oldTitle?'':t('defaultAccent',defaultAccent));
-  title.append(document.createTextNode(first+(first&&last?' ':'')),element('em','',last));
+  const leadText=element('span','shop-lead',first+(first&&last?' ':''));
+  title.append(leadText,element('em','',last));
   copy.append(brand);
   const byline=pageKind==='creator'?element('div','shop-byline'):null;
   const showCreator=()=>{
@@ -210,11 +217,10 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
   }
   rows.forEach((item,index)=>{
     const type=item?t(item.mediaType,mediaTypes[item.mediaType]):t('vacant','Freier Platz');
-    const tab=element('button','shop-tab'),thumb=element('span','shop-mini'),caption=element('span','shop-tab-label');
+    const tab=element('button','shop-tab'),thumb=element('span','shop-mini');
     tab.type='button';tab.setAttribute('aria-label',[t('position','Platz')+' '+(index+1),type,item?.name].filter(Boolean).join(' · '));
     const number=String(index+1).padStart(2,'0');
-    const glyph=element('span','shop-kind-icon',({image:'▧',video:'▷',audio:'∿',document:'▤'})[item?.mediaType]||'');glyph.setAttribute('aria-hidden','true');
-    caption.append(glyph,document.createTextNode(number+'  '+type));tab.append(thumb,caption);rail.append(tab);
+    tab.append(thumb);rail.append(tab);
     const product=element('div','shop-product'),aside=element('div','shop-aside');
     const frame=element('div','shop-frame'),sleeve=element('div','shop-art');
     const fallback=item?.mediaType==='audio'?'∿':item?.mediaType==='document'?'Aa':number;
@@ -229,16 +235,19 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
       questions.dataset.publicName=credit.textContent;questions.refreshQuestions?.();
     };
     updateAttribution();
-    const captionBar=element('div','shop-media-caption');
-    captionBar.append(price);
-    if(item?.name)captionBar.append(element('span','shop-file',item.name));
-    frame.append(sleeve,element('span','shop-format',type),captionBar);
+    const reflectedLight=element('span','shop-rim-light');
+    reflectedLight.setAttribute('aria-hidden','true');
+    frame.append(sleeve,reflectedLight);
     questions.dataset.draft=String(preview&&!!item);
     questions.dataset.samples=String(sampleInterview&&!!item);
     const listen=answerAudio?(entry=>answerAudio(item,entry)):undefined;
     questions.translateText=translate;
     renderQuestions(questions,item?.questions,listen,labels);
-    product.append(frame,credit,priceDetail);offers.append(body);aside.append(questions);products.append(product);interviews.append(aside);
+    product.append(frame,price);
+    const metadata=element('div','shop-media-meta');
+    if(item?.name)frame.append(element('span','shop-file',item.name));
+    metadata.append(credit);
+    product.append(metadata,priceDetail);offers.append(body);aside.append(questions);products.append(product);interviews.append(aside);
     const paintArtwork=source=>{
       if(source.tagName==='IMG'){
         const img=source.cloneNode(false);img.className='';img.alt='';thumb.replaceChildren(img);
@@ -252,11 +261,22 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
       img.onload=()=>{sleeve.replaceChildren(img);paintArtwork(img);};img.src=item.thumbnail;
     }
     if(item&&actions)actions({card:frame,sleeve,body,item,index,price,priceDetail,credit,questions,listen,paintArtwork,updateAttribution,tab});
+    if(rows.length>1){
+      for(const [offset,direction] of [[-1,'prev'],[1,'next']]){
+        const target=(index+offset+rows.length)%rows.length;
+        const arrow=element('button','shop-step shop-'+direction);
+        arrow.type='button';
+        arrow.onclick=()=>{
+          slots[target].tab.click();
+          slots[target].product.querySelector('.shop-'+direction).focus({preventScroll:true});
+        };
+        const label=()=>arrow.setAttribute('aria-label',[t('position','Platz')+' '+(target+1),rows[target]?.name].filter(Boolean).join(' · '));
+        label();relabel.push(label);frame.append(arrow);
+      }
+    }
     relabel.push(()=>{
       const kind=item?t(item.mediaType,mediaTypes[item.mediaType]):t('vacant','Freier Platz');
-      caption.lastChild.nodeValue=number+'  '+kind;
       tab.setAttribute('aria-label',[t('position','Platz')+' '+(index+1),kind,item?.name].filter(Boolean).join(' · '));
-      frame.querySelector('.shop-format').textContent=kind;
       frame.querySelector('.release-cover-link')?.refreshLanguage?.();
       showMediaPrice(price,item,labels,priceDetail);questions.refreshQuestions?.();
     });
@@ -272,7 +292,7 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
     showCreator();
     const lead=look.lead!=null||oldTitle?translate(first):t('defaultLead',defaultLead);
     const accent=look.accentText!=null?translate(last):oldTitle?'':t('defaultAccent',defaultAccent);
-    title.firstChild.nodeValue=lead+(lead&&accent?' ':'');title.querySelector('em').textContent=accent;
+    leadText.textContent=lead+(lead&&accent?' ':'');title.querySelector('em').textContent=accent;
     copy.querySelector('p').textContent=page.description?translate(page.description):t('creatorLine','Direkt vom Creator. Echt. Persönlich. Einzigartig.');
     rail.setAttribute('aria-label',t('campaignMedia','Kampagnenmedien'));relabel.forEach(update=>update());
   };

@@ -55,7 +55,7 @@ function storefrontScenario(){
     flag.value='de';flag.dispatchEvent(new Event('change'));
     await until(()=>shop.querySelector('.shop-byline').textContent==='Von Test-Avatar','German creator byline');
     const interview=shop.querySelector('.shop-questions');
-    if(interview.querySelector('h2').textContent!=='Wußtest Du das schon?'||
+    if(interview.querySelector('h2').textContent!=='Wusstest Du das schon?'||
        interview.querySelector('p').textContent!=='Hier kannst Du ein paar Hintergrundinfos direkt von Test-Avatar hören.')throw Error('Released interview name');
     await click(shop,'Anmelden / Registrieren');
     const login=firstPage.querySelector('#campaignAccount');
@@ -184,12 +184,16 @@ function storefrontScenario(){
   })().catch(error=>{document.documentElement.dataset.check=error.message;});
 }
 
-async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='local-test',query,rpc,mediaPlayback=false,navigate=false}={}){
+async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='local-test',query,rpc,mediaPlayback=false,navigate=false,assets={},screenshot}={}){
   const start='/promotion.html?'+new URLSearchParams(query||{campaign:id});
+  let finishLayout;
+  const layoutFinished=new Promise(resolve=>{finishLayout=resolve;});
   const files=new Set((await fs.readdir(web)).filter(name=>/\.(js|css|html)$/.test(name)));
   const server=http.createServer(async(req,res)=>{
     const file=new URL(req.url,'http://localhost').pathname.slice(1);
     try{
+      if(screenshot&&file==='layout-running'){await layoutFinished;return res.writeHead(204).end();}
+      if(screenshot&&file==='layout-finished'){finishLayout();return res.writeHead(204).end();}
       if(file==='browser-test'){
         res.setHeader('Content-Type','text/html;charset=utf-8');
         return res.end('<!doctype html><html><iframe style="width:100%;height:95vh" src="'+start+'"></iframe><script type="module">('+scenario.toString()+')();</script></html>');
@@ -199,6 +203,17 @@ async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='loc
         return res.end('<!doctype html><script>if(location.hash==="#/credits-shop"){localStorage.setItem("test.creditshop","opened");window.close();}</script>');
       }
       if(file==='local-firebase.js'){res.setHeader('Content-Type','text/javascript');return res.end(client);}
+      if(Object.hasOwn(assets,file)){
+        const [relative,mime]=assets[file];res.setHeader('Content-Type',mime);
+        const bytes=await fs.readFile(path.join(web,relative));
+        const range=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range||'');
+        if(range){
+          const start=Number(range[1]),end=range[2]?Math.min(Number(range[2]),bytes.length-1):bytes.length-1;
+          res.writeHead(206,{'Content-Range':`bytes ${start}-${end}/${bytes.length}`,'Accept-Ranges':'bytes','Content-Length':end-start+1});
+          return res.end(bytes.subarray(start,end+1));
+        }
+        return res.end(bytes);
+      }
       if(file==='test-call'&&req.method==='POST'&&rpc){
         const chunks=[];for await(const chunk of req)chunks.push(chunk);
         const input=JSON.parse(Buffer.concat(chunks));
@@ -216,7 +231,11 @@ async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='loc
         const imports=['app','auth','firestore','functions'].map(k=>JSON.stringify('https://www.gstatic.com/firebasejs/11.10.0/firebase-'+k+'.js')+':"/local-firebase.js"').join(',');
         if(body.includes('{"imports":{'))body=body.replace('{"imports":{','{"imports":{'+imports+',');
         else body=body.replace('<script type="module"','<script type="importmap">{"imports":{'+imports+'}}</script><script type="module"');
-        if(!navigate)body=body.replace('</html>','<script type="module">('+scenario.toString()+')();</script></html>');
+        if(!navigate){
+          const hold=screenshot?'<img hidden src="/layout-running" alt="">':'';
+          const finish=screenshot?'.finally(()=>fetch("/layout-finished"))':'';
+          body=body.replace('</html>',hold+'<script type="module">('+scenario.toString()+')()'+finish+';</script></html>');
+        }
       }
       res.setHeader('Content-Type',file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html;charset=utf-8');
       res.end(body);
@@ -227,7 +246,8 @@ async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='loc
   const profile=await fs.mkdtemp(path.join(tmpdir(),'hauau-storefront-test-'));
   t.after(()=>fs.rm(profile,{recursive:true,force:true,maxRetries:4,retryDelay:100}));
   const url='http://127.0.0.1:'+server.address().port+(navigate?'/browser-test':start);
-  const {stdout}=await promisify(execFile)(chrome,['--headless','--mute-audio',...(mediaPlayback?['--autoplay-policy=no-user-gesture-required']:[]),'--disable-background-networking','--disable-popup-blocking','--no-first-run','--disable-sync','--disable-extensions','--user-data-dir='+profile,'--dump-dom','--virtual-time-budget=15000',url],{timeout:35000,maxBuffer:2000000});
+  const capture=screenshot&&process.env.HAUAU_SHOP_SCREENSHOTS?['--hide-scrollbars','--window-size=1004,1750','--screenshot='+path.join(process.env.HAUAU_SHOP_SCREENSHOTS,screenshot+'.png')]:[];
+  const {stdout}=await promisify(execFile)(chrome,['--headless','--mute-audio',...capture,...(mediaPlayback?['--autoplay-policy=no-user-gesture-required']:[]),'--disable-background-networking','--disable-popup-blocking','--no-first-run','--disable-sync','--disable-extensions','--user-data-dir='+profile,'--dump-dom',screenshot?'--timeout=12000':'--virtual-time-budget=15000',url],{timeout:35000,maxBuffer:2000000});
   assert.equal(stdout.match(/<html[^>]*data-check="([^"]+)"/)?.[1],'passed');
 }
 
@@ -331,7 +351,7 @@ function interviewPlaybackScenario(){
       const intro=interview.querySelector('.shop-interview-intro'),heading=interview.querySelector('h2');
       const gap=intro.getBoundingClientRect().top-heading.getBoundingClientRect().bottom;
       const question=panel.querySelector('strong').getBoundingClientRect(),icon=play.getBoundingClientRect();
-      check(getComputedStyle(intro).fontSize==='12px'&&gap>=0&&gap<=3,'Einleitung bei '+width+' px, Abstand '+gap);
+      check(intro.scrollWidth<=intro.clientWidth+1&&gap>=0&&gap<=8,'Einleitung bei '+width+' px, Abstand '+gap);
       check(question.right<=icon.left&&play.offsetHeight>=24,'Klickfläche kollidiert bei '+width+' px');
     }
     check(window.answerReads.length===0,'Vor Ausgabe wurde eine Audiodatei geladen');
@@ -383,9 +403,12 @@ test('visitor flags preserve selection and show localized interface, approved co
   await checkStorefront(t,{scenario:internationalLandingScenario,client});
 });
 
-test('released interview audio has one accessible play control per existing recording and keeps the original through language changes', {skip:!existsSync(chrome),timeout:45000},async t=>{
+function recordingURL(){
   const wave=Buffer.alloc(44+8000*8,128);wave.write('RIFF');wave.writeUInt32LE(wave.length-8,4);wave.write('WAVEfmt ',8);wave.writeUInt32LE(16,16);
   wave.writeUInt16LE(1,20);wave.writeUInt16LE(1,22);wave.writeUInt32LE(8000,24);wave.writeUInt32LE(8000,28);wave.writeUInt16LE(1,32);wave.writeUInt16LE(8,34);wave.write('data',36);wave.writeUInt32LE(wave.length-44,40);
+  return 'data:audio/wav;base64,'+wave.toString('base64');
+}
+test('released interview audio has one accessible play control per existing recording and keeps the original through language changes', {skip:!existsSync(chrome),timeout:45000},async t=>{
   const client=authSDK+`
     window.answerReads=[];
     const questions=[{id:'silent',revision:1,question:'Deine Idee?',answer:'Eine Aufnahme am Meer.',audio:false},{id:'clip',revision:4,question:'Was hat dich dort überrascht?',answer:'Die Brandung.',audio:true}];
@@ -394,11 +417,111 @@ test('released interview audio has one accessible play control per existing reco
       if(name!=='promotionAction')throw Error('Unerwarteter Aufruf');
       if(input.action==='landing')return {data:{id:'local-test',published:true,page:{title:'Küste',language:'de'},items:[item,item]}};
       if(input.action==='landingTranslation')return {data:{translations:input.texts}};
-      if(input.action==='campaignAnswerAudio'){window.answerReads.push(input);return {data:{url:'data:audio/wav;base64,${wave.toString('base64')}'}};}
+      if(input.action==='campaignAnswerAudio'){window.answerReads.push(input);return {data:{url:'${recordingURL()}'}};}
       throw Error('Unerwarteter Aufruf '+input.action);
     }`;
   await checkStorefront(t,{scenario:interviewPlaybackScenario,client,mediaPlayback:true});
 });
+
+async function auroraLayoutScenario(){
+  const check=(ok,msg)=>{if(!ok)throw Error(msg);};
+  async function wait(read,msg){
+    for(let i=0;i<240;i++){const value=read();if(value)return value;await new Promise(r=>setTimeout(r,20));}
+    throw Error(msg);
+  }
+  try{
+    const shop=await wait(()=>document.querySelector('.scene-shop[lang=de]'),'Shop laden');
+    await document.fonts.ready;
+    const tabs=[...shop.querySelectorAll('.shop-tab')],active=()=>shop.querySelector('.shop-product:not([hidden])');
+    const dialog=document.getElementById('landingMedia'),flag=shop.querySelector('select');
+    const rect=node=>node.getBoundingClientRect();
+    for(const width of [320,390,768,1004]){
+      shop.style.width=width+'px';
+      const frame=rect(active().querySelector('.shop-frame'));
+      const interviews=rect(shop.querySelector('.shop-interviews'));
+      check(interviews.left>=frame.right&&Math.abs(interviews.top-frame.top)<2,'Fragen rechts neben dem Medium bei '+width+' px');
+      const answer=shop.querySelector('.shop-aside:not([hidden]) .shop-answer[open]');
+      if(answer){
+        const text=document.createRange();text.selectNodeContents(answer.querySelector('p'));
+        const row=answer.closest('.shop-answer-row');
+        check(rect(row).bottom-text.getBoundingClientRect().bottom>=7,'Abstand unter der geöffneten Antwort bei '+width+' px');
+        check(getComputedStyle(row,'::before').backgroundImage.includes('radial-gradient'),'Farbiger Schein der offenen Antwort');
+      }
+      const rail=shop.querySelector('.shop-rail');
+      check(rail.scrollWidth<=rail.clientWidth+1&&tabs.every(tab=>Math.abs((rect(tab).top+rect(tab).bottom-rect(tabs[0]).top-rect(tabs[0]).bottom)/2)<1),'Alle Plätze sichtbar in einer Reihe bei '+width+' px');
+      check(Math.abs(frame.width-frame.height)<1,'Medienrahmen '+width);
+      check(tabs.every(tab=>Math.abs(rect(tab).width-rect(tab).height)<1),'Quadratische Vorschauen '+width);
+      check(shop.scrollWidth<=width+1,'Seitenbreite '+width);
+      const controls=[...shop.querySelectorAll('.shop-hero-actions button:not([hidden])')];
+      check(controls.length===2&&controls.every(b=>rect(b).width&&rect(b).top>=rect(flag).bottom-1&&rect(b).right<=rect(shop).right),'Gastaktionen und Flagge '+width);
+      const priceBox=rect(active().querySelector('.shop-price'));
+      const purchaseBox=rect(shop.querySelector('.shop-offer:not([hidden]) .buy-media'));
+      check(priceBox.top>=frame.bottom,'Preis unter dem Medium');
+      check(Math.abs(frame.left-priceBox.left)<1&&Math.abs(frame.left-purchaseBox.left)<1,'Kaufbereich links bündig bei '+width+' px');
+      const rim=active().querySelector('.shop-frame .shop-rim-light');
+      check(getComputedStyle(rim).pointerEvents==='none'&&getComputedStyle(rim,'::before').backgroundImage.includes('radial-gradient'),'Lokale Reflexe folgen den Ecken');
+      const name=rect(active().querySelector('.shop-file'));
+      check(name.bottom<=frame.bottom&&name.top>frame.top+frame.height/2,'Dateiname unten im Rahmen');
+      check(getComputedStyle(active().querySelector('.shop-art>img')).objectFit==='cover','Foto füllt die Bühne');
+    }
+    shop.style.removeProperty('width');
+    await wait(()=>tabs.every(t=>t.querySelector('img')?.naturalWidth),'Medienmotive laden');
+    for(const index of [0,1,2,3]){
+      tabs[index].click();active().querySelector('.release-cover-link').click();
+      const media=await wait(()=>dialog.querySelector('#landingMediaBody > :is(img:not(.viewer-cover),video,audio)'),'Großansicht');
+      check(dialog.open&&dialog.classList.contains('aurora-viewer'),'Gestaltete Großansicht');
+      check(dialog.style.getPropertyValue('--shop-scene')===shop.style.getPropertyValue('--shop-scene'),'Aktueller Hintergrund');
+      check(getComputedStyle(dialog).getPropertyValue('--light-cool')===getComputedStyle(shop).getPropertyValue('--light-cool'),'Lichtfarbe folgt der aktuellen Stilvorgabe');
+      check(shop.classList.contains('aurora-sunset-lights')===!location.search.includes('forest'),'Sonnenuntergangslicht nur bei passender Palette');
+      const number=getComputedStyle(shop.querySelector('.shop-question-no'));
+      check(number.filter.includes('drop-shadow')&&parseFloat(number.letterSpacing)>0,'Leuchtende Ziffern mit offener Laufweite');
+      if(index<3)check(getComputedStyle(media).objectFit==='contain'&&getComputedStyle(media).objectPosition==='50% 50%','Zentriertes Original');
+      if(index===1||index===2){
+        if(!media.videoWidth)await new Promise((resolve,reject)=>{media.addEventListener('loadedmetadata',resolve,{once:true});media.addEventListener('error',()=>reject(Error('Videoformat '+index)),{once:true});});
+        check(index===1?media.videoHeight>media.videoWidth:media.videoWidth>media.videoHeight,'Ausrichtung '+index);
+      }
+      if(index===3)check(media.controls&&dialog.querySelector('.viewer-cover'),'Audio mit Cover');
+      if(index===0){
+        media.click();
+        check(dialog.open,'Klick auf das Bild lässt die Großansicht offen');
+        dialog.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,isPrimary:true,button:0,clientX:1,clientY:1}));
+        dialog.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:1,clientY:1}));
+      }else document.getElementById('landingMediaClose').click();
+      await wait(()=>!dialog.open&&!dialog.querySelector('#landingMediaBody > *'),'Rückweg');
+      check(tabs[index].getAttribute('aria-pressed')==='true','Auswahl nach Rückkehr');
+    }
+    tabs[0].click();active().querySelector('.shop-next').click();
+    check(tabs[1].getAttribute('aria-pressed')==='true','Nächstes Medium');
+    active().querySelector('.shop-prev').click();
+    check(tabs[0].getAttribute('aria-pressed')==='true','Vorheriges Medium');
+    if(location.search.includes('forest'))active().querySelector('.release-cover-link').click();
+    document.activeElement?.blur();window.scrollTo(0,0);
+    document.documentElement.dataset.check='passed';
+  }catch(e){document.documentElement.dataset.check=e.message;}
+}
+
+for(const scene of ['coast','forest']){
+  test('Aurora layout and centered mixed-media viewer · '+scene,{skip:!existsSync(chrome),timeout:45000},async t=>{
+    const art=['sleeve-0.webp','theme-3.png','sleeve-4.webp','sleeve-3.webp'];
+    const assets={};
+    for(const name of [...art,'cinematic-aurora.png'])assets['campaign-art/'+name]=['campaign-art/'+name,name.endsWith('png')?'image/png':'image/webp'];
+    for(const name of ['PlusJakartaSans.ttf','PlusJakartaSans-Italic.ttf'])assets['assets/assets/fonts/'+name]=['../assets/fonts/'+name,'font/ttf'];
+    assets['portrait.mp4']=['../assets/basicDefaultDynamics/idle_basicDefaultDynamics.mp4','video/mp4'];
+    assets['landscape.mp4']=['../assets/sunriza_complete/videos/candle1.mp4','video/mp4'];
+    const labels=JSON.parse(await fs.readFile(path.join(web,'../assets/lang/de.json'),'utf8'));
+    const questions=Array.from({length:5},(_,i)=>({id:'q'+i,question:labels['campaignShop.sampleQuestion'+(i+1)],answer:labels['campaignShop.sampleAnswer'+(i+1)]}));
+    const items=art.map((name,i)=>({avatarId:'fixture',documentId:String(i),mediaId:String(i),mediaType:['image','video','video','audio'][i],
+      name:['Studioaufnahme','Hochformat','Querformat','Originalton'][i],thumbnail:'campaign-art/'+name,cents:29,currency:'eur',creditPriceEurCents:29,sellerReady:true,questions}));
+    const client=authSDK+`
+      const items=${JSON.stringify(items)};
+      export const httpsCallable=(_,name)=>async input=>{
+        if(input.action==='landing')return {data:{id:'local-test',published:true,page:{language:'de',look:{scene:'${scene}'}},items}};
+        if(name==='getMediaOfferPreview')return {data:{url:[items[0].thumbnail,'portrait.mp4','landscape.mp4','${recordingURL()}'][+input.documentId]}};
+        throw Error('Unexpected call');
+      };`;
+    await checkStorefront(t,{scenario:auroraLayoutScenario,client,assets,query:{campaign:'local-test',scene},screenshot:scene,mediaPlayback:true});
+  });
+}
 
 function publishedCreatorScenario(){
   const until=async(predicate,description)=>{

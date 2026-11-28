@@ -201,7 +201,7 @@ function drawGallery(){
     b.append(thumbnail(p),caption);return b;
   }));
   topics.draw();
-  el('chosenEdition').textContent=lookLabel('master');
+  el('chosenEdition').textContent=lookLabel('master')+' · Cinematic Aurora';
   el('legacyLayout').hidden=true;
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)el('preview').querySelectorAll('audio,video').forEach(m=>m.pause());});

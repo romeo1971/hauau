@@ -1,6 +1,7 @@
 import {node,el,button,invoke} from './promotion-client.js';
 import {recentGuestItem,rememberCartOrder,completeCartOrder} from './campaign-cart.js';
 import {euroOrder} from './campaign-euro-price.js';
+import {styleMediaDialog,bindMediaDismiss} from './campaign-look.js';
 
 // A storefront keeps a short-lived preview per file so repeated placements share one read.
 export function campaignPreviews(campaignId,{creatorPreview=false}={}){
@@ -47,8 +48,12 @@ export function campaignPreviews(campaignId,{creatorPreview=false}={}){
 }
 export function landingMedia(item,previews,sleeve,labels={}){
   const t=(key,fallback)=>labels['campaignShop.'+key]||fallback;
+  let previous;
   const open=button('',async()=>{
     const dialog=el('landingMedia'),host=el('landingMediaBody');
+    styleMediaDialog(dialog,open);
+    el('landingMediaClose').textContent=t('close','Schließen');
+    open.closest('.scene-shop')?.querySelectorAll('audio,video').forEach(media=>media.pause());
     el('landingMediaTitle').textContent=item.name;host.replaceChildren();dialog.showModal();
     const waiting=node('p',t('loadingPreview','Vorschau wird geladen …'));host.append(waiting);
     const valid=()=>dialog.open&&waiting.parentNode===host;
@@ -58,10 +63,17 @@ export function landingMedia(item,previews,sleeve,labels={}){
       const source=data.url||(item.mediaType==='document'?item.thumbnail:null);
       if(!source){waiting.textContent=t('missingDocument','Für dieses Dokument ist kein Vorschaubild hinterlegt.');return;}
       const playable=['audio','video'].includes(item.mediaType);
-      const media=node(playable?item.mediaType:'img');
-      if(playable){media.controls=true;media.playsInline=true;}
-      else media.alt=item.name;
-      media.src=source;host.replaceChildren(media);
+      if(previous?.source!==source||previous.media.error){
+        const media=node(playable?item.mediaType:'img');
+        if(playable){media.controls=true;media.playsInline=true;if(item.mediaType==='video'&&item.thumbnail)media.poster=item.thumbnail;}
+        else media.alt=item.name;
+        media.src=source;previous={source,media};
+      }
+      const {media}=previous;
+      if(item.mediaType==='audio'&&item.thumbnail&&open.closest('.scene-shop')){
+        const cover=node('img');cover.className='viewer-cover';cover.alt='';cover.src=item.thumbnail;
+        host.replaceChildren(cover,media);
+      }else host.replaceChildren(media);
       if(playable){
         if(item.mediaType==='audio')media.ontimeupdate=()=>{if(media.currentTime>=20){media.pause();media.currentTime=0;}};
         await media.play().catch(()=>{});
@@ -69,6 +81,7 @@ export function landingMedia(item,previews,sleeve,labels={}){
     }catch(error){if(valid())waiting.textContent=error.message;}
   });
   open.className='release-cover-link';
+  open.setAttribute('aria-haspopup','dialog');
   open.refreshLanguage=()=>open.setAttribute('aria-label',[item.name,labels['campaignShop.'+item.mediaType]].filter(Boolean).join(' · '));
   open.refreshLanguage();
   open.append(sleeve);return open;
@@ -76,8 +89,10 @@ export function landingMedia(item,previews,sleeve,labels={}){
 export function bindLandingMedia(){
   const dialog=el('landingMedia');
   const pause=()=>dialog.querySelectorAll('video,audio').forEach(m=>m.pause());
-  el('landingMediaClose').onclick=()=>dialog.close();
-  dialog.onclose=()=>{pause();el('landingMediaBody').replaceChildren();};
+  const close=()=>dialog.close();
+  el('landingMediaClose').onclick=close;
+  bindMediaDismiss(dialog,close);
+  dialog.onclose=()=>{if(!dialog.open){pause();el('landingMediaBody').replaceChildren();}};
   document.addEventListener('visibilitychange',()=>{if(document.hidden)pause();});
   window.addEventListener('pagehide',pause);
 }

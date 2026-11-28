@@ -1,4 +1,5 @@
 import {el,node,invoke} from './promotion-client.js';
+import {styleMediaDialog,bindMediaDismiss} from './campaign-look.js';
 
 let messages,labels={};
 export function curationLabels(){
@@ -49,7 +50,7 @@ export function mediaViewer(){
   // Reuse delivered previews only inside this foreground list. On expiry the
   // server checks current access and object generation before we display them.
   const reuseMs=30_000;
-  let active,turn=0,session=0,scope=0,closing=false,pressedOutside=false;
+  let active,turn=0,session=0,scope=0,closing=false;
   const observedTiles=new WeakMap(),tiles=new WeakMap(),inView=new Set(),tileQueue=new Set();
   let loadingTiles=0;
   function pumpTiles(){
@@ -69,8 +70,10 @@ export function mediaViewer(){
     pumpTiles();
   });
   function unbindTile(trigger){
-    trigger=observedTiles.get(trigger)||trigger;
-    tileVisibility.unobserve(trigger);inView.delete(trigger);tileQueue.delete(trigger);tiles.delete(trigger);
+    for(const target of new Set([trigger,observedTiles.get(trigger)])){
+      if(!target)continue;
+      tileVisibility.unobserve(target);inView.delete(target);tileQueue.delete(target);tiles.delete(target);
+    }
   }
   const visibility=new IntersectionObserver(entries=>{
     for(const {target,isIntersecting} of entries){
@@ -85,7 +88,7 @@ export function mediaViewer(){
     }
   }
   function clearRecent(){
-    document.querySelectorAll('.file-thumb canvas').forEach(canvas=>canvas.remove());
+    document.querySelectorAll('.file-thumb canvas,.file-thumb img[data-display-image]').forEach(canvas=>canvas.remove());
     for(const entry of recent.values())dispose(entry);
     recent.clear();
   }
@@ -98,7 +101,7 @@ export function mediaViewer(){
   }
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden){
-      document.querySelectorAll('.file-thumb canvas').forEach(canvas=>canvas.remove());
+      document.querySelectorAll('.file-thumb canvas,.file-thumb img[data-display-image]').forEach(canvas=>canvas.remove());
       scope++;pending.clear();
       if(dialog.open){detach();body.textContent=loading();}
     }else{
@@ -113,7 +116,6 @@ export function mediaViewer(){
     body.replaceChildren();
   }
   function close(){
-    pressedOutside=false;
     if(dialog.open){closing=true;detach();dialog.close();closing=false;}
   }
   function reset(){
@@ -160,11 +162,11 @@ export function mediaViewer(){
     }
     return entry;
   }
-  function request(id,item,ref,firstFragment=false){
+  function request(id,item,ref,firstFragment=false,displayImage=false){
     if(pending.has(id))return pending.get(id);
     const generation=session,view=scope,prior=recent.get(id);
     const known=prior?.expires>Date.now()?prior.version:null;
-    const input={...ref,version:item.version??null,adminPreview:true,adminMediaView:true,knownVersion:known};
+    const input={...ref,version:item.version??null,adminPreview:true,adminMediaView:true,knownVersion:known,...(displayImage&&{displayImage:true})};
     const job=invoke('getMediaOfferPreview',{...input,firstFragment})
       .then(async result=>{
         if(session!==generation||pending.get(id)!==job)return null;
@@ -189,6 +191,8 @@ export function mediaViewer(){
 
   function bind(trigger,item,ref,label,prepared,listScope,requestedAt,options={}){
     const id=JSON.stringify([ref.avatarId,ref.mediaType,ref.documentId,ref.mediaId,item.version]);
+    const largePhoto=!!options.poster&&item.mediaType==='image';
+    const displayId=largePhoto?id+':display':id;
     const canWarmVideo=item.mediaType==='video';
     if(prepared?.head&&!globalThis.MediaSource?.isTypeSupported(prepared.mime))prepared=null;
     function hasStart(){
@@ -221,6 +225,13 @@ export function mediaViewer(){
           if(!valid())return;
           const w=media.videoWidth||media.naturalWidth,h=media.videoHeight||media.naturalHeight;
           if(!w||!h)return;
+          if(largePhoto){
+            options.poster(media);
+            if(tile.querySelector('img[data-display-image="large"]'))return;
+            const image=media.cloneNode(false);image.alt='';image.dataset.displayImage='preview';
+            tile.replaceChildren(image);
+            return;
+          }
           const density=window.devicePixelRatio||1;
           const scale=Math.min(1,(tile.clientWidth||target.clientWidth)*density/w,(tile.clientHeight||target.clientHeight)*density/h);
           if(!scale)return;
@@ -235,6 +246,17 @@ export function mediaViewer(){
         else if(media.readyState>=2)frame();
         else media.addEventListener('loadeddata',frame,{once:true});
       };
+      if(largePhoto){
+        const paintDisplay=async()=>{
+          const entry=fresh(displayId)||await request(displayId,item,ref,false,true);
+          if(!entry?.media)return;
+          await entry.media.decode();
+          if(!inView.has(trigger)||fresh(displayId)!==entry||document.hidden)return;
+          const image=entry.media.cloneNode(false);image.alt='';image.dataset.displayImage='large';
+          tile.replaceChildren(image);
+        };
+        tiles.set(trigger,{id:displayId,paint:paintDisplay});tileVisibility.observe(trigger);
+      }
       observedTiles.set(trigger,target);tiles.set(target,{id,paint});tileVisibility.observe(target);
     }
     function complete(entry){
@@ -301,10 +323,11 @@ export function mediaViewer(){
       clearTimeout(dwell);
       detach();const token=turn;
       active=show;
+      styleMediaDialog(dialog,trigger);
       el('mediaTitle').textContent=item.name;
       el('mediaContext').textContent=item.owner+' · '+label;
       retry.hidden=true;
-      const cached=initial();
+      const cached=largePhoto?fresh(displayId):initial();
       if(cached?.media)body.replaceChildren(cached.media);
       else body.textContent=loading();
       if(!dialog.open)dialog.showModal();
@@ -315,13 +338,13 @@ export function mediaViewer(){
       const validate=cached && !cached.completing && performance.now()-cached.checkedAt>1200;
       if(cached?.media&&!validate)return;
       try{
-        const entry=validate||!cached?await request(id,item,ref):cached;
+        const entry=validate||!cached?await request(displayId,item,ref,false,largePhoto):cached;
         if(!entry||turn!==token||!dialog.open)return;
         if(entry.details){
           const info=[item.category,...(item.tags||[])].filter(Boolean).join(' · ');
           body.replaceChildren(...(info?[node('p',info)]:[]),node('p',labels['campaignAdmin.documentNoPreview']||'Für dieses Dokument ist kein Vorschaubild hinterlegt.'));
         }else if(entry.media.error || (entry.media.tagName==='IMG' && entry.media.complete && !entry.media.naturalWidth)){
-          recent.delete(id);failure(unavailable());
+          recent.delete(displayId);failure(unavailable());
         }else{
           if(!body.contains(entry.media)){body.querySelector('video,audio')?.pause();body.replaceChildren(entry.media);}
           complete(entry);
@@ -335,17 +358,7 @@ export function mediaViewer(){
   }
   retry.onclick=()=>active?.();
   el('closeMedia').onclick=close;
-  function onBackdrop(event){
-    if(event.target!==dialog)return false;
-    const box=dialog.getBoundingClientRect();
-    return event.clientX<box.left||event.clientX>=box.right||event.clientY<box.top||event.clientY>=box.bottom;
-  }
-  dialog.addEventListener('pointerdown',event=>{pressedOutside=event.isPrimary&&event.button===0&&onBackdrop(event);});
-  dialog.addEventListener('pointercancel',()=>{pressedOutside=false;});
-  dialog.addEventListener('click',event=>{
-    if(pressedOutside&&onBackdrop(event))close();
-    pressedOutside=false;
-  });
+  bindMediaDismiss(dialog,close);
   dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
   dialog.addEventListener('close',()=>{if(!dialog.open){detach();active=null;}});
   async function warmVisible(pane){

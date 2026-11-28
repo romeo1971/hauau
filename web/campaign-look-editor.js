@@ -36,7 +36,7 @@ export function lookEditor({changed,label}) {
   }
   for(const [key,[name,image]] of Object.entries(scenes)){
     const b=el('button');b.type='button';b.style.backgroundImage='url("campaign-art/'+image+'")';
-    b.append(el('span',label('scene'+key)||name));b.onclick=()=>choose(key);picker.append(b);sceneButtons.push([key,b]);
+    b.append(el('span',key==='coast'?name:label('scene'+key)||name));b.onclick=()=>choose(key);picker.append(b);sceneButtons.push([key,b]);
   }
   for(const [index,role] of roles.entries()){
     const row=el('div'),name=el('label',label(role)),pick=el('input'),code=el('input');

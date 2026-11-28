@@ -111,7 +111,7 @@ export function landingLanguage(base,translate,{preview=false,defaultLanguage}={
     else locale=preview?'de':preferredLandingLanguage(pageLanguage);
     flag.textContent=localeInfo(locale).flag;
     select.value=locale;
-    edition.querySelector('.shop-hero-actions').append(wrapper);refresh();
+    edition.querySelector('.shop-hero-actions').prepend(wrapper);refresh();
   }
   return {labels,text,mount,refresh};
 }

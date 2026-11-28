@@ -1,7 +1,7 @@
 import {call,invoke,el,node,button,status,money} from './promotion-client.js';
 
 import {artistSearch} from './campaign-artist-search.js';
-import {genres} from './campaign-templates.js';
+import {genres,mediaSymbol as symbol} from './campaign-templates.js';
 import {pastCampaigns} from './campaign-applications.js';
 import {curationLabels,mediaViewer} from './campaign-media-view.js';
 import {mediaKey as key} from './campaign-draft-selection.js';
@@ -125,11 +125,6 @@ export function setupCuration({draftMedia,changed,chooseFromRound,slotPrice}){
   let targetSeat=null,drag=null;
   const seatCount=()=>Number(el('seatLimit').value);
   const seatName=n=>t('seat').replace('{n}',n);
-  const signs={video:'M8 4.5 19 12 8 19.5Z',audio:'M9 17V6l10-2v11 M9 8l10-2 M9 17a3 2.5 0 1 1-3-2.5 M19 15a3 2.5 0 1 1-3-2.5',image:'M3 4h18v16H3z M3 16l5-5 5 5 3-3 5 5 M15 8h1',document:'M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6m-6 4h6'};
-  function symbol(kind){
-    const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
-    svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');path.setAttribute('d',signs[kind]||signs.document);svg.append(path);return svg;
-  }
   async function toggleMark(i){
     const id=key(i),available=!marks.has(id);
     if(saving.has(id)||(!available&&!window.confirm(t('removeConfirm'))))return;

@@ -105,7 +105,7 @@ async function previewImage(input:Buffer) {
 }
 
 async function render(source: File, cache: File, type: 'image' | 'video' | 'audio',
-    version: string, created: FirebaseFirestore.Timestamp, previous: FileMetadata | null, adminImage: boolean, campaignAudio: boolean, beforeUpload?: () => Promise<void>) {
+    version: string, created: FirebaseFirestore.Timestamp, previous: FileMetadata | null, adminImage: boolean | 'display', campaignAudio: boolean, beforeUpload?: () => Promise<void>) {
   const work = await fs.mkdtemp(join(tmpdir(), 'hauau-offer-'));
   try {
     const input = join(work, 'source');
@@ -114,8 +114,10 @@ async function render(source: File, cache: File, type: 'image' | 'video' | 'audi
     let videoInfo: Record<string,string> = {};
     if (adminImage) {
       const [original] = await source.download();
-      bytes = await (await previewImage(original)).resize({width:960,height:960,fit:'inside',withoutEnlargement:true})
-        .jpeg({quality:80}).toBuffer();
+      const image = await previewImage(original);
+      bytes = adminImage === 'display'
+        ? await image.jpeg({quality:92, chromaSubsampling:'4:4:4'}).toBuffer()
+        : await image.resize({width:960,height:960,fit:'inside',withoutEnlargement:true}).jpeg({quality:80}).toBuffer();
     } else {
       await source.download({destination:input});
       if (type === 'image') {
@@ -174,19 +176,19 @@ type PreviewFile = {cache:File; metadata:FileMetadata; version:string; bytes?:Bu
 type Unchanged = {unchanged:true; version:string};
 
 function preparePreview(offer:MediaOffer,recheck:OfferCheck):Promise<PreviewFile>;
-function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean,knownVersion:unknown,campaignAudio?:boolean):Promise<PreviewFile | Unchanged>;
-async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage=false,knownVersion?:unknown,campaignAudio=false):Promise<PreviewFile | Unchanged> {
+function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display',knownVersion:unknown,campaignAudio?:boolean):Promise<PreviewFile | Unchanged>;
+async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display'=false,knownVersion?:unknown,campaignAudio=false):Promise<PreviewFile | Unchanged> {
   if (offer.mediaType === 'document') throw previewError(); // Document tiles use a separate thumbnail or file details.
   const path = sourcePath(offer, offer.mediaUrl);
   if (!path) throw previewError();
   const bucket = admin.storage().bucket();
-  const variant = adminImage ? 'admin-image' : campaignAudio ? 'campaign-audio' : 'preview';
+  const variant = adminImage === 'display' ? 'admin-display-image' : adminImage ? 'admin-image' : campaignAudio ? 'campaign-audio' : 'preview';
   const cache = bucket.file(offerPreviewPath(offer.avatarId, offer.mediaType, offer.documentId, variant));
   // A browser holding this version needs only the current source generation.
   const [[original], stored] = await Promise.all([bucket.file(path).getMetadata(), knownVersion ? undefined : cachedMetadata(cache)]);
   if (!original.generation) throw previewError();
   if (Number(original.size) > 1024 * 1024 * 100) throw new UnsupportedPreviewSource();
-  const version = adminImage ? mediaKey(['admin-image-v1', path, String(original.generation), sourceVersion(offer)]) :
+  const version = adminImage ? mediaKey([adminImage === 'display' ? 'admin-display-image-v1' : 'admin-image-v1', path, String(original.generation), sourceVersion(offer)]) :
     campaignAudio ? mediaKey(['campaign-audio-20-v1',path,String(original.generation),sourceVersion(offer)]) :
     offerPreviewVersion(path, original.generation, offer.sourceCreated, offer.mediaType);
   if (knownVersion === version) return {version,unchanged:true};
@@ -232,7 +234,8 @@ export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeco
     const offer = await recheck();
     const thumbnail = separatePreviewUrl(offer.thumbUrl, offer.mediaUrl);
     const path = thumbnail && sourcePath(offer, thumbnail);
-    const thumb = path && (offer.mediaType === 'document' || offer.mediaType === 'image') &&
+    const displayImage = data.displayImage === true && offer.mediaType === 'image';
+    const thumb = !displayImage && path && (offer.mediaType === 'document' || offer.mediaType === 'image') &&
       path.startsWith('avatars/'+offer.avatarId+'/'+mediaFolders[offer.mediaType]+'/thumbs/')
       ? admin.storage().bucket().file(path) : null;
     const meta = thumb && await cachedMetadata(thumb);
@@ -242,7 +245,7 @@ export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeco
     } else if (offer.mediaType === 'document') {
       return {details:true};
     } else {
-      const result = await preparePreview(offer,recheck,offer.mediaType === 'image',data.knownVersion);
+      const result = await preparePreview(offer,recheck,displayImage ? 'display' : offer.mediaType === 'image',data.knownVersion);
       if ('unchanged' in result) return result;
       sample = result;
     }
