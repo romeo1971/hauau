@@ -1,7 +1,8 @@
-import {findPreset,renderEdition} from './campaign-templates.js';
-import {landingCatalog,landingLanguage} from './campaign-language.js';
 const query=new URLSearchParams(location.search);
 if(query.has('template')&&!query.has('campaign')&&!query.has('offer')&&!query.has('sponsor')){
+  const [{findPreset,renderEdition},{landingCatalog,landingLanguage}]=await Promise.all([
+    import('./campaign-templates.js'),import('./campaign-language.js')
+  ]);
   const preset=findPreset(query.get('template'));
   if(preset){
     document.body.classList.add('campaign-view');
@@ -14,7 +15,9 @@ if(query.has('template')&&!query.has('campaign')&&!query.has('offer')&&!query.ha
     language?.mount(edition,()=>edition.refreshLanguage());
   }else document.getElementById('heading').textContent='Vorlage nicht gefunden';
 }else{
-  import('./promotion-page.js?shop=scene-8').catch(()=>{
+  const visitor = query.has('campaign') || query.has('order') || query.has('purchases');
+  const page = visitor ? './promotion-page.js?shop=scene-8' : './promotion-page.js?owner=7';
+  import(page).catch(()=>{
     document.getElementById('status').textContent='Hauau konnte nicht geladen werden. Bitte erneut öffnen.';
   });
 }

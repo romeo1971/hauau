@@ -9,6 +9,8 @@ import 'package:crop_your_image/crop_your_image.dart' as cyi;
 import 'package:path_provider/path_provider.dart';
 import 'package:image/image.dart' as img;
 import '../services/user_service.dart';
+import '../services/account_profile_documents.dart';
+import '../services/owner_start_session.dart' show ownerLoginFor;
 import '../models/user_profile.dart';
 import '../services/localization_service.dart';
 import '../theme/app_theme.dart';
@@ -22,7 +24,12 @@ import 'package:file_picker/file_picker.dart';
 import 'dart:async';
 
 class UserProfileScreen extends StatefulWidget {
-  const UserProfileScreen({super.key});
+  const UserProfileScreen({super.key, this.onBack, this.auth, this.documents});
+
+  final FirebaseAuth? auth;
+  final AccountProfileDocuments? documents;
+
+  final VoidCallback? onBack;
 
   @override
   State<UserProfileScreen> createState() => _UserProfileScreenState();
@@ -39,14 +46,33 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   final TextEditingController _countryController = TextEditingController();
   final TextEditingController _phoneController = TextEditingController();
 
-  final UserService _userService = UserService();
+  late final _auth = widget.auth ?? FirebaseAuth.instance;
+  late final _documents = widget.documents ?? AccountProfileDocuments.instance;
+  late final UserService _userService = UserService();
 
   UserProfile? _profile;
-  bool _loading = false;
-  bool _hasChanges = false;
-  bool _listenersAttached = false;
+  bool _loadFailed = false;
+  bool _creatingProfile = false;
+  final _changes = <String, Object?>{};
+  Map<String, Object?> _confirmedFields = {};
+  Map<String, Object?>? _savingFields;
+  bool get _saving => _savingFields != null;
+  bool get _hasChanges => _changes.isNotEmpty;
   DateTime? _selectedDob;
-  bool _uploadingPhoto = false;
+  Object? _photoOperation;
+  ImageProvider? _localPhoto;
+  ModalRoute<dynamic>? _photoDialog;
+
+  void _dismissPhotoDialog() {
+    final route = _photoDialog;
+    _photoDialog = null;
+    if (route != null) {
+      scheduleMicrotask(() {
+        if (route.isActive) route.navigator?.removeRoute(route);
+      });
+    }
+  }
+
   String? _profileImageUrl;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userDocSub;
   bool _pendingStripeRefresh = false;
@@ -56,47 +82,107 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _load();
     _subscribeProfileUpdates();
   }
 
-  void _attachListeners() {
-    if (_listenersAttached) return; // Nur einmal anhängen!
-    _listenersAttached = true;
+  late final _textFields = <String, TextEditingController>{
+    'displayName': _displayNameController,
+    'firstName': _firstNameController,
+    'lastName': _lastNameController,
+    'street': _streetController,
+    'city': _cityController,
+    'postalCode': _postalCodeController,
+    'country': _countryController,
+    'phoneNumber': _phoneController,
+  };
 
-    // Listener für TextField-Änderungen - NACH dem initialen Laden
-    _displayNameController.addListener(
-      () => setState(() => _hasChanges = true),
-    );
-    _firstNameController.addListener(() => setState(() => _hasChanges = true));
-    _lastNameController.addListener(() => setState(() => _hasChanges = true));
-    _streetController.addListener(() => setState(() => _hasChanges = true));
-    _cityController.addListener(() => setState(() => _hasChanges = true));
-    _postalCodeController.addListener(() => setState(() => _hasChanges = true));
-    _countryController.addListener(() => setState(() => _hasChanges = true));
-    _phoneController.addListener(() => setState(() => _hasChanges = true));
+  void _profileUnavailable({bool keepEdits = false}) {
+    if (!mounted) return;
+    _dismissPhotoDialog();
+    if (!keepEdits) _changes.clear();
+    for (final field in _textFields.entries) {
+      if (!_changes.containsKey(field.key)) field.value.clear();
+    }
+    setState(() {
+      _profile = null;
+      _profileImageUrl = null;
+      if (!_changes.containsKey('dob')) _selectedDob = null;
+      _loadFailed = true;
+      _photoOperation = null;
+      _localPhoto = null;
+      _confirmedFields = {};
+      _savingFields = null;
+    });
   }
 
   void _subscribeProfileUpdates() {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    final user = _auth.currentUser;
+    if (user == null) {
+      _profileUnavailable();
+      return;
+    }
+    final owner = ownerLoginFor(user, _auth);
+    bool current() =>
+        mounted && ownerLoginFor(_auth.currentUser, _auth) == owner;
     _userDocSub?.cancel();
-    _userDocSub = FirebaseFirestore.instance
-        .collection('users')
-        .doc(uid)
-        .snapshots()
-        .listen((snap) {
-          if (!snap.exists) return;
-          final data = snap.data();
-          if (data == null) return;
-          final updated = UserProfile.fromMap({...data, 'uid': uid});
-          if (!mounted) return;
-          setState(() {
-            _profile = updated;
-            // Halte Image‑URL in Sync
-            _profileImageUrl = updated.profileImageUrl;
-          });
-        });
+    DocumentSnapshot<Map<String, dynamic>>? last;
+    Future<void> apply(DocumentSnapshot<Map<String, dynamic>> snapshot) async {
+      if (!current() || identical(snapshot, last)) {
+        return;
+      }
+      if (snapshot.metadata.isFromCache || snapshot.metadata.hasPendingWrites) {
+        return;
+      }
+      last = snapshot;
+      final data = snapshot.data();
+      if (data == null) {
+        if (_profile != null || _loadFailed) {
+          _profileUnavailable();
+          return;
+        }
+        if (_creatingProfile) return;
+        _creatingProfile = true;
+        try {
+          await _userService.upsertCurrentUserProfile(user: user);
+        } catch (_) {
+          if (current()) _profileUnavailable();
+        } finally {
+          _creatingProfile = false;
+        }
+        return;
+      }
+      final initial = _profile == null;
+      final updated = UserProfile.fromMap({...data, 'uid': user.uid});
+      setState(() {
+        _profile = updated;
+        _confirmedFields = {
+          for (final key in [..._textFields.keys, 'dob']) key: data[key],
+        };
+        _syncFields();
+        _profileImageUrl = updated.profileImageUrl;
+        _loadFailed = false;
+      });
+      if (initial &&
+          updated.stripeConnectAccountId != null &&
+          Uri.base.queryParameters.containsKey('seller_return')) {
+        unawaited(_refreshStripeStatus());
+      }
+    }
+
+    final confirmed = _documents.confirmed(user.uid);
+    if (confirmed != null) unawaited(apply(confirmed));
+    _userDocSub = _documents
+        .watch(user.uid)
+        .listen(
+          apply,
+          onError: (Object error) {
+            if (current()) {
+              _profileUnavailable(
+                keepEdits: AccountProfileDocuments.isTransientError(error),
+              );
+            }
+          },
+        );
   }
 
   Future<void> _refreshStripeStatus() async {
@@ -109,68 +195,50 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     }
   }
 
-  void _markChanged() {
-    setState(() => _hasChanges = true);
+  void _edit(String key, Object? input) {
+    final value = input is String ? input.trim() : input;
+    final normalized = value == '' ? null : value;
+    setState(() {
+      if (_confirmedFields[key] == normalized &&
+          (_savingFields?.containsKey(key) != true ||
+              _savingFields![key] == normalized)) {
+        _changes.remove(key);
+      } else {
+        _changes[key] = normalized;
+      }
+    });
   }
 
-  Future<void> _load() async {
-    setState(() => _loading = true);
-    try {
-      await _userService.upsertCurrentUserProfile();
-      final p = await _userService.getCurrentUserProfile();
-      if (p?.stripeConnectAccountId != null &&
-          Uri.base.queryParameters.containsKey('seller_return')) {
-        unawaited(_refreshStripeStatus());
-      }
-      if (!mounted) return;
-      setState(() {
-        _profile = p;
-        _fillControllers();
-        _hasChanges = false; // WICHTIG: Nach dem Laden keine Änderungen
-      });
-      // Listener NACH dem initialen Setzen der Werte anhängen
-      _attachListeners();
-    } finally {
-      if (mounted) {
-        setState(() => _loading = false);
-      }
+  void _syncFields() {
+    _changes.removeWhere(
+      (key, value) =>
+          _savingFields?.containsKey(key) != true &&
+          _confirmedFields[key] == value,
+    );
+    for (final entry in _textFields.entries) {
+      if (_changes.containsKey(entry.key)) continue;
+      final text = _confirmedFields[entry.key] as String? ?? '';
+      if (entry.value.text != text) entry.value.text = text;
     }
-  }
-
-  void _fillControllers() {
-    if (_profile != null) {
-      _displayNameController.text = _profile!.displayName ?? '';
-      _firstNameController.text = _profile!.firstName ?? '';
-      _lastNameController.text = _profile!.lastName ?? '';
-      _streetController.text = _profile!.street ?? '';
-      _cityController.text = _profile!.city ?? '';
-      _postalCodeController.text = _profile!.postalCode ?? '';
-      _countryController.text = _profile!.country ?? '';
-      _phoneController.text = _profile!.phoneNumber ?? '';
-
-      // DOB kann null sein, wenn das Feld noch nicht existiert
+    if (!_changes.containsKey('dob')) {
+      final millis = _confirmedFields['dob'] as int?;
       try {
-        _selectedDob = _profile!.dob != null
-            ? DateTime.fromMillisecondsSinceEpoch(_profile!.dob!)
-            : null;
-      } catch (e) {
-        debugPrint('⚠️ Error loading DOB: $e');
+        _selectedDob = millis == null
+            ? null
+            : DateTime.fromMillisecondsSinceEpoch(millis);
+      } on ArgumentError {
         _selectedDob = null;
       }
-
-      // WICHTIG: profileImageUrl direkt verwenden, KEIN Cache-Busting beim Laden
-      _profileImageUrl = _profile!.profileImageUrl;
-    } else {
-      final user = FirebaseAuth.instance.currentUser;
-      _displayNameController.text = user?.displayName ?? '';
-      _phoneController.text = user?.phoneNumber ?? '';
     }
   }
 
-  Future<File?> _cropToPortrait916(File input) async {
+  Future<File?> _cropToPortrait916(
+    File input,
+    bool Function() isCurrent,
+  ) async {
     try {
       final bytes = await input.readAsBytes();
-      if (!mounted) return null;
+      if (!mounted || !isCurrent()) return null;
 
       final cropController = cyi.CropController();
       Uint8List? result;
@@ -190,6 +258,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           ),
           child: LayoutBuilder(
             builder: (dCtx, _) {
+              _photoDialog = ModalRoute.of(dCtx);
               final sz = MediaQuery.of(dCtx).size;
               final double dlgW = (sz.width * 0.9).clamp(320.0, 900.0);
               final double dlgH = (sz.height * 0.9).clamp(480.0, 1200.0);
@@ -376,6 +445,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           ),
           child: LayoutBuilder(
             builder: (dCtx, _) {
+              _photoDialog = ModalRoute.of(dCtx);
               final sz = MediaQuery.of(dCtx).size;
               final double dlgW = (sz.width * 0.9).clamp(320.0, 900.0);
               final double dlgH = (sz.height * 0.9).clamp(480.0, 1200.0);
@@ -503,166 +573,131 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   Future<ImageSource?> _chooseImageSource() async {
     return await showModalBottomSheet<ImageSource>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.photo_library, color: Colors.white),
-              title: const Text(
-                'Aus Galerie wählen',
-                style: TextStyle(color: Colors.white),
+      builder: (ctx) {
+        _photoDialog = ModalRoute.of(ctx);
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.photo_library, color: Colors.white),
+                title: const Text(
+                  'Aus Galerie wählen',
+                  style: TextStyle(color: Colors.white),
+                ),
+                onTap: () => Navigator.pop(ctx, ImageSource.gallery),
               ),
-              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_camera, color: Colors.white),
-              title: const Text(
-                'Mit Kamera aufnehmen',
-                style: TextStyle(color: Colors.white),
+              ListTile(
+                leading: const Icon(Icons.photo_camera, color: Colors.white),
+                title: const Text(
+                  'Mit Kamera aufnehmen',
+                  style: TextStyle(color: Colors.white),
+                ),
+                onTap: () => Navigator.pop(ctx, ImageSource.camera),
               ),
-              onTap: () => Navigator.pop(ctx, ImageSource.camera),
-            ),
-          ],
-        ),
-      ),
+            ],
+          ),
+        );
+      },
       backgroundColor: const Color(0xFF1A1A1A),
     );
   }
 
   Future<void> _uploadPhoto() async {
-    final source = await _chooseImageSource();
-    if (source == null) return;
-
-    // Berechtigungen anfragen
-    if (source == ImageSource.camera) {
-      final st = await Permission.camera.status;
-      if (st.isDenied || st.isRestricted) {
-        final req = await Permission.camera.request();
-        if (!req.isGranted) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Kamera-Zugriff verweigert')),
-            );
-          }
-          return;
-        }
-      }
-    } else {
-      // iOS: Fotos, Android: Speicher – nur bei Bedarf anfragen
-      if (!kIsWeb && Platform.isIOS) {
-        final pst = await Permission.photos.status;
-        if (pst.isDenied || pst.isRestricted) {
-          await Permission.photos.request();
-        }
-      } else if (!kIsWeb && Platform.isAndroid) {
-        final sst = await Permission.storage.status;
-        if (sst.isDenied || sst.isRestricted) {
-          await Permission.storage.request();
-        }
-      }
-    }
-
-    File? file;
-    Uint8List? webBytes;
-
-    if (kIsWeb) {
-      // Web: nur Bytes, kein dart:io File
-      final picker = ImagePicker();
-      final pickedFile = await picker.pickImage(
-        source: source,
-        imageQuality: 90,
-      );
-      if (pickedFile != null) {
-        webBytes = await pickedFile.readAsBytes();
-      }
-    } else if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
-      // Desktop (nicht Web): FilePicker
-      final res = await FilePicker.platform.pickFiles(type: FileType.image);
-      final path = res?.files.single.path;
-      if (path != null) file = File(path);
-    } else {
-      // Mobile (iOS/Android): ImagePicker mit File-Pfad
-      final picker = ImagePicker();
-      final pickedFile = await picker.pickImage(
-        source: source,
-        imageQuality: 90,
-      );
-      if (pickedFile != null) file = File(pickedFile.path);
-    }
-
-    if (!kIsWeb && file == null || (kIsWeb && webBytes == null)) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('Keine Datei ausgewählt')));
-      }
+    final owner = ownerLoginFor(_auth.currentUser, _auth);
+    if (_photoOperation != null ||
+        owner == null ||
+        _profile?.uid != owner.uid) {
       return;
     }
-
-    setState(() => _uploadingPhoto = true);
-
+    final operation = Object();
+    setState(() => _photoOperation = operation);
+    bool current() =>
+        mounted &&
+        identical(_photoOperation, operation) &&
+        ownerLoginFor(_auth.currentUser, _auth) == owner &&
+        _profile?.uid == owner.uid;
     try {
-      String? url;
+      final source = await _chooseImageSource();
+      if (!current() || source == null) return;
+      // Berechtigungen anfragen
+      if (source == ImageSource.camera) {
+        final st = await Permission.camera.status;
+        if (st.isDenied || st.isRestricted) {
+          final req = await Permission.camera.request();
+          if (!req.isGranted) {
+            if (mounted && current()) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Kamera-Zugriff verweigert')),
+              );
+            }
+            return;
+          }
+        }
+      } else {
+        // iOS: Fotos, Android: Speicher – nur bei Bedarf anfragen
+        if (!kIsWeb && Platform.isIOS) {
+          final pst = await Permission.photos.status;
+          if (pst.isDenied || pst.isRestricted) {
+            await Permission.photos.request();
+          }
+        } else if (!kIsWeb && Platform.isAndroid) {
+          final sst = await Permission.storage.status;
+          if (sst.isDenied || sst.isRestricted) {
+            await Permission.storage.request();
+          }
+        }
+      }
+
+      if (!current()) return;
+      File? file;
+      Uint8List? webBytes;
 
       if (kIsWeb) {
-        debugPrint(
-          '🖼️ (Web) Original bytes length: ${webBytes!.lengthInBytes}',
+        // Web: nur Bytes, kein dart:io File
+        final picker = ImagePicker();
+        final pickedFile = await picker.pickImage(
+          source: source,
+          imageQuality: 90,
         );
-        final croppedBytes = await _cropBytesToPortraitWeb(webBytes);
-        if (croppedBytes == null) {
-          debugPrint('❌ (Web) Cropping cancelled or failed');
-          setState(() => _uploadingPhoto = false);
-          return;
+        if (pickedFile != null) {
+          webBytes = await pickedFile.readAsBytes();
         }
-        debugPrint('📤 (Web) Uploading cropped bytes to Firebase...');
-        url = await _userService.uploadProfileImageBytes(croppedBytes);
+      } else if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+        // Desktop (nicht Web): FilePicker
+        final res = await FilePicker.platform.pickFiles(type: FileType.image);
+        final path = res?.files.single.path;
+        if (path != null) file = File(path);
       } else {
-        File f = file!;
-        debugPrint('🖼️ Original file: ${f.path}');
-        final cropped = await _cropToPortrait916(f);
-        if (cropped == null) {
-          debugPrint('❌ Cropping cancelled or failed');
-          setState(() => _uploadingPhoto = false);
-          return;
-        }
-        f = cropped;
-        debugPrint('✅ Using cropped file: ${f.path}');
-
-        debugPrint('📤 Uploading to Firebase...');
-        url = await _userService.uploadProfileImage(f);
-      }
-      debugPrint('✅ Upload complete: $url');
-
-      if (!mounted) return;
-
-      // WICHTIG: Sofort in Firestore speichern (nur erlaubte Felder)
-      if (url != null) {
-        // Fallback: aktualisiere das User‑Dokument über updateUserProfile,
-        // falls direkte Image-URL‑Methode nicht verfügbar ist.
-        final updated = _profile?.copyWith(
-          profileImageUrl: url,
-          updatedAt: DateTime.now().millisecondsSinceEpoch,
+        // Mobile (iOS/Android): ImagePicker mit File-Pfad
+        final picker = ImagePicker();
+        final pickedFile = await picker.pickImage(
+          source: source,
+          imageQuality: 90,
         );
-        if (updated != null) {
-          await _userService.updateUserProfile(updated);
-        }
-        debugPrint('✅ ProfileImageUrl saved to Firestore: $url');
-        if (_profile != null) {
-          _profile = _profile!.copyWith(
-            profileImageUrl: url,
-            updatedAt: DateTime.now().millisecondsSinceEpoch,
-          );
-        }
+        if (pickedFile != null) file = File(pickedFile.path);
       }
 
-      setState(() {
-        _profileImageUrl = url;
-        _uploadingPhoto = false;
-        _hasChanges = false; // Wurde bereits gespeichert
-      });
-
-      if (!mounted) return;
+      if (!current()) return;
+      File? croppedFile;
+      Uint8List? croppedBytes;
+      if (kIsWeb) {
+        if (webBytes == null) return;
+        croppedBytes = await _cropBytesToPortraitWeb(webBytes);
+        if (!current() || croppedBytes == null) return;
+        setState(() => _localPhoto = MemoryImage(croppedBytes!));
+      } else {
+        if (file == null) return;
+        croppedFile = await _cropToPortrait916(file, current);
+        if (!current() || croppedFile == null) return;
+        setState(() => _localPhoto = FileImage(croppedFile!));
+      }
+      await _userService.saveCroppedProfilePhoto(
+        file: croppedFile,
+        bytes: croppedBytes,
+        isCurrent: current,
+      );
+      if (!mounted || !current()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -670,83 +705,62 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           ),
         ),
       );
-    } catch (e) {
-      debugPrint('❌ Upload error: $e');
-      setState(() => _uploadingPhoto = false);
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Upload: $e')));
+    } catch (error) {
+      if (!mounted || !current()) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Fehler beim Upload: $error')));
+    } finally {
+      if (mounted && identical(_photoOperation, operation)) {
+        setState(() {
+          _localPhoto = null;
+          _photoOperation = null;
+          _photoDialog = null;
+        });
       }
     }
   }
 
   Future<void> _save() async {
+    final owner = ownerLoginFor(_auth.currentUser, _auth);
+    if (_saving ||
+        !_hasChanges ||
+        owner == null ||
+        _profile?.uid != owner.uid) {
+      return;
+    }
+    final sent = Map.of(_changes);
+    final before = _confirmedFields;
+    setState(() => _savingFields = sent);
+    bool current() =>
+        mounted &&
+        identical(_savingFields, sent) &&
+        ownerLoginFor(_auth.currentUser, _auth) == owner;
     try {
-      // Erweiterte Profildaten speichern
-      final cleanImageUrl = _profileImageUrl;
-
-      final updatedProfile = _profile?.copyWith(
-        displayName: _displayNameController.text.trim().isEmpty
-            ? null
-            : _displayNameController.text.trim(),
-        firstName: _firstNameController.text.trim().isEmpty
-            ? null
-            : _firstNameController.text.trim(),
-        lastName: _lastNameController.text.trim().isEmpty
-            ? null
-            : _lastNameController.text.trim(),
-        street: _streetController.text.trim().isEmpty
-            ? null
-            : _streetController.text.trim(),
-        city: _cityController.text.trim().isEmpty
-            ? null
-            : _cityController.text.trim(),
-        postalCode: _postalCodeController.text.trim().isEmpty
-            ? null
-            : _postalCodeController.text.trim(),
-        country: _countryController.text.trim().isEmpty
-            ? null
-            : _countryController.text.trim(),
-        phoneNumber: _phoneController.text.trim().isEmpty
-            ? null
-            : _phoneController.text.trim(),
-        profileImageUrl: cleanImageUrl,
-        dob: _selectedDob?.millisecondsSinceEpoch,
-        updatedAt: DateTime.now().millisecondsSinceEpoch,
-      );
-
-      if (updatedProfile != null) {
-        debugPrint(
-          '✅ Saving profile: dob=${updatedProfile.dob}, profileImageUrl=${updatedProfile.profileImageUrl}',
-        );
-        await _userService.updateUserProfile(updatedProfile);
-        debugPrint('✅ Profile saved successfully');
-      } else {
-        debugPrint('⚠️ No profile to update, creating new one');
-        await _userService.upsertCurrentUserProfile(
-          displayName: _displayNameController.text.trim(),
-        );
-      }
-
-      if (!mounted) return;
-
-      // WICHTIG: Nur _hasChanges zurücksetzen, NICHT _profileImageUrl ändern!
-      setState(() => _hasChanges = false);
-
-      if (!mounted) return;
+      await _userService.updatePersonalProfileFields(owner.uid, sent);
+      if (!mounted || !current()) return;
+      setState(() {
+        for (final entry in sent.entries) {
+          if (_changes[entry.key] == entry.value) _changes.remove(entry.key);
+          // The write may finish before its confirmed snapshot arrives.
+          if (identical(_confirmedFields, before)) {
+            _confirmedFields[entry.key] = entry.value;
+          }
+        }
+        _savingFields = null;
+        _syncFields();
+      });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(context.read<LocalizationService>().t('profile.saved')),
         ),
       );
     } catch (e) {
-      debugPrint('❌ Save error: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Fehler beim Speichern: $e')));
-      }
+      if (!mounted || !current()) return;
+      setState(() => _savingFields = null);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Fehler beim Speichern: $e')));
     }
   }
 
@@ -755,22 +769,16 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     return Scaffold(
       backgroundColor: Colors.black, // Schwarz wie im Details Screen
       appBar: AppBar(
-        title: const Text('Profildaten'),
+        title: Text(context.watch<LocalizationService>().t('profile')),
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
         scrolledUnderElevation: 0,
         surfaceTintColor: Colors.transparent,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back, color: Colors.white),
-          onPressed: () => Navigator.pop(context),
-          style: IconButton.styleFrom(
-            overlayColor: Colors.white.withValues(alpha: 0.1),
-          ),
-        ),
+        leading: BackButton(color: Colors.white, onPressed: widget.onBack),
         actions: [
-          if (_hasChanges)
+          if (_profile != null && _hasChanges)
             IconButton(
-              onPressed: _save,
+              onPressed: _saving ? null : _save,
               icon: const Icon(
                 Icons.save_outlined,
                 color: Colors.white,
@@ -782,8 +790,21 @@ class _UserProfileScreenState extends State<UserProfileScreen>
             ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
+      body: _loadFailed
+          ? Center(
+              child: TextButton.icon(
+                icon: const Icon(Icons.refresh),
+                label: Text(
+                  context.watch<LocalizationService>().t(
+                    'avatars.refreshTooltip',
+                  ),
+                ),
+                onPressed: () {
+                  setState(() => _loadFailed = false);
+                  _subscribeProfileUpdates();
+                },
+              ),
+            )
           : SingleChildScrollView(
               padding: const EdgeInsets.all(16),
               child: Column(
@@ -803,7 +824,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                           'profile.displayName',
                         ),
                         controller: _displayNameController,
-                        onChanged: (_) => _markChanged(),
+                        onChanged: (value) => _edit('displayName', value),
                       ),
                       const SizedBox(height: 16),
                       CustomTextField(
@@ -811,7 +832,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                           'avatars.details.firstNameLabel',
                         ),
                         controller: _firstNameController,
-                        onChanged: (_) => _markChanged(),
+                        onChanged: (value) => _edit('firstName', value),
                       ),
                       const SizedBox(height: 16),
                       CustomTextField(
@@ -819,19 +840,17 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                           'avatars.details.lastNameLabel',
                         ),
                         controller: _lastNameController,
-                        onChanged: (_) => _markChanged(),
+                        onChanged: (value) => _edit('lastName', value),
                       ),
                       const SizedBox(height: 16),
                       CustomDateField(
                         label: context.read<LocalizationService>().t(
-                          'profile.dateOfBirth',
+                          'avatars.details.birthDateLabel',
                         ),
                         selectedDate: _selectedDob,
                         onDateSelected: (date) {
-                          setState(() {
-                            _selectedDob = date;
-                            _hasChanges = true;
-                          });
+                          _selectedDob = date;
+                          _edit('dob', date?.millisecondsSinceEpoch);
                         },
                         firstDate: DateTime(1900),
                         lastDate: DateTime.now(),
@@ -850,7 +869,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                           'profile.streetAndNumber',
                         ),
                         controller: _streetController,
-                        onChanged: (_) => _markChanged(),
+                        onChanged: (value) => _edit('street', value),
                       ),
                       const SizedBox(height: 16),
                       Row(
@@ -863,7 +882,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                               ),
                               controller: _postalCodeController,
                               keyboardType: TextInputType.number,
-                              onChanged: (_) => _markChanged(),
+                              onChanged: (value) => _edit('postalCode', value),
                             ),
                           ),
                           const SizedBox(width: 16),
@@ -874,7 +893,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                                 'profile.city',
                               ),
                               controller: _cityController,
-                              onChanged: (_) => _markChanged(),
+                              onChanged: (value) => _edit('city', value),
                             ),
                           ),
                         ],
@@ -885,7 +904,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                           'profile.country',
                         ),
                         controller: _countryController,
-                        onChanged: (_) => _markChanged(),
+                        onChanged: (value) => _edit('country', value),
                       ),
                     ],
                   ),
@@ -898,7 +917,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                       label: 'Telefonnummer',
                       controller: _phoneController,
                       keyboardType: TextInputType.phone,
-                      onChanged: (_) => _markChanged(),
+                      onChanged: (value) => _edit('phoneNumber', value),
                     ),
                     const SizedBox(height: 8),
                     Row(
@@ -974,8 +993,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   }
 
   Widget _buildPhotoSection() {
+    final photo =
+        _localPhoto ??
+        (_profileImageUrl == null ? null : NetworkImage(_profileImageUrl!));
+    const placeholder = Center(
+      child: Icon(Icons.add_photo_alternate, size: 40, color: Colors.white54),
+    );
     return GestureDetector(
-      onTap: _uploadingPhoto ? null : _uploadPhoto,
+      onTap: _profile == null || _photoOperation != null ? null : _uploadPhoto,
       child: Container(
         width: 120,
         height: 213, // 9:16 aspect ratio
@@ -991,37 +1016,24 @@ class _UserProfileScreenState extends State<UserProfileScreen>
             width: 1,
           ),
         ),
-        child: _uploadingPhoto
-            ? const Center(child: CircularProgressIndicator())
-            : _profileImageUrl != null
-            ? ClipRRect(
-                borderRadius: BorderRadius.circular(11),
-                child: Image.network(
-                  _profileImageUrl!,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(11),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (photo == null)
+                placeholder
+              else
+                Image(
+                  image: photo,
                   fit: BoxFit.cover,
-                  errorBuilder: (context, error, stackTrace) {
-                    // Fallback bei 404/Token-Fehlern
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (!mounted) return;
-                      setState(() => _profileImageUrl = null);
-                    });
-                    return const Center(
-                      child: Icon(
-                        Icons.add_photo_alternate,
-                        size: 40,
-                        color: Colors.white54,
-                      ),
-                    );
-                  },
+                  errorBuilder: (_, _, _) => placeholder,
                 ),
-              )
-            : const Center(
-                child: Icon(
-                  Icons.add_photo_alternate,
-                  size: 40,
-                  color: Colors.white54,
-                ),
-              ),
+              if (_localPhoto != null)
+                const Center(child: CircularProgressIndicator()),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1046,10 +1058,12 @@ class _UserProfileScreenState extends State<UserProfileScreen>
         children: [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 6.0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: children,
-            ),
+            child: _profile == null
+                ? const LinearProgressIndicator()
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: children,
+                  ),
           ),
         ],
       ),
@@ -1195,7 +1209,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     if (_openingConnect) return;
     setState(() => _openingConnect = true);
     try {
-      final user = FirebaseAuth.instance.currentUser;
+      final user = _auth.currentUser;
       if (user == null) return;
 
       // 1) Seller-Infos via Bottom‑Sheet bestätigen/erfassen
@@ -1210,9 +1224,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                       .toUpperCase(),
               initialEmail: (user.email ?? _profile?.email ?? ''),
             );
-      if (info == null ||
-          !mounted ||
-          FirebaseAuth.instance.currentUser?.uid != user.uid) {
+      if (info == null || !mounted || _auth.currentUser?.uid != user.uid) {
         return;
       }
 
@@ -1226,7 +1238,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       });
 
       final data = Map<String, dynamic>.from(res.data as Map);
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) {
+      if (!mounted || _auth.currentUser?.uid != user.uid) {
         return;
       }
       if (data['status'] == 'active') {
@@ -1495,6 +1507,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
   @override
   void dispose() {
+    _dismissPhotoDialog();
     _displayNameController.dispose();
     _firstNameController.dispose();
     _lastNameController.dispose();

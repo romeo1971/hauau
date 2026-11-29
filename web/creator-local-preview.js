@@ -52,5 +52,23 @@ export function creatorLocalPreview(uid,prefix){
     if(kept.length===list.length)return;
     if(kept.length)write(kept);else sessionStorage.removeItem(prefix+'local-pages');
   }
-  return {media,questions,save,remove,find:id=>rows().find(row=>row.id===id),list:()=>rows().map(p=>({id:p.id,revision:p.revision,avatarId:p.avatarId,title:p.design.title,publishedRevision:0}))};
+  async function preview(item){
+    const url=item.privatePreviewUrl||item.thumbnail;
+    if(item.mediaType==='image'&&url&&/\.hei[cf](?:$|[?#])/i.test(item.name)){
+      const image=new Image();image.src=url;
+      try{await image.decode();}catch{
+        const response=await fetch(url);
+        if(!response.ok)throw Error(response.statusText);
+        const {decodeProfileHeif}=await import('./profile-heif.js');
+        const bytes=await decodeProfileHeif(new Uint8Array(await response.arrayBuffer()),16384);
+        const blob=new Blob([bytes],{type:'image/png'});
+        const result=await new Promise((resolve,reject)=>{
+          const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(blob);
+        });
+        return {url:result};
+      }
+    }
+    return {url};
+  }
+  return {media,questions,preview,save,remove,find:id=>rows().find(row=>row.id===id),list:()=>rows().map(p=>({id:p.id,revision:p.revision,avatarId:p.avatarId,title:p.design.title,publishedRevision:0}))};
 }

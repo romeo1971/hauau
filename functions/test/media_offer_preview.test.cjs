@@ -88,6 +88,28 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     assert.ok(Math.abs((await seconds(file('v.mp4')))-25) < .15);
     assert.equal((await sharp(file('pic.jpg')).metadata()).width,480);
     assert.equal((await sharp(file('pic.jpg')).metadata()).format,'jpeg');
+    const {creatorMedia}=require('../lib/creatorLandingPages');
+    const listing=await creatorMedia(owner.id,{avatarId:avatar.id});
+    const row=listing.items.find(item=>item.documentId===picture.doc.id);
+    const ownInput={avatarId:avatar.id,mediaType:'image',mediaId:row.mediaId,documentId:row.documentId,version:row.version,creatorPreview:true};
+    const ownPreview=await getMediaOfferPreview.run({...ownInput,displayImage:true},{auth:{uid:owner.id}});
+    const ownImage=await sharp(Buffer.from(ownPreview.url.split(',')[1],'base64')).metadata();
+    assert.equal(ownImage.width,600);
+    assert.equal(ownImage.height,400);
+    await assert.rejects(getMediaOfferPreview.run({...ownInput,displayImage:true},auth));
+    if(process.platform==='darwin'){
+      // Produce real HEVC/HEIF input using the system codec, as on an iPhone.
+      await run('/usr/bin/sips',['-s','format','heic',file('input.png'),'--out',file('photo.heic')]);
+      const heic=await publish('image','images/photo.heic');
+      await bucket.upload(file('photo.heic'),{destination:heic.input.name});
+      const {items}=await creatorMedia(owner.id,{avatarId:avatar.id});
+      const item=items.find(entry=>entry.documentId===heic.doc.id);
+      for(const displayImage of [false,true]){
+        const result=await getMediaOfferPreview.run({...item,creatorPreview:true,displayImage},{auth:{uid:owner.id}});
+        const decoded=await sharp(Buffer.from(result.url.split(',')[1],'base64')).metadata();
+        assert.equal(decoded.format,'jpeg');assert.equal(decoded.width,600);assert.equal(decoded.height,400);
+      }
+    }
     const old = (await audio.cache.getMetadata())[0].generation;
     await request(audio);
     assert.equal((await audio.cache.getMetadata())[0].generation,old);

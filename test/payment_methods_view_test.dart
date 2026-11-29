@@ -13,9 +13,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:provider/provider.dart';
 import 'package:sunriza26/screens/payment_methods_screen.dart';
+import 'package:sunriza26/screens/payment_overview_screen.dart';
 import 'package:sunriza26/services/localization_service.dart';
+import 'package:sunriza26/widgets/account_session_view.dart';
 import 'package:url_launcher_platform_interface/link.dart' show LinkDelegate;
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
+
+class _LoginMetadata extends Fake implements UserMetadata {
+  @override
+  DateTime get lastSignInTime => DateTime.fromMillisecondsSinceEpoch(1000);
+}
 
 class _User extends Fake
     with MockPlatformInterfaceMixin
@@ -23,6 +30,8 @@ class _User extends Fake
   _User(this.uid);
   @override
   final String uid;
+  @override
+  UserMetadata get metadata => _LoginMetadata();
 }
 
 class _Auth extends FirebaseAuthPlatform {
@@ -47,6 +56,9 @@ class _Auth extends FirebaseAuthPlatform {
 
 class _Profiles extends FirebaseFirestorePlatform {
   int requests = 0;
+  int documentReads = 0;
+  int documentWatches = 0;
+  final ownership = StreamController<String>.broadcast();
   @override
   FirebaseFirestorePlatform delegateFor({
     required FirebaseApp app,
@@ -54,7 +66,7 @@ class _Profiles extends FirebaseFirestorePlatform {
   }) => this;
   @override
   CollectionReferencePlatform collection(String path) {
-    expect(path, 'users');
+    expect(['users', 'avatars'], contains(path));
     return _Users(this, path);
   }
 }
@@ -64,7 +76,7 @@ class _Users extends CollectionReferencePlatform {
   _Users(this.profiles, String path) : super(profiles, path);
   @override
   DocumentReferencePlatform doc([String? id]) =>
-      _Profile(profiles, 'users/${id ?? 'setup-${++profiles.requests}'}');
+      _Profile(profiles, '$path/${id ?? 'setup-${++profiles.requests}'}');
 }
 
 class _Profile extends DocumentReferencePlatform {
@@ -73,12 +85,31 @@ class _Profile extends DocumentReferencePlatform {
   Stream<DocumentSnapshotPlatform> snapshots({
     bool includeMetadataChanges = false,
     required ListenSource listenSource,
-  }) => Stream.fromFuture(get());
+  }) {
+    final profiles = firestore as _Profiles;
+    if (path.startsWith('avatars/')) {
+      return profiles.ownership.stream.map(
+        (owner) => DocumentSnapshotPlatform(
+          firestore,
+          path,
+          {'userId': owner},
+          InternalSnapshotMetadata(hasPendingWrites: false, isFromCache: false),
+        ),
+      );
+    }
+    profiles.documentWatches++;
+    return Stream.value(_value());
+  }
 
   @override
   Future<DocumentSnapshotPlatform> get([
     GetOptions options = const GetOptions(),
-  ]) async => DocumentSnapshotPlatform(
+  ]) async {
+    (firestore as _Profiles).documentReads++;
+    return _value();
+  }
+
+  DocumentSnapshotPlatform _value() => DocumentSnapshotPlatform(
     firestore,
     path,
     {'isSeller': id == 'seller'},
@@ -91,6 +122,7 @@ class _Backend extends FirebaseFunctionsPlatform {
   List<String> cards = [];
   int reads = 0;
   bool fail = false;
+  String? denial;
   Completer<dynamic>? delayedCards;
   final setups = <String>[];
   @override
@@ -106,8 +138,22 @@ class _Backend extends FirebaseFunctionsPlatform {
   ) => _Call(this, name, options);
   Future<dynamic> dispatch(String name, dynamic data) async {
     switch (name) {
+      case 'manageStorageSubscription':
+        expect(data['action'], 'status');
+        return {
+          'status': 'none',
+          'usedBytes': 0,
+          'limitBytes': 1000,
+          'plans': {
+            for (final plan in ['month', 'year'])
+              plan: {'bytes': 1000, 'cents': 100},
+          },
+        };
       case 'getPaymentMethods':
         reads++;
+        if (denial case final code?) {
+          throw FirebaseFunctionsException(code: code, message: 'fixture');
+        }
         if (fail) throw StateError('Local reload failed');
         if (delayedCards case final delayed?) {
           delayedCards = null;
@@ -178,6 +224,7 @@ void main() {
   setUp(() {
     backend.cards = ['4242'];
     backend.fail = false;
+    backend.denial = null;
     backend.delayedCards = null;
     backend.reads = 0;
     backend.setups.clear();
@@ -186,6 +233,7 @@ void main() {
   });
   tearDownAll(() async {
     await auth.changes.close();
+    await profiles.ownership.close();
   });
 
   Future<void> show(WidgetTester tester) async {
@@ -215,6 +263,82 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+    'the active chat view discards its local text when the account changes',
+    (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(body: AccountSessionView(child: TextField())),
+        ),
+      );
+      await tester.enterText(find.byType(TextField), 'old conversation');
+      auth.changes.add(auth.currentUser);
+      await tester.pumpAndSettle();
+      expect(find.text('old conversation'), findsOneWidget);
+      auth.signIn('another-viewer');
+      await tester.pumpAndSettle();
+      expect(find.text('old conversation'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'private avatar tools wait for the owner and clear displayed content on revocation',
+    (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: AccountSessionView(
+            ownerAvatarId: 'private-avatar',
+            child: Text('private details'),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('private details'), findsNothing);
+      profiles.ownership.add('seller');
+      await tester.pumpAndSettle();
+      expect(find.text('private details'), findsOneWidget);
+      profiles.ownership.add('different-owner');
+      await tester.pumpAndSettle();
+      expect(find.text('private details'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'overview and repeated payment visits share one account document listener',
+    (tester) async {
+      auth.signIn('wallet-reader');
+      final loc = LocalizationService();
+      addTearDown(loc.dispose);
+      await loc.useLanguageCode('de');
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: MaterialApp(
+            home: const PaymentOverviewScreen(),
+            routes: {'/payment-methods': (_) => const PaymentMethodsScreen()},
+          ),
+        ),
+      );
+      auth.changes.add(auth.currentUser);
+      await tester.pumpAndSettle();
+      final watches = profiles.documentWatches;
+      expect(watches, greaterThan(0));
+      for (var visit = 0; visit < 2; visit++) {
+        final open = find.text('Zahlungsmethoden');
+        await tester.ensureVisible(open);
+        await tester.tap(open);
+        await tester.pump();
+        auth.changes.add(auth.currentUser);
+        await tester.pumpAndSettle();
+        expect(find.text('Visa ****4242'), findsOneWidget);
+        await tester.tap(find.byIcon(Icons.arrow_back));
+        await tester.pumpAndSettle();
+      }
+      expect(profiles.documentWatches, watches);
+      expect(profiles.documentReads, 0);
+    },
+  );
 
   testWidgets(
     'checkout cancellation preserves the existing card and a completed setup appears only after confirmation',
@@ -252,6 +376,23 @@ void main() {
       expect(find.text('Visa ****4242'), findsNothing);
       expect(find.text('Visa ****6789'), findsOneWidget);
       expect(find.byIcon(Icons.refresh), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'a denied card read clears saved cards, while the confirmed seller profile stays available',
+    (tester) async {
+      await show(tester);
+      await checkout(tester);
+      backend.denial = 'permission-denied';
+      await resume(tester);
+      expect(find.text('Visa ****4242'), findsNothing);
+      expect(find.byIcon(Icons.refresh), findsOneWidget);
+      expect(find.text('Stripe Dashboard öffnen'), findsOneWidget);
+      backend.denial = null;
+      await tester.tap(find.byIcon(Icons.refresh));
+      await tester.pumpAndSettle();
+      expect(find.text('Visa ****4242'), findsOneWidget);
     },
   );
 

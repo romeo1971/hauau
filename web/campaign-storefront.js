@@ -4,47 +4,78 @@ import {euroOrder} from './campaign-euro-price.js';
 import {styleMediaDialog,bindMediaDismiss} from './campaign-look.js';
 
 // A storefront keeps a short-lived preview per file so repeated placements share one read.
-export function campaignPreviews(campaignId,{creatorPreview=false}={}){
+export function campaignPreviews(campaignId,{creatorPreview=false,localPreview}={}){
   const cache=new Map(),tiles=new WeakMap();
   const visible=new IntersectionObserver(entries=>{
     for(const entry of entries)if(entry.isIntersecting){
       visible.unobserve(entry.target);tiles.get(entry.target)?.();
     }
   });
-  function fetchPreview(item){
-    const id=JSON.stringify([item.avatarId,item.mediaType,item.documentId,creatorPreview?item.version:null]);
+  function fetchPreview(item,{displayImage=false}={}){
+    const full=creatorPreview&&displayImage&&item.mediaType==='image';
+    const id=JSON.stringify([item.avatarId,item.mediaType,item.documentId,creatorPreview?item.version:null,full]);
     const saved=cache.get(id);
     if(saved&&Date.now()<saved.until)return saved.result;
-    const result=invoke('getMediaOfferPreview',{avatarId:item.avatarId,mediaType:item.mediaType,documentId:item.documentId,mediaId:item.mediaId,
-      ...(creatorPreview?{creatorPreview:true,version:item.version}:{campaignId})})
+    const result=(localPreview?localPreview(item):invoke('getMediaOfferPreview',{avatarId:item.avatarId,mediaType:item.mediaType,documentId:item.documentId,mediaId:item.mediaId,
+      ...(creatorPreview?{creatorPreview:true,version:item.version,...(full&&{displayImage:true})}:{campaignId})}))
       .catch(error=>{if(cache.get(id)?.result===result)cache.delete(id);throw error;});
     cache.set(id,{until:Date.now()+30000,result});return result;
   }
-  function observe(cover,item,sleeve,paintArtwork){
-    if(item.thumbnail||item.mediaType==='audio')return;
+  function observe(cover,item,sleeve,paintArtwork=()=>{},{eager=false}={}){
+    function paint(source){
+      if(!cover.isConnected)return;
+      if(!sleeve.querySelector('[data-full-photo]'))sleeve.replaceChildren(source);
+      paintArtwork(source);
+    }
     tiles.set(cover,async()=>{
       try{
+        if(!cover.isConnected)return;
+        if(item.thumbnail){
+          const image=node('img');image.alt='';image.referrerPolicy='no-referrer';image.src=item.thumbnail;
+          try{
+            await image.decode();
+            paint(image);
+            return;
+          }catch{/* A legacy thumbnail may no longer be readable. Ask for the authorized preview. */}
+        }
+        if(item.mediaType==='audio'||!cover.isConnected)return;
         const {url}=await fetchPreview(item);
         if(!url||!cover.isConnected)return;
         if(item.mediaType==='video'){
           const video=node('video');video.muted=true;video.playsInline=true;video.preload='auto';video.src=url;
           video.addEventListener('loadeddata',()=>{
-            if(cover.isConnected){
+            try{
+              if(!cover.isConnected)return;
               const canvas=node('canvas');canvas.width=video.videoWidth;canvas.height=video.videoHeight;
-              if(canvas.width&&canvas.height){canvas.getContext('2d').drawImage(video,0,0);canvas.className='release-cover';sleeve.replaceChildren(canvas);paintArtwork(canvas);}
-            }
-            video.removeAttribute('src');video.load();
+              if(canvas.width&&canvas.height){canvas.getContext('2d').drawImage(video,0,0);canvas.className='release-cover';paint(canvas);}
+            }finally{video.removeAttribute('src');video.load();}
           },{once:true});
         }else{
           const image=node('img');image.className='release-cover';image.alt='';image.src=url;
           await image.decode();
-          if(cover.isConnected){sleeve.replaceChildren(image);paintArtwork(image);}
+          paint(image);
         }
       }catch{/* The artwork button retries through the regular preview action. */}
     });
+    if(eager)queueMicrotask(tiles.get(cover));else visible.observe(cover);
+  }
+  function observeDisplay(cover,item,sleeve){
+    if(!creatorPreview||item.mediaType!=='image')return;
+    tiles.set(cover,async()=>{
+      try{
+        const {url}=await fetchPreview(item,{displayImage:true});
+        if(!url||!cover.isConnected)return;
+        const image=node('img');image.alt='';image.dataset.fullPhoto='';image.src=url;
+        await image.decode();
+        if(cover.isConnected)sleeve.replaceChildren(image);
+      }catch{/* Keep the smaller preview while the original size is unavailable. */}
+    });
     visible.observe(cover);
   }
-  return {fetchPreview,observe,close(){visible.disconnect();cache.clear();}};
+  function clearTiles(host){
+    for(const tile of host.querySelectorAll('.media-list-preview'))visible.unobserve(tile);
+  }
+  return {fetchPreview,observe,observeDisplay,clearTiles,close(){visible.disconnect();cache.clear();}};
 }
 export function landingMedia(item,previews,sleeve,labels={}){
   const t=(key,fallback)=>labels['campaignShop.'+key]||fallback;
@@ -58,7 +89,7 @@ export function landingMedia(item,previews,sleeve,labels={}){
     const waiting=node('p',t('loadingPreview','Vorschau wird geladen …'));host.append(waiting);
     const valid=()=>dialog.open&&waiting.parentNode===host;
     try{
-      const data=await previews.fetchPreview(item);
+      const data=await previews.fetchPreview(item,{displayImage:true});
       if(!valid())return;
       const source=data.url||(item.mediaType==='document'?item.thumbnail:null);
       if(!source){waiting.textContent=t('missingDocument','Für dieses Dokument ist kein Vorschaubild hinterlegt.');return;}

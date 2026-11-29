@@ -5,6 +5,47 @@ import 'package:flutter/widgets.dart';
 import 'package:video_thumbnail/video_thumbnail.dart' as vt;
 import 'package:url_launcher/url_launcher.dart';
 
+void openOwnerMenuPage(Uri destination) {}
+
+void replaceOwnerToolRoute(Uri page) {}
+
+class BrowserNavigationBar extends StatelessWidget {
+  const BrowserNavigationBar({
+    super.key,
+    required this.active,
+    required this.selected,
+    required this.direction,
+    required this.labels,
+    required this.onSelect,
+  });
+  final bool active;
+  final int selected;
+  final TextDirection direction;
+  final Map<String, String> labels;
+  final ValueChanged<int> onSelect;
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+}
+
+class OwnerToolFrame extends StatelessWidget {
+  const OwnerToolFrame({
+    super.key,
+    required this.page,
+    required this.active,
+    required this.interactive,
+    required this.onHeaderReady,
+    required this.onMenu,
+    required this.onOpen,
+    required this.onLocation,
+  });
+  final Uri page;
+  final bool active, interactive;
+  final VoidCallback onMenu, onHeaderReady;
+  final ValueChanged<Uri> onOpen, onLocation;
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+}
+
 void releaseVideoBlob(String url) {}
 
 Future<Uint8List> cutProfileVideo(
@@ -66,6 +107,16 @@ Future<FilePickerResult?> pickGuideFile(
 
 String? getSessionStorage(String key) => null;
 bool get hasAvatarListStart => false;
+bool get hasVisibleAvatarListStart => false;
+bool get hasSectionStart => false;
+void finishSectionStart() {}
+String? takeStartupTab() => null;
+Stream<List<Map<String, dynamic>>?>? subscribeAvatarRows(
+  String project,
+  String uid,
+  int login,
+) => null;
+
 Stream<bool> get browserConnectivity => Stream.value(true);
 bool get usesHtmlAvatarList => false;
 
@@ -88,7 +139,10 @@ bool finishHomeStart() => false;
 void recordStartupFirebaseApp() {}
 void recordStartupLocale(String locale) {}
 void replaceHomeTabRoute(String path) {}
-(String, bool) finishAvatarListStart({String? locale}) => ('', false);
+(String, bool) finishAvatarListStart({
+  String? locale,
+  bool keepForReturn = false,
+}) => ('', false);
 List<String> sessionKeys(String prefix) => const [];
 void setSessionStorage(String key, String value) {}
 void removeSessionStorage(String key) {}
@@ -100,7 +154,7 @@ Future<void> openNewTab(String url) async {
   }
 }
 
-void replaceWithAdminPage() {}
+void replaceWithAdminPage({bool verifyEmail = false}) {}
 
 Future<void> navigateTo(String url) async {
   await openNewTab(url);

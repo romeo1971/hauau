@@ -9,6 +9,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import '../theme/app_theme.dart';
 import '../models/user_profile.dart';
+import '../widgets/confirmed_account_profile.dart';
 
 /// Zahlungsmethoden verwalten (Karten + Stripe Connect für Seller)
 class PaymentMethodsScreen extends StatefulWidget {
@@ -20,14 +21,12 @@ class PaymentMethodsScreen extends StatefulWidget {
 
 class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     with WidgetsBindingObserver {
-  UserProfile? _userProfile;
   List<PaymentMethodData> _paymentMethods = [];
   StreamSubscription<User?>? _account;
   bool _loading = true;
   bool _loadFailed = false;
   bool _adding = false;
   bool _withdrawing = false;
-  Stream<DocumentSnapshot<Map<String, dynamic>>>? _wallet;
   bool _openedCheckout = false;
   String? _requestId;
   String? _loadedUid;
@@ -37,13 +36,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _account = FirebaseAuth.instance.authStateChanges().listen((account) {
-      _wallet = account == null
-          ? null
-          : FirebaseFirestore.instance
-                .collection('users')
-                .doc(account.uid)
-                .snapshots();
+    _account = FirebaseAuth.instance.authStateChanges().listen((_) {
       _requestId = null;
       _adding = false;
       _openedCheckout = false;
@@ -74,7 +67,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
 
   Future<void> _withdraw(String? pendingId) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (_withdrawing || uid == null || _loadedUid != uid) return;
+    if (_withdrawing || uid == null) return;
     bool current() => mounted && uid == FirebaseAuth.instance.currentUser?.uid;
     final locale = context.read<LocalizationService>();
     final money = NumberFormat.simpleCurrency(
@@ -165,7 +158,6 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     setState(() {
       if (uid != _loadedUid || uid == null) {
         _loadedUid = null;
-        _userProfile = null;
         _paymentMethods = [];
       }
       _loading = uid != null && _loadedUid == null;
@@ -173,10 +165,9 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     });
     if (uid == null) return;
     try {
-      final (profile, cards) = await (
-        FirebaseFirestore.instance.collection('users').doc(uid).get(),
-        FirebaseFunctions.instance.httpsCallable('getPaymentMethods').call(),
-      ).wait;
+      final cards = await FirebaseFunctions.instance
+          .httpsCallable('getPaymentMethods')
+          .call();
       if (!mounted ||
           _read != sequence ||
           FirebaseAuth.instance.currentUser?.uid != uid) {
@@ -185,9 +176,6 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
       final rows = cards.data['paymentMethods'] as List;
       setState(() {
         _loadedUid = uid;
-        _userProfile = profile.exists
-            ? UserProfile.fromMap({...profile.data()!, 'uid': uid})
-            : null;
         _paymentMethods = rows
             .map(
               (row) => PaymentMethodData.fromMap(
@@ -196,8 +184,18 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
             )
             .toList();
       });
-    } catch (_) {
-      if (mounted && _read == sequence) setState(() => _loadFailed = true);
+    } catch (error) {
+      if (mounted && _read == sequence) {
+        setState(() {
+          _loadFailed = true;
+          if (error is FirebaseFunctionsException &&
+              (error.code == 'permission-denied' ||
+                  error.code == 'unauthenticated')) {
+            _loadedUid = null;
+            _paymentMethods = [];
+          }
+        });
+      }
     } finally {
       if (mounted && _read == sequence) setState(() => _loading = false);
     }
@@ -320,25 +318,43 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
           style: TextStyle(color: Colors.white, fontSize: 20),
         ),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Gespeicherte Karten
-                  _buildSavedCardsSection(),
-                  const SizedBox(height: 32),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Gespeicherte Karten
+            if (_loading)
+              const Center(child: CircularProgressIndicator())
+            else
+              _buildSavedCardsSection(),
+            const SizedBox(height: 32),
 
-                  // Stripe Connect (nur für Seller)
-                  if (_userProfile?.isSeller == true) ...[
-                    _buildStripeConnectSection(),
-                    const SizedBox(height: 32),
-                  ],
-                ],
+            // Stripe Connect (nur für Seller)
+            if (FirebaseAuth.instance.currentUser?.uid case final String uid)
+              ConfirmedAccountProfile(
+                uid: uid,
+                builder: (context, snapshot) {
+                  if (snapshot.hasError) {
+                    return Text(
+                      context.watch<LocalizationService>().t(
+                        'wallet.unavailable',
+                      ),
+                    );
+                  }
+                  final data = snapshot.data?.data();
+                  if (data == null) return const SizedBox.shrink();
+                  final user = UserProfile.fromMap({...data, 'uid': uid});
+                  if (!user.isSeller) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 32),
+                    child: _buildStripeConnectSection(user, data),
+                  );
+                },
               ),
-            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -551,10 +567,10 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     );
   }
 
-  Widget _buildStripeConnectSection() {
-    final user = _userProfile;
-    if (user == null) return const SizedBox.shrink();
-
+  Widget _buildStripeConnectSection(
+    UserProfile user,
+    Map<String, dynamic> wallet,
+  ) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -674,55 +690,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
               ),
               const SizedBox(height: 16),
 
-              StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
-                key: ValueKey(user.uid),
-                stream: _wallet,
-                builder: (ctx, snapshot) {
-                  final locale = ctx.watch<LocalizationService>();
-                  if (snapshot.hasError) {
-                    return Text(locale.t('wallet.unavailable'));
-                  }
-                  if (!snapshot.hasData) return const LinearProgressIndicator();
-                  final wallet = snapshot.data?.data();
-                  if (wallet == null) {
-                    return Text(locale.t('wallet.unavailable'));
-                  }
-                  final available =
-                      (wallet['redeemableCredits'] as num?)?.toInt() ?? 0;
-                  final pending = wallet['pendingWithdrawal'] as String?;
-                  final held =
-                      wallet['creditsFrozen'] == true ||
-                      wallet['payoutsFrozen'] == true ||
-                      (wallet['sellerDebtCents'] ?? 0) > 0;
-                  final money = NumberFormat.simpleCurrency(
-                    locale: locale.activeCode,
-                    name: 'EUR',
-                  );
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '${locale.t('wallet.available')}  ${money.format(available / 100)}',
-                      ),
-                      if (held) Text(locale.t('wallet.held')),
-                      TextButton(
-                        onPressed:
-                            _withdrawing ||
-                                (pending == null && (held || available <= 0))
-                            ? null
-                            : () => _withdraw(pending),
-                        child: Text(
-                          locale.t(
-                            pending == null
-                                ? 'wallet.withdrawal'
-                                : 'avatars.refreshTooltip',
-                          ),
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              ),
+              _buildWithdrawal(wallet),
               // Dashboard öffnen
               ElevatedButton.icon(
                 onPressed: _openStripeDashboard,
@@ -737,6 +705,40 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
                 ),
               ),
             ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildWithdrawal(Map<String, dynamic> wallet) {
+    final locale = context.watch<LocalizationService>();
+    final available = (wallet['redeemableCredits'] as num?)?.toInt() ?? 0;
+    final pending = wallet['pendingWithdrawal'] as String?;
+    final held =
+        wallet['creditsFrozen'] == true ||
+        wallet['payoutsFrozen'] == true ||
+        (wallet['sellerDebtCents'] ?? 0) > 0;
+    final money = NumberFormat.simpleCurrency(
+      locale: locale.activeCode,
+      name: 'EUR',
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '${locale.t('wallet.available')}  ${money.format(available / 100)}',
+        ),
+        if (held) Text(locale.t('wallet.held')),
+        TextButton(
+          onPressed:
+              _withdrawing || (pending == null && (held || available <= 0))
+              ? null
+              : () => _withdraw(pending),
+          child: Text(
+            locale.t(
+              pending == null ? 'wallet.withdrawal' : 'avatars.refreshTooltip',
+            ),
           ),
         ),
       ],

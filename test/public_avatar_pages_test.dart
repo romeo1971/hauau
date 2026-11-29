@@ -54,6 +54,83 @@ void main() {
   });
   tearDown(() => changes.close());
 
+  test(
+    'one live profile supplies the initial avatar and drops revoked viewer data',
+    () async {
+      final accounts = StreamController<String?>.broadcast(sync: true);
+      final a = StreamController<Map<String, dynamic>?>.broadcast(sync: true);
+      final b = StreamController<Map<String, dynamic>?>.broadcast(sync: true);
+      String? viewer = 'a';
+      final opened = <String?>[];
+      final seen = <String?>[];
+      final listener = PublicAvatarService.forViewer(
+        accounts.stream,
+        () => viewer,
+        (uid) {
+          opened.add(uid);
+          return uid == 'a' ? a.stream : b.stream;
+        },
+      ).listen((row) => seen.add(row?['name'] as String?), onError: errors.add);
+      accounts.add('a');
+      a.add({'name': 'first'});
+      a.add({'name': 'updated'});
+      viewer = 'b';
+      a.add({'name': 'late private data'});
+      accounts.add('b');
+      expect(a.hasListener, isFalse);
+      b.add({'name': 'second'});
+      expect(opened, ['a', 'b']);
+      expect(seen, ['first', 'updated', null, 'second']);
+      accounts.addError(StateError('auth unavailable'));
+      expect(b.hasListener, isFalse);
+      b.add({'name': 'late after loss of auth'});
+      expect(errors, hasLength(1));
+      expect(seen.last, 'second');
+      await listener.cancel();
+      expect(b.hasListener, isFalse);
+      await Future.wait([accounts.close(), a.close(), b.close()]);
+    },
+  );
+
+  test(
+    'public playback discards outdated or denied reads and clears revoked data',
+    () async {
+      final reads = <Completer<Map<String, dynamic>?>>[];
+      final seen = <String?>[];
+      final listener = PublicAvatarService.watchPublicProfile(
+        changes.stream,
+        () {
+          reads.add(Completer<Map<String, dynamic>?>());
+          return reads.last.future;
+        },
+      ).listen((row) => seen.add(row?['id'] as String?), onError: errors.add);
+      changes.add(false);
+      changes.add(true);
+      changes.add(true);
+      expect(reads, hasLength(1));
+      reads.single.complete(profile('revoked-during-read'));
+      await drain();
+      expect(seen, isEmpty);
+      expect(reads, hasLength(2));
+      reads.last.complete(profile('allowed'));
+      await drain();
+      expect(seen, ['allowed']);
+      changes.add(true);
+      expect(seen, ['allowed', null]);
+      changes.addError(StateError('read permission denied'));
+      reads.last.complete(profile('stale'));
+      await drain();
+      expect(errors, hasLength(1));
+      expect(seen, ['allowed', null]);
+      changes.add(true);
+      reads.last.complete(null);
+      await drain();
+      expect(seen, ['allowed', null, null]);
+      await listener.cancel();
+      expect(changes.hasListener, isFalse);
+    },
+  );
+
   for (final baselineFirst in [false, true]) {
     test(
       'first Home empty page overlaps baseline, baselineFirst=$baselineFirst',

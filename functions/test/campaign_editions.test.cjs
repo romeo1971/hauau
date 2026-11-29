@@ -13,6 +13,88 @@ admin.initializeApp({projectId:'demo-hauau-campaigns',storageBucket:'demo-hauau-
 const db=admin.firestore();
 after(()=>admin.app().delete());
 
+const {notifyCampaignInvitationChange,notifyCampaignConsentChange}=require('../lib/campaignInvitationChanges');
+const campaignChange=(before,after)=>notifyCampaignInvitationChange.run({id:randomUUID(),data:{before,after},params:{campaignId:after.id}});
+
+test('legacy campaign and consent changes invalidate just the authorized owner views, including a missing inbox',async()=>{
+  const first=randomUUID(),second=randomUUID(),other=randomUUID();
+  const ref=db.collection('ownerCampaigns').doc(),inbox=uid=>db.doc('users/'+uid+'/campaignInvitations/'+ref.id);
+  const mine=(uid,extra={})=>promotionAction.run({auth:{uid},data:{action:'invitations',id:ref.id,...extra}});
+  const receipt=data=>notifyCampaignConsentChange.run({id:randomUUID(),data,params:{campaignId:ref.id,uid:first}});
+  const missing=await ref.get();
+  await ref.set({page:{title:'Erste Fassung',look:{background:'x'.repeat(32000)}},signature:'terms',items:[{name:'Stück',owner:'Artist',ownerId:first,version:'original'}],
+    paid:true,owners:[first,second],confirmed:[],status:'invited',privateNote:'Admin'});
+  const original=await ref.get();
+  await inbox(first).set({title:'Nachricht',media:['Stück'],deadline:Date.now()+10000,createdAt:new Date()});
+  assert.equal((await inbox(second).get()).exists,false);
+  await ref.update({'page.title':'Aktuelle Fassung'});
+  const edited=await ref.get();
+  await campaignChange(original,edited);
+  const message=await inbox(first).get(),marker=await inbox(second).get();
+  assert.equal(typeof message.get('offerChange'),'string');
+  assert.equal(message.get('title'),'Nachricht');
+  assert.deepEqual(Object.keys(marker.data()),['offerChange']);
+  assert.equal((await mine(first)).items[0].page.title,'Aktuelle Fassung');
+  assert.equal((await inbox(other).get()).exists,false);
+  assert.deepEqual((await mine(other)).items,[]);
+  const full=(await mine(first)).items[0],card=(await mine(first,{cardCopy:true})).items[0];
+  assert.deepEqual(JSON.parse(card.cardCopy),{page:{title:'Aktuelle Fassung',description:''},items:[{name:'Stück',owner:'Artist'}]});
+  assert.ok(JSON.stringify(card).length*10<JSON.stringify(full).length);
+  const known={cardCopy:true,knownCopy:{[ref.id]:card.copyRevision}};
+  assert.equal((await mine(first,known)).items[0].cardCopy,null);
+  await ref.update({privateNote:'Betrieb'});
+  await campaignChange(edited,await ref.get());
+  assert.equal((await inbox(second).get()).get('offerChange'),marker.get('offerChange'));
+  const consent=ref.collection('consents').doc(first),absent=await consent.get();
+  await consent.set({signature:'terms',includeQuestions:true});
+  await receipt({before:absent,after:await consent.get()});
+  assert.equal(typeof (await inbox(first).get()).get('consentChange'),'string');
+  assert.equal((await inbox(second).get()).get('consentChange'),undefined);
+  assert.equal((await mine(first)).items[0].acceptedByMe,true);
+  const approved=(await mine(first,known)).items[0];
+  assert.equal(approved.acceptedByMe,true);assert.equal(approved.cardCopy,null);
+  assert.equal((await mine(second)).items[0].acceptedByMe,false);
+  await ref.update({status:'closed',owners:[second]});
+  const closed=await ref.get();
+  await campaignChange(edited,closed);
+  await campaignChange(missing,original); // delayed delivery never reissues an old offer
+  assert.deepEqual((await mine(first)).items,[]);
+  assert.deepEqual((await mine(first,known)).items,[]);
+  assert.deepEqual(Object.keys((await inbox(first).get()).data()),['offerChange']);
+  const {createMockUserToken}=require('@firebase/util'),project=admin.app().options.projectId;
+  const url='http://'+process.env.FIRESTORE_EMULATOR_HOST+'/v1/projects/'+project+'/databases/(default)/documents/'+inbox(first).path;
+  const readAs=uid=>fetch(url,{headers:{Authorization:'Bearer '+createMockUserToken({sub:uid},project)}});
+  const own=await readAs(first);
+  assert.equal(own.status,200);
+  assert.deepEqual(Object.keys((await own.json()).fields),['offerChange']);
+  assert.equal((await readAs(other)).status,403);
+  assert.equal((await mine(second)).items[0].status,'closed');
+  const newMessage={title:'Neue Einladung',media:['Neues Stück'],deadline:Date.now()+20000,createdAt:new Date()};
+  const issue=db.batch();
+  issue.update(ref,{owners:[first,second],status:'invited','page.title':'Wiedereinladung'});
+  issue.set(inbox(first),newMessage);
+  await issue.commit();
+  const rejoined=await ref.get(),issued=await inbox(first).get();
+  await campaignChange(edited,closed); // late revocation after re-inviting the same owner
+  await campaignChange(closed,rejoined);
+  assert.ok(issued.updateTime.isEqual((await inbox(first).get()).updateTime));
+  assert.equal((await mine(first)).items[0].page.title,'Wiedereinladung');
+  const revised=(await mine(first,known)).items[0];
+  assert.notEqual(revised.copyRevision,card.copyRevision);
+  assert.equal(JSON.parse(revised.cardCopy).page.title,'Wiedereinladung');
+  // A historical owner can have the card open despite a missing inbox record.
+  await inbox(second).delete();
+  await ref.delete();
+  await campaignChange(rejoined,await ref.get());
+  assert.deepEqual(Object.keys((await inbox(first).get()).data()),['offerChange']);
+  assert.deepEqual(Object.keys((await inbox(second).get()).data()),['offerChange']);
+  assert.deepEqual((await mine(second)).items,[]);
+  const creator=db.collection('ownerCampaigns').doc(),before=await creator.get();
+  await creator.set({pageKind:'creator',owners:[first]});
+  await campaignChange(before,await creator.get());
+  assert.equal((await db.doc('users/'+first+'/campaignInvitations/'+creator.id).get()).exists,false);
+});
+
 test('every genre has three validated editions and old custom templates remain usable',async()=>{
   const {genres,presets}=await import('../../web/campaign-templates.js');
   assert.equal(new Set(presets.map(p=>p.id)).size,18);
@@ -36,6 +118,29 @@ test('master copy saves once per revision and rejects a stale change',async t=>{
   const results=await Promise.allSettled([change(revision),change(revision)]);
   assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
   const saved=await ref.get();assert.equal(saved.get('revision'),revision+1);assert.equal(saved.get('page.description'),'Unterzeile');
+});
+
+test('admin colour drafts belong to the page and admin, with safe retries and revision conflicts',async t=>{
+  t.mock.method(catalog,'campaignRole',async uid=>uid==='guest'?'none':'admin');
+  const uid=randomUUID(),id=randomUUID(),other=randomUUID();
+  const call=(user,action,input={})=>promotionAction.run({auth:{uid:user},data:{action,...input}});
+  const colors=['#012345','#123456','#234567','#345678','#456789','#567890'];
+  const textColors={lead:'#334455',accent:'#445566',subline:'#556677'};
+  const page={title:'Entwurf',color:'#123456',description:'',layout:'grid',look:{scene:'city',colors,textColors}};
+  const save={id,revision:0,edit:randomUUID(),page};
+  await assert.rejects(call('guest','saveAdminLandingDesign',save));
+  await assert.rejects(call(uid,'saveAdminLandingDesign',{...save,page:{...page,look:{colors:['invalid']}}}));
+  assert.deepEqual(await call(uid,'saveAdminLandingDesign',save),{revision:1});
+  assert.deepEqual(await call(uid,'saveAdminLandingDesign',save),{revision:1});
+  assert.deepEqual((await call(uid,'adminLandingDesign')).draft.page.look.textColors,textColors);
+  assert.equal((await call(randomUUID(),'adminLandingDesign',{id})).draft,null);
+  await call(uid,'saveAdminLandingDesign',{...save,id:other,edit:randomUUID()});
+  assert.equal((await call(uid,'adminLandingDesign')).draft.id,other);
+  assert.deepEqual((await call(uid,'adminLandingDesign',{id})).draft.page.look.colors,colors);
+  await assert.rejects(call(uid,'saveAdminLandingDesign',{...save,edit:randomUUID()}),{code:'aborted'});
+  await db.collection('ownerCampaigns').doc(id).set({creator:uid});
+  assert.equal((await call(uid,'adminLandingDesign',{id})).closed,true);
+  await assert.rejects(call(uid,'saveAdminLandingDesign',{...save,revision:1,edit:randomUUID()}));
 });
 
 test('four owner messages, consent, separate payment states, timed publication and idempotent retries',async t=>{
@@ -322,8 +427,13 @@ test('one invitation and one per-slot checkout cover repeated files in their exa
   for(const changed of [{expectedOwnerId:randomUUID()},{expectedVersion:'stale'}])
     await assert.rejects(issue({...input,items:[{...files[0],...changed},files[1]]}),/erneut belegen/);
   for(const positions of [[1,4],[5],[],['3'],[3,3]])await assert.rejects(issue({...input,items:[files[0],{...files[1],positions}]}));
+  const beforeIssue=await ref.get(),mail=db.doc('users/'+uid+'/campaignInvitations/'+id);
+  await mail.set({offerChange:'prior-withdrawal'});
   await issue(input);await issue(input);
-  const signature=(await ref.get()).get('signature');
+  const issued=await ref.get(),signature=issued.get('signature'),notification=await mail.get();
+  await campaignChange(beforeIssue,issued);
+  assert.ok(notification.updateTime.isEqual((await mail.get()).updateTime));
+  assert.equal(notification.get('offerChange'),undefined);
   await assert.rejects(issue({...input,facebookBudget:24999,instagramBudget:25001}),/already exists/);
   await assert.rejects(issue({...input,items:[{...files[0],positions:[3,4]},{...files[1],positions:[1,2]}]}));
   const inbox=await db.collection('users/'+uid+'/campaignInvitations').get();
@@ -338,6 +448,9 @@ test('one invitation and one per-slot checkout cover repeated files in their exa
   await assert.rejects(act('consentWithPlacements',randomUUID(),{signature}));
   const accept=()=>act('consentWithPlacements',uid,{signature});
   assert.equal((await accept()).state,'reserved');await accept();
+  const reservation=await mail.get();
+  await campaignChange(issued,await ref.get());
+  assert.ok(reservation.updateTime.isEqual((await mail.get()).updateTime));
   const receipt=await ref.collection('consents').doc(uid).get();
   assert.deepEqual(receipt.get('placements').map(i=>i.positions),[[1,2],[3,4]]);assert.equal(receipt.get('net'),107600);
   assert.deepEqual((await ref.get()).get('seats')[0].positions,[1,2,3,4]);

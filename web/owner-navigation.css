@@ -1,0 +1,96 @@
+/* The Flutter host owns the footer and drawer. */
+.owner-bar { display: contents; }
+.owner-bar > .owner-menu-toggle { display: none; }
+html.owner-page {
+  background: linear-gradient(145deg, #91aafb, #e538cb 37%, #43cbf3 72%, #9ec5ff) fixed;
+}
+html.owner-page body {
+  width: min(100%, 430px);
+  min-height: 100dvh;
+  margin: 0 auto;
+  background: #000;
+  color: #fff;
+  font-family: Jakarta, "Plus Jakarta Sans", sans-serif;
+}
+.owner-page body > main {
+  max-width: none;
+  padding: env(safe-area-inset-top, 0px) 16px 16px;
+}
+.owner-page .owner-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  height: 56px;
+  margin: 0 -16px 14px;
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) 56px;
+  align-items: center;
+  gap: 0;
+  background: black;
+}
+.owner-page .owner-bar h1 {
+  margin: 0;
+  text-align: center;
+  font: 700 20px/1.2 Jakarta, "Plus Jakarta Sans", sans-serif;
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+}
+.owner-page main .owner-bar .owner-menu-toggle {
+  justify-self: start;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  margin-left: 4px;
+  padding: 0;
+  background: transparent;
+  color: white;
+  border: 0;
+  border-radius: 50%;
+}
+.owner-page .owner-bar .owner-menu-toggle::before {
+  content: "";
+  width: 18px;
+  height: 2px;
+  background: currentColor;
+  box-shadow: 0 -5px currentColor, 0 5px currentColor;
+}
+.owner-page .creator-main .owner-bar {
+  grid-template-columns: 5rem minmax(0, 1fr) 5rem;
+}
+.owner-page .owner-bar #saveDraft {
+  justify-self: end;
+  min-height: 44px;
+  margin-right: 4px;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: #8ab4f8;
+  font-size: .875rem;
+}
+.owner-page .owner-bar button:focus-visible {
+  outline: 2px solid #8ab4f8;
+  outline-offset: -2px;
+}
+.owner-page main > header:not(.owner-bar),
+.owner-page body:not(.owner-ready) .campaign-footer,
+.owner-page main:not(:has(#content > *)) > .campaign-footer { display: none; }
+.owner-page .creator-toolbar { gap: 8px 12px; }
+.owner-page #editorNav { border-color: #333; }
+.owner-page #ownerSlots { grid-template-columns: repeat(auto-fit,minmax(min(100%,84px),1fr)); }
+@media (max-width: 379px) {
+  .owner-page #ownerSlots { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+.owner-page #ownerSlots li:only-child { grid-column: 1 / -1; }
+.owner-page #ownerSlots li { background: #0a0a0a; border-color: #393939; border-radius: 12px; }
+.owner-page #ownerSlots .pick-target { border-color: #8ab4f8; }
+.owner-page #ownerSlots .seat-action strong { color: #fff; }
+.owner-page #ownerSlots .clear-slot { color: #8ab4f8; }
+.owner-page #content > :is(article,section), .owner-page #style .block {
+  background: #0a0a0a; border: 1px solid #262626; border-radius: 16px;
+}
+.owner-page #content > :is(article,section) { padding: 16px; }
+.owner-page #content :is(a,button), .owner-page .campaign-footer a { color: #8ab4f8; }
+.owner-page #content button { background: #151515; border-color: #444; border-radius: 10px; }
+.owner-page .creator-toolbar input, .owner-page .creator-toolbar select { max-width: 100%; }
+.owner-page #style .palette-edit { grid-template-columns: minmax(0,1fr); }

@@ -60,9 +60,12 @@ test('only the verified user can use their chat and only the avatar owner can im
   const {idToken,localId} = await res.json();
   const req = {get:()=>'Bearer ' + idToken}, http = {sendStatus(code) {this.status = code;}};
   const avatar = db.collection('avatars').doc();
-  await avatar.set({userId:'different-owner',isPublic:true});
+  const owner=avatar.id+'-owner', publicationEpoch=Date.now();
+  await avatar.set({userId:owner,isPublic:true,publicationEpoch});
+  assert.equal(await authorizeAvatar(req,http,localId,avatar.id,true),null);
+  await db.doc('ownerStorage/'+owner).set({plan:'month',paidUntil:publicationEpoch+86400000,publicationEpoch});
   assert.equal((await authorizeAvatar(req,http,localId,avatar.id,true)).uid,localId);
-  assert.equal(await authorizeAvatar(req,http,'different-owner',avatar.id,true),null);
+  assert.equal(await authorizeAvatar(req,http,owner,avatar.id,true),null);
   assert.equal(await authorizeAvatar(req,http,localId,avatar.id,false),null);
   await avatar.update({isPublic:false});
   assert.equal(await authorizeAvatar(req,http,localId,avatar.id,true),null);

@@ -13,7 +13,8 @@ const authSDK = `
 const account={uid:'local-buyer',email:'test@example.invalid',emailVerified:true};
 const auth={currentUser:sessionStorage.getItem('test.buyer')?account:null}; let observer;
 function signedIn(){sessionStorage.setItem('test.buyer','1');auth.currentUser=account;observer(account);return Promise.resolve({user:account});}
-export const initializeApp=()=>({}),getAuth=()=>auth,getFirestore=()=>({}),getFunctions=()=>({}),doc=()=>({}),onSnapshot=()=>()=>{};
+export const initializeApp=()=>({}),getAuth=()=>auth,getFirestore=()=>({app:{options:{projectId:'hauau-dev'}}}),getFunctions=()=>({});
+export const doc=(_db,...parts)=>parts,collection=doc,onSnapshot=(ref,options,next)=>window.testInbox?.(ref,typeof options==='function'?options:next)||(()=>{});
 export const onAuthStateChanged=(_auth,fn)=>{observer=fn;queueMicrotask(()=>fn(auth.currentUser));return ()=>{}};
 export class GoogleAuthProvider{setCustomParameters(){}}
 export const signInWithPopup=signedIn,signInWithEmailAndPassword=signedIn,createUserWithEmailAndPassword=signedIn;
@@ -184,7 +185,7 @@ function storefrontScenario(){
   })().catch(error=>{document.documentElement.dataset.check=error.message;});
 }
 
-async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='local-test',query,rpc,mediaPlayback=false,navigate=false,assets={},screenshot}={}){
+async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='local-test',query,rpc,mediaPlayback=false,navigate=false,ownerTool=false,assets={},screenshot}={}){
   const start='/promotion.html?'+new URLSearchParams(query||{campaign:id});
   let finishLayout;
   const layoutFinished=new Promise(resolve=>{finishLayout=resolve;});
@@ -196,7 +197,7 @@ async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='loc
       if(screenshot&&file==='layout-finished'){finishLayout();return res.writeHead(204).end();}
       if(file==='browser-test'){
         res.setHeader('Content-Type','text/html;charset=utf-8');
-        return res.end('<!doctype html><html><iframe style="width:100%;height:95vh" src="'+start+'"></iframe><script type="module">('+scenario.toString()+')();</script></html>');
+        return res.end('<!doctype html><html><iframe '+(ownerTool?'data-hauau-owner-tool ':'')+'style="width:100%;height:95vh" src="'+start+'"></iframe><script type="module">('+scenario.toString()+')();</script></html>');
       }
       if(!file){
         res.setHeader('Content-Type','text/html;charset=utf-8');
@@ -250,6 +251,127 @@ async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='loc
   const {stdout}=await promisify(execFile)(chrome,['--headless','--mute-audio',...capture,...(mediaPlayback?['--autoplay-policy=no-user-gesture-required']:[]),'--disable-background-networking','--disable-popup-blocking','--no-first-run','--disable-sync','--disable-extensions','--user-data-dir='+profile,'--dump-dom',screenshot?'--timeout=12000':'--virtual-time-budget=15000',url],{timeout:35000,maxBuffer:2000000});
   assert.equal(stdout.match(/<html[^>]*data-check="([^"]+)"/)?.[1],'passed');
 }
+
+async function legacyOfferScenario(){
+  try{
+    const frame=document.querySelector('iframe'),page=()=>frame.contentDocument,client=frame.contentWindow;
+    const wait=async(predicate,label)=>{
+      for(let i=0;i<150;i++){if(predicate())return;await new Promise(r=>setTimeout(r,20));}
+      throw Error(label+' · '+(page().getElementById('status')?.textContent||''));
+    };
+    const card=()=>page().querySelector('#content article'),input=name=>card()?.querySelector('input[name="'+name+'"]');
+    await wait(()=>input('release'),'Einladung laden');
+    const original=page(),direct=new URLSearchParams(client.location.search).has('offer');
+    if(client.inboxPath!==['users','local-buyer','campaignInvitations',...(direct?['legacy']:[])].join('/'))throw Error('Falscher Postfachpfad');
+    let style;
+    if(!direct){
+      [...page().querySelectorAll('button')].find(b=>b.textContent==='Eigenes Medium vorschlagen').click();
+      await wait(()=>page().querySelector('#content section select'),'Bewerbung öffnen');
+      style=page().querySelectorAll('#content section select')[2];style.value='jazz';style.dispatchEvent(new Event('change'));
+    }
+    input('release').click();input('includeQuestions').click();input('includeQuestions').focus();
+    client.changeOffer({confirmed:1,page:{title:'Geänderte Überschrift',description:'Extern geändert'}});
+    await wait(()=>card()?.querySelector('h2').textContent==='Geänderte Überschrift','Externen Inhalt anzeigen');
+    if(!input('release').checked||!input('includeQuestions').checked||page().activeElement!==input('includeQuestions'))throw Error('Auswahl oder Fokus verloren');
+    client.changeOffer({signature:'neue-Konditionen'});
+    await wait(()=>input('release')&&!input('release').checked,'Neue Bedingungen benötigen eine neue Freigabe');
+    client.changeOffer({acceptedByMe:true});
+    await wait(()=>card()?.textContent.includes('Zahlung fortsetzen'),'Externe Zustimmung anzeigen');
+    client.changeOffer({confirmedByMe:true,status:'funded'});
+    await wait(()=>card()?.textContent.includes('Dein Werbeplatz ist bezahlt.')&&card()?.textContent.includes('Gemeinsame Landingpage'),'Zahlungsbestätigung anzeigen');
+    if(input('release')||card().textContent.includes('Zahlung fortsetzen'))throw Error('Überholte Aktion');
+    client.changeOffer(null);
+    await wait(()=>page().getElementById('content').textContent.includes('keine Kampagnenangebote'),'Zurückgezogener Zugriff');
+    if(page()!==original||card()||style&&(!style.isConnected||style.value!=='jazz'))throw Error('Seite, Bewerbungsauswahl oder Zugriff');
+    document.documentElement.dataset.check='passed';
+  }catch(e){document.documentElement.dataset.check=e.message;}
+}
+
+for(const direct of [false,true])test('legacy offer updates in the active '+(direct?'detail':'list')+' without losing input or reloading',{
+  skip:!existsSync(chrome),timeout:45000,
+},async t=>{
+  const client=authSDK+`
+    auth.currentUser=account;
+    const direct=new URLSearchParams(location.search).has('offer');
+    let notify,offer={id:'legacy',page:{title:'Altes Angebot',description:'Frühere Fassung'},items:[{owner:'Artist',name:'Song'}],
+      paid:true,status:'invited',confirmed:0,confirmedByMe:false,acceptedByMe:false,signature:'terms',ownerBudget:200,ownerFee:20,net:220,
+      metaBudget:100,tiktokBudget:100,creative:'https://example.invalid/ad',start:Date.now()+172800000,end:Date.now()+259200000,deadline:Date.now()+86400000};
+    window.testInbox=(ref,fn)=>{window.inboxPath=ref.join('/');notify=fn;queueMicrotask(fn);return ()=>{notify=null;};};
+    window.changeOffer=patch=>{offer=patch?{...offer,...patch}:null;notify();};
+    export const httpsCallable=(_,name)=>async input=>{
+      if(name!=='promotionAction')throw Error('Unerwarteter Aufruf');
+      if(input.action==='invitations'){
+        if(input.id!==(direct?'legacy':undefined))throw Error('Falsche Angebotsauswahl');
+        return {data:{items:offer?[offer]:[]}};
+      }
+      if(input.action==='myAvatars')return {data:{items:[{avatarId:'avatar',owner:'Artist'}]}};
+      if(input.action==='myApplications'||input.action==='myCampaignMedia')return {data:{items:[]}};
+      throw Error('Unerwartete Aktion '+input.action);
+    };`;
+  await checkStorefront(t,{scenario:legacyOfferScenario,client,navigate:true,ownerTool:true,query:direct?{offer:'legacy',ui:'app'}:{ui:'app'}});
+});
+
+test('reloading offers validates membership once and reuses only current card copy', {
+  skip:!existsSync(chrome),timeout:45000,
+},async t=>{
+  const copy=JSON.stringify({page:{title:'Sichtbares Angebot',description:''},items:[{name:'Stück',owner:'Artist'}]});
+  const revision=require('node:crypto').createHash('sha256').update(JSON.stringify([copy])).digest('hex');
+  const client=authSDK+`
+    auth.currentUser=account;account.metadata={lastSignInTime:'Sun, 29 Nov 2026 08:00:00 GMT'};
+    window.testInbox=(_ref,next)=>{
+      window.deliverSignal=(version=sessionStorage.inboxSignal||'same',fromCache=false)=>{
+        if(!fromCache)sessionStorage.inboxSignal=version;
+        next({metadata:{fromCache},docs:[{id:'legacy',data:()=>({offerChange:version})}]});
+      };
+      if(!sessionStorage.holdOffers)queueMicrotask(window.deliverSignal);
+      return ()=>{};
+    };
+    export const httpsCallable=(_,name)=>async input=>{
+      if(name!=='promotionAction'||input.action!=='invitations'||!input.cardCopy)throw Error('Unerwarteter Abruf');
+      sessionStorage.offerChecks=Number(sessionStorage.offerChecks||0)+1;
+      if(sessionStorage.holdOffers)await new Promise(resolve=>window.authorize=resolve);
+      const same=input.knownCopy?.legacy===${JSON.stringify(revision)};
+      if(!same)sessionStorage.copyDownloads=Number(sessionStorage.copyDownloads||0)+1;
+      return {data:{items:sessionStorage.revoked?[]:[{id:'legacy',status:'invited',paid:true,signature:'sensitive-signature',
+        creative:'https://example.invalid/private-preview',deadline:Date.now()+86400000,start:Date.now()+172800000,end:Date.now()+259200000,
+        copyRevision:${JSON.stringify(revision)},cardCopy:same?null:${JSON.stringify(copy)}}]}};
+    };`;
+  async function scenario(){
+    const frame=document.querySelector('iframe'),page=()=>frame.contentDocument,client=frame.contentWindow;
+    async function wait(predicate,label){
+      for(let i=0;i<180;i++){if(predicate())return;await new Promise(r=>setTimeout(r,20));}
+      throw Error(label);
+    }
+    const title=()=>page()?.querySelector('#content article h2')?.textContent;
+    try{
+      await wait(()=>title()==='Sichtbares Angebot','Erstaufruf');
+      const stored=sessionStorage.getItem('hauau.invitationCopy.v1');
+      if(!stored?.includes('Sichtbares Angebot')||/private-preview|sensitive-signature|paid/.test(stored))throw Error('Unzulässige Cachefelder');
+      frame.setAttribute('data-hauau-owner-active','false');
+      client.deliverSignal('extern');client.deliverSignal('extern');
+      await new Promise(r=>setTimeout(r,60));
+      if(Number(sessionStorage.offerChecks)!==1)throw Error('Verdecktes Werkzeug lädt Angebote');
+      frame.setAttribute('data-hauau-owner-active','true');
+      frame.dispatchEvent(new Event('hauau-owner-active'));
+      await wait(()=>Number(sessionStorage.offerChecks)===2,'Ein Abgleich beim Zurückkehren');
+      await new Promise(r=>setTimeout(r,60));
+      sessionStorage.holdOffers='yes';
+      for(const revoked of [false,true]){
+        if(revoked)sessionStorage.revoked='yes';
+        const before=page();client.location.reload();
+        await wait(()=>page()!==before&&client.authorize,'Rechteprüfung startet parallel zum Postfach');
+        if(title())throw Error('Angebot vor aktueller Autorisierung gerendert');
+        client.deliverSignal('stale',true);client.deliverSignal();client.deliverSignal();client.authorize();
+        await wait(()=>revoked?page().getElementById('content').textContent.includes('keine Kampagnenangebote'):title()==='Sichtbares Angebot','Aktuelle Rechte');
+        await new Promise(r=>setTimeout(r,60));
+        if(Number(sessionStorage.offerChecks)!==(revoked?4:3)||Number(sessionStorage.copyDownloads)!==1)throw Error('Doppelter Check oder Inhaltsabruf');
+      }
+      if(sessionStorage.getItem('hauau.invitationCopy.v1').includes('Sichtbares Angebot'))throw Error('Entzogener Inhalt blieb gespeichert');
+      document.documentElement.dataset.check='passed';
+    }catch(e){document.documentElement.dataset.check=e.message;}
+  }
+  await checkStorefront(t,{scenario,client,navigate:true,ownerTool:true,query:{ui:'app'}});
+});
 
 test('guest cart opens a standalone checkout, keeps selection through login and creditshop, and returns safely', {skip:!existsSync(chrome),timeout:45000},
   t=>checkStorefront(t,{navigate:true}));

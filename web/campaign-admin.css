@@ -283,6 +283,10 @@ main .seat-grid .file-preview{padding:0}
 }
 #catalog #templates { max-width: min(24rem, 100%); }
 #catalog #title { width: min(24rem, 100%); }
+.landing-setup>label {margin-bottom:.2rem;}
+#landingpage .block>h2 {margin:0;}
+.template-form {display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .75rem;margin:.4rem 0 .65rem;}
+.palette-actions:has(#landingSaveState:not(:empty)) #paletteState {display:none;}
 #catalog #color { width: 3.4rem; height: 2.25rem; padding: 3px; }
 .channel-budgets {
   display: grid;
@@ -401,15 +405,15 @@ main .file-row .file-pick{min-width:0;min-height:38px;padding:2px 0;border:0;bac
 #poolPages:not(:empty){padding:8px 0}
 @media(max-width:580px){.workspace:has(#catalog:not([hidden])){padding-top:18px}.file-thumb{width:72px;height:52px}.file-row .file-preview{gap:8px}.file-row .media-history{margin-left:80px}.library-head{min-height:44px}}
 
-#previewDialog { padding:0; max-width:100vw; max-height:100dvh; width:min(1200px,100vw); border:0; }
-#previewDialog .dialog-bar { position:sticky; top:0; z-index:3; margin:0; padding:.35rem .8rem; background:#17171c; }
-#previewDialog .dialog-bar button { padding:.35rem .7rem; min-height:36px; }
+:is(#previewDialog,#ownerPreviewDialog).landing-preview { padding:0; max-width:100vw; max-height:100dvh; width:min(1200px,100vw); border:0; border-radius:12px; color:#f6f3f6; background:#1c1d24; }
+.landing-preview .dialog-bar { position:sticky; top:0; z-index:3; margin:0; padding:.35rem .8rem; background:#17171c; }
+.landing-preview .dialog-bar button { padding:.35rem .7rem; min-height:36px; }
 #previewDialog .music-edition .collection-head h2 { color:var(--ink); }
 #previewDialog .edition-media { display:grid; width:100%; margin:0; padding:0; border:0; border-radius:0; overflow:hidden; background:var(--paper); }
 #previewDialog .edition-media .file-thumb { display:grid; position:relative; place-items:center; width:100%; height:100%; aspect-ratio:1.5; border-radius:0; background:var(--tint); }
 #previewDialog .edition-media canvas { width:100%; height:100%; object-fit:contain; }
 #previewDialog .poster .file-thumb,#previewDialog .notes .file-thumb { aspect-ratio:1; }
-@media(max-width:640px){ #previewDialog { height:100dvh; margin:0; border-radius:0; } }
+@media(max-width:640px){ :is(#previewDialog,#ownerPreviewDialog).landing-preview { height:100dvh; margin:0; border-radius:0; } }
 
 #previewDialog .hauau-feature .edition-media .file-thumb { aspect-ratio:auto; width:100%;height:100%; border-radius:inherit; }
 #previewDialog .hauau-feature .edition-media { border-radius:0; aspect-ratio:inherit; }

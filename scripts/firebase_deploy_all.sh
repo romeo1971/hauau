@@ -40,7 +40,7 @@ if ! command -v firebase >/dev/null 2>&1; then
 fi
 
 echo "🔧 Baue Flutter Web..."
-flutter build web --release -t "${FLUTTER_TARGET}"
+sh scripts/build_web_release.sh build/web -t "${FLUTTER_TARGET}"
 
 echo "📦 Functions: install + build..."
 (cd functions && npm ci && npm run build)

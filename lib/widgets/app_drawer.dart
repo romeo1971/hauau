@@ -6,15 +6,57 @@ import 'package:provider/provider.dart';
 import '../services/auth_service.dart';
 import '../services/localization_service.dart';
 import '../theme/app_theme.dart';
-import '../screens/user_profile_screen.dart';
+import '../screens/home_navigation_screen.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 class AppDrawer extends StatelessWidget {
-  const AppDrawer({super.key});
+  const AppDrawer({super.key, this.openPage});
+
+  // Standalone web tools keep their document while this same drawer is open.
+  final ValueChanged<Uri>? openPage;
 
   @override
   Widget build(BuildContext context) {
     final user = FirebaseAuth.instance.currentUser;
     final authService = Provider.of<AuthService>(context, listen: false);
+    final navigator = Navigator.of(context);
+    void openInHome(
+      String route,
+      ValueChanged<HomeNavigationScreenState> select,
+    ) {
+      navigator.pop(); // Close this drawer's local history entry first.
+      if (!HomeNavigationScreenState.returnToHome(navigator, select)) {
+        navigator.pushNamed(route);
+      }
+    }
+
+    final openTool =
+        openPage ??
+        (kIsWeb
+            ? (Uri page) {
+                final route = Uri(
+                  path: page.path,
+                  query: page.hasQuery ? page.query : null,
+                );
+                openInHome(
+                  route.toString(),
+                  (home) => home.openOwnerTool(page),
+                );
+              }
+            : null);
+
+    void navigate(String route) {
+      if (openPage != null) {
+        openPage!(
+          route == '/support'
+              ? Uri.base.resolve('/support.html')
+              : Uri.base.resolve('/#$route'),
+        );
+        return;
+      }
+      Navigator.pop(context);
+      Navigator.pushNamed(context, route);
+    }
 
     return Drawer(
       backgroundColor: Colors.black,
@@ -82,10 +124,7 @@ class AppDrawer extends StatelessWidget {
                   context,
                   icon: Icons.bolt,
                   title: 'Firebase Test',
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.pushNamed(context, '/firebase-test');
-                  },
+                  onTap: () => navigate('/firebase-test'),
                 ),
                 const Divider(color: Colors.grey),
                 _buildDrawerItem(
@@ -93,13 +132,14 @@ class AppDrawer extends StatelessWidget {
                   icon: Icons.person,
                   title: context.read<LocalizationService>().t('profile'),
                   onTap: () {
-                    Navigator.pop(context);
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const UserProfileScreen(),
-                      ),
-                    );
+                    if (openPage != null) {
+                      navigate('/my-profile');
+                    } else {
+                      openInHome(
+                        kIsWeb ? '/my-profile' : '/seller-onboarding',
+                        (home) => home.openProfile(),
+                      );
+                    }
                   },
                 ),
 
@@ -107,64 +147,50 @@ class AppDrawer extends StatelessWidget {
                   context,
                   icon: Icons.description,
                   title: context.read<LocalizationService>().t('terms'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.pushNamed(context, '/legal-terms');
-                  },
+                  onTap: () => navigate('/legal-terms'),
                 ),
 
                 _buildDrawerItem(
                   context,
                   icon: Icons.info,
                   title: context.read<LocalizationService>().t('imprint'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.pushNamed(context, '/legal-imprint');
-                  },
+                  onTap: () => navigate('/legal-imprint'),
                 ),
 
                 _buildDrawerItem(
                   context,
                   icon: Icons.privacy_tip,
                   title: context.read<LocalizationService>().t('privacy'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.pushNamed(context, '/legal-privacy');
-                  },
+                  onTap: () => navigate('/legal-privacy'),
                 ),
 
                 const Divider(color: Colors.grey),
 
-                if (user != null) const CreatorPagesButton(),
-                if (user != null) OwnerOffersButton(key: ValueKey(user.uid)),
+                if (user != null) CreatorPagesButton(openPage: openTool),
+                if (user != null)
+                  OwnerOffersButton(
+                    key: ValueKey(user.uid),
+                    openPage: openTool,
+                  ),
                 _buildDrawerItem(
                   context,
                   icon: Icons.account_balance_wallet,
                   title: 'Zahlungen & Credits',
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.pushNamed(context, '/payment-overview');
-                  },
+                  onTap: () => navigate('/payment-overview'),
                 ),
 
                 _buildDrawerItem(
                   context,
                   icon: Icons.language,
                   title: context.read<LocalizationService>().t('menuLanguage'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.pushNamed(context, '/language');
-                  },
+                  onTap: () => navigate('/language'),
                 ),
 
                 _buildDrawerItem(
                   context,
                   icon: Icons.help,
                   title: context.read<LocalizationService>().t('help'),
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.pushNamed(context, '/support');
-                  },
+                  onTap: () => navigate('/support'),
                 ),
               ],
             ),
@@ -204,7 +230,7 @@ class AppDrawer extends StatelessWidget {
                 ),
               ),
               onTap: () async {
-                Navigator.pop(context);
+                if (openPage == null) Navigator.pop(context);
                 await authService.signOut();
               },
               hoverColor: Colors.white.withValues(alpha: 0.1),

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
+import '../widgets/confirmed_account_profile.dart';
 import '../theme/app_theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cloud_functions/cloud_functions.dart';
@@ -20,8 +20,6 @@ class PaymentOverviewScreen extends StatefulWidget {
 }
 
 class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
-  UserProfile? _userProfile;
-  bool _loading = true;
   bool _checkingReturn = false;
   StreamSubscription<User?>? _accounts;
 
@@ -48,12 +46,8 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
     super.initState();
     _accounts = FirebaseAuth.instance.authStateChanges().listen((user) {
       if (!mounted) return;
-      setState(() {
-        _userProfile = null;
-        _loading = user != null;
-      });
+      setState(() {});
       if (user == null) return;
-      _loadUserProfile(user);
       _checkSuccessArgOrUrl();
     });
   }
@@ -62,29 +56,6 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
   void dispose() {
     _accounts?.cancel();
     super.dispose();
-  }
-
-  Future<void> _loadUserProfile(User user) async {
-    try {
-      final doc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(user.uid)
-          .get();
-
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != user.uid) {
-        return;
-      }
-      setState(() {
-        _userProfile = doc.exists
-            ? UserProfile.fromMap({...doc.data()!, 'uid': doc.id})
-            : null;
-        _loading = false;
-      });
-    } catch (_) {
-      if (mounted && FirebaseAuth.instance.currentUser?.uid == user.uid) {
-        setState(() => _loading = false);
-      }
-    }
   }
 
   Future<void> _checkSuccessArgOrUrl() async {
@@ -206,83 +177,102 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
           style: TextStyle(color: Colors.white, fontSize: 20),
         ),
       ),
-      body: _loading
-          ? Center(child: _gmbcSpinner())
-          : SingleChildScrollView(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Credits-Übersicht
-                  _buildCreditsCard(),
-                  const SizedBox(height: 24),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Credits-Übersicht
+            if (FirebaseAuth.instance.currentUser?.uid case final String uid)
+              ConfirmedAccountProfile(
+                uid: uid,
+                builder: (context, snapshot) {
+                  if (snapshot.hasError) {
+                    return Text(
+                      context.watch<LocalizationService>().t(
+                        'wallet.unavailable',
+                      ),
+                    );
+                  }
+                  final doc = snapshot.data;
+                  if (doc == null) return Center(child: _gmbcSpinner());
+                  final data = doc.data();
+                  return _buildCreditsCard(
+                    data == null
+                        ? null
+                        : UserProfile.fromMap({...data, 'uid': uid}),
+                  );
+                },
+              )
+            else
+              _buildCreditsCard(null),
+            const SizedBox(height: 24),
 
-                  if (FirebaseAuth.instance.currentUser?.uid
-                      case final String uid) ...[
-                    StoragePlanCard(key: ValueKey(uid), uid: uid),
-                    const SizedBox(height: 16),
-                  ],
-                  // Haupt-Aktionen
-                  _buildActionCard(
-                    icon: Icons.diamond,
-                    title: 'Credits kaufen',
-                    subtitle: 'Kaufe Credits für bequeme Zahlungen',
-                    onTap: () {
-                      Navigator.pushNamed(context, '/credits-shop');
-                    },
-                  ),
-                  const SizedBox(height: 16),
-
-                  _buildActionCard(
-                    icon: Icons.receipt_long,
-                    title: 'Transaktionen',
-                    subtitle: 'Alle Käufe & Rechnungen',
-                    onTap: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => const TransactionsScreen(),
-                        ),
-                      );
-                    },
-                  ),
-                  const SizedBox(height: 16),
-
-                  _buildActionCard(
-                    icon: Icons.payment,
-                    title: context.watch<LocalizationService>().t(
-                      'menu.paymentMethods',
-                    ),
-                    subtitle: context.watch<LocalizationService>().t(
-                      'profile.paymentSettings',
-                    ),
-                    onTap: () =>
-                        Navigator.pushNamed(context, '/payment-methods'),
-                  ),
-                  const SizedBox(height: 16),
-
-                  // _buildActionCard(
-                  //   icon: Icons.shopping_cart,
-                  //   title: 'Warenkorb',
-                  //   subtitle: 'Vorgemerkte Medien (0)',
-                  //   onTap: () {
-                  //     // FEHLT NOCH Warenkorb-Screen
-                  //     ScaffoldMessenger.of(context).showSnackBar(
-                  //       const SnackBar(content: Text('Warenkorb folgt bald')),
-                  //     );
-                  //   },
-                  // ),
-                ],
-              ),
+            if (FirebaseAuth.instance.currentUser?.uid
+                case final String uid) ...[
+              StoragePlanCard(key: ValueKey(uid), uid: uid),
+              const SizedBox(height: 16),
+            ],
+            // Haupt-Aktionen
+            _buildActionCard(
+              icon: Icons.diamond,
+              title: 'Credits kaufen',
+              subtitle: 'Kaufe Credits für bequeme Zahlungen',
+              onTap: () {
+                Navigator.pushNamed(context, '/credits-shop');
+              },
             ),
+            const SizedBox(height: 16),
+
+            _buildActionCard(
+              icon: Icons.receipt_long,
+              title: 'Transaktionen',
+              subtitle: 'Alle Käufe & Rechnungen',
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (context) => const TransactionsScreen(),
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+
+            _buildActionCard(
+              icon: Icons.payment,
+              title: context.watch<LocalizationService>().t(
+                'menu.paymentMethods',
+              ),
+              subtitle: context.watch<LocalizationService>().t(
+                'profile.paymentSettings',
+              ),
+              onTap: () => Navigator.pushNamed(context, '/payment-methods'),
+            ),
+            const SizedBox(height: 16),
+
+            // _buildActionCard(
+            //   icon: Icons.shopping_cart,
+            //   title: 'Warenkorb',
+            //   subtitle: 'Vorgemerkte Medien (0)',
+            //   onTap: () {
+            //     // FEHLT NOCH Warenkorb-Screen
+            //     ScaffoldMessenger.of(context).showSnackBar(
+            //       const SnackBar(content: Text('Warenkorb folgt bald')),
+            //     );
+            //   },
+            // ),
+          ],
+        ),
+      ),
     );
   }
 
   /// Credits-Übersichtskarte
-  Widget _buildCreditsCard() {
-    final credits = _userProfile?.credits ?? 0;
-    final earned = _userProfile?.creditsEarned ?? 0;
-    final spent = _userProfile?.creditsSpent ?? 0;
+  Widget _buildCreditsCard(UserProfile? profile) {
+    final credits = profile?.credits ?? 0;
+    final earned = profile?.creditsEarned ?? 0;
+    final spent = profile?.creditsSpent ?? 0;
 
     return Container(
       padding: const EdgeInsets.all(24),

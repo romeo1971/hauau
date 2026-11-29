@@ -2,21 +2,22 @@ import {landingLanguage} from './campaign-language.js';
 import {lookEditor} from './campaign-look-editor.js';
 import {sceneFor} from './campaign-look.js';
 import {curationLabels} from './campaign-media-view.js';
-import {call,invoke,el,node,status,button,login,money,actionLink,copyLink,campaignReport} from './promotion-client.js';
+import {call,invoke,el,node,status,button,adminSession,money,actionLink,copyLink,campaignReport} from './promotion-client.js';
 
 import {campaignCart} from './campaign-cart.js';
 import {openPreviewCheckout,previewReturn,forgetPreviewReturn} from './campaign-checkout-preview.js';
 import {adConnectionPanel} from './campaign-ad-connections.js';
 import {campaignAdPreview} from './campaign-ad-preview.js';
 import {setupCuration,mediaRef,ownerCount} from './campaign-curation.js';
-import {themePanel} from './campaign-theme-panel.js';
 import {DraftSelection} from './campaign-draft-selection.js';
-import {genres,presets,findPreset,thumbnail,renderEdition,renderQuestions,showMediaPrice,artwork} from './campaign-templates.js';
+import {genres,presets,findPreset,renderEdition,renderQuestions,showMediaPrice} from './campaign-templates.js';
 
 const shopLabels=await curationLabels();
 const lookLabel=key=>shopLabels['campaignLook.'+key]||key;
 for(const e of document.querySelectorAll('[data-look]'))e.textContent=lookLabel(e.dataset.look);
-const appearance=lookEditor({changed:saveDraft,label:lookLabel});
+const translatePreview=(language,texts)=>call('previewTranslation',{language,texts});
+const appearance=lookEditor({changed:saveDraft,label:lookLabel,baseLabels:shopLabels,
+  translate:translatePreview,initialLanguage:sessionStorage.getItem('hauau.previewLanguage')||'de'});
 const masterId='showcase-master-text-v1';
 const copyFields=[['headerLead','masterLead','defaultLead'],['headerAccent','masterAccent','defaultAccent'],['description','masterDescription','creatorLine']];
 let masterRevision=0;
@@ -132,17 +133,8 @@ async function showRoute(){
   }catch(error){if(activeTab===id)status(error.message);}
 }
 window.addEventListener('hashchange',showRoute);
-function genreLibrary(){
-  el('genreLibrary').replaceChildren(...genres.map(genre=>{
-    const link=actionLink('','#catalog/landingpage');
-    const picture=node('img');picture.src=artwork(genre);picture.alt='';picture.decoding='async';
-    link.append(picture,node('span',genre.name));
-    link.onclick=()=>{chooseGenre(genre);document.querySelector('.old-editions').open=true;};
-    return link;
-  }));
-}
 let activePreset=null, activeGenre=genres[0], lastTemplate='', publicOrigin, draftKey;
-const page=(preview=false)=>effectiveCopy({look:appearance.design(preview),...activePreset && {preset:activePreset.id},title:el('title').value,description:el('description').value,color:el('color').value,layout:el('layout').value});
+const page=()=>effectiveCopy(editPage());
 const campaignUrl=id=>new URL('/promotion.html?campaign='+encodeURIComponent(id),publicOrigin||location.origin).href;
 const inviteUrl=id=>'/promotion.html?offer='+encodeURIComponent(id);
 function target(){
@@ -150,14 +142,109 @@ function target(){
     button('URL kopieren',()=>copyLink(campaignUrl(draft))));
 }
 const draftFields=['seatLimit','title','description','color','layout','paid','deadline','start','end','facebookBudget','instagramBudget','discount'];
+let designSave, lastDesign='';
+const draftCacheKey=id=>draftKey+'.page.'+id;
+function readStored(storage,key){
+  try{return JSON.parse(storage.getItem(key)||'null');}catch{return null;}
+}
+function editPage(){
+  return {title:el('title').value.trim(),description:el('description').value.trim(),color:el('color').value,
+    layout:el('layout').value,...(activePreset&&{preset:activePreset.id}),look:appearance.design()};
+}
+function designStatus(message,retry=false){
+  el('landingSaveState').textContent=message?lookLabel(message):'';
+  el('retryLandingSave').hidden=!retry;
+}
+const oldDesignServer=error=>/unknown action/i.test(error?.message||'');
+function trackDesign(id,initialRevision,outstanding){
+  const key=draftCacheKey(id)+'.pending',uid=currentUser;
+  let revision=initialRevision,pending=outstanding,request,timer,conflictRevision;
+  const active=()=>currentUser===uid&&draft===id&&designSave===store;
+  function writeJournal(){
+    try{localStorage.setItem(key,JSON.stringify(pending));}catch{status(lookLabel('deviceStorageFull'));}
+  }
+  function queue(page){
+    pending={page,edit:crypto.randomUUID(),revision};
+    writeJournal();clearTimeout(timer);
+    if(conflictRevision!==undefined){designStatus('designConflict',true);return;}
+    designStatus('designSaving');timer=setTimeout(()=>flush().catch(()=>{}),300);
+  }
+  function flush(){
+    clearTimeout(timer);
+    if(request)return request;
+    if(!pending)return Promise.resolve();
+    if(conflictRevision!==undefined)return Promise.reject(Error(lookLabel('designConflict')));
+    request=(async()=>{
+      while(pending&&active()){
+        const sent=pending;
+        const result=await call('saveAdminLandingDesign',{id,...sent});
+        revision=result.revision;
+        if(!active())return;
+        if(pending===sent){
+          pending=null;
+          if(readStored(localStorage,key)?.edit===sent.edit)localStorage.removeItem(key);
+        }else{
+          pending.revision=revision;
+          if(readStored(localStorage,key)?.edit===pending.edit)writeJournal();
+        }
+      }
+      if(active()){designStatus('designSaved');appearance.refreshCopy();}
+    })().catch(error=>{
+      if(active()){
+        if(error.code==='functions/aborted')conflictRevision=error.details?.revision;
+        designStatus(conflictRevision!==undefined?'designConflict':oldDesignServer(error)?'designUpdate':'designWaiting',true);
+      }
+      throw error;
+    }).finally(()=>{request=undefined;});
+    return request;
+  }
+  const store={queue,flush,retry(){
+    if(conflictRevision!==undefined){
+      if(!confirm(lookLabel('replaceDesign')))return;
+      revision=conflictRevision;conflictRevision=undefined;
+      pending.revision=revision;writeJournal();
+    }
+    if(pending){designStatus('designSaving');flush().catch(()=>{});}
+  }};
+  return store;
+}
+el('retryLandingSave').onclick=()=>designSave?.retry();
+window.addEventListener('online',()=>designSave?.flush().catch(()=>{}));
+document.addEventListener('visibilitychange',()=>{if(document.hidden)designSave?.flush().catch(()=>{});});
 function saveDraft(){
   if(!draftKey)return;
   const fields=Object.fromEntries(draftFields.map(id=>[id,id==='paid'?el(id).checked:el(id).value]));
-  sessionStorage.setItem(draftKey,JSON.stringify({id:draft,copyVersion:1,preset:activePreset?.id,template:el('templates').value,
-    look:appearance.design(),pendingLook:appearance.pending(),genre:activeGenre.id,themes:topics.state(),fields,items:draftMedia.items}));
+  const snapshot={id:draft,copyVersion:1,preset:activePreset?.id,template:el('templates').value,
+    look:appearance.design(),genre:activeGenre.id,fields,items:draftMedia.items};
+  const current=editPage(),encoded=JSON.stringify(current);
+  if(designSave&&encoded!==lastDesign){lastDesign=encoded;designSave.queue(current);}
+  try{
+    sessionStorage.setItem(draftKey,JSON.stringify(snapshot));
+    // Keep placements for reopening on this device without caching signed media URLs.
+    const itemKeys=['avatarId','mediaType','documentId','mediaId','version','name','ownerId','owner','draftSeat','poolId','requestId','genre','cents','currency','creditPriceEurCents'];
+    const items=snapshot.items.map(row=>Object.fromEntries(itemKeys.filter(k=>row[k]!==undefined).map(k=>[k,row[k]])));
+    localStorage.setItem(draftCacheKey(draft),JSON.stringify({...snapshot,items}));
+    localStorage.setItem(draftKey+'.recent',draft);
+  }catch{status(lookLabel('deviceStorageFull'));}
 }
-function restoreDraft(){
-  const saved=JSON.parse(sessionStorage.getItem(draftKey)||'null');
+async function restoreDraft(uid){
+  const session=readStored(sessionStorage,draftKey);
+  const preferred=session?.id||localStorage.getItem(draftKey+'.recent');
+  let remote,closed=false,unavailable;
+  try{
+    const result=await call('adminLandingDesign',preferred?{id:preferred}:{});
+    remote=result.draft;closed=result.closed;
+  }catch(error){
+    if(['functions/permission-denied','functions/unauthenticated'].includes(error.code))throw error;
+    unavailable=oldDesignServer(error)?'designUpdate':'designUnavailable';
+  }
+  if(currentUser!==uid)return;
+  const id=remote?.id||preferred||draft;
+  const saved=closed?null:session||readStored(localStorage,draftCacheKey(id));
+  const journalKey=draftCacheKey(id)+'.pending';
+  let pending=closed?null:readStored(localStorage,journalKey);
+  if(pending&&pending.edit===remote?.edit){localStorage.removeItem(journalKey);pending=null;}
+  const recovered=pending?.page||remote?.page;
   if(saved){
     draft=saved.id;activePreset=findPreset(saved.preset);activeGenre=genres.find(g=>g.id===saved.genre)||activeGenre;
     for(const [id,value] of Object.entries(saved.fields)){if(!draftFields.includes(id))continue;if(id==='paid')el(id).checked=value;else el(id).value=value;}
@@ -173,41 +260,34 @@ function restoreDraft(){
       if(saved.look.accentText===shopLabels['campaignShop.defaultAccent'])delete saved.look.accentText;
     }
     appearance.restore(saved.look,saved.pendingLook);
-    topics.restore(saved.themes);
     draftMedia.restore(saved.items,Number(el('seatLimit').value));
     el('templates').value=saved.template||'';
     if(!saved.fields.seatLimit)dateDefaults(true);
 
   }else defaults();
+  draft=closed?crypto.randomUUID():id;
+  if(recovered){
+    for(const key of ['title','description','color','layout'])el(key).value=recovered[key];
+    activePreset=findPreset(recovered.preset);appearance.restore(recovered.look);
+  }
+  designSave=trackDesign(draft,pending?.revision??remote?.revision??0,pending);
+  lastDesign=JSON.stringify(editPage());
+  if(pending&&!unavailable){designStatus('designSaving');designSave.flush().catch(()=>{});}
+  else designStatus(unavailable||(remote?'designSaved':''),!!pending);
   previousSeatCount=Number(el('seatLimit').value);
   drawGallery();selection();paidMode();target();
-}
-function applyPreset(p){
-  if(!el('title').value.trim()||[activePreset?.name,activePreset?.page.title,activeGenre.name+' · Hauau-Auswahl'].includes(el('title').value))el('title').value=p.page.title;
-  appearance.choose(sceneFor(p));
-  activePreset=p;el('templates').value='';el('color').value=p.page.color;el('layout').value=p.page.layout;drawGallery();saveDraft();
+  if((saved||remote)&&!localStorage.getItem(draftCacheKey(draft)))saveDraft();
+  if(!remote&&!pending&&!unavailable&&(saved?.pendingLook||saved?.look?.colors||saved?.look?.textColors))designSave.queue(editPage());
 }
 function drawGallery(){
   el('roundGenre').value=activeGenre.id;
   lastTemplate=el('templates').value;
-  el('genreTabs').replaceChildren(...genres.map(g=>{
-    const b=button(g.name,()=>chooseGenre(g));b.className='genre-tab';
-    b.setAttribute('aria-pressed',String(g===activeGenre));return b;
-  }));
-  el('editionChoices').replaceChildren(...presets.filter(p=>p.genre===activeGenre).map(p=>{
-    const b=button('',()=>applyPreset(p));b.className='template-option';
-    b.setAttribute('aria-label',p.name+' auswählen');b.setAttribute('aria-pressed',String(p===activePreset));
-    const caption=node('span',lookLabel('scene'+sceneFor(p)));caption.className='template-caption';
-    b.append(thumbnail(p),caption);return b;
-  }));
-  topics.draw();
-  el('chosenEdition').textContent=lookLabel('master')+' · Cinematic Aurora';
   el('legacyLayout').hidden=true;
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)el('preview').querySelectorAll('audio,video').forEach(m=>m.pause());});
 function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
   design=effectiveCopy(design);
-  const language=landingLanguage(shopLabels,(language,texts)=>call('previewTranslation',{language,texts}),{preview:true});
+  const language=landingLanguage(shopLabels,translatePreview,{preview:true});
   const labels=language.labels;
   const dialog=el('previewDialog');
   const basket=campaignCart({labels,selected:new Set(back.selected),checkout:chosen=>openPreviewCheckout({
@@ -236,6 +316,7 @@ function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
   basket.mount(page);
   el('preview').replaceChildren(page);
   language.mount(page,()=>{
+    appearance.setSampleLanguage(page.lang);
     page.refreshLanguage();basket.draw();
   });
   dialog.showModal();page.querySelectorAll('.shop-tab')[back.active]?.click();dialog.scrollTop=back.scrollTop||0;
@@ -394,10 +475,10 @@ el('seatLimit').onchange=()=>{
   paidMode();selection();saveDraft();
 };
 function defaults(){
-  appearance.restore();
-  el('seatLimit').value='4';previousSeatCount=4;el('paid').checked=true;activePreset=findPreset('thema1~sleeve~00000000~modern');topics.restore();
+  el('seatLimit').value='4';previousSeatCount=4;el('paid').checked=true;activePreset=findPreset('thema1~sleeve~00000000~modern');
   el('templates').value='';el('title').value=activePreset.page.title;
   el('description').value='';el('color').value=activePreset.page.color;el('layout').value='grid';
+  appearance.restore();
   el('discount').value=tariff.feeDiscount;setChannelBudgets(...equalShares(campaignAdBudget()));
   dateDefaults(false);
 }
@@ -408,17 +489,6 @@ function dateDefaults(onlyEmpty){
     el(field).value=new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
   }
 }
-const topics=themePanel({label:key=>curator.label(key),pool:()=>templates,changed:saveDraft,
-  preview:p=>showPreview({...p.page,look:p.page.look||{...appearance.design(true),scene:sceneFor(p),background:undefined,colors:undefined},title:el('title').value&&el('title').value!==activeGenre.name+' · Hauau-Auswahl'&&el('title').value!==activePreset?.page.title?el('title').value:p.page.title,description:el('description').value},draftMedia.seats(Number(el('seatLimit').value)),Number(el('seatLimit').value),{theme:true}),
-  use:(p,stored)=>{if(stored){el('templates').value=p.poolId;el('templates').onchange();}else applyPreset(p);status(curator.label('usingTheme')+' · '+p.name);},
-  async save(p){
-    // The reusable recipe is the template's stable ID. Keep its stored copy independent of campaign-specific text.
-    const {title,description,color,layout}=p.page;
-    await call('saveTemplate',{id:p.id,page:{title,description,color,layout,look:{scene:sceneFor(p)}}});
-    await loadTemplates();
-    status(curator.label('savedTheme')+' · '+p.name);
-  }
-});
 async function loadTemplates(){
   const result=await call('templates');loadMaster(result.items.find(t=>t.id===masterId));
   templates=result.items.filter(t=>t.id!==masterId).map(t=>{const p=findPreset(t.id);return p?.tags?{...t,page:{...t.page,preset:p.id}}:t;});
@@ -432,18 +502,18 @@ el('templates').onchange=()=>{const t=templates.find(t=>t.id===el('templates').v
     el('templates').value=lastTemplate;status(curator.label('lockedStyle'));return;
   }
   activePreset=preset;if(t){
-  appearance.restore(t.page.look||{scene:sceneFor(preset)});
   for(const k of ['title','description','color','layout'])el(k).value=t.page[k];
+  appearance.restore(t.page.look||{scene:sceneFor(preset)});
   if(activePreset&&!activePreset.tags){activeGenre=activePreset.genre;}
 }drawGallery();saveDraft();};
 el('templateActions').append(button('Vorlage speichern',async()=>{
-  appearance.requireApplied();
+  appearance.requireReady();
   const id=el('templates').value||crypto.randomUUID();await call('saveTemplate',{id,page:page()});await loadTemplates();el('templates').value=id;lastTemplate=id;saveDraft();status('Vorlage gespeichert.');
-}),button(curator.label('landingPreview'),()=>showPreview(page(true),draftMedia.seats(Number(el('seatLimit').value)))));
+}));
 el('paid').onchange=()=>{paidMode();selection();saveDraft();};
 const date=id=>new Date(el(id).value).getTime();
 el('invite').append(button('Einladung senden',async()=>{
-  appearance.requireApplied();
+  appearance.requireReady();
   const id=draft,paid=el('paid').checked,seatLimit=Number(el('seatLimit').value),groups=draftMedia.invitations(seatLimit);
   const items=[...groups.values()].flatMap(files=>[...files.values()]);
   if(!el('title').value.trim()||!groups.size||groups.size>10)throw Error('Titel und ein bis zehn Owner auswählen.');
@@ -457,7 +527,10 @@ el('invite').append(button('Einladung senden',async()=>{
     await create({id,design:page(),seatLimit,genre:activeGenre.id,items:items.map(i=>({...mediaRef(i),expectedOwnerId:i.ownerId,...(i.version&&{expectedVersion:i.version}),positions:i.positions})),paid,
       deadline:date('deadline'),start:date('start'),end:date('end'),
       ...budgets,feeDiscount:Number(el('discount').value),priceRevision:revision});
-    curator.consumed(items);draftMedia.items=[];draft=crypto.randomUUID();defaults();drawGallery();selection();paidMode();target();saveDraft();
+    localStorage.removeItem(draftCacheKey(id));localStorage.removeItem(draftCacheKey(id)+'.pending');
+    curator.consumed(items);draftMedia.items=[];draft=crypto.randomUUID();defaults();
+    designSave=trackDesign(draft,0,null);lastDesign=JSON.stringify(editPage());designStatus('');
+    drawGallery();selection();paidMode();target();saveDraft();
     overviewLoaded=false;location.hash='overview';status('Einladungen an '+ownerCount(groups.size)+' zugestellt.');
   }finally{el('catalog').inert=false;}
 }));
@@ -634,10 +707,13 @@ async function declarations(more=false){
   controls.replaceChildren(button('Aktualisieren',()=>declarations()));
   if(page.more)controls.append(button('Weitere laden',()=>declarations(true)));
 }
-login(async user=>{
-  if(currentUser&&currentUser!==user?.uid){curator.resetPreview();clips.reset();connections.reset();location.reload();return;}currentUser=user?.uid;el('desk').hidden=true;if(!user)return;
-  const {role}=await call('role');if(currentUser!==user.uid)return;
-  if(role!=='principal' && role!=='admin'){curator.resetPreview();throw Error('Dieses Konto hat keine Adminberechtigung. Über „Abmelden“ kannst du das Konto wechseln.');}
+adminSession(async (user,current)=>{
+  const {role}=await call('role');if(!current())return;
+  if(role==='none'){location.replace('/');return;}
+  if(role!=='principal' && role!=='admin')throw Error(shopLabels['auth.errorNetworkFailed']);
+  currentUser=user.uid;
+  el('adminLabel').hidden=false;el('account').hidden=false;
+  document.title=el('adminLabel').textContent+' · Hauau';
   connections.session(user.uid,user.auth.app.options.projectId);
   if(role==='principal')enableCreditGifts(user);
   el('tabs').replaceChildren();
@@ -646,9 +722,11 @@ login(async user=>{
     const link=actionLink(label,'#'+id);link.prepend(navIcon(id));el('tabs').append(link);
   }
   await Promise.all([loadTemplates(),loadPrices()]);
-  if(currentUser!==user.uid)return;
+  if(!current())return;
   draftKey='hauau.campaignDraft.'+user.auth.app.options.projectId+'.'+user.uid;
-  restoreDraft();genreLibrary();el('desk').hidden=false;el('menuToggle').hidden=false;await showRoute();
+  await restoreDraft(user.uid);if(!current())return;
+  el('desk').hidden=false;el('menuToggle').hidden=false;await showRoute();
+  if(!current())return;
   const back=previewReturn(draftKey);
   if(back&&(back.campaignId||back.draft===draft)&&!el('previewDialog').open){
     if(back.campaignId){
@@ -659,4 +737,8 @@ login(async user=>{
       showPreview(back.design||page(true),draftMedia.seats(count),count,back);
     }
   }
-},{adminEntry:true});
+},shopLabels,()=>{
+  currentUser=undefined;
+  curator.resetPreview();clips.reset();connections.reset();
+  for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
+});

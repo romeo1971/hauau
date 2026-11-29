@@ -44,6 +44,7 @@ exports.isLandingLive = isLandingLive;
 exports.mayPreview = mayPreview;
 exports.campaignAccess = campaignAccess;
 exports.summary = summary;
+exports.ownerInvitation = ownerInvitation;
 exports.consent = consent;
 const admin = __importStar(require("firebase-admin"));
 const mediaTimeline_1 = require("./mediaTimeline");
@@ -93,7 +94,18 @@ function landingLook(input) {
     const colors = input.colors;
     if (colors !== undefined && (!Array.isArray(colors) || colors.length !== 6 || colors.some(c => typeof c !== 'string' || !/^#[a-f0-9]{6}$/i.test(c))))
         throw invalid();
+    const textColors = {};
+    if (input.textColors !== undefined) {
+        if (!input.textColors || typeof input.textColors !== 'object' || Array.isArray(input.textColors))
+            throw invalid();
+        for (const [key, value] of Object.entries(input.textColors)) {
+            if (!['lead', 'accent', 'subline'].includes(key) || typeof value !== 'string' || !/^#[a-f0-9]{6}$/i.test(value))
+                throw invalid();
+            textColors[key] = value.toLowerCase();
+        }
+    }
     return { master: 'showcase-v1', scene, ...(colors && { colors }), ...(input.lead !== undefined && { lead: headline(input.lead) }),
+        ...(Object.keys(textColors).length && { textColors }),
         ...(input.accentText !== undefined && { accentText: headline(input.accentText) }), ...(input.artist && { artist: raster(input.artist) }),
         ...(input.background && { background: raster(input.background) }) };
 }
@@ -212,7 +224,8 @@ async function createOffer(uid, data, creativeVersions) {
                 tx.create(db.collection('campaignProviderBindings').doc(provider + '_' + id), { campaignId: ref.id });
             }
         for (const owner of owners) {
-            tx.create(db.collection('users').doc(owner).collection('campaignInvitations').doc(ref.id), {
+            // A prior withdrawal may have left a content-free inbox signal here.
+            tx.set(db.collection('users').doc(owner).collection('campaignInvitations').doc(ref.id), {
                 title: positioned ? page.title : round ? 'Hi ' + items.find(i => i.ownerId === owner).owner + ' – möchtest du einen Kampagnenplatz?' : page.title,
                 media: (0, campaignSeats_1.invitationMedia)(items.filter(i => i.ownerId === owner)), deadline, createdAt: (0, exports.stamp)(),
             });
@@ -249,7 +262,7 @@ async function inviteMore(uid, data) {
         const candidates = additions.map(campaignApplications_1.requestItem);
         (0, campaignApplications_1.inviteApplicants)(tx, applications, ref.id);
         for (const item of candidates) {
-            tx.create(ref.firestore.doc('users/' + item.ownerId + '/campaignInvitations/' + ref.id), { title: 'Hi ' + item.owner + ' – möchtest du einen Kampagnenplatz?', media: [item.name], deadline: c.get('deadline'), createdAt: (0, exports.stamp)() });
+            tx.set(ref.firestore.doc('users/' + item.ownerId + '/campaignInvitations/' + ref.id), { title: 'Hi ' + item.owner + ' – möchtest du einen Kampagnenplatz?', media: [item.name], deadline: c.get('deadline'), createdAt: (0, exports.stamp)() });
             tx.set(ref.firestore.collection('campaignBookmarks').doc(uid).collection('media').doc((0, mediaPricing_1.mediaKey)([item.avatarId, item.mediaType, item.documentId])), { available: false, usedBy: ref.id }, { merge: true });
         }
         if (candidates.length)
@@ -319,6 +332,18 @@ function summary(c) {
         paid: x.paid, ownerBudget: x.ownerBudget, ownerFee: x.ownerFee, net: x.net, deadline: x.deadline, start: x.start, end: x.end,
         creative: x.creative, metaBudget: x.metaBudget, tiktokBudget: x.tiktokBudget, ...(x.facebookBudget != null && { facebookBudget: x.facebookBudget, instagramBudget: x.instagramBudget }), confirmed: x.positioned ? (0, campaignSeats_1.seatsOf)(c).filter(s => s.state === 'paid').reduce((n, s) => { var _a; return n + (((_a = s.positions) === null || _a === void 0 ? void 0 : _a.length) || 0); }, 0) : x.confirmed.length, ...(x.positioned && { positioned: true }),
         ...((0, campaignSeats_1.isRound)(c) && { seatLimit: x.seatLimit, genre: x.genre, invitedCount: x.owners.length }) };
+}
+function ownerInvitation(c, uid) {
+    var _a;
+    if (!isEditorialCampaign(c) || !((_a = c.get('owners')) === null || _a === void 0 ? void 0 : _a.includes(uid)))
+        return null;
+    const confirmedByMe = c.get('confirmed').includes(uid);
+    const common = { ...summary(c), signature: c.get('signature'), confirmedByMe };
+    if (!(0, campaignSeats_1.isRound)(c))
+        return { ...common, acceptedByMe: confirmedByMe };
+    const seat = (0, campaignSeats_1.mySeat)(c, uid), own = (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === uid);
+    return { ...common, ...(0, campaignSeats_1.ownerQuote)(c, uid), items: own.map(i => { var _a; return ({ name: i.name, owner: i.owner, ...(c.get('positioned') && { positions: ((_a = i.positions) === null || _a === void 0 ? void 0 : _a.length) ? i.positions : seat.positions || [] }) }); }),
+        seat: { state: seat.state, until: seat.until, nextRound: seat.nextRound }, acceptedByMe: seat.sequence > 0 };
 }
 async function consent(uid, id, signature, reply = 'accept', nextRound = false, withPlacements = false, includeQuestions = false) {
     const ref = campaignRef(id);

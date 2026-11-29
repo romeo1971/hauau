@@ -7,7 +7,7 @@ import {landingCatalog,landingDirection,preferredLandingLanguage,supportedLandin
 const params=new URLSearchParams(location.search);
 const campaign=params.get('campaign'),preview=params.has('preview');
 const el=id=>document.getElementById(id),host=el('purchaseDialog'),back=el('checkoutBack');
-let returnUrl=preview?'/kampagnen-admin.html#catalog':campaign?'/promotion.html?campaign='+encodeURIComponent(campaign):'/';
+let returnUrl=preview?'/creator-landing.html':campaign?'/promotion.html?campaign='+encodeURIComponent(campaign):'/';
 
 function rememberReturn(){
   const referrer=document.referrer&&new URL(document.referrer);

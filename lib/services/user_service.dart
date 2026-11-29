@@ -5,11 +5,15 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import '../models/user_profile.dart';
+import 'owner_start_session.dart' show ownerLoginFor;
 
 class UserService {
+  UserService({FirebaseStorage? storage}) : _storage = storage;
+
+  final FirebaseStorage? _storage;
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _fs = FirebaseFirestore.instance;
-  final FirebaseStorage _st = FirebaseStorage.instance;
+  late final FirebaseStorage _st = _storage ?? FirebaseStorage.instance;
 
   CollectionReference<Map<String, dynamic>> get _col => _fs.collection('users');
 
@@ -69,83 +73,64 @@ class UserService {
     return UserProfile.fromMap({...snap.data()!, 'uid': snap.id});
   }
 
-  Future<String?> uploadProfileImage(File file) async {
-    final u = _auth.currentUser!;
-
-    debugPrint(
-      '🔍 Deleting old photos from: users/${u.uid}/images/profileImage/',
-    );
-
-    // 1. Lösche ALLE alten Fotos im profileImage/ Ordner
-    final profileImageDir = _st.ref('users/${u.uid}/images/profileImage/');
-    try {
-      final listResult = await profileImageDir.listAll();
-      debugPrint('📋 Found ${listResult.items.length} files to delete');
-
-      for (final item in listResult.items) {
-        debugPrint('🗑️ Deleting: ${item.fullPath}');
-        await item.delete();
-        debugPrint('✅ Deleted: ${item.name}');
-      }
-    } catch (e) {
-      debugPrint('⚠️ Could not delete old photos: $e');
-    }
-
-    // 2. Lade neues Foto hoch
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final ref = _st.ref(
-      'users/${u.uid}/images/profileImage/profile_$timestamp.jpg',
-    );
-    debugPrint('📤 Uploading to: ${ref.fullPath}');
-
-    final snap = await ref.putFile(file);
-    final url = await snap.ref.getDownloadURL();
-    debugPrint('✅ New photo uploaded: $url');
-
-    // 3. Update Firestore - wird vom Screen gemacht
-    // (Screen macht das über updateUserProfile mit copyWith)
-    return url;
+  Reference _newProfileImage() {
+    final uid = _auth.currentUser!.uid;
+    final id = _col.doc().id;
+    return _st.ref('users/$uid/images/profileImage/profile_$id.jpg');
   }
 
-  /// Profilbild-Upload aus Bytes (z.B. Flutter Web)
-  Future<String?> uploadProfileImageBytes(Uint8List bytes) async {
-    final u = _auth.currentUser!;
+  Future<String?> uploadProfileImage(File file) async {
+    final uploaded = await _newProfileImage().putFile(file);
+    return uploaded.ref.getDownloadURL();
+  }
 
-    debugPrint(
-      '🔍 (Web) Deleting old photos from: users/${u.uid}/images/profileImage/',
-    );
-
-    // 1. Alle alten Fotos im profileImage/ Ordner löschen
-    final profileImageDir = _st.ref('users/${u.uid}/images/profileImage/');
-    try {
-      final listResult = await profileImageDir.listAll();
-      debugPrint('(Web) 📋 Found ${listResult.items.length} files to delete');
-
-      for (final item in listResult.items) {
-        debugPrint('(Web) 🗑️ Deleting: ${item.fullPath}');
-        await item.delete();
-        debugPrint('(Web) ✅ Deleted: ${item.name}');
-      }
-    } catch (e) {
-      debugPrint('(Web) ⚠️ Could not delete old photos: $e');
+  Future<void> saveCroppedProfilePhoto({
+    File? file,
+    Uint8List? bytes,
+    required bool Function() isCurrent,
+  }) async {
+    if ((file == null) == (bytes == null)) {
+      throw ArgumentError('Expected one cropped image');
     }
-
-    // 2. Neues Foto per Bytes hochladen
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final ref = _st.ref(
-      'users/${u.uid}/images/profileImage/profile_$timestamp.jpg',
-    );
-    debugPrint('(Web) 📤 Uploading bytes to: ${ref.fullPath}');
-
-    final snap = await ref.putData(
-      bytes,
-      SettableMetadata(contentType: 'image/jpeg'),
-    );
-    final url = await snap.ref.getDownloadURL();
-    debugPrint('(Web) ✅ New photo uploaded: $url');
-
-    // 3. Firestore-Update macht weiterhin der Screen
-    return url;
+    final owner = ownerLoginFor(_auth.currentUser, _auth);
+    if (owner == null || !isCurrent()) return;
+    final image = _newProfileImage();
+    if (file != null) {
+      await image.putFile(file);
+    } else {
+      await image.putData(bytes!, SettableMetadata(contentType: 'image/jpeg'));
+    }
+    bool sameAccount() => ownerLoginFor(_auth.currentUser, _auth) == owner;
+    var mayBeReferenced = false;
+    try {
+      if (!sameAccount() || !isCurrent()) return;
+      final url = await image.getDownloadURL();
+      if (!sameAccount() || !isCurrent()) return;
+      mayBeReferenced = true;
+      try {
+        await _updateProfileImageUrl(owner.uid, url);
+      } on FirebaseException catch (error) {
+        // These server rejections cannot have committed this fresh URL.
+        if (error.plugin == 'cloud_firestore' &&
+            const {
+              'permission-denied',
+              'not-found',
+              'unauthenticated',
+              'invalid-argument',
+            }.contains(error.code)) {
+          mayBeReferenced = false;
+        }
+        rethrow;
+      }
+    } finally {
+      if (!mayBeReferenced && sameAccount()) {
+        try {
+          await image.delete();
+        } catch (_) {
+          // Preserve the original outcome if Storage also rejects cleanup.
+        }
+      }
+    }
   }
 
   Future<bool> deleteProfileImage() async {
@@ -198,11 +183,55 @@ class UserService {
     await _col.doc(profile.uid).set(allowed, SetOptions(merge: true));
   }
 
-  Future<void> updateCurrentUserProfileImageUrl(String url) async {
-    final u = _auth.currentUser!;
-    await _col.doc(u.uid).update({
-      'profileImageUrl': url,
+  Future<void> updatePersonalProfileFields(
+    String uid,
+    Map<String, Object?> changes,
+  ) async {
+    const editable = {
+      'displayName',
+      'firstName',
+      'lastName',
+      'street',
+      'city',
+      'postalCode',
+      'country',
+      'phoneNumber',
+      'dob',
+    };
+    if (_auth.currentUser?.uid != uid ||
+        !changes.keys.every(editable.contains)) {
+      throw StateError('Invalid personal profile update');
+    }
+    if (changes.isEmpty) return;
+    await _col.doc(uid).update({
+      ...changes,
       'updatedAt': DateTime.now().millisecondsSinceEpoch,
     });
+  }
+
+  Future<void> _updateProfileImageUrl(String uid, String url) async {
+    final profile = _col.doc(uid);
+    final previous = await _fs.runTransaction((transaction) async {
+      final snapshot = await transaction.get(profile);
+      transaction.update(profile, {
+        'profileImageUrl': url,
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      });
+      return snapshot.data()?['profileImageUrl'];
+    });
+    if (previous is! String || previous.isEmpty || previous == url) return;
+    // Retire only the image this confirmed transaction actually replaced.
+    try {
+      final oldImage = _st.refFromURL(previous);
+      final newImage = _st.refFromURL(url);
+      if (oldImage.bucket == newImage.bucket &&
+          oldImage.bucket == _st.ref().bucket &&
+          oldImage.fullPath.startsWith('users/$uid/images/profileImage/') &&
+          oldImage.fullPath != newImage.fullPath) {
+        await oldImage.delete();
+      }
+    } catch (_) {
+      // The replacement is committed even if a legacy URL cannot be removed.
+    }
   }
 }

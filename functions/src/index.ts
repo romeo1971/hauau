@@ -227,6 +227,7 @@ export const generateLiveVideo = functions
 
 export {avatarPreparedContent} from './preparedContent';
 export {promotionAction} from './promotions';
+export {notifyCampaignInvitationChange,notifyCampaignConsentChange} from './campaignInvitationChanges';
 export {suggestCampaignCandidates} from './campaignDiscovery';
 export {manageAdConnections} from './adConnections';
 export {processPromotionCampaigns,paidPromotion,startCampaignAdBooking,retryCampaignAdBookings} from './campaignDelivery';

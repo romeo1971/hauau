@@ -16,8 +16,10 @@ test('library cursor ranges, transaction pages and bounded avatar label projecti
   const put = (ref,row) => {refs.push(ref); seed.set(ref,row);};
   try {
     const profileIds = ['owned','public','foreign','deleted'].map(name => uid + name);
+    const otherOwner=uid+'-other', publicationEpoch=Date.now();
+    put(db.doc('ownerStorage/'+otherOwner),{plan:'month',paidUntil:publicationEpoch+86400000,publicationEpoch});
     for (let i=0;i<4;i++) put(db.collection('avatars').doc(profileIds[i]),{
-      userId:i===0 ? uid : 'other', isPublic:i===1 || i===3, deleting:i===3,
+      userId:i===0 ? uid : otherOwner, isPublic:i===1 || i===3, deleting:i===3, publicationEpoch,
       nickname:'private nickname', firstName:'Visible',firstNamePublic:true, avatarImageUrl:'hero', training:{documents:['private']},
     });
     const {Timestamp} = admin.firestore;

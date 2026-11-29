@@ -5,6 +5,7 @@ import '../services/avatar_service.dart';
 import '../services/avatar_guide_draft.dart';
 import '../services/owner_start_session.dart';
 import '../services/localization_service.dart';
+import '../services/language_service.dart';
 import '../services/public_avatar_service.dart';
 import '../services/media_purchase_service.dart';
 import 'package:flutter/material.dart';
@@ -21,22 +22,82 @@ import 'deferred_avatar_chat.dart';
 import '../theme/app_theme.dart';
 import '../widgets/purchase_success_dialog.dart';
 import '../widgets/first_avatar_intro.dart';
+import '../widgets/campaign_entry.dart' show promotion;
+import '../widgets/app_drawer.dart';
+import 'user_profile_screen.dart';
 
 /// Home Navigation mit TikTok-Style Bottom Bar
 class HomeNavigationScreen extends StatefulWidget {
   static const int _momentsIndex = 3;
+  static const int _profileIndex = 6;
   final int initialIndex;
+  final Uri? initialOwnerPage;
   final FirebaseAuth? auth;
+  final Future<bool> Function()? checkAdminRole;
 
-  const HomeNavigationScreen({super.key, this.initialIndex = 0, this.auth});
-  const HomeNavigationScreen.moments({super.key, this.auth})
-    : initialIndex = _momentsIndex;
+  const HomeNavigationScreen({
+    super.key,
+    this.initialIndex = 0,
+    this.initialOwnerPage,
+    this.auth,
+    this.checkAdminRole,
+  });
+  const HomeNavigationScreen.moments({
+    super.key,
+    this.auth,
+    this.checkAdminRole,
+  }) : initialIndex = _momentsIndex,
+       initialOwnerPage = null;
+
+  const HomeNavigationScreen.profile({
+    super.key,
+    this.auth,
+    this.checkAdminRole,
+  }) : initialIndex = _profileIndex,
+       initialOwnerPage = null;
 
   @override
   State<HomeNavigationScreen> createState() => HomeNavigationScreenState();
 }
 
 class HomeNavigationScreenState extends State<HomeNavigationScreen> {
+  // A drawer on a pushed route can return to the mounted home
+  // in its own Navigator, including its open editor and profile fields.
+  static final _lastHome = Expando<HomeNavigationScreenState>();
+  NavigatorState? _homeNavigator;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (ModalRoute.isCurrentOf(context) == true) {
+      _homeNavigator = Navigator.of(context);
+      _lastHome[_homeNavigator!] = this;
+    }
+  }
+
+  static bool returnToHome(
+    NavigatorState navigator,
+    ValueChanged<HomeNavigationScreenState> select,
+  ) {
+    final home = _lastHome[navigator];
+    if (home == null ||
+        !home.mounted ||
+        home._owner == null ||
+        home._owner != home._currentOwner ||
+        home._checkingRole ||
+        home._roleCheckFailed ||
+        home._adminEntry) {
+      return false;
+    }
+    final route = ModalRoute.of(home.context);
+    if (route == null || !route.isActive || route.navigator != navigator) {
+      return false;
+    }
+    navigator.popUntil((entry) => entry == route);
+    select(home);
+    return true;
+  }
+
   late int _currentIndex;
   late final _auth = widget.auth ?? FirebaseAuth.instance;
   late final _avatarService = AvatarService();
@@ -45,6 +106,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   bool _authResolved = false;
   // This selects a destination. The backend verifies account ownership and role.
   bool _adminEntry = false;
+  bool _checkingRole = false;
+  bool _openedDuringRoleCheck = false;
+  bool _roleCheckFailed = false;
+  int _accountRevision = 0;
   bool _openingAdmin = false;
   bool _selectedTabInAddress = false;
   bool _routeWasCurrent = false;
@@ -56,6 +121,12 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
   final _visitedTabs = <int>{};
   late final List<Widget> _screens;
+  static const _creator = 4, _offers = 5;
+  static const _profile = HomeNavigationScreen._profileIndex;
+  final _toolPages = <int, Uri>{};
+  final _toolLocations = <int, Uri>{};
+  int _profileReturn = 0;
+  LocalHistoryEntry? _profileHistory;
 
   @override
   void initState() {
@@ -65,11 +136,12 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     _screens = [
       ExploreScreen(key: _exploreKey),
       AvatarListScreen(
+        onOpenStartupCard: () => _openedDuringRoleCheck = _checkingRole,
         onOpenMoments: () => _selectTab(HomeNavigationScreen._momentsIndex),
         onSelectTab: _selectTab,
       ),
-      const FavoritesScreen(),
-      const MomentsScreen(),
+      FavoritesScreen(onHeaderReady: (open) => _finishStartupSection(2, open)),
+      MomentsScreen(onHeaderReady: (open) => _finishStartupSection(3, open)),
     ];
 
     final user = _auth.currentUser;
@@ -90,23 +162,100 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       _dismissAvatarListStart();
     }
     if (_authResolved && owner == _owner) return;
+    final firstAccount = !_authResolved;
+    if (!firstAccount) _finishProvisionalNavigation(allow: false);
+    final revision = ++_accountRevision;
+    _profileHistory?.remove();
+    if (!firstAccount) web.takeStartupTab();
     setState(() {
       _authResolved = true;
       _owner = owner;
-      _adminEntry = isPrincipalAdminEmail(user?.email);
-      _initialOnboarding = user == null || _adminEntry
+      _adminEntry = false;
+      _checkingRole = owner != null;
+      _roleCheckFailed = false;
+      _initialOnboarding = owner == null
           ? null
-          : OwnerStartSession.forOwner(user.uid)?.profile?.onboarded;
+          : OwnerStartSession.forOwner(owner.uid)?.profile?.onboarded;
       _visitedTabs.clear();
-      _onboarding = user == null || _adminEntry
-          ? null
-          : _avatarService.watchAvatarOnboarding(user.uid);
-      _currentIndex = widget.initialIndex;
+      _toolPages.clear();
+      _toolLocations.clear();
+      _onboarding = null;
+      _profileReturn = 0;
+      _selectedTabInAddress = !firstAccount && owner != null;
+      _routeWasCurrent = false;
+      _currentIndex = firstAccount ? widget.initialIndex : 0;
+      final page = firstAccount ? widget.initialOwnerPage : null;
+      if (owner != null && page != null) {
+        _currentIndex = _toolIndex(page);
+        _toolPages[_currentIndex] = page;
+        _toolLocations[_currentIndex] = page;
+      }
       _activeChatAvatarId = null;
     });
-    if (_adminEntry) return;
+    unawaited(_resumeCheckout(null));
+    if (user != null && owner != null) {
+      unawaited(_resolveEntry(user, owner, revision));
+    }
+  }
+
+  static Future<bool> _serverAdminRole() async {
+    final result = await promotion('role');
+    return switch (result['role']) {
+      'principal' || 'admin' => true,
+      'none' => false,
+      _ => throw const FormatException('Unrecognized account role'),
+    };
+  }
+
+  Future<void> _resolveEntry(User user, OwnerLogin owner, int revision) async {
+    bool current() => revision == _accountRevision && owner == _currentOwner;
+    bool admin;
+    try {
+      // An unverified principal can open the email confirmation screen only.
+      admin =
+          !user.emailVerified && isPrincipalAdminEmail(user.email) ||
+          await (widget.checkAdminRole ?? _serverAdminRole)();
+    } catch (_) {
+      if (mounted && current()) {
+        _finishProvisionalNavigation(allow: false);
+        setState(() {
+          _checkingRole = false;
+          _roleCheckFailed = true;
+        });
+      }
+      return;
+    }
+    if (!mounted || !current()) return;
+    _finishProvisionalNavigation(allow: !admin);
+    final creator = _toolPages[_creator];
+    if (!admin &&
+        creator != null &&
+        !creator.queryParameters.containsKey('lang')) {
+      final language = await context
+          .read<LanguageService>()
+          .languageForOwnerPage(user.uid);
+      if (!mounted || !current()) return;
+      final localized = creator.replace(
+        queryParameters: {
+          ...creator.queryParameters,
+          'lang': language ?? Localizations.localeOf(context).toLanguageTag(),
+        },
+      );
+      _toolPages[_creator] = localized;
+      _toolLocations[_creator] = localized;
+    }
+    setState(() {
+      _checkingRole = false;
+      _adminEntry = admin;
+      if (!admin) {
+        _onboarding = _avatarService.watchAvatarOnboarding(user.uid);
+      }
+    });
+    if (admin) return;
     unawaited(_resumeCheckout(user));
-    if (owner != null && widget.initialIndex == 0 && !_selectedTabInAddress) {
+    if (widget.initialIndex == 0 &&
+        widget.initialOwnerPage == null &&
+        !_selectedTabInAddress) {
       unawaited(_resumeOpenGuide(owner));
     }
   }
@@ -125,6 +274,15 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     _selectTab(1);
   }
 
+  void _finishProvisionalNavigation({required bool allow}) {
+    if (!_openedDuringRoleCheck) return;
+    _openedDuringRoleCheck = false;
+    final home = ModalRoute.of(context);
+    if (!allow && home != null && home.isActive && !home.isCurrent) {
+      Navigator.of(context).popUntil((route) => route == home);
+    }
+  }
+
   void _dismissAvatarListStart() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && ModalRoute.isCurrentOf(context) == true) {
@@ -141,6 +299,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         return;
       }
       web.finishHomeStart();
+      web.finishSectionStart();
       final navigator = Navigator.of(context);
       var foundGate = false;
       navigator.popUntil((route) {
@@ -230,6 +389,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
   @override
   void dispose() {
+    final navigator = _homeNavigator;
+    if (navigator != null && _lastHome[navigator] == this) {
+      _lastHome[navigator] = null;
+    }
     ++_returnVersion;
     _authReturn?.cancel();
     for (final sub in _receipts) {
@@ -307,13 +470,126 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
   static const _tabPaths = ['/home', '/avatar-list', '/favorites', '/moments'];
 
+  int _toolIndex(Uri page) =>
+      page.path == '/creator-landing.html' ? _creator : _offers;
+
+  Uri _localizedOwnerPage(Uri page) {
+    if (page.path != '/creator-landing.html' ||
+        page.queryParameters.containsKey('lang')) {
+      return page;
+    }
+    return page.replace(
+      queryParameters: {
+        ...page.queryParameters,
+        'lang': context.read<LocalizationService>().activeCode,
+      },
+    );
+  }
+
+  void openOwnerTool(Uri page) {
+    if (!kIsWeb ||
+        _owner == null ||
+        _owner != _currentOwner ||
+        !const {
+          '/promotion.html',
+          '/creator-landing.html',
+        }.contains(page.path)) {
+      return;
+    }
+    page = _localizedOwnerPage(page);
+    final index = _toolIndex(page);
+    final previous = _toolLocations[index];
+    final keep =
+        previous != null &&
+        (page.queryParameters['page'] == null ||
+            previous.queryParameters['page'] == page.queryParameters['page']) &&
+        previous.queryParameters['offer'] == page.queryParameters['offer'] &&
+        previous.queryParameters['sponsor'] ==
+            page.queryParameters['sponsor'] &&
+        (page.queryParameters['lang'] == null ||
+            page.queryParameters['lang'] == previous.queryParameters['lang']) &&
+        !page.queryParameters.containsKey('session_id');
+    if (!keep) {
+      _toolPages[index] = page;
+      _toolLocations[index] = page;
+    }
+    _selectTab(index);
+  }
+
+  void openProfile() {
+    if (_owner == null ||
+        _owner != _currentOwner ||
+        _currentIndex == _profile) {
+      return;
+    }
+    _profileReturn = _currentIndex;
+    final revision = _accountRevision;
+    _profileHistory = LocalHistoryEntry(
+      onRemove: () {
+        _profileHistory = null;
+        if (mounted &&
+            revision == _accountRevision &&
+            _currentIndex == _profile &&
+            _owner == _currentOwner) {
+          _selectTab(_profileReturn);
+        }
+      },
+    );
+    ModalRoute.of(context)?.addLocalHistoryEntry(_profileHistory!);
+    _selectTab(_profile);
+  }
+
+  void _finishStartupSection(int index, VoidCallback openMenu) {
+    if (!web.hasSectionStart || _currentIndex != index) return;
+    final owner = _owner;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !web.hasSectionStart ||
+          _currentIndex != index ||
+          owner != _currentOwner ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
+      web.finishSectionStart();
+      final action = web.takeStartupTab();
+      if (action == 'menu') {
+        openMenu();
+      } else {
+        final tab = _tabPaths.indexOf(action ?? '');
+        if (tab >= 0) _selectTab(tab);
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _closeProfile() {
+    final history = _profileHistory;
+    if (history != null) {
+      history.remove();
+    } else {
+      _selectTab(_profileReturn);
+    }
+  }
+
+  void _writeAddress() {
+    if (_currentIndex == _profile) {
+      web.replaceHomeTabRoute('/my-profile');
+    } else if (_currentIndex < _tabPaths.length) {
+      web.replaceHomeTabRoute(_tabPaths[_currentIndex]);
+    } else {
+      final page = _toolLocations[_currentIndex];
+      if (page != null) web.replaceOwnerToolRoute(page);
+    }
+  }
+
   void _selectTab(int index) {
     _selectedTabInAddress = true;
-    web.replaceHomeTabRoute(_tabPaths[index]);
     setState(() {
       _activeChatAvatarId = null;
       _currentIndex = index;
     });
+    if (index != _profile) _profileHistory?.remove();
+    _writeAddress();
   }
 
   Future<void> _openAdmin() async {
@@ -334,12 +610,15 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         return;
       }
       if (kIsWeb) {
-        web.replaceWithAdminPage();
+        web.replaceWithAdminPage(
+          verifyEmail: _auth.currentUser?.emailVerified == false,
+        );
       } else {
         await web.openNewTab(
           Uri.https(
             '${owner.project}.web.app',
             '/kampagnen-admin.html',
+            _auth.currentUser?.emailVerified == false ? {'verify': '1'} : null,
           ).toString(),
         );
       }
@@ -350,6 +629,62 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // On a returning owner's direct avatar route the existing, read-only list
+    // subscriptions can start while the server resolves the destination.
+    final prepareAvatarList =
+        _checkingRole &&
+        (_currentIndex == 1 || _openedDuringRoleCheck) &&
+        _initialOnboarding == true &&
+        _owner == _currentOwner &&
+        (ModalRoute.isCurrentOf(context) == true || _openedDuringRoleCheck);
+    if (_checkingRole && !prepareAvatarList) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (_roleCheckFailed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            !_roleCheckFailed ||
+            ModalRoute.isCurrentOf(context) != true) {
+          return;
+        }
+        web.finishHomeStart();
+        web.finishAvatarListStart();
+        web.finishSectionStart();
+      });
+      final locale = context.watch<LocalizationService>();
+      return Scaffold(
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                locale.t('auth.errorNetworkFailed'),
+                textAlign: TextAlign.center,
+              ),
+              TextButton.icon(
+                icon: const Icon(Icons.refresh),
+                label: Text(locale.t('campaignShop.retryTranslation')),
+                onPressed: () {
+                  final user = _auth.currentUser;
+                  final owner = _currentOwner;
+                  if (user == null ||
+                      owner == null ||
+                      owner != _owner ||
+                      _checkingRole) {
+                    return;
+                  }
+                  setState(() {
+                    _roleCheckFailed = false;
+                    _checkingRole = true;
+                  });
+                  unawaited(_resolveEntry(user, owner, _accountRevision));
+                },
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     if (_adminEntry && _currentOwner == _owner) {
       if (ModalRoute.isCurrentOf(context) == true) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -360,6 +695,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
           }
           web.finishHomeStart();
           web.finishAvatarListStart();
+          web.finishSectionStart();
           if (kIsWeb) unawaited(_openAdmin());
         });
       }
@@ -386,7 +722,13 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   Widget _buildHome(BuildContext context, AsyncSnapshot<bool> onboarding) {
     final owner = _owner;
     final authenticated = owner != null && _currentOwner == owner;
-    final showTabs = authenticated && onboarding.data == true;
+    final showTabs =
+        authenticated &&
+        onboarding.data == true &&
+        (!_checkingRole ||
+            (_openedDuringRoleCheck &&
+                (_currentIndex == 1 ||
+                    _currentIndex == HomeNavigationScreen._momentsIndex)));
     final currentRoute = ModalRoute.isCurrentOf(context) == true;
     if (currentRoute && !_routeWasCurrent && _selectedTabInAddress) {
       // Navigator restores the enclosing route's name when a detail page pops.
@@ -394,7 +736,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         if (mounted &&
             _selectedTabInAddress &&
             ModalRoute.isCurrentOf(context) == true) {
-          web.replaceHomeTabRoute(_tabPaths[_currentIndex]);
+          _writeAddress();
         }
       });
     }
@@ -408,33 +750,48 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     // The requested list and its live readers keep the same widget state
     // through onboarding confirmation. Hidden routes never start their tabs.
     final preparingTab =
-        currentRoute &&
+        (currentRoute || _openedDuringRoleCheck) &&
         _currentIndex <= 1 &&
         authenticated &&
-        !onboarding.hasData &&
-        onboarding.connectionState == ConnectionState.waiting;
-    if (web.hasAvatarListStart &&
-        (showTabs && _currentIndex != 1 ||
-            authenticated && onboarding.hasError)) {
+        (_checkingRole ||
+            (!onboarding.hasData &&
+                onboarding.connectionState == ConnectionState.waiting));
+    if ((web.hasVisibleAvatarListStart && showTabs && _currentIndex != 1) ||
+        (web.hasAvatarListStart && authenticated && onboarding.hasError)) {
       _dismissAvatarListStart();
     }
     // Bei einem Direktlink kann die Home-Route darunter bereits existieren.
-    if ((showTabs && currentRoute) || preparingTab) {
+    final showOwner = authenticated && _currentIndex >= _creator;
+    if (currentRoute &&
+        authenticated &&
+        !_checkingRole &&
+        (showTabs || showOwner || onboarding.hasError || onboarding.hasData)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            owner != _currentOwner ||
+            ModalRoute.isCurrentOf(context) != true) {
+          return;
+        }
+        // Sections with their own drawer consume startup input when the real
+        // header is mounted. A role or onboarding failure must uncover its UI.
+        if (web.hasSectionStart &&
+            (showTabs || showOwner) &&
+            _currentIndex >= 2 &&
+            _currentIndex <= _offers) {
+          return;
+        }
+        web.finishSectionStart();
+        final queued = _tabPaths.indexOf(web.takeStartupTab() ?? '');
+        if (queued >= 0 && (showTabs || showOwner)) _selectTab(queued);
+      });
+    }
+    if (((showTabs || showOwner) && currentRoute) || preparingTab) {
       _visitedTabs.add(_currentIndex);
     }
-    if (showTabs && currentRoute && _currentIndex <= 1) {
-      // Let the current tab paint before preparing its neighbour's live data.
-      final next = 1 - _currentIndex;
-      if (!_visitedTabs.contains(next)) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted &&
-              owner == _currentOwner &&
-              ModalRoute.isCurrentOf(context) == true &&
-              !_visitedTabs.contains(next)) {
-            setState(() => _visitedTabs.add(next));
-          }
-        });
-      }
+    // The signed-in web home and the avatar tab share one mounted list and
+    // one owner subscription, including when the user switches straight away.
+    if (kIsWeb && showTabs && currentRoute && _currentIndex == 0) {
+      _visitedTabs.add(1);
     }
     if (web.hasHomeStart &&
         currentRoute &&
@@ -451,9 +808,13 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       body: Stack(
         children: [
           // Haupt-Content: IndexedStack verhindert Neuaufbau beim Tab-Wechsel
-          if (showTabs || preparingTab)
+          if (showTabs ||
+              showOwner ||
+              preparingTab ||
+              (authenticated &&
+                  (_visitedTabs.contains(_profile) || _toolPages.isNotEmpty)))
             Visibility(
-              visible: showTabs,
+              visible: showTabs || showOwner,
               maintainState: true,
               child: IndexedStack(
                 index: _currentIndex,
@@ -466,6 +827,31 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                       )
                     else
                       const SizedBox.shrink(),
+                  for (final index in [_creator, _offers])
+                    if (_toolPages[index] case final page?)
+                      _OwnerTool(
+                        key: ValueKey((owner, page)),
+                        page: page,
+                        active: currentRoute && _currentIndex == index,
+                        onOpen: openOwnerTool,
+                        onHeaderReady: (open) =>
+                            _finishStartupSection(index, open),
+                        onLocation: (url) {
+                          _toolLocations[index] = url;
+                          if (_currentIndex == index && currentRoute) {
+                            _writeAddress();
+                          }
+                        },
+                      )
+                    else
+                      const SizedBox.shrink(),
+                  if (_visitedTabs.contains(_profile))
+                    UserProfileScreen(
+                      key: ValueKey(owner),
+                      onBack: _closeProfile,
+                    )
+                  else
+                    const SizedBox.shrink(),
                 ],
               ),
             ),
@@ -498,7 +884,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                 ),
               ),
             )
-          else if (authenticated && onboarding.data == false)
+          else if (!showOwner && authenticated && onboarding.data == false)
             FirstAvatarIntro(
               onCreate: _createFirstAvatar,
               onReady: web.hasHomeStart || web.hasAvatarListStart
@@ -510,7 +896,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
             )
           else if (preparingTab && _currentIndex == 0)
             const HomeDirectoryIntro()
-          else if (!showTabs)
+          else if (!showTabs && !showOwner)
             const Center(
               child: CircularProgressIndicator(color: AppColors.lightBlue),
             ),
@@ -525,65 +911,82 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         ],
       ),
       bottomNavigationBar:
-          (!showTabs ||
-              _activeChatAvatarId != null ||
-              (_currentIndex == 1 && web.usesHtmlAvatarList))
+          ((!showTabs && !showOwner) || _activeChatAvatarId != null)
           ? null
           : SafeArea(
               top: false,
-              child: Container(
-                height: 64,
-                decoration: BoxDecoration(
-                  color: Colors.black,
-                  border: Border(
-                    top: BorderSide(
-                      color: Colors.white.withValues(alpha: 0.1),
-                      width: 1,
-                    ),
-                  ),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                  children: [
-                    // Home
-                    _buildNavItem(
-                      iconFilled: Icons.home,
-                      iconOutlined: Icons.home_outlined,
-                      label: context.watch<LocalizationService>().t(
-                        'navigation.home',
+              child: kIsWeb
+                  ? SizedBox(
+                      height: 64,
+                      child: web.BrowserNavigationBar(
+                        active: currentRoute,
+                        selected: _currentIndex,
+                        direction: Directionality.of(context),
+                        labels: {
+                          for (final key in [
+                            'navigation.home',
+                            'avatars.title',
+                            'navigation.favorites',
+                            'navigation.moments',
+                          ])
+                            key: context.watch<LocalizationService>().t(key),
+                        },
+                        onSelect: _selectTab,
                       ),
-                      index: 0,
-                    ),
-                    // Meine Avatare
-                    _buildNavItem(
-                      iconFilled: Icons.people,
-                      iconOutlined: Icons.people_outline,
-                      label: context.watch<LocalizationService>().t(
-                        'avatars.title',
+                    )
+                  : Container(
+                      height: 64,
+                      decoration: BoxDecoration(
+                        color: Colors.black,
+                        border: Border(
+                          top: BorderSide(
+                            color: Colors.white.withValues(alpha: 0.1),
+                            width: 1,
+                          ),
+                        ),
                       ),
-                      index: 1,
-                    ),
-                    // Favoriten
-                    _buildNavItem(
-                      iconFilled: Icons.favorite,
-                      iconOutlined: Icons.favorite_border,
-                      label: context.watch<LocalizationService>().t(
-                        'navigation.favorites',
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceAround,
+                        children: [
+                          // Home
+                          _buildNavItem(
+                            iconFilled: Icons.home,
+                            iconOutlined: Icons.home_outlined,
+                            label: context.watch<LocalizationService>().t(
+                              'navigation.home',
+                            ),
+                            index: 0,
+                          ),
+                          // Meine Avatare
+                          _buildNavItem(
+                            iconFilled: Icons.people,
+                            iconOutlined: Icons.people_outline,
+                            label: context.watch<LocalizationService>().t(
+                              'avatars.title',
+                            ),
+                            index: 1,
+                          ),
+                          // Favoriten
+                          _buildNavItem(
+                            iconFilled: Icons.favorite,
+                            iconOutlined: Icons.favorite_border,
+                            label: context.watch<LocalizationService>().t(
+                              'navigation.favorites',
+                            ),
+                            index: 2,
+                          ),
+                          // Momente (NEU)
+                          _buildNavItem(
+                            iconFilled: Icons.bookmarks,
+                            iconOutlined: Icons.bookmarks_outlined,
+                            label: context.watch<LocalizationService>().t(
+                              'navigation.moments',
+                            ),
+                            index: HomeNavigationScreen._momentsIndex,
+                          ),
+                        ],
                       ),
-                      index: 2,
                     ),
-                    // Momente (NEU)
-                    _buildNavItem(
-                      iconFilled: Icons.bookmarks,
-                      iconOutlined: Icons.bookmarks_outlined,
-                      label: context.watch<LocalizationService>().t(
-                        'navigation.moments',
-                      ),
-                      index: HomeNavigationScreen._momentsIndex,
-                    ),
-                  ],
-                ),
-              ),
             ),
     );
   }
@@ -599,46 +1002,49 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         _activeChatAvatarId != null && index == 0; // Chat = Home
 
     return Expanded(
-      child: GestureDetector(
-        onTap: () => _selectTab(index),
-        behavior: HitTestBehavior.opaque, // WICHTIG: Gesamter Bereich klickbar
-        child: Container(
-          color: Colors.transparent, // Touch-Target vergrößern
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (isChatActive)
-                    ShaderMask(
-                      shaderCallback: (bounds) => const LinearGradient(
-                        colors: [
-                          Color(0xFFE91E63), // Magenta
-                          AppColors.lightBlue, // Blue
-                          Color(0xFF00E5FF), // Cyan
-                        ],
-                      ).createShader(bounds),
-                      child: Icon(iconFilled, color: Colors.white, size: 20),
-                    )
-                  else
-                    Icon(
-                      isSelected ? iconFilled : iconOutlined,
-                      color: isSelected ? Colors.white : Colors.grey.shade400,
-                      size: 20,
+      child: Semantics(
+        button: true,
+        selected: isSelected,
+        child: InkWell(
+          onTap: () => _selectTab(index),
+          child: Container(
+            color: Colors.transparent, // Touch-Target vergrößern
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isChatActive)
+                      ShaderMask(
+                        shaderCallback: (bounds) => const LinearGradient(
+                          colors: [
+                            Color(0xFFE91E63), // Magenta
+                            AppColors.lightBlue, // Blue
+                            Color(0xFF00E5FF), // Cyan
+                          ],
+                        ).createShader(bounds),
+                        child: Icon(iconFilled, color: Colors.white, size: 20),
+                      )
+                    else
+                      Icon(
+                        isSelected ? iconFilled : iconOutlined,
+                        color: isSelected ? Colors.white : Colors.grey.shade400,
+                        size: 20,
+                      ),
+                    const SizedBox(height: 2),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        color: (isSelected || isChatActive)
+                            ? Colors.white
+                            : Colors.white.withValues(alpha: 0.5),
+                        fontSize: 8,
+                      ),
                     ),
-                  const SizedBox(height: 2),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      color: (isSelected || isChatActive)
-                          ? Colors.white
-                          : Colors.white.withValues(alpha: 0.5),
-                      fontSize: 8,
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -702,4 +1108,42 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       return const SizedBox(width: 32, height: 32);
     }
   }
+}
+
+class _OwnerTool extends StatefulWidget {
+  const _OwnerTool({
+    super.key,
+    required this.page,
+    required this.active,
+    required this.onOpen,
+    required this.onLocation,
+    required this.onHeaderReady,
+  });
+  final Uri page;
+  final bool active;
+  final ValueChanged<VoidCallback> onHeaderReady;
+  final ValueChanged<Uri> onOpen, onLocation;
+  @override
+  State<_OwnerTool> createState() => _OwnerToolState();
+}
+
+class _OwnerToolState extends State<_OwnerTool> {
+  final _scaffold = GlobalKey<ScaffoldState>();
+  bool _drawerOpen = false;
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    key: _scaffold,
+    drawer: const AppDrawer(),
+    onDrawerChanged: (open) => setState(() => _drawerOpen = open),
+    body: web.OwnerToolFrame(
+      page: widget.page,
+      active: widget.active,
+      interactive: !_drawerOpen,
+      onHeaderReady: () =>
+          widget.onHeaderReady(() => _scaffold.currentState?.openDrawer()),
+      onMenu: () => _scaffold.currentState?.openDrawer(),
+      onOpen: widget.onOpen,
+      onLocation: widget.onLocation,
+    ),
+  );
 }

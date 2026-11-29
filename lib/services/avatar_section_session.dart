@@ -8,6 +8,7 @@ import '../models/avatar_data.dart';
 import '../models/media_models.dart';
 import '../models/profile_media.dart';
 import 'gallery_session_cache.dart';
+import 'owner_start_session.dart';
 import '../web/web_helpers.dart' as web;
 import '../web/gallery_preview_store_stub.dart'
     if (dart.library.html) '../web/gallery_preview_store_web.dart'
@@ -33,16 +34,11 @@ class AvatarSectionSession {
         user.metadata.lastSignInTime?.millisecondsSinceEpoch,
       );
 
-  static AvatarSectionSession? resumeGallery(String id) {
-    final active = lookup(id);
-    final user = FirebaseAuth.instance.currentUser;
-    if (!kIsWeb || user == null || active?._avatar != null) return active;
-    final saved = _galleryCache(id, user).settings;
-    if (saved == null) return active;
-    if (active == null) _openOwned(id, user.uid);
-    final session = lookup(id);
-    session?._restoredGallery = saved;
-    return session;
+  static AvatarSectionSession? forCurrentOwner(String id) {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null || id.isEmpty) return null;
+    _openOwned(id, uid);
+    return lookup(id);
   }
 
   static void _openOwned(String id, String owner) {
@@ -50,7 +46,7 @@ class AvatarSectionSession {
     if (auth.currentUser?.uid != owner || id.isEmpty) return;
     _authChanges ??= auth.authStateChanges().listen((user) {
       for (final session in _sessions.values.toList()) {
-        if (session.uid != user?.uid) session._close();
+        if (session._login != ownerLoginFor(user)) session._close();
       }
     });
     if (lookup(id) != null) return;
@@ -65,7 +61,7 @@ class AvatarSectionSession {
     session._owner = session._ref
         .snapshots(includeMetadataChanges: true)
         .listen((doc) {
-          if (doc.metadata.isFromCache && session._avatar == null) return;
+          if (doc.metadata.isFromCache || doc.metadata.hasPendingWrites) return;
           if (doc.data()?['userId'] != session.uid) {
             session._close();
           } else {
@@ -77,7 +73,7 @@ class AvatarSectionSession {
   static AvatarSectionSession? lookup(String id) {
     final session = _sessions[id];
     if (session == null ||
-        session.uid != FirebaseAuth.instance.currentUser?.uid ||
+        session._login != currentOwnerLogin() ||
         session._ref.firestore.app.options.projectId !=
             FirebaseFirestore.instance.app.options.projectId) {
       return null;
@@ -88,6 +84,7 @@ class AvatarSectionSession {
     return session;
   }
 
+  final OwnerLogin? _login = currentOwnerLogin();
   final String uid;
   final String avatarId;
   String _galleryTab = 'images';
@@ -114,8 +111,8 @@ class AvatarSectionSession {
   _Doc? _avatar;
   Completer<_Doc>? _confirmingOwner;
   final GallerySessionCache galleryCache;
-  Map<String, dynamic>? _restoredGallery;
-  Map<String, dynamic>? get gallerySettings => avatarFields ?? _restoredGallery;
+  Map<String, dynamic>? get gallerySettings =>
+      hasLiveOwner ? avatarFields : null;
   final _closed = StreamController<void>.broadcast(sync: true);
   Stream<void> get closed => _closed.stream;
   final _galleryChanges = StreamController<AvatarMediaType>.broadcast();
@@ -149,7 +146,6 @@ class AvatarSectionSession {
       }
       _lastPricing = pricing;
       _lastExclusions = excluded;
-      _restoredGallery = null;
       _confirmingOwner?.complete(doc);
       _confirmingOwner = null;
       if (!kIsWeb) return;
@@ -202,14 +198,11 @@ class AvatarSectionSession {
     if (!kIsWeb) return fetch();
     if (!identical(lookup(avatarId), this)) return null;
     final key = [..._previewScope, ...source];
-    if (_avatar == null && _restoredGallery == null) await avatar(avatarId);
-    if (!_ownsPreviews && _restoredGallery == null) return null;
+    if (!hasLiveOwner) await avatar(avatarId);
+    if (!hasLiveOwner || !_ownsPreviews) return null;
     final stored = await preview_store.read(key, maxAge);
     if (!identical(lookup(avatarId), this)) return null;
-    if (stored is T && (_ownsPreviews || _restoredGallery != null)) {
-      return stored;
-    }
-    if (_avatar == null) await avatar(avatarId);
+    if (stored is T && _ownsPreviews) return stored;
     if (!_ownsPreviews) return null;
     final result = await fetch();
     if (!_ownsPreviews) return null;
@@ -230,7 +223,6 @@ class AvatarSectionSession {
     if (_closed.isClosed) return;
     _confirmingOwner?.completeError(StateError('Gallery session closed'));
     _confirmingOwner = null;
-    _restoredGallery = null;
     galleryCache.clear();
     _closed.add(null);
     unawaited(_closed.close());
@@ -254,9 +246,7 @@ class AvatarSectionSession {
   }) {
     final session = lookup(id);
     final doc = session?._avatar;
-    if (session != null &&
-        session._restoredGallery != null &&
-        !session.hasLiveOwner) {
+    if (session != null && !session.hasLiveOwner) {
       // The live owner subscription is already checking this document.
       return (session._confirmingOwner ??= Completer<_Doc>()).future;
     }
@@ -264,14 +254,19 @@ class AvatarSectionSession {
     return FirebaseFirestore.instance.collection('avatars').doc(id).get().then((
       snapshot,
     ) {
-      if (session == null && !snapshot.metadata.isFromCache) {
+      if (session == null &&
+          !snapshot.metadata.isFromCache &&
+          !snapshot.metadata.hasPendingWrites) {
         final owner = snapshot.data()?['userId'];
         if (owner is String) {
           _openOwned(id, owner);
           final opened = lookup(id);
           if (opened?.uid == owner) opened?._acceptOwner(snapshot);
         }
-      } else if (session != null && identical(lookup(id), session)) {
+      } else if (session != null &&
+          identical(lookup(id), session) &&
+          !snapshot.metadata.isFromCache &&
+          !snapshot.metadata.hasPendingWrites) {
         if (snapshot.data()?['userId'] == session.uid) {
           session._acceptOwner(snapshot);
         } else {
@@ -293,7 +288,7 @@ class AvatarSectionSession {
     if (onConfirmed != null) {
       entry.onConfirmed = (rows) async {
         // On reload, the list and the ownership check can finish in either order.
-        if (_restoredGallery != null && !hasLiveOwner) {
+        if (!hasLiveOwner) {
           try {
             await avatar(avatarId);
           } catch (_) {

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="de"><head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="/">
+  <title>Hauau</title>
+  <style>html, body { margin: 0; height: 100%; background: black; }</style>
+</head><body>
+  <script>
+    window.addEventListener('keydown', event => {
+      if (event.key === 'Escape') window.parent.postMessage('owner-menu-close', location.origin);
+    }, true);
+  </script>
+  <script src="flutter_bootstrap.js?owner-menu=2" async></script>
+</body></html>

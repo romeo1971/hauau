@@ -29,7 +29,7 @@ export function creatorAdvertising({id,labels,uid}){
     if(result.url){
       const url=new URL(result.url);
       if(url.protocol!=='https:')throw Error(t('checkoutUnavailable'));
-      location.assign(url.href);
+      window.top.location.href=url.href;
     }else await load();
   }
   function draw({price,publishedRevision,booking}){
@@ -101,6 +101,7 @@ export function creatorAdvertising({id,labels,uid}){
       await call('confirmReturn',{sessionId:session});
       if(!panel.isConnected)return;
       const url=new URL(location.href);url.searchParams.delete('session_id');history.replaceState(null,'',url);
+      window.hauauOwnerShell?.locationChanged?.();
     }
     const result=await api('creatorAdStatus');
     if(panel.isConnected){draw(result);loaded=true;}

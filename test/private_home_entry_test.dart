@@ -1,14 +1,38 @@
-import 'dart:async';
+// Firebase plugins expose test doubles through their platform interfaces.
+// ignore_for_file: depend_on_referenced_packages
 
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:sunriza26/services/user_service.dart';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_auth_platform_interface/firebase_auth_platform_interface.dart'
+    as auth_platform;
+import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart'
+    as store;
+import 'package:firebase_core_platform_interface/test.dart';
+import 'package:plugin_platform_interface/plugin_platform_interface.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:sunriza26/screens/home_navigation_screen.dart';
+import 'package:sunriza26/screens/user_profile_public_screen.dart';
+import 'package:sunriza26/screens/user_profile_screen.dart';
+import 'package:sunriza26/services/auth_service.dart';
+import 'package:sunriza26/services/avatar_service.dart';
+import 'package:sunriza26/widgets/app_drawer.dart';
+import 'package:sunriza26/services/account_profile_documents.dart';
+import 'package:sunriza26/services/owner_start_session.dart';
+import 'package:sunriza26/theme/app_theme.dart';
 import 'package:sunriza26/services/language_service.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/widgets/first_avatar_intro.dart';
+import 'package:sunriza26/widgets/custom_text_field.dart';
 import 'package:sunriza26/widgets/password_gate.dart';
 
 class _SignedOutAuth extends Fake implements FirebaseAuth {
@@ -37,20 +61,300 @@ class _LoginMetadata extends Fake implements UserMetadata {
 }
 
 class _NewAdmin extends Fake implements User {
+  _NewAdmin(this.email, {this.emailVerified = true, this.uid = 'test-admin'});
   @override
-  String get uid => 'test-admin';
+  final bool emailVerified;
   @override
-  String get email => 'struppilog@gmail.com';
+  final String uid;
+  @override
+  final String email;
   @override
   UserMetadata get metadata => _LoginMetadata();
 }
 
 class _AdminAuth extends _SignedOutAuth {
+  _AdminAuth(this.currentUser);
   @override
-  final User currentUser = _NewAdmin();
+  User currentUser;
   @override
   FirebaseApp get app => _AdminApp();
 }
+
+// Firestore snapshot fixture for metadata and the stored language field.
+// ignore: subtype_of_sealed_class
+class _LanguageSnapshot extends Fake
+    implements DocumentSnapshot<Map<String, dynamic>>, SnapshotMetadata {
+  _LanguageSnapshot(
+    this.language, {
+    this.isFromCache = false,
+    this.hasPendingWrites = false,
+    this.fields = const {},
+  });
+  final String? language;
+  final Map<String, dynamic> fields;
+  @override
+  final bool isFromCache;
+  @override
+  final bool hasPendingWrites;
+  @override
+  SnapshotMetadata get metadata => this;
+  @override
+  Map<String, dynamic>? data() => language == null && fields.isEmpty
+      ? null
+      : {if (language != null) 'language': language, ...fields};
+}
+
+class _HomeUser extends Fake
+    with MockPlatformInterfaceMixin
+    implements auth_platform.UserPlatform {
+  @override
+  String get uid => 'new-profile-owner';
+  @override
+  String get email => 'new@example.test';
+  @override
+  String? get displayName => null;
+  @override
+  String? get photoURL => null;
+  @override
+  bool get isEmailVerified => true;
+  @override
+  auth_platform.UserMetadata get metadata => _LoginMetadata();
+}
+
+class _HomeAuth extends auth_platform.FirebaseAuthPlatform {
+  @override
+  final currentUser = _HomeUser();
+  @override
+  auth_platform.FirebaseAuthPlatform delegateFor({required FirebaseApp app}) =>
+      this;
+  @override
+  auth_platform.FirebaseAuthPlatform setInitialValues({
+    auth_platform.InternalUserDetails? currentUser,
+    String? languageCode,
+  }) => this;
+  @override
+  Stream<auth_platform.UserPlatform?> authStateChanges() =>
+      Stream.value(currentUser);
+}
+
+class _HomeData extends store.FirebaseFirestorePlatform {
+  bool cached = false, pending = false;
+  int profileWatches = 0;
+  int avatarQueries = 0;
+  final document = <String, dynamic>{
+    'isOnboarded': false,
+    'displayName': 'Ada',
+    'firstName': 'Ada',
+    'street': 'Alt',
+  };
+  final updates = StreamController<void>.broadcast();
+  final writes = <Map<String, dynamic>>[];
+  bool rejectWrite = false;
+  Completer<void>? writeAcknowledgement;
+  String? photoCommitError;
+  int photoCommits = 0;
+
+  @override
+  Future<T?> runTransaction<T>(
+    store.TransactionHandler<T> transactionHandler, {
+    Duration timeout = const Duration(seconds: 30),
+    int maxAttempts = 5,
+  }) async {
+    photoCommits++;
+    final transaction = _PhotoTransaction(this);
+    final result = await transactionHandler(transaction);
+    if (photoCommitError != null) {
+      throw FirebaseException(
+        plugin: 'cloud_firestore',
+        code: photoCommitError!,
+      );
+    }
+    document.addAll(transaction.patch);
+    return result;
+  }
+
+  @override
+  store.DocumentReferencePlatform doc(String path) => _HomeDocument(this, path);
+  @override
+  store.FirebaseFirestorePlatform delegateFor({
+    required FirebaseApp app,
+    required String databaseId,
+  }) => this;
+  @override
+  store.CollectionReferencePlatform collection(String path) {
+    return _HomeCollection(this, path);
+  }
+}
+
+class _HomeCollection extends store.CollectionReferencePlatform {
+  _HomeCollection(this.backend, String path) : super(backend, path);
+  final _HomeData backend;
+  @override
+  store.DocumentReferencePlatform doc([String? id]) {
+    expectSync(path, 'users');
+    return _HomeDocument(backend, '$path/$id');
+  }
+
+  @override
+  Map<String, dynamic> get parameters => {
+    'where': <List<dynamic>>[],
+    'orderBy': <List<dynamic>>[],
+  };
+  @override
+  store.QueryPlatform where(List<List<dynamic>> conditions) {
+    return this;
+  }
+
+  @override
+  store.QueryPlatform orderBy(Iterable<List<dynamic>> orders) => this;
+
+  @override
+  Stream<store.QuerySnapshotPlatform> snapshots({
+    bool includeMetadataChanges = false,
+    required store.ListenSource listenSource,
+  }) => Stream.value(_NoAvatars());
+
+  @override
+  store.QueryPlatform limit(int limit) {
+    return this;
+  }
+
+  @override
+  Future<store.QuerySnapshotPlatform> get([
+    store.GetOptions options = const store.GetOptions(),
+  ]) async {
+    expect(path, 'avatars');
+    backend.avatarQueries++;
+    return _NoAvatars();
+  }
+}
+
+class _NoAvatars extends Fake
+    with MockPlatformInterfaceMixin
+    implements store.QuerySnapshotPlatform {
+  @override
+  List<store.DocumentSnapshotPlatform> get docs => [];
+  @override
+  store.SnapshotMetadataPlatform get metadata =>
+      store.SnapshotMetadataPlatform(false, false);
+}
+
+class _HomeDocument extends store.DocumentReferencePlatform {
+  _HomeDocument(this.backend, String path) : super(backend, path);
+  final _HomeData backend;
+  @override
+  Stream<store.DocumentSnapshotPlatform> snapshots({
+    bool includeMetadataChanges = false,
+    required store.ListenSource listenSource,
+  }) {
+    if (!path.startsWith('users/')) return const Stream.empty();
+    backend.profileWatches++;
+    store.DocumentSnapshotPlatform current() => store.DocumentSnapshotPlatform(
+      backend,
+      path,
+      Map.of(backend.document),
+      store.InternalSnapshotMetadata(
+        hasPendingWrites: backend.pending,
+        isFromCache: backend.cached,
+      ),
+    );
+    return Stream.multi((sink) {
+      final listener = backend.updates.stream.listen(
+        (_) => sink.addSync(current()),
+      );
+      sink.onCancel = listener.cancel;
+      sink.addSync(current());
+    });
+  }
+
+  @override
+  Future<void> update(Map<store.FieldPath, dynamic> fields) async {
+    final data = fields.map(
+      (key, value) => MapEntry(key.components.single, value),
+    );
+    backend.writes.add(Map.of(data));
+    if (backend.rejectWrite) throw StateError('offline');
+    backend.document.addAll(data);
+    backend.updates.add(null);
+    await backend.writeAcknowledgement?.future;
+  }
+}
+
+class _PhotoTransaction extends store.TransactionPlatform {
+  _PhotoTransaction(this.backend);
+  final _HomeData backend;
+  final patch = <String, dynamic>{};
+
+  @override
+  Future<store.DocumentSnapshotPlatform> get(String path) async {
+    expect(path, 'users/new-profile-owner');
+    return store.DocumentSnapshotPlatform(
+      backend,
+      path,
+      Map.of(backend.document),
+      store.InternalSnapshotMetadata(
+        hasPendingWrites: false,
+        isFromCache: false,
+      ),
+    );
+  }
+
+  @override
+  store.TransactionPlatform update(
+    String path,
+    Map<store.FieldPath, dynamic> data,
+  ) {
+    expect(path, 'users/new-profile-owner');
+    patch.addAll(
+      data.map((key, value) => MapEntry(key.components.single, value)),
+    );
+    return this;
+  }
+}
+
+class _PhotoStorage extends Fake implements FirebaseStorage {
+  final uploads = <_PhotoRef>[];
+  @override
+  Reference ref([String? path]) {
+    final photo = _PhotoRef(path!);
+    uploads.add(photo);
+    return photo;
+  }
+}
+
+class _PhotoRef extends Fake implements Reference {
+  _PhotoRef(this.fullPath);
+  @override
+  final String fullPath;
+  int deletions = 0;
+  int puts = 0;
+  @override
+  Future<String> getDownloadURL() async => 'gs://example.local/$fullPath';
+  @override
+  UploadTask putData(Uint8List data, [SettableMetadata? metadata]) {
+    puts++;
+    return _CompletedUpload();
+  }
+
+  @override
+  Future<void> delete() async {
+    deletions++;
+  }
+}
+
+class _CompletedUpload extends Fake implements UploadTask {
+  @override
+  Future<R> then<R>(
+    FutureOr<R> Function(TaskSnapshot) onValue, {
+    Function? onError,
+  }) {
+    return Future<TaskSnapshot>.value(
+      _PhotoSnapshot(),
+    ).then(onValue, onError: onError);
+  }
+}
+
+class _PhotoSnapshot extends Fake implements TaskSnapshot {}
 
 class _SelectedLanguage extends ChangeNotifier implements LanguageService {
   @override
@@ -75,10 +379,571 @@ class _DelayedTranslations extends LocalizationService {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  late final homeBackend = _HomeData();
+  test('a stale or unconfirmed setup marker never opens the guide', () async {
+    setupFirebaseCoreMocks();
+    await Firebase.initializeApp();
+    auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+    store.FirebaseFirestorePlatform.instance = homeBackend;
+    homeBackend.document['activeAvatarGuideId'] = 'finished';
+    homeBackend.cached = true;
+    final seen = <String?>[];
+    final listener = AvatarService()
+        .watchActiveGuide('new-profile-owner')
+        .listen(seen.add);
+    Future<void> delivered() => Future<void>.delayed(Duration.zero);
+    await delivered();
+    expect(seen, isEmpty);
+    homeBackend.cached = false;
+    homeBackend.pending = true;
+    homeBackend.updates.add(null);
+    await delivered();
+    expect(seen, isEmpty);
+    homeBackend.pending = false;
+    homeBackend.document.remove('activeAvatarGuideId');
+    homeBackend.updates.add(null);
+    await delivered();
+    expect(seen, [null]);
+    homeBackend.document['activeAvatarGuideId'] = 'open';
+    homeBackend.updates.add(null);
+    await delivered();
+    expect(seen, [null, 'open']);
+    homeBackend.document.remove('activeAvatarGuideId');
+    homeBackend.updates.add(null);
+    await delivered();
+    expect(seen, [null, 'open', null]);
+    await listener.cancel();
+  });
+  test(
+    'owner editor waits for its account language and rejects an old login',
+    () async {
+      const project = 'demo-hauau';
+      SharedPreferences.setMockInitialValues({
+        'language_code': 'en',
+        'language_code.$project.saved': 'fr',
+        'language_code.$project.fresh': 'invalid',
+      });
+      final auth = _AdminAuth(_NewAdmin('test@example.test', uid: 'fresh'));
+      final profiles =
+          <String, StreamController<DocumentSnapshot<Map<String, dynamic>>>>{};
+      final languages = LanguageService(
+        initialLanguageCode: 'en',
+        supportedLanguageCodes: {'en', 'de', 'fr'},
+        auth: auth,
+        watchProfile: (uid) => profiles
+            .putIfAbsent(
+              uid,
+              StreamController<DocumentSnapshot<Map<String, dynamic>>>
+                  .broadcast,
+            )
+            .stream,
+      );
+      addTearDown(() async {
+        languages.dispose();
+        await auth.changes.close();
+        for (final controller in profiles.values) {
+          await controller.close();
+        }
+      });
+      Future<void> switchAccount(String uid) async {
+        auth.currentUser = _NewAdmin('test@example.test', uid: uid);
+        auth.changes.add(auth.currentUser);
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      await switchAccount('fresh');
+      String? chosen;
+      final waiting = languages
+          .languageForOwnerPage('fresh')
+          .then((v) => chosen = v);
+      profiles['fresh']!.add(_LanguageSnapshot(null, isFromCache: true));
+      profiles['fresh']!.add(_LanguageSnapshot('fr', hasPendingWrites: true));
+      await Future<void>.delayed(Duration.zero);
+      expect(chosen, isNull);
+      profiles['fresh']!.add(_LanguageSnapshot('de'));
+      await Future<void>.delayed(Duration.zero);
+      expect(await waiting, 'de');
+      await switchAccount('other');
+      final stale = languages.languageForOwnerPage('other');
+      await switchAccount('saved');
+      expect(await stale, isNull);
+      expect(await languages.languageForOwnerPage('saved'), 'fr');
+      await switchAccount('offline');
+      final offline = languages.languageForOwnerPage('offline');
+      profiles['offline']!.addError(StateError('offline'));
+      await Future<void>.delayed(Duration.zero);
+      expect(await offline, 'en');
+    },
+  );
+
+  test(
+    'account profile shares its reader, invalidates on failure and drops former sessions',
+    () async {
+      OwnerLogin? owner = (project: 'test', uid: 'one', login: 1);
+      final accounts = StreamController<OwnerLogin?>.broadcast();
+      final changes =
+          StreamController<DocumentSnapshot<Map<String, dynamic>>>.broadcast();
+      int reads = 0;
+      final docs = AccountProfileDocuments.bound(
+        current: () => owner,
+        accounts: accounts.stream,
+        documents: (_) {
+          reads++;
+          return changes.stream;
+        },
+      );
+      final errors = <Object>[];
+      final first = docs
+          .watch('one')
+          .listen((_) {}, onError: (Object error) => errors.add(error));
+      final cached = _LanguageSnapshot('de', isFromCache: true);
+      final original = _LanguageSnapshot('de');
+      changes.add(cached);
+      await Future<void>.delayed(Duration.zero);
+      expect(docs.confirmed('one'), isNull);
+      changes.add(original);
+      await Future<void>.delayed(Duration.zero);
+      expect(docs.confirmed('one'), same(original));
+      expect(await docs.watch('one').first, same(original));
+      expect(reads, 1);
+      changes.addError(StateError('permission-denied'));
+      await Future<void>.delayed(Duration.zero);
+      expect(errors, hasLength(1));
+      expect(docs.confirmed('one'), isNull);
+      final retry = docs.watch('one').first;
+      final updated = _LanguageSnapshot('fr');
+      changes.add(updated);
+      expect(await retry, same(updated));
+      expect(reads, 2);
+      final oldWatch = docs.watch('one');
+      owner = (project: 'test', uid: 'one', login: 2);
+      accounts.add(owner);
+      await Future<void>.delayed(Duration.zero);
+      expect(docs.confirmed('one'), isNull);
+      expect(await oldWatch.isEmpty, isTrue);
+      owner = (project: 'test', uid: 'two', login: 3);
+      accounts.add(owner);
+      final next = docs.watch('two').first;
+      final other = _LanguageSnapshot('en');
+      changes.add(other);
+      expect(await next, same(other));
+      expect(docs.confirmed('one'), isNull);
+      expect(docs.confirmed('two'), same(other));
+      await first.cancel();
+      docs.dispose();
+      await changes.close();
+      await accounts.close();
+    },
+  );
+
+  testWidgets(
+    'direct profile shows its sections on the first frame and fills the open section on confirmation',
+    (tester) async {
+      final auth = _AdminAuth(_NewAdmin('test@example.test'));
+      final updates = StreamController<AccountProfileDocument>.broadcast();
+      var reads = 0;
+      final docs = AccountProfileDocuments.bound(
+        current: () => ownerLoginFor(auth.currentUser, auth),
+        accounts: const Stream.empty(),
+        documents: (_) {
+          reads++;
+          return updates.stream;
+        },
+      );
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+            home: UserProfileScreen(auth: auth, documents: docs),
+          ),
+        ),
+      );
+      expect(find.byType(ExpansionTile), findsNWidgets(4));
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      final portrait = find
+          .ancestor(
+            of: find.byIcon(Icons.add_photo_alternate),
+            matching: find.byType(GestureDetector),
+          )
+          .first;
+      expect(tester.widget<GestureDetector>(portrait).onTap, isNull);
+      final personal = find.text('profile.personalData');
+      final headerBounds = tester.getRect(personal);
+      await tester.tap(personal);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      updates.add(
+        _LanguageSnapshot(
+          'de',
+          isFromCache: true,
+          fields: {'displayName': 'Old cache'},
+        ),
+      );
+      await tester.pump();
+      updates.add(
+        _LanguageSnapshot(
+          'de',
+          hasPendingWrites: true,
+          fields: {'displayName': 'Unconfirmed'},
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(EditableText), findsNothing);
+      expect(find.byIcon(Icons.save_outlined), findsNothing);
+      updates.add(_LanguageSnapshot('de', fields: {'displayName': 'Ada'}));
+      await tester.pump();
+      await tester.pump();
+      expect(
+        tester
+            .widgetList<EditableText>(find.byType(EditableText))
+            .first
+            .controller
+            .text,
+        'Ada',
+      );
+      expect(tester.getRect(personal), headerBounds);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(tester.widget<GestureDetector>(portrait).onTap, isNotNull);
+      expect(reads, 1);
+      await tester.pumpWidget(const SizedBox());
+      docs.dispose();
+      await updates.close();
+      await auth.changes.close();
+    },
+  );
+
+  testWidgets(
+    'profile reopens with confirmed data on its first frame; navigation and live changes preserve edits',
+    (tester) async {
+      final auth = _AdminAuth(_NewAdmin('test@example.test'));
+      final changes =
+          StreamController<DocumentSnapshot<Map<String, dynamic>>>.broadcast();
+      var reads = 0;
+      final docs = AccountProfileDocuments.bound(
+        current: () => ownerLoginFor(auth.currentUser, auth),
+        accounts: const Stream.empty(),
+        documents: (_) {
+          reads++;
+          return changes.stream;
+        },
+      );
+      final languageReader = docs
+          .watch(auth.currentUser.uid)
+          .listen((_) {}, onError: (Object _) {});
+      changes.add(_LanguageSnapshot('de', fields: {'displayName': 'Ada'}));
+      await tester.pump();
+      final show = ValueNotifier(true);
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+            home: ValueListenableBuilder<bool>(
+              valueListenable: show,
+              builder: (_, visible, _) => IndexedStack(
+                index: visible ? 0 : 1,
+                children: [
+                  UserProfileScreen(auth: auth, documents: docs),
+                  const Text('anderer Bereich'),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.text('profile.personalData'), findsOneWidget);
+      final photoButton = find
+          .ancestor(
+            of: find.byIcon(Icons.add_photo_alternate),
+            matching: find.byType(GestureDetector),
+          )
+          .first;
+      final openPhoto = tester.widget<GestureDetector>(photoButton).onTap!;
+      openPhoto();
+      openPhoto();
+      await tester.pumpAndSettle();
+      expect(find.text('Aus Galerie wählen'), findsOneWidget);
+      Navigator.of(tester.element(find.text('Aus Galerie wählen'))).pop();
+      await tester.pumpAndSettle();
+      expect(find.text('Aus Galerie wählen'), findsNothing);
+      expect(tester.widget<GestureDetector>(photoButton).onTap, isNotNull);
+
+      await tester.tap(find.text('profile.personalData'));
+      await tester.pumpAndSettle();
+      final field = find.byType(EditableText).first;
+      expect(tester.widget<EditableText>(field).controller.text, 'Ada');
+      await tester.enterText(field, 'Noch nicht gespeichert');
+      final profileState = tester.state(find.byType(UserProfileScreen));
+      show.value = false;
+      await tester.pump();
+      changes.add(
+        _LanguageSnapshot('de', fields: {'displayName': 'Ada', 'credits': 3}),
+      );
+      await tester.pump();
+      show.value = true;
+      await tester.pump();
+      expect(tester.state(find.byType(UserProfileScreen)), same(profileState));
+      expect(
+        tester.widget<EditableText>(field).controller.text,
+        'Noch nicht gespeichert',
+      );
+      expect(find.byIcon(Icons.save_outlined), findsOneWidget);
+      expect(reads, 1);
+      Future<void> retryAfter(String code) async {
+        changes.addError(
+          FirebaseException(plugin: 'cloud_firestore', code: code),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(EditableText), findsNothing);
+        if (code == 'unavailable') {
+          final previous = reads;
+          await tester.pump(const Duration(seconds: 1));
+          expect(reads, previous + 1);
+        } else {
+          await tester.tap(find.byIcon(Icons.refresh));
+          await tester.pump();
+        }
+        changes.add(
+          _LanguageSnapshot('de', fields: {'displayName': 'Aktuell'}),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('profile.personalData'));
+        await tester.pumpAndSettle();
+      }
+
+      await retryAfter('unavailable');
+      expect(
+        tester.widget<EditableText>(field).controller.text,
+        'Noch nicht gespeichert',
+      );
+      expect(find.byIcon(Icons.save_outlined), findsOneWidget);
+      await retryAfter('permission-denied');
+      expect(tester.widget<EditableText>(field).controller.text, 'Aktuell');
+      expect(find.byIcon(Icons.save_outlined), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+            home: UserProfileScreen(auth: auth, documents: docs),
+          ),
+        ),
+      );
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.text('profile.personalData'), findsOneWidget);
+      expect(reads, 3);
+      await tester.pumpWidget(const SizedBox());
+      unawaited(languageReader.cancel());
+      docs.dispose();
+      show.dispose();
+      unawaited(changes.close());
+      unawaited(auth.changes.close());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'unfinished onboarding keeps the actual Home profile and draft on the round trip through Startseite',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      final backend = homeBackend;
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      store.FirebaseFirestorePlatform.instance = backend;
+      SharedPreferences.setMockInitialValues({});
+      final strings = _DelayedTranslations()..complete();
+      final home = GlobalKey<HomeNavigationScreenState>();
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<AuthService>(create: (_) => AuthService()),
+            ChangeNotifierProvider<LocalizationService>.value(value: strings),
+            ChangeNotifierProvider<LanguageService>(
+              create: (_) => _SelectedLanguage(),
+            ),
+          ],
+          child: MaterialApp(
+            theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+            home: HomeNavigationScreen.profile(
+              key: home,
+              checkAdminRole: () async => false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final profile = tester.state(find.byType(UserProfileScreen));
+      await tester.tap(find.text('profile.personalData'));
+      await tester.pumpAndSettle();
+      Finder input(String label) => find.descendant(
+        of: find.byWidgetPredicate(
+          (w) => w is CustomTextField && w.label == label,
+        ),
+        matching: find.byType(EditableText),
+      );
+      final field = input('avatars.details.firstNameLabel');
+      await tester.enterText(field, 'Offener Entwurf');
+      unawaited(
+        Navigator.of(home.currentContext!).push<void>(
+          MaterialPageRoute(
+            settings: const RouteSettings(name: '/profile'),
+            builder: (_) => const UserProfilePublicScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.menu));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AppDrawer),
+          matching: find.text('profile'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byType(UserProfilePublicScreen, skipOffstage: false),
+        findsNothing,
+      );
+      expect(tester.state(find.byType(UserProfileScreen)), same(profile));
+      expect(
+        tester.widget<EditableText>(field).controller.text,
+        'Offener Entwurf',
+      );
+      // Make the current server state available to both subscribers before leaving the profile.
+      backend.updates.add(null);
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.text('navigation.home'));
+      await tester.pumpAndSettle();
+      expect(backend.avatarQueries, 1);
+      expect(find.byType(FirstAvatarIntro), findsOneWidget);
+      expect(find.byType(UserProfileScreen), findsNothing);
+      expect(
+        tester.state(find.byType(UserProfileScreen, skipOffstage: false)),
+        same(profile),
+      );
+      home.currentState!.openProfile();
+      await tester.pumpAndSettle();
+      expect(tester.state(find.byType(UserProfileScreen)), same(profile));
+      expect(
+        tester.widget<EditableText>(field).controller.text,
+        'Offener Entwurf',
+      );
+      expect(find.byIcon(Icons.save_outlined), findsOneWidget);
+      backend.document['street'] = 'Externe Straße';
+      backend.updates.add(null);
+      await tester.pump();
+      await tester.ensureVisible(find.text('profile.address'));
+      await tester.tap(find.text('profile.address'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<EditableText>(input('profile.streetAndNumber'))
+            .controller
+            .text,
+        'Externe Straße',
+      );
+      backend.rejectWrite = true;
+      await tester.tap(find.byIcon(Icons.save_outlined));
+      await tester.pumpAndSettle();
+      expect(
+        backend.writes,
+        hasLength(1),
+        reason: tester
+            .widgetList<Text>(find.byType(Text))
+            .map((v) => v.data)
+            .join(' | '),
+      );
+      expect(
+        backend.writes.single.keys,
+        unorderedEquals(['firstName', 'updatedAt']),
+      );
+      expect(backend.document['firstName'], 'Ada');
+      expect(
+        tester.widget<EditableText>(field).controller.text,
+        'Offener Entwurf',
+      );
+      expect(find.byIcon(Icons.save_outlined), findsOneWidget);
+      backend.rejectWrite = false;
+      await tester.tap(find.byIcon(Icons.save_outlined));
+      await tester.pumpAndSettle();
+      expect(backend.writes, hasLength(2));
+      expect(
+        backend.writes.last.keys,
+        unorderedEquals(['firstName', 'updatedAt']),
+      );
+      expect(backend.document['firstName'], 'Offener Entwurf');
+      expect(backend.document['street'], 'Externe Straße');
+      expect(find.byIcon(Icons.save_outlined), findsNothing);
+      backend.writeAcknowledgement = Completer<void>();
+      await tester.enterText(field, 'Zweiter Name');
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.save_outlined));
+      await tester.pump();
+      backend.document['firstName'] = 'Offener Entwurf';
+      backend.updates.add(null);
+      await tester.pump();
+      backend.writeAcknowledgement!.complete();
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<EditableText>(field).controller.text,
+        'Offener Entwurf',
+      );
+      expect(backend.profileWatches, 1);
+      await tester.pumpWidget(const SizedBox());
+      strings.dispose();
+    },
+  );
+
+  test(
+    'only a definitively unattached new profile photo is discarded',
+    () async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      final backend = homeBackend;
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      store.FirebaseFirestorePlatform.instance = backend;
+      final storage = _PhotoStorage();
+      final service = UserService(storage: storage);
+      Future<void> save(bool Function() current) =>
+          service.saveCroppedProfilePhoto(
+            bytes: Uint8List.fromList([1, 2, 3]),
+            isCurrent: current,
+          );
+      backend.photoCommitError = 'permission-denied';
+      await expectLater(save(() => true), throwsA(isA<FirebaseException>()));
+      expect(storage.uploads.single.puts, 1);
+      expect(
+        storage.uploads.single.fullPath,
+        startsWith('users/new-profile-owner/images/profileImage/'),
+      );
+      expect(storage.uploads.single.deletions, 1);
+      backend.photoCommitError = 'unavailable';
+      await expectLater(save(() => true), throwsA(isA<FirebaseException>()));
+      expect(storage.uploads.last.deletions, 0);
+      final beforeCancel = backend.photoCommits;
+      var checks = 0;
+      await save(() => checks++ == 0);
+      expect(backend.photoCommits, beforeCancel);
+      expect(storage.uploads.last.deletions, 1);
+      backend.photoCommitError = null;
+      await save(() => true);
+      expect(storage.uploads.last.deletions, 0);
+      expect(backend.photoCommits, beforeCancel + 1);
+    },
+  );
+
   testWidgets('new main admin goes to the backend before avatar onboarding', (
     tester,
   ) async {
-    final auth = _AdminAuth();
+    final auth = _AdminAuth(
+      _NewAdmin('struppilog@gmail.com', emailVerified: false),
+    );
     addTearDown(auth.changes.close);
     await tester.pumpWidget(
       ChangeNotifierProvider<LocalizationService>(
@@ -88,6 +953,39 @@ void main() {
     );
     auth.changes.add(auth.currentUser);
     await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
+    expect(find.byType(FirstAvatarIntro), findsNothing);
+  });
+  testWidgets('appointed admin waits for the server role and can retry', (
+    tester,
+  ) async {
+    final auth = _AdminAuth(_NewAdmin('appointed@example.test'));
+    addTearDown(auth.changes.close);
+    final result = Completer<bool>();
+    var calls = 0;
+    await tester.pumpWidget(
+      ChangeNotifierProvider<LocalizationService>(
+        create: (_) => LocalizationService(),
+        child: MaterialApp(
+          home: HomeNavigationScreen(
+            auth: auth,
+            checkAdminRole: () {
+              calls++;
+              return calls == 1 ? result.future : Future.value(true);
+            },
+          ),
+        ),
+      ),
+    );
+    auth.changes.add(auth.currentUser);
+    await tester.pump();
+    expect(calls, 1);
+    expect(find.byIcon(Icons.admin_panel_settings), findsNothing);
+    result.completeError(StateError('offline'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.refresh));
+    await tester.pumpAndSettle();
+    expect(calls, 2);
     expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
     expect(find.byType(FirstAvatarIntro), findsNothing);
   });
@@ -124,7 +1022,15 @@ void main() {
     expect(handoff, isTrue);
   });
 
-  for (final entry in ['/avatar-list', '/home']) {
+  for (final entry in [
+    '/avatar-list',
+    '/home',
+    '/favorites',
+    '/moments',
+    '/my-profile',
+    '/creator-landing.html',
+    '/promotion.html',
+  ]) {
     testWidgets('signed-out direct entry $entry returns to the root gate', (
       tester,
     ) async {
@@ -137,6 +1043,15 @@ void main() {
             '/': (_) =>
                 const PasswordGate(child: Scaffold(body: Text('Test login'))),
             '/home': (_) => HomeNavigationScreen(auth: auth),
+            '/favorites': (_) =>
+                HomeNavigationScreen(initialIndex: 2, auth: auth),
+            '/moments': (_) => HomeNavigationScreen.moments(auth: auth),
+            '/my-profile': (_) => HomeNavigationScreen.profile(auth: auth),
+            for (final tool in ['/creator-landing.html', '/promotion.html'])
+              tool: (_) => HomeNavigationScreen(
+                initialOwnerPage: Uri.parse(tool),
+                auth: auth,
+              ),
             '/avatar-list': (_) =>
                 HomeNavigationScreen(initialIndex: 1, auth: auth),
           },

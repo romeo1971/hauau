@@ -11,6 +11,8 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
+
+from backend.app.avatar_publication import can_read_avatar
 import uuid
 
 
@@ -78,7 +80,7 @@ class MemoryOperationsTest(unittest.TestCase):
         scope = handlers({"_maybe_generate_yesterday_summary", "_yyyymmdd", "_utc_midnight"}, {
             "db":db, "firestore":firestore, "FIREBASE_AVAILABLE":True, "datetime":datetime, "timezone":timezone,
             "timedelta":timedelta, "time":time, "uuid":uuid, "logger":logging.getLogger(__name__),
-            "_build_day_summary_with_llm":build, "_create_embeddings_with_timeout":lambda *a, **kw: ([[1.0]], 1),
+            "can_read_avatar":can_read_avatar, "_build_day_summary_with_llm":build, "_create_embeddings_with_timeout":lambda *a, **kw: ([[1.0]], 1),
             "EMBEDDING_MODEL":"fixture", "PINECONE_CLOUD":"fixture", "PINECONE_REGION":"fixture", "pc":None,
             "_pinecone_index_for":lambda *args: "fixture", "ensure_index_exists":lambda **kw:None, "upsert_vector":upsert})
         run = scope["_maybe_generate_yesterday_summary"]

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../models/avatar_data.dart';
 import '../web/web_helpers.dart' as web_helpers;
@@ -454,28 +455,139 @@ class PublicAvatarService {
   static Stream<Map<String, dynamic>?> watchReadable(
     String id, {
     bool playback = false,
-  }) async* {
-    final private = await _owned(id);
-    if (private != null) {
-      final uid = private['userId'];
+  }) {
+    final auth = FirebaseAuth.instance;
+    return forViewer(
+      auth.authStateChanges().map((user) => user?.uid),
+      () => auth.currentUser?.uid,
+      (uid) => _watchForAccount(id, uid, playback),
+    );
+  }
+
+  @visibleForTesting
+  static Stream<Map<String, dynamic>?> forViewer(
+    Stream<String?> accountChanges,
+    String? Function() currentUid,
+    Stream<Map<String, dynamic>?> Function(String?) openProfile,
+  ) => Stream.multi((sink) {
+    StreamSubscription<Map<String, dynamic>?>? profile;
+    var generation = 0;
+    final accounts = accountChanges.listen(
+      (uid) {
+        if (uid != currentUid()) return;
+        final version = ++generation;
+        profile?.cancel();
+        if (version > 1) sink.addSync(null);
+        bool current() => version == generation && currentUid() == uid;
+        profile = openProfile(uid).listen(
+          (row) {
+            if (current()) sink.addSync(row);
+          },
+          onError: (Object error, StackTrace stack) {
+            if (current()) sink.addErrorSync(error, stack);
+          },
+        );
+      },
+      onError: (Object error, StackTrace stack) {
+        ++generation;
+        unawaited(profile?.cancel());
+        sink.addErrorSync(error, stack);
+      },
+    );
+    sink.onCancel = () async {
+      ++generation;
+      await accounts.cancel();
+      await profile?.cancel();
+    };
+  });
+
+  static Stream<Map<String, dynamic>?> _watchForAccount(
+    String id,
+    String? uid,
+    bool playback,
+  ) async* {
+    if (uid != null) {
+      var showedOwner = false;
       final ref = FirebaseFirestore.instance.collection('avatars').doc(id);
       try {
         await for (final doc in ref.snapshots(includeMetadataChanges: true)) {
-          if (FirebaseAuth.instance.currentUser?.uid != uid) break;
-          if (!doc.metadata.isFromCache) {
-            yield doc.exists ? {...doc.data()!, 'id': doc.id} : null;
+          if (FirebaseAuth.instance.currentUser?.uid != uid) return;
+          if (doc.metadata.isFromCache || doc.metadata.hasPendingWrites) {
+            continue;
           }
+          final data = doc.data();
+          if (data == null || data['userId'] != uid) break;
+          showedOwner = true;
+          yield {...data, 'id': doc.id};
         }
       } on FirebaseException catch (error) {
         if (error.code != 'permission-denied') rethrow;
       }
-      yield null;
+      if (showedOwner) yield null;
     }
-    yield* _revisions().asyncMap(
-      (_) async => (await _readPage(
+    yield* watchPublicProfile(
+      _revisions(),
+      () async => (await _readPage(
         id: id,
-        playback: playback && FirebaseAuth.instance.currentUser != null,
+        playback: playback && uid != null,
       )).items.firstOrNull,
     );
   }
+
+  @visibleForTesting
+  static Stream<Map<String, dynamic>?> watchPublicProfile(
+    Stream<bool> revisions,
+    Future<Map<String, dynamic>?> Function() read,
+  ) => Stream.multi((sink) {
+    var version = 0;
+    var reading = false;
+    var needsRead = false;
+    var visible = false;
+    var ended = false;
+    Future<void> refresh() async {
+      if (reading) return;
+      reading = true;
+      while (needsRead) {
+        needsRead = false;
+        final requested = version;
+        try {
+          final row = await read();
+          if (requested != version) continue;
+          visible = row != null;
+          sink.addSync(row);
+        } catch (error, stack) {
+          if (requested == version) sink.addErrorSync(error, stack);
+        }
+      }
+      reading = false;
+      if (ended) sink.closeSync();
+    }
+
+    final subscription = revisions.listen(
+      (_) {
+        ++version;
+        needsRead = true;
+        if (visible) {
+          visible = false;
+          sink.addSync(null);
+        }
+        unawaited(refresh());
+      },
+      onError: (Object error, StackTrace stack) {
+        ++version;
+        needsRead = false;
+        visible = false;
+        sink.addErrorSync(error, stack);
+      },
+      onDone: () {
+        ended = true;
+        if (!reading) sink.closeSync();
+      },
+    );
+    sink.onCancel = () {
+      ++version;
+      needsRead = false;
+      return subscription.cancel();
+    };
+  });
 }

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../models/avatar_data.dart';
+import '../services/account_profile_documents.dart';
 import '../services/public_avatar_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_drawer.dart';
@@ -12,7 +13,8 @@ import 'home_navigation_screen.dart';
 
 /// Favoriten Screen - Gespeicherte Lieblings-Avatare
 class FavoritesScreen extends StatefulWidget {
-  const FavoritesScreen({super.key});
+  const FavoritesScreen({super.key, this.onHeaderReady});
+  final ValueChanged<VoidCallback>? onHeaderReady;
 
   @override
   State<FavoritesScreen> createState() => _FavoritesScreenState();
@@ -39,10 +41,13 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
       _owner = user?.uid;
       _userChanges = user == null
           ? null
-          : FirebaseFirestore.instance
-                .collection('users')
-                .doc(user.uid)
-                .snapshots();
+          : AccountProfileDocuments.instance
+                .watch(user.uid)
+                .where(
+                  (doc) =>
+                      !doc.metadata.isFromCache &&
+                      !doc.metadata.hasPendingWrites,
+                );
       _visibleIds = [];
       _profiles = null;
     });
@@ -80,16 +85,21 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
         backgroundColor: Colors.black,
         elevation: 0,
         leading: Builder(
-          builder: (context) => IconButton(
-            icon: const Icon(Icons.menu, color: Colors.white),
-            onPressed: () => Scaffold.of(context).openDrawer(),
-          ),
+          builder: (context) {
+            final openMenu = Scaffold.of(context).openDrawer;
+            widget.onHeaderReady?.call(openMenu);
+            return IconButton(
+              icon: const Icon(Icons.menu, color: Colors.white),
+              onPressed: openMenu,
+            );
+          },
         ),
         title: const Text('Favoriten'),
       ),
       body: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
         key: ValueKey(userId),
         stream: _userChanges,
+        initialData: AccountProfileDocuments.instance.confirmed(userId),
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             return Center(
@@ -113,7 +123,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             );
           }
 
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
 

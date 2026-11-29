@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
 import '../services/avatar_service.dart';
 import '../screens/avatar_review_facts_screen.dart';
+import 'account_session_view.dart';
 
 /// Globale Navigation für alle Avatar-Bereiche
 /// Design wie "Meine Avatare": IconButtons mit weißen Icons in schwarzem Container
@@ -39,8 +40,9 @@ class AvatarNavBar extends StatelessWidget {
                 await Navigator.pushReplacement(
                   context,
                   MaterialPageRoute(
-                    builder: (_) => AvatarReviewFactsScreen(
-                      avatarId: avatarId,
+                    builder: (_) => AccountSessionView(
+                      ownerAvatarId: avatarId,
+                      child: AvatarReviewFactsScreen(avatarId: avatarId),
                     ), // KEIN fromScreen → Ersetzt aktuellen Screen, Zurück geht zu Details
                   ),
                 );

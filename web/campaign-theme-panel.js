@@ -5,7 +5,7 @@ import {topicTags,topicWords,validTopics,generateThemes,themePreset} from './cam
 
 export function themePanel({label,preview,use,save,pool,changed}){
   const input=el('topicInput'),results=el('topicResults'),tags=el('topicTags'),saved=el('themePool');
-  const drawer=el('styleTemplates');
+  const ideas=el('backgroundIdeas'),library=el('styleTemplates');
   let batch=[],drawnBatch,drawnPool;
   const pending=new Set();
   function syncTags(){
@@ -40,14 +40,14 @@ export function themePanel({label,preview,use,save,pool,changed}){
   }
   function draw(){
     const templates=pool();
-    if((drawer&&!drawer.open)||(drawnBatch===batch&&drawnPool===templates))return;
+    if(!ideas.open&&!library.open||drawnBatch===batch&&drawnPool===templates)return;
     drawnBatch=batch;drawnPool=templates;
     syncTags();results.replaceChildren(...batch.map(p=>card(p,false)));
     const entries=templates.map(t=>({t,p:themePreset(t.page?.preset||t.id)})).filter(x=>x.p);
     saved.replaceChildren(...entries.map(({t,p})=>card({...p,poolId:t.id,page:{...p.page,...t.page,preset:p.id}},true)));
     el('themePoolGroup').hidden=!entries.length;
   }
-  drawer?.addEventListener('toggle',()=>{if(drawer.open)draw();});
+  for(const section of [ideas,library])section.addEventListener('toggle',()=>{if(section.open)draw();});
   el('generateThemes').onclick=()=>{
     const words=topicWords(input.value);
     if(!validTopics(words)){input.setCustomValidity(label('topicLimit'));input.reportValidity();input.setCustomValidity('');return;}

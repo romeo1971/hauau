@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../models/avatar_data.dart';
 import 'firebase_storage_service.dart';
 import 'owner_start_session.dart';
+import 'account_profile_documents.dart';
 import 'avatar_guide_draft.dart';
 import '../web/web_helpers.dart' as web;
 
@@ -26,27 +27,22 @@ class AvatarService {
       .where('userId', isEqualTo: uid)
       .orderBy('createdAt', descending: true);
 
-  Stream<String?> watchActiveGuide(String uid) async* {
+  Stream<String?> watchActiveGuide(String uid) {
     final owner = currentOwnerLogin();
-    if (owner == null || owner.uid != uid) return;
+    if (owner == null || owner.uid != uid) return const Stream.empty();
     final session = OwnerStartSession.forOwner(uid);
-    final restored = session?.profile;
-    if (restored != null) yield restored.activeGuideId;
-    try {
-      await for (final doc
-          in _fs
-              .collection('users')
-              .doc(uid)
-              .snapshots(includeMetadataChanges: true)) {
-        if (currentOwnerLogin() != owner) return;
-        if (doc.metadata.isFromCache && (kIsWeb || restored != null)) continue;
-        if (doc.metadata.hasPendingWrites) continue;
-        yield doc.data()?[_guideField] as String?;
-      }
-    } catch (_) {
-      if (session?.isCurrent == true) session!.clear();
-      rethrow;
-    }
+    return AccountProfileDocuments.instance
+        .watch(uid)
+        .takeWhile((_) => currentOwnerLogin() == owner)
+        .where(
+          (doc) => !doc.metadata.isFromCache && !doc.metadata.hasPendingWrites,
+        )
+        .map((doc) => doc.data()?[_guideField] as String?)
+        .distinct()
+        .handleError((Object error, StackTrace stack) {
+          if (session?.isCurrent == true) session!.clear();
+          Error.throwWithStackTrace(error, stack);
+        });
   }
 
   static AvatarData? openGuide(
@@ -81,11 +77,12 @@ class AvatarService {
       final data = (await tx.get(_avatarsCollection.doc(id))).data();
       if (data == null || data['userId'] != uid) return null;
       final avatar = AvatarData.fromMap({...data, 'id': id});
-      if (active == id)
+      if (active == id) {
         return (
           avatar: avatar,
           checkpoint: user?[AvatarGuideDraft.checkpointField],
         );
+      }
       if (!avatar.needsMediaSetup) return null;
       if (active != null) {
         // An interrupted deletion may leave the old pointer on the profile.
@@ -300,8 +297,8 @@ class AvatarService {
     if (previous != null) yield previous;
     try {
       bool? previousFlag;
-      await for (final snapshot in profile.snapshots(
-        includeMetadataChanges: true,
+      await for (final snapshot in AccountProfileDocuments.instance.watch(
+        uid,
       )) {
         if (currentOwnerLogin() != owner) return;
         if (snapshot.metadata.hasPendingWrites) continue;
@@ -446,7 +443,7 @@ class AvatarService {
     final ref = _avatarsCollection.doc(avatarId);
     if (_auth.currentUser?.uid != ownerUid) throw StateError('Avatar');
     final selection = <String, dynamic>{
-      if (useOwnVoice != null) 'useOwnVoice': useOwnVoice,
+      'useOwnVoice': ?useOwnVoice,
       if (voiceId != null && voiceId.isNotEmpty) 'elevenVoiceId': voiceId,
     };
     Map<String, dynamic> fields(Map<String, dynamic> voice) => {
@@ -652,26 +649,41 @@ class AvatarService {
     if (user == null) return Stream.value([]);
     final session = OwnerStartSession.forOwner(user.uid);
     final owner = ownerLoginFor(user);
+    Stream<List<Map<String, dynamic>>?> documents() async* {
+      if (kIsWeb && owner != null && owner.login != null) {
+        final shared = web.subscribeAvatarRows(
+          owner.project,
+          owner.uid,
+          owner.login!,
+        );
+        if (shared != null) {
+          yield* shared;
+          if (currentOwnerLogin() != owner) return;
+        }
+      }
+      await for (final snapshot in _ownedAvatars(
+        user.uid,
+      ).snapshots(includeMetadataChanges: true)) {
+        if (kIsWeb && snapshot.metadata.isFromCache) {
+          yield null;
+        } else if (!kIsWeb || !snapshot.metadata.hasPendingWrites) {
+          yield [
+            for (final doc in snapshot.docs) {...doc.data(), 'id': doc.id},
+          ];
+        }
+      }
+    }
+
     Stream<List<AvatarData>?> read() async* {
       try {
-        await for (final snapshot in _ownedAvatars(
-          user.uid,
-        ).snapshots(includeMetadataChanges: true)) {
+        await for (final rows in documents()) {
           if (currentOwnerLogin() != owner) return;
-          final confirmed =
-              !snapshot.metadata.isFromCache &&
-              !snapshot.metadata.hasPendingWrites;
-          if (kIsWeb && snapshot.metadata.isFromCache) {
+          if (rows == null) {
             yield null;
             continue;
           }
-          if (kIsWeb && !confirmed) continue;
-          final avatars = snapshot.docs
-              .map((doc) => AvatarData.fromMap({...doc.data(), 'id': doc.id}))
-              .toList();
-          if (confirmed) {
-            session?.saveList(avatars);
-          }
+          final avatars = rows.map(AvatarData.fromMap).toList();
+          session?.saveList(avatars);
           yield avatars;
         }
       } catch (_) {

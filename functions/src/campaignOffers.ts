@@ -7,7 +7,7 @@ import {clean} from './campaignCatalog';
 import {prices,discountCents} from './campaignPrices';
 import {mediaKey,MediaOffer,campaignPrice,readMediaOffer,validMediaId} from './mediaPricing';
 import {openApplications,inviteApplicants,requestItem} from './campaignApplications';
-import {sourceVersion,capacity,candidatesOf,initialSeat,invitationMedia,ownerQuote,validatePositions,isRound,poolCollection,randomPreset,reservationDay,seatsOf,updatePoolChoice,writeSeats} from './campaignSeats';
+import {sourceVersion,capacity,candidatesOf,initialSeat,invitationMedia,mySeat,ownerQuote,validatePositions,isRound,poolCollection,randomPreset,reservationDay,seatsOf,updatePoolChoice,writeSeats} from './campaignSeats';
 import {getAutomaticRevision} from './adConnections';
 
 export const campaigns=()=>admin.firestore().collection('ownerCampaigns');
@@ -35,7 +35,16 @@ function landingLook(input:any) {
   }
   const colors=input.colors;
   if(colors!==undefined&&(!Array.isArray(colors)||colors.length!==6||colors.some(c=>typeof c!=='string'||!/^#[a-f0-9]{6}$/i.test(c))))throw invalid();
+  const textColors:Record<string,string>={};
+  if(input.textColors!==undefined){
+    if(!input.textColors||typeof input.textColors!=='object'||Array.isArray(input.textColors))throw invalid();
+    for(const [key,value] of Object.entries(input.textColors)){
+      if(!['lead','accent','subline'].includes(key)||typeof value!=='string'||!/^#[a-f0-9]{6}$/i.test(value))throw invalid();
+      textColors[key]=value.toLowerCase();
+    }
+  }
   return {master:'showcase-v1',scene,...(colors&&{colors}),...(input.lead!==undefined&&{lead:headline(input.lead)}),
+    ...(Object.keys(textColors).length&&{textColors}),
     ...(input.accentText!==undefined&&{accentText:headline(input.accentText)}),...(input.artist&&{artist:raster(input.artist)}),
     ...(input.background&&{background:raster(input.background)})};
 }
@@ -129,7 +138,8 @@ export async function createOffer(uid:string,data:any,creativeVersions?:{meta:st
       tx.create(db.collection('campaignProviderBindings').doc(provider+'_'+id),{campaignId:ref.id});
     }
     for (const owner of owners) {
-      tx.create(db.collection('users').doc(owner).collection('campaignInvitations').doc(ref.id), {
+      // A prior withdrawal may have left a content-free inbox signal here.
+      tx.set(db.collection('users').doc(owner).collection('campaignInvitations').doc(ref.id), {
         title: positioned?page.title:round?'Hi '+items.find(i=>i.ownerId===owner)!.owner+' – möchtest du einen Kampagnenplatz?':page.title,
         media: invitationMedia(items.filter(i=>i.ownerId===owner)), deadline, createdAt: stamp(),
       });
@@ -161,7 +171,7 @@ export async function inviteMore(uid:string,data:any){
     const candidates=additions.map(requestItem);
     inviteApplicants(tx,applications,ref.id);
     for(const item of candidates){
-      tx.create(ref.firestore.doc('users/'+item.ownerId+'/campaignInvitations/'+ref.id),{title:'Hi '+item.owner+' – möchtest du einen Kampagnenplatz?',media:[item.name],deadline:c.get('deadline'),createdAt:stamp()});
+      tx.set(ref.firestore.doc('users/'+item.ownerId+'/campaignInvitations/'+ref.id),{title:'Hi '+item.owner+' – möchtest du einen Kampagnenplatz?',media:[item.name],deadline:c.get('deadline'),createdAt:stamp()});
       tx.set(ref.firestore.collection('campaignBookmarks').doc(uid).collection('media').doc(mediaKey([item.avatarId,item.mediaType,item.documentId])),{available:false,usedBy:ref.id},{merge:true});
     }
     if(candidates.length)tx.update(ref,{candidates:previous.concat(candidates),owners:[...c.get('owners'),...candidates.map(i=>i.ownerId)],seats:[...seats,...candidates.map(i=>initialSeat(i.ownerId))]});
@@ -223,6 +233,15 @@ export function summary(c:FirebaseFirestore.DocumentSnapshot) {
     paid:x.paid,ownerBudget:x.ownerBudget,ownerFee:x.ownerFee,net:x.net,deadline:x.deadline,start:x.start,end:x.end,
     creative:x.creative,metaBudget:x.metaBudget,tiktokBudget:x.tiktokBudget,...(x.facebookBudget!=null&&{facebookBudget:x.facebookBudget,instagramBudget:x.instagramBudget}),confirmed:x.positioned?seatsOf(c).filter(s=>s.state==='paid').reduce((n,s)=>n+(s.positions?.length||0),0):x.confirmed.length,...(x.positioned&&{positioned:true}),
     ...(isRound(c)&&{seatLimit:x.seatLimit,genre:x.genre,invitedCount:x.owners.length})};
+}
+export function ownerInvitation(c:FirebaseFirestore.DocumentSnapshot,uid:string){
+  if(!isEditorialCampaign(c)||!c.get('owners')?.includes(uid))return null;
+  const confirmedByMe=c.get('confirmed').includes(uid);
+  const common={...summary(c),signature:c.get('signature'),confirmedByMe};
+  if(!isRound(c))return {...common,acceptedByMe:confirmedByMe};
+  const seat=mySeat(c,uid)!, own=candidatesOf(c).filter(i=>i.ownerId===uid);
+  return {...common,...ownerQuote(c,uid),items:own.map(i=>({name:i.name,owner:i.owner,...(c.get('positioned')&&{positions:i.positions?.length?i.positions:seat.positions||[]})})),
+    seat:{state:seat.state,until:seat.until,nextRound:seat.nextRound},acceptedByMe:seat.sequence>0};
 }
 export async function consent(uid:string,id:string,signature:string,reply:'accept'|'decline'|'pool'='accept',nextRound=false,withPlacements=false,includeQuestions=false) {
   const ref=campaignRef(id);

@@ -70,6 +70,12 @@ export function analyzeScene(source) {
 }
 export function paintLook(element,look,colors=look?.colors||initialColors) {
   roles.forEach((key,index)=>element.style.setProperty('--shop-'+key,colors[index]));
+  for(const key of ['lead','accent','subline']){
+    const value=look?.textColors?.[key],property='--shop-copy-'+key;
+    if(/^#[a-f0-9]{6}$/i.test(value))element.style.setProperty(property,value);
+    else element.style.removeProperty(property);
+  }
+  element.classList.toggle('custom-copy-accent',!!element.style.getPropertyValue('--shop-copy-accent'));
   element.classList.toggle('aurora-sunset-lights',sceneUrl(look)===sceneUrl()&&[3,4,5].every(i=>colors[i].toLowerCase()===initialColors[i]));
   const endpoints=[colors[3],colors[4]].map(c=>light(rgb(c)));
   const darkContrast=(Math.min(...endpoints)+.05)/.05;
@@ -95,7 +101,7 @@ export async function imageDerivative(file) {
   try{
     const img=new Image();img.src=url;await img.decode();
     let scale=Math.min(1,1400/Math.max(img.naturalWidth,img.naturalHeight));
-    // Keep both presentation derivatives together well inside a Firestore document.
+    // Bound the size of the background stored with the design.
     while(scale>0){
       const canvas=document.createElement('canvas');
       canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));

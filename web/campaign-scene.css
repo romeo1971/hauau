@@ -118,17 +118,16 @@
 .shop-head-copy em,.palette-sample strong,.shop-question-no {
   background:var(--shop-gradient);background-clip:text;-webkit-background-clip:text;color:transparent;
 }
-.shop-lead {display:block;}
+.shop-lead {display:block;color:var(--shop-copy-lead,var(--shop-text));}
+.custom-copy-accent .shop-head-copy em,.palette-sample.custom-copy-accent strong {background:none;color:var(--shop-copy-accent);}
 .shop-head-copy em {box-decoration-break:slice;-webkit-box-decoration-break:slice;}
-.shop-head-copy p {margin:0;max-width:24ch;font-size:clamp(.96rem,2.6cqw,2rem);line-height:1.2;text-wrap:pretty;}
+.shop-head-copy p {margin:0;max-width:24ch;font-size:clamp(.96rem,2.6cqw,2rem);line-height:1.2;text-wrap:pretty;color:var(--shop-copy-subline,var(--shop-text));}
 .shop-head-copy p::before {
   content:"";display:block;width:7.3em;height:clamp(4px,.85cqw,9px);margin:.55em 0 .4em;border-radius:99px;
   background:linear-gradient(90deg,var(--shop-edge),var(--light-pale) 36%,var(--shop-glow) 73%,transparent);
   box-shadow:-4px 0 13px color-mix(in srgb,var(--shop-accent) 40%,transparent);
 }
-.shop-artist,.palette-sample img {position:absolute;inset:0 0 0 auto;width:63%;height:100%;max-height:none;object-fit:contain;object-position:right bottom;pointer-events:none;mask-image:linear-gradient(to bottom,black 76%,transparent),linear-gradient(to right,transparent,black 23%);mask-composite:intersect;}
 .shop-hero-actions {position:absolute;z-index:2;top:3.9cqw;inset-inline-end:3.9%;display:flex;flex-wrap:wrap;align-items:start;justify-content:flex-end;gap:.45rem;max-width:38%;}
-.scene-shop[dir="rtl"] .shop-artist {inset:0 auto 0 0;object-position:left bottom;}
 .scene-shop[dir="rtl"] .shop-hero::before {transform:scaleX(-1);}
 .scene-shop .shop-hero-actions button,.shop-language-field,.scene-shop .shop-step {
   border:1px solid color-mix(in srgb,var(--shop-text) 55%,transparent);border-radius:99px;background:var(--shop-glass);
@@ -480,9 +479,11 @@ dialog.aurora-viewer::backdrop {background:#0d0715df;backdrop-filter:blur(8px);}
 .palette-field input[type=color]{padding:1px;width:28px;height:28px;cursor:pointer;}
 .palette-field input:not([type=color]){font:12px ui-monospace,monospace;width:100%;max-width:10ch;padding:.31em .35em;}
 .palette-actions{justify-content:space-between;font-size:.84rem;}
-@media(max-width:450px){.palette-edit{grid-template-columns:minmax(0,1fr)}#paletteFields{grid-template-columns:repeat(3,minmax(0,1fr));}.look-headlines label{flex:1 1 17ch;}}
+@media(max-width:450px){.palette-edit{grid-template-columns:minmax(0,1fr)}#paletteFields{grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr));}}
 
-.palette-sample .sample-lead {display:block;color:var(--shop-text);font-weight:750;}
+.palette-sample .sample-lead {display:block;color:var(--shop-copy-lead,var(--shop-text));font-weight:750;}
+.sample-subline {display:block;font-size:.86em;line-height:1.3;margin-top:.4em;color:var(--shop-copy-subline,var(--shop-text));}
+.palette-sample>div {min-width:0;overflow-wrap:anywhere;}
 .edition-thumb.scene-thumb {background:var(--photo) center 24%/cover;display:flex;align-items:flex-end;}
 .scene-thumb .thumb-photo {display:none;}
 .scene-thumb .thumb-name {background:linear-gradient(transparent,#130c1ad9);color:#fff;width:100%;padding:.65em .5em .28em;font-size:clamp(12px,2vw,18px);}
@@ -493,3 +494,17 @@ dialog.aurora-viewer::backdrop {background:#0d0715df;backdrop-filter:blur(8px);}
 .look-master .look-headlines {margin:.65rem 0;}
 .look-headlines .look-subline {grid-column:1/-1;}
 .look-headlines textarea {max-width:100%;width:min(100%,55ch);min-height:2.6em;resize:vertical;}
+.look-copy-fields {display:grid;gap:.9rem;}
+.look-copy-fields>div {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:.3rem .55rem;}
+.look-copy-fields label {margin:0;overflow-wrap:anywhere;}
+.shop-style .look-copy-fields>div>:is(input,textarea),.shop-style .look-copy-fields #description {
+  grid-column:1/-1;box-sizing:border-box;width:100%;max-width:none;min-width:0;margin:0;
+}
+.look-copy-fields textarea {resize:vertical;}
+.copy-color {display:inline-flex;align-items:center;gap:.3rem;}
+.shop-style .copy-color input {box-sizing:border-box;min-width:0;margin:0;height:2rem;}
+.shop-style .copy-color input[type=color] {width:2.2rem;padding:2px;cursor:pointer;}
+.shop-style .copy-color input:not([type=color]) {width:9.4ch;font: .84rem ui-monospace,monospace;padding:0 .4em;}
+.shop-style .copy-color input:invalid,.palette-field input:invalid {border-color:#fe91a3;}
+.look-master .look-headlines {display:grid;grid-template-columns:minmax(0,1fr);}
+.look-master .look-headlines :is(input,textarea) {width:100%;max-width:none;}

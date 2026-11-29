@@ -38,12 +38,12 @@ export function landingCatalog(language){
 
 // One controller per landing page. Language changes update text in the existing
 // elements, keeping media players, opened interviews and the basket in place.
-export function landingLanguage(base,translate,{preview=false,defaultLanguage}={}){
+export function landingLanguage(base,translate,{preview=false,defaultLanguage,translationPending}={}){
   const labels={...base},storageKey=preview?'hauau.previewLanguage':'hauau.landingLanguage';
   const storage=preview?sessionStorage:localStorage;
   const wrapper=document.createElement('div'),field=document.createElement('span'),flag=document.createElement('span'),select=document.createElement('select'),message=document.createElement('span'),retry=document.createElement('button');
   wrapper.className='shop-language';message.setAttribute('role','status');retry.type='button';retry.hidden=true;
-  fillLandingLanguages(select);field.className='shop-language-field';flag.setAttribute('aria-hidden','true');field.append(flag,select);
+  field.className='shop-language-field';flag.setAttribute('aria-hidden','true');field.append(flag,select);
   wrapper.append(field,message,retry);
   const stock=new Map(['defaultLead','defaultAccent','creatorLine'].map(k=>[base['campaignShop.'+k],'campaignShop.'+k]));
   let locale='de',run=0,update,edition,pending=new Set(),scheduled=false;
@@ -74,7 +74,7 @@ export function landingLanguage(base,translate,{preview=false,defaultLanguage}={
         Object.assign(labels,base,strings);labels.locale=code;
         redraw();
         const sources=[...pending];
-        if(!sources.length)return;
+        if(!sources.length||translationPending?.())return;
         message.textContent=t('translating');
         const key=JSON.stringify([code,sources]);
         if(!requests.has(key)){
@@ -104,6 +104,7 @@ export function landingLanguage(base,translate,{preview=false,defaultLanguage}={
   retry.onclick=refresh;
   function mount(root,paint){
     edition=root;update=paint;
+    if(!select.options.length)fillLandingLanguages(select);
     const saved=supportedLandingLocale(storage.getItem(storageKey)),pageLanguage=supportedLandingLocale(defaultLanguage);
     // The editor previews the configured initial language. Visitors keep their own choice.
     if(preview&&pageLanguage)locale=pageLanguage;
@@ -113,5 +114,12 @@ export function landingLanguage(base,translate,{preview=false,defaultLanguage}={
     select.value=locale;
     edition.querySelector('.shop-hero-actions').prepend(wrapper);refresh();
   }
-  return {labels,text,mount,refresh};
+  // The small style sample uses the editor's language selection and the same
+  // catalogue and copy translations as the full landing page.
+  function mountSample(root,paint,code,feedback){
+    edition=root;update=paint;locale=supportedLandingLocale(code)||'de';
+    if(!message.isConnected){retry.hidden=true;feedback.after(message,retry);}
+    ++run;refresh();
+  }
+  return {labels,text,mount,refresh,mountSample};
 }

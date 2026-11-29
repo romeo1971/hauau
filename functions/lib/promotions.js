@@ -58,7 +58,7 @@ const config_1 = require("./config");
 const mediaCheckout_1 = require("./mediaCheckout");
 const campaignTestCheckout_1 = require("./campaignTestCheckout");
 exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: ['HAUAU_STRIPE_ADMIN_TEST_KEY'] }, async ({ auth, data, rawRequest }) => {
-    var _a, _b, _c, _d, _e, _f, _g;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j;
     const action = data === null || data === void 0 ? void 0 : data.action;
     if (action === 'prices')
         return (0, campaignPrices_1.prices)();
@@ -204,17 +204,23 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
     if (action === 'withdrawApplication')
         return (0, campaignApplications_1.withdrawApplication)(uid, data.id);
     if (action === 'invitations') {
-        const mine = await (0, campaignOffers_1.campaigns)().where('owners', 'array-contains', uid).get();
-        return { items: await Promise.all(mine.docs.filter(campaignOffers_1.isEditorialCampaign).map(async (c) => {
-                const confirmedByMe = c.get('confirmed').includes(uid);
-                if ((0, campaignSeats_1.isRound)(c)) {
-                    const seat = (0, campaignSeats_1.mySeat)(c, uid), own = (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === uid);
-                    return { ...(0, campaignOffers_1.summary)(c), ...(0, campaignSeats_1.ownerQuote)(c, uid), items: own.map(i => { var _a; return ({ name: i.name, owner: i.owner, ...(c.get('positioned') && { positions: ((_a = i.positions) === null || _a === void 0 ? void 0 : _a.length) ? i.positions : seat.positions || [] }) }); }), signature: c.get('signature'), confirmedByMe,
-                        seat: { state: seat.state, until: seat.until, nextRound: seat.nextRound }, acceptedByMe: seat.sequence > 0 };
-                }
-                const acceptedByMe = confirmedByMe || (c.get('status') === 'invited' && (await c.ref.collection('consents').doc(uid).get()).exists);
-                return { ...(0, campaignOffers_1.summary)(c), signature: c.get('signature'), confirmedByMe, acceptedByMe };
-            })) };
+        const docs = data.id === undefined ? (await (0, campaignOffers_1.campaigns)().where('owners', 'array-contains', uid).get()).docs : [await (0, campaignOffers_1.campaignRef)(data.id).get()];
+        const items = await Promise.all(docs.map(async (c) => {
+            var _a;
+            const offer = (0, campaignOffers_1.ownerInvitation)(c, uid);
+            if (offer && !(0, campaignSeats_1.isRound)(c) && !offer.confirmedByMe && offer.status === 'invited') {
+                offer.acceptedByMe = (await c.ref.collection('consents').doc(uid).get()).exists;
+            }
+            if (offer && data.cardCopy === true) {
+                const { page, items, ...state } = offer;
+                const copy = JSON.stringify({ page: { title: page.title, description: page.description || '' },
+                    items: items.map(({ owner, name, positions }) => ({ owner, name, ...(positions && { positions }) })) });
+                const revision = (0, mediaPricing_1.mediaKey)([copy]);
+                return { ...state, copyRevision: revision, cardCopy: ((_a = data.knownCopy) === null || _a === void 0 ? void 0 : _a[c.id]) === revision ? null : copy };
+            }
+            return offer;
+        }));
+        return { items: items.filter(Boolean) };
     }
     if (action === 'consent' || action === 'consentWithPlacements')
         return (0, campaignOffers_1.consent)(uid, data.id, data.signature, 'accept', data.nextRound === true, action === 'consentWithPlacements', data.includeQuestions === true);
@@ -254,6 +260,38 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
     if (role === 'none')
         throw new https_1.HttpsError('permission-denied', 'Admin required.');
     switch (action) {
+        case 'adminLandingDesign':
+        case 'saveAdminLandingDesign': {
+            const owner = db.collection('campaignDesignDrafts').doc(uid);
+            const saving = action === 'saveAdminLandingDesign';
+            const page = saving ? { ...(0, campaignOffers_1.design)({ ...data.page, title: ((_f = data.page) === null || _f === void 0 ? void 0 : _f.title) || 'Entwurf' }), title: (0, campaignCatalog_1.clean)((_g = data.page) === null || _g === void 0 ? void 0 : _g.title) } : undefined;
+            if (saving && (!(page === null || page === void 0 ? void 0 : page.look) || !Number.isSafeInteger(data.revision) || data.revision < 0 ||
+                typeof data.edit !== 'string' || !/^[a-f0-9-]{36}$/i.test(data.edit)))
+                throw (0, campaignOffers_1.problem)('Ungültiger Gestaltungsentwurf.');
+            return db.runTransaction(async (tx) => {
+                var _a, _b;
+                const id = (_a = data.id) !== null && _a !== void 0 ? _a : (!saving && (await tx.get(owner)).get('active'));
+                if (!id && !saving)
+                    return { draft: null };
+                const campaign = (0, campaignOffers_1.campaignRef)(id), ref = owner.collection('pages').doc(campaign.id);
+                const [existing, live] = await tx.getAll(ref, campaign);
+                if (live.exists) {
+                    if (saving)
+                        throw (0, campaignOffers_1.problem)('Die Kampagne wurde bereits angelegt.');
+                    return { draft: null, closed: true };
+                }
+                const revision = (_b = existing.get('revision')) !== null && _b !== void 0 ? _b : 0;
+                if (!saving)
+                    return { draft: existing.exists ? { id, revision, page: existing.get('page'), edit: existing.get('edit') } : null };
+                if (existing.exists && existing.get('edit') === data.edit)
+                    return { revision };
+                if (revision !== data.revision)
+                    throw new https_1.HttpsError('aborted', 'Die Gestaltung wurde inzwischen geändert.', { revision });
+                tx.set(ref, { page, revision: revision + 1, edit: data.edit, updatedAt: (0, campaignOffers_1.stamp)() });
+                tx.set(owner, { active: id }, { merge: true });
+                return { revision: revision + 1 };
+            });
+        }
         case 'testCardCheckout':
             return (0, campaignTestCheckout_1.campaignTestCheckout)((0, mediaCheckout_1.getMediaStripe)(true), uid, rawRequest.get('origin') || '', data, (0, config_1.activeProjectId)());
         case 'previewTranslation': return (0, campaignTranslation_1.translateLanding)(db.collection('campaignTranslationPreviews').doc(uid), data.language, data.texts);
@@ -272,7 +310,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
             if (action === 'setPayoutTariff')
                 await (0, sellerWithdrawal_1.setPayoutTariff)(uid, data);
-            return { tariff: (_f = (await (0, sellerWithdrawal_1.payoutTariff)())) !== null && _f !== void 0 ? _f : null };
+            return { tariff: (_h = (await (0, sellerWithdrawal_1.payoutTariff)())) !== null && _h !== void 0 ? _h : null };
         case 'walletStatus': {
             if (role !== 'principal')
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
@@ -334,7 +372,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 await ref.set({ page, by: uid, updatedAt: (0, campaignOffers_1.stamp)() });
                 return { ok: true };
             }
-            if (!((_g = page.look) === null || _g === void 0 ? void 0 : _g.lead) || !page.look.accentText || !page.description)
+            if (!((_j = page.look) === null || _j === void 0 ? void 0 : _j.lead) || !page.look.accentText || !page.description)
                 throw (0, campaignOffers_1.problem)('Alle drei Mastertexte werden benötigt.');
             return db.runTransaction(async (tx) => {
                 const doc = await tx.get(ref), revision = doc.get('revision') || 0;

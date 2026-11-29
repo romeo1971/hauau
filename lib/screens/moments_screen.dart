@@ -71,7 +71,8 @@ class MomentFilterStatus extends StatelessWidget {
 
 /// MomentsScreen – zeigt die vom Nutzer angenommenen/gekauften Medien
 class MomentsScreen extends StatefulWidget {
-  const MomentsScreen({super.key});
+  const MomentsScreen({super.key, this.onHeaderReady});
+  final ValueChanged<VoidCallback>? onHeaderReady;
 
   @override
   State<MomentsScreen> createState() => _MomentsScreenState();
@@ -394,10 +395,14 @@ class _MomentsScreenState extends State<MomentsScreen> {
         backgroundColor: Colors.black,
         elevation: 0,
         leading: Builder(
-          builder: (context) => IconButton(
-            icon: const Icon(Icons.menu, color: Colors.white),
-            onPressed: () => Scaffold.of(context).openDrawer(),
-          ),
+          builder: (context) {
+            final openMenu = Scaffold.of(context).openDrawer;
+            widget.onHeaderReady?.call(openMenu);
+            return IconButton(
+              icon: const Icon(Icons.menu, color: Colors.white),
+              onPressed: openMenu,
+            );
+          },
         ),
         title: const Text('Momente', style: TextStyle(color: Colors.white)),
       ),

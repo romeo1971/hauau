@@ -1,10 +1,10 @@
 import * as admin from 'firebase-admin';
 import {onCall,HttpsError} from 'firebase-functions/v2/https';
-import {appointAdmin,campaignRole,catalogPage} from './campaignCatalog';
+import {appointAdmin,campaignRole,catalogPage,clean} from './campaignCatalog';
 import {translateLanding} from './campaignTranslation';
 import {creatorPages,creatorMedia,creatorDraft,saveCreatorDraft,publishCreator,creatorPreviewTranslation} from './creatorLandingPages';
 import {setPrices,prices} from './campaignPrices';
-import {campaigns,campaignRef,createOffer,inviteMore,currentItems,design,isEditorialCampaign,isLandingLive,mayPreview,problem,stamp,summary,consent,campaignAccess} from './campaignOffers';
+import {campaigns,campaignRef,createOffer,inviteMore,currentItems,design,isEditorialCampaign,isLandingLive,mayPreview,ownerInvitation,problem,stamp,summary,consent,campaignAccess} from './campaignOffers';
 import {baseUrl,chatSponsor,promotionCheckout,sponsors,sponsorOffer,confirmPromotionReturn} from './campaignPayments';
 import {mediaKey,validMediaId,readMediaOffer,campaignPrice} from './mediaPricing';
 import {payoutTariff,setPayoutTariff} from './sellerWithdrawal';
@@ -17,7 +17,7 @@ import {applyForCampaign,listApplications,withdrawApplication,participation} fro
 import {productQuestions,readableScope,recordingRef,preparedVoice} from './preparedContent';
 import {artistPage,startCampaignArtistIndex} from './campaignArtistIndex';
 import {myAvatars,avatarMedia,avatarSearch,availablePool,bookmark,savedMedia} from './campaignDiscovery';
-import {candidatesOf,isRound,mySeat,ownerQuote,seatsOf} from './campaignSeats';
+import {candidatesOf,isRound,mySeat,seatsOf} from './campaignSeats';
 import {activeProjectId} from './config';
 import {getMediaStripe} from './mediaCheckout';
 import {campaignTestCheckout} from './campaignTestCheckout';
@@ -135,17 +135,22 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
   if(action==='myApplications')return listApplications(uid,data.after);
   if(action==='withdrawApplication')return withdrawApplication(uid,data.id);
   if(action==='invitations'){
-    const mine=await campaigns().where('owners','array-contains',uid).get();
-    return {items:await Promise.all(mine.docs.filter(isEditorialCampaign).map(async c=>{
-      const confirmedByMe=c.get('confirmed').includes(uid);
-      if(isRound(c)){
-        const seat=mySeat(c,uid)!, own=candidatesOf(c).filter(i=>i.ownerId===uid);
-        return {...summary(c),...ownerQuote(c,uid),items:own.map(i=>({name:i.name,owner:i.owner,...(c.get('positioned')&&{positions:i.positions?.length?i.positions:seat.positions||[]})})),signature:c.get('signature'),confirmedByMe,
-          seat:{state:seat.state,until:seat.until,nextRound:seat.nextRound},acceptedByMe:seat.sequence>0};
+    const docs=data.id===undefined?(await campaigns().where('owners','array-contains',uid).get()).docs:[await campaignRef(data.id).get()];
+    const items=await Promise.all(docs.map(async c=>{
+      const offer=ownerInvitation(c,uid);
+      if(offer&&!isRound(c)&&!offer.confirmedByMe&&offer.status==='invited'){
+        offer.acceptedByMe=(await c.ref.collection('consents').doc(uid).get()).exists;
       }
-      const acceptedByMe=confirmedByMe || (c.get('status')==='invited' && (await c.ref.collection('consents').doc(uid).get()).exists);
-      return {...summary(c),signature:c.get('signature'),confirmedByMe,acceptedByMe};
-    }))};
+      if(offer&&data.cardCopy===true){
+        const {page,items,...state}=offer;
+        const copy=JSON.stringify({page:{title:page.title,description:page.description||''},
+          items:items.map(({owner,name,positions}:any)=>({owner,name,...(positions&&{positions})}))});
+        const revision=mediaKey([copy]);
+        return {...state,copyRevision:revision,cardCopy:data.knownCopy?.[c.id]===revision?null:copy};
+      }
+      return offer;
+    }));
+    return {items:items.filter(Boolean)};
   }
   if(action==='consent'||action==='consentWithPlacements')return consent(uid,data.id,data.signature,'accept',data.nextRound===true,action==='consentWithPlacements',data.includeQuestions===true);
   if(action==='decline'||action==='poolOptIn')return consent(uid,data.id,data.signature,action==='decline'?'decline':'pool');
@@ -176,6 +181,31 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
   if(action==='role')return {role};
   if(role==='none')throw new HttpsError('permission-denied','Admin required.');
   switch(action){
+    case 'adminLandingDesign':
+    case 'saveAdminLandingDesign':{
+      const owner=db.collection('campaignDesignDrafts').doc(uid);
+      const saving=action==='saveAdminLandingDesign';
+      const page=saving?{...design({...data.page,title:data.page?.title||'Entwurf'}),title:clean(data.page?.title)}:undefined;
+      if(saving&&(!page?.look||!Number.isSafeInteger(data.revision)||data.revision<0||
+        typeof data.edit!=='string'||!/^[a-f0-9-]{36}$/i.test(data.edit)))throw problem('Ungültiger Gestaltungsentwurf.');
+      return db.runTransaction(async tx=>{
+        const id=data.id??(!saving&&(await tx.get(owner)).get('active'));
+        if(!id&&!saving)return {draft:null};
+        const campaign=campaignRef(id),ref=owner.collection('pages').doc(campaign.id);
+        const [existing,live]=await tx.getAll(ref,campaign);
+        if(live.exists){
+          if(saving)throw problem('Die Kampagne wurde bereits angelegt.');
+          return {draft:null,closed:true};
+        }
+        const revision=existing.get('revision')??0;
+        if(!saving)return {draft:existing.exists?{id,revision,page:existing.get('page'),edit:existing.get('edit')}:null};
+        if(existing.exists&&existing.get('edit')===data.edit)return {revision};
+        if(revision!==data.revision)throw new HttpsError('aborted','Die Gestaltung wurde inzwischen geändert.',{revision});
+        tx.set(ref,{page,revision:revision+1,edit:data.edit,updatedAt:stamp()});
+        tx.set(owner,{active:id},{merge:true});
+        return {revision:revision+1};
+      });
+    }
     case 'testCardCheckout':
       return campaignTestCheckout(getMediaStripe(true),uid,rawRequest.get('origin')||'',data,activeProjectId());
     case 'previewTranslation':return translateLanding(db.collection('campaignTranslationPreviews').doc(uid),data.language,data.texts);

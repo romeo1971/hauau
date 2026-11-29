@@ -230,7 +230,9 @@ export function preparedOfferPreview(offer:MediaOffer,recheck:OfferCheck) {
 
 export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeconds:240}).https.onCall(async (data, context) => {
   const recheck = () => publishedOffer(context.auth?.uid, data);
-  if (data.adminMediaView === true) {
+  // publishedOffer verifies the seller and the exact source version for creator previews.
+  const ownerPhoto = !!context.auth?.uid && data.creatorPreview === true && data.mediaType === 'image';
+  if (data.adminMediaView === true || ownerPhoto) {
     const offer = await recheck();
     const thumbnail = separatePreviewUrl(offer.thumbUrl, offer.mediaUrl);
     const path = thumbnail && sourcePath(offer, thumbnail);

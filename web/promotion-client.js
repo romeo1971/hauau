@@ -4,11 +4,14 @@ import {getFirestore,doc,onSnapshot} from 'https://www.gstatic.com/firebasejs/11
 import {getFunctions,httpsCallable} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-functions.js';
 
 let options;
-try {
+const local = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+const localFrame = local && window.frameElement?.getAttribute('data-hauau-firebase');
+if (localFrame) options = JSON.parse(localFrame);
+if (!options) try {
   const response=await fetch('/__/firebase/init.json');
   if(response.ok)options=await response.json();
 }catch{}
-if(!options && ['localhost','127.0.0.1','[::1]'].includes(location.hostname)){
+if(!options && local){
   options={apiKey:'AIzaSyAeRdAKnkLN4P_O3ahbHEUz1Z6QPa51ZPU',appId:'1:198085957474:web:4e496bdac31e4a5f9ffe3b',projectId:'hauau-dev',authDomain:'hauau-dev.firebaseapp.com'};
 }
 if(!options||!['hauau-prod','hauau-dev'].includes(options.projectId))throw Error('Firebase-Konfiguration fehlt.');
@@ -40,7 +43,7 @@ export async function campaignReport(id,paid) {
     rows.push(channel+' · '+(m?m.reach+' erreichte Konten · '+money(m.spend)+' ausgegeben':'Plattformdaten noch nicht verfügbar'));
   return rows.join('\n');
 }
-export function login(callback,{adminEntry=false,registration=false,labels=null,allowSignOut=true}={}){
+export function login(callback,{registration=false,labels=null,allowSignOut=true}={}){
   const f=el('signin'), submit=f.querySelector('[type=submit]');
   let registering=false, submitting=false;
   const t=(key,fallback)=>labels?.['campaignShop.'+key]||fallback;
@@ -56,7 +59,7 @@ export function login(callback,{adminEntry=false,registration=false,labels=null,
     return verificationRequests.get(user.uid);
   }
   const google=new GoogleAuthProvider();
-  if(adminEntry||registration){
+  if(registration){
     google.setCustomParameters({prompt:'select_account'});
     toggle=button('Konto registrieren',()=>{
       registering=!registering;
@@ -95,24 +98,44 @@ export function login(callback,{adminEntry=false,registration=false,labels=null,
   async function show(user){
     if(user!==auth.currentUser)return;
     f.hidden=!!user;el('account').hidden=!user;status('');
-    if(adminEntry){
-      el('accountEmail').textContent=user?.email||'';
-      const verify=el('verifyAdmin');
-      verify.hidden=!user||user.emailVerified;
-      if(!verify.hidden){
-        el('desk').hidden=true;
-        el('verifyEmail').textContent=user.email;
-        el('verificationActions').replaceChildren(button('Bestätigung prüfen',async()=>{
-          await reload(user);
-          if(user!==auth.currentUser)return;
-          if(!user.emailVerified){status('Die E-Mail-Adresse ist noch unbestätigt.');return;}
-          await user.getIdToken(true);await show(user);
-        }),button('Bestätigungsmail erneut senden',async()=>{
-          await sendVerification(user);
-        }));return;
-      }
-    }
     try{await callback(user);}catch(err){if(user===auth.currentUser)status(err.message);}
+  }
+  return onAuthStateChanged(auth,show);
+}
+export function adminSession(callback,labels,endSession){
+  const account=el('account'),verify=el('verifyAdmin');
+  account.append(button(labels['campaignShop.signOut']||'Abmelden',()=>signOut(auth)));
+  let sessionUser;
+  async function show(user){
+    if(user!==auth.currentUser)return;
+    el('desk').hidden=true;el('menuToggle').hidden=true;el('adminLabel').hidden=true;
+    document.title='Hauau';verify.hidden=true;account.hidden=true;status('');
+    if(sessionUser&&sessionUser!==user?.uid)endSession();
+    if(!user){
+      location.replace('/');
+      return;
+    }
+    if(sessionUser && sessionUser!==user.uid){location.reload();return;}
+    sessionUser=user.uid;
+    el('accountEmail').textContent=user.email||'';
+    if(!user.emailVerified && new URL(location.href).searchParams.get('verify')==='1'){
+      verify.hidden=false;account.hidden=false;el('verifyEmail').textContent=user.email;
+      el('verificationActions').replaceChildren(button('Bestätigung prüfen',async()=>{
+        await reload(user);
+        if(auth.currentUser!==user)return;
+        if(!user.emailVerified){status('Die E-Mail-Adresse ist noch unbestätigt.');return;}
+        await user.getIdToken(true);await show(user);
+      }),button('Bestätigungsmail erneut senden',async()=>{
+        await sendEmailVerification(user);
+        if(auth.currentUser===user)status('Bestätigungsmail gesendet.');
+      }));
+      return;
+    }
+    try{await callback(user,()=>auth.currentUser===user);}catch(err){
+      if(user!==auth.currentUser)return;
+      status(err.message);
+      el('status').append(' ',button(labels['campaignShop.retryTranslation']||'Erneut versuchen',()=>location.reload()));
+    }
   }
   return onAuthStateChanged(auth,show);
 }

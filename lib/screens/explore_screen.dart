@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show setEquals;
+import '../services/account_profile_documents.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../services/env_service.dart';
 import '../services/public_avatar_service.dart';
@@ -332,12 +334,9 @@ class ExploreScreenState extends State<ExploreScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (_accounts != null || !TickerMode.valuesOf(context).enabled) return;
-    _accounts = FirebaseAuth.instance.authStateChanges().listen((user) {
-      if (!mounted) return;
-      final version = ++_accountVersion;
-      setState(_favoriteIds.clear);
-      if (user != null) unawaited(_loadFavorites(user.uid, version));
-    });
+    _accounts = FirebaseAuth.instance.authStateChanges().listen(
+      _watchFavorites,
+    );
   }
 
   @override
@@ -539,6 +538,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   @override
   void dispose() {
     _accounts?.cancel();
+    _favoriteChanges?.cancel();
     _searchController.dispose();
     _pageController.dispose();
     _explorerTimer?.cancel();
@@ -557,65 +557,74 @@ class ExploreScreenState extends State<ExploreScreen> {
     super.dispose();
   }
 
-  Future<void> _loadFavorites(String userId, int version) async {
-    try {
-      final userDoc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(userId)
-          .get();
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _favoriteChanges;
+  final _favoriteWrites = <String>{};
+  bool _favoritesReady = false;
 
-      if (mounted &&
-          version == _accountVersion &&
-          userDoc.exists &&
-          FirebaseAuth.instance.currentUser?.uid == userId) {
-        final data = userDoc.data();
-        final favs =
-            (data?['favoriteAvatarIds'] as List<dynamic>?)
-                ?.map((e) => e as String)
-                .toList() ??
-            [];
-        setState(() {
-          _favoriteIds
-            ..clear()
-            ..addAll(favs);
-        });
+  void _watchFavorites(User? user) {
+    if (!mounted) return;
+    final version = ++_accountVersion;
+    _favoriteChanges?.cancel();
+    _favoriteWrites.clear();
+    setState(() {
+      _favoritesReady = false;
+      _favoriteIds.clear();
+    });
+    if (user == null) return;
+    bool current() =>
+        mounted &&
+        version == _accountVersion &&
+        FirebaseAuth.instance.currentUser?.uid == user.uid;
+    void accept(DocumentSnapshot<Map<String, dynamic>> doc) {
+      if (!current() ||
+          doc.metadata.isFromCache ||
+          doc.metadata.hasPendingWrites) {
+        return;
       }
-    } catch (e) {}
+      final ids =
+          (doc.data()?['favoriteAvatarIds'] as List?)
+              ?.whereType<String>()
+              .toSet() ??
+          <String>{};
+      if (_favoritesReady && setEquals(_favoriteIds, ids)) return;
+      setState(() {
+        _favoritesReady = true;
+        _favoriteIds
+          ..clear()
+          ..addAll(ids);
+      });
+    }
+
+    final profiles = AccountProfileDocuments.instance;
+    final confirmed = profiles.confirmed(user.uid);
+    if (confirmed != null) accept(confirmed);
+    _favoriteChanges = profiles
+        .watch(user.uid)
+        .listen(
+          accept,
+          onError: (Object _) {
+            if (!current()) return;
+            setState(() {
+              _favoritesReady = false;
+              _favoriteIds.clear();
+            });
+          },
+        );
   }
 
   Future<void> _toggleFavorite(String avatarId) async {
     final userId = FirebaseAuth.instance.currentUser?.uid;
     final version = _accountVersion;
-    if (userId == null) return;
-
+    if (userId == null || !_favoritesReady || !_favoriteWrites.add(avatarId)) {
+      return;
+    }
+    final remove = _favoriteIds.contains(avatarId);
     try {
-      final userRef = FirebaseFirestore.instance
-          .collection('users')
-          .doc(userId);
-
-      if (_favoriteIds.contains(avatarId)) {
-        // Entfernen
-        await userRef.update({
-          'favoriteAvatarIds': FieldValue.arrayRemove([avatarId]),
-        });
-        if (!mounted ||
-            version != _accountVersion ||
-            FirebaseAuth.instance.currentUser?.uid != userId) {
-          return;
-        }
-        setState(() => _favoriteIds.remove(avatarId));
-      } else {
-        // Hinzufügen
-        await userRef.update({
-          'favoriteAvatarIds': FieldValue.arrayUnion([avatarId]),
-        });
-        if (!mounted ||
-            version != _accountVersion ||
-            FirebaseAuth.instance.currentUser?.uid != userId) {
-          return;
-        }
-        setState(() => _favoriteIds.add(avatarId));
-      }
+      await FirebaseFirestore.instance.collection('users').doc(userId).update({
+        'favoriteAvatarIds': remove
+            ? FieldValue.arrayRemove([avatarId])
+            : FieldValue.arrayUnion([avatarId]),
+      });
     } catch (e) {
       if (mounted &&
           version == _accountVersion &&
@@ -624,6 +633,8 @@ class ExploreScreenState extends State<ExploreScreen> {
           SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
         );
       }
+    } finally {
+      if (version == _accountVersion) _favoriteWrites.remove(avatarId);
     }
   }
 
@@ -1667,7 +1678,8 @@ class ExploreScreenState extends State<ExploreScreen> {
         .map((e) => e.toString().trim())
         .where((e) => e.isNotEmpty)
         .toList();
-    if (urls.isEmpty) return;
+    if (urls.isEmpty || !mounted) return;
+    final thumbnails = <String, Future<String?>>{};
     final topInset = MediaQuery.of(context).padding.top + 56;
     final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
     await showDialog(
@@ -1699,7 +1711,10 @@ class ExploreScreenState extends State<ExploreScreen> {
                   itemBuilder: (_, i) {
                     final u = urls[i];
                     return _LinkedInTileForOverview(
-                      url: u,
+                      thumbnail: thumbnails.putIfAbsent(
+                        u,
+                        () => _fetchLinkedInThumb(u),
+                      ),
                       onTap: () => _openSingleLinkedInOverlay(u),
                     );
                   },
@@ -2058,13 +2073,13 @@ body>div{margin:0 !important;padding:0 !important;}
   }
 
   Widget _LinkedInTileForOverview({
-    required String url,
+    required Future<String?> thumbnail,
     required VoidCallback onTap,
   }) {
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: FutureBuilder<String?>(
-        future: _fetchLinkedInThumb(url),
+        future: thumbnail,
         builder: (context, snap) {
           final thumb = snap.data;
           return GestureDetector(

@@ -296,9 +296,11 @@ function preparedOfferPreview(offer, recheck) {
     return preparePreview(offer, recheck);
 }
 exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds: 240 }).https.onCall(async (data, context) => {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const recheck = () => { var _a; return publishedOffer((_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid, data); };
-    if (data.adminMediaView === true) {
+    // publishedOffer verifies the seller and the exact source version for creator previews.
+    const ownerPhoto = !!((_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid) && data.creatorPreview === true && data.mediaType === 'image';
+    if (data.adminMediaView === true || ownerPhoto) {
         const offer = await recheck();
         const thumbnail = (0, mediaTimeline_1.separatePreviewUrl)(offer.thumbUrl, offer.mediaUrl);
         const path = thumbnail && (0, mediaMoment_1.sourcePath)(offer, thumbnail);
@@ -330,7 +332,7 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
                 return start;
         }
         if (offer.mediaType === 'video' && data.continueVersion === version) {
-            const start = Number((_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.startBytes);
+            const start = Number((_b = metadata.metadata) === null || _b === void 0 ? void 0 : _b.startBytes);
             if (Number.isSafeInteger(start) && start > 0 && start <= Number(metadata.size)) {
                 const tail = start < Number(metadata.size) ? (await file.download({ start, validation: false }))[0] : Buffer.alloc(0);
                 return { version, tail: tail.toString('base64') };
@@ -340,7 +342,7 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
             const [url] = await cache.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + 10 * 60000, queryParams: { generation: String(metadata.generation) } });
             return { version, url };
         }
-        const bytes = (_b = sample.bytes) !== null && _b !== void 0 ? _b : (await file.download())[0];
+        const bytes = (_c = sample.bytes) !== null && _c !== void 0 ? _c : (await file.download())[0];
         return { version, url: 'data:' + metadata.contentType + ';base64,' + bytes.toString('base64') };
     }
     const offer = await recheck();
@@ -362,7 +364,7 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
     const emulator = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
     if (emulator && /^(localhost|127\.0\.0\.1):\d+$/.test(emulator)) {
         return { url: 'http://' + emulator + '/v0/b/' + cache.bucket.name + '/o/' + encodeURIComponent(cache.name) +
-                '?alt=media&token=' + ((_c = metadata.metadata) === null || _c === void 0 ? void 0 : _c.firebaseStorageDownloadTokens) };
+                '?alt=media&token=' + ((_d = metadata.metadata) === null || _d === void 0 ? void 0 : _d.firebaseStorageDownloadTokens) };
     }
     const [url] = await cache.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + 10 * 60000,
         queryParams: { generation: String(metadata.generation) } });

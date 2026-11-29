@@ -4,27 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#000000">
-  <title>Administration · Hauau</title>
+  <title>Hauau</title>
   <link rel="stylesheet" href="promotion.css">
   <link rel="stylesheet" href="campaign-editions.css?layout=scene-8">
-  <link rel="stylesheet" href="campaign-admin.css?scene=1">
-<link rel="stylesheet" href="campaign-scene.css?v=aurora-21">
+  <link rel="stylesheet" href="campaign-admin.css?scene=4">
+<link rel="stylesheet" href="campaign-scene.css?v=aurora-22">
 </head>
 <body>
 <header class="admin-header">
-  <div class="brand"><img src="assets/assets/logo/logo_hauau.png" width="1077" height="339" alt="hauau"><span>Administration</span></div>
+  <div class="brand"><img src="assets/assets/logo/logo_hauau.png" width="1077" height="339" alt="hauau"><span id="adminLabel" hidden>Administration</span></div>
   <div class="header-controls">
     <button id="menuToggle" aria-controls="tabs" aria-expanded="false" hidden>Menü</button>
     <details id="account" hidden><summary>Konto</summary><span id="accountEmail"></span></details>
   </div>
 </header>
 <main>
-  <form id="signin" class="auth-card" hidden>
-    <h1>Administration</h1><h2>Anmelden</h2>
-    <label>E-Mail<input name="email" type="email" autocomplete="username" required></label>
-    <label>Passwort<input name="password" type="password" autocomplete="current-password" required></label>
-    <button type="submit" class="primary">Anmelden</button>
-  </form>
   <section id="verifyAdmin" class="auth-card" hidden>
     <h1>E-Mail-Adresse bestätigen</h1>
     <p>Öffne den Bestätigungslink für <strong id="verifyEmail"></strong>. Danach kannst du hier die Verwaltung öffnen.</p>
@@ -37,10 +31,6 @@
       <div class="page-title"><h1 id="pageTitle">Kampagnen</h1><a id="discoverNext" href="#catalog" hidden>Zur Kampagnenauswahl <span aria-hidden="true">→</span></a><a href="#catalog" class="primary" id="startCampaign">Kampagne erstellen</a></div>
       <section id="applications" class="panel" hidden><div class="block"><div class="section-head"><h2>Vorgeschlagene Medien</h2><div id="refreshApplications"></div></div><div class="candidate-list" id="ownerApplications"></div></div></section>
       <section id="overview" class="panel" hidden>
-        <div class="block genre-library">
-          <h2>Vorlagen nach Musikstil</h2>
-          <div id="genreLibrary"></div>
-        </div>
         <div class="block">
           <div class="section-head"><h2>Kampagnen und Buchungen</h2><div id="refresh"></div></div>
           <div id="bookings"></div>
@@ -106,50 +96,45 @@
           </div>
         </div>
         <div id="landingpage" class="editor-step" hidden>
+          <div class="block landing-setup">
+            <div class="section-head"><h2>Landingpage</h2><button id="lookPreview" type="button" data-curation="landingPreview">Landingpage ansehen</button></div>
+            <p class="look-copy-help" data-look="setupHint"></p>
+            <label for="title" data-look="pageTitle">Seitentitel</label><input id="title" maxlength="180">
+            <input id="color" type="hidden" value="#c676bb">
+            <label id="legacyLayout" hidden>Layout<select id="layout"><option value="grid">Galerie</option><option value="editorial">Untereinander</option></select></label>
+          </div>
           <div class="block shop-style">
-            <div class="section-head"><h2 data-look="backgroundTitle">Hintergrund & Farben</h2><button id="lookPreview" type="button" data-curation="landingPreview">Landingpage ansehen</button></div>
+            <div class="section-head"><h2 data-look="backgroundTitle">Hintergrund & Farben</h2></div>
             <div id="sceneOptions" class="scene-options"></div>
             <div class="look-uploads">
               <label class="look-upload"><span data-look="uploadBackground">Eigenes Hintergrundbild</span><input id="sceneUpload" type="file" accept="image/*"></label>
-              <label class="look-upload"><span data-look="uploadArtist">Artistbild hinzufügen</span><input id="artistUpload" type="file" accept="image/*"></label>
-              <button type="button" id="removeArtist" data-look="removeArtist" hidden>Artistbild entfernen</button>
             </div>
+            <div class="palette-edit">
+              <div id="paletteSample" class="palette-sample"><div><span class="sample-lead"></span><strong></strong><span class="sample-subline"></span><span class="sample-cta" data-look="sample">In den Warenkorb</span></div></div>
+              <div id="paletteFields"></div>
+            </div>
+            <div class="palette-actions">
+              <div role="status"><span id="paletteState"></span><span id="landingSaveState"></span> <button id="retryLandingSave" type="button" hidden data-look="retrySave"></button></div>
+              <button id="resetPalette" type="button" data-look="resetPalette"></button>
+            </div>
+          </div>
+          <div class="block shop-style">
+            <h2 data-look="pageCopy"></h2>
             <p class="look-copy-help" data-look="inheritCopy"></p>
-            <div class="look-headlines">
-              <label><span data-look="leadLabel">Überschrift</span><input id="headerLead" maxlength="120"></label>
-              <label><span data-look="accentLabel">Farbiger Text</span><input id="headerAccent" maxlength="120"></label>
-              <label class="look-subline"><span data-look="subline"></span><textarea id="description" rows="2" maxlength="1600"></textarea></label>
+            <div class="look-copy-fields">
+              <div><label for="headerLead" data-look="leadLabel">Überschrift</label><span class="copy-color" id="leadColor"></span><input id="headerLead" maxlength="120"></div>
+              <div><label for="headerAccent" data-look="accentLabel">Farbiger Text</label><span class="copy-color" id="accentColor"></span><input id="headerAccent" maxlength="120"></div>
+              <div><label for="description" data-look="subline">Unterzeile</label><span class="copy-color" id="sublineColor"></span><textarea id="description" rows="2" maxlength="1600"></textarea></div>
             </div>
             <details class="look-master"><summary data-look="masterCopy"></summary><div class="look-headlines">
               <label><span data-look="leadLabel"></span><input id="masterLead" maxlength="120" required></label>
               <label><span data-look="accentLabel"></span><input id="masterAccent" maxlength="120" required></label>
               <label class="look-subline"><span data-look="subline"></span><textarea id="masterDescription" rows="2" maxlength="1600" required></textarea></label>
             </div><button id="saveMasterCopy" type="button" data-look="saveMaster"></button> <span id="masterCopyState" role="status"></span></details>
-            <div class="palette-edit">
-              <div id="paletteSample" class="palette-sample"><img id="paletteArtist" alt="" hidden><div><span class="sample-lead"></span><strong></strong><span class="sample-cta" data-look="sample">In den Warenkorb</span></div></div>
-              <div id="paletteFields"></div>
-            </div>
-            <div class="palette-actions"><span id="paletteState" role="status"></span><button id="applyPalette" type="button" data-look="apply">Palette übernehmen</button></div>
           </div>
-
           <div class="block">
-            <div class="section-head"><h2>Titel und Gestaltung</h2><span class="count" id="chosenEdition"></span></div>
-            <div class="editor-fields">
-              <label>Titel<input id="title" maxlength="180"></label>
-              <input id="color" type="hidden" value="#c676bb">
-              <label id="legacyLayout" hidden>Layout<select id="layout"><option value="grid">Galerie</option><option value="editorial">Untereinander</option></select></label>
-            </div>
-            <details id="styleTemplates" class="media-drawer">
-              <summary data-curation="topicTitle">Vorlagenpool</summary>
-              <div class="editor-fields"><label>Gespeicherte Vorlage<select id="templates"></select></label></div>
-              <div id="templateActions" class="actions"></div>
-              <div id="topicTags" class="topic-tags" aria-label="Keywords"></div>
-              <div class="topic-compose"><label><span data-curation="topicInput">Keywords mit Komma trennen</span><input id="topicInput" maxlength="280" placeholder="Natur, romantisch, Abendlicht"></label>
-              <button id="generateThemes" type="button" data-curation="generateThemes">3 Varianten rendern</button></div>
-              <div id="topicResults" class="topic-grid" aria-live="polite"></div>
-              <details id="themePoolGroup" hidden><summary data-curation="themePool">Themen im Vorlagenpool</summary><div id="themePool" class="topic-grid"></div></details>
-              <details class="old-editions"><summary>Musikvorlagen</summary><nav id="genreTabs" aria-label="Musikstil"></nav><div id="editionChoices" aria-label="Musikvorlage wählen"></div></details>
-            </details>
+            <h2 id="savedTemplateLabel" data-look="savedTemplates"></h2>
+            <div class="template-form"><select id="templates" aria-labelledby="savedTemplateLabel"></select><span id="templateActions"></span></div>
           </div>
           <a class="next-step" href="#catalog/einladung" data-review>Einladung prüfen →</a>
         </div>
@@ -218,7 +203,7 @@
   <div class="dialog-bar"><div><small id="mediaContext"></small><strong id="mediaTitle"></strong></div><button id="closeMedia" type="button">Schließen</button></div>
   <div id="mediaView" aria-live="polite"></div><button id="retryMedia" type="button" hidden>Erneut laden</button>
 </dialog>
-<dialog id="previewDialog" aria-label="Landingpage"><div class="dialog-bar"><strong>Landingpage</strong><button id="closePreview" type="button">Schließen</button></div><div id="preview"></div></dialog>
+<dialog id="previewDialog" class="landing-preview" aria-label="Landingpage"><div class="dialog-bar"><strong>Landingpage</strong><button id="closePreview" type="button">Schließen</button></div><div id="preview"></div></dialog>
 <dialog id="adClipDialog" aria-labelledby="adClipTitle">
   <div class="dialog-bar"><strong id="adClipTitle">Videoanzeigen</strong><button type="button" data-close>Schließen</button></div>
   <label>Kampagnenmedium<select></select></label>
@@ -226,8 +211,8 @@
   <video controls playsinline hidden aria-label="Fertige Videoanzeige"></video>
 </dialog>
 <script type="importmap">
-    {"imports":{"./campaign-look.js":"./campaign-look.js?aurora=7","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=1","./campaign-storefront.js":"./campaign-storefront.js?aurora=3","./campaign-language.js":"./campaign-language.js?aurora=1","./campaign-cart.js":"./campaign-cart.js?scene=7","./campaign-downloads.js":"./campaign-downloads.js?scene=3","./campaign-theme-panel.js":"./campaign-theme-panel.js?scene=2","./campaign-templates.js":"./campaign-templates.js?aurora=21","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=1","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
+    {"imports":{"./campaign-look.js":"./campaign-look.js?aurora=8","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=4","./campaign-storefront.js":"./campaign-storefront.js?aurora=3","./campaign-language.js":"./campaign-language.js?aurora=2","./campaign-cart.js":"./campaign-cart.js?scene=7","./campaign-downloads.js":"./campaign-downloads.js?scene=3","./campaign-templates.js":"./campaign-templates.js?aurora=22","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=1","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
 </script>
-    <script type="module" src="campaign-admin.js?aurora=1"></script>
+    <script type="module" src="campaign-admin.js?aurora=6"></script>
 </body>
 </html>

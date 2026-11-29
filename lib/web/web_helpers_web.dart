@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:cloud_firestore/cloud_firestore.dart' as firestore;
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'package:file_picker/file_picker.dart';
@@ -16,6 +19,168 @@ import 'dart:html' as html;
 import 'dart:ui_web' as ui;
 
 export 'profile_clip_surface_web.dart' show profileClipSurface;
+
+void openOwnerMenuPage(Uri destination) {
+  html.window.parent?.postMessage({
+    'ownerMenuPage': destination.toString(),
+  }, Uri.base.origin);
+}
+
+void replaceOwnerToolRoute(Uri page) {
+  final params = Map.of(page.queryParameters)..remove('ui');
+  final route = Uri(
+    path: page.path,
+    queryParameters: params.isEmpty ? null : params,
+  );
+  html.window.history.replaceState(html.window.history.state, '', '#$route');
+}
+
+/// The parent owns navigation. Only the two same-origin owner documents can
+/// ask it to open the drawer or select another owner page.
+class OwnerToolFrame extends StatefulWidget {
+  const OwnerToolFrame({
+    super.key,
+    required this.page,
+    required this.active,
+    required this.interactive,
+    required this.onHeaderReady,
+    required this.onMenu,
+    required this.onOpen,
+    required this.onLocation,
+  });
+  final Uri page;
+  final bool active, interactive;
+  final VoidCallback onMenu, onHeaderReady;
+  final ValueChanged<Uri> onOpen, onLocation;
+  @override
+  State<OwnerToolFrame> createState() => _OwnerToolFrameState();
+}
+
+class _OwnerToolFrameState extends State<OwnerToolFrame> {
+  html.IFrameElement? _frame;
+  static const _ownerEvents = [
+    'load',
+    'hauau-owner-mounted',
+    'hauau-owner-menu',
+    'hauau-owner-open',
+    'hauau-owner-location',
+  ];
+
+  void _onOwnerAction(html.Event event) {
+    if (!mounted || event.currentTarget != _frame) return;
+    if (event.type == 'hauau-owner-mounted' || event.type == 'load') {
+      if (widget.active) widget.onHeaderReady();
+      return;
+    }
+    if (event.type == 'hauau-owner-menu') {
+      if (widget.active && widget.interactive) widget.onMenu();
+      return;
+    }
+    if (event is! html.CustomEvent || event.detail is! String) return;
+    final url = Uri.tryParse(event.detail as String);
+    if (url == null ||
+        url.scheme != Uri.base.scheme ||
+        url.host != Uri.base.host ||
+        url.port != Uri.base.port ||
+        !const {
+          '/promotion.html',
+          '/creator-landing.html',
+        }.contains(url.path) ||
+        [
+          'campaign',
+          'template',
+          'order',
+          'purchases',
+        ].any(url.queryParameters.containsKey)) {
+      return;
+    }
+    if (event.type == 'hauau-owner-open' &&
+        widget.active &&
+        widget.interactive) {
+      widget.onOpen(url);
+    } else if (event.type == 'hauau-owner-location' &&
+        url.path == widget.page.path) {
+      widget.onLocation(url);
+    }
+  }
+
+  void _sync() {
+    final frame = _frame;
+    if (frame == null) return;
+    final enabled = widget.active && widget.interactive;
+    frame.style.pointerEvents = enabled ? 'auto' : 'none';
+    frame.style.visibility = widget.active ? 'visible' : 'hidden';
+    if (enabled) {
+      frame.attributes.remove('inert');
+      frame.attributes.remove('aria-hidden');
+      frame.attributes.remove('tabindex');
+    } else {
+      frame.setAttribute('inert', '');
+      frame.setAttribute('aria-hidden', 'true');
+      frame.tabIndex = -1;
+    }
+    final active = widget.active.toString();
+    if (frame.getAttribute('data-hauau-owner-active') == active) return;
+    frame.setAttribute('data-hauau-owner-active', active);
+    if (widget.active) {
+      frame.dispatchEvent(html.Event('hauau-owner-active'));
+    } else {
+      frame.contentWindow?.postMessage('owner-pause', Uri.base.origin);
+    }
+  }
+
+  @override
+  void didUpdateWidget(OwnerToolFrame oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active ||
+        oldWidget.interactive != widget.interactive) {
+      _sync();
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final type in _ownerEvents) {
+      _frame?.removeEventListener(type, _onOwnerAction);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => HtmlElementView.fromTagName(
+    tagName: 'iframe',
+    onElementCreated: (element) {
+      final frame = element as html.IFrameElement;
+      _frame = frame;
+      for (final type in _ownerEvents) {
+        frame.addEventListener(type, _onOwnerAction);
+      }
+      frame.setAttribute('data-hauau-owner-tool', '');
+      if (['localhost', '127.0.0.1', '[::1]', '::1'].contains(Uri.base.host)) {
+        final options = Firebase.app().options;
+        frame.setAttribute(
+          'data-hauau-firebase',
+          jsonEncode({
+            'projectId': options.projectId,
+            'appId': options.appId,
+            'apiKey': options.apiKey,
+            'authDomain': options.authDomain,
+            'storageBucket': options.storageBucket,
+            'messagingSenderId': options.messagingSenderId,
+          }),
+        );
+      }
+      frame.style.border = '0';
+      frame.style.width = '100%';
+      frame.style.height = '100%';
+      frame.title = widget.page.path == '/creator-landing.html'
+          ? 'Landingpages'
+          : 'Kampagnenangebote';
+      frame.src = widget.page.toString();
+      _sync();
+    },
+  );
+}
 
 void releaseVideoBlob(String url) => web.URL.revokeObjectURL(url);
 
@@ -170,6 +335,84 @@ Future<void> ensurePdfJs() async {
 
 bool get hasAvatarListStart =>
     html.document.getElementById('avatar-list-start') != null;
+bool get hasVisibleAvatarListStart =>
+    html.document.getElementById('avatar-list-start')?.hidden == false;
+
+@JS('hauauSubscribeAvatarRows')
+external JSFunction? _subscribeAvatarRows(
+  JSString project,
+  JSString uid,
+  JSNumber login,
+  JSFunction callback,
+);
+
+Object? _avatarField(Object? key, Object? value) {
+  if (value is! Map || value[r'$hauau.firestore'] is! List) return value;
+  final fields = value[r'$hauau.firestore'] as List;
+  return switch (fields) {
+    ['time', int seconds, int nanos] => firestore.Timestamp(seconds, nanos),
+    ['geo', num lat, num lng] => firestore.GeoPoint(
+      lat.toDouble(),
+      lng.toDouble(),
+    ),
+    ['bytes', String encoded] => firestore.Blob(base64Decode(encoded)),
+    ['ref', String path] => firestore.FirebaseFirestore.instance.doc(path),
+    ['vector', List values] => firestore.VectorValue([
+      for (final n in values) (n as num).toDouble(),
+    ]),
+    ['number', String number] => double.parse(number),
+    ['map', List pairs] => <String, dynamic>{
+      for (final pair in pairs) pair[0] as String: pair[1],
+    },
+    _ => throw const FormatException('Unsupported Firestore value'),
+  };
+}
+
+/// Only verified server snapshots produce rows. A normally closed worker
+/// stream hands ownership back to the standard FlutterFire listener.
+Stream<List<Map<String, dynamic>>?>? subscribeAvatarRows(
+  String project,
+  String uid,
+  int login,
+) {
+  if (!globalContext.has('hauauSubscribeAvatarRows')) return null;
+  final controller = StreamController<List<Map<String, dynamic>>?>();
+  void receive(JSString kind, JSString payload) {
+    if (controller.isClosed) return;
+    switch (kind.toDart) {
+      case 'rows':
+        try {
+          final values =
+              jsonDecode(payload.toDart, reviver: _avatarField) as List;
+          controller.add(values.cast<Map<String, dynamic>>());
+        } catch (error, stack) {
+          controller.addError(error, stack);
+          controller.close();
+        }
+      case 'pending':
+        controller.add(null);
+      case 'error':
+        controller.addError(
+          FirebaseException(plugin: 'cloud_firestore', code: payload.toDart),
+        );
+        controller.close();
+      case 'fallback':
+        controller.close();
+    }
+  }
+
+  final stop = _subscribeAvatarRows(
+    project.toJS,
+    uid.toJS,
+    login.toJS,
+    receive.toJS,
+  );
+  if (stop == null) return null;
+  controller.onCancel = () {
+    stop.callAsFunction();
+  };
+  return controller.stream;
+}
 
 Stream<bool> get browserConnectivity => Stream.multi((sink) {
   final offline = html.window.onOffline.listen((_) => sink.addSync(false));
@@ -180,6 +423,72 @@ Stream<bool> get browserConnectivity => Stream.multi((sink) {
     await online.cancel();
   };
 });
+
+@JS('hauauUpdateNavigation')
+external JSFunction? get _updateNavigation;
+@JS('hauauReleaseNavigation')
+external JSFunction? get _releaseNavigation;
+
+class BrowserNavigationBar extends StatefulWidget {
+  const BrowserNavigationBar({
+    super.key,
+    required this.active,
+    required this.selected,
+    required this.direction,
+    required this.labels,
+    required this.onSelect,
+  });
+  final bool active;
+  final int selected;
+  final TextDirection direction;
+  final Map<String, String> labels;
+  final ValueChanged<int> onSelect;
+  @override
+  State<BrowserNavigationBar> createState() => _BrowserNavigationBarState();
+}
+
+class _BrowserNavigationBarState extends State<BrowserNavigationBar> {
+  web.HTMLElement? _slot;
+  late final JSFunction _select = ((int index) {
+    if (mounted && widget.active && index >= 0 && index < 4) {
+      widget.onSelect(index);
+    }
+  }).toJS;
+
+  void _sync() {
+    _updateNavigation?.callAsFunction(
+      null,
+      _select,
+      _slot,
+      {
+        'active': widget.active,
+        'selected': widget.selected,
+        'labels': widget.labels,
+        'direction': widget.direction.name,
+      }.jsify(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _releaseNavigation?.callAsFunction(null, _select);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _sync();
+    return HtmlElementView.fromTagName(
+      tagName: 'div',
+      onElementCreated: (element) {
+        _slot = element as web.HTMLElement;
+        _slot!.style.width = '100%';
+        _slot!.style.height = '100%';
+        _sync();
+      },
+    );
+  }
+}
 
 @JS('hauauRenderAvatarList')
 external JSFunction? get _avatarListRenderer;
@@ -205,9 +514,15 @@ class _BrowserAvatarListState extends State<BrowserAvatarList> {
     if (mounted) widget.onAction(action, value);
   }).toJS;
 
+  @override
+  void initState() {
+    super.initState();
+    if (widget.data['previewOwner'] != null) _render();
+  }
+
   void _render() {
     final target = _target;
-    if (target != null && mounted) {
+    if (mounted && (target != null || widget.data['previewOwner'] != null)) {
       _avatarListRenderer?.callAsFunction(
         null,
         target,
@@ -252,6 +567,12 @@ String? get avatarListStartAction =>
     html.document.getElementById('avatar-list-start')?.dataset['listAction'];
 
 bool get hasHomeStart => html.document.getElementById('home-start') != null;
+bool get hasSectionStart =>
+    html.document.getElementById('section-start') != null;
+void finishSectionStart() =>
+    html.document.getElementById('section-start')?.remove();
+String? takeStartupTab() =>
+    html.document.documentElement?.dataset.remove('hauauNextTab');
 
 bool finishHomeStart() {
   final host = html.document.getElementById('home-start');
@@ -276,20 +597,27 @@ void replaceHomeTabRoute(String path) {
     '/avatar-list',
     '/favorites',
     '/moments',
+    '/my-profile',
   }.contains(path)) {
     return;
   }
   final location = html.window.location;
   final hash = location.hash;
   final queryStart = hash.indexOf('?');
-  final query = queryStart < 0 ? '' : hash.substring(queryStart);
+  final ownerTool =
+      hash.startsWith('#/creator-landing.html') ||
+      hash.startsWith('#/promotion.html');
+  final query = queryStart < 0 || ownerTool ? '' : hash.substring(queryStart);
   final next = '#$path$query';
   if (next != hash) {
     html.window.history.replaceState(html.window.history.state, '', next);
   }
 }
 
-(String, bool) finishAvatarListStart({String? locale}) {
+(String, bool) finishAvatarListStart({
+  String? locale,
+  bool keepForReturn = false,
+}) {
   final host = html.document.getElementById('avatar-list-start');
   final field = host?.querySelector('input') as html.InputElement?;
   final search = field?.value ?? '';
@@ -298,7 +626,11 @@ void replaceHomeTabRoute(String path) {
       (field == html.document.activeElement ||
           field.dataset['restoreFocus'] == 'true');
   if (locale != null) setSessionStorage('hauau.avatarListLocale', locale);
-  host?.remove();
+  if (keepForReturn) {
+    host?.hidden = true;
+  } else {
+    host?.remove();
+  }
   return (search, focused);
 }
 
@@ -400,8 +732,15 @@ Future<void> openNewTab(String url) async {
   } catch (_) {}
 }
 
-void replaceWithAdminPage() =>
-    html.window.location.replace('/kampagnen-admin.html');
+void replaceWithAdminPage({bool verifyEmail = false}) {
+  final section = Uri.base.queryParameters['adminSection'];
+  final target = Uri(
+    path: '/kampagnen-admin.html',
+    queryParameters: verifyEmail ? {'verify': '1'} : null,
+    fragment: section,
+  );
+  html.window.location.replace(target.toString());
+}
 
 Future<void> navigateTo(String url) async {
   try {

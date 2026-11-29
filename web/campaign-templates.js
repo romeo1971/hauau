@@ -175,7 +175,6 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
   if(!look.colors)analyzeScene(sceneUrl(look)).then(colors=>paintLook(root,look,colors)).catch(()=>{});
   const hero=element('header','shop-hero'),brand=element('a','shop-brand');brand.href='/';
   const mark=element('img');mark.src='assets/assets/logo/logo_hauau.png';mark.alt='Hauau';brand.append(mark);
-  if(look.artist){const artist=element('img','shop-artist');artist.src=look.artist;artist.alt='';hero.append(artist);}
   const copy=element('div','shop-head-copy'),title=element('h1');
   const oldTitle=!page.look&&page.title&&page.title!==preset?.name&&page.title!==preset?.page.title&&!page.title.endsWith(' · Hauau-Auswahl');
   const first=look.lead??(oldTitle?page.title:t('defaultLead',defaultLead));
@@ -258,7 +257,7 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
     };
     if(item?.thumbnail){
       const img=element('img');img.alt='';img.referrerPolicy='no-referrer';
-      img.onload=()=>{sleeve.replaceChildren(img);paintArtwork(img);};img.src=item.thumbnail;
+      img.onload=()=>{if(!sleeve.querySelector('[data-full-photo]'))sleeve.replaceChildren(img);paintArtwork(img);};img.src=item.thumbnail;
     }
     if(item&&actions)actions({card:frame,sleeve,body,item,index,price,priceDetail,credit,questions,listen,paintArtwork,updateAttribution,tab});
     if(rows.length>1){

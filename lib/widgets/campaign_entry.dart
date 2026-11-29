@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../models/media_models.dart';
 import '../services/localization_service.dart';
+import '../services/owner_start_session.dart';
 import 'media_purchase_dialog.dart';
 
 Future<Map<String, dynamic>> promotion(
@@ -31,7 +32,8 @@ Uri ownerOfferPage() {
 }
 
 class CreatorPagesButton extends StatelessWidget {
-  const CreatorPagesButton({super.key});
+  const CreatorPagesButton({super.key, this.openPage});
+  final ValueChanged<Uri>? openPage;
 
   @override
   Widget build(BuildContext context) {
@@ -40,24 +42,66 @@ class CreatorPagesButton extends StatelessWidget {
     return ListTile(
       leading: const Icon(Icons.web_outlined),
       title: Text(title == 'creatorLanding.heading' ? 'Landingpages' : title),
-      onTap: () => launchUrl(
+      onTap: () => _openOwnerPage(
         ownerOfferPage()
             .resolve('/creator-landing.html')
             .replace(queryParameters: {'lang': locale.activeCode}),
-        mode: LaunchMode.externalApplication,
+        openPage,
       ),
     );
   }
 }
 
+void _openOwnerPage(Uri page, ValueChanged<Uri>? openPage) {
+  // Old installations may still have the standalone HTML cached at this URL.
+  final destination = page.replace(
+    queryParameters: {...page.queryParameters, 'ui': 'app'},
+  );
+  if (openPage != null) {
+    openPage(destination);
+  } else {
+    launchUrl(destination, mode: LaunchMode.externalApplication);
+  }
+}
+
 class OwnerOffersButton extends StatefulWidget {
-  const OwnerOffersButton({super.key});
+  const OwnerOffersButton({super.key, this.openPage});
+  final ValueChanged<Uri>? openPage;
   @override
   State<OwnerOffersButton> createState() => _OwnerOffersButtonState();
 }
 
 class _OwnerOffersButtonState extends State<OwnerOffersButton> {
-  late final available = promotion('hasInvitations');
+  // Drawers are disposed when closed. Keep only visibility of the generic
+  // link for this sign-in. Offer titles still come from the active inbox.
+  static OwnerLogin? _lastOwner;
+  static bool? _lastAvailable;
+  static Future<bool>? _checking;
+  late final owner = currentOwnerLogin();
+  late final available = _checkAvailability();
+
+  Future<bool> _checkAvailability() {
+    if (owner != _lastOwner) {
+      _lastOwner = owner;
+      _lastAvailable = null;
+      _checking = null;
+    }
+    return _checking ??= _readAvailability();
+  }
+
+  Future<bool> _readAvailability() async {
+    try {
+      final response = await promotion('hasInvitations');
+      if (_lastOwner != owner || currentOwnerLogin() != owner) return false;
+      return _lastAvailable = response['available'] == true;
+    } catch (_) {
+      if (_lastOwner == owner) _lastAvailable = null;
+      rethrow;
+    } finally {
+      if (_lastOwner == owner) _checking = null;
+    }
+  }
+
   late final inbox = FirebaseFirestore.instance
       .collection('users')
       .doc(FirebaseAuth.instance.currentUser!.uid)
@@ -72,8 +116,7 @@ class _OwnerOffersButtonState extends State<OwnerOffersButton> {
     final all = ListTile(
       leading: const Icon(Icons.campaign_outlined),
       title: Text(label),
-      onTap: () =>
-          launchUrl(ownerOfferPage(), mode: LaunchMode.externalApplication),
+      onTap: () => _openOwnerPage(ownerOfferPage(), widget.openPage),
     );
     return StreamBuilder(
       stream: inbox,
@@ -82,8 +125,23 @@ class _OwnerOffersButtonState extends State<OwnerOffersButton> {
         if (messages == null || messages.isEmpty) {
           return FutureBuilder(
             future: available,
-            builder: (context, old) =>
-                old.data?['available'] == true ? all : const SizedBox.shrink(),
+            initialData: owner == _lastOwner ? _lastAvailable : null,
+            builder: (context, access) {
+              if (access.data == true) return all;
+              if (access.connectionState == ConnectionState.waiting &&
+                  access.data == null) {
+                // Reserve the real tile's height while resolving first access
+                // so a click here cannot land on the payments row underneath.
+                return Visibility(
+                  visible: false,
+                  maintainState: true,
+                  maintainAnimation: true,
+                  maintainSize: true,
+                  child: all,
+                );
+              }
+              return const SizedBox.shrink();
+            },
           );
         }
         return Column(
@@ -94,11 +152,11 @@ class _OwnerOffersButtonState extends State<OwnerOffersButton> {
                 leading: const Icon(Icons.mail_outline),
                 title: Text(message.data()['title'] as String),
                 subtitle: Text((message.data()['media'] as List).join(' · ')),
-                onTap: () => launchUrl(
+                onTap: () => _openOwnerPage(
                   ownerOfferPage().replace(
                     queryParameters: {'offer': message.id},
                   ),
-                  mode: LaunchMode.externalApplication,
+                  widget.openPage,
                 ),
               ),
           ],

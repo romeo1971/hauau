@@ -15,13 +15,14 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
   await assert.rejects(spendServiceCredits.run({auth:{uid:'paused'},data:{service:'liveAvatar'}}),{code:'unavailable'});
   await assert.rejects(createPaidLiveAvatar.run({auth:{uid:'paused'},data:{}}),{code:'unavailable'});
   process.env.LIVE_VOICE_CHAT='1';
-  async function fixture() {
+  async function fixture(quote={credits:250,creditUnit:'cent'}) {
     const user = db.collection('users').doc(), avatar = db.collection('avatars').doc(), requestId = 'request';
+    // A historical wallet is migrated on the first charge. Its 40 old units are 400 cent credits.
     await Promise.all([user.set({credits:40}), avatar.set({userId:user.id})]);
     const call = data => ({data,auth:{uid:user.id}});
     const asset = 'https://storage.googleapis.com/demo-avatar-handoff.appspot.com/avatars/' + avatar.id + '/';
     const payment = generationRef(user.id, requestId);
-    const spend = () => spendServiceCredits.run(call({credits:25, service:'liveAvatar', avatarId:avatar.id,
+    const spend = () => spendServiceCredits.run(call({...quote, service:'liveAvatar', avatarId:avatar.id,
       metadata:{model:'expressive'}, generationRequestId:requestId}));
     await spend();
     return {user, avatar, payment, spend,
@@ -39,11 +40,14 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
   async function refunded(f) {
     const user = await f.user.get(), receipt = await f.payment.get();
     assert.equal(receipt.get('state'), 'refunded');
-    assert.equal(user.get('credits'), 40);
+    assert.equal(user.get('walletVersion'), 2);
+    assert.equal(user.get('credits'), 400);
     assert.equal(user.get('creditsSpent'), 0);
     const txs = await f.user.collection('transactions').get();
     assert.equal(txs.size, 2);
     const refund = txs.docs.find(d => d.get('type') === 'service_refund');
+    assert.equal(refund.get('credits'), 250);
+    assert.equal(refund.get('creditUnit'), 'cent');
     assert.equal(refund.id, receipt.get('refundTransactionId'));
     assert.equal(refund.get('originalTransactionId'), receipt.get('transactionId'));
     assert.equal(txs.docs.find(d => d.id !== refund.id).get('status'),'refunded');
@@ -88,7 +92,7 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
     assert.equal((await f.status()).agentId, 'provider-id');
     await Promise.all([f.create(),f.spend()]);
     assert.deepEqual([submissions,polls],[1,1]);
-    assert.equal((await f.user.get()).get('credits'),15);
+    assert.equal((await f.user.get()).get('credits'),150);
     assert.equal((await f.user.collection('transactions').get()).size,1);
   });
   await t.test('submitted orders publish or refund after the app closes', async t => {
@@ -101,15 +105,15 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
     await reconcileLiveAvatarPayments(Date.now());
     assert.equal((await ok.avatar.get()).get('liveAvatar.agentId'),'job-0');
     assert.equal((await ok.payment.get()).get('state'),'ready');
-    assert.equal((await ok.user.get()).get('credits'),15);
+    assert.equal((await ok.user.get()).get('credits'),150);
     assert.equal((await old.avatar.get()).get('liveAvatar.agentId'),'newer');
     assert.equal((await gone.avatar.get()).exists,false);
     await refunded(bad);
     await refunded(gone);
   });
   await t.test('a legacy ready receipt can publish on replay', async () => {
-    const f = await fixture();
-    await f.payment.update({state:'ready', agentId:'older-client'});
+    const f = await fixture({credits:25});
+    await f.payment.update({state:'ready',agentId:'older-client',credits:25,creditUnit:admin.firestore.FieldValue.delete()});
     await f.status();
     await f.create();
     assert.equal((await f.avatar.get()).get('liveAvatar.agentId'),'older-client');

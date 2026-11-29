@@ -861,7 +861,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         avatarId = avatars.first.id;
       }
       _effectiveAvatarId = avatarId;
-      final visit = AvatarSectionSession.resumeGallery(avatarId);
+      final visit = AvatarSectionSession.forCurrentOwner(avatarId);
       _watchGalleryVisit(visit, generation);
       if (previousAvatar != avatarId && visit != null) {
         _mediaTab = visit.galleryTab;

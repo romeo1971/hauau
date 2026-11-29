@@ -51,7 +51,7 @@ class Ref:
 
 class ChatTurnTest(unittest.TestCase):
     def setUp(self):
-        spec = importlib.util.spec_from_file_location("isolated_chat_turn", TURN)
+        spec = importlib.util.spec_from_file_location("backend.app.isolated_chat_turn", TURN)
         module = importlib.util.module_from_spec(spec)
         modules = {
             "fastapi": SimpleNamespace(HTTPException=HttpError),

@@ -3,9 +3,46 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/avatar_data.dart';
+import 'package:sunriza26/screens/avatar_list_screen.dart';
 import 'package:sunriza26/services/owner_start_session.dart';
 
 void main() {
+  test(
+    'finished avatars precede every unfinished avatar across list pages',
+    () {
+      OwnerAvatarRow row(String id, {bool unfinished = false}) =>
+          OwnerAvatarRow(
+            id: id,
+            fullName: id,
+            nickname: null,
+            isPublic: false,
+            needsMediaSetup: unfinished,
+          );
+      final guide = row('guide', unfinished: true);
+      final rows = [
+        guide,
+        row('a'),
+        row('unfinished', unfinished: true),
+        row('b'),
+        row('c'),
+        row('d'),
+        row('e'),
+      ];
+      final first = avatarListPage(rows, guide.id, 0);
+      expect(first.pages, 2);
+      expect(first.cards.map((r) => r.id), ['a', 'b', 'c', 'd']);
+      expect(first.guide, isNull);
+      final second = avatarListPage(rows, guide.id, 1);
+      expect(second.cards.map((r) => r.id), ['e', 'unfinished']);
+      expect(second.guide, same(guide));
+      final search = avatarListPage([rows[1]], guide.id, 1);
+      expect(search.page, 0);
+      expect(search.guide, isNull);
+      final onlyGuide = avatarListPage([guide], guide.id, 0);
+      expect(onlyGuide.cards, isEmpty);
+      expect(onlyGuide.guide, same(guide));
+    },
+  );
   const alice = (project: 'example', uid: 'alice', login: 100);
   const bob = (project: 'example', uid: 'bob', login: 101);
   const again = (project: 'example', uid: 'alice', login: 102);
@@ -91,16 +128,67 @@ void main() {
     },
   );
 
-  test('a refreshed tab stores only a portrait reference and onboarding', () {
+  test(
+    'reconfirming the same list after reload leaves the cached rows intact',
+    () {
+      final row = avatar('alice').copyWith(imageUrls: ['photo']);
+      bind(alice).saveList([row]);
+      final writes = <String>[];
+      final removals = <String>[];
+      now = now.add(const Duration(seconds: 1));
+      final reloaded = OwnerStartSession.bound(
+        alice,
+        current: () => current,
+        now: () => now,
+        read: (key) => tab[key],
+        write: (key, value) {
+          writes.add(key);
+          tab[key] = value;
+        },
+        remove: (key) {
+          removals.add(key);
+          tab.remove(key);
+        },
+      );
+      reloaded.saveList([row.copyWith(lastMessage: 'changed privately')]);
+      expect(removals, isEmpty);
+      expect(writes, isEmpty);
+      reloaded.saveList([row.copyWith(nickname: 'Renamed')]);
+      expect(writes, hasLength(1));
+      expect(portraitEntries(alice)!.single['preview']['nickname'], 'Renamed');
+      reloaded.saveList([]);
+      reloaded.saveList([]);
+      expect(writes, hasLength(2));
+      expect(portraitEntries(alice), isEmpty);
+    },
+  );
+
+  test('only finished rows carry a display preview for this sign-in', () {
     final first = bind(alice);
     first.saveProfile(true, 'card');
-    first.saveList([avatar('alice')]);
+    final pending = avatar('alice');
+    final complete = pending.copyWith(
+      id: 'ready',
+      imageUrls: ['https://test.invalid/photo'],
+    );
+    first.saveList([pending, complete]);
     final reloaded = bind(alice);
     expect(reloaded.profile, (onboarded: true, activeGuideId: 'card'));
     final json = jsonDecode(
       tab.entries.singleWhere((e) => e.key.endsWith('.list')).value,
     );
-    expect((json['data'].single as Map).keys, unorderedEquals(['id']));
+    final rows = json['data'] as List;
+    expect(rows.first, {'id': 'card'});
+    expect(rows.last, {
+      'id': 'ready',
+      'photoKey': OwnerAvatarRow.live(complete).photoKey(alice),
+      'preview': {
+        'name': complete.fullName,
+        'nickname': 'Test',
+        'public': false,
+      },
+    });
+    expect(tab.values.join(), isNot(contains('https://test.invalid')));
     expect(tab.values.join(), isNot(contains('private')));
   });
 
@@ -150,24 +238,21 @@ void main() {
     });
   }
 
-  test(
-    'navigation hints survive reload without retaining private display data',
-    () {
-      final session = bind(alice)
-        ..saveProfile(true, 'card')
-        ..saveList([avatar('alice')]);
-      now = now.add(const Duration(minutes: 10));
-      final reloaded = bind(alice);
-      expect(reloaded.profile, (onboarded: true, activeGuideId: 'card'));
-      expect(portraitEntries(alice), [
-        {'id': 'card'},
-      ]);
-      expect(tab.values.join(), isNot(contains('Example')));
-      current = again;
-      expect(session.profile, isNull);
-      expect(bind(again).profile, isNull);
-    },
-  );
+  test('an unfinished avatar keeps only its ID across reloads', () {
+    final session = bind(alice)
+      ..saveProfile(true, 'card')
+      ..saveList([avatar('alice')]);
+    now = now.add(const Duration(minutes: 10));
+    final reloaded = bind(alice);
+    expect(reloaded.profile, (onboarded: true, activeGuideId: 'card'));
+    expect(portraitEntries(alice), [
+      {'id': 'card'},
+    ]);
+    expect(tab.values.join(), isNot(contains('Example')));
+    current = again;
+    expect(session.profile, isNull);
+    expect(bind(again).profile, isNull);
+  });
 
   test('future and corrupt entries are discarded', () {
     final session = bind(alice)..saveProfile(true, null);

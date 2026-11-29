@@ -50,9 +50,11 @@ class OwnerAvatarRow {
     return '${_portraitPrefix(owner)}$revision';
   }
 
-  Map<String, dynamic> _portraitEntry(OwnerLogin owner) => {
+  Map<String, dynamic> _previewEntry(OwnerLogin owner) => {
     'id': id,
     'photoKey': ?photoKey(owner),
+    if (!needsMediaSetup)
+      'preview': {'name': fullName, 'nickname': ?nickname, 'public': isPublic},
   };
 }
 
@@ -216,11 +218,12 @@ class OwnerStartSession {
       return;
     }
     final rows = avatars.map(OwnerAvatarRow.live).toList();
-    // Cache decoded image revisions only. Display names come from the listener.
-    final projection = [for (final row in rows) row._portraitEntry(owner)];
+    final projection = [for (final row in rows) row._previewEntry(owner)];
     _dropOldPortraits(
       projection.map((row) => row['photoKey']).whereType<String>().toSet(),
     );
+    final saved = _read('list');
+    if (saved is List && jsonEncode(saved) == jsonEncode(projection)) return;
     _write('list', projection);
   }
 
