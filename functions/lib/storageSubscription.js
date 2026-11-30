@@ -260,7 +260,11 @@ exports.manageStorageSubscription = (0, https_1.onCall)({ region: 'us-central1',
             await releaseOrder(order);
             return { status: 'none', ...await summary() };
         }
-        return { status: 'open', plan: order.get('plan'), orderId, ...(action === 'start' && { url: session.url }), ...await summary() };
+        return { status: 'open', plan: order.get('plan'), orderId, ...(action === 'start' && {
+                url: session.url,
+                // A resumed order can have a different return host from the open editor.
+                returnOrigin: new URL(session.success_url || order.get('returnBase')).origin,
+            }), ...await summary() };
     }
     if (order.get('plan') === 'year') {
         const until = await settleStorageYear(stripe, session);

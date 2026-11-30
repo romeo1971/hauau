@@ -9,6 +9,7 @@ import '../services/public_avatar_service.dart';
 import 'package:flutter/material.dart';
 import '../widgets/seller_disclosure.dart';
 import '../widgets/campaign_entry.dart';
+import '../widgets/chat_ad_banner.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import 'dart:async';
@@ -63,20 +64,33 @@ class AvatarChatScreen extends StatelessWidget {
   final String? avatarId; // Optional: Für Overlay-Chat
   final VoidCallback? onClose; // Optional: Für Overlay-Chat
 
-  const AvatarChatScreen({super.key, this.avatarId, this.onClose});
+  final bool restoreHistory;
+  const AvatarChatScreen({
+    super.key,
+    this.avatarId,
+    this.onClose,
+    this.restoreHistory = false,
+  });
 
   @override
   Widget build(BuildContext context) => AccountSessionView(
     child: _AccountChat(
       avatarId: avatarId,
       onClose: onClose,
+      restoreHistory: restoreHistory,
       key: ValueKey(avatarId),
     ),
   );
 }
 
 class _AccountChat extends StatefulWidget {
-  const _AccountChat({super.key, this.avatarId, this.onClose});
+  const _AccountChat({
+    super.key,
+    this.avatarId,
+    this.onClose,
+    required this.restoreHistory,
+  });
+  final bool restoreHistory;
   final String? avatarId;
   final VoidCallback? onClose;
 
@@ -100,6 +114,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   bool _isRecording = false;
   bool _isTyping = false;
   bool _sendingTurn = false;
+  String? _answeredAdTurn;
   ({String uid, String avatar, String text, String id})? _retryTurn;
   bool _isProcessingResponse =
       false; // Gesamter Response-Zyklus (bis TTS/Streaming fertig)
@@ -750,18 +765,18 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
   StreamSubscription<Map<String, dynamic>?>? _avatarSub;
 
-  Completer<void>? _initialAvatar;
+  bool _loadingAvatar = true;
+  int _chatGeneration = 0;
+  int _avatarRead = 0;
   final _heroProfile = StreamController<AvatarData?>.broadcast();
-  Future<void> _startAvatarListener(String avatarId) {
+  void _startAvatarListener(String avatarId) {
+    final revision = ++_avatarRead;
     _avatarSub?.cancel();
-    if (_initialAvatar?.isCompleted == false) _initialAvatar!.complete();
-    final initial = _initialAvatar = Completer<void>();
-    void ready() {
-      if (!initial.isCompleted) initial.complete();
-    }
+    setState(() => _loadingAvatar = true);
 
     void clearProfile() {
-      if (!mounted) return;
+      if (!mounted || _avatarRead != revision) return;
+      ++_chatGeneration;
       _heroProfile.add(null);
       _stopImageTimer();
       if (_avatarData != null) {
@@ -779,6 +794,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
         }
       }
       setState(() {
+        _loadingAvatar = false;
         _avatarData = null;
         _isLoadingMore = false;
         _isProcessingResponse = false;
@@ -795,29 +811,28 @@ class _AvatarChatScreenState extends State<_AccountChat>
     _avatarSub = PublicAvatarService.watchReadable(avatarId, playback: true)
         .listen(
           (profile) {
-            if (!mounted) return;
+            if (!mounted || _avatarRead != revision) return;
             if (profile == null) {
-              ready();
               clearProfile();
               return;
             }
             final data = AvatarData.fromMap(profile);
+            final initialize = _avatarData == null;
             _heroProfile.add(data);
             setState(() {
+              _loadingAvatar = false;
               _avatarData = data;
               _voiceCloneEnabled =
                   (data.training?['voiceCloneChatEnabled'] as bool?) ?? true;
             });
             _loadAndStartImageTimeline(avatarId, profile);
-            ready();
+            if (initialize) {
+              unawaited(_initializeChat(++_chatGeneration));
+            }
           },
-          onError: (Object _) {
-            clearProfile();
-            ready();
-          },
-          onDone: ready,
+          onError: (Object _) => clearProfile(),
+          onDone: clearProfile,
         );
-    return initial.future;
   }
 
   @override
@@ -943,139 +958,145 @@ class _AvatarChatScreenState extends State<_AccountChat>
       setState(() {});
     });
 
-    // Empfange AvatarData SOFORT (synchron) von der vorherigen Seite
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      final args = ModalRoute.of(context)?.settings.arguments;
+      final id = widget.avatarId;
+      if (id != null) _startAvatarListener(id);
+    });
+  }
 
-      // SOFORT setzen, wenn als Argument übergeben (KEIN await!)
-      final avatarId = args is AvatarData ? args.id : widget.avatarId;
-      if (avatarId != null && _avatarData == null) {
-        await _startAvatarListener(avatarId);
-        if (!mounted) return;
+  Future<void> _initializeChat(int generation) async {
+    bool current() =>
+        mounted && _chatGeneration == generation && _avatarData != null;
+    final resume = _historyLoaded || _messages.isNotEmpty;
+    if (_avatarData != null) {
+      // VoiceId robust ermitteln (alle möglichen Felder)
+      _cachedVoiceId =
+          (_avatarData?.training?['voice']?['elevenVoiceId'] as String?) ??
+          (_avatarData?.training?['voice']?['cloneVoiceId'] as String?) ??
+          (_avatarData?.training?['elevenVoiceId'] as String?) ??
+          (_avatarData?.training?['cloneVoiceId'] as String?);
+      debugPrint('Voice settings loaded');
+
+      // Prüfe ob Input gesperrt bleiben soll (NUR bei BitHuman/ElevenLabs)
+      final willHaveTTS = _cachedVoiceId != null && _cachedVoiceId!.isNotEmpty;
+      final dynamicsCheck =
+          _avatarData?.dynamics?['basic'] as Map<String, dynamic>?;
+      final willHaveBitHuman =
+          (dynamicsCheck?['idleVideoUrl'] as String?)?.trim().isNotEmpty ==
+          true;
+
+      // Sofort freigeben wenn KEINE TTS
+      if (!willHaveTTS && !willHaveBitHuman) {
+        debugPrint('🔓 Kein TTS/BitHuman → Input sofort freigegeben');
+        setState(() => _isGreetingInProgress = false);
+      } else {
+        debugPrint(
+          '🔒 TTS/BitHuman detected → Input bleibt gesperrt bis Greeting fertig',
+        );
       }
 
-      // Weiter mit Loading + Greeting
-      if (_avatarData != null) {
-        // VoiceId robust ermitteln (alle möglichen Felder)
-        _cachedVoiceId =
-            (_avatarData?.training?['voice']?['elevenVoiceId'] as String?) ??
-            (_avatarData?.training?['voice']?['cloneVoiceId'] as String?) ??
-            (_avatarData?.training?['elevenVoiceId'] as String?) ??
-            (_avatarData?.training?['cloneVoiceId'] as String?);
-        debugPrint('Voice settings loaded');
+      // Falls noch NULL: sofort aus User-Firestore nachladen
+      if (_cachedVoiceId == null || _cachedVoiceId!.isEmpty) {
+        _cachedVoiceId = await _reloadVoiceIdFromFirestore();
+        if (!current()) return;
+        debugPrint('Voice settings refreshed');
+      }
 
-        // Prüfe ob Input gesperrt bleiben soll (NUR bei BitHuman/ElevenLabs)
-        final willHaveTTS =
-            _cachedVoiceId != null && _cachedVoiceId!.isNotEmpty;
-        final dynamicsCheck =
-            _avatarData?.dynamics?['basic'] as Map<String, dynamic>?;
-        final willHaveBitHuman =
-            (dynamicsCheck?['idleVideoUrl'] as String?)?.trim().isNotEmpty ==
+      // Precache Hero-Image für nahtlosen Übergang
+      final heroUrl = _avatarData?.avatarImageUrl;
+      if (heroUrl != null && heroUrl.isNotEmpty && mounted) {
+        precacheImage(NetworkImage(heroUrl), context);
+      }
+
+      await _loadPartnerName();
+      if (!current()) return;
+      // Lipsync warm-up: WS vor der Begrüßung initialisieren (verhindert Stille bei 1. Audio)
+      try {
+        if (liveVoiceChat) await _lipsync.warmUp();
+      } catch (_) {}
+      if (!current()) return;
+      final manual = (dotenv.env['LIVEKIT_MANUAL_START'] ?? '').trim() == '1';
+
+      // Auto‑Greeting aktiv (kostengünstig)
+      final greet = (_avatarData?.greetingText?.trim().isNotEmpty == true)
+          ? _avatarData!.greetingText!
+          : ((_partnerName ?? '').isNotEmpty
+                ? _friendlyGreet(_partnerName ?? '')
+                : 'Hallo, schön, dass Du vorbeischaust. Magst Du mir Deinen Namen verraten?');
+
+      if (widget.restoreHistory && !_historyLoaded) {
+        await _loadMoreMessages();
+        if (!current()) return;
+        setState(() => _historyLoaded = true);
+      } else {
+        unawaited(_loadInitialMessages());
+      }
+      final restoredConversation =
+          resume || (widget.restoreHistory && _messages.isNotEmpty);
+
+      // Timeline initialisieren (Audio Cover Slider)
+      _initTimeline();
+
+      // Video laden; danach Greeting abspielen
+      _initLiveAvatar(_avatarData!.id).then((_) async {
+        if (!current()) return;
+
+        final lipsyncEnabled =
+            (_avatarData?.training?['lipsyncEnabled'] as bool?) ?? true;
+        final hasAgent =
+            (_avatarData?.liveAvatar?['agentId'] as String?)?.isNotEmpty ==
             true;
+        if (liveVoiceChat &&
+            !manual &&
+            (_hasIdleDynamics || hasAgent) &&
+            lipsyncEnabled) {
+          await _maybeJoinLiveKit();
 
-        // Sofort freigeben wenn KEINE TTS
-        if (!willHaveTTS && !willHaveBitHuman) {
-          debugPrint('🔓 Kein TTS/BitHuman → Input sofort freigegeben');
-          setState(() => _isGreetingInProgress = false);
-        } else {
-          debugPrint(
-            '🔒 TTS/BitHuman detected → Input bleibt gesperrt bis Greeting fertig',
-          );
-        }
-
-        // Falls noch NULL: sofort aus User-Firestore nachladen
-        if (_cachedVoiceId == null || _cachedVoiceId!.isEmpty) {
-          _cachedVoiceId = await _reloadVoiceIdFromFirestore();
-          debugPrint('Voice settings refreshed');
-        }
-
-        // Precache Hero-Image für nahtlosen Übergang
-        final heroUrl = _avatarData?.avatarImageUrl;
-        if (heroUrl != null && heroUrl.isNotEmpty && mounted) {
-          precacheImage(NetworkImage(heroUrl), context);
-        }
-
-        await _loadPartnerName();
-        if (!mounted || _avatarData == null) return;
-        // Lipsync warm-up: WS vor der Begrüßung initialisieren (verhindert Stille bei 1. Audio)
-        try {
-          if (liveVoiceChat) await _lipsync.warmUp();
-        } catch (_) {}
-        if (!mounted || _avatarData == null) return;
-        final manual = (dotenv.env['LIVEKIT_MANUAL_START'] ?? '').trim() == '1';
-
-        // Auto‑Greeting aktiv (kostengünstig)
-        final greet = (_avatarData?.greetingText?.trim().isNotEmpty == true)
-            ? _avatarData!.greetingText!
-            : ((_partnerName ?? '').isNotEmpty
-                  ? _friendlyGreet(_partnerName ?? '')
-                  : 'Hallo, schön, dass Du vorbeischaust. Magst Du mir Deinen Namen verraten?');
-
-        // Chat History laden (OHNE sie anzuzeigen)
-        _loadInitialMessages();
-
-        // Timeline initialisieren (Audio Cover Slider)
-        _initTimeline();
-
-        // Video laden; danach Greeting abspielen
-        _initLiveAvatar(_avatarData!.id).then((_) async {
-          if (!mounted) return; // Screen disposed? → STOP
-
-          final lipsyncEnabled =
-              (_avatarData?.training?['lipsyncEnabled'] as bool?) ?? true;
-          final hasAgent =
-              (_avatarData?.liveAvatar?['agentId'] as String?)?.isNotEmpty ==
-              true;
-          if (liveVoiceChat &&
-              !manual &&
-              (_hasIdleDynamics || hasAgent) &&
-              lipsyncEnabled) {
-            await _maybeJoinLiveKit();
-
-            // Auf BitHuman Agent warten - Backend braucht Zeit!
-            final lkService = LiveKitService();
-            if (lkService.isConnected && lkService.room != null) {
-              debugPrint('⏳ Warte auf BitHuman Agent (max 10s)...');
-              final agentConnected = await _waitForBithumanAgent(
-                timeout: const Duration(seconds: 10),
-              );
-              if (agentConnected) {
-                debugPrint('✅ BitHuman Agent READY!');
-              } else {
-                debugPrint(
-                  '⚠️ Agent timeout nach 10s - sende Greeting trotzdem',
-                );
-              }
+          // Auf BitHuman Agent warten - Backend braucht Zeit!
+          final lkService = LiveKitService();
+          if (lkService.isConnected && lkService.room != null) {
+            debugPrint('⏳ Warte auf BitHuman Agent (max 10s)...');
+            final agentConnected = await _waitForBithumanAgent(
+              timeout: const Duration(seconds: 10),
+            );
+            if (agentConnected) {
+              debugPrint('✅ BitHuman Agent READY!');
+            } else {
+              debugPrint('⚠️ Agent timeout nach 10s - sende Greeting trotzdem');
             }
           }
+        }
 
-          if (!mounted) return; // Screen disposed? → STOP
+        if (!current()) return;
 
-          // WICHTIG: Prüfe nochmal ob _avatarData noch gesetzt ist!
-          if (_avatarData == null) {
-            debugPrint('❌ FEHLER: _avatarData ist null beim Greeting!');
-            return;
-          }
+        // WICHTIG: Prüfe nochmal ob _avatarData noch gesetzt ist!
+        if (_avatarData == null) {
+          debugPrint('❌ FEHLER: _avatarData ist null beim Greeting!');
+          return;
+        }
 
-          final id = FirebaseFirestore.instance
-              .collection('avatarUserChats')
-              .doc()
-              .id;
-          _greetingToPlay = id;
-          await _addMessage(greet, false, id: id);
-          debugPrint('🎙️ Auto‑Greeting DONE');
+        if (restoredConversation) {
+          setState(() => _isGreetingInProgress = false);
+          return;
+        }
+        final id = FirebaseFirestore.instance
+            .collection('avatarUserChats')
+            .doc()
+            .id;
+        _greetingToPlay = id;
+        await _addMessage(greet, false, id: id);
+        debugPrint('🎙️ Auto‑Greeting DONE');
 
-          // Input freigeben (war initial gesperrt)
-          if (mounted) {
-            debugPrint('🔓 Input wird jetzt FREIGEGEBEN');
-            setState(() => _isGreetingInProgress = false);
-          } else {
-            debugPrint('⚠️ Screen disposed - Input NICHT freigegeben');
-          }
-        });
-      }
-    });
+        // Input freigeben (war initial gesperrt)
+        if (mounted) {
+          debugPrint('🔓 Input wird jetzt FREIGEGEBEN');
+          setState(() => _isGreetingInProgress = false);
+        } else {
+          debugPrint('⚠️ Screen disposed - Input NICHT freigegeben');
+        }
+      });
+    }
   }
 
   /// Wartet auf BitHuman Agent (agent-*)
@@ -1303,9 +1324,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
     }
 
     return PopScope(
-      canPop: false,
-      onPopInvoked: (didPop) {
-        // Nur über AppBar-Back zulassen
+      canPop: widget.onClose == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) widget.onClose?.call();
       },
       child: Scaffold(
         backgroundColor: Colors.black,
@@ -1319,12 +1340,14 @@ class _AvatarChatScreenState extends State<_AccountChat>
           leading: IconButton(
             icon: const Icon(Icons.arrow_back, color: Colors.white),
             onPressed: () {
-              // IMMER zu Explorer (Avatar-List)
-              Navigator.pushNamedAndRemoveUntil(
-                context,
-                '/avatar-list',
-                (route) => false,
-              );
+              final close = widget.onClose;
+              if (close != null) {
+                close();
+              } else if (Navigator.canPop(context)) {
+                Navigator.pop(context);
+              } else {
+                Navigator.pushReplacementNamed(context, '/avatar-list');
+              }
             },
           ),
           title: Transform.translate(
@@ -1359,22 +1382,13 @@ class _AvatarChatScreenState extends State<_AccountChat>
           ),
           actions: [
             IconButton(
-              tooltip: 'Chat neu laden',
+              tooltip: MaterialLocalizations.of(
+                context,
+              ).refreshIndicatorSemanticLabel,
               icon: const Icon(Icons.refresh, color: Colors.white, size: 24),
-              onPressed: () {
-                if (_avatarData == null) return;
-                // Chat-Screen neu starten
-                Navigator.pushReplacement(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => AvatarChatScreen(
-                      avatarId: _avatarData!.id,
-                      onClose: widget.onClose,
-                    ),
-                    settings: RouteSettings(arguments: _avatarData),
-                  ),
-                );
-              },
+              onPressed: widget.avatarId == null || _loadingAvatar
+                  ? null
+                  : () => _startAvatarListener(widget.avatarId!),
             ),
             const SizedBox(width: 4),
             IconButton(
@@ -1387,7 +1401,24 @@ class _AvatarChatScreenState extends State<_AccountChat>
         ),
         resizeToAvoidBottomInset: true,
         body: _avatarData == null
-            ? const SizedBox.expand()
+            ? Center(
+                child: widget.avatarId != null && _loadingAvatar
+                    ? const CircularProgressIndicator(
+                        color: AppColors.lightBlue,
+                      )
+                    : TextButton.icon(
+                        icon: const Icon(Icons.people_outline),
+                        label: Text(
+                          context.watch<LocalizationService>().t(
+                            'avatars.title',
+                          ),
+                        ),
+                        onPressed: () => Navigator.pushReplacementNamed(
+                          context,
+                          '/avatar-list',
+                        ),
+                      ),
+              )
             : SizedBox.expand(
                 child: Stack(
                   children: [
@@ -1498,99 +1529,15 @@ class _AvatarChatScreenState extends State<_AccountChat>
                             // Input-Bereich
                             _buildInputArea(),
 
-                            const SizedBox(height: 28),
+                            ChatAdBanner(
+                              key: ValueKey(_avatarData!.id),
+                              avatarId: _avatarData!.id,
+                              turnId: _answeredAdTurn,
+                              adLabel: context
+                                  .watch<LocalizationService>()
+                                  .chatAdLabel,
+                            ),
                           ],
-                        ),
-                      ),
-                    ),
-
-                    // Aufnahme-Badge (GMBC) über Input, nur bei aktiver Aufnahme
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 61 + 28,
-                      child: IgnorePointer(
-                        ignoring: true,
-                        child: AnimatedOpacity(
-                          opacity: _isRecording ? 1.0 : 0.0,
-                          duration: const Duration(milliseconds: 150),
-                          child: Center(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                gradient: const LinearGradient(
-                                  colors: [
-                                    AppColors.magenta,
-                                    AppColors.lightBlue,
-                                  ],
-                                ),
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: const [
-                                  Icon(
-                                    Icons.mic,
-                                    size: 14,
-                                    color: Colors.white,
-                                  ),
-                                  SizedBox(width: 6),
-                                  Text(
-                                    'Aufnahme läuft…',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-
-                    // Dynamischer Hinweis-Badge (z.B. Bitte Text prüfen...)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 61 + 28,
-                      child: IgnorePointer(
-                        ignoring: true,
-                        child: AnimatedOpacity(
-                          opacity:
-                              (_bannerText != null && _bannerText!.isNotEmpty)
-                              ? 1.0
-                              : 0.0,
-                          duration: const Duration(milliseconds: 150),
-                          child: Center(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                gradient: const LinearGradient(
-                                  colors: [
-                                    AppColors.magenta,
-                                    AppColors.lightBlue,
-                                  ],
-                                ),
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Text(
-                                _bannerText ?? '',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 12,
-                                ),
-                                textAlign: TextAlign.center,
-                              ),
-                            ),
-                          ),
                         ),
                       ),
                     ),
@@ -2103,33 +2050,111 @@ class _AvatarChatScreenState extends State<_AccountChat>
         //   topRight: Radius.circular(20),
         // ),
       ),
-      child: Column(
+      child: Stack(
+        fit: StackFit.expand,
         children: [
-          // "Ältere Nachrichten anzeigen" Link
-          if (_historyLoaded && _hasMoreMessages)
-            GestureDetector(
-              onTap: _isLoadingMore ? null : _loadMoreMessages,
-              child: Padding(
-                padding: const EdgeInsets.only(top: 6, bottom: 2),
+          Column(
+            children: [
+              // "Ältere Nachrichten anzeigen" Link
+              if (_historyLoaded && _hasMoreMessages)
+                GestureDetector(
+                  onTap: _isLoadingMore ? null : _loadMoreMessages,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 6, bottom: 2),
+                    child: Center(
+                      child: Text(
+                        _isLoadingMore
+                            ? 'Lade ältere Nachrichten…'
+                            : 'Ältere Nachrichten anzeigen',
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              // Nachrichten-Liste
+              Expanded(
+                child: _messages.isEmpty
+                    ? _buildEmptyState()
+                    : _buildDatedMessageList(),
+              ),
+            ],
+          ),
+          // Aufnahme-Badge (GMBC) über Input, nur bei aktiver Aufnahme
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: IgnorePointer(
+              ignoring: true,
+              child: AnimatedOpacity(
+                opacity: _isRecording ? 1.0 : 0.0,
+                duration: const Duration(milliseconds: 150),
                 child: Center(
-                  child: Text(
-                    _isLoadingMore
-                        ? 'Lade ältere Nachrichten…'
-                        : 'Ältere Nachrichten anzeigen',
-                    style: const TextStyle(
-                      color: Colors.white70,
-                      fontSize: 12,
-                      decoration: TextDecoration.underline,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [AppColors.magenta, AppColors.lightBlue],
+                      ),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: const [
+                        Icon(Icons.mic, size: 14, color: Colors.white),
+                        SizedBox(width: 6),
+                        Text(
+                          'Aufnahme läuft…',
+                          style: TextStyle(color: Colors.white, fontSize: 12),
+                        ),
+                      ],
                     ),
                   ),
                 ),
               ),
             ),
-          // Nachrichten-Liste
-          Expanded(
-            child: _messages.isEmpty
-                ? _buildEmptyState()
-                : _buildDatedMessageList(),
+          ),
+
+          // Dynamischer Hinweis-Badge (z.B. Bitte Text prüfen...)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: IgnorePointer(
+              ignoring: true,
+              child: AnimatedOpacity(
+                opacity: (_bannerText != null && _bannerText!.isNotEmpty)
+                    ? 1.0
+                    : 0.0,
+                duration: const Duration(milliseconds: 150),
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [AppColors.magenta, AppColors.lightBlue],
+                      ),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(
+                      _bannerText ?? '',
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
         ],
       ),
@@ -3193,17 +3218,10 @@ class _AvatarChatScreenState extends State<_AccountChat>
         }
       }
 
-      // Korrektur: Wenn bereits ein Name existiert, aber der User sich jetzt explizit (oder per Einwort) anders nennt → überschreiben
+      // Only an explicit introduction changes a known name. Single-word
+      // topics such as "Tennis" are ordinary chat messages.
       if ((_partnerName != null && _partnerName!.isNotEmpty)) {
-        final exp = _extractNameExplicit(text);
-        String? single;
-        final onlyWord = RegExp(r'^[A-Za-zÄÖÜäöüß\-]{2,24}$');
-        if (exp == null && onlyWord.hasMatch(text)) {
-          single = _capitalize(
-            text.replaceAll(RegExp(r'[^A-Za-zÄÖÜäöüß\-]'), ''),
-          );
-        }
-        final candidate = exp ?? single;
+        final candidate = _extractNameExplicit(text);
         if (candidate != null &&
             candidate.isNotEmpty &&
             candidate.toLowerCase() != (_partnerName ?? '').toLowerCase()) {
@@ -3629,6 +3647,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
       await acknowledge();
       if (!current()) return;
       await _addMessage(answer, false, id: 'a-$turnId', skipPersist: true);
+      if (!current()) return;
+      setState(() => _answeredAdTurn = turnId);
       Future<void> playAudio() async {
         try {
           await _playReplyAudio(
@@ -4446,7 +4466,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   void dispose() {
     _heroProfile.add(null);
     unawaited(_heroProfile.close());
-    if (_initialAvatar?.isCompleted == false) _initialAvatar!.complete();
+    ++_avatarRead;
     WidgetsBinding.instance.removeObserver(this);
     // _videoService.dispose(); // entfernt – kein lokales Lipsync mehr
     _playerStateSub?.cancel();

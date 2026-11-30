@@ -24,6 +24,8 @@ class AvatarData {
   final DateTime updatedAt;
   final Map<String, dynamic>? training;
   final String? greetingText;
+  final String? shortBio;
+  static const maxBioLength = 2500;
   final String? role;
   final int publicationEpoch;
   final bool? isPublic; // Öffentlich sichtbar im Explore-Feed
@@ -59,6 +61,7 @@ class AvatarData {
     required this.updatedAt,
     this.training,
     this.greetingText,
+    this.shortBio,
     this.role,
     this.publicationEpoch = 0,
     this.isPublic,
@@ -109,6 +112,9 @@ class AvatarData {
       updatedAt: _toDate(map['updatedAt']),
       training: map['training'],
       greetingText: map['greetingText'],
+      shortBio: map['shortBio'] is String
+          ? (map['shortBio'] as String).trim()
+          : null,
       role: map['role'],
       isPublic: map['isPublic'],
       publicationEpoch: map['publicationEpoch'] as int? ?? 0,
@@ -137,6 +143,7 @@ class AvatarData {
     };
 
     if (nickname != null) map['nickname'] = nickname;
+    if (shortBio != null) map['shortBio'] = shortBio;
     if (lastName != null) map['lastName'] = lastName;
     if (birthDate != null) {
       map['birthDate'] = birthDate!.millisecondsSinceEpoch;
@@ -197,6 +204,7 @@ class AvatarData {
     DateTime? updatedAt,
     Map<String, dynamic>? training,
     String? greetingText,
+    String? shortBio,
     String? role,
     bool? isPublic,
     int? publicationEpoch,
@@ -234,6 +242,7 @@ class AvatarData {
       updatedAt: updatedAt ?? this.updatedAt,
       training: training ?? this.training,
       greetingText: greetingText ?? this.greetingText,
+      shortBio: shortBio ?? this.shortBio,
       role: role ?? this.role,
       isPublic: isPublic ?? this.isPublic,
       publicationEpoch: publicationEpoch ?? this.publicationEpoch,

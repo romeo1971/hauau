@@ -2042,6 +2042,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         _showUnavailableUpload();
         continue;
       }
+      if (audio) {
+        _uploadStatusNotifier.value =
+            "${i + 1}/${files.length} · ${loc.t('avatars.details.uploadAudioTitle')}";
+      }
       final media = await _persistGalleryFile(
         file,
         type,
@@ -2052,8 +2056,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         onProgress: (progress) {
           _uploadProgressNotifier.value = ((i + progress) / files.length * 100)
               .toInt();
-          _uploadStatusNotifier.value =
-              '${audio ? 'Audio' : 'Video'} ${i + 1}/${files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
+          if (!audio) {
+            _uploadStatusNotifier.value =
+                'Video ${i + 1}/${files.length} wird hochgeladen... ${(progress * 100).toInt()}%';
+          }
         },
       );
       if (media != null && _currentLoad(generation)) {

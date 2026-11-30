@@ -173,10 +173,11 @@ service cloud.firestore {
           'birthDate','deathDate','calculatedAge','avatarImageUrl',
           'imageUrls','videoUrls','textFileUrls','audioUrls','writtenTexts',
           'lastMessage','lastMessageTime','createdAt','updatedAt','isPublic','publicationEpoch',
-          'training','role','greetingText','city','postalCode','country',
+          'training','role','greetingText','shortBio','city','postalCode','country',
           'liveAvatar','imageTimeline','videoAudioEnabled'
         ])
         && validString(request.resource.data.firstName, 1, 100)
+        && validString(request.resource.data.get('shortBio',''), 0, 2500)
         && validTimestamp(request.resource.data.createdAt)
         && validTimestamp(request.resource.data.updatedAt)
         // Optionale Felder – Typ nur prüfen, wenn vorhanden
@@ -204,6 +205,7 @@ service cloud.firestore {
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['deleting','deletionReceipt'])
           && request.resource.data.userId == resource.data.userId
           && request.resource.data.id == resource.data.id
+          && validString(request.resource.data.get('shortBio',''), 0, 2500)
           && validTimestamp(request.resource.data.updatedAt)
           && (!('training' in request.resource.data) || request.resource.data.training is map);
       // The authenticated deletion callable also removes related data and files.

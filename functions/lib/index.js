@@ -39,8 +39,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = exports.queueVideoPreview = exports.getMediaOfferPreview = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.sellerWithdrawal = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.getMomentAvatarLabels = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = void 0;
-exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.generateAvatarTraining = exports.spendServiceCredits = exports.normalizeCreditWallet = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = void 0;
+exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = exports.queueVideoPreview = exports.getMediaOfferPreview = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.sellerWithdrawal = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = void 0;
+exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.generateAvatarTraining = exports.spendServiceCredits = exports.normalizeCreditWallet = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = void 0;
 const chatCapabilities_1 = require("./chatCapabilities");
 /**
  * Haupt-Cloud Function für Live AI-Assistenten
@@ -54,6 +54,7 @@ const textToSpeech_1 = require("./textToSpeech");
 const vertexAI_1 = require("./vertexAI");
 const config_1 = require("./config");
 const rag_service_1 = require("./rag_service");
+const avatarProfileFacts_1 = require("./avatarProfileFacts");
 const avatarHttpAccess_1 = require("./avatarHttpAccess");
 const node_fetch_1 = __importDefault(require("node-fetch"));
 // import OpenAI from 'openai'; // Nicht benötigt, nutzen native fetch
@@ -81,6 +82,8 @@ var momentAvatarLabels_1 = require("./momentAvatarLabels");
 Object.defineProperty(exports, "getMomentAvatarLabels", { enumerable: true, get: function () { return momentAvatarLabels_1.getMomentAvatarLabels; } });
 __exportStar(require("./memoryApi"), exports);
 __exportStar(require("./avatarMemoryFiles"), exports);
+var avatarProfileIndex_1 = require("./avatarProfileIndex");
+Object.defineProperty(exports, "syncAvatarProfileKnowledge", { enumerable: true, get: function () { return avatarProfileIndex_1.syncAvatarProfileKnowledge; } });
 __exportStar(require("./factReview"), exports);
 __exportStar(require("./providerMedia"), exports);
 __exportStar(require("./stripeCheckout"), exports);
@@ -270,6 +273,8 @@ var preparedContent_1 = require("./preparedContent");
 Object.defineProperty(exports, "avatarPreparedContent", { enumerable: true, get: function () { return preparedContent_1.avatarPreparedContent; } });
 var promotions_1 = require("./promotions");
 Object.defineProperty(exports, "promotionAction", { enumerable: true, get: function () { return promotions_1.promotionAction; } });
+var chatAds_1 = require("./chatAds");
+Object.defineProperty(exports, "chatAdPlacement", { enumerable: true, get: function () { return chatAds_1.chatAdPlacement; } });
 var campaignInvitationChanges_1 = require("./campaignInvitationChanges");
 Object.defineProperty(exports, "notifyCampaignInvitationChange", { enumerable: true, get: function () { return campaignInvitationChanges_1.notifyCampaignInvitationChange; } });
 Object.defineProperty(exports, "notifyCampaignConsentChange", { enumerable: true, get: function () { return campaignInvitationChanges_1.notifyCampaignConsentChange; } });
@@ -1181,7 +1186,7 @@ exports.generateAvatarResponse = functions
     .runWith({
     timeoutSeconds: 300,
     memory: '1GB',
-    secrets: ['PINECONE_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_CSE_API_KEY', 'GOOGLE_CSE_CX'],
+    secrets: ['PINECONE_API_KEY', 'MISTRAL_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_CSE_API_KEY', 'GOOGLE_CSE_CX'],
 })
     .https
     .onRequest(async (req, res) => {
@@ -1196,11 +1201,13 @@ exports.generateAvatarResponse = functions
                 res.status(400).json({ error: 'userId und query sind erforderlich' });
                 return;
             }
-            if (avatarId != null ? !await (0, avatarHttpAccess_1.authorizeAvatar)(req, res, userId, avatarId, true) : !await (0, avatarHttpAccess_1.verifiedCaller)(req, res, userId))
+            const access = avatarId != null ? await (0, avatarHttpAccess_1.authorizeAvatar)(req, res, userId, avatarId, true) : undefined;
+            if (avatarId != null ? !access : !await (0, avatarHttpAccess_1.verifiedCaller)(req, res, userId))
                 return;
             const ragService = new rag_service_1.RAGService();
             const response = await ragService.generateAvatarResponse({
                 userId, avatarId,
+                avatarProfile: (0, avatarProfileFacts_1.avatarProfileFacts)(access === null || access === void 0 ? void 0 : access.avatar.data()),
                 query,
                 context,
                 maxTokens,

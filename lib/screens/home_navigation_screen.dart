@@ -136,10 +136,12 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
     _screens = [
       ExploreScreen(key: _exploreKey),
-      AvatarListScreen(
-        onOpenStartupCard: () => _openedDuringRoleCheck = _checkingRole,
-        onOpenMoments: () => _selectTab(HomeNavigationScreen._momentsIndex),
-        onSelectTab: _selectTab,
+      ScaffoldMessenger(
+        child: AvatarListScreen(
+          onOpenStartupCard: () => _openedDuringRoleCheck = _checkingRole,
+          onOpenMoments: () => _selectTab(HomeNavigationScreen._momentsIndex),
+          onSelectTab: _selectTab,
+        ),
       ),
       FavoritesScreen(onHeaderReady: (open) => _finishStartupSection(2, open)),
       MomentsScreen(onHeaderReady: (open) => _finishStartupSection(3, open)),
@@ -462,6 +464,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   }
 
   void openChat(String avatarId) {
+    if (kIsWeb) {
+      pushAvatarChat(context, avatarId);
+      return;
+    }
     setState(() => _activeChatAvatarId = avatarId);
   }
 

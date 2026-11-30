@@ -1,4 +1,5 @@
 import {landingLanguage} from './campaign-language.js';
+import {chatAdReporting} from './campaign-chat-ads.js';
 import {lookEditor} from './campaign-look-editor.js';
 import {sceneFor} from './campaign-look.js';
 import {curationLabels} from './campaign-media-view.js';
@@ -13,6 +14,7 @@ import {DraftSelection} from './campaign-draft-selection.js';
 import {genres,presets,findPreset,renderEdition,renderQuestions,showMediaPrice} from './campaign-templates.js';
 
 const shopLabels=await curationLabels();
+const chatAdStats = chatAdReporting();
 const lookLabel=key=>shopLabels['campaignLook.'+key]||key;
 for(const e of document.querySelectorAll('[data-look]'))e.textContent=lookLabel(e.dataset.look);
 const translatePreview=(language,texts)=>call('previewTranslation',{language,texts});
@@ -125,7 +127,10 @@ async function showRoute(){
     if(id==='discover')await curator.discover();
     if(id==='catalog'&&step==='media')await curator.lists();
     if(previous===id)return;
-    if(id==='overview'&&!overviewLoaded)await refreshOverview();
+    if(id==='overview'){
+      if(!overviewLoaded)await refreshOverview();
+      else void chatAdStats.load();
+    }
     if(id==='connections')await connections.open();
     if(id==='applications')await applications();
     if(id==='declarations')await declarations();
@@ -605,7 +610,7 @@ async function overview(){
   overviewLoaded=true;
 }
 function refreshOverview(){
-  overviewRequest??=overview().finally(()=>{overviewRequest=null;});
+  overviewRequest??=Promise.all([overview(),chatAdStats.load()]).finally(()=>{overviewRequest=null;});
   return overviewRequest;
 }
 el('refresh').append(button('Aktualisieren',refreshOverview));el('appoint').append(button('Admin ernennen',async()=>{await call('appoint',{email:el('adminEmail').value});el('adminEmail').value='';status('Admin ernannt.');}));
@@ -736,6 +741,7 @@ adminSession(async (user,current)=>{
   }
 },shopLabels,()=>{
   currentUser=undefined;
+  chatAdStats.reset();
   curator.resetPreview();clips.reset();connections.reset();
   for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
 });

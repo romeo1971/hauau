@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {getFirestore} from 'firebase-admin/firestore';
+import {avatarProfileFacts} from './avatarProfileFacts';
 
 export function memorySourceId(path: string) {
   return createHash('sha256').update(path).digest('hex');
@@ -29,19 +30,29 @@ export function legacyFileMemory(meta: Metadata) {
 export async function visibleAvatarMemory<T extends {metadata: unknown}>(
   uid: string, avatarId: string, matches: T[],
 ): Promise<T[]> {
-  const docs = getFirestore().collection('avatars').doc(avatarId).collection('memorySources');
+  const avatar = getFirestore().collection('avatars').doc(avatarId);
+  const docs = avatar.collection('memorySources');
   const ids = new Set<string>();
+  let hasProfileHit = false;
   for (const item of matches) {
     const meta = (item.metadata || {}) as Metadata;
+    if (meta.source === 'avatar_profile') hasProfileHit = true;
     if (typeof meta.source_id === 'string' && /^[0-9a-f]{64}$/.test(meta.source_id)) ids.add(meta.source_id);
     if ((!meta.source_id || meta.legacy_mixed === true) && legacyFileMemory(meta)) ids.add('legacy');
     if (typeof meta.file_path === 'string') ids.add(memorySourceId(meta.file_path));
     for (const key of rawFileGuards(meta)) ids.add(key);
   }
-  const states = ids.size ? await docs.firestore.getAll(...Array.from(ids, key => docs.doc(key))) : [];
+  const [states, profile] = await Promise.all([
+    ids.size ? docs.firestore.getAll(...Array.from(ids, key => docs.doc(key))) : [],
+    hasProfileHit ? avatar.get() : undefined,
+  ]);
+  const profileText = profile?.get('userId') === uid ? avatarProfileFacts(profile.data()) : '';
   const byId = new Map(states.map(s => [s.id, s.data()]));
   return matches.filter(item => {
     const meta = (item.metadata || {}) as Metadata;
+    if (meta.source === 'avatar_profile') {
+      return !!profileText && meta.avatar_id === avatarId && meta.user_id === uid && meta.text === profileText;
+    }
     if (meta.source_id !== undefined) {
       const state = byId.get(String(meta.source_id));
       if (typeof meta.revision !== 'string' || state?.uid !== uid || state.revision !== meta.revision || state.revoked) return false;

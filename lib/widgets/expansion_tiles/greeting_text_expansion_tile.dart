@@ -36,6 +36,7 @@ class GreetingTextExpansionTile extends StatelessWidget {
       ),
       child: ExpansionTile(
         initiallyExpanded: false,
+        maintainState: true,
         collapsedBackgroundColor: Colors.white.withValues(alpha: 0.04),
         backgroundColor: Colors.black.withValues(alpha: 0.95),
         collapsedIconColor: AppColors.magenta, // GMBC Arrow collapsed

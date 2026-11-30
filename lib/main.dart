@@ -32,7 +32,7 @@ import 'screens/playlist_timeline_screen.dart' deferred as timeline;
 import 'screens/bol_screen.dart';
 import 'screens/avatar_review_facts_screen.dart';
 import 'screens/credits_shop_screen.dart' deferred as credits;
-import 'screens/payment_overview_screen.dart' deferred as payments;
+import 'screens/payment_overview_screen.dart';
 import 'screens/seller_sales_screen.dart' deferred as sales;
 import 'screens/payment_methods_screen.dart' deferred as payment_methods;
 import 'screens/home_navigation_screen.dart';
@@ -135,10 +135,6 @@ final _deferredRoutes = <String, WidgetBuilder>{
   '/credits-shop': DeferredRoute(
     credits.loadLibrary,
     (_) => credits.CreditsShopScreen(),
-  ).build,
-  '/payment-overview': DeferredRoute(
-    payments.loadLibrary,
-    (_) => payments.PaymentOverviewScreen(),
   ).build,
   '/seller-onboarding': DeferredRoute(
     seller_profile.loadLibrary,
@@ -466,6 +462,12 @@ class HauauApp extends StatelessWidget {
             // Public Avatar Route: /avatar/<slug>
             try {
               final uri = Uri.parse(name);
+              if (uri.path == '/avatar-chat') {
+                return MaterialPageRoute(
+                  settings: settings,
+                  builder: avatarChatRoute.build,
+                );
+              }
               if (kIsWeb &&
                   const {
                     '/creator-landing.html',
@@ -507,6 +509,7 @@ class HauauApp extends StatelessWidget {
           },
           routes: {
             ..._deferredRoutes,
+            '/payment-overview': (_) => const PaymentOverviewScreen(),
             '/home': (context) =>
                 const PasswordGate(child: HomeNavigationScreen()),
             '/my-profile': (context) =>

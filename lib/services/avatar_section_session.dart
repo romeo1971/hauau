@@ -8,6 +8,7 @@ import '../models/avatar_data.dart';
 import '../models/media_models.dart';
 import '../models/profile_media.dart';
 import 'gallery_session_cache.dart';
+import 'avatar_info_draft.dart';
 import 'owner_start_session.dart';
 import '../web/web_helpers.dart' as web;
 import '../web/gallery_preview_store_stub.dart'
@@ -111,6 +112,10 @@ class AvatarSectionSession {
   _Doc? _avatar;
   Completer<_Doc>? _confirmingOwner;
   final GallerySessionCache galleryCache;
+  late final avatarInfo = AvatarInfoDraft(
+    _ref,
+    () => identical(lookup(avatarId), this) && hasLiveOwner,
+  );
   Map<String, dynamic>? get gallerySettings =>
       hasLiveOwner ? avatarFields : null;
   final _closed = StreamController<void>.broadcast(sync: true);
@@ -133,6 +138,7 @@ class AvatarSectionSession {
     _avatar = doc;
     if (!doc.metadata.isFromCache && !doc.metadata.hasPendingWrites) {
       final fields = doc.data()!;
+      avatarInfo.accept(fields);
       final pricing = fields['globalPricing'] as Map?;
       final profile = ProfileMedia.gallerySelection(fields);
       if (!setEquals(_lastProfileMedia?.files, profile.files) ||
@@ -227,6 +233,7 @@ class AvatarSectionSession {
     _confirmingOwner = null;
     galleryCache.clear();
     _closed.add(null);
+    avatarInfo.dispose();
     unawaited(_closed.close());
     unawaited(_galleryChanges.close());
     unawaited(_gallerySettingsChanges.close());

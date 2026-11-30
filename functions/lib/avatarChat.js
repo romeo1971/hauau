@@ -36,6 +36,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.avatarChat = void 0;
 exports.confirmChatSpeech = confirmChatSpeech;
 const avatarHttpAccess_1 = require("./avatarHttpAccess");
+const avatarProfileFacts_1 = require("./avatarProfileFacts");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 const https_1 = require("firebase-functions/v2/https");
 const rag_service_1 = require("./rag_service");
@@ -94,7 +95,8 @@ exports.avatarChat = (0, https_1.onRequest)({
         const access = await (0, avatarHttpAccess_1.authorizeAvatar)(req, res, userId, avatarId, true);
         if (!access)
             return;
-        const playback = (0, publicAvatarDirectory_1.projectChatPlayback)(access.avatar.data());
+        const avatar = access.avatar.data();
+        const playback = (0, publicAvatarDirectory_1.projectChatPlayback)(avatar);
         const voiceId = playback.lipsyncEnabled ? playback.voiceId : null;
         // Persistiere Chat serverseitig in Firestore
         const db = admin.firestore();
@@ -119,6 +121,7 @@ exports.avatarChat = (0, https_1.onRequest)({
             query: message,
             userId,
             avatarId,
+            avatarProfile: (0, avatarProfileFacts_1.avatarProfileFacts)(avatar),
         });
         // Avatar-Antwort speichern
         const answerText = response.response;

@@ -37,6 +37,7 @@ exports.promotionAction = void 0;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const campaignCatalog_1 = require("./campaignCatalog");
+const chatAds_1 = require("./chatAds");
 const campaignTranslation_1 = require("./campaignTranslation");
 const creatorLandingPages_1 = require("./creatorLandingPages");
 const campaignPrices_1 = require("./campaignPrices");
@@ -57,7 +58,7 @@ const campaignSeats_1 = require("./campaignSeats");
 const config_1 = require("./config");
 const mediaCheckout_1 = require("./mediaCheckout");
 const campaignTestCheckout_1 = require("./campaignTestCheckout");
-exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: ['HAUAU_STRIPE_ADMIN_TEST_KEY'] }, async ({ auth, data, rawRequest }) => {
+exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: ['HAUAU_STRIPE_ADMIN_TEST_KEY', 'AGENTADS_PUBLISHER_KEY'] }, async ({ auth, data, rawRequest }) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j;
     const action = data === null || data === void 0 ? void 0 : data.action;
     if (action === 'prices')
@@ -260,6 +261,8 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
     if (role === 'none')
         throw new https_1.HttpsError('permission-denied', 'Admin required.');
     switch (action) {
+        case 'chatAdReport': return (0, chatAds_1.chatAdReport)(data.period);
+        case 'reconcileChatAdReport': return (0, chatAds_1.reconcileChatAdReport)(uid, data);
         case 'adminLandingDesign':
         case 'saveAdminLandingDesign': {
             const owner = db.collection('campaignDesignDrafts').doc(uid);

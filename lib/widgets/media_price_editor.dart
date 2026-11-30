@@ -45,6 +45,7 @@ class MediaPriceDraft {
   String _ownText = '';
   String _currency = '€';
   String _creditText = '';
+  bool _creditDetails = false;
   int? _initialCreditPrice;
   int? get _creditPrice => readCreditPriceEurCents(int.tryParse(_creditText));
   bool get _validCreditPrice => _creditText.isEmpty || _creditPrice != null;
@@ -52,22 +53,16 @@ class MediaPriceDraft {
   bool get _editing => _useGlobal != null;
   double? get _ownAmount => parseMediaPrice(_ownText);
 
-  bool _showsGlobal(Map? standard) =>
-      _useGlobal == true && standard?['enabled'] == true;
-  String _fieldText(Map? standard) => _showsGlobal(standard)
-      ? ((standard?['price'] as num?) ?? 0)
-            .toStringAsFixed(2)
-            .replaceAll('.', ',')
-      : _ownText;
-
-  void _start(AvatarMedia media) {
+  void _start(AvatarMedia media, Map? standard) {
     final own = media.resolvePrice(null);
     final hasOwn = own.source == MediaPriceSource.individual;
-    _useGlobal = media.useGlobalPrice || !hasOwn;
+    _useGlobal =
+        (media.useGlobalPrice || !hasOwn) && standard?['enabled'] == true;
     _ownText = hasOwn ? own.amount.toStringAsFixed(2).replaceAll('.', ',') : '';
     _currency = mediaCurrencySymbol(own.currency);
     _initialCreditPrice = media.creditPriceEurCents;
     _creditText = _initialCreditPrice?.toString() ?? '';
+    _creditDetails = false;
   }
 }
 
@@ -93,6 +88,10 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
   final _controller = TextEditingController();
   bool _saving = false;
   MediaPriceDraft get draft => widget.draft;
+  bool get _canComparePrices =>
+      widget.media.type == AvatarMediaType.audio ||
+      widget.standard?['enabled'] == true;
+  bool get _showsGlobal => draft._useGlobal == true && _canComparePrices;
 
   @override
   void initState() {
@@ -108,7 +107,11 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
 
   void _syncField() {
     if (!draft._editing) return;
-    final text = draft._fieldText(widget.standard);
+    final text = _showsGlobal
+        ? ((widget.standard?['price'] as num?) ?? 0)
+              .toStringAsFixed(2)
+              .replaceAll('.', ',')
+        : draft._ownText;
     if (text != _controller.text) {
       _controller.value = TextEditingValue(
         text: text,
@@ -136,7 +139,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
   }
 
   void _saveSelection() {
-    final global = draft._showsGlobal(widget.standard);
+    final global = _showsGlobal;
     final amount = draft._ownAmount;
     if (!global && amount == null) return;
     _save({
@@ -164,9 +167,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
             _PriceHelp(
               status: describeMediaPrice(price, loc),
               globalEnabled: widget.standard?['enabled'] == true,
-              invalidAmount:
-                  !draft._showsGlobal(widget.standard) &&
-                  draft._ownAmount == null,
+              invalidAmount: !_showsGlobal && draft._ownAmount == null,
             ),
           ] else
             _summary(price),
@@ -237,7 +238,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
                 : () {
                     ScaffoldMessenger.maybeOf(context)?.removeCurrentSnackBar();
                     setState(() {
-                      draft._start(widget.media);
+                      draft._start(widget.media, widget.standard);
                       _syncField();
                     });
                   },
@@ -299,8 +300,10 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
   }
 
   Widget _input(LocalizationService loc) {
+    final audio = widget.media.type == AvatarMediaType.audio;
     final standard = widget.standard;
-    final global = draft._showsGlobal(standard);
+    final global = _showsGlobal;
+    final globalEnabled = standard?['enabled'] == true;
     final globalCurrency = mediaCurrencySymbol(
       standard?['currency'] as String?,
     );
@@ -309,8 +312,10 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
     final globalLabel = loc.t('gallery.price.global');
     final own = draft._ownAmount;
     final field = Row(
+      mainAxisSize: audio ? MainAxisSize.min : MainAxisSize.max,
       children: [
-        Expanded(
+        Flexible(
+          fit: audio ? FlexFit.loose : FlexFit.tight,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -406,6 +411,13 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
         ),
       ),
     );
+    final creditToggle = IconButton(
+      tooltip: loc.t('gallery.price.creditAmount'),
+      isSelected: draft._creditDetails,
+      icon: const Icon(Icons.diamond, color: Colors.white, size: 16),
+      onPressed: () =>
+          setState(() => draft._creditDetails = !draft._creditDetails),
+    );
     final actions = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -420,7 +432,9 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
           icon: const Icon(Icons.check),
           tooltip: loc.t('avatars.details.saveTooltip'),
           onPressed:
-              _saving || (!global && own == null) || !draft._validCreditPrice
+              _saving ||
+                  (global ? !globalEnabled : own == null) ||
+                  !draft._validCreditPrice
               ? null
               : _saveSelection,
         ),
@@ -432,37 +446,65 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
         padding: const EdgeInsets.symmetric(horizontal: 4),
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final wrap = constraints.maxWidth < 250;
+            final wrap = constraints.maxWidth < (audio ? 304 : 250);
             return Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Row(
                   textDirection: TextDirection.ltr,
+                  mainAxisAlignment: audio
+                      ? MainAxisAlignment.spaceBetween
+                      : MainAxisAlignment.start,
                   children: [
-                    Expanded(child: field),
-                    if (standard?['enabled'] == true) switchPrice,
+                    Flexible(
+                      fit: audio ? FlexFit.loose : FlexFit.tight,
+                      child: audio
+                          ? Padding(
+                              padding: const EdgeInsets.only(left: 12),
+                              child: field,
+                            )
+                          : field,
+                    ),
+                    if (_canComparePrices) switchPrice,
+                    if (audio && !wrap) creditToggle,
                     if (!wrap) actions,
                   ],
                 ),
-                Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 210),
-                    child: TextFormField(
-                      initialValue: draft._creditText,
-                      keyboardType: TextInputType.number,
-                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                      decoration: InputDecoration(
-                        labelText: loc.t('gallery.price.creditAmount'),
-                        helperText: loc.t('campaign.creditValue'),
-                      ),
-                      onChanged: (value) =>
-                          setState(() => draft._creditText = value),
+                if (!audio)
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 210),
+                      child: _creditField(loc),
                     ),
                   ),
-                ),
                 if (wrap)
-                  Align(alignment: Alignment.centerRight, child: actions),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [if (audio) creditToggle, actions],
+                  ),
+                if (audio && draft._creditDetails)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 96,
+                          child: _creditField(loc, inlineAudio: true),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            loc.t('campaign.creditValue'),
+                            style: const TextStyle(
+                              color: Colors.black87,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
             );
           },
@@ -470,6 +512,21 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
       ),
     );
   }
+
+  Widget _creditField(LocalizationService loc, {bool inlineAudio = false}) =>
+      TextFormField(
+        initialValue: draft._creditText,
+        keyboardType: TextInputType.number,
+        inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+        decoration: InputDecoration(
+          labelText: inlineAudio
+              ? loc.t('campaignShop.creditUnit')
+              : loc.t('gallery.price.creditAmount'),
+          isDense: inlineAudio ? true : null,
+          helperText: inlineAudio ? null : loc.t('campaign.creditValue'),
+        ),
+        onChanged: (value) => setState(() => draft._creditText = value),
+      );
 }
 
 class _PriceHelp extends StatelessWidget {
@@ -510,7 +567,7 @@ class _PriceHelp extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          line(Icons.sell_outlined, loc.t('gallery.price.commission')),
+          line(Icons.remove_circle_outline, loc.t('gallery.price.commission')),
           const SizedBox(height: 4),
           if (!globalEnabled)
             line(
@@ -519,19 +576,16 @@ class _PriceHelp extends StatelessWidget {
             )
           else
             line(Icons.swap_horiz, loc.t('gallery.audioPrice.switch')),
-          const SizedBox(height: 4),
-          line(Icons.close, loc.t('gallery.audioPrice.discard')),
-          const SizedBox(height: 4),
-          if (invalidAmount)
+          if (invalidAmount) ...[
+            const SizedBox(height: 4),
             Semantics(
               liveRegion: true,
               child: line(
                 Icons.info_outline,
                 loc.t('gallery.price.enterAmount'),
               ),
-            )
-          else
-            line(Icons.check, loc.t('gallery.audioPrice.save')),
+            ),
+          ],
         ],
       ),
     );

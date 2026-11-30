@@ -7,6 +7,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 void openOwnerMenuPage(Uri destination) {}
 
+Widget profileImageScrollRegion(Widget child) => child;
+
 void replaceOwnerToolRoute(Uri page) {}
 
 class BrowserNavigationBar extends StatelessWidget {
@@ -166,6 +168,15 @@ void replaceWithAdminPage({bool verifyEmail = false}) {}
 
 Future<void> navigateTo(String url) async {
   await openNewTab(url);
+}
+
+Future<bool> openEditorCheckout(Future<Uri?> Function() request) async {
+  final uri = await request();
+  if (uri == null) return false;
+  if (!await launchUrl(uri, mode: LaunchMode.inAppBrowserView)) {
+    throw StateError('Checkout unavailable');
+  }
+  return true;
 }
 
 Future<bool> openAfterApproval(Uri uri, Future<bool> Function() approve) async {

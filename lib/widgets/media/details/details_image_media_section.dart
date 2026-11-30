@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import '../../../theme/app_theme.dart';
+import '../../../web/web_helpers.dart' as web;
 
 /// Image Media Section für Details Screen
 ///
@@ -608,333 +609,389 @@ class DetailsImageMediaSection extends StatelessWidget {
           const double leftH = 223.0;
           final double leftW = leftH * (9 / 16);
           const double totalH = leftH;
+          final direction = getAxisDirectionFromAxisReverseAndDirectionality(
+            ctx,
+            Axis.horizontal,
+            false,
+          );
 
-          return SizedBox(
-            width: cons.maxWidth,
-            height: totalH,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Hero-Image links GROSS
-                Column(
+          return web.profileImageScrollRegion(
+            Scrollable(
+              key: PageStorageKey(('profile-images', avatarData?.id)),
+              axisDirection: direction,
+              semanticChildCount: imageUrls.length,
+              // Swipes over the fixed portrait also move the thumbnail viewport.
+              viewportBuilder: (context, offset) => SizedBox(
+                width: cons.maxWidth,
+                height: totalH,
+                child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SizedBox(
-                      width: leftW,
-                      height: leftH,
-                      child: Container(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12),
-                          gradient: const LinearGradient(
-                            colors: [
-                              Color(0xFFE91E63),
-                              AppColors.lightBlue,
-                              Color(0xFF00E5FF),
-                            ],
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                          ),
-                        ),
-                        padding: const EdgeInsets.all(2),
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(10),
-                            color: Colors.black.withValues(alpha: 0.05),
-                          ),
-                          clipBehavior: Clip.hardEdge,
-                          child: Stack(
-                            clipBehavior: Clip.hardEdge,
-                            children: [
-                              Positioned.fill(
-                                child: profileLocalPath != null
-                                    ? Image.file(
-                                        File(profileLocalPath!),
-                                        fit: BoxFit.cover,
-                                      )
-                                    : (profileImageUrl != null
-                                          ? Image.network(
-                                              profileImageUrl!,
-                                              fit: BoxFit.cover,
-                                              key: ValueKey(profileImageUrl!),
-                                              errorBuilder:
-                                                  (context, error, stack) {
-                                                    handleImageError(
-                                                      profileImageUrl!,
-                                                    );
-                                                    return Container(
-                                                      color: Colors.black26,
-                                                      alignment:
-                                                          Alignment.center,
-                                                      child: const Icon(
-                                                        Icons
-                                                            .image_not_supported,
-                                                        color: Colors.white54,
-                                                        size: 48,
-                                                      ),
-                                                    );
-                                                  },
-                                            )
-                                          : Container(
-                                              color: Colors.white12,
-                                              child: const Icon(
-                                                Icons.person,
-                                                color: Colors.white54,
-                                                size: 64,
-                                              ),
-                                            )),
-                              ),                              
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox.shrink(),
-                  ],
-                ),
-                const SizedBox(width: spacing),
-                // Galerie rechts
-                Expanded(
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        child: SizedBox(
-                          height: totalH,
-                          child: ListView.builder(
-                            scrollDirection: Axis.horizontal,
-                            itemCount: imageUrls.length,
-                            itemBuilder: (context, index) {
-                              final url = imageUrls[index];
-                              final isHero =
-                                  profileImageUrl == url ||
-                                  (profileImageUrl == null && index == 0);
-
-                              const nameHeight = 30.0;
-                              final tileImageHeight = leftH - nameHeight;
-                              final tileWidth = tileImageHeight * (9 / 16);
-                              final imageName = fileNameFromUrl(url);
-                              final isActive = imageActive[url] ?? true;
-
-                              return Stack(
+                    // Hero-Image links GROSS
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: leftW,
+                          height: leftH,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              gradient: const LinearGradient(
+                                colors: [
+                                  Color(0xFFE91E63),
+                                  AppColors.lightBlue,
+                                  Color(0xFF00E5FF),
+                                ],
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                              ),
+                            ),
+                            padding: const EdgeInsets.all(2),
+                            child: Container(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(10),
+                                color: Colors.black.withValues(alpha: 0.05),
+                              ),
+                              clipBehavior: Clip.hardEdge,
+                              child: Stack(
+                                clipBehavior: Clip.hardEdge,
                                 children: [
-                                  Container(
-                                    width: tileWidth,
-                                    height: leftH,
-                                    margin: EdgeInsets.only(
-                                      right: index < imageUrls.length - 1
-                                          ? gridSpacing
-                                          : 0,
-                                    ),
-                                    child: Column(
-                                      children: [
-                                        MouseRegion(
-                                          cursor: isHero
-                                              ? SystemMouseCursors.basic
-                                              : SystemMouseCursors.click,
-                                          child: GestureDetector(
-                                            onTap: isHero
-                                                ? null
-                                                : () => onSetHeroImage(url),
-                                            child: SizedBox(
-                                              width: tileWidth,
-                                              height: tileImageHeight,
-                                              child: buildHeroImageThumbNetwork(
-                                                url,
-                                                isHero,
-                                              ),
+                                  Positioned.fill(
+                                    child: profileLocalPath != null
+                                        ? Image.file(
+                                            File(profileLocalPath!),
+                                            fit: BoxFit.cover,
+                                          )
+                                        : (profileImageUrl != null
+                                              ? Image.network(
+                                                  profileImageUrl!,
+                                                  fit: BoxFit.cover,
+                                                  key: ValueKey(
+                                                    profileImageUrl!,
+                                                  ),
+                                                  errorBuilder:
+                                                      (context, error, stack) {
+                                                        handleImageError(
+                                                          profileImageUrl!,
+                                                        );
+                                                        return Container(
+                                                          color: Colors.black26,
+                                                          alignment:
+                                                              Alignment.center,
+                                                          child: const Icon(
+                                                            Icons
+                                                                .image_not_supported,
+                                                            color:
+                                                                Colors.white54,
+                                                            size: 48,
+                                                          ),
+                                                        );
+                                                      },
+                                                )
+                                              : Container(
+                                                  color: Colors.white12,
+                                                  child: const Icon(
+                                                    Icons.person,
+                                                    color: Colors.white54,
+                                                    size: 64,
+                                                  ),
+                                                )),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox.shrink(),
+                      ],
+                    ),
+                    const SizedBox(width: spacing),
+                    // Galerie rechts
+                    Expanded(
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            child: SizedBox(
+                              height: totalH,
+                              child: Viewport(
+                                axisDirection: direction,
+                                offset: offset,
+                                slivers: [
+                                  SliverList.builder(
+                                    itemCount: imageUrls.length,
+                                    itemBuilder: (context, index) {
+                                      final url = imageUrls[index];
+                                      final isHero =
+                                          profileImageUrl == url ||
+                                          (profileImageUrl == null &&
+                                              index == 0);
+
+                                      const nameHeight = 30.0;
+                                      final tileImageHeight =
+                                          leftH - nameHeight;
+                                      final tileWidth =
+                                          tileImageHeight * (9 / 16);
+                                      final imageName = fileNameFromUrl(url);
+                                      final isActive = imageActive[url] ?? true;
+
+                                      return Stack(
+                                        children: [
+                                          Container(
+                                            width: tileWidth,
+                                            height: leftH,
+                                            margin: EdgeInsets.only(
+                                              right:
+                                                  index < imageUrls.length - 1
+                                                  ? gridSpacing
+                                                  : 0,
+                                            ),
+                                            child: Column(
+                                              children: [
+                                                MouseRegion(
+                                                  cursor: isHero
+                                                      ? SystemMouseCursors.basic
+                                                      : SystemMouseCursors
+                                                            .click,
+                                                  child: GestureDetector(
+                                                    onTap: isHero
+                                                        ? null
+                                                        : () => onSetHeroImage(
+                                                            url,
+                                                          ),
+                                                    child: SizedBox(
+                                                      width: tileWidth,
+                                                      height: tileImageHeight,
+                                                      child:
+                                                          buildHeroImageThumbNetwork(
+                                                            url,
+                                                            isHero,
+                                                          ),
+                                                    ),
+                                                  ),
+                                                ),
+                                                SizedBox(
+                                                  height: nameHeight,
+                                                  child: Center(
+                                                    child:
+                                                        (isRecropping[url] ==
+                                                            true)
+                                                        ? Row(
+                                                            mainAxisSize:
+                                                                MainAxisSize
+                                                                    .min,
+                                                            children: [
+                                                              SizedBox(
+                                                                width: 10,
+                                                                height: 10,
+                                                                child: CircularProgressIndicator(
+                                                                  strokeWidth:
+                                                                      1.5,
+                                                                  color: Colors
+                                                                      .white70,
+                                                                ),
+                                                              ),
+                                                              const SizedBox(
+                                                                width: 6,
+                                                              ),
+                                                              Text(
+                                                                'Cropping...',
+                                                                style: TextStyle(
+                                                                  color: Colors
+                                                                      .white70,
+                                                                  fontSize: 10,
+                                                                  fontStyle:
+                                                                      FontStyle
+                                                                          .italic,
+                                                                ),
+                                                              ),
+                                                            ],
+                                                          )
+                                                        : Text(
+                                                            imageName,
+                                                            style: TextStyle(
+                                                              color: isHero
+                                                                  ? Colors.white
+                                                                  : (isActive
+                                                                        ? Colors
+                                                                              .white70
+                                                                        : Colors
+                                                                              .grey),
+                                                              fontSize: 11,
+                                                              fontWeight: isHero
+                                                                  ? FontWeight
+                                                                        .w600
+                                                                  : FontWeight
+                                                                        .normal,
+                                                            ),
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            maxLines: 1,
+                                                          ),
+                                                  ),
+                                                ),
+                                              ],
                                             ),
                                           ),
-                                        ),
-                                        SizedBox(
-                                          height: nameHeight,
-                                          child: Center(
-                                            child: (isRecropping[url] == true)
-                                                ? Row(
-                                                    mainAxisSize:
-                                                        MainAxisSize.min,
-                                                    children: [
-                                                      SizedBox(
-                                                        width: 10,
-                                                        height: 10,
-                                                        child:
-                                                            CircularProgressIndicator(
-                                                              strokeWidth: 1.5,
-                                                              color: Colors
-                                                                  .white70,
-                                                            ),
-                                                      ),
-                                                      const SizedBox(width: 6),
-                                                      Text(
-                                                        'Cropping...',
-                                                        style: TextStyle(
-                                                          color: Colors.white70,
-                                                          fontSize: 10,
-                                                          fontStyle:
-                                                              FontStyle.italic,
+                                          // Status-Punkte oben rechts
+                                          if (!isHero)
+                                            Positioned(
+                                              top: 6,
+                                              right:
+                                                  (index < imageUrls.length - 1
+                                                      ? gridSpacing
+                                                      : 0) +
+                                                  6,
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  // Grüner Punkt = Timeline aktiv
+                                                  if (isActive)
+                                                    Container(
+                                                      width: 13,
+                                                      height: 13,
+                                                      decoration: BoxDecoration(
+                                                        color: Colors.green,
+                                                        shape: BoxShape.circle,
+                                                        border: Border.all(
+                                                          color: Colors.white,
+                                                          width: 1.0,
                                                         ),
                                                       ),
-                                                    ],
-                                                  )
-                                                : Text(
-                                                    imageName,
-                                                    style: TextStyle(
-                                                      color: isHero
-                                                          ? Colors.white
-                                                          : (isActive
-                                                                ? Colors.white70
-                                                                : Colors.grey),
-                                                      fontSize: 11,
-                                                      fontWeight: isHero
-                                                          ? FontWeight.w600
-                                                          : FontWeight.normal,
                                                     ),
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    maxLines: 1,
-                                                  ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  // Status-Punkte oben rechts
-                                  if (!isHero)
-                                    Positioned(
-                                      top: 6,
-                                      right:
-                                          (index < imageUrls.length - 1
-                                              ? gridSpacing
-                                              : 0) +
-                                          6,
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          // Grüner Punkt = Timeline aktiv
-                                          if (isActive)
-                                            Container(
-                                              width: 13,
-                                              height: 13,
-                                              decoration: BoxDecoration(
-                                                color: Colors.green,
-                                                shape: BoxShape.circle,
-                                                border: Border.all(
-                                                  color: Colors.white,
-                                                  width: 1.0,
-                                                ),
+                                                  // Abstand zwischen Punkten
+                                                  if (isActive &&
+                                                      (imageExplorerVisible[url] ??
+                                                          false))
+                                                    const SizedBox(width: 6),
+                                                  // GMBC Punkt = Explorer aktiv
+                                                  if (imageExplorerVisible[url] ??
+                                                      false)
+                                                    Container(
+                                                      width: 13,
+                                                      height: 13,
+                                                      decoration: BoxDecoration(
+                                                        gradient:
+                                                            Theme.of(context)
+                                                                .extension<
+                                                                  AppGradients
+                                                                >()!
+                                                                .magentaBlue,
+                                                        shape: BoxShape.circle,
+                                                        border: Border.all(
+                                                          color: Colors.white,
+                                                          width: 1.0,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                ],
                                               ),
                                             ),
-                                          // Abstand zwischen Punkten
-                                          if (isActive &&
-                                              (imageExplorerVisible[url] ??
-                                                  false))
-                                            const SizedBox(width: 6),
-                                          // GMBC Punkt = Explorer aktiv
-                                          if (imageExplorerVisible[url] ??
-                                              false)
-                                            Container(
-                                              width: 13,
-                                              height: 13,
-                                              decoration: BoxDecoration(
-                                                gradient: Theme.of(context)
-                                                    .extension<AppGradients>()!
-                                                    .magentaBlue,
-                                                shape: BoxShape.circle,
-                                                border: Border.all(
-                                                  color: Colors.white,
-                                                  width: 1.0,
+                                          // Crop-Icon unten links (nur wenn NICHT Delete-Mode und NICHT Hero)
+                                          if (!isDeleteMode && !isHero)
+                                            Positioned(
+                                              bottom: nameHeight + 6,
+                                              left: 6,
+                                              child: MouseRegion(
+                                                cursor:
+                                                    SystemMouseCursors.click,
+                                                child: GestureDetector(
+                                                  onTap: () => onCropImage(url),
+                                                  child: Container(
+                                                    padding:
+                                                        const EdgeInsets.all(6),
+                                                    decoration: BoxDecoration(
+                                                      color: const Color(
+                                                        0x30000000,
+                                                      ),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            8,
+                                                          ),
+                                                      border: Border.all(
+                                                        color: const Color(
+                                                          0x66FFFFFF,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    child: const Icon(
+                                                      Icons.crop,
+                                                      color: Colors.white,
+                                                      size: 16,
+                                                    ),
+                                                  ),
                                                 ),
                                               ),
                                             ),
                                         ],
-                                      ),
-                                    ),
-                                  // Crop-Icon unten links (nur wenn NICHT Delete-Mode und NICHT Hero)
-                                  if (!isDeleteMode && !isHero)
-                                    Positioned(
-                                      bottom: nameHeight + 6,
-                                      left: 6,
-                                      child: MouseRegion(
-                                        cursor: SystemMouseCursors.click,
-                                        child: GestureDetector(
-                                          onTap: () => onCropImage(url),
-                                          child: Container(
-                                            padding: const EdgeInsets.all(6),
-                                            decoration: BoxDecoration(
-                                              color: const Color(0x30000000),
-                                              borderRadius:
-                                                  BorderRadius.circular(8),
-                                              border: Border.all(
-                                                color: const Color(0x66FFFFFF),
-                                              ),
-                                            ),
-                                            child: const Icon(
-                                              Icons.crop,
-                                              color: Colors.white,
-                                              size: 16,
-                                            ),
+                                      );
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          // Toolbar für Delete-Mode
+                          if (isDeleteMode &&
+                              (selectedRemoteImages.length +
+                                      selectedLocalImages.length) >
+                                  0)
+                            Positioned(
+                              top: 0,
+                              right: 0,
+                              child: Row(
+                                children: [
+                                  SizedBox(
+                                    width: navBtnH,
+                                    height: navBtnH,
+                                    child: ElevatedButton(
+                                      onPressed: onDeleteModeCancel,
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: Colors.grey,
+                                        foregroundColor: Colors.white,
+                                        padding: EdgeInsets.zero,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            8,
                                           ),
                                         ),
                                       ),
+                                      child: const Icon(Icons.close, size: 20),
                                     ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  SizedBox(
+                                    width: navBtnH,
+                                    height: navBtnH,
+                                    child: ElevatedButton(
+                                      onPressed: onDeleteConfirm,
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: Colors.redAccent,
+                                        foregroundColor: Colors.white,
+                                        padding: EdgeInsets.zero,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            8,
+                                          ),
+                                        ),
+                                      ),
+                                      child: const Icon(Icons.delete, size: 20),
+                                    ),
+                                  ),
                                 ],
-                              );
-                            },
-                          ),
-                        ),
+                              ),
+                            ),
+                        ],
                       ),
-                      // Toolbar für Delete-Mode
-                      if (isDeleteMode &&
-                          (selectedRemoteImages.length +
-                                  selectedLocalImages.length) >
-                              0)
-                        Positioned(
-                          top: 0,
-                          right: 0,
-                          child: Row(
-                            children: [
-                              SizedBox(
-                                width: navBtnH,
-                                height: navBtnH,
-                                child: ElevatedButton(
-                                  onPressed: onDeleteModeCancel,
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: Colors.grey,
-                                    foregroundColor: Colors.white,
-                                    padding: EdgeInsets.zero,
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                  ),
-                                  child: const Icon(Icons.close, size: 20),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              SizedBox(
-                                width: navBtnH,
-                                height: navBtnH,
-                                child: ElevatedButton(
-                                  onPressed: onDeleteConfirm,
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: Colors.redAccent,
-                                    foregroundColor: Colors.white,
-                                    padding: EdgeInsets.zero,
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                  ),
-                                  child: const Icon(Icons.delete, size: 20),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           );
         },

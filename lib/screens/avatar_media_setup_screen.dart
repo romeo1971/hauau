@@ -7,6 +7,7 @@ import '../services/localization_service.dart';
 import '../services/profile_video_export.dart';
 import '../widgets/media/details/details_media_navigation_bar.dart';
 import '../widgets/media/avatar_setup_preview.dart';
+import '../widgets/avatar_profile_fields.dart';
 import '../widgets/media/media_progress_dialog.dart';
 
 enum _Step {
@@ -24,6 +25,7 @@ class AvatarMediaSetupScreen extends StatefulWidget {
     required this.busy,
     required this.onUpload,
     required this.onFinish,
+    this.avatarId,
     this.onCropPhoto,
     this.onVideoPoster,
     this.onTrimVideo,
@@ -39,6 +41,7 @@ class AvatarMediaSetupScreen extends StatefulWidget {
     this.onStepChanged,
   });
   final List<String?> urls;
+  final String? avatarId;
   final bool busy;
   final int? initialStep;
   final ValueChanged<int>? onStepChanged;
@@ -307,6 +310,12 @@ class _AvatarMediaSetupScreenState extends State<AvatarMediaSetupScreen> {
                   preparing: !widget.photoUploading,
                   fraction: widget.photoUploading ? widget.photoProgress : null,
                 ),
+              ),
+            if (step == _Step.photo && widget.avatarId != null)
+              AvatarProfileFields(
+                key: ValueKey(widget.avatarId),
+                avatarId: widget.avatarId!,
+                compact: true,
               ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),

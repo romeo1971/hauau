@@ -5,11 +5,42 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/localization_service.dart';
+import '../web/web_helpers.dart' as web;
 import 'legal/contract_links.dart';
 
+Future<bool> showEditorPremiumPlans(BuildContext context, String uid) async {
+  final loc = context.read<LocalizationService>();
+  return await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          contentPadding: const EdgeInsets.fromLTRB(8, 12, 8, 0),
+          content: SizedBox(
+            width: 360,
+            child: StoragePlanCard(
+              uid: uid,
+              onCheckoutOpened: () {
+                if (ModalRoute.isCurrentOf(ctx) == true) {
+                  Navigator.pop(ctx, true);
+                }
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(loc.t('avatars.setup.back')),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+}
+
 class StoragePlanCard extends StatefulWidget {
-  const StoragePlanCard({super.key, required this.uid});
+  const StoragePlanCard({super.key, required this.uid, this.onCheckoutOpened});
   final String uid;
+  final VoidCallback? onCheckoutOpened;
   @override
   State<StoragePlanCard> createState() => _StoragePlanCardState();
 }
@@ -77,19 +108,42 @@ class _StoragePlanCardState extends State<StoragePlanCard>
           return;
         }
       }
-      final r = await FirebaseFunctions.instance
-          .httpsCallable('manageStorageSubscription')
-          .call({
-            'action': action,
-            'plan': ?plan,
-            if (action == 'cancel') 'orderId': _data?['orderId'],
-          });
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != widget.uid) {
+      Future<Map<String, dynamic>?> request() async {
+        final r = await FirebaseFunctions.instance
+            .httpsCallable('manageStorageSubscription')
+            .call({
+              'action': action,
+              'plan': ?plan,
+              if (action == 'cancel') 'orderId': _data?['orderId'],
+            });
+        if (!mounted || FirebaseAuth.instance.currentUser?.uid != widget.uid) {
+          return null;
+        }
+        final result = Map<String, dynamic>.from(r.data as Map);
+        setState(() => _data = result);
+        return result;
+      }
+
+      if (action == 'start' && widget.onCheckoutOpened != null) {
+        final opened = await web.openEditorCheckout(() async {
+          final result = await request();
+          if (result?['url'] case final String url) {
+            final returnOrigin = result?['returnOrigin'];
+            if (returnOrigin is! String) return Uri.parse(url);
+            final origin = Uri.parse(returnOrigin);
+            return origin
+                .resolve('/premium-checkout.html')
+                .replace(
+                  fragment: Uri(queryParameters: {'checkout': url}).query,
+                );
+          }
+          return null;
+        });
+        if (opened && mounted) widget.onCheckoutOpened?.call();
         return;
       }
-      final result = Map<String, dynamic>.from(r.data as Map);
-      setState(() => _data = result);
-      if (result['url'] case final String url) {
+      final result = await request();
+      if (result?['url'] case final String url) {
         _returned = true;
         if (!await launchUrl(
           Uri.parse(url),
@@ -111,6 +165,7 @@ class _StoragePlanCardState extends State<StoragePlanCard>
   Widget build(BuildContext context) {
     final loc = context.watch<LocalizationService>();
     final data = _data, status = data?['status'];
+    final inEditor = widget.onCheckoutOpened != null;
     final language = Localizations.localeOf(context).toString();
     final decimal = NumberFormat.decimalPatternDigits(
       locale: language,
@@ -128,9 +183,15 @@ class _StoragePlanCardState extends State<StoragePlanCard>
           children: [
             Row(
               children: [
-                const Icon(Icons.cloud_outlined),
+                Icon(
+                  inEditor
+                      ? Icons.workspace_premium_outlined
+                      : Icons.cloud_outlined,
+                ),
                 const SizedBox(width: 8),
-                Expanded(child: Text(loc.t('storage.plan'))),
+                Expanded(
+                  child: Text(inEditor ? 'Premium' : loc.t('storage.plan')),
+                ),
                 IconButton(
                   tooltip: MaterialLocalizations.of(
                     context,
@@ -143,15 +204,16 @@ class _StoragePlanCardState extends State<StoragePlanCard>
             if (_busy) const LinearProgressIndicator(),
             if (_error) Text(loc.t('shop.subscriptionError')),
             if (data != null) ...[
-              Text(
-                loc.t(
-                  'storage.used',
-                  params: {
-                    'used': size(data['usedBytes']),
-                    'limit': size(data['limitBytes']),
-                  },
+              if (!inEditor)
+                Text(
+                  loc.t(
+                    'storage.used',
+                    params: {
+                      'used': size(data['usedBytes']),
+                      'limit': size(data['limitBytes']),
+                    },
+                  ),
                 ),
-              ),
               for (final plan in ['month', 'year'])
                 if (status == 'none' || plan == data['plan'])
                   ListTile(
@@ -194,7 +256,7 @@ class _StoragePlanCardState extends State<StoragePlanCard>
                 ),
               if (status == 'paymentPending')
                 Text(loc.t('shop.paymentPending')),
-              const ContractLinks(),
+              if (!inEditor) const ContractLinks(),
             ],
           ],
         ),

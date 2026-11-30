@@ -19,6 +19,7 @@ import 'dart:html' as html;
 import 'dart:ui_web' as ui;
 
 export 'profile_clip_surface_web.dart' show profileClipSurface;
+export 'profile_image_scroll_region_web.dart' show profileImageScrollRegion;
 
 void openOwnerMenuPage(Uri destination) {
   html.window.parent?.postMessage({
@@ -814,6 +815,24 @@ Future<void> navigateTo(String url) async {
   try {
     html.window.location.href = url;
   } catch (_) {}
+}
+
+Future<bool> openEditorCheckout(Future<Uri?> Function() request) async {
+  final tab = web.window.open('about:blank', '_blank');
+  if (tab == null) throw StateError('Checkout window unavailable');
+  try {
+    tab.opener = null;
+    final uri = await request();
+    if (uri != null && !tab.closed) {
+      tab.location.replace(uri.toString());
+      return true;
+    }
+  } catch (_) {
+    tab.close();
+    rethrow;
+  }
+  tab.close();
+  return false;
 }
 
 Future<bool> openAfterApproval(Uri uri, Future<bool> Function() approve) async {

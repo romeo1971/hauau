@@ -120,6 +120,32 @@ Finder get switchPrice => find.descendant(
 );
 
 void main() {
+  testWidgets(
+    'audio compares the inactive global price and keeps the individual draft',
+    (tester) async {
+      final fixture = Fixture(
+        AvatarMediaType.audio,
+        {...own},
+        global: {...standard, 'enabled': false},
+      );
+      await fixture.mount(tester);
+      await edit(tester);
+      await tester.enterText(cashPriceField, '3,25');
+      await tap(tester, switchPrice);
+      expect(field(tester), '4,00');
+      expect(
+        tester
+            .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.check))
+            .onPressed,
+        isNull,
+      );
+      expect(find.textContaining('enableHint'), findsOneWidget);
+      await tap(tester, switchPrice);
+      expect(field(tester), '3,25');
+      expect(fixture.writes, isEmpty);
+    },
+  );
+
   for (final (currency, cash, credits) in [('€', 0.29, 19), ('¥', 3.0, 4)]) {
     testWidgets(
       'owner sets, reopens and removes the credit price of a $currency offer',
@@ -130,6 +156,10 @@ void main() {
         });
         await fixture.mount(tester);
         await edit(tester);
+        expect(find.byType(TextFormField), findsNothing);
+        expect(find.text('commission'), findsOneWidget);
+        await tap(tester, find.byTooltip('creditAmount'));
+        expect(find.text('commission'), findsOneWidget);
         final alternate = find.descendant(
           of: find.byType(TextFormField),
           matching: find.byType(TextField),
@@ -145,10 +175,19 @@ void main() {
         );
         await tester.enterText(alternate, credits.toString());
         await tester.pump();
+        await tap(tester, find.byTooltip('creditAmount'));
+        expect(alternate, findsNothing);
+        expect(find.text('commission'), findsOneWidget);
+        await tap(tester, find.byTooltip('creditAmount'));
+        expect(
+          tester.widget<TextField>(alternate).controller!.text,
+          credits.toString(),
+        );
         await tap(tester, confirm);
         expect(fixture.data['creditPriceEurCents'], credits);
         expect(fixture.data['price'], cash);
         await edit(tester);
+        await tap(tester, find.byTooltip('creditAmount'));
         expect(
           tester.widget<TextField>(alternate).controller!.text,
           credits.toString(),
@@ -218,8 +257,10 @@ void main() {
         await edit(tester);
         expect(field(tester), '4,00');
         expect(find.text('switch'), findsOneWidget);
-        expect(find.text('discard'), findsOneWidget);
-        expect(find.text('save'), findsOneWidget);
+        expect(find.text('discard'), findsNothing);
+        expect(find.text('save'), findsNothing);
+        expect(find.byTooltip('cancel'), findsOneWidget);
+        expect(find.byTooltip('saveTooltip'), findsOneWidget);
         await tap(tester, switchPrice);
         expect(field(tester), '2,00');
         await tester.enterText(cashPriceField, '3.259');

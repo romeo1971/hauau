@@ -497,6 +497,9 @@ class AvatarService {
 
       final updatedAvatar = avatar.copyWith(updatedAt: DateTime.now());
       final payload = updatedAvatar.toMap()
+        ..remove(
+          'shortBio',
+        ) // The profile editor saves this field independently.
         ..remove('isPublic')
         ..remove('publicationEpoch');
 

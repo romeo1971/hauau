@@ -35,6 +35,19 @@
           <div class="section-head"><h2>Kampagnen und Buchungen</h2><div id="refresh"></div></div>
           <div id="bookings"></div>
         </div>
+        <section class="block" aria-labelledby="chatAdsTitle">
+          <h2 id="chatAdsTitle">AgentAds im Avatar-Chat</h2>
+          <label>Monat (UTC)<input type="month" id="chatAdMonth"></label>
+          <div id="chatAdCounts" aria-live="polite"></div>
+          <a href="https://app.tryagentads.com/" target="_blank" rel="noopener">AgentAds-Dashboard öffnen</a>
+          <details><summary>Bestätigten Betrag aus dem Anbieterbericht übernehmen</summary>
+            <form id="chatAdStatement">
+              <label>Bestätigter Hauau-Erlös in USD<input name="amount" type="number" min="0" step="0.000001" required></label>
+              <label>Belegreferenz für diesen Monat und Publisher<input name="source" maxlength="180" required></label>
+              <button type="submit" disabled>Abgleich speichern</button>
+            </form>
+          </details>
+        </section>
       </section>
       <section id="discover" class="panel" hidden>
         <form id="artistSearch" aria-labelledby="pageTitle">
@@ -213,6 +226,6 @@
 <script type="importmap">
     {"imports":{"./campaign-look.js":"./campaign-look.js?aurora=8","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=4","./campaign-storefront.js":"./campaign-storefront.js?aurora=3","./campaign-language.js":"./campaign-language.js?aurora=2","./campaign-cart.js":"./campaign-cart.js?scene=7","./campaign-downloads.js":"./campaign-downloads.js?scene=3","./campaign-templates.js":"./campaign-templates.js?aurora=22","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=1","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
 </script>
-    <script type="module" src="campaign-admin.js?aurora=7"></script>
+    <script type="module" src="campaign-admin.js?aurora=8"></script>
 </body>
 </html>

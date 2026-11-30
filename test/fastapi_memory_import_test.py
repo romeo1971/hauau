@@ -4,14 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import runpy
 from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
 from typing import Any, Dict
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import uuid
+from backend.app import memory_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -72,7 +72,7 @@ class RawMemoryImportTest(unittest.TestCase):
         def lookup(index, namespace, vector, top_k):
             return {"matches":[dict(row,score=0.9) for key,row in self.vectors.items()
                                if key[:2] == (index,namespace)][:top_k]}
-        scope = {**runpy.run_path(str(ROOT / "backend/app/memory_sources.py")), "db": self.db,
+        scope = {**vars(memory_sources), "db": self.db,
                  "firestore": firestore, "HTTPException": HTTPException, "InsertRequest": SimpleNamespace,
                  "InsertResponse": SimpleNamespace, "json": json, "uuid": uuid, "time": time, "logger": Mock(),
                  "EMBEDDING_MODEL": "local-model", "EMBEDDING_DIM": 1, "PINECONE_INDEX": "fallback",
@@ -90,6 +90,18 @@ class RawMemoryImportTest(unittest.TestCase):
                                                                     query="lookup",top_k=20)).results
         key = scope["source_id"](json.dumps(["raw", "text", self.body.file_path], ensure_ascii=False))
         self.source = self.avatar.collection("memorySources").document(key)
+
+    def test_current_profile_in_base_index_is_managed_even_with_legacy_lookup_disabled(self):
+        self.avatar.update({"chatAdTopics.sport": "Golf"})
+        ns = self.owner + "_" + self.avatar.id
+        meta = {"source": "avatar_profile", "user_id": self.owner, "avatar_id": self.avatar.id,
+                "text": '{"favoriteSport":"Golf"}'}
+        self.vectors["base", ns, "profile"] = {"id": "profile", "metadata": meta}
+        self.vectors["base", ns, "legacy"] = {"id": "legacy", "metadata": {"text": "legacy"}}
+        with patch.dict(os.environ, {"PINECONE_INDEX": "base", "PINECONE_QUERY_FALLBACK_BASE": "0"}):
+            self.assertEqual([r["id"] for r in self.lookup()], ["profile"])
+            self.avatar.update({"chatAdTopics.sport": "Tennis"})
+            self.assertEqual(self.lookup(), [])
 
     def test_concurrent_identical_requests_only_pay_for_one_embedding(self):
         started, finish = Event(), Event()

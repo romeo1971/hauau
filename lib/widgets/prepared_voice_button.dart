@@ -4,10 +4,12 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:provider/provider.dart';
+import '../services/avatar_section_session.dart';
 import '../services/avatar_training_service.dart';
 import '../services/credits_service.dart';
 import '../services/localization_service.dart';
 import '../services/prepared_content.dart';
+import 'storage_plan_card.dart';
 
 class PreparedVoiceButton extends StatefulWidget {
   final String avatarId;
@@ -16,6 +18,8 @@ class PreparedVoiceButton extends StatefulWidget {
   final Map<String, String>? scope;
   final bool owner;
   final bool audition;
+  final bool greetingSettings;
+  final Object? greetingStatusKey;
   final VoidCallback? onRecorded;
   final bool Function()? takeAutoplay;
   const PreparedVoiceButton({
@@ -26,6 +30,8 @@ class PreparedVoiceButton extends StatefulWidget {
     this.scope,
     this.owner = false,
     this.audition = false,
+    this.greetingSettings = false,
+    this.greetingStatusKey,
     this.onRecorded,
     this.takeAutoplay,
   });
@@ -52,6 +58,7 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
   Map<String, dynamic>? _status;
   bool _legacy = false;
   bool _busy = false;
+  bool _returnedFromCheckout = false;
   bool _failed = false;
   bool _visible = true;
   @override
@@ -94,28 +101,49 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
       unawaited(_player.stop());
       setState(() => _status = null);
     });
-    unawaited(_refresh());
+    unawaited(_refresh(fresh: false));
   }
 
-  Future<void> _refresh() async {
+  Future<Map<String, dynamic>> _readStatus() async {
+    final id = widget.avatarId;
+    final text = widget.text.trim();
+    final ownerGreeting =
+        widget.owner && !widget.audition && widget.answerId == null;
+    final uid = _uid;
+    final result = await _call('status');
+    if (ownerGreeting &&
+        uid != null &&
+        FirebaseAuth.instance.currentUser?.uid == uid &&
+        result['text'] == text &&
+        result['available'] != true &&
+        result['voice'] is String &&
+        (result['voice'] as String).isNotEmpty) {
+      final legacy = await preparedContent(
+        id,
+        'legacy',
+        fields: {'defaultGreeting': text, 'metadataOnly': true},
+      );
+      return {...result, 'legacyAvailable': legacy['available'] == true};
+    }
+    return result;
+  }
+
+  Future<void> _refresh({bool fresh = true}) async {
     try {
-      final result = await _call('status');
-      final legacy =
-          current &&
-          widget.owner &&
-          !widget.audition &&
-          widget.answerId == null &&
-          result['available'] != true &&
-          result['voice'] != null &&
-          result['voice'] != '' &&
-          (await _call('legacy', {'metadataOnly': true}))['available'] == true;
+      final key = widget.greetingStatusKey;
+      final session = key == null
+          ? null
+          : AvatarSectionSession.lookup(widget.avatarId);
+      final result = await (key != null && session != null
+          ? session.value(key, _readStatus, fresh: fresh)
+          : _readStatus());
       if (current) {
         setState(() {
           _status = widget.audition && result['audition'] != true
               ? null
               : result;
           _failed = false;
-          _legacy = legacy;
+          _legacy = result['legacyAvailable'] == true;
         });
         if (_visible &&
             !_busy &&
@@ -240,11 +268,21 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
     }
   }
 
-  Future<void> _activate({required bool record}) async {
+  Future<void> _activate({
+    required bool record,
+    bool replaceExisting = false,
+  }) async {
     if (_busy || !current || (record && !widget.owner)) return;
     final loc = context.read<LocalizationService>();
     setState(() => _busy = true);
     try {
+      if (record && _returnedFromCheckout) {
+        await FirebaseFunctions.instance
+            .httpsCallable('manageStorageSubscription')
+            .call({'action': 'status'});
+        if (!current || !_visible) return;
+        _returnedFromCheckout = false;
+      }
       final data = record ? await _call('status') : await _voice('audio');
       if (!current || !_visible) return;
       if (data['text'] != widget.text.trim() ||
@@ -253,7 +291,9 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
         return;
       }
       final replace =
-          record && data['available'] == true && data['canRegenerate'] == true;
+          replaceExisting &&
+          data['available'] == true &&
+          data['canRegenerate'] == true;
       if (data['available'] == true && !replace) {
         if (record) {
           await _refresh();
@@ -283,7 +323,9 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
               'voice': previous['voice'],
               'text': widget.text.trim(),
             });
-            await _refresh();
+            if (!current) return;
+            widget.onRecorded?.call();
+            await _refresh(fresh: false);
             return;
           }
         }
@@ -319,7 +361,7 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
             parameters: parameters,
           )) {
         if (!current || !_visible) return;
-        await _confirm(actionLabel, loc.t(_premiumMessage), canConfirm: false);
+        await _offerPremium(actionLabel, loc);
         return;
       }
       final balance = price > 0
@@ -368,7 +410,7 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
       }
       onRecorded?.call();
       if (!current) return;
-      await _refresh();
+      await _refresh(fresh: false);
       if (widget.audition &&
           current &&
           _visible &&
@@ -386,9 +428,13 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
     } catch (err) {
       if (mounted && current) {
         _version = null;
+        if (err is FirebaseFunctionsException &&
+            err.message == 'VOICE_PREMIUM_REQUIRED' &&
+            _visible) {
+          await _offerPremium(loc.t('qa.record'), loc);
+          return;
+        }
         final key = switch (err) {
-          FirebaseFunctionsException(message: 'VOICE_PREMIUM_REQUIRED') =>
-            _premiumMessage,
           FirebaseFunctionsException(message: 'NOT_ENOUGH_CREDITS') =>
             'training.insufficient',
           StateError(message: 'trainingRunning') => 'training.pending',
@@ -400,6 +446,18 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
       }
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _offerPremium(String title, LocalizationService loc) async {
+    if (await _confirm(
+          title,
+          loc.t(_premiumMessage),
+          confirmLabel: 'Premium',
+        ) &&
+        mounted &&
+        current) {
+      _returnedFromCheckout = await showEditorPremiumPlans(context, _uid!);
     }
   }
 
@@ -415,6 +473,22 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
     final loc = context.watch<LocalizationService>();
     if (_failed && widget.owner) {
       return IconButton(icon: const Icon(Icons.refresh), onPressed: _refresh);
+    }
+    if (_status == null &&
+        current &&
+        widget.owner &&
+        widget.answerId == null &&
+        !widget.audition &&
+        !widget.greetingSettings) {
+      return const SizedBox.square(
+        dimension: 40,
+        child: Center(
+          child: SizedBox.square(
+            dimension: 18,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      );
     }
     final ready =
         _status?['available'] == true && _status?['text'] == widget.text.trim();
@@ -441,6 +515,19 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
       return const SizedBox.shrink();
     }
     final playback = ready || _legacy;
+    if (widget.greetingSettings) {
+      if (!_legacy && (!ready || _status?['canRegenerate'] != true)) {
+        return const SizedBox.shrink();
+      }
+      final label = loc.t(ready ? 'qa.regenerate' : 'qa.record');
+      return TextButton.icon(
+        onPressed: _busy
+            ? null
+            : () => _activate(record: true, replaceExisting: ready),
+        icon: const Icon(Icons.audio_file_outlined),
+        label: Text("${loc.t('greetingText')} · $label"),
+      );
+    }
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -475,12 +562,16 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
             );
           },
         ),
-        if ((_legacy && !ready) ||
-            (ready && widget.owner && _status?['canRegenerate'] == true))
+        if (widget.answerId != null &&
+            ready &&
+            widget.owner &&
+            _status?['canRegenerate'] == true)
           IconButton(
             tooltip: loc.t(ready ? 'qa.regenerate' : 'qa.record'),
             icon: const Icon(Icons.audio_file_outlined),
-            onPressed: _busy ? null : () => _activate(record: true),
+            onPressed: _busy
+                ? null
+                : () => _activate(record: true, replaceExisting: true),
           ),
       ],
     );

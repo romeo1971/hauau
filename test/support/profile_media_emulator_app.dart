@@ -2,12 +2,14 @@
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:sunriza26/models/avatar_data.dart';
+import 'package:sunriza26/main.dart' show bootstrapHauauApp;
 import 'package:sunriza26/screens/avatar_details_screen.dart';
 import 'package:sunriza26/services/avatar_section_session.dart';
 import 'package:sunriza26/services/localization_service.dart';
@@ -101,6 +103,13 @@ Future<void> main() async {
     await createFixture();
   }
   final localization = LocalizationService();
+  if (Uri.base.queryParameters.containsKey('chat')) {
+    FirebaseFunctions.instanceFor(
+      region: 'us-central1',
+    ).useFunctionsEmulator(host, 18111);
+    await bootstrapHauauApp(firebaseOptions: Firebase.app().options);
+    return;
+  }
   await localization.useLanguageCode('de');
   if (Uri.base.queryParameters.containsKey('voiceTab')) {
     AvatarSectionSession.open(AvatarData.fromMap((await doc.get()).data()!));

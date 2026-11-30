@@ -64,6 +64,9 @@ test('separate storage Checkout: annual payment never creates a subscription, mo
     await assert.rejects(manageCreditPlan(stripe,uid,'start',plan));
     const order=await call('start');
     assert.equal(order.status,'open');
+    assert.equal(order.returnOrigin,new URL(params.success_url).origin);
+    assert.equal(params.cancel_url,params.success_url);
+    assert.equal((await call('start')).returnOrigin,order.returnOrigin);
     assert.equal(params.mode,plan==='year'?'payment':'subscription');
     session.status='complete';session.payment_status='paid';
     if(plan==='year'){

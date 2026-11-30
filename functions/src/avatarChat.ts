@@ -1,4 +1,5 @@
 import { authorizeAvatar } from './avatarHttpAccess';
+import {avatarProfileFacts} from './avatarProfileFacts';
 import { projectChatPlayback } from './publicAvatarDirectory';
 import { onRequest } from 'firebase-functions/v2/https';
 import { RAGService } from './rag_service';
@@ -64,7 +65,8 @@ export const avatarChat = onRequest({
 
     const access = await authorizeAvatar(req, res, userId, avatarId, true);
     if (!access) return;
-    const playback = projectChatPlayback(access.avatar.data()!);
+    const avatar = access.avatar.data()!;
+    const playback = projectChatPlayback(avatar);
     const voiceId = playback.lipsyncEnabled ? playback.voiceId : null;
 
     // Persistiere Chat serverseitig in Firestore
@@ -91,6 +93,7 @@ export const avatarChat = onRequest({
       query: message,
       userId,
       avatarId,
+      avatarProfile: avatarProfileFacts(avatar),
     });
 
     // Avatar-Antwort speichern

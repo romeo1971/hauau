@@ -7,6 +7,7 @@ import unittest
 from types import SimpleNamespace
 from uuid import uuid4
 from unittest.mock import Mock, patch
+from backend.app import memory_sources as memory
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -147,7 +148,6 @@ class MemoryImportTest(unittest.TestCase):
         self.body.update(avatar_id=avatar.id, file_path="folder/notes.txt", file_name="notes.txt")
         uid = self.body["user_id"]
         avatar.set({"userId": uid})
-        memory = isolated_module("memory_sources", "backend/app/memory_sources.py", {})
         fence = avatar.collection("memorySources").document(memory.raw_guard("path", self.body["file_path"]))
         visible = lambda: memory.visible_matches(db, uid, avatar.id, list(self.known.values()))
         self.importer.ImportLedger = self.ledger_type
@@ -210,7 +210,6 @@ class MemoryImportTest(unittest.TestCase):
         self.importer.ImportLedger = self.ledger_type
         self.replies([])
         clock = SimpleNamespace(time=time.time, monotonic=lambda: 100 if len(self.known) >= 32 else 0)
-        memory = isolated_module("memory_sources", "backend/app/memory_sources.py", {})
         with patch("firebase_admin.firestore.client", return_value=db):
             with patch.object(self.importer, "time", clock), self.assertRaises(self.importer.ImportPending):
                 self.importer.import_text(self.body, worker=True)
@@ -221,7 +220,6 @@ class MemoryImportTest(unittest.TestCase):
             self.assertEqual(len(memory.visible_matches(db, uid, aid, list(self.known.values()))), 36)
 
     def test_python_query_rejects_partial_retired_and_mixed_sources(self):
-        memory = isolated_module("memory_sources", "backend/app/memory_sources.py", {})
         path = "avatars/test-avatar/texts/diary.txt"
         key = memory.source_id(path)
         db = Mock()
@@ -240,3 +238,15 @@ class MemoryImportTest(unittest.TestCase):
 
     def test_fastapi_source_parses_without_loading_runtime_configuration(self):
         ast.parse((ROOT / "backend/app/main.py").read_text())
+
+    def test_profile_hits_require_the_current_owner_and_current_profile(self):
+        db = Mock()
+        snapshot = db.collection.return_value.document.return_value.get.return_value
+        snapshot.to_dict.return_value = {"userId": "owner", "chatAdTopics": {"sport": "Golf"}}
+        meta = {"source": "avatar_profile", "user_id": "owner", "avatar_id": "avatar"}
+        current = {"metadata": {**meta, "text": '{"favoriteSport":"Golf"}'}}
+        old = {"metadata": {**meta, "text": '{"favoriteSport":"Tennis"}'}}
+        for rows, owner, wanted in (([old, current], "owner", [current]), ([current], "guest", [])):
+            self.assertEqual(memory.visible_matches(db, owner, "avatar", rows), wanted)
+        snapshot.to_dict.return_value = {"userId": "owner"}
+        self.assertEqual(memory.visible_matches(db, "owner", "avatar", [current]), [])

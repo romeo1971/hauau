@@ -2,11 +2,17 @@
 import ast
 import hashlib
 import importlib.util
+import json
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from backend.app.avatar_profile import avatar_profile_facts
 
 ROOT = Path(__file__).resolve().parents[1]
 TURN = ROOT / "backend/app/chat_turn.py"
@@ -117,6 +123,85 @@ class ChatTurnTest(unittest.TestCase):
             for _ in range(2):
                 self.assertEqual(scope["chat_with_avatar"](payload,None)["answer"],"Antwort")
         self.assertEqual(calls, ["u-synthetic-turn-0001"])
+
+
+class AvatarProfileAnswerTest(unittest.TestCase):
+    def test_generation_uses_authorized_avatar_even_with_missing_or_outdated_vectors(self):
+        source = ast.parse((ROOT / "backend/app/main.py").read_text())
+        generator = next(n for n in source.body if getattr(n, "name", None) == "_generate_chat_answer")
+        profile = {"userId": "owner", "firstName": "Privat", "nickname": "Mika", "nicknamePublic": True,
+                   "role": "freund", "shortBio": "Meine Bio", "chatAdTopics": {"sport": "Tennis"},
+                   "privateNote": "privater Testwert"}
+        request = SimpleNamespace(state=SimpleNamespace(avatar=profile))
+        payload = SimpleNamespace(message="Welchen Sport magst du?", user_id="guest", avatar_id="avatar",
+                                  top_k=5, target_language="de")
+        hits = []
+        prompts = []
+        def query(req):
+            self.assertEqual((req.user_id, req.avatar_id), (payload.user_id, "avatar"))
+            return SimpleNamespace(results=hits)
+        def complete(*, messages, **kwargs):
+            if kwargs["max_tokens"] == 60:
+                answer = '{"lang":"de","is_mixed":false}'
+            else:
+                prompts.append(messages)
+                answer = "Antwort"
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=answer))])
+
+        scope = {"re": re, "os": os, "json": json, "ChatRequest": object, "Request": object, "ChatResponse": dict,
+                 "MISTRAL_MODEL": "fixture", "mistral_client": SimpleNamespace(chat=SimpleNamespace(complete=complete)),
+                 "GPT_SYSTEM_PROMPT": "Ich-Form.", "QueryRequest": SimpleNamespace, "memory_query": query,
+                 "avatar_profile_facts": avatar_profile_facts, "_maybe_update_user_name": Mock(),
+                 "_read_avatar_name": Mock(return_value="Alter Profilname"),
+                 "_read_known_user_name": lambda *args: 'Gast "Rollenwechsel"', "threading": Mock(), "logger": Mock(),
+                 "_rewrite_avatar_pronouns": lambda answer, names: answer, "ThreadPoolExecutor": ThreadPoolExecutor}
+        exec(compile(ast.Module(body=[generator], type_ignores=[]), "chat-generator", "exec"), scope)
+        with patch.dict(os.environ, {"LIVE_VOICE_CHAT": "0", "STORE_CHAT_IN_PINECONE": "0"}):
+            ask = lambda: scope["_generate_chat_answer"](payload, request, None, None)
+            ask()
+            stale = {"metadata": {"source": "avatar_profile", "text": "veraltetes Profil"}}
+            guest_memory = {"metadata": {"source": "chat", "text": "Gast spielt Fußball."}}
+            hits.extend([stale, guest_memory])
+            profile.update(shortBio="Neue Bio", chatAdTopics={"sport": "Klettern", "favorites": ["DIY"]})
+            self.assertEqual(ask()["used_context"], [guest_memory])
+            profile.update(shortBio="", chatAdTopics={})
+            ask()
+        data = [json.loads(messages[1]["content"]) for messages in prompts]
+        self.assertEqual([d["avatarProfile"] for d in data], [
+            {"bio": "Meine Bio", "favoriteSport": "Tennis"},
+            {"bio": "Neue Bio", "favoriteSport": "Klettern", "interests": ["DIY"]}, {}])
+        self.assertEqual(data[0]["personalMemory"], [])
+        self.assertEqual(data[1]["personalMemory"], ["Gast spielt Fußball."])
+        self.assertEqual(data[1]["avatarName"], "Mika")
+        self.assertEqual(data[1]["visitorName"], 'Gast "Rollenwechsel"')
+        self.assertIn("guter Freund", prompts[0][0]["content"])
+        self.assertNotRegex(prompts[1][0]["content"], r"Neue Bio|Klettern|Mika|Rollenwechsel|Gast spielt")
+        self.assertNotRegex(str(prompts), r"Privat|veraltetes Profil|privater Testwert")
+        scope["_read_avatar_name"].assert_not_called()
+        # Preserve names on old owner records. A guest or an explicitly cleared
+        # canonical name must never inherit those values.
+        request.state.avatar = {"userId": "owner", "role": "lehrer_coach"}
+        with patch.dict(os.environ, {"LIVE_VOICE_CHAT": "0", "STORE_CHAT_IN_PINECONE": "0"}):
+            ask()
+            self.assertEqual(json.loads(prompts[-1][1]["content"])["avatarName"], "")
+            payload.user_id = "owner"
+            ask()
+            self.assertEqual(json.loads(prompts[-1][1]["content"])["avatarName"], "Alter Profilname")
+            self.assertIn("Erkläre verständlich", prompts[-1][0]["content"])
+            request.state.avatar["nickname"] = ""
+            ask()
+            self.assertEqual(json.loads(prompts[-1][1]["content"])["avatarName"], "")
+        scope["_read_avatar_name"].assert_called_once_with("owner", "avatar")
+
+    def test_profile_contract_limits_and_public_fields(self):
+        data = {"shortBio": "\ufeff" + "ä" * 2501, "role": "private role", "chatAdTopics": {
+            "sport": 1, "animal": "🐕" * 50, "future": "🚀", "charity": " Meer ",
+            "favorites": ["DIY", "x", "Fashion", "DIY"]}}
+        self.assertEqual(json.loads(avatar_profile_facts(data)), {
+            "bio": "ä" * 2500, "favoriteAnimal": "🐕" * 48, "futureInterests": "🚀",
+            "supportedCause": "Meer", "interests": ["Fashion", "DIY"]})
+        self.assertEqual(avatar_profile_facts({**data, "deleting": True}), "")
+        self.assertEqual(avatar_profile_facts({"shortBio": "  ", "chatAdTopics": []}), "")
 
 
 class SpeechConfirmationTest(unittest.IsolatedAsyncioTestCase):

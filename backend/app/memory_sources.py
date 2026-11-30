@@ -2,6 +2,8 @@
 from hashlib import sha256
 from urllib.parse import unquote, urlparse
 
+from .avatar_profile import avatar_profile_facts
+
 
 def source_id(path):
     return sha256(path.encode("utf-8")).hexdigest()
@@ -37,7 +39,8 @@ def legacy_file(meta):
 
 
 def visible_matches(db, uid, avatar_id, matches):
-    sources = db.collection("avatars").document(avatar_id).collection("memorySources")
+    avatar = db.collection("avatars").document(avatar_id)
+    sources = avatar.collection("memorySources")
     ids = set()
     for row in matches:
         meta = row.get("metadata") or {}
@@ -52,9 +55,19 @@ def visible_matches(db, uid, avatar_id, matches):
         if not meta.get("file_path") or key != source_id(meta["file_path"]):
             ids.update(raw_guards(meta.get("file_path"), meta.get("file_name")))
     states = {s.id: s.to_dict() or {} for s in db.get_all([sources.document(i) for i in ids])} if ids else {}
+    profile_text = ""
+    if any((row.get("metadata") or {}).get("source") == "avatar_profile" for row in matches):
+        data = avatar.get().to_dict() or {}
+        if data.get("userId") == uid and not data.get("deleting"):
+            profile_text = avatar_profile_facts(data)
     result = []
     for row in matches:
         meta = row.get("metadata") or {}
+        if meta.get("source") == "avatar_profile":
+            if (profile_text and meta.get("avatar_id") == avatar_id and meta.get("user_id") == uid
+                    and meta.get("text") == profile_text):
+                result.append(row)
+            continue
         if "source_id" in meta:
             state = states.get(meta["source_id"], {})
             if not (state.get("uid") == uid and isinstance(meta.get("revision"), str)

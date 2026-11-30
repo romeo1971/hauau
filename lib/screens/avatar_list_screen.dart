@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'deferred_avatar_chat.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -864,7 +865,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   void _openCardPage(String action, String id, [model.AvatarData? avatar]) {
     switch (action) {
       case 'chat':
-        Navigator.pushNamed(context, '/avatar-chat', arguments: avatar ?? id);
+        pushAvatarChat(context, id);
       case 'moments':
         if (widget.onOpenMoments case final open?) {
           open();

@@ -46,7 +46,7 @@ const firestore_1 = require("firebase-functions/v2/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const region = 'us-central1';
 const displayFields = ['userId', 'deleting', 'publicationEpoch', 'isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
-    'nickname', 'nicknamePublic', 'role', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline'];
+    'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline'];
 /** This is the complete public schema, including for avatars created before the projection existed. */
 function projectPublicAvatar(id, data) {
     if ((data === null || data === void 0 ? void 0 : data.isPublic) !== true || data.deleting === true)
@@ -62,6 +62,7 @@ function projectPublicAvatar(id, data) {
         lastNamePublic: data.lastNamePublic === true,
         lastName: data.lastNamePublic === true && typeof data.lastName === 'string' ? data.lastName : null,
         role: typeof data.role === 'string' ? data.role : null,
+        ...(typeof data.shortBio === 'string' && data.shortBio.trim() ? { shortBio: Array.from(data.shortBio.trim()).slice(0, 2500).join('') } : {}),
         greetingText: typeof data.greetingText === 'string' ? data.greetingText : null,
         avatarImageUrl: hero, imageUrls: images,
     };

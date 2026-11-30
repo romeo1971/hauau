@@ -1,5 +1,6 @@
 """Bind the HTML startup code to the Flutter release and its public web config."""
 import argparse
+from html import escape
 import json
 import re
 from pathlib import Path
@@ -39,3 +40,13 @@ if config_import:
     html = html.replace("<!-- hauau-firebase-release -->",
                         f'<script type="application/json" id="hauau-firebase-release">{encoded}</script>')
 index.write_text(html)
+
+# The public legal form is German and must work without waiting for Flutter
+# or a translation request. Inline its catalog entries in the hosted HTML.
+contract_page = output / "vertrag.html"
+catalog = json.loads(Path("assets/lang/de.json").read_text())
+contract_page.write_text(re.sub(
+    r'(<[\w-]+\b[^<>]*\bdata-copy="(contract\.\w+)"[^<>]*>)[^<>]*(</[\w-]+>)',
+    lambda match: match[1] + escape(catalog[match[2]]) + match[3],
+    contract_page.read_text(),
+))

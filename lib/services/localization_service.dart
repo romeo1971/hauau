@@ -17,6 +17,11 @@ class LocalizationService extends ChangeNotifier {
   Map<String, String> _strings = {};
 
   String get activeCode => _loadedCode ?? 'en';
+  // Older cached catalogs include the ad label at the start of the sponsorship text.
+  String get chatAdLabel =>
+      _strings['chat.adLabel'] ??
+      _strings['campaign.sponsored']?.split(' · ').first ??
+      'Ad';
   String? get requestedCode => _requestedCode;
   bool hasLoaded(String? code) => _loadedCode == code && _strings.isNotEmpty;
 

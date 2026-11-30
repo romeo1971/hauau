@@ -7,6 +7,7 @@ import '../services/gallery_upload_recovery.dart';
 import '../services/gallery_media_upload.dart';
 import '../services/profile_media_update.dart';
 import 'package:crypto/crypto.dart';
+import '../widgets/avatar_profile_fields.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
@@ -523,6 +524,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   bool _isDeleteMode = false;
   bool _isDirty = false;
   String? _greetingBaseline;
+  int _greetingRecordingRevision = 0;
   bool _hasNonGreetingDirty = false;
   bool _personDataDirty = false;
   // Rect? _cropArea; // ungenutzt
@@ -1257,6 +1259,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     _countryController.dispose();
     _birthDateController.dispose();
     _deathDateController.dispose();
+    _greetingController.dispose();
     _regionInputController.dispose();
     _inlineRequest++;
     _inlineVideoController?.dispose();
@@ -1725,12 +1728,30 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     DocumentSnapshot<Map<String, dynamic>>? snapshot,
   }) async {
     final previousGuideVideo = _avatarData?.setupMediaUrls[1];
-    if (_avatarData?.id != data.id || _avatarData?.userId != data.userId) {
+    final sameAvatar =
+        _avatarData?.id == data.id && _avatarData?.userId == data.userId;
+    if (!sameAvatar) {
       _guideClipPreview.dispose();
       _cloneNotice = null;
     }
     setState(() {
       _avatarData = data;
+      if (!_guided) {
+        final keepDraft =
+            sameAvatar &&
+            _greetingBaseline != null &&
+            _greetingController.text.trim() != _greetingBaseline;
+        final saved = data.greetingText?.trim() ?? '';
+        final greeting = saved.isEmpty
+            ? context.read<LocalizationService>().t(
+                'avatars.details.defaultGreeting',
+              )
+            : saved;
+        _greetingBaseline = greeting;
+        if (!keepDraft && _greetingController.text != greeting) {
+          _greetingController.text = greeting;
+        }
+      }
       _firstNameController.text = data.firstName;
       _nicknameController.text = data.nickname ?? '';
       _lastNameController.text = data.lastName ?? '';
@@ -1842,7 +1863,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           // Bei Parsing-Problemen Benutzerzustand nicht überschreiben
         }
       }
-      _isDirty = false;
+      _isDirty =
+          !_guided && _greetingController.text.trim() != _greetingBaseline;
     });
 
     if (_guided) {
@@ -1855,6 +1877,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
       return;
     }
+    _registerDirtyListeners();
     if (_openVoiceOnLoad) {
       _openVoiceOnLoad = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1889,25 +1912,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     // 🎬 Hero-Video Dauer prüfen (Max 10 Sek für Dynamics)
     await _checkHeroVideoDuration();
     if (!mounted) return;
-    // Greeting vorbelegen und Baseline setzen (Standard-Text gilt als "ungeändert")
-    final locSvc = context.read<LocalizationService>();
-    _greetingBaseline = _avatarData?.greetingText?.trim().isNotEmpty == true
-        ? _avatarData!.greetingText!.trim()
-        : locSvc.t('avatars.details.defaultGreeting');
-    _greetingController.text = _greetingBaseline ?? '';
-    // Nach dem Anwenden der Avatar-Daten ist der Begrüßungstext NICHT dirty
-    if (mounted) {
-      setState(() {
-        _hasNonGreetingDirty = false;
-        _isDirty = false;
-      });
-    }
     // Hero-Video in Großansicht initialisieren
     _initInlineFromHero();
     // Kein Autogenerieren mehr – Generierung erfolgt nur auf Nutzeraktion
-
-    // Listener registrieren (NACH initialem Befüllen)
-    _registerDirtyListeners();
   }
 
   /// Registriert Dirty-Listener für Controller (nur einmal)
@@ -2167,6 +2174,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ),
           child: Column(
             children: [
+              if (_avatarData case final avatar?) ...[
+                AvatarProfileFields(
+                  key: ValueKey((avatar.userId, avatar.id)),
+                  avatarId: avatar.id,
+                ),
+                const SizedBox(height: 12),
+              ],
               // Begrüßungstext
               Builder(
                 builder: (context) {
@@ -2680,7 +2694,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               if (val != null) _saveVoiceSelection(voiceId: val);
             },
           ),
-        const SizedBox.shrink(),
+        if (_avatarData != null && _greetingBaseline != null)
+          _preparedVoiceControl(
+            _avatarData!,
+            _greetingBaseline!,
+            greetingSettings: true,
+          ),
       ],
     );
   }
@@ -3680,25 +3699,44 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     AvatarData avatar,
     String text, {
     bool audition = false,
+    bool greetingSettings = false,
   }) {
     final voice = avatar.training?['voice'];
+    final statusKey = (
+      'preparedGreeting',
+      avatar.userId,
+      avatar.id,
+      text,
+      voice?['cloneVoiceId'],
+      voice?['elevenVoiceId'],
+      voice?['legacyPreparedVoice'],
+      voice?['stability'],
+      voice?['similarity'] ?? voice?['similarityBoost'],
+      voice?['tempo'],
+      voice?['dialect'],
+    );
+    final visit = AvatarSectionSession.lookup(avatar.id);
     return PreparedVoiceButton(
       key: ValueKey((
-        avatar.userId,
-        avatar.id,
-        text,
-        _cloneVoiceId,
-        voice?['elevenVoiceId'],
-        voice?['stability'],
-        voice?['similarity'],
-        voice?['tempo'],
-        voice?['dialect'],
+        statusKey,
         audition,
+        greetingSettings,
+        audition ? 0 : _greetingRecordingRevision,
       )),
       avatarId: avatar.id,
       text: text,
       owner: true,
       audition: audition,
+      greetingSettings: greetingSettings,
+      greetingStatusKey: audition ? null : statusKey,
+      onRecorded: audition
+          ? null
+          : () {
+              visit?.invalidateValue(statusKey);
+              if (mounted && _avatarData?.id == avatar.id) {
+                setState(() => _greetingRecordingRevision++);
+              }
+            },
     );
   }
 
@@ -5011,7 +5049,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final result = await showDialog<cyi.CropResult>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => ProfileImageCropDialog(image: prepared),
+      builder: (_) =>
+          ProfileImageCropDialog(image: prepared, avatarId: _avatarData?.id),
     );
     if (result is cyi.CropFailure) throw result.cause;
     return result is cyi.CropSuccess ? result.croppedImage : null;
@@ -6640,24 +6679,26 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   Future<void> _saveGreetingOnly() async {
     if (_avatarData == null || _isSaving) return;
     final avatar = _avatarData!;
-    final updated = avatar.copyWith(
-      greetingText: _greetingController.text.trim(),
-      updatedAt: DateTime.now(),
-    );
+    final submitted = _greetingController.text.trim();
     setState(() {
       _isSaving = true;
     });
     try {
-      await _avatarService.updateGreeting(
-        avatar.id,
-        updated.greetingText ?? '',
-      );
-      if (mounted) {
+      await _avatarService.updateGreeting(avatar.id, submitted);
+      if (mounted && _avatarData?.id == avatar.id) {
         setState(() {
-          _avatarData = updated;
-          _greetingBaseline = _greetingController.text.trim();
-          _isDirty = false;
+          _avatarData = _avatarData!.copyWith(greetingText: submitted);
+          _greetingBaseline = submitted.isEmpty
+              ? context.read<LocalizationService>().t(
+                  'avatars.details.defaultGreeting',
+                )
+              : submitted;
+          if (_greetingController.text.trim() == submitted &&
+              submitted.isEmpty) {
+            _greetingController.text = _greetingBaseline!;
+          }
         });
+        _updateDirty();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
@@ -6936,6 +6977,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           (poster.confirmedUrl == null || poster.confirmedUrl == posterUrl);
       final photoUploading = photo != null && photo.url == null;
       return AvatarMediaSetupScreen(
+        avatarId: _avatarData!.id,
         initialStep: widget.guideDraft?.step,
         onStepChanged: (step) {
           final draft = widget.guideDraft;

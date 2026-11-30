@@ -10,6 +10,7 @@ import '../services/public_avatar_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_drawer.dart';
 import 'home_navigation_screen.dart';
+import 'deferred_avatar_chat.dart';
 
 /// Favoriten Screen - Gespeicherte Lieblings-Avatare
 class FavoritesScreen extends StatefulWidget {
@@ -352,7 +353,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     if (homeNav != null) {
       homeNav.openChat(avatar.id);
     } else if (mounted) {
-      Navigator.pushNamed(context, '/avatar-chat', arguments: avatar);
+      pushAvatarChat(context, avatar.id);
     }
   }
 

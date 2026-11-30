@@ -6,11 +6,13 @@ import 'package:image/image.dart' as img;
 import 'package:provider/provider.dart';
 import '../../services/localization_service.dart';
 import '../../theme/app_theme.dart';
+import '../avatar_profile_fields.dart';
 import '../../web/web_helpers.dart' as web;
 
 class ProfileImageCropDialog extends StatefulWidget {
   final Uint8List image;
-  const ProfileImageCropDialog({super.key, required this.image});
+  final String? avatarId;
+  const ProfileImageCropDialog({super.key, required this.image, this.avatarId});
 
   static const _maxEdge = 2048;
 
@@ -151,6 +153,16 @@ class _ProfileImageCropDialogState extends State<ProfileImageCropDialog> {
                 ],
               ),
             ),
+            if (!submitted && widget.avatarId != null)
+              Semantics(
+                container: true,
+                explicitChildNodes: true,
+                child: AvatarProfileFields(
+                  key: ValueKey(widget.avatarId),
+                  avatarId: widget.avatarId!,
+                  compact: true,
+                ),
+              ),
             const SizedBox(height: 12),
             Row(
               children: [

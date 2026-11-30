@@ -1,18 +1,87 @@
 <!doctype html>
-<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Vertrag kündigen oder widerrufen · Hauau</title><link rel="stylesheet" href="/promotion.css"></head>
-<body><main><a href="/">Zurück zu Hauau</a><h1>Vertrag kündigen oder widerrufen</h1>
-<nav aria-label="Erklärung wählen"><a href="?aktion=kuendigen">Verträge hier kündigen</a> · <a href="?aktion=widerrufen">Vertrag widerrufen</a></nav>
-<form id="declaration" hidden><h2 id="heading"></h2>
-<label>Dein Name<input name="name" required maxlength="150" autocomplete="name"></label>
-<label>E-Mail für Rückfragen (optional)<input name="email" type="email" maxlength="254" autocomplete="email"></label>
-<fieldset><legend>Zustellung der Eingangsbestätigung</legend><label><input type="radio" name="receiptChannel" value="browser-file" checked required> Persönliche Textdatei sofort an diesen Browser übermitteln</label></fieldset>
-<label>Welcher Vertrag oder welche Bestellung? Gib zum Beispiel das Produkt, den Verkäufer oder die Bestellnummer an.<input name="contract" required maxlength="300"></label>
-<fieldset id="termination"><legend>Vertragsende</legend>
-<label>Gewünschter Termin (leer lassen für den nächstmöglichen Termin)<input type="date" name="requestedDate"></label>
-<label><input type="checkbox" name="extraordinary"> Außerordentliche Kündigung</label>
-<label>Kündigungsgrund (optional)<input name="reason" maxlength="500"></label></fieldset>
-<button id="send" type="submit"></button></form>
-<p id="status" role="status" aria-live="polite"></p><section id="receipt" hidden><h2>Deine Eingangsbestätigung</h2><pre id="contents" style="white-space:pre-wrap"></pre><a id="download">Bestätigung speichern</a></section>
-<noscript>Du kannst deine Erklärung auch per Post oder E-Mail an die Angaben im Impressum senden.</noscript>
-<footer><a href="/terms.html">AGB</a> · <a href="/privacy.html">Datenschutz</a> · <a href="/imprint.html">Impressum</a></footer>
-</main><script src="/vertrag.js" defer></script></body></html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vertrag kündigen oder widerrufen · Hauau</title>
+  <link rel="icon" href="/favicon.png">
+  <link rel="stylesheet" href="/promotion.css">
+  <style>
+    main { max-width: 36rem; padding: clamp(18px, 4vw, 40px) 20px; }
+    header { margin-bottom: 18px; }
+    header a, footer a { font-size: .875rem; color: #c9c4d1; text-underline-offset: .2em; }
+    h1 { font-size: clamp(1.45rem, 4vw, 1.8rem); line-height: 1.2; margin: 0; }
+    #intro { color: #cbc7d1; margin: .45rem 0 1rem; }
+    #choices { display: grid; gap: .65rem; margin: 1rem 0; }
+    .choice { position: relative; padding: .7rem 2.3rem .7rem .9rem; border: 1px solid #524d5b; border-radius: 9px; }
+    .choice a { color: #f4f2f6; font-weight: 650; text-decoration: none; }
+    .choice a::after { position: absolute; inset: 0; content: ""; }
+    .choice::after { content: "›"; position: absolute; right: .9rem; top: 50%; translate: 0 -50%; pointer-events: none; color: #dcb7ff; }
+    .choice:hover, .choice:focus-within { border-color: #dcb7ff; background: #211e27; }
+    .choice p, .hint { margin: .15rem 0 0; font-size: .875rem; color: #c2bdc9; }
+    fieldset { margin: 0; padding: 0; border: 0; background: none; }
+    label { font-size: .9375rem; margin: 0 0 .75rem; }
+    input:not([type=checkbox]) { width: 100%; min-width: 0; padding: .45rem .65rem; font-size: 1rem; }
+    input[type=date] { max-width: 13rem; }
+    label.check { display: flex; gap: .5rem; align-items: center; }
+    label.check input { margin: 0; }
+    details { margin: .15rem 0 1rem; }
+    summary { cursor: pointer; color: #dcb7ff; font-size: .9rem; padding: .35rem 0; }
+    details[open] summary { margin-bottom: .5rem; }
+    #send { margin: .5rem 0 0; background: #dec1f5; color: #201528; font-weight: 650; border: 0; padding: .6rem 1rem; }
+    #send:enabled:hover { background: #ebd5fc; }
+    :focus-visible { outline: 2px solid #f3b8ff; outline-offset: 3px; }
+    h1:focus { outline: none; }
+    footer { display: flex; flex-wrap: wrap; gap: .35rem 1rem; margin-top: 1.5rem; padding-top: .7rem; border-top: 1px solid #39363f; }
+    #contents { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <a href="/">Zurück zu Hauau</a>
+      <a id="change" data-route href="/vertrag.html" hidden data-copy="contract.change">Auswahl ändern</a>
+      <a id="another" href="/vertrag.html" hidden data-copy="contract.another">Weiteren Vertrag auswählen</a>
+    </header>
+    <h1 id="heading" tabindex="-1" data-copy="contract.overview">Was möchtest du tun?</h1>
+    <p id="intro" hidden></p>
+    <span id="cancel-title" hidden data-copy="contract.cancelTitle">Vertrag kündigen</span>
+    <nav id="choices" aria-labelledby="heading">
+      <div class="choice">
+        <a data-route id="kuendigen" href="?aktion=kuendigen" aria-describedby="cancel-info">Verträge hier kündigen</a>
+        <p id="cancel-info" data-copy="contract.cancelInfo">Du beendest einen laufenden Vertrag zum nächstmöglichen oder zu deinem gewünschten Termin.</p>
+      </div>
+      <div class="choice">
+        <a data-route id="widerrufen" href="?aktion=widerrufen" aria-describedby="withdraw-info">Vertrag widerrufen</a>
+        <p id="withdraw-info" data-copy="contract.withdrawInfo">Du machst einen Vertragsabschluss innerhalb der Widerrufsfrist rückgängig.</p>
+      </div>
+    </nav>
+    <form id="declaration" hidden>
+      <fieldset id="fields" aria-labelledby="heading">
+        <label>Dein Name<input name="name" required maxlength="150" autocomplete="name"></label>
+        <label><span data-copy="contract.reference">Vertrag oder Bestellung</span>
+          <input name="contract" required maxlength="300" aria-describedby="contract-hint">
+          <span id="contract-hint" class="hint" data-copy="contract.referenceHint">Zum Beispiel Produktname oder Bestellnummer.</span>
+        </label>
+        <details id="options">
+          <summary><span id="cancel-options" data-copy="contract.cancelOptions">Wunschtermin, Kündigungsart oder E-Mail angeben</span><span id="withdraw-options" data-copy="contract.withdrawOptions">E-Mail für Rückfragen angeben</span></summary>
+          <fieldset id="termination" aria-labelledby="cancel-options">
+            <label><span data-copy="contract.date">Wunschtermin (optional)</span><input type="date" name="requestedDate"></label>
+            <label class="check"><input type="checkbox" name="extraordinary">Außerordentliche Kündigung</label>
+            <label>Kündigungsgrund (optional)<input name="reason" maxlength="500"></label>
+          </fieldset>
+          <label>E-Mail für Rückfragen (optional)<input name="email" type="email" maxlength="254" autocomplete="email"></label>
+        </details>
+        <input type="hidden" name="receiptChannel" value="browser-file">
+        <p class="hint" data-copy="contract.receiptHint">Nach dem Absenden erhältst du die Eingangsbestätigung als Textdatei.</p>
+        <button id="send" type="submit"></button>
+      </fieldset>
+    </form>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div id="receipt" hidden><pre id="contents"></pre><a id="download">Bestätigung speichern</a></div>
+    <noscript>Du kannst deine Erklärung auch per Post oder E-Mail an die Angaben im Impressum senden.</noscript>
+    <footer><a href="/terms.html">AGB</a><a href="/privacy.html">Datenschutz</a><a href="/imprint.html">Impressum</a></footer>
+  </main>
+  <script src="/vertrag.js?v=2" defer></script>
+</body>
+</html>

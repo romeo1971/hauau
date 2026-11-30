@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
+import 'storage_plan_card.dart';
 
 class VoiceOfferButton extends StatelessWidget {
   const VoiceOfferButton({
@@ -62,7 +64,8 @@ class VoiceOfferButton extends StatelessWidget {
         );
         if (!context.mounted || action == null) return;
         if (action == 'premium') {
-          await Navigator.pushNamed(context, '/payment-overview');
+          final uid = FirebaseAuth.instance.currentUser?.uid;
+          if (uid != null) await showEditorPremiumPlans(context, uid);
         } else if (onOpenVoice != null) {
           onOpenVoice!();
         } else {

@@ -8,7 +8,7 @@ import subprocess
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", choices=("hauau-dev", "hauau-prod"))
-    parser.add_argument("name", choices=("BITHUMAN_API_SECRET", "GOOGLE_CLOUD_VISION_API_KEY"))
+    parser.add_argument("name", choices=("BITHUMAN_API_SECRET", "GOOGLE_CLOUD_VISION_API_KEY", "AGENTADS_PUBLISHER_KEY"))
     args = parser.parse_args()
     path = Path(__file__).resolve().parents[1] / (".env." + args.project.split("-")[1])
     with path.open() as source:

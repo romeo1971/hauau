@@ -1,6 +1,7 @@
 import * as admin from 'firebase-admin';
 import {onCall,HttpsError} from 'firebase-functions/v2/https';
 import {appointAdmin,campaignRole,catalogPage,clean} from './campaignCatalog';
+import {chatAdReport, reconcileChatAdReport} from './chatAds';
 import {translateLanding} from './campaignTranslation';
 import {creatorPages,creatorMedia,creatorDraft,saveCreatorDraft,publishCreator,creatorPreviewTranslation} from './creatorLandingPages';
 import {setPrices,prices} from './campaignPrices';
@@ -22,7 +23,7 @@ import {activeProjectId} from './config';
 import {getMediaStripe} from './mediaCheckout';
 import {campaignTestCheckout} from './campaignTestCheckout';
 
-export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE_ADMIN_TEST_KEY']},async({auth,data,rawRequest})=>{
+export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE_ADMIN_TEST_KEY','AGENTADS_PUBLISHER_KEY']},async({auth,data,rawRequest})=>{
   const action=data?.action;
   if(action==='prices')return prices();
   if(action==='campaignAnswerAudio'){
@@ -181,6 +182,8 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
   if(action==='role')return {role};
   if(role==='none')throw new HttpsError('permission-denied','Admin required.');
   switch(action){
+    case 'chatAdReport': return chatAdReport(data.period);
+    case 'reconcileChatAdReport': return reconcileChatAdReport(uid, data);
     case 'adminLandingDesign':
     case 'saveAdminLandingDesign':{
       const owner=db.collection('campaignDesignDrafts').doc(uid);

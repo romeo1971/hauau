@@ -12,6 +12,7 @@ import { generateSpeech } from './textToSpeech';
 import { generateLipsyncVideo, validateVideoRequest } from './vertexAI';
 import { getConfig } from './config';
 import { RAGService } from './rag_service';
+import {avatarProfileFacts} from './avatarProfileFacts';
 import { authorizeAvatar, authorizedMaintenance, verifiedCaller } from './avatarHttpAccess';
 import fetch from 'node-fetch';
 // import OpenAI from 'openai'; // Nicht benötigt, nutzen native fetch
@@ -37,6 +38,7 @@ export {getPublicAvatars, notifyPublicAvatarChange} from './publicAvatarDirector
 export {getMomentAvatarLabels} from './momentAvatarLabels';
 export * from './memoryApi';
 export * from './avatarMemoryFiles';
+export {syncAvatarProfileKnowledge} from './avatarProfileIndex';
 export * from './factReview';
 export * from './providerMedia';
 export * from './stripeCheckout';
@@ -227,6 +229,7 @@ export const generateLiveVideo = functions
 
 export {avatarPreparedContent} from './preparedContent';
 export {promotionAction} from './promotions';
+export {chatAdPlacement} from './chatAds';
 export {notifyCampaignInvitationChange,notifyCampaignConsentChange} from './campaignInvitationChanges';
 export {suggestCampaignCandidates} from './campaignDiscovery';
 export {manageAdConnections} from './adConnections';
@@ -1073,7 +1076,7 @@ export const generateAvatarResponse = functions
   .runWith({
     timeoutSeconds: 300,
     memory: '1GB',
-    secrets: ['PINECONE_API_KEY','OPENAI_API_KEY','GOOGLE_CSE_API_KEY','GOOGLE_CSE_CX'],
+    secrets: ['PINECONE_API_KEY','MISTRAL_API_KEY','OPENAI_API_KEY','GOOGLE_CSE_API_KEY','GOOGLE_CSE_CX'],
   })
   .https
   .onRequest(async (req, res) => {
@@ -1091,10 +1094,12 @@ export const generateAvatarResponse = functions
           return;
         }
 
-        if (avatarId != null ? !await authorizeAvatar(req, res, userId, avatarId, true) : !await verifiedCaller(req, res, userId)) return;
+        const access = avatarId != null ? await authorizeAvatar(req, res, userId, avatarId, true) : undefined;
+        if (avatarId != null ? !access : !await verifiedCaller(req, res, userId)) return;
         const ragService = new RAGService();
         const response = await ragService.generateAvatarResponse({
           userId, avatarId,
+          avatarProfile: avatarProfileFacts(access?.avatar.data()),
           query,
           context,
           maxTokens,

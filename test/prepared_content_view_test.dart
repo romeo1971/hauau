@@ -102,6 +102,7 @@ class _Backend extends FirebaseFunctionsPlatform {
       name,
       isIn([
         'avatarPreparedContent',
+        'manageStorageSubscription',
         if (allowCreation) 'generateAvatarTraining',
       ]),
       reason: 'Reading a question or pressing play must never generate audio',
@@ -117,6 +118,18 @@ class _Call extends HttpsCallablePlatform {
   final _Backend service;
   @override
   Future<dynamic> call([dynamic data]) async {
+    if (functionName == 'manageStorageSubscription') {
+      expect(data['action'], 'status');
+      return {
+        'status': 'none',
+        'usedBytes': 0,
+        'limitBytes': 250000000,
+        'plans': {
+          'month': {'cents': 199, 'bytes': 5000000000},
+          'year': {'cents': 2388, 'bytes': 10000000000},
+        },
+      };
+    }
     if (functionName == 'generateAvatarTraining') {
       expect(data['maxCredits'], 2);
       expect(data['parameters']['text'], 'Welcome');
@@ -296,7 +309,7 @@ void main() {
     },
   );
   testWidgets(
-    'an existing Guide MP3 shows speaker and creation inside the expanded greeting',
+    'a Guide MP3 is checked before opening and keeps only playback after reopening',
     (tester) async {
       backend.actions.clear();
       backend.audio = false;
@@ -318,26 +331,30 @@ void main() {
           ),
         ),
       );
+      await tester.pumpAndSettle();
+      expect(backend.actions, ['status', 'legacy']);
       for (final _ in [0, 1]) {
+        final audioControl = find.byType(
+          PreparedVoiceButton,
+          skipOffstage: false,
+        );
+        expect(
+          TickerMode.valuesOf(tester.element(audioControl)).enabled,
+          isFalse,
+        );
         expect(find.byIcon(Icons.volume_up_rounded), findsNothing);
         await tester.tap(find.text('greetingText'));
         await tester.pumpAndSettle();
-        for (final icon in [
-          Icons.volume_up_rounded,
-          Icons.audio_file_outlined,
-        ]) {
-          expect(
-            find.descendant(
-              of: find.byType(InputDecorator),
-              matching: find.byIcon(icon),
-            ),
-            findsOneWidget,
-          );
-        }
+        expect(
+          TickerMode.valuesOf(tester.element(audioControl)).enabled,
+          isTrue,
+        );
+        expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.audio_file_outlined), findsNothing);
         await tester.tap(find.text('greetingText'));
         await tester.pumpAndSettle();
       }
-      expect(backend.actions, ['status', 'legacy', 'status', 'legacy']);
+      expect(backend.actions, ['status', 'legacy']);
       backend.guideRecording = false;
       await tester.pumpWidget(const SizedBox());
       input.dispose();
@@ -408,7 +425,12 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('qa.answerVoicePrice'), findsOneWidget);
-      expect(find.byType(FilledButton), findsNothing);
+      await tester.tap(find.widgetWithText(FilledButton, 'Premium'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+      expect(find.text('shop.monthly'), findsOneWidget);
+      expect(find.text('storage.year'), findsOneWidget);
       await tester.tap(find.text('avatars.setup.back'));
       await tester.pumpAndSettle();
       backend.needsPremium = false;
@@ -459,16 +481,25 @@ void main() {
       backend.actions.clear();
       await tester.pumpWidget(
         app(
-          const PreparedVoiceButton(
-            owner: true,
-            avatarId: 'a',
-            text: 'Welcome',
+          const Column(
+            children: [
+              PreparedVoiceButton(owner: true, avatarId: 'a', text: 'Welcome'),
+              PreparedVoiceButton(
+                owner: true,
+                avatarId: 'a',
+                text: 'Welcome',
+                greetingSettings: true,
+              ),
+            ],
           ),
         ),
       );
       await tester.pumpAndSettle();
       expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
-      await tester.tap(find.byTooltip('qa.regenerate'));
+      expect(find.byType(IconButton), findsOneWidget);
+      await tester.tap(
+        find.widgetWithText(TextButton, 'greetingText · qa.regenerate'),
+      );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.textContaining('2 campaignShop.creditUnit'), findsOneWidget);
@@ -479,7 +510,10 @@ void main() {
         hasLength(1),
       );
       expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
-      expect(find.byTooltip('qa.regenerate'), findsNothing);
+      expect(
+        find.widgetWithText(TextButton, 'greetingText · qa.regenerate'),
+        findsNothing,
+      );
       backend.allowCreation = false;
       await tester.pumpWidget(const SizedBox());
     },
@@ -579,8 +613,14 @@ void main() {
         find.textContaining('avatars.details.cloneVoiceButton'),
         findsNothing,
       );
-      await tester.tap(find.text('buttons.cancel'));
+      await tester.tap(find.text('Premium'));
       await tester.pumpAndSettle();
+      expect(find.text('shop.monthly'), findsOneWidget);
+      await tester.tap(find.text('avatars.setup.back'));
+      await tester.pumpAndSettle();
+      expect(find.text('Clip.mp4'), findsOneWidget);
+      expect(find.text('My first question'), findsOneWidget);
+      expect(find.text('My first answer'), findsOneWidget);
       await tester.tap(offer);
       await tester.pumpAndSettle();
       await tester.tap(find.text('voiceSelection'));

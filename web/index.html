@@ -20,6 +20,14 @@
   <!-- hauau-firebase-release -->
   <script>
     const initialRoute = location.hash.split('?')[0];
+    // Only the checkout tab carries this marker. The FAQ stays in its original tab.
+    if (location.hash === '#/payment-overview') {
+      try {
+        if (sessionStorage.getItem('hauau.editorCheckout') === '1') {
+          location.replace('/premium-checkout.html');
+        }
+      } catch { /* A normal payment overview also works without storage. */ }
+    }
     function homeDirectoryWasEmpty(project) {
       try {
         project ??= JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null')?.options?.projectId;
@@ -53,6 +61,7 @@
   <link rel="icon" type="image/png" href="/favicon.png"/>
 
   <style>
+      html.hauau-image-scroll { overscroll-behavior-x: none; }
       /* Initial frame of ResponsiveContentWrapper's corner-to-corner app gradient. */
       #section-start, #home-start, .hauau-avatar-list {
         background:linear-gradient(to bottom right,#c571e0,#ff2ec8 33%,#10dffe 66%,#b69ff1);

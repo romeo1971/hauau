@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Hauau Premium</title>
+<style>
+  :root { color-scheme: dark; font: 1rem system-ui, sans-serif; background: #141418; }
+  body { min-height: 90vh; display: grid; place-content: center; margin: 1rem; }
+  button { font: inherit; padding: .65rem 1.2rem; border-radius: .5rem; cursor: pointer; }
+</style>
+<button type="button" hidden>Schließen</button>
+<script>
+  const destination = new URLSearchParams(location.hash.slice(1)).get('checkout');
+  const marker = 'hauau.editorCheckout';
+  if (destination) {
+    const url = new URL(destination);
+    if (url.origin === 'https://checkout.stripe.com' && !url.username && !url.password) {
+      sessionStorage.setItem(marker, '1');
+      location.replace(url.href);
+    }
+  } else {
+    sessionStorage.removeItem(marker);
+    window.close();
+  }
+  const button = document.querySelector('button');
+  button.hidden = false;
+  button.onclick = () => window.close();
+  const language = navigator.language.split('-')[0];
+  fetch('/assets/assets/lang/' + encodeURIComponent(language) + '.json')
+    .then(r => r.ok ? r.json() : null)
+    .then(labels => { button.textContent = labels?.['campaignShop.close'] || 'Close'; })
+    .catch(() => {});
+</script>
+</html>

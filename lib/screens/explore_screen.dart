@@ -16,6 +16,7 @@ import 'package:http/http.dart' as http;
 import '../models/avatar_data.dart';
 import '../widgets/app_drawer.dart';
 import 'home_navigation_screen.dart';
+import 'deferred_avatar_chat.dart';
 // app_theme not needed here after extraction
 // removed unused service/model/purchase imports after extracting widget
 import '../widgets/timeline_items_sheet.dart';
@@ -318,6 +319,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   final Map<String, String?> _currentImage =
       {}; // avatarId -> current image URL
   String? _socialOverlayUrl; // aktives iFrame
+  String? _expandedBioId;
 
   // LRU Cache: Behalte letzte 5 Avatare im Speicher
   static const int _maxCachedAvatars = 5;
@@ -906,6 +908,8 @@ class ExploreScreenState extends State<ExploreScreen> {
       nameParts.add(avatar.lastName!);
     }
     final displayName = nameParts.isEmpty ? 'Avatar' : nameParts.join(' ');
+    final bio = avatar.shortBio ?? '';
+    final expandedBio = _expandedBioId == avatar.id;
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -1065,6 +1069,65 @@ class ExploreScreenState extends State<ExploreScreen> {
               ),
 
               // Unten: Conversation starten Button + Timeline + Social Dropup
+              if (bio.isNotEmpty && _socialOverlayUrl == null)
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 76,
+                  child: Material(
+                    color: Colors.black87,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          InkWell(
+                            onTap: () => setState(
+                              () => _expandedBioId = expandedBio
+                                  ? null
+                                  : avatar.id,
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      context.watch<LocalizationService>().t(
+                                        'avatar.shortBio',
+                                      ),
+                                    ),
+                                  ),
+                                  Icon(
+                                    expandedBio
+                                        ? Icons.expand_less
+                                        : Icons.expand_more,
+                                    color: Colors.white,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (expandedBio)
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxHeight:
+                                    MediaQuery.sizeOf(context).height * .4,
+                              ),
+                              child: SingleChildScrollView(child: Text(bio)),
+                            )
+                          else
+                            Text(
+                              bio,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               Positioned(
                 bottom: 16,
                 left: 16,
@@ -1092,11 +1155,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                           if (homeNav != null) {
                             homeNav.openChat(avatar.id);
                           } else {
-                            Navigator.pushNamed(
-                              context,
-                              '/avatar-chat',
-                              arguments: avatar,
-                            );
+                            pushAvatarChat(context, avatar.id);
                           }
                         },
                         icon: const Icon(Icons.chat_bubble_outline),
@@ -2856,11 +2915,7 @@ class AvatarSearchDelegate extends SearchDelegate<String> {
                   if (homeNav != null) {
                     homeNav.openChat(avatar.id);
                   } else {
-                    Navigator.pushNamed(
-                      context,
-                      '/avatar-chat',
-                      arguments: {'avatarId': avatar.id},
-                    );
+                    pushAvatarChat(context, avatar.id);
                   }
                 },
               );
