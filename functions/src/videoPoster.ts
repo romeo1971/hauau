@@ -8,6 +8,7 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { storageObjectPath } from './mediaDeletion';
 
 const run = promisify(execFile);
 const allowCors = cors({ origin: true });
@@ -38,7 +39,7 @@ function videoPath(raw: string, bucket: string, avatarId: string, uid: string): 
   return object;
 }
 
-async function currentVideo(tx: FirebaseFirestore.Transaction, avatarId: string, mediaId: string, uid: string) {
+async function currentVideo(tx: FirebaseFirestore.Transaction, avatarId: string, mediaId: string, uid: string, fromGallery: boolean) {
   const db = admin.firestore();
   const avatar = db.collection('avatars').doc(avatarId);
   const owner = await tx.get(avatar);
@@ -49,6 +50,16 @@ async function currentVideo(tx: FirebaseFirestore.Transaction, avatarId: string,
   }
   const video = await tx.get(avatar.collection('videos').doc(mediaId));
   if (!video.exists) throw new PosterError(404, 'Video nicht gefunden.');
+  if (fromGallery) {
+    const source = video.get('url');
+    const bucket = admin.storage().bucket().name;
+    const path = storageObjectPath(source, bucket);
+    const videos = binding.get('videoUrls');
+    const urls = [binding.get('training.heroVideoUrl'), ...(Array.isArray(videos) ? videos : [])];
+    if (urls.some(url => typeof url === 'string' && (url === source || (path && storageObjectPath(url, bucket) === path)))) {
+      throw new PosterError(409, 'Profilvideo im Profil bearbeiten.');
+    }
+  }
   return video;
 }
 
@@ -77,11 +88,12 @@ export const extractVideoFrameAtPosition = functions
         throw new PosterError(401, 'Anmeldung abgelaufen.');
       });
       const { avatarId, mediaId, videoUrl, timeInSeconds } = req.body ?? {};
+      const fromGallery = req.body?.fromGallery === true;
       if (!validId(avatarId) || !validId(mediaId) || !Number.isFinite(timeInSeconds) || timeInSeconds < 0) {
         throw new PosterError(400, 'Ungültige Frame-Auswahl.');
       }
       const db = admin.firestore();
-      const video = await db.runTransaction(tx => currentVideo(tx, avatarId, mediaId, user.uid));
+      const video = await db.runTransaction(tx => currentVideo(tx, avatarId, mediaId, user.uid, fromGallery));
       const source = video.get('url');
       if (typeof source !== 'string' || (videoUrl && videoUrl !== source)) {
         throw new PosterError(409, 'Video wurde inzwischen geändert.');
@@ -114,7 +126,7 @@ export const extractVideoFrameAtPosition = functions
       const thumbUrl = download.toString();
       step = 'publish-frame';
       await db.runTransaction(async tx => {
-        const latest = await currentVideo(tx, avatarId, mediaId, user.uid);
+        const latest = await currentVideo(tx, avatarId, mediaId, user.uid, fromGallery);
         if (latest.get('url') !== source || latest.get('thumbUrl') !== video.get('thumbUrl')) {
           throw new PosterError(409, 'Video oder Vorschau wurde inzwischen geändert.');
         }

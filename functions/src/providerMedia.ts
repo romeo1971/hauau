@@ -28,7 +28,7 @@ export const listAvatarVoices = onCall({ region, secrets: ['ELEVENLABS_API_KEY']
   });
   if (!response.ok) throw new HttpsError('unavailable', 'Voice list unavailable.');
   const { voices } = await response.json() as { voices: Record<string, unknown>[] };
-  return { voices: voices.map(({ voice_id, name, category, preview_url, labels }) =>
+  return { voices: voices.filter(voice => voice.category && voice.category !== 'cloned').map(({ voice_id, name, category, preview_url, labels }) =>
     ({ voice_id, name, category: category ?? null, preview_url: preview_url ?? null, labels: labels ?? {} })) };
 });
 

@@ -7,7 +7,6 @@ import 'dart:math';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../widgets/prepared_answers.dart';
-import '../services/prepared_content.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:crypto/crypto.dart' show md5;
@@ -128,7 +127,19 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   StreamSubscription<void>? _visitClosed;
   StreamSubscription<AvatarMediaType>? _galleryChanges;
   StreamSubscription<Map<String, dynamic>>? _gallerySettingsChanges;
-  Future<Set<String>>? _heroUrls;
+  Future<GalleryProfileMedia>? _galleryProfile;
+  GalleryProfileMedia _profileMedia = ProfileMedia.gallerySelection(null);
+  bool _isProfileMedia(AvatarMedia media) =>
+      (media.type == AvatarMediaType.image ||
+          media.type == AvatarMediaType.video) &&
+      _profileMedia.files.contains(ProfileMedia.galleryKey(media.url));
+  bool _isHero(AvatarMedia media) => switch (media.type) {
+    AvatarMediaType.image =>
+      _profileMedia.photo == ProfileMedia.galleryKey(media.url),
+    AvatarMediaType.video =>
+      _profileMedia.video == ProfileMedia.galleryKey(media.url),
+    _ => false,
+  };
   final _tabLoads = <AvatarMediaType, Future<void>>{};
   final _finishedTabs = <AvatarMediaType>{};
   bool _playlistLookupStarted = false;
@@ -723,6 +734,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   Future<void> _trimVideo(AvatarMedia media) async {
     final generation = _loadGeneration;
     if (media.type != AvatarMediaType.video ||
+        _isProfileMedia(media) ||
         media.avatarId != _effectiveAvatarId ||
         !_currentLoad(generation) ||
         !_pendingTrims.add(media.identity)) {
@@ -829,7 +841,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       _globalPricing = {};
       _audioPriceDrafts.clear();
       _priceRevision.value++;
-      _heroUrls = null;
+      _galleryProfile = null;
+      _profileMedia = ProfileMedia.gallerySelection(null);
       _tabLoads.clear();
       _tabsToRevalidate.clear();
       _finishedTabs.clear();
@@ -875,14 +888,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           ? null
           : _mediaSvc.loadedByType(visit!, _selectedType);
       if (fields != null && warmMedia != null) {
-        final excluded = _applyGallerySettings(fields, generation);
-        _heroUrls = Future.value(excluded);
+        final profile = _applyGallerySettings(fields, generation);
+        _galleryProfile = Future.value(profile);
         _acceptTab(
           _selectedType,
           avatarId,
           generation,
           warmMedia,
-          excluded,
+          profile,
           false,
         );
         _tabLoads[_selectedType] = Future.value();
@@ -906,7 +919,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           _restoreGalleryTab(opened, _selectedType, generation);
         }
         if (!_currentLoad(generation)) return;
-        _heroUrls = settings;
+        _galleryProfile = settings;
         await _loadTab(_selectedType);
       }
       if (_currentLoad(generation)) {
@@ -934,13 +947,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     if (visit == null) return;
     _gallerySettingsChanges = visit.gallerySettingsChanges.listen((fields) {
       if (!_currentLoad(generation)) return;
-      final excluded = _applyGallerySettings(fields, generation);
-      setState(() => _heroUrls = Future.value(excluded));
+      final profile = _applyGallerySettings(fields, generation);
+      setState(() => _galleryProfile = Future.value(profile));
       for (final type in _finishedTabs.toList()) {
         final media =
             _mediaSvc.loadedByType(visit, type) ??
             visit.galleryCache.media(type);
-        if (media != null) _showTab(type, media, excluded);
+        if (media != null) _showTab(type, media, profile);
       }
     });
     _galleryChanges = visit.galleryChanges.listen((type) {
@@ -972,7 +985,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         _audioPriceDrafts.clear();
         _priceRevision.value++;
         _effectiveAvatarId = '';
-        _heroUrls = null;
+        _galleryProfile = null;
+        _profileMedia = ProfileMedia.gallerySelection(null);
         _loading = false;
       });
     });
@@ -1057,7 +1071,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     _refreshGeneration = generation;
     try {
       final visit = AvatarSectionSession.lookup(avatarId);
-      _heroUrls = _readGallerySettings(
+      _galleryProfile = _readGallerySettings(
         avatarId,
         generation,
         fresh: visit?.hasLiveOwner != true,
@@ -1079,7 +1093,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
-  Future<Set<String>> _readGallerySettings(
+  Future<GalleryProfileMedia> _readGallerySettings(
     String avatarId,
     int generation, {
     required bool fresh,
@@ -1088,7 +1102,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     return _applyGallerySettings(doc.data(), generation);
   }
 
-  Set<String> _applyGallerySettings(
+  GalleryProfileMedia _applyGallerySettings(
     Map<String, dynamic>? data,
     int generation,
   ) {
@@ -1109,12 +1123,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       };
     }
     if (_currentLoad(generation)) _priceRevision.value++;
-    return ProfileMedia.galleryExclusions(data);
+    return ProfileMedia.gallerySelection(data);
   }
 
   Future<void> _loadTab(AvatarMediaType type, {bool fresh = false}) {
-    final heroUrls = _heroUrls;
-    if (heroUrls == null) return Future.value();
+    final profile = _galleryProfile;
+    if (profile == null) return Future.value();
     final revalidate = _tabsToRevalidate.remove(type);
     if (revalidate &&
         !_mediaSvc.hasLiveType(
@@ -1131,7 +1145,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     Future<void> read() async {
       if (pending != null) await pending;
       if (!_currentLoad(generation)) return;
-      await _readMediaTab(type, avatarId, generation, heroUrls, fresh);
+      await _readMediaTab(type, avatarId, generation, profile, fresh);
     }
 
     return _tabLoads[type] = read();
@@ -1141,12 +1155,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     AvatarMediaType type,
     String avatarId,
     int generation,
-    Future<Set<String>> heroUrls,
+    Future<GalleryProfileMedia> settings,
     bool fresh,
   ) async {
     try {
       late List<AvatarMedia> media;
-      late Set<String> excluded;
+      late GalleryProfileMedia profile;
       await Future.wait<void>([
         _mediaSvc
             .listByType(
@@ -1156,7 +1170,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               fresh: fresh,
             )
             .then((rows) => media = rows),
-        heroUrls.then((urls) => excluded = urls),
+        settings.then((value) => profile = value),
       ]);
       if (!_currentLoad(generation)) return;
       final latest = AvatarSectionSession.lookup(avatarId)?.avatarFields;
@@ -1165,7 +1179,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         avatarId,
         generation,
         media,
-        latest == null ? excluded : ProfileMedia.galleryExclusions(latest),
+        latest == null ? profile : ProfileMedia.gallerySelection(latest),
         fresh,
       );
     } catch (error) {
@@ -1189,10 +1203,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     String avatarId,
     int generation,
     List<AvatarMedia> media,
-    Set<String> excluded,
+    GalleryProfileMedia profile,
     bool fresh,
   ) {
-    _showTab(type, media, excluded);
+    _showTab(type, media, profile);
     if (!_playlistLookupStarted && _items.any((item) => item.type == type)) {
       _playlistLookupStarted = true;
       unawaited(_loadPlaylistMemberships(avatarId, generation, fresh));
@@ -1202,18 +1216,20 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   void _showTab(
     AvatarMediaType type,
     List<AvatarMedia> media,
-    Set<String> excluded,
+    GalleryProfileMedia profile,
   ) {
-    final visible = media
-        .where(
-          (item) =>
-              !excluded.contains(ProfileMedia.galleryKey(item.url)) &&
-              item.voiceClone != true,
-        )
-        .toList();
     setState(() {
+      _profileMedia = profile;
       _items.removeWhere((item) => item.type == type);
-      _items.addAll(visible);
+      _items.addAll(media.where((item) => item.voiceClone != true));
+      final hero = _items.indexWhere(
+        (item) => item.type == type && _isHero(item),
+      );
+      if (hero > 0) _items.insert(0, _items.removeAt(hero));
+      _selectedMediaIds.removeAll(
+        _items.where(_isProfileMedia).map((m) => m.identity),
+      );
+      _isDeleteMode = _selectedMediaIds.isNotEmpty;
       _finishedTabs.add(type);
       _priceRevision.value++;
     });
@@ -1314,8 +1330,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         return false;
       }
 
-      // Orientierungsfilter: IMMER filtern, nie gemischt (außer Audio)
-      if (it.type != AvatarMediaType.audio) {
+      // Profile files stay reachable for their FAQs in either orientation.
+      if (it.type != AvatarMediaType.audio && !_isProfileMedia(it)) {
         // Für Dokumente ohne aspectRatio: standardmäßig Portrait (9:16)
         // Für Bilder ohne aspectRatio: asynchron ermitteln (siehe unten)
         bool itemIsPortrait =
@@ -3411,6 +3427,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     bool selected,
     Widget preview,
   ) {
+    final inProfile = _isProfileMedia(it);
     return GestureDetector(
       onTap: () {
         if (_isDeleteMode) {
@@ -3480,7 +3497,57 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   ),
                 ),
               ),
-            if (!_isDeleteMode)
+            if (inProfile)
+              Positioned(
+                left: 6,
+                top: 6,
+                right: 6,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: Colors.black87,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 3,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_isHero(it))
+                            const Padding(
+                              padding: EdgeInsets.only(right: 3),
+                              child: Text('⭐', style: TextStyle(fontSize: 12)),
+                            ),
+                          const Icon(
+                            Icons.lock_outline,
+                            size: 13,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              context.read<LocalizationService>().t(
+                                it.type == AvatarMediaType.video
+                                    ? 'avatars.setup.video'
+                                    : 'avatars.setup.photo',
+                              ),
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else if (!_isDeleteMode)
               Positioned(
                 right: 6,
                 top: 6,
@@ -3489,22 +3556,17 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   onPressed: () => _openMediaPricingDialog(it),
                 ),
               ),
-            if (!_isDeleteMode)
+            if (!_isDeleteMode || inProfile)
               Positioned(
-                bottom: 22,
+                bottom: inProfile ? 6 : 39,
                 right: 4,
-                child: Material(
-                  color: Colors.black54,
-                  shape: const CircleBorder(),
-                  child: PreparedAnswersEditor(
-                    avatarId: it.avatarId,
-                    scope: preparedMediaScope(it),
-                    compact: true,
-                  ),
+                child: PreparedAnswersEditor(
+                  media: it,
+                  previewImage: () => _fileFaqImage(it),
                 ),
               ),
             // Playlist Icon oben links (nur wenn in Playlists verwendet)
-            if (isInPlaylist && !_isDeleteMode)
+            if (isInPlaylist && !_isDeleteMode && !inProfile)
               Positioned(
                 left: 6,
                 top: 6,
@@ -3530,7 +3592,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 ),
               ),
             // Cropping Icon unten links: nur für Bilder (Dokumente werden direkt nach Upload gecroppt)
-            if (it.type == AvatarMediaType.image && !_isDeleteMode)
+            if (it.type == AvatarMediaType.image &&
+                !_isDeleteMode &&
+                !inProfile)
               Positioned(
                 left: 6,
                 bottom: 6,
@@ -3556,6 +3620,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
             // Trim-Icon rechts mittig: nur für Videos im VIDEO-TAB
             if (it.type == AvatarMediaType.video &&
                 !_isDeleteMode &&
+                !inProfile &&
                 _mediaTab == 'videos')
               Positioned(
                 right: 6,
@@ -3628,7 +3693,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               ),
 
             // Video Thumbnail Button unten mitte (alle Videos)
-            if (it.type == AvatarMediaType.video && !_isDeleteMode)
+            if (it.type == AvatarMediaType.video &&
+                !_isDeleteMode &&
+                !inProfile)
               Positioned(
                 left: 0,
                 right: 0,
@@ -3653,40 +3720,65 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 ),
               ),
 
-            // Delete Button unten rechts (für alle Medientypen)
-            Positioned(
-              right: 6,
-              bottom: 6,
-              child: InkWell(
-                onTap: () => _toggleDeleteSelection(it),
-                child: Container(
-                  padding: const EdgeInsets.all(6),
-                  decoration: BoxDecoration(
-                    color: selected ? null : const Color(0x30000000),
-                    gradient: selected
-                        ? const LinearGradient(
-                            colors: [AppColors.magenta, AppColors.lightBlue],
-                          )
-                        : null,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: selected
-                          ? AppColors.lightBlue.withValues(alpha: 0.7)
-                          : const Color(0x66FFFFFF),
+            if (!inProfile)
+              Positioned(
+                right: 6,
+                bottom: 6,
+                child: InkWell(
+                  onTap: () => _toggleDeleteSelection(it),
+                  child: Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: selected ? null : const Color(0x30000000),
+                      gradient: selected
+                          ? const LinearGradient(
+                              colors: [AppColors.magenta, AppColors.lightBlue],
+                            )
+                          : null,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: selected
+                            ? AppColors.lightBlue.withValues(alpha: 0.7)
+                            : const Color(0x66FFFFFF),
+                      ),
                     ),
-                  ),
-                  child: const Icon(
-                    Icons.delete_outline,
-                    color: Colors.white,
-                    size: 16,
+                    child: const Icon(
+                      Icons.delete_outline,
+                      color: Colors.white,
+                      size: 16,
+                    ),
                   ),
                 ),
               ),
-            ),
           ],
         ),
       ),
     );
+  }
+
+  ImageProvider? _fileFaqImage(AvatarMedia media) {
+    if (media.type == AvatarMediaType.video) {
+      return GalleryVideoPoster(
+        avatarId: media.avatarId,
+        mediaId: media.documentId,
+        videoUrl: media.url,
+        thumbnailUrl: media.thumbUrl,
+      );
+    }
+    if (media.type == AvatarMediaType.image) {
+      return _thumbnailProvider(media, compact: true);
+    }
+    final cover = media.type == AvatarMediaType.audio
+        ? media.coverImages?.firstOrNull
+        : null;
+    final url = [
+      cover?.thumbUrl,
+      cover?.url,
+      media.thumbUrl,
+    ].whereType<String>().where((v) => v.isNotEmpty).firstOrNull;
+    return url == null
+        ? null
+        : _thumbnailProvider(media, originalUrl: _resolveStorageUrl(url));
   }
 
   ImageProvider _thumbnailProvider(
@@ -3728,8 +3820,18 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       fit: BoxFit.cover,
       frameBuilder: cardBuilder == null
           ? null
-          : (context, child, frame, synchronous) =>
-                frame == null ? const SizedBox.shrink() : cardBuilder(child),
+          : (context, child, frame, synchronous) {
+              if (frame != null) return cardBuilder(child);
+              if (!_isProfileMedia(media)) return const SizedBox.shrink();
+              return cardBuilder(
+                Center(
+                  child: Icon(
+                    video ? Icons.videocam_outlined : Icons.image_outlined,
+                    color: Colors.white54,
+                  ),
+                ),
+              );
+            },
       errorBuilder: (context, error, stack) {
         final fallback = video
             ? _buildVideoPosterFallback(media)
@@ -3770,13 +3872,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
   // Video Thumbnail Auswahl Dialog
   Future<void> _selectVideoThumbnail(AvatarMedia media) async {
-    if (media.type != AvatarMediaType.video) return;
+    if (media.type != AvatarMediaType.video || _isProfileMedia(media)) return;
     final generation = _loadGeneration;
     await showVideoThumbnailSelector(
       context: context,
       videoUrl: media.url,
       avatarId: _effectiveAvatarId,
       mediaId: media.documentId,
+      fromGallery: true,
       onComplete: (thumbUrl) {
         if (!_currentLoad(generation)) return;
         final index = _items.indexWhere(media.isSameItem);
@@ -3928,7 +4031,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   void _toggleDeleteSelection(AvatarMedia media) {
-    if (_deleteDialogOpen) return;
+    if (_deleteDialogOpen || _isProfileMedia(media)) return;
     setState(() {
       if (!_selectedMediaIds.add(media.identity)) {
         _selectedMediaIds.remove(media.identity);
@@ -3940,7 +4043,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   Future<void> _confirmDeleteSelected() async {
     final generation = _loadGeneration;
     final selected = _items
-        .where((media) => _selectedMediaIds.contains(media.identity))
+        .where(
+          (media) =>
+              _selectedMediaIds.contains(media.identity) &&
+              !_isProfileMedia(media),
+        )
         .toList(growable: false);
     if (_deleteDialogOpen || selected.isEmpty || !_currentLoad(generation)) {
       return;
@@ -4374,6 +4481,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   }
 
   Future<void> _reopenCrop(AvatarMedia media) async {
+    if (_isProfileMedia(media)) return;
     final generation = _loadGeneration;
     final avatarId = _effectiveAvatarId;
     try {
@@ -4418,12 +4526,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               lower.endsWith('.rtf') ||
               lower.endsWith('.csv')) {
             try {
-              await _mediaSvc.update(
-                avatarId,
-                media.documentId,
-                media.type,
-                aspectRatio: 9 / 16,
-              );
+              await _mediaSvc.updateGalleryMetadata(media, aspectRatio: 9 / 16);
             } catch (_) {}
             return;
           }
@@ -4738,37 +4841,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           if (row['url'] != media.url || row['thumbUrl'] != media.thumbUrl) {
             return false;
           }
-          if (replacement != null) {
-            final profile = (await tx.get(avatarRef)).data();
-            final urls = profile?['imageUrls'];
-            bool matches(Object? url) =>
-                url is String &&
-                FirebaseStorageService.sameObject(url, media.url);
-            final updates = <String, dynamic>{};
-            if (urls is List && urls.any(matches)) {
-              updates['imageUrls'] = [
-                for (final url in urls) matches(url) ? replacement : url,
-              ];
-            }
-            if (matches(profile?['avatarImageUrl'])) {
-              updates['avatarImageUrl'] = replacement;
-            }
-            final timeline = profile?['imageTimeline'];
-            if (timeline is Map) {
-              for (final field in ['durations', 'active', 'explorerVisible']) {
-                final settings = timeline[field];
-                if (settings is! Map<String, dynamic>) continue;
-                final matchingKeys = settings.keys.where(matches).toList();
-                if (matchingKeys.isEmpty) continue;
-                final next = Map.of(settings);
-                for (final key in matchingKeys) {
-                  next[replacement] = next.remove(key);
-                }
-                updates['imageTimeline.$field'] = next;
-              }
-            }
-            if (updates.isNotEmpty) tx.update(avatarRef, updates);
-          }
+          await MediaService.requireGalleryEditable(tx, avatarRef, media);
           job.publish(tx);
           tx.update(doc, {
             'thumbUrl': thumbnailUrl,
@@ -4793,7 +4866,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       }
       if (!_currentLoad(generation)) return;
       if (original != null) {
-        _heroUrls = _readGallerySettings(avatarId, generation, fresh: true);
+        _galleryProfile = _readGallerySettings(
+          avatarId,
+          generation,
+          fresh: true,
+        );
       }
       await _loadTab(media.type, fresh: true);
       if (!mounted || media.type == AvatarMediaType.document) return;
@@ -4839,6 +4916,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         allMedia: filteredMedia,
         initialIndex: currentIndex,
         onCropRequest: (m) {
+          if (_isProfileMedia(m)) return;
           Navigator.pop(context);
           _reopenCrop(m);
         },
@@ -4846,7 +4924,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           valueListenable: _priceRevision,
           builder: (context, _, _) {
             final current = _items.where(item.isSameItem).firstOrNull;
-            if (current == null) return const SizedBox.shrink();
+            if (current == null || _isProfileMedia(current)) {
+              return const SizedBox.shrink();
+            }
             return MediaPriceBadge(
               price: _priceFor(current),
               inViewer: true,
@@ -4898,6 +4978,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final generation = _loadGeneration;
     if (!_currentLoad(generation) ||
         media.avatarId != _effectiveAvatarId ||
+        _isProfileMedia(media) ||
         !_items.any(media.isSamePriceSource)) {
       return false;
     }
@@ -4960,7 +5041,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         child: _buildStaticPreview(media, compact: true),
         builder: (ctx, _, preview) {
           final current = _items.where(media.isSamePriceSource).firstOrNull;
-          if (!_currentLoad(generation) || current == null) {
+          if (!_currentLoad(generation) ||
+              current == null ||
+              _isProfileMedia(current)) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (ctx.mounted && ModalRoute.of(ctx)?.isCurrent == true) {
                 Navigator.of(ctx).pop();
@@ -5309,12 +5392,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
                                           final generation = _loadGeneration;
                                           try {
-                                            await _mediaSvc.update(
-                                              _effectiveAvatarId,
-                                              media.documentId,
-                                              media.type,
-                                              tags: newTags,
-                                            );
+                                            await _mediaSvc
+                                                .updateGalleryMetadata(
+                                                  media,
+                                                  tags: newTags,
+                                                );
                                           } catch (error) {
                                             if (context.mounted) {
                                               setDialogState(
@@ -5573,9 +5655,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                 Align(
                   alignment: Alignment.centerRight,
                   child: PreparedAnswersEditor(
-                    avatarId: it.avatarId,
-                    scope: preparedMediaScope(it),
-                    compact: true,
+                    media: it,
+                    previewImage: () => _fileFaqImage(it),
                   ),
                 ),
               // OBERER CONTAINER: Waveform + Controls
@@ -5937,6 +6018,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           .where(
             (item) =>
                 item.type == AvatarMediaType.image &&
+                !_isProfileMedia(item) &&
                 (item.tags == null || item.tags!.isEmpty),
           )
           .toList();
@@ -5982,12 +6064,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
 
           if (tags.isNotEmpty && _currentLoad(generation)) {
             // Aktualisiere in Firestore
-            await _mediaSvc.update(
-              avatarId,
-              image.documentId,
-              image.type,
-              tags: tags,
-            );
+            await _mediaSvc.updateGalleryMetadata(image, tags: tags);
             updatedTags[(image.id, image.url)] = tags;
             debugPrint('✅ Tags für Bild ${image.id} gespeichert: $tags');
           } else {
@@ -6350,6 +6427,7 @@ Future<void> showVideoThumbnailSelector({
   web.ProfileClipPreview? previewCache,
   required String avatarId,
   String? mediaId,
+  bool fromGallery = false,
   Future<String> Function()? resolveMediaId,
   required ValueChanged<String> onComplete,
   void Function(Duration position, Uint8List? frame)? onSelected,
@@ -6373,6 +6451,7 @@ Future<void> showVideoThumbnailSelector({
         'avatarId': avatarId,
         'mediaId': id,
         'videoUrl': videoUrl,
+        if (fromGallery) 'fromGallery': true,
         'timeInSeconds': position.inMilliseconds / 1000,
       }),
     );

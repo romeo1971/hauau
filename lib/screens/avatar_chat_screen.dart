@@ -4,9 +4,7 @@ import '../widgets/account_session_view.dart';
 import '../services/avatar_chat_turn.dart';
 import '../services/chat_capabilities.dart';
 import '../widgets/chat_hero_video.dart';
-import '../widgets/prepared_answers.dart';
 import '../widgets/prepared_voice_button.dart';
-import '../services/prepared_content.dart';
 import '../services/public_avatar_service.dart';
 import 'package:flutter/material.dart';
 import '../widgets/seller_disclosure.dart';
@@ -1060,16 +1058,12 @@ class _AvatarChatScreenState extends State<_AccountChat>
             return;
           }
 
-          if (liveVoiceChat) {
-            await _botSay(greet);
-          } else {
-            final id = FirebaseFirestore.instance
-                .collection('avatarUserChats')
-                .doc()
-                .id;
-            _greetingToPlay = id;
-            await _addMessage(greet, false, id: id);
-          }
+          final id = FirebaseFirestore.instance
+              .collection('avatarUserChats')
+              .doc()
+              .id;
+          _greetingToPlay = id;
+          await _addMessage(greet, false, id: id);
           debugPrint('🎙️ Auto‑Greeting DONE');
 
           // Input freigeben (war initial gesperrt)
@@ -1501,14 +1495,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
                               child: _buildChatMessages(),
                             ),
 
-                            if (_avatarData case final avatar?)
-                              FanQuestions(
-                                key: ValueKey((
-                                  avatar.id,
-                                  FirebaseAuth.instance.currentUser?.uid,
-                                )),
-                                avatarId: avatar.id,
-                              ),
                             // Input-Bereich
                             _buildInputArea(),
 
@@ -3599,21 +3585,22 @@ class _AvatarChatScreenState extends State<_AccountChat>
         _avatarData?.id == avatarId;
 
     if (!current()) return;
+    final loc = context.read<LocalizationService>();
     setState(() {
       _isTyping = true;
       _isProcessingResponse = true;
     });
     try {
       if (!current()) return;
-      final replyLang = context.read<LocalizationService>().activeCode;
+      final replyLang = loc.activeCode;
       final cfBase = EnvService.cloudFunctionsBaseUrl();
       final pythonBase = EnvService.memoryApiBaseUrl();
       final headers = await firebaseJsonHeaders();
-      final media = _activeTimelineItem;
-      final scope = media == null ? null : preparedMediaScope(media);
-      final offset = DateTime.now().timeZoneOffset.inMinutes;
       final res = await submitAvatarChatTurn(
         stillAuthorized: current,
+        hasPythonBackend:
+            pythonBase != cfBase &&
+            !Uri.parse(pythonBase).host.endsWith('.cloudfunctions.net'),
         post: (python) => http.post(
           Uri.parse(python ? '$pythonBase/avatar/chat' : '$cfBase/avatarChat'),
           headers: headers,
@@ -3625,15 +3612,11 @@ class _AvatarChatScreenState extends State<_AccountChat>
                     'turn_id': turnId,
                     'message': userText,
                     'target_language': replyLang,
-                    'media_scope': ?scope,
-                    'utc_offset_minutes': offset,
                   }
                 : {
                     'userId': uid,
                     'avatarId': avatarId,
                     'turnId': turnId,
-                    'mediaScope': ?scope,
-                    'utcOffsetMinutes': offset,
                     'message': userText,
                     if (_isTtsEnabled() && _lipsync.visemeStream == null)
                       'room': LiveKitService().roomName,
@@ -3699,7 +3682,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
         if (_retryTurn?.id == turnId && _messageController.text.isEmpty) {
           _messageController.text = userText;
         }
-        _showSystemSnack('Chat fehlgeschlagen: $e');
+        debugPrint('Avatar chat request failed: $e');
+        _showSystemSnack(loc.t('chat.replyUnavailable'));
         setState(() => _isProcessingResponse = false);
       }
     } finally {

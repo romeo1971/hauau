@@ -1,6 +1,4 @@
 import '../../models/media_money.dart';
-import '../prepared_answers.dart';
-import '../../services/prepared_content.dart';
 import 'package:flutter/material.dart';
 import 'dart:async';
 import 'dart:math';
@@ -167,11 +165,6 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
               child: _buildMediaContent(),
             ),
             
-            FanQuestions(
-              key: ValueKey(widget.media.identity),
-              avatarId: widget.media.avatarId,
-              scope: preparedMediaScope(widget.media),
-            ),
             // Footer mit Preis und Buttons
             _buildFooter(),
           ],

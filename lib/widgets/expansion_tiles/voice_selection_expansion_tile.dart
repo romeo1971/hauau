@@ -6,6 +6,7 @@ import '../../services/localization_service.dart';
 /// Stimmwahl ExpansionTile
 class VoiceSelectionExpansionTile extends StatelessWidget {
   final Widget voiceSelectWidget;
+  final ExpansibleController? controller;
   final VoidCallback? onAddAudio;
   final Widget? audioFilesList;
   final Widget? voiceParamsWidget;
@@ -20,6 +21,7 @@ class VoiceSelectionExpansionTile extends StatelessWidget {
   const VoiceSelectionExpansionTile({
     super.key,
     required this.voiceSelectWidget,
+    this.controller,
     this.onAddAudio,
     this.audioFilesList,
     this.voiceParamsWidget,
@@ -91,6 +93,7 @@ class VoiceSelectionExpansionTile extends StatelessWidget {
         listTileTheme: const ListTileThemeData(iconColor: AppColors.magenta),
       ),
       child: ExpansionTile(
+        controller: controller,
         initiallyExpanded: initiallyExpanded,
         collapsedBackgroundColor: Colors.white.withValues(alpha: 0.04),
         backgroundColor: Colors.black.withValues(alpha: 0.95),

@@ -1251,10 +1251,12 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                       width: MediaQuery.of(context).size.width * 0.7,
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
-                        child: const Text(
-                          'Uploade Dein Foto und Deine Stimmprobe und los geht\'s',
+                        child: Text(
+                          context.watch<LocalizationService>().t(
+                            'avatars.introHint',
+                          ),
                           textAlign: TextAlign.center,
-                          style: TextStyle(
+                          style: const TextStyle(
                             color: Color(0xFFBBBBBB),
                             fontWeight: FontWeight.w300,
                             fontSize: 18,

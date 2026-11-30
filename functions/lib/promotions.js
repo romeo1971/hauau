@@ -78,7 +78,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
             const answer = questions.find(q => q.id === data.answerId && q.revision === data.revision && q.audio);
             if (!answer)
                 throw (0, campaignOffers_1.problem)('Diese Aufnahme ist nicht verfügbar.');
-            const clip = await tx.get((0, preparedContent_1.recordingRef)(offer.avatar, answer.id, answer.answer, (0, preparedContent_1.preparedVoice)(offer.avatar)));
+            const clip = await (0, preparedContent_1.approvedRecording)(tx, offer.avatar, answer.id, answer.answer);
             return { path: clip.get('path'), expires: Math.min(c.get('end'), Date.now() + expiresIn) };
         }, { readOnly: true });
         const file = admin.storage().bucket().file(source.path);

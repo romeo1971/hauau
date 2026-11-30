@@ -1,8 +1,8 @@
 "use strict";
-Object.defineProperty(exports, "__esModule", { value: true });
-exports.RAGService = void 0;
 /// RAG Service für KI-Avatar Training
 /// Stand: 04.09.2025 - Retrieval-Augmented Generation mit Pinecone
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.RAGService = void 0;
 const pinecone_service_1 = require("./pinecone_service");
 class RAGService {
     constructor() {
@@ -27,7 +27,7 @@ class RAGService {
         try {
             // Kontext aus ähnlichen Dokumenten generieren (user+avatar-spezifisch + globaler Avatar-Index)
             const maxCtx = 2000;
-            const [userDocs, globalDocs] = await this.pineconeService.searchChatContext(request.query, request.userId, request.avatarId, request.mediaScope, request.utcOffsetMinutes);
+            const [userDocs, globalDocs] = await this.pineconeService.searchChatContext(request.query, request.userId, request.avatarId);
             const assembleContext = (docs, label) => {
                 var _a, _b;
                 let ctx = '';

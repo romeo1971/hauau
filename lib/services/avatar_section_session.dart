@@ -122,7 +122,7 @@ class AvatarSectionSession {
   Stream<Map<String, dynamic>> get gallerySettingsChanges =>
       _gallerySettingsChanges.stream;
   Map? _lastPricing;
-  Set<String>? _lastExclusions;
+  GalleryProfileMedia? _lastProfileMedia;
 
   void recordGalleryMedia(AvatarMediaType type, List<AvatarMedia> rows) {
     if (kIsWeb) galleryCache.saveMedia(type, rows);
@@ -134,8 +134,10 @@ class AvatarSectionSession {
     if (!doc.metadata.isFromCache && !doc.metadata.hasPendingWrites) {
       final fields = doc.data()!;
       final pricing = fields['globalPricing'] as Map?;
-      final excluded = ProfileMedia.galleryExclusions(fields);
-      if (!setEquals(_lastExclusions, excluded) ||
+      final profile = ProfileMedia.gallerySelection(fields);
+      if (!setEquals(_lastProfileMedia?.files, profile.files) ||
+          _lastProfileMedia?.photo != profile.photo ||
+          _lastProfileMedia?.video != profile.video ||
           AvatarMediaType.values.any(
             (type) => !mapEquals(
               _lastPricing?[type.name] as Map?,
@@ -145,7 +147,7 @@ class AvatarSectionSession {
         _gallerySettingsChanges.add(fields);
       }
       _lastPricing = pricing;
-      _lastExclusions = excluded;
+      _lastProfileMedia = profile;
       _confirmingOwner?.complete(doc);
       _confirmingOwner = null;
       if (!kIsWeb) return;

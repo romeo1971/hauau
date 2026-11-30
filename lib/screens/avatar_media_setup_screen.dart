@@ -11,8 +11,7 @@ import '../widgets/media/media_progress_dialog.dart';
 
 enum _Step {
   photo(AvatarMediaType.image),
-  video(AvatarMediaType.video),
-  voice(AvatarMediaType.audio);
+  video(AvatarMediaType.video);
 
   const _Step(this.type);
   final AvatarMediaType type;
@@ -38,8 +37,6 @@ class AvatarMediaSetupScreen extends StatefulWidget {
     this.savingMedia = const {},
     this.initialStep,
     this.onStepChanged,
-    this.voiceSection,
-    this.voiceReady = false,
   });
   final List<String?> urls;
   final bool busy;
@@ -51,8 +48,6 @@ class AvatarMediaSetupScreen extends StatefulWidget {
   final Set<AvatarMediaType> savingMedia;
   final ValueChanged<AvatarMediaType> onUpload;
   final VoidCallback onFinish;
-  final Widget Function()? voiceSection;
-  final bool voiceReady;
   final ValueChanged<String>? onCropPhoto;
   final VoidCallback? onVideoPoster;
   final VoidCallback? onTrimVideo;
@@ -72,8 +67,12 @@ class _AvatarMediaSetupScreenState extends State<AvatarMediaSetupScreen> {
   @override
   void initState() {
     super.initState();
-    final missing = widget.urls.indexOf(null);
-    _index = widget.initialStep ?? (missing < 0 ? _Step.voice.index : missing);
+    final missing = widget.urls
+        .take(_Step.values.length)
+        .toList()
+        .indexOf(null);
+    _index = (widget.initialStep ?? (missing < 0 ? _Step.video.index : missing))
+        .clamp(0, _Step.video.index);
   }
 
   @override
@@ -153,7 +152,7 @@ class _AvatarMediaSetupScreenState extends State<AvatarMediaSetupScreen> {
     final canAdvance =
         !widget.busy &&
         !_checkingVideo &&
-        (step != _Step.voice || widget.savingMedia.isEmpty);
+        (step != _Step.video || widget.savingMedia.isEmpty);
     final preview = step == _Step.photo ? widget.photoPreview : null;
     final title = loc.t('avatars.setup.${step.name}');
     final uploadLabel = loc.t('avatars.setup.upload');
@@ -204,7 +203,7 @@ class _AvatarMediaSetupScreenState extends State<AvatarMediaSetupScreen> {
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
         title: Text(
-          '${_index + 1}/3 · $title',
+          '${_index + 1}/${_Step.values.length} · $title',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
@@ -218,30 +217,6 @@ class _AvatarMediaSetupScreenState extends State<AvatarMediaSetupScreen> {
                 child: Stack(
                   alignment: Alignment.center,
                   children: [
-                    if (step == _Step.voice ||
-                        _visitedMedia.containsKey(_Step.voice))
-                      Visibility(
-                        key: const ValueKey('guide-voice'),
-                        visible: step == _Step.voice,
-                        maintainState: true,
-                        child: SingleChildScrollView(
-                          padding: const EdgeInsets.all(16),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (widget.voiceSection != null)
-                                widget.voiceSection!()
-                              else if (widget.urls[2] case final sample?)
-                                AvatarSetupPreview(
-                                  key: ValueKey(sample),
-                                  type: AvatarMediaType.audio,
-                                  url: sample,
-                                  active: step == _Step.voice && !widget.busy,
-                                ),
-                            ],
-                          ),
-                        ),
-                      ),
                     if (widget.urls[_Step.video.index] case final mediaUrl?)
                       if (step == _Step.video ||
                           _visitedMedia[_Step.video] == mediaUrl)
@@ -274,7 +249,7 @@ class _AvatarMediaSetupScreenState extends State<AvatarMediaSetupScreen> {
                         type: step.type,
                         url: url,
                       ),
-                    if (step != _Step.voice && preview == null && url == null)
+                    if (preview == null && url == null)
                       SingleChildScrollView(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 32,
@@ -350,13 +325,7 @@ class _AvatarMediaSetupScreenState extends State<AvatarMediaSetupScreen> {
                             ),
                     ),
                   ),
-                  if (url != null && step != _Step.voice)
-                    upload
-                  else if (step == _Step.voice &&
-                      widget.urls[_Step.video.index] != null)
-                    const SizedBox.square(
-                      dimension: ProfileMediaUploadButton.largeExtent,
-                    ),
+                  if (url != null) upload,
                   Expanded(
                     child: Align(
                       alignment: Alignment.centerRight,
@@ -365,9 +334,7 @@ class _AvatarMediaSetupScreenState extends State<AvatarMediaSetupScreen> {
                           : TextButton(
                               onPressed: canAdvance ? _next : null,
                               child: Text(
-                                (step == _Step.voice
-                                        ? !widget.voiceReady
-                                        : url == null && preview == null)
+                                (url == null && preview == null)
                                     ? loc.t('avatars.setup.skip')
                                     : loc.t('avatars.setup.next'),
                                 textAlign: TextAlign.center,

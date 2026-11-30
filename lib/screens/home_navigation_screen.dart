@@ -22,6 +22,7 @@ import 'deferred_avatar_chat.dart';
 import '../theme/app_theme.dart';
 import '../widgets/purchase_success_dialog.dart';
 import '../widgets/first_avatar_intro.dart';
+import '../widgets/prepared_answers.dart' deferred as file_faq;
 import '../widgets/campaign_entry.dart' show promotion;
 import '../widgets/app_drawer.dart';
 import 'user_profile_screen.dart';
@@ -1144,6 +1145,29 @@ class _OwnerToolState extends State<_OwnerTool> {
       onMenu: () => _scaffold.currentState?.openDrawer(),
       onOpen: widget.onOpen,
       onLocation: widget.onLocation,
+      onFileFaq: (item) async {
+        final uid = FirebaseAuth.instance.currentUser?.uid;
+        if (uid == null || uid != item['uid']) return;
+        await file_faq.loadLibrary();
+        if (!context.mounted ||
+            !widget.active ||
+            FirebaseAuth.instance.currentUser?.uid != uid) {
+          return;
+        }
+        await file_faq.showFileFaqEditor(
+          context,
+          avatarId: item['avatarId']!,
+          fileName: item['name']!,
+          fileVersion: item['version']!,
+          preview: item['preview'] == null
+              ? null
+              : NetworkImage(item['preview']!),
+          scope: {
+            for (final key in ['mediaId', 'documentId', 'mediaType'])
+              key: item[key]!,
+          },
+        );
+      },
     ),
   );
 }

@@ -1,4 +1,3 @@
-import type {AnswerScope} from './preparedContent';
 /// RAG Service für KI-Avatar Training
 /// Stand: 04.09.2025 - Retrieval-Augmented Generation mit Pinecone
 
@@ -9,8 +8,6 @@ export interface RAGRequest {
   userId: string;
   query: string;
   avatarId?: string;
-  mediaScope?: AnswerScope | null;
-  utcOffsetMinutes?: number;
   context?: string;
   maxTokens?: number;
   temperature?: number;
@@ -60,7 +57,7 @@ export class RAGService {
       const maxCtx = 2000;
       
       const [userDocs, globalDocs] = await this.pineconeService.searchChatContext(
-        request.query, request.userId, request.avatarId, request.mediaScope, request.utcOffsetMinutes,
+        request.query, request.userId, request.avatarId,
       );
       const assembleContext = (docs: any[], label: string) => {
         let ctx = '';

@@ -24,7 +24,8 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import '../widgets/prepared_voice_button.dart';
-import '../widgets/prepared_answers.dart';
+import '../widgets/voice_clone_consent_dialog.dart';
+import '../widgets/voice_offer_button.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
@@ -501,7 +502,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Credits-Konstanten
   static const int _creditsPerDynamicsGeneration = 50;
   static const int _creditsPerLiveAvatarGeneration = 250;
-  static const int _creditsPerVoiceCloneGeneration = 50;
   final List<File> _newImageFiles = [];
   final List<File> _newVideoFiles = [];
   final List<File> _newTextFiles = [];
@@ -528,6 +528,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // Rect? _cropArea; // ungenutzt
   // Medien-Tab: 'images' oder 'videos'
   String _mediaTab = 'images';
+  final _voiceSectionKey = GlobalKey();
+  final _voiceController = ExpansibleController();
+  bool _openVoiceOnLoad = false;
   // Hero-View-Mode: 'grid' (Kacheln) oder 'list' (drag&drop sortierbar)
   String _heroViewMode = 'grid';
   // List View expanded/collapsed
@@ -537,7 +540,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // ElevenLabs Voice-Parameter (per Avatar speicherbar)
   double _voiceStability = 0.25;
   double _voiceSimilarity = 0.9;
-  double _voiceTempo = 1.0; // 0.5 .. 1.5
+  double _voiceTempo = 1.0;
   String _voiceDialect = 'de-DE';
   // ElevenLabs Voices
   List<Map<String, dynamic>> _elevenVoices = [];
@@ -1134,7 +1137,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       final draft = widget.guideDraft;
       if (draft != null) {
         final missing = guideAvatar.setupMediaUrls.indexOf(null);
-        draft.step ??= missing < 0 ? 2 : missing;
+        draft.step ??= missing < 0 ? 1 : missing;
         draft.open = true;
         unawaited(draft.save());
       }
@@ -1216,6 +1219,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         avatarIdFromArgs = args.id;
       } else if (args is Map && args['avatarId'] is String) {
         avatarIdFromArgs = (args['avatarId'] as String).trim();
+        _openVoiceOnLoad = args['showVoice'] == true;
       } else if (args is String) {
         avatarIdFromArgs = args.trim();
       }
@@ -1242,6 +1246,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   @override
   void dispose() {
+    _voiceController.dispose();
     _guideClipPreview.dispose();
     _avatarDocSubscription?.cancel();
     _firstNameController.dispose();
@@ -1298,10 +1303,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     unawaited(_resumeProfileUploads(avatar.id));
     final draft = widget.guideDraft;
     draft?.sharePosition();
-    final firstMissing = avatar.setupMediaUrls.indexOf(null);
-    if ((draft?.step ?? (firstMissing < 0 ? 2 : firstMissing)) == 2) {
-      _prepareGuideVoice();
-    }
     final video = _avatarData?.setupMediaUrls[1];
     if (draft?.step == 1 &&
         video != null &&
@@ -1808,6 +1809,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           final v = double.tryParse(tp);
           if (v != null) _voiceTempo = v;
         }
+        _voiceTempo = _voiceTempo.clamp(0.7, 1.2);
         if (dl is String && dl.trim().isNotEmpty) {
           _voiceDialect = dl.trim();
         }
@@ -1852,6 +1854,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         unawaited(_watchVideoThumb(data.id, video));
       }
       return;
+    }
+    if (_openVoiceOnLoad) {
+      _openVoiceOnLoad = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _showVoiceSettings();
+      });
     }
 
     // ElevenLabs Voices nur laden, wenn externe Stimme aktiv ist UND noch keine Voices im Cache sind.
@@ -2171,6 +2179,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   return GreetingTextExpansionTile(
                     greetingController: _greetingController,
                     audioControl: showSave ? null : _greetingAudio(),
+                    voiceOffer: _avatarData != null && _cloneVoiceId == null
+                        ? VoiceOfferButton(
+                            avatarId: _avatarData!.id,
+                            onOpenVoice: _showVoiceSettings,
+                          )
+                        : null,
                     onSaveGreeting: _saveGreetingOnly,
                     showSaveButton: showSave,
                     onChanged: _updateDirty,
@@ -2208,8 +2222,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       ),
                       const SizedBox(height: 8),
                       _buildChunkingControls(),
-                      if (_avatarData != null)
-                        PreparedAnswersEditor(avatarId: _avatarData!.id),
                       const SizedBox(height: 12),
                       if (_textFileUrls.isNotEmpty || _newTextFiles.isNotEmpty)
                         _buildTextFilesList(),
@@ -2519,45 +2531,24 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   // Autogenerieren entfernt – Nutzer klickt bewusst „Avatar generieren" nach Hero-Image‑Wechsel
 
-  Future<void>? _guideSampleNames;
-
-  void _prepareGuideVoice() {
-    final avatar = _avatarData;
-    if (avatar == null) return;
-    if (!_useOwnVoice && _elevenVoices.isEmpty) unawaited(_loadElevenVoices());
-    if (avatar.audioUrls.isNotEmpty) {
-      _guideSampleNames ??= _loadGuideSampleNames(avatar);
+  void _showVoiceSettings() {
+    final target = _voiceSectionKey.currentContext;
+    if (target == null) return;
+    if (_cloneVoiceId == null && _selectedVoiceId == null && !_useOwnVoice) {
+      setState(() => _useOwnVoice = true);
     }
-  }
-
-  Future<void> _loadGuideSampleNames(AvatarData avatar) async {
-    try {
-      final samples = await _mediaSvc.listByType(
-        avatar.id,
-        AvatarMediaType.audio,
-      );
-      if (!mounted ||
-          _avatarData?.id != avatar.id ||
-          FirebaseAuth.instance.currentUser?.uid != avatar.userId) {
-        return;
-      }
-      setState(() {
-        for (final sample in samples) {
-          if (sample.originalFileName case final String name
-              when name.isNotEmpty) {
-            _mediaOriginalNames[ProfileMedia.key(sample.url)] = name;
-          }
-        }
-      });
-    } catch (_) {
-      _guideSampleNames = null;
-    }
+    _voiceController.expand();
+    Scrollable.ensureVisible(
+      target,
+      duration: const Duration(milliseconds: 250),
+      alignment: 0.1,
+    );
   }
 
   Widget _buildVoiceSection() => VoiceSelectionExpansionTile(
-    initiallyExpanded: _guided,
+    key: _voiceSectionKey,
+    controller: _voiceController,
     cloneVoiceId: _useOwnVoice ? _cloneVoiceId : null,
-    greetingAudio: _guided ? _greetingAudio() : null,
     voiceSelectWidget: _buildVoiceSelect(),
     onAddAudio: _useOwnVoice
         ? () =>
@@ -3085,9 +3076,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         : null;
     final cloning = notice?.key == 'avatars.details.cloningInProgress';
     final pending = notice?.key == 'training.pending';
-    final buttonText = loc.t(
-      pending ? 'avatars.refreshTooltip' : 'avatars.details.cloneVoiceButton',
-    );
+    final buttonText = pending
+        ? loc.t('avatars.refreshTooltip')
+        : "${loc.t('avatars.details.cloneVoiceButton')} · ${AvatarTrainingService.voiceCloneCredits} ${loc.t('campaignShop.creditUnit')}";
     final feedback = switch (notice?.key) {
       'refunded' => _cloneFailureText(loc, notice?.detail),
       'avatars.details.cloneError' => loc.t(
@@ -3505,10 +3496,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   ),
                 ),
                 child: Slider(
-                  value: _voiceTempo.clamp(0.5, 1.5),
-                  min: 0.5,
-                  max: 1.5,
-                  divisions: 20,
+                  value: _voiceTempo,
+                  min: 0.7,
+                  max: 1.2,
+                  divisions: 10,
                   label: _voiceTempo.toStringAsFixed(2),
                   onChanged: (v) => setState(() => _voiceTempo = v),
                   onChangeEnd: (_) => _saveVoiceParams(),
@@ -3585,33 +3576,63 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           },
         ),
 
-        const SizedBox.shrink(),
+        if (_useOwnVoice && _cloneVoiceId != null && _avatarData != null)
+          _preparedVoiceControl(
+            _avatarData!,
+            context.read<LocalizationService>().t(
+              'avatars.details.defaultGreeting',
+            ),
+            audition: true,
+          ),
       ],
     );
   }
 
   Future<void> _saveVoiceParams() async {
-    if (_avatarData == null) return;
-    final existing = Map<String, dynamic>.from(_avatarData!.training ?? {});
-    final voice = Map<String, dynamic>.from(existing['voice'] ?? {});
-    voice['stability'] = double.parse(_voiceStability.toStringAsFixed(2));
-    voice['similarity'] = double.parse(_voiceSimilarity.toStringAsFixed(2));
-    voice['tempo'] = double.parse(_voiceTempo.toStringAsFixed(2));
-    voice['dialect'] = _voiceDialect;
-    existing['voice'] = voice;
-    final updated = _avatarData!.copyWith(
-      training: existing,
-      updatedAt: DateTime.now(),
-      role: _role ?? _avatarData!.role,
-    );
-    final ok = await _avatarService.updateAvatar(updated);
-    if (ok && mounted) {
-      _applyAvatar(updated);
-      _showSystemSnack(
-        context.read<LocalizationService>().t(
-          'avatars.details.voiceSettingsSaved',
-        ),
+    final avatar = _avatarData;
+    if (avatar == null || _voiceSelectionSaving) return;
+    final loc = context.read<LocalizationService>();
+    bool current() =>
+        mounted &&
+        _avatarData?.id == avatar.id &&
+        FirebaseAuth.instance.currentUser?.uid == avatar.userId;
+    setState(() => _voiceSelectionSaving = true);
+    try {
+      final fields = await _avatarService.updateVoiceSelection(
+        avatar.id,
+        avatar.userId,
+        stability: double.parse(_voiceStability.toStringAsFixed(2)),
+        similarity: double.parse(_voiceSimilarity.toStringAsFixed(2)),
+        tempo: double.parse(_voiceTempo.toStringAsFixed(2)),
+        dialect: _voiceDialect,
       );
+      if (!current()) return;
+      setState(() {
+        final latest = _avatarData!;
+        final training = {...?latest.training};
+        training['voice'] = {
+          ...?training['voice'] as Map<String, dynamic>?,
+          ...fields,
+        };
+        _avatarData = latest.copyWith(training: training);
+      });
+      _showSystemSnack(loc.t('avatars.details.voiceSettingsSaved'));
+    } catch (error) {
+      if (!current()) return;
+      final voice = _avatarData!.training?['voice'];
+      double saved(String field, double fallback) =>
+          double.tryParse('${voice?[field]}') ?? fallback;
+      setState(() {
+        _voiceStability = saved('stability', .25);
+        _voiceSimilarity = saved('similarity', .9);
+        _voiceTempo = saved('tempo', 1).clamp(.7, 1.2);
+        _voiceDialect = voice?['dialect'] as String? ?? 'de-DE';
+      });
+      _showSystemSnack(
+        loc.t('avatars.details.saveError', params: {'msg': error.toString()}),
+      );
+    } finally {
+      if (mounted) setState(() => _voiceSelectionSaving = false);
     }
   }
 
@@ -3652,17 +3673,32 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             'avatars.details.defaultGreeting',
           )
         : _greetingController.text.trim();
+    return _preparedVoiceControl(avatar, text);
+  }
+
+  Widget _preparedVoiceControl(
+    AvatarData avatar,
+    String text, {
+    bool audition = false,
+  }) {
+    final voice = avatar.training?['voice'];
     return PreparedVoiceButton(
       key: ValueKey((
         avatar.userId,
         avatar.id,
         text,
         _cloneVoiceId,
-        avatar.training?['voice']?['elevenVoiceId'],
+        voice?['elevenVoiceId'],
+        voice?['stability'],
+        voice?['similarity'],
+        voice?['tempo'],
+        voice?['dialect'],
+        audition,
       )),
       avatarId: avatar.id,
       text: text,
       owner: true,
+      audition: audition,
     );
   }
 
@@ -3728,45 +3764,54 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
     }
 
-    setState(() {
-      _isSaving = true;
-      _cloneNotice = (
-        sample: sample,
-        key: 'avatars.details.cloningInProgress',
-        detail: null,
-        pendingId: null,
-      );
-    });
+    setState(() => _isSaving = true);
     try {
+      if (pendingId == null) {
+        final term =
+            (await FirebaseFirestore.instance
+                    .collection('ownerStorage')
+                    .doc(uid)
+                    .get(const GetOptions(source: Source.server)))
+                .data();
+        if (!mounted ||
+            !current() ||
+            ModalRoute.of(context)?.isCurrent != true) {
+          return;
+        }
+        if (!['month', 'year'].contains(term?['plan']) ||
+            (term?['paidUntil'] as int? ?? 0) <=
+                DateTime.now().millisecondsSinceEpoch) {
+          report('training.voicePremium');
+          return;
+        }
+        final agreed = await showDialog<bool>(
+          context: context,
+          builder: (_) =>
+              VoiceCloneConsentDialog(sampleName: _fileNameFromUrl(sample)),
+        );
+        if (!mounted ||
+            agreed != true ||
+            !current() ||
+            ModalRoute.of(context)?.isCurrent != true) {
+          return;
+        }
+      }
+      report('avatars.details.cloningInProgress');
       await _showBlockingProgress(
         title: loc.t('avatars.details.cloningTitle'),
         message: loc.t('avatars.details.cloningInProgress'),
         task: () async {
-          Future<Map<String, dynamic>> submit(int maxCredits) =>
-              AvatarTrainingService.generate(
-                uid: uid,
-                avatarId: avatar.id,
-                service: 'voiceClone',
-                sample: sample,
-                resumeRequestId: pendingId,
-                maxCredits: maxCredits,
-              );
-          Map<String, dynamic> result;
-          try {
-            result = await submit(0);
-          } on FirebaseFunctionsException catch (error) {
-            if (error.message != 'CONFIRM_CREDITS') rethrow;
-            if (!current()) return;
-            if (!await _confirmTrainingCharge(
-              loc.t('avatars.details.cloneVoiceButton'),
-              _creditsPerVoiceCloneGeneration,
-            )) {
-              if (current()) setState(() => _cloneNotice = previous);
-              return;
-            }
-            if (!current()) return;
-            result = await submit(_creditsPerVoiceCloneGeneration);
-          }
+          final result = await AvatarTrainingService.generate(
+            uid: uid,
+            avatarId: avatar.id,
+            service: 'voiceClone',
+            sample: sample,
+            resumeRequestId: pendingId,
+            voiceConsentVersion: pendingId == null
+                ? VoiceCloneConsentDialog.version
+                : null,
+            maxCredits: AvatarTrainingService.voiceCloneCredits,
+          );
           if (!current()) return;
           final voiceId = result['voiceId'];
           if (result['status'] == 'ready' &&
@@ -3796,7 +3841,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         },
       );
     } on FirebaseFunctionsException catch (e) {
-      if (e.message == 'NOT_ENOUGH_CREDITS') {
+      if (e.message == 'VOICE_PREMIUM_REQUIRED') {
+        report('training.voicePremium');
+      } else if (e.message == 'NOT_ENOUGH_CREDITS') {
         report('training.insufficient');
       } else {
         report('avatars.details.cloneError', detail: e.code);
@@ -6880,7 +6927,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   Widget build(BuildContext context) {
     if (_guided) {
       final urls = _avatarData!.setupMediaUrls;
-      if (!_useOwnVoice) urls[2] = null;
       final photo = _guidePhoto;
       final posterUrl = urls[1] == null ? null : _thumbUrlForMedia(urls[1]!);
       final poster = _guidePoster;
@@ -6890,13 +6936,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           (poster.confirmedUrl == null || poster.confirmedUrl == posterUrl);
       final photoUploading = photo != null && photo.url == null;
       return AvatarMediaSetupScreen(
-        voiceSection: _buildVoiceSection,
-        voiceReady: _avatarData!.hasSetupVoice,
         initialStep: widget.guideDraft?.step,
         onStepChanged: (step) {
-          if (step == 2) {
-            _prepareGuideVoice();
-          }
           final draft = widget.guideDraft;
           if (draft == null) return;
           draft.step = step;
@@ -6944,8 +6985,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         onUpload: (type) => _runProfileAction(switch (type) {
           AvatarMediaType.image => _onAddImages,
           AvatarMediaType.video => _onAddVideos,
-          AvatarMediaType.audio => _onAddAudio,
-          AvatarMediaType.document => throw ArgumentError.value(type),
+          _ => throw ArgumentError.value(type),
         }, guideMedia: type),
       );
     }

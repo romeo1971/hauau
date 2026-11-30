@@ -84,6 +84,30 @@ test('two independent namespace queries share an embedding and an index list', a
   assert.equal(embeddings,1);
 });
 
+test('an avatar chat only retrieves personal and global knowledge even with file FAQs', async () => {
+  const service = Object.create(PineconeService.prototype);
+  const globalIndex = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
+  service.indexName = 'personal';
+  service.indexNames = async () => new Set(['personal', globalIndex]);
+  service.generateTextEmbedding = async () => [1, 2];
+  const queries = [];
+  service.personalMemory = async (_, uid, avatarId) => {
+    queries.push([uid, avatarId]);
+    return [{id:'avatar-memory'}];
+  };
+  service.queryNamespace = async (index, namespace) => {
+    queries.push([index, namespace]);
+    return [{id:'shared-memory'}];
+  };
+  service.preparedMatches = async () => {
+    queries.push(['file-faq']);
+    return [{id:'landing-page-only'}];
+  };
+  assert.deepEqual(await service.searchChatContext('Was ist los?', 'owner', 'avatar'),
+    [[{id:'avatar-memory'}], [{id:'shared-memory'}]]);
+  assert.deepEqual(queries, [['owner','avatar'], [globalIndex,'global']]);
+});
+
 test('a chat with empty retrieval sends no queries to a public search service', async t => {
   const service = Object.create(RAGService.prototype);
   service.pineconeService = {searchChatContext:async () => [[],[]]};

@@ -69,7 +69,8 @@ class AvatarGuideDraft {
 
   void _restore(Map data) {
     final s = data['step'];
-    step = s is int && s >= 0 && s <= 2 ? s : null;
+    // Older guides ended with voice at index 2. Resume at the final media step.
+    step = s is int && s >= 0 && s <= 2 ? s.clamp(0, 1) : null;
     editor = data['editor'] is String ? data['editor'] as String : null;
     video = data['video'] is String ? data['video'] as String : null;
     startMs = data['start'] is int ? data['start'] as int : null;

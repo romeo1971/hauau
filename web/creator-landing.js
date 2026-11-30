@@ -31,6 +31,7 @@ let userId,storagePrefix,shareOrigin,generation=0,busy=false,editVersion=0,dirty
 let pages=[],avatars=[],master={},id,revision=0,publishedRevision=0,avatarId='',slots=[],library=[],cursor;
 let previews,renderedPreview,previewVersion=-1,adsKey,localMode,tabDrafts,browserRevision=null;
 let confirmed,conflict=false,reading,draftChannel;
+let fileFaqChanged=false;
 const readMedia=params=>localMode?localMode.media(params):call('creatorMedia',params);
 function previewSource(){
   return campaignPreviews(null,{creatorPreview:true,localPreview:localMode?.preview});
@@ -49,7 +50,7 @@ function refreshState(){
   const save=el('saveDraft');
   save.hidden=!avatarId||!dirty||!conflict&&!!pendingDesign&&!pendingDesign.failed;
   save.disabled=busy||!avatarId||!dirty;
-  el('publishPage').disabled=busy||conflict||!avatarId||slots.some(i=>!i||i.unavailable)||(!dirty&&!!revision&&revision===publishedRevision);
+  el('publishPage').disabled=busy||conflict||!avatarId||slots.some(i=>!i||i.unavailable)||(!dirty&&!!revision&&revision===publishedRevision&&!needsFaqSave());
   el('stylePreview').disabled=el('ownerPreview').disabled=busy||!avatarId;
 }
 function keepWorkingCopy(){
@@ -59,6 +60,7 @@ function keepWorkingCopy(){
 function hasLocalEdits(){
   return !revision || browserRevision!==null || !same(editableDraft(state(true)),confirmed);
 }
+function needsFaqSave(){return fileFaqChanged&&el('includeQuestions').checked;}
 function changed(){
   if(!id||!userId)return;
   ++editVersion;
@@ -151,6 +153,55 @@ function mediaTile(item,eager){
   previews.observe(open,item,tile,undefined,{eager});
   return open;
 }
+function fileFaqButton(item){
+  const button=node('button',labels['qa.editFile']);
+  button.type='button';button.className='file-faq';
+  button.setAttribute('aria-label',labels['qa.editFile']+' · '+item.name);
+  button.onclick=async()=>{
+    if(button.disabled)return;
+    button.disabled=true;
+    const token=generation;
+    let preview=item.thumbnail;
+    try{
+      const tile=button.parentElement.querySelector('.file-thumb img,.file-thumb canvas');
+      if(tile)preview=faqThumbnail(tile)||preview;
+      if(!preview&&item.mediaType==='image'){
+        const {url}=await previews.fetchPreview(item);
+        if(url){
+          const image=new Image();image.src=url;
+          await image.decode();
+          preview=faqThumbnail(image);
+        }
+      }
+    }catch{
+      // The shared editor supplies a type-specific placeholder when a preview fails.
+    }finally{button.disabled=false;}
+    if(token===generation&&button.isConnected)
+      window.hauauOwnerShell.editFileFaq({uid:userId,...refOf(item),name:item.name,...(preview&&{preview})});
+  };
+  return button;
+}
+function faqThumbnail(source){
+  const width=source.naturalWidth||source.width,height=source.naturalHeight||source.height;
+  if(!width||!height)return null;
+  const scale=Math.min(1,320/Math.max(width,height)),canvas=node('canvas');
+  canvas.width=Math.max(1,Math.round(width*scale));canvas.height=Math.max(1,Math.round(height*scale));
+  try{
+    canvas.getContext('2d').drawImage(source,0,0,canvas.width,canvas.height);
+    return canvas.toDataURL('image/png');
+  }catch{return source.currentSrc||null;}
+}
+window.addEventListener('storage',event=>{
+  if(event.key!=='hauau.fileFaq.changed'||!event.newValue)return;
+  let file;
+  try{file=JSON.parse(event.newValue);}catch{return;}
+  if(!userId||file?.uid!==userId||file.avatarId!==avatarId)return;
+  const key=mediaKey(file);
+  for(const row of [...slots,...library])if(row&&mediaKey(row)===key)delete row.questions;
+  if(slots.some(row=>row&&mediaKey(row)===key)){
+    fileFaqChanged=true;++editVersion;refreshState();
+  }
+});
 function drawSlots(){
   const host=el('ownerSlots');previews.clearTiles(host);host.replaceChildren();
   slots.forEach((item,i)=>{
@@ -165,6 +216,7 @@ function drawSlots(){
       row.querySelector('.seat-action').setAttribute('aria-pressed',String(position===i));
     }};
     slot.append(choose);
+    if(item&&!item.unavailable)slot.append(fileFaqButton(item));
     if(item){
       const clear=node('button',t('clearSlot'));clear.type='button';clear.className='clear-slot';
       clear.onclick=()=>{if(confirm(t('clearConfirm').replace('{slot}',String(i+1)))){slots[i]=null;activeSlot=i;drawSelection();changed();}};
@@ -196,7 +248,7 @@ function drawLibrary(){
     assignButton.ondragstart=e=>{e.dataTransfer.setData('application/x-hauau-media',mediaKey(item));e.dataTransfer.effectAllowed='copy';};
     const positions=slots.flatMap((s,i)=>s&&mediaKey(s)===mediaKey(item)?[String(i+1)]:[]);
     const position=node('small',positions.length?shop('position')+' '+positions.join(', '):'');position.className='file-place';
-    row.append(open,assignButton,position);host.append(row);
+    row.append(open,assignButton,position,fileFaqButton(item));host.append(row);
   }
   el('moreMedia').hidden=!cursor;
 }
@@ -284,6 +336,7 @@ async function openDraft(key,{discard=false,view,initialRead}={}){
   releasePreview();previews=previewSource();
   id=remote.id;revision=importing?0:remote.revision;browserRevision=importing?remote.revision:null;
   publishedRevision=remote.publishedRevision||0;avatarId=chosen;
+  fileFaqChanged=remote.fileFaqChanged===true;
   library=found;cursor=next;slots=source.items.map(item=>{
     if(!item)return null;
     const same=row=>row&&mediaKey(row)===mediaKey(item)&&row.version===item.version;
@@ -337,7 +390,16 @@ el('pageTitle').addEventListener('input',changed);
 
 let saving;
 function applyLatest(remote){
-  if(remote.revision<revision||remote.revision===revision&&(remote.publishedRevision||0)<=publishedRevision)return;
+  if(remote.revision<revision)return;
+  if(remote.fileFaqChanged===true){
+    fileFaqChanged=true;
+    for(const row of [...slots,...library]){
+      const updated=row&&remote.items.find(i=>i&&same(refOf(i),refOf(row)));
+      if(updated)row.questions=updated.questions;
+    }
+    ++editVersion;refreshState();
+  }
+  if(remote.revision===revision&&(remote.publishedRevision||0)<=publishedRevision)return;
   if(remote.revision>revision){
     const theirs=editableDraft(remote),mine=editableDraft(state(true));
     const merged=dirty?mergeDraft(confirmed,mine,theirs):{value:theirs,conflict:false};
@@ -457,9 +519,9 @@ async function persist(acceptConflict=false){
     const token=generation;
     await saving;
     if(token!==generation)throw Error(t('newerDraft'));
-    return dirty?persist(acceptConflict):revision;
+    return dirty||needsFaqSave()?persist(acceptConflict):revision;
   }
-  if(!dirty&&revision)return revision;
+  if(!dirty&&revision&&!needsFaqSave())return revision;
   const input=state(),token=generation;
   let version=editVersion;
   if(!input.avatarId)throw Error(t('chooseAvatar'));
@@ -474,13 +536,14 @@ async function persist(acceptConflict=false){
       if(conflict)throw Error(t('concurrentEdit'));
       // Re-submit once against the version just merged, including edits typed during the read.
       Object.assign(input,state());version=editVersion;
-      if(!dirty)return {revision,publishedRevision};
+      if(!dirty&&!needsFaqSave())return {revision,publishedRevision};
       return writeDraft('saveCreatorDraft',input,token);
     }
   };
   const send=sendDraft().then(result=>{
     if(token!==generation||id!==input.id)throw Error(t('newerDraft'));
     revision=result.revision;publishedRevision=result.publishedRevision||0;confirmed=editableDraft(input);conflict=false;
+    if(version===editVersion)fileFaqChanged=false;
     if(!localMode){tabDrafts?.remove(input.id);browserRevision=null;}
     if(editVersion===version){
       dirty=false;sessionStorage.removeItem(sessionKey());
@@ -530,12 +593,22 @@ async function preview(back={}){
   if(renderedPreview&&previewVersion===editVersion){el('ownerPreviewDialog').showModal();return;}
   const snapshot=state(),design=displayDesign({...snapshot.design,look:appearance.design(true)});
   const version=editVersion;
-  if(localMode&&snapshot.includeQuestions){
-    const replies=await Promise.allSettled(slots.filter(i=>i&&!i.unavailable).map(async item=>{item.questions=await localMode.questions(item);}));
-    if(replies.some(result=>result.status==='rejected'))status(t('missingAnswers'));
+  if(snapshot.includeQuestions){
+    const missing=slots.filter(i=>i&&!i.unavailable&&!Array.isArray(i.questions));
+    const reads=new Map();
+    for(const item of missing){
+      const key=mediaKey(item);
+      if(!reads.has(key))reads.set(key,localMode?localMode.questions(item):
+        invoke('avatarPreparedContent',{action:'list',avatarId:item.avatarId,scope:refOf(item),fileVersion:item.version})
+          .then(result=>result.items.filter(q=>q.question&&q.answer).slice(0,5)));
+    }
+    await Promise.all(missing.map(async item=>{
+      const questions=await reads.get(mediaKey(item));
+      if(version===editVersion)item.questions=questions;
+    }));
     if(version!==editVersion)return;
   }
-  const media=slots.map(row=>row&&!row.unavailable?{...row,questions:snapshot.includeQuestions?row.questions||[]:[]}:null);
+  const media=slots.map(row=>row&&!row.unavailable?{...row,questions:snapshot.includeQuestions?(row.questions||[]).filter(q=>!q.avatarScope):[]}:null);
   const language=landingLanguage(original,async(language,texts)=>{
     if(version!==editVersion)throw Error(t('newerDraft'));
     return translateDraftCopy(language,texts);
@@ -593,7 +666,7 @@ async function loadWorkspace(discard=false){
     let mine;localMode=null;tabDrafts=null;
     const localhost=['localhost','127.0.0.1','[::1]'].includes(location.hostname);
     if(localhost&&sessionStorage.getItem(storagePrefix+'local-pages')){
-      const {creatorLocalPreview}=await import('./creator-local-preview.js');tabDrafts=creatorLocalPreview(userId,storagePrefix);
+      const {creatorLocalPreview}=await import('./creator-local-preview.js?faq=1');tabDrafts=creatorLocalPreview(userId,storagePrefix);
     }
     const requested=new URLSearchParams(location.search).get('page');
     const previousView=!discard&&requested&&readLocal('view');
@@ -606,7 +679,7 @@ async function loadWorkspace(discard=false){
     else{
       const error=pageList.reason;
       if(!localhost||!/^unknown action[.!]?$/i.test(error.message.trim()))throw error;
-      const {creatorLocalPreview}=await import('./creator-local-preview.js');
+      const {creatorLocalPreview}=await import('./creator-local-preview.js?faq=1');
       if(token!==generation)return;
       tabDrafts??=creatorLocalPreview(userId,storagePrefix);localMode=tabDrafts;mine={rows:localMode.list()};
       el('localNotice').textContent=t('localOnly');el('localNotice').hidden=false;

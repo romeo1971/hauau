@@ -50,6 +50,9 @@
         }
       });
     },
+    editFileFaq(item) {
+      ownerFrame.dispatchEvent(new parent.CustomEvent('hauau-owner-file-faq', {detail: JSON.stringify(item)}));
+    },
     ready(labels) {
       document.body.classList.add('owner-ready');
       const button = document.querySelector('.owner-menu-toggle');

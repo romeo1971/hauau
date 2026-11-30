@@ -14,7 +14,7 @@ import {sellerReadyForSales,separatePreviewUrl} from './mediaTimeline';
 import {normalizeWallet} from './centWallet';
 import {grantCreditGift} from './creditGifts';
 import {applyForCampaign,listApplications,withdrawApplication,participation} from './campaignApplications';
-import {productQuestions,readableScope,recordingRef,preparedVoice} from './preparedContent';
+import {productQuestions,readableScope,approvedRecording} from './preparedContent';
 import {artistPage,startCampaignArtistIndex} from './campaignArtistIndex';
 import {myAvatars,avatarMedia,avatarSearch,availablePool,bookmark,savedMedia} from './campaignDiscovery';
 import {candidatesOf,isRound,mySeat,seatsOf} from './campaignSeats';
@@ -38,7 +38,7 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
       const questions=await productQuestions(tx,offer,preview?undefined:approved);
       const answer=questions.find(q=>q.id===data.answerId&&q.revision===data.revision&&q.audio);
       if(!answer)throw problem('Diese Aufnahme ist nicht verfügbar.');
-      const clip=await tx.get(recordingRef(offer.avatar,answer.id,answer.answer,preparedVoice(offer.avatar)));
+      const clip=await approvedRecording(tx,offer.avatar,answer.id,answer.answer);
       return {path:clip.get('path') as string,expires:Math.min(c.get('end'),Date.now()+expiresIn)};
     },{readOnly:true});
     const file=admin.storage().bucket().file(source.path);

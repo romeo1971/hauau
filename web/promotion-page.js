@@ -108,7 +108,7 @@ window.addEventListener('pagehide',()=>{pauseInterviews();stopReceipt?.();});
 const seatLabels={invited:'Einladung offen',waiting:'Warteliste',reserved:'Reserviert',paid:'Bestätigt',expired:'Reservierung abgelaufen',declined:'Abgelehnt',pool:'Für spätere Runden gemerkt'};
 function productAnswerPermission(labels){
   const check=node('input'),label=node('label');check.type='checkbox';check.name='includeQuestions';
-  label.append(check,document.createTextNode(labels['campaignShop.approveAnswers']||'Bis zu fünf meiner aktuellen Produkt- und Profilantworten mit vorhandenen Sprachaufnahmen auf dieser Kampagnenseite veröffentlichen.'));
+  label.append(check,document.createTextNode(labels['campaignShop.approveAnswers']||'Die FAQs der ausgewählten Dateien mit den vorhandenen Aufnahmen auf dieser Kampagnenseite veröffentlichen.'));
   return {check,label};
 }
 function ownerRound(c,labels,refresh,button){

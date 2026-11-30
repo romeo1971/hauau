@@ -307,15 +307,14 @@ export class PineconeService {
     },{readOnly:true});
   }
 
-  async searchChatContext(query: string, userId: string, avatarId?: string, scope: AnswerScope | null = null, offset = 0): Promise<[DocumentVector[], DocumentVector[]]> {
+  async searchChatContext(query: string, userId: string, avatarId?: string): Promise<[DocumentVector[], DocumentVector[]]> {
     const global = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';
     try {
       const [names, vector] = await Promise.all([this.indexNames(), this.generateTextEmbedding(query)]);
       const personal = this.personalMemory(names, userId, avatarId, vector, 8);
       const shared = names.has(global) ? this.queryNamespace(global, 'global', vector, 6) : Promise.resolve([]);
-      const prepared = avatarId && names.has(this.indexName) ? this.preparedMatches(avatarId,userId,vector,scope,offset) : Promise.resolve([]);
-      const [a, b, c] = await Promise.allSettled([personal, shared, prepared]);
-      return [[...(c.status === 'fulfilled' ? c.value : []), ...(a.status === 'fulfilled' ? a.value : [])], b.status === 'fulfilled' ? b.value : []];
+      const [userDocs, globalDocs] = await Promise.allSettled([personal, shared]);
+      return [userDocs.status === 'fulfilled' ? userDocs.value : [], globalDocs.status === 'fulfilled' ? globalDocs.value : []];
     } catch {
       console.warn('Chat retrieval unavailable');
       return [[], []];

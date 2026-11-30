@@ -67,7 +67,7 @@ exports.listAvatarVoices = (0, https_1.onCall)({ region, secrets: ['ELEVENLABS_A
     if (!response.ok)
         throw new https_1.HttpsError('unavailable', 'Voice list unavailable.');
     const { voices } = await response.json();
-    return { voices: voices.map(({ voice_id, name, category, preview_url, labels }) => ({ voice_id, name, category: category !== null && category !== void 0 ? category : null, preview_url: preview_url !== null && preview_url !== void 0 ? preview_url : null, labels: labels !== null && labels !== void 0 ? labels : {} })) };
+    return { voices: voices.filter(voice => voice.category && voice.category !== 'cloned').map(({ voice_id, name, category, preview_url, labels }) => ({ voice_id, name, category: category !== null && category !== void 0 ? category : null, preview_url: preview_url !== null && preview_url !== void 0 ? preview_url : null, labels: labels !== null && labels !== void 0 ? labels : {} })) };
 });
 exports.transcribeAvatarAudio = (0, https_1.onRequest)({
     region, cors: true, invoker: 'public', secrets: ['OPENAI_API_KEY'], timeoutSeconds: 120,

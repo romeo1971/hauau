@@ -439,12 +439,20 @@ class AvatarService {
     bool? useOwnVoice,
     String? voiceId,
     String? sampleUrl,
+    double? stability,
+    double? similarity,
+    double? tempo,
+    String? dialect,
   }) async {
     final ref = _avatarsCollection.doc(avatarId);
     if (_auth.currentUser?.uid != ownerUid) throw StateError('Avatar');
     final selection = <String, dynamic>{
       'useOwnVoice': ?useOwnVoice,
       if (voiceId != null && voiceId.isNotEmpty) 'elevenVoiceId': voiceId,
+      'stability': ?stability,
+      'similarity': ?similarity,
+      'tempo': ?tempo,
+      'dialect': ?dialect,
     };
     Map<String, dynamic> fields(Map<String, dynamic> voice) => {
       for (final entry in voice.entries)

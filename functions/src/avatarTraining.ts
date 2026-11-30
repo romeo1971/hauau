@@ -1,5 +1,5 @@
-import { preparedVoice, recordingRef } from './preparedContent';
-import {audioPrice, prices} from './campaignPrices';
+import { approvedRecording, approvedRecordingRef, auditionRef, preparedVoice, recordingRef, speechSettings } from './preparedContent';
+import {preparedAudioPrice} from './campaignPrices';
 import {debitWallet,earnedBalance} from './marketWallet';
 import {walletAmount,walletChanges} from './centWallet';
 import * as admin from 'firebase-admin';
@@ -9,9 +9,12 @@ import { mediaKey, validMediaId } from './mediaPricing';
 import { storageObjectPath } from './mediaDeletion';
 import { ownedAvatar } from './serviceCredits';
 import { activeProjectId } from './config';
+import {ownerHasPremium} from './ownerStorage';
 
 const stamp = () => admin.firestore.FieldValue.serverTimestamp();
-const cost = 50; // Existing €0.50 generation fee, expressed in cent credits.
+const voiceCloneCredits = 10;
+const dynamicsCredits = 50;
+const voiceConsentVersion = 'own-voice-v1';
 const dynamicsUrl = 'https://romeo1971--sunriza-dynamics-api-generate-dynamics.modal.run';
 type Order = FirebaseFirestore.DocumentSnapshot;
 type Ref = FirebaseFirestore.DocumentReference;
@@ -30,8 +33,26 @@ function mediaPath(url: unknown, avatarId: string, uid: string) {
 }
 
 function slot(uid: string, avatarId: string, service: Service) {
-  // One reservation per service also serializes concurrent claims for the single free run.
+  // Only one generation per avatar and service can be in progress.
   return admin.firestore().collection('avatarTrainingSlots').doc(mediaKey([uid,avatarId,service]));
+}
+
+async function requireVoicePremium(tx: FirebaseFirestore.Transaction, uid: string) {
+  if (!await ownerHasPremium(tx,uid)) throw new HttpsError('failed-precondition', 'VOICE_PREMIUM_REQUIRED');
+}
+
+// Profiles may predate the server-owned clone record. A profile field alone
+// cannot establish ownership of a private ElevenLabs voice.
+async function isLegacyClone(voiceId:string, avatarId:string) {
+  const response = await fetch('https://api.elevenlabs.io/v1/voices/'+encodeURIComponent(voiceId),{
+    headers:{'xi-api-key':process.env.ELEVENLABS_API_KEY!},signal:AbortSignal.timeout(8000),
+  });
+  if (!response.ok) throw new HttpsError('failed-precondition','Voice unavailable.');
+  const voice = await response.json() as {voice_id?:string; category?:string; name?:string};
+  if (voice.voice_id !== voiceId || !voice.category) throw new HttpsError('failed-precondition','Voice unavailable.');
+  if (voice.category !== 'cloned') return false;
+  if (voice.name !== 'avatar_'+avatarId) throw new HttpsError('permission-denied','Private voice.');
+  return true;
 }
 
 async function finish(ref: Ref, voiceId?: string, failure?: string) {
@@ -43,7 +64,10 @@ async function finish(ref: Ref, voiceId?: string, failure?: string) {
     const avatar = await tx.get(ref.firestore.collection('avatars').doc(avatarId));
     const current = await tx.get(marker);
     if (current.get('active') !== ref.id) throw new Error('Training reservation mismatch');
-    const rejected = failure || (!avatar.exists || avatar.get('userId') !== uid || avatar.get('deleting') ? 'avatar_unavailable' : null);
+    const staleRecording = service === 'voiceClonePreview' && row.get('renderKey') && !row.get('audition') &&
+      avatar.exists && speechSettings(avatar).renderKey !== row.get('renderKey');
+    const rejected = failure || (!avatar.exists || avatar.get('userId') !== uid || avatar.get('deleting') ? 'avatar_unavailable' :
+      staleRecording ? 'voice_settings_changed' : null);
     if (rejected) {
       const credits = row.get('credits');
       if (credits > 0) {
@@ -74,13 +98,20 @@ async function finish(ref: Ref, voiceId?: string, failure?: string) {
       if (!voiceId) throw new Error('Missing voice confirmation');
       patch['training.voice.elevenVoiceId'] = voiceId;
       patch['training.voice.cloneVoiceId'] = voiceId;
+      if (!avatar.get('training.voice.legacyPreparedVoice') && preparedVoice(avatar)) {
+        patch['training.voice.legacyPreparedVoice'] = preparedVoice(avatar);
+      }
       patch['training.voice.lastCloneFailure'] = admin.firestore.FieldValue.delete();
       patch['training.voice.activeUrl'] = row.get('sample');
       patch['training.voice.candidates'] = avatar.get('audioUrls') ?? [];
     }
     const key = row.get('recordingKey');
     if (service === 'voiceClonePreview' && key) {
-      tx.set(avatar.ref.collection('preparedAudio').doc(key), {path:row.get('previewPath')});
+      const clip = {path:row.get('previewPath'), ...(row.get('renderKey') && {renderKey:row.get('renderKey')})};
+      tx.set(avatar.ref.collection('preparedAudio').doc(key), clip);
+      if (!row.get('audition') && row.get('recordingText')) {
+        tx.set(approvedRecordingRef(avatar,row.get('answerId'),row.get('recordingText')),clip);
+      }
       if (row.get('approveDefault') && !avatar.get('greetingText')?.trim() && preparedVoice(avatar) === row.get('recordingVoice')) {
         patch.greetingText = row.get('recordingText');
       }
@@ -114,19 +145,29 @@ export const generateAvatarTraining = onCall({region:'us-central1', timeoutSecon
   const user = db.collection('users').doc(uid);
   const ref = db.collection('avatarTrainingPayments').doc(uid).collection('requests').doc(requestId);
   const ticket = randomUUID();
+  let legacyClone: Promise<boolean> | undefined;
   const claim = await db.runTransaction(async tx => {
     const avatar = await ownedAvatar(tx,uid,avatarId);
     const answerId = data.parameters?.answerId ?? null;
+    const audition = service === 'voiceClonePreview' && data.parameters?.audition === true;
+    const render = service === 'voiceClonePreview' ? speechSettings(avatar) : undefined;
+    if (audition && (answerId || typeof data.parameters.renderKey!=='string')) throw new HttpsError('invalid-argument','Invalid preview.');
     if (answerId !== null && (service !== 'voiceClonePreview' || !validMediaId(answerId))) throw new HttpsError('invalid-argument','Invalid answer.');
     const previous = await tx.get(ref);
     if (previous.exists) {
       if (previous.get('avatarId') !== avatarId || previous.get('service') !== service || (previous.get('answerId') ?? null) !== answerId ||
-          (previous.get('recordingKey') && previous.get('recordingKey') !== recordingRef(avatar, answerId, String(data.parameters?.text), String(data.parameters?.voiceId)).id) ||
+          (service === 'voiceClone' && previous.get('sample') && previous.get('sample') !== sample &&
+            mediaPath(previous.get('sample'),avatarId,uid) !== mediaPath(sample,avatarId,uid)) ||
+          (!!previous.get('audition') !== audition) ||
+          (previous.get('renderKey') && data.parameters?.renderKey && previous.get('renderKey') !== data.parameters.renderKey) ||
+          (previous.get('recordingKey') && previous.get('recordingKey') !== (audition ?
+            auditionRef(avatar,String(data.parameters.text),data.parameters.renderKey) :
+            recordingRef(avatar, answerId, String(data.parameters?.text), String(data.parameters?.voiceId))).id) ||
           previous.get('dynamicsId') !== (dynamicsId ?? null)) throw new HttpsError('already-exists', 'Different training request.');
       return {previous};
     }
     let path = '';
-    let price = cost;
+    let price: number;
     let previewPath: string | undefined;
     let recordingKey: string | undefined;
     let assets: {imagePath: string; videoPath: string} | undefined;
@@ -138,30 +179,45 @@ export const generateAvatarTraining = onCall({region:'us-central1', timeoutSecon
         throw new HttpsError('failed-precondition','Select a saved voice and enter preview text');
       }
       const savedText = answerId ? (await tx.get(avatar.ref.collection('preparedAnswers').doc(answerId))).get('answer') : avatar.get('greetingText');
-      if ((answerId || savedText?.trim()) && savedText?.trim() !== text.trim() || voiceId !== preparedVoice(avatar)) {
+      if ((!audition && (answerId || savedText?.trim()) && savedText?.trim() !== text.trim()) || voiceId !== preparedVoice(avatar) ||
+          (audition && text.trim().length>300) || (data.parameters.renderKey != null && data.parameters.renderKey !== render!.renderKey)) {
         throw new HttpsError('failed-precondition','Save the current text and voice first.');
       }
-      const audio = recordingRef(avatar,answerId,text,voiceId);
+      const audio = audition ? auditionRef(avatar,text,render!.renderKey) : recordingRef(avatar,answerId,text,voiceId);
       recordingKey = audio.id;
-      const ready = await tx.get(audio);
-      if (ready.exists) return {savedPath:String(ready.get('path'))};
-      price = audioPrice(text,(await prices(tx)).values);
+      const ready = audition ? await tx.get(audio) : await approvedRecording(tx,avatar,answerId,text);
+      if (ready.exists && (!data.parameters.replaceVersion || ready.get('renderKey')===render!.renderKey || audition)) {
+        return {savedPath:String(ready.get('path'))};
+      }
+      if (data.parameters.replaceVersion && (!data.parameters.renderKey || !ready.exists ||
+          data.parameters.replaceVersion !== mediaKey([avatar.id,ready.get('path')]))) {
+        throw new HttpsError('aborted','Recording changed.');
+      }
+      const ownClone = await tx.get(slot(uid,avatarId,'voiceClone'));
+      if (ownClone.get('voiceId') === voiceId || await (legacyClone ??= isLegacyClone(voiceId,avatarId))) {
+        await requireVoicePremium(tx,uid);
+      }
+      price = preparedAudioPrice(text, answerId);
       previewPath = 'avatars/'+avatarId+'/voice_previews/'+mediaKey([uid,requestId])+'.mp3';
     } else if (service === 'voiceClone') {
       if (typeof sample !== 'string' || !avatar.get('audioUrls')?.includes(sample)) {
         throw new HttpsError('failed-precondition', 'Select a saved voice sample.');
       }
       path = mediaPath(sample,avatarId,uid);
+      await requireVoicePremium(tx,uid);
+      if (data.voiceConsentVersion !== voiceConsentVersion) throw new HttpsError('failed-precondition','VOICE_CONSENT_REQUIRED');
+      price = voiceCloneCredits;
     } else {
+      price = dynamicsCredits;
       assets = {imagePath:mediaPath(avatar.get('avatarImageUrl'),avatarId,uid),
         videoPath:mediaPath(avatar.get('training.heroVideoUrl'),avatarId,uid)};
     }
     const previousSlot = await tx.get(marker);
     if (previousSlot.get('active')) throw new HttpsError('aborted', 'Generation in progress.');
     const used = previousSlot.get('used') === true || avatar.get('training.' + freeFlag(service)) === true;
-    const credits = service === 'voiceClonePreview' || used ? price : 0;
+    const credits = service === 'dynamics' && !used ? 0 : price;
     const accepted = data.creditUnit === 'cent' ? data.maxCredits :
-      service !== 'voiceClonePreview' && Number.isSafeInteger(data.maxCredits) ? data.maxCredits * 10 : 0;
+      service === 'dynamics' && Number.isSafeInteger(data.maxCredits) ? data.maxCredits * 10 : 0;
     if (credits && accepted !== price) throw new HttpsError('failed-precondition','CONFIRM_CREDITS');
     const debit = user.collection('transactions').doc();
     if (credits) {
@@ -175,8 +231,11 @@ export const generateAvatarTraining = onCall({region:'us-central1', timeoutSecon
     }
     tx.set(marker, {used, active:requestId}, {merge:true});
     tx.create(ref, {avatarId, service, dynamicsId:dynamicsId ?? null, state:'trainingRunning', createdAt:stamp(), credits, creditUnit:'cent',
-      ticketHash:mediaKey([ticket]), ...(credits && {transactionId:debit.id}), ...(path && {sample}), ...(previewPath && {previewPath, recordingKey, answerId, approveDefault:!answerId && !avatar.get('greetingText')?.trim(), recordingText:data.parameters.text.trim(), recordingVoice:data.parameters.voiceId}), ...assets});
-    return {path, previewPath, oldVoice:previousSlot.get('voiceId'), dialect:avatar.get('training.voice.dialect')};
+      ...(service === 'voiceClone' && {voiceConsent:{version:voiceConsentVersion,acceptedAt:stamp(),uid,samplePath:path}}),
+      ticketHash:mediaKey([ticket]), ...(credits && {transactionId:debit.id}), ...(path && {sample}), ...(previewPath && {previewPath, recordingKey, answerId,
+        renderKey:render!.renderKey, audition, approveDefault:!audition && !answerId && !avatar.get('greetingText')?.trim(),
+        recordingText:data.parameters.text.trim(), recordingVoice:data.parameters.voiceId}), ...assets});
+    return {path, previewPath, render, oldVoice:previousSlot.get('voiceId'), dialect:avatar.get('training.voice.dialect')};
   });
   if (claim.savedPath) return {status:'ready',previewPath:claim.savedPath};
   if (claim.previous) return reconcileTraining(claim.previous, Date.now());
@@ -193,12 +252,13 @@ export const generateAvatarTraining = onCall({region:'us-central1', timeoutSecon
     return {status:'trainingRunning', voiceId:null};
   }
   if (claim.previewPath) {
-    const {text,voiceId,stability,similarity} = data.parameters;
+    const {text,voiceId} = data.parameters;
+    const {stability,similarity,speed,language} = claim.render!;
     try {
       const response = await fetch('https://api.elevenlabs.io/v1/text-to-speech/'+encodeURIComponent(voiceId),{
         method:'POST',headers:{'xi-api-key':process.env.ELEVENLABS_API_KEY!, 'Content-Type':'application/json',Accept:'audio/mpeg'},
         body:JSON.stringify({text:text.trim(),model_id:process.env.ELEVEN_TTS_MODEL || 'eleven_multilingual_v2',
-          voice_settings:{stability,similarity_boost:similarity}}),signal:AbortSignal.timeout(90_000),
+          ...(language && {language_code:language}), voice_settings:{stability,similarity_boost:similarity,speed}}),signal:AbortSignal.timeout(90_000),
       });
       if (!response.ok || !response.headers.get('content-type')?.startsWith('audio/')) throw new Error('No preview audio');
       const bytes = Buffer.from(await response.arrayBuffer());

@@ -1,9 +1,33 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/models/playlist_media_links.dart';
 import 'package:sunriza26/services/doc_thumb_service.dart';
+import 'package:sunriza26/services/media_service.dart';
 import 'package:sunriza26/widgets/media/gallery_audio_controls.dart';
+
+// Only the transaction reads the reference in this in-memory test.
+// ignore: subtype_of_sealed_class
+class _AvatarRef extends Fake
+    implements DocumentReference<Map<String, dynamic>> {}
+
+// ignore: subtype_of_sealed_class
+class _ProfileSnapshot extends Fake
+    implements DocumentSnapshot<Map<String, dynamic>> {
+  _ProfileSnapshot(this.fields);
+  final Map<String, dynamic> fields;
+  @override
+  Map<String, dynamic> data() => fields;
+}
+
+class _ProfileTransaction extends Fake implements Transaction {
+  final fields = <String, dynamic>{};
+  @override
+  Future<DocumentSnapshot<T>> get<T extends Object?>(
+    DocumentReference<T> reference,
+  ) async => _ProfileSnapshot(fields) as DocumentSnapshot<T>;
+}
 
 void main() {
   const image = AvatarMedia(
@@ -21,6 +45,30 @@ void main() {
     type: AvatarMediaType.video,
     url: 'vid',
     createdAt: 1,
+  );
+  test(
+    'gallery writes check the current profile even after an item was selected',
+    () async {
+      final tx = _ProfileTransaction();
+      final avatar = _AvatarRef();
+      Future<void> check(AvatarMedia media) =>
+          MediaService.requireGalleryEditable(tx, avatar, media);
+      await check(image);
+      await check(video);
+      tx.fields['imageUrls'] = ['img'];
+      tx.fields['training'] = {'heroVideoUrl': 'vid'};
+      await expectLater(check(image), throwsStateError);
+      await expectLater(check(video), throwsStateError);
+      tx.fields.remove('imageUrls');
+      tx.fields['avatarImageUrl'] = 'img';
+      tx.fields.remove('training');
+      tx.fields['videoUrls'] = ['vid'];
+      await expectLater(check(image), throwsStateError);
+      await expectLater(check(video), throwsStateError);
+      tx.fields.clear();
+      await check(image);
+      await check(video);
+    },
   );
   test(
     'preserves old asset keys and keeps duplicate collection IDs separate',

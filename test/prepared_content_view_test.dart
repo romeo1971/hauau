@@ -1,5 +1,6 @@
 library;
 
+import 'dart:convert';
 // Firestore's installed platform interface supplies the test double.
 // ignore: depend_on_referenced_packages
 import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart';
@@ -14,6 +15,7 @@ import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sunriza26/services/localization_service.dart';
+import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/theme/app_theme.dart';
 import 'package:sunriza26/widgets/expansion_tiles/greeting_text_expansion_tile.dart';
 import 'package:sunriza26/widgets/prepared_answers.dart';
@@ -41,7 +43,7 @@ class _Auth extends FirebaseAuthPlatform {
 }
 
 class _Store extends FirebaseFirestorePlatform {
-  int balance = 1;
+  int balance = 2;
   @override
   FirebaseFirestorePlatform delegateFor({
     required FirebaseApp app,
@@ -82,6 +84,9 @@ class _Backend extends FirebaseFunctionsPlatform {
   bool audio = true;
   bool guideRecording = false;
   bool allowCreation = false;
+  bool canRegenerate = false;
+  bool needsPremium = false;
+  List<Map<String, dynamic>>? editorAnswers;
   @override
   FirebaseFunctionsPlatform delegateFor({
     FirebaseApp? app,
@@ -113,8 +118,12 @@ class _Call extends HttpsCallablePlatform {
   @override
   Future<dynamic> call([dynamic data]) async {
     if (functionName == 'generateAvatarTraining') {
-      expect(data['maxCredits'], 1);
+      expect(data['maxCredits'], 2);
       expect(data['parameters']['text'], 'Welcome');
+      if (service.canRegenerate) {
+        expect(data['parameters']['replaceVersion'], 'old-mp3');
+        service.canRegenerate = false;
+      }
       service.actions.add('generate');
       service.audio = true;
       return {'status': 'ready'};
@@ -124,6 +133,26 @@ class _Call extends HttpsCallablePlatform {
     if (action == 'legacy' && service.guideRecording) {
       expect(data['metadataOnly'], true);
       return {'available': true};
+    }
+    if (service.editorAnswers != null) {
+      expect(data['scope'], {
+        'mediaId': 'media-id',
+        'documentId': 'stored-id',
+        'mediaType': 'video',
+      });
+      expect(data.containsKey('attachment'), false);
+    }
+    if (action == 'save' && service.editorAnswers != null) {
+      service.editorAnswers!.add({
+        'id': data['answerId'],
+        'question': data['question'],
+        'answer': data['answer'],
+        'revision': 1,
+      });
+      return {'revision': 1};
+    }
+    if (action == 'list' && service.editorAnswers != null) {
+      return {'hasOwnVoice': false, 'items': service.editorAnswers};
     }
     if (action == 'list') {
       return {
@@ -144,8 +173,20 @@ class _Call extends HttpsCallablePlatform {
     }
     return {
       'available': action == 'legacy' ? false : service.audio,
-      'text': 'Welcome',
-      'credits': 1,
+      'text': data['answerId'] == 'long-answer'
+          ? data['defaultGreeting']
+          : 'Welcome',
+      'credits': service.audio
+          ? 0
+          : (data['answerId'] == 'long-answer' ? 4 : 2),
+      if (service.needsPremium) 'needsPremium': true,
+      if (data['audition'] == true) 'audition': true,
+      if (service.canRegenerate) ...{
+        'canRegenerate': true,
+        'regenerationCredits': 2,
+        'version': 'old-mp3',
+      },
+      'renderKey': 'settings',
       'voice': 'fixture',
     };
   }
@@ -162,13 +203,15 @@ void main() {
   FirebaseAuthPlatform.instance = _Auth();
   FirebaseFunctionsPlatform.instance = backend;
   setUpAll(() => Firebase.initializeApp());
-  Widget app(Widget child) => ChangeNotifierProvider(
-    create: (_) => LocalizationService(),
-    child: MaterialApp(
-      theme: ThemeData(extensions: [AppGradients.defaultDark()]),
-      home: Scaffold(body: SingleChildScrollView(child: child)),
-    ),
-  );
+  Widget app(Widget child, {Map<String, WidgetBuilder> routes = const {}}) =>
+      ChangeNotifierProvider(
+        create: (_) => LocalizationService(),
+        child: MaterialApp(
+          routes: routes,
+          theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+          home: Scaffold(body: SingleChildScrollView(child: child)),
+        ),
+      );
   testWidgets(
     'greeting playback lives inside the expanded field and cannot implicitly regenerate',
     (tester) async {
@@ -325,7 +368,7 @@ void main() {
       await tester.tap(find.text('avatars.setup.back'));
       await tester.pumpAndSettle();
       expect(backend.actions, isNot(contains('generate')));
-      store.balance = 1;
+      store.balance = 2;
       await tester.tap(find.byIcon(Icons.audio_file_outlined));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -337,6 +380,224 @@ void main() {
       );
       expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
       backend.allowCreation = false;
+    },
+  );
+  testWidgets(
+    'FAQ voice dialogs explain the rate before setup and quote the answer total before purchase',
+    (tester) async {
+      backend.actions.clear();
+      backend.audio = false;
+      backend.needsPremium = true;
+      store.balance = 4;
+      addTearDown(() {
+        backend.needsPremium = false;
+        store.balance = 2;
+      });
+      await tester.pumpWidget(
+        app(
+          PreparedVoiceButton(
+            owner: true,
+            avatarId: 'a',
+            answerId: 'long-answer',
+            text: 'a' * 1001,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.audio_file_outlined));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('qa.answerVoicePrice'), findsOneWidget);
+      expect(find.byType(FilledButton), findsNothing);
+      await tester.tap(find.text('avatars.setup.back'));
+      await tester.pumpAndSettle();
+      backend.needsPremium = false;
+      await tester.tap(find.byIcon(Icons.audio_file_outlined));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        find.textContaining('campaignShop.total · 4 campaignShop.creditUnit'),
+        findsOneWidget,
+      );
+      expect(find.widgetWithText(FilledButton, 'qa.record'), findsOneWidget);
+      await tester.tap(find.text('buttons.cancel'));
+      await tester.pumpAndSettle();
+      expect(backend.actions, isNot(contains('generate')));
+    },
+  );
+  testWidgets(
+    'audition discloses the cost and cancellation leaves the greeting alone',
+    (tester) async {
+      backend.audio = false;
+      backend.actions.clear();
+      await tester.pumpWidget(
+        app(
+          const PreparedVoiceButton(
+            owner: true,
+            audition: true,
+            avatarId: 'a',
+            text: 'Welcome',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.headphones));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('2 campaignShop.creditUnit'), findsWidgets);
+      await tester.tap(find.text('buttons.cancel'));
+      await tester.pumpAndSettle();
+      expect(backend.actions, ['status', 'status']);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
+    'the owner explicitly replaces a saved greeting with changed settings',
+    (tester) async {
+      backend.audio = true;
+      backend.canRegenerate = true;
+      backend.allowCreation = true;
+      backend.actions.clear();
+      await tester.pumpWidget(
+        app(
+          const PreparedVoiceButton(
+            owner: true,
+            avatarId: 'a',
+            text: 'Welcome',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
+      await tester.tap(find.byTooltip('qa.regenerate'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.textContaining('2 campaignShop.creditUnit'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'qa.regenerate'));
+      await tester.pumpAndSettle();
+      expect(
+        backend.actions.where((action) => action == 'generate'),
+        hasLength(1),
+      );
+      expect(find.byIcon(Icons.volume_up_rounded), findsOneWidget);
+      expect(find.byTooltip('qa.regenerate'), findsNothing);
+      backend.allowCreation = false;
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
+    'the FAQ header shows supplied artwork and a distinct placeholder for each file type',
+    (tester) async {
+      final photo = MemoryImage(
+        base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB2kAAAAASUVORK5CYII=',
+        ),
+      );
+      for (final item in {
+        AvatarMediaType.image: Icons.image_outlined,
+        AvatarMediaType.video: Icons.play_circle_outline,
+        AvatarMediaType.audio: Icons.graphic_eq,
+        AvatarMediaType.document: Icons.description_outlined,
+      }.entries) {
+        await tester.pumpWidget(
+          app(
+            Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showFileFaqEditor(
+                  context,
+                  avatarId: 'a',
+                  scope: {
+                    'mediaId': 'm',
+                    'documentId': 'd',
+                    'mediaType': item.key.name,
+                  },
+                  fileName: 'Selected file',
+                  preview: item.key == AvatarMediaType.image ? photo : null,
+                ),
+                child: const Text('Open file'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Open file'));
+        await tester.pumpAndSettle();
+        expect(find.text('Selected file'), findsOneWidget);
+        expect(find.byIcon(item.value), findsOneWidget);
+        if (item.key == AvatarMediaType.image) {
+          expect(find.image(photo), findsOneWidget);
+        }
+        await tester.tap(find.byType(CloseButton));
+        await tester.pumpAndSettle();
+      }
+    },
+  );
+  testWidgets(
+    'the first answer offers voice before saving and preserves the draft on return',
+    (tester) async {
+      tester.view.physicalSize = const Size(1000, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      backend.editorAnswers = [];
+      backend.actions.clear();
+      addTearDown(() {
+        backend.editorAnswers = null;
+      });
+      await tester.pumpWidget(
+        app(
+          const PreparedAnswersEditor(
+            media: AvatarMedia(
+              avatarId: 'a',
+              id: 'media-id',
+              firestoreDocumentId: 'stored-id',
+              type: AvatarMediaType.video,
+              originalFileName: 'Clip.mp4',
+              url: 'local/video.mp4',
+              createdAt: 1,
+            ),
+          ),
+          routes: {
+            '/avatar-details': (context) =>
+                Scaffold(appBar: AppBar(), body: const Text('Voice settings')),
+          },
+        ),
+      );
+      await tester.tap(find.text('qa.fileShort'));
+      await tester.pumpAndSettle();
+      expect(find.text('Clip.mp4'), findsOneWidget);
+      expect(find.text('qa.attachment'), findsNothing);
+      final offer = find.text('training.offerVoice');
+      expect(offer, findsOneWidget);
+      final fields = find.byType(EditableText);
+      await tester.enterText(fields.at(0), 'My first question');
+      await tester.enterText(fields.at(1), 'My first answer');
+      await tester.pump();
+      await tester.ensureVisible(offer);
+      await tester.tap(offer);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('qa.answerVoicePrice'), findsOneWidget);
+      expect(
+        find.textContaining('avatars.details.cloneVoiceButton'),
+        findsNothing,
+      );
+      await tester.tap(find.text('buttons.cancel'));
+      await tester.pumpAndSettle();
+      await tester.tap(offer);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('voiceSelection'));
+      await tester.pumpAndSettle();
+      expect(find.text('Voice settings'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('My first question'), findsOneWidget);
+      expect(find.text('My first answer'), findsOneWidget);
+      expect(backend.editorAnswers, isEmpty);
+      final save = find.text('avatars.details.saveTooltip');
+      await tester.ensureVisible(save);
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(backend.editorAnswers!.single['answer'], 'My first answer');
+      expect(offer, findsOneWidget);
+      expect(backend.actions, isNot(contains('generate')));
     },
   );
   testWidgets(

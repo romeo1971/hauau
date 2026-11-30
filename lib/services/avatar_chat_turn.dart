@@ -34,6 +34,7 @@ Future<void> playAvatarReply({
 Future<Map<String, dynamic>> submitAvatarChatTurn({
   required Future<http.Response> Function(bool usePython) post,
   required bool Function() stillAuthorized,
+  required bool hasPythonBackend,
   Duration budget = const Duration(seconds: 90),
   Duration requestTimeout = const Duration(seconds: 60),
   Duration pollInterval = const Duration(seconds: 2),
@@ -48,7 +49,7 @@ Future<Map<String, dynamic>> submitAvatarChatTurn({
         python,
       ).timeout(remaining < requestTimeout ? remaining : requestTimeout);
     } on Exception {
-      if (python) rethrow;
+      if (python || !hasPythonBackend) rethrow;
       python = true;
       continue;
     }
@@ -67,7 +68,9 @@ Future<Map<String, dynamic>> submitAvatarChatTurn({
       }
       throw const FormatException('Missing chat answer');
     }
-    if (!python && (response.statusCode == 404 || response.statusCode >= 500)) {
+    if (hasPythonBackend &&
+        !python &&
+        (response.statusCode == 404 || response.statusCode >= 500)) {
       python = true;
       continue;
     }

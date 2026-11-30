@@ -300,7 +300,7 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
                   children: [
                     Expanded(
                       child: Text(
-                        '2/3 · ${loc.t('avatars.setup.video')}',
+                        '2/2 · ${loc.t('avatars.setup.video')}',
                         style: Theme.of(context).textTheme.titleLarge,
                       ),
                     ),

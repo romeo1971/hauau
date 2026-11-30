@@ -7,6 +7,9 @@ const freeBytes=250_000_000;
 export function activeStorageSubscription(data?:FirebaseFirestore.DocumentData, now=Date.now()) {
   return (data?.plan==='month'||data?.plan==='year') && Number.isSafeInteger(data?.paidUntil) && data!.paidUntil>now;
 }
+export async function ownerHasPremium(tx:FirebaseFirestore.Transaction, uid:string) {
+  return activeStorageSubscription((await tx.get(store(uid))).data());
+}
 export function galleryCapacity(data?:FirebaseFirestore.DocumentData, now=Date.now()) {
   if(!activeStorageSubscription(data,now))return freeBytes;
   return data!.plan==='year'?10_000_000_000:5_000_000_000;

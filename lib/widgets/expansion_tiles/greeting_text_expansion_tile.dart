@@ -8,6 +8,7 @@ import '../custom_text_field.dart';
 class GreetingTextExpansionTile extends StatelessWidget {
   final TextEditingController greetingController;
   final Widget? audioControl;
+  final Widget? voiceOffer;
   final VoidCallback onSaveGreeting;
   final bool showSaveButton;
   final VoidCallback onChanged;
@@ -17,6 +18,7 @@ class GreetingTextExpansionTile extends StatelessWidget {
     super.key,
     required this.greetingController,
     this.audioControl,
+    this.voiceOffer,
     required this.onSaveGreeting,
     required this.showSaveButton,
     required this.onChanged,
@@ -89,6 +91,7 @@ class GreetingTextExpansionTile extends StatelessWidget {
                   maxLines: 6,
                   onChanged: (_) => onChanged(),
                 ),
+                ?voiceOffer,
                 const SizedBox(height: 16),
                 roleDropdown,
               ],

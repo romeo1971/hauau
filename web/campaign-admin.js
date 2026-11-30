@@ -348,12 +348,9 @@ function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
   }).catch(async()=>{
     if(!page.isConnected)return;
     // Older deployed functions already expose priced offers on a seller's timeline.
-    const profiles=new Map();
     const answerJobs=refs.map(async ref=>{
-      if(!profiles.has(ref.avatarId))profiles.set(ref.avatarId,invoke('avatarPreparedContent',{action:'list',avatarId:ref.avatarId}).then(r=>r.items).catch(()=>[]));
       const product=await invoke('avatarPreparedContent',{action:'list',avatarId:ref.avatarId,scope:ref}).then(r=>r.items);
-      const profile=await profiles.get(ref.avatarId);
-      paint([{...ref,questions:[...product,...profile.map(q=>({...q,avatarScope:true}))].filter(q=>q.question&&q.answer).slice(0,5)}]);
+      paint([{...ref,questions:product.filter(q=>q.question&&q.answer).slice(0,5)}]);
     });
     const avatarIds=[...new Set(refs.map(i=>i.avatarId))];
     const priceJobs=avatarIds.map(async avatarId=>{
@@ -534,7 +531,7 @@ el('invite').append(button('Einladung senden',async()=>{
     overviewLoaded=false;location.hash='overview';status('Einladungen an '+ownerCount(groups.size)+' zugestellt.');
   }finally{el('catalog').inert=false;}
 }));
-const fields=[['audioPer100','Begrüßung und Audioantwort je angefangene 100 Zeichen (Credits)'],['ownerBudget',null],['ownerFee',null],['feeDiscount','Standardrabatt auf die Gebühr (%)'],['sponsor','100 Sponsoreneinblendungen (Cent netto)']];
+const fields=[['ownerBudget',null],['ownerFee',null],['feeDiscount','Standardrabatt auf die Gebühr (%)'],['sponsor','100 Sponsoreneinblendungen (Cent netto)']];
 function number(container,label,value,update){
   const l=node('label',label),i=node('input');i.type='number';i.min=0;i.step=1;i.value=value;i.oninput=()=>update(i.value===''?NaN:Number(i.value));l.append(i);container.append(l);
 }

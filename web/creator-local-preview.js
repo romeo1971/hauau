@@ -6,7 +6,7 @@ import {ownGalleryPrices} from './campaign-owner-prices.js';
 export function creatorLocalPreview(uid,prefix){
   const rows=()=>JSON.parse(sessionStorage.getItem(prefix+'local-pages')||'[]');
   const write=pages=>sessionStorage.setItem(prefix+'local-pages',JSON.stringify(pages));
-  const names=new Map(),profileAnswers=new Map(),answers=new WeakMap();
+  const names=new Map();
   function shareName(avatarId){
     if(!names.has(avatarId))names.set(avatarId,invoke('getPublicAvatars',{id:avatarId}).then(({items})=>{
       const p=items?.find(row=>row.id===avatarId);
@@ -32,15 +32,9 @@ export function creatorLocalPreview(uid,prefix){
     return {items,next:result.next};
   }
   async function questions(item){
-    if(!answers.has(item)){
-      const {avatarId,mediaType,mediaId,documentId}=item;
-      if(!profileAnswers.has(avatarId))profileAnswers.set(avatarId,invoke('avatarPreparedContent',{action:'list',avatarId})
-        .then(r=>r.items.map(q=>({...q,avatarScope:true}))).catch(e=>{profileAnswers.delete(avatarId);throw e;}));
-      answers.set(item,Promise.all([invoke('avatarPreparedContent',{action:'list',avatarId,scope:{avatarId,mediaType,mediaId,documentId}}),profileAnswers.get(avatarId)])
-        .then(([scoped,avatar])=>[...scoped.items,...avatar].filter(q=>q.question&&q.answer).slice(0,5))
-        .catch(e=>{answers.delete(item);throw e;}));
-    }
-    return answers.get(item);
+    const {avatarId,mediaType,mediaId,documentId}=item;
+    const result=await invoke('avatarPreparedContent',{action:'list',avatarId,scope:{mediaType,mediaId,documentId},fileVersion:item.version});
+    return result.items.filter(q=>q.question&&q.answer).slice(0,5);
   }
   function save(input){
     const list=rows(),current=list.find(row=>row.id===input.id);

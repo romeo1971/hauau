@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
 import 'package:flutter/foundation.dart' show setEquals;
 import '../services/account_profile_documents.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -76,7 +78,7 @@ class HomeDirectoryIntro extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 48),
             child: Text(
-              'Upload Dein Foto und Deine Stimmprobe und los geht\'s',
+              context.watch<LocalizationService>().t('avatars.introHint'),
               style: TextStyle(
                 color: Colors.white.withValues(alpha: 0.6),
                 fontSize: 16,

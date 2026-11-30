@@ -3,7 +3,6 @@ import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
-import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../services/avatar_training_service.dart';
 import '../services/credits_service.dart';
@@ -16,6 +15,8 @@ class PreparedVoiceButton extends StatefulWidget {
   final String? answerId;
   final Map<String, String>? scope;
   final bool owner;
+  final bool audition;
+  final VoidCallback? onRecorded;
   final bool Function()? takeAutoplay;
   const PreparedVoiceButton({
     super.key,
@@ -24,6 +25,8 @@ class PreparedVoiceButton extends StatefulWidget {
     this.answerId,
     this.scope,
     this.owner = false,
+    this.audition = false,
+    this.onRecorded,
     this.takeAutoplay,
   });
   @override
@@ -38,6 +41,7 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
     _uid,
     widget.avatarId,
     widget.answerId,
+    widget.audition,
     widget.scope?['mediaType'],
     widget.scope?['documentId'],
     widget.scope?['mediaId'],
@@ -60,6 +64,8 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
   }
 
   String? _version;
+  String get _premiumMessage =>
+      widget.answerId == null ? 'training.audioPremium' : 'qa.answerVoicePrice';
   bool get current =>
       mounted && _uid != null && FirebaseAuth.instance.currentUser?.uid == _uid;
 
@@ -71,7 +77,11 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
     action,
     answerId: widget.answerId,
     scope: widget.scope,
-    fields: {'defaultGreeting': widget.text, ...fields},
+    fields: {
+      'defaultGreeting': widget.text,
+      if (widget.audition) 'audition': true,
+      ...fields,
+    },
   );
 
   @override
@@ -93,6 +103,7 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
       final legacy =
           current &&
           widget.owner &&
+          !widget.audition &&
           widget.answerId == null &&
           result['available'] != true &&
           result['voice'] != null &&
@@ -100,7 +111,9 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
           (await _call('legacy', {'metadataOnly': true}))['available'] == true;
       if (current) {
         setState(() {
-          _status = result;
+          _status = widget.audition && result['audition'] != true
+              ? null
+              : result;
           _failed = false;
           _legacy = legacy;
         });
@@ -163,12 +176,20 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
 
   Future<void> _play(Map<String, dynamic> file) async {
     if (!current || !_visible) return;
+    // just_audio keeps playing=true after reaching the end of a recording.
+    final sameRecording = _version != null && _version == file['version'];
+    final resume =
+        sameRecording &&
+        !_player.playing &&
+        _player.processingState == ProcessingState.ready;
+    if (_player.playing) await _player.pause();
+    if (!current || !_visible) return;
     if (_version == null || _version != file['version']) {
       await _player.setUrl(file['url'] as String);
+      if (!current || !_visible) return;
       _version = file['version'] as String?;
     }
-    if (!current) return;
-    await _player.seek(Duration.zero);
+    if (sameRecording && !resume) await _player.seek(Duration.zero);
     if (current && _visible) await _player.play();
   }
 
@@ -182,6 +203,7 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
     return await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
+            scrollable: true,
             title: Text(title),
             content: Text(body),
             actions: [
@@ -219,17 +241,20 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
   }
 
   Future<void> _activate({required bool record}) async {
-    if (_busy || !current) return;
+    if (_busy || !current || (record && !widget.owner)) return;
     final loc = context.read<LocalizationService>();
     setState(() => _busy = true);
     try {
       final data = record ? await _call('status') : await _voice('audio');
       if (!current || !_visible) return;
-      if (data['text'] != widget.text.trim()) {
+      if (data['text'] != widget.text.trim() ||
+          widget.audition && data['audition'] != true) {
         await _refresh();
         return;
       }
-      if (data['available'] == true) {
+      final replace =
+          record && data['available'] == true && data['canRegenerate'] == true;
+      if (data['available'] == true && !replace) {
         if (record) {
           await _refresh();
         } else {
@@ -268,14 +293,35 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
         await _refresh();
         return;
       }
-      final price = data['credits'] as int;
+      final price =
+          (replace ? data['regenerationCredits'] : data['credits']) as int;
+      final actionLabel = loc.t(
+        widget.audition
+            ? 'avatars.details.previewListenButton'
+            : replace
+            ? 'qa.regenerate'
+            : 'qa.record',
+      );
       final parameters = {
         'text': data['text'],
         'voiceId': data['voice'],
         'stability': data['stability'],
         'similarity': data['similarity'],
         'answerId': ?widget.answerId,
+        'renderKey': ?data['renderKey'],
+        if (widget.audition) 'audition': true,
+        if (replace) 'replaceVersion': data['version'],
       };
+      if (data['needsPremium'] == true &&
+          !await AvatarTrainingService.hasPendingVoicePreview(
+            uid: _uid!,
+            avatarId: widget.avatarId,
+            parameters: parameters,
+          )) {
+        if (!current || !_visible) return;
+        await _confirm(actionLabel, loc.t(_premiumMessage), canConfirm: false);
+        return;
+      }
       final balance = price > 0
           ? await CreditsService.readUserCredits(fromServer: true)
           : null;
@@ -290,23 +336,26 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
             parameters: parameters,
           );
       if (!current || !_visible) return;
-      final value = NumberFormat.simpleCurrency(
-        locale: loc.activeCode,
-        name: 'EUR',
-      ).format(price / 100);
-      final cost = '$price Hauau-${price == 1 ? 'Credit' : 'Credits'} · $value';
+      final cost = "$price ${loc.t('campaignShop.creditUnit')}";
+      final isAnswer = widget.answerId != null;
       final quote = insufficient && !resume
           ? "${loc.t('training.insufficient')} ($balance / $cost)"
+          : isAnswer
+          ? "${loc.t('campaignShop.total')} · $cost"
           : cost;
+      final text = data['text'] as String;
       if (!await _confirm(
-            loc.t('qa.record'),
-            '${data['text']}\n\n$quote',
+            actionLabel,
+            isAnswer
+                ? [loc.t('qa.answerVoicePrice'), quote, text].join('\n\n')
+                : '$text\n\n$quote',
             canConfirm: !insufficient || resume,
-            confirmLabel: loc.t('qa.record'),
+            confirmLabel: actionLabel,
           ) ||
           !current) {
         return;
       }
+      final onRecorded = widget.onRecorded;
       final result = await AvatarTrainingService.generate(
         uid: _uid!,
         avatarId: widget.avatarId,
@@ -314,21 +363,37 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
         maxCredits: price,
         parameters: parameters,
       );
-      if (!current) return;
       if (result['status'] != 'ready') {
         throw StateError(result['status'] as String);
       }
+      onRecorded?.call();
+      if (!current) return;
       await _refresh();
+      if (widget.audition &&
+          current &&
+          _visible &&
+          _status?['available'] == true) {
+        try {
+          final file = await _voice('audio');
+          if (file['available'] == true && file['text'] == widget.text.trim()) {
+            await _play(file);
+          }
+        } catch (_) {
+          // The recording is saved even when the browser requires a new tap to play it.
+          _version = null;
+        }
+      }
     } catch (err) {
       if (mounted && current) {
         _version = null;
-        final key =
-            err is FirebaseFunctionsException &&
-                err.message == 'NOT_ENOUGH_CREDITS'
-            ? 'training.insufficient'
-            : err is StateError && err.message == 'trainingRunning'
-            ? 'training.pending'
-            : 'training.failed';
+        final key = switch (err) {
+          FirebaseFunctionsException(message: 'VOICE_PREMIUM_REQUIRED') =>
+            _premiumMessage,
+          FirebaseFunctionsException(message: 'NOT_ENOUGH_CREDITS') =>
+            'training.insufficient',
+          StateError(message: 'trainingRunning') => 'training.pending',
+          _ => 'training.failed',
+        };
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(loc.t(key))));
@@ -353,6 +418,21 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
     }
     final ready =
         _status?['available'] == true && _status?['text'] == widget.text.trim();
+    if (widget.audition) {
+      final cost = _status?['credits'];
+      final title = loc.t('avatars.details.previewListenButton');
+      return TextButton.icon(
+        onPressed: _busy || _status?['audition'] != true
+            ? null
+            : () => _activate(record: !ready),
+        icon: Icon(ready ? Icons.volume_up_rounded : Icons.headphones),
+        label: Text(
+          !ready && cost is int && cost > 0
+              ? "$title · $cost ${loc.t('campaignShop.creditUnit')}"
+              : title,
+        ),
+      );
+    }
     if (!ready &&
         (!widget.owner ||
             _status?['voice'] == null ||
@@ -364,25 +444,41 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        IconButton(
-          tooltip: loc.t(
-            playback ? 'avatars.details.playTooltip' : 'qa.record',
-          ),
-          onPressed: _busy ? null : () => _activate(record: !playback),
-          icon: _busy
-              ? const SizedBox.square(
-                  dimension: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : Icon(
-                  playback
-                      ? Icons.volume_up_rounded
-                      : Icons.audio_file_outlined,
-                ),
+        StreamBuilder<PlayerState>(
+          stream: _player.playerStateStream,
+          builder: (context, snapshot) {
+            final state = snapshot.data;
+            if (playback &&
+                state?.playing == true &&
+                state?.processingState == ProcessingState.ready) {
+              return IconButton(
+                tooltip: loc.t('campaignShop.pauseOriginal'),
+                icon: const Icon(Icons.pause),
+                onPressed: _player.pause,
+              );
+            }
+            return IconButton(
+              tooltip: loc.t(
+                playback ? 'avatars.details.playTooltip' : 'qa.record',
+              ),
+              onPressed: _busy ? null : () => _activate(record: !playback),
+              icon: _busy
+                  ? const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      playback
+                          ? Icons.volume_up_rounded
+                          : Icons.audio_file_outlined,
+                    ),
+            );
+          },
         ),
-        if (_legacy && !ready)
+        if ((_legacy && !ready) ||
+            (ready && widget.owner && _status?['canRegenerate'] == true))
           IconButton(
-            tooltip: loc.t('qa.record'),
+            tooltip: loc.t(ready ? 'qa.regenerate' : 'qa.record'),
             icon: const Icon(Icons.audio_file_outlined),
             onPressed: _busy ? null : () => _activate(record: true),
           ),

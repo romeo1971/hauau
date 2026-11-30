@@ -4,7 +4,7 @@ const {randomUUID}=require('node:crypto');
 const admin=require('firebase-admin');
 const {promotionAction}=require('../lib/promotions');
 const {getMediaOfferPreview}=require('../lib/mediaOfferPreview');
-const {recordingRef,scopeKey}=require('../lib/preparedContent');
+const {recordingRef,scopeKey,avatarPreparedContent}=require('../lib/preparedContent');
 const {isLandingLocale}=require('../lib/campaignTranslation');
 const {localMediaSeller}=require('./localMediaStripe.cjs');
 
@@ -51,6 +51,39 @@ async function fixture(){
   const publish=revision=>act('publishCreator',owner,{revision});
   return {owner,id,avatarId,avatar,image,term,profile,paidUntil,act,items,draft,save,publish,path};
 }
+
+test('file FAQs open on their own media, cap concurrent additions at five and republish only on request',async()=>{
+  const f=await fixture(),[photo,book]=f.items;
+  const faq=(action,scope,fields={},uid=f.owner)=>avatarPreparedContent.run({auth:{uid},data:{action,avatarId:f.avatarId,scope,...fields}});
+  const write=(id,scope,fields={})=>faq('save',scope,{answerId:id,revision:0,question:id,answer:'First',...fields});
+  await write('historic-profile',null);
+  await write('first',photo,{fileVersion:photo.version});
+  assert.deepEqual((await faq('list',book)).items,[]);
+  await f.save(); await f.publish(1);
+  assert.deepEqual((await f.act('landing',null)).items.map(item=>item.questions.map(q=>q.id)),[['first'],[]]);
+  await write('first',photo,{answer:'Revised',revision:1});
+  assert.equal((await f.act('creatorDraft')).fileFaqChanged,true);
+  assert.deepEqual((await f.act('landing',null)).items[0].questions,[]);
+  assert.equal((await f.save({revision:1})).revision,2);
+  await f.publish(2);
+  assert.equal((await f.act('landing',null)).items[0].questions[0].answer,'Revised');
+  assert.equal((await f.act('creatorDraft')).fileFaqChanged,false);
+  for(const id of ['two','three','four'])await write(id,photo);
+  const race=await Promise.allSettled(['five-a','five-b'].map(id=>write(id,photo)));
+  assert.equal(race.filter(r=>r.status==='fulfilled').length,1);
+  assert.match(race.find(r=>r.status==='rejected').reason.message,/FILE_FAQ_FULL/);
+  const saved=await faq('list',photo);
+  assert.equal(saved.items.length,5);
+  await assert.rejects(write('first',book,{revision:2}),{code:'permission-denied'});
+  await assert.rejects(faq('delete',photo,{answerId:'first',revision:1}),{code:'aborted'});
+  await assert.rejects(faq('delete',photo,{answerId:'first',revision:2},'other-user'));
+  await faq('delete',photo,{answerId:'first',revision:2});
+  await write('replacement',photo);
+  await write('independent',book);
+  assert.equal((await faq('list',book)).items.length,1);
+  await assert.rejects(write('late',photo,{expectedSourceVersion:'old-file'}),{code:'aborted'});
+  assert.equal((await faq('list',photo)).items.length,5);
+});
 
 test('owner-only media, draft, revision conflicts and safe reopening of removed files',async()=>{
   const f=await fixture(),outsider=randomUUID();

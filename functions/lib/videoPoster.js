@@ -47,6 +47,7 @@ const node_fs_1 = require("node:fs");
 const node_os_1 = require("node:os");
 const node_path_1 = require("node:path");
 const node_util_1 = require("node:util");
+const mediaDeletion_1 = require("./mediaDeletion");
 const run = (0, node_util_1.promisify)(node_child_process_1.execFile);
 const allowCors = (0, cors_1.default)({ origin: true });
 class PosterError extends Error {
@@ -77,7 +78,7 @@ function videoPath(raw, bucket, avatarId, uid) {
     }
     return object;
 }
-async function currentVideo(tx, avatarId, mediaId, uid) {
+async function currentVideo(tx, avatarId, mediaId, uid, fromGallery) {
     const db = admin.firestore();
     const avatar = db.collection('avatars').doc(avatarId);
     const owner = await tx.get(avatar);
@@ -89,6 +90,16 @@ async function currentVideo(tx, avatarId, mediaId, uid) {
     const video = await tx.get(avatar.collection('videos').doc(mediaId));
     if (!video.exists)
         throw new PosterError(404, 'Video nicht gefunden.');
+    if (fromGallery) {
+        const source = video.get('url');
+        const bucket = admin.storage().bucket().name;
+        const path = (0, mediaDeletion_1.storageObjectPath)(source, bucket);
+        const videos = binding.get('videoUrls');
+        const urls = [binding.get('training.heroVideoUrl'), ...(Array.isArray(videos) ? videos : [])];
+        if (urls.some(url => typeof url === 'string' && (url === source || (path && (0, mediaDeletion_1.storageObjectPath)(url, bucket) === path)))) {
+            throw new PosterError(409, 'Profilvideo im Profil bearbeiten.');
+        }
+    }
     return video;
 }
 async function extractFrame(input, output, seconds) {
@@ -108,7 +119,7 @@ exports.extractVideoFrameAtPosition = functions
     .region('us-central1')
     .runWith({ timeoutSeconds: 180, memory: '2GB' })
     .https.onRequest((req, res) => allowCors(req, res, async () => {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     let work;
     let step = 'authorize';
     try {
@@ -121,11 +132,12 @@ exports.extractVideoFrameAtPosition = functions
             throw new PosterError(401, 'Anmeldung abgelaufen.');
         });
         const { avatarId, mediaId, videoUrl, timeInSeconds } = (_c = req.body) !== null && _c !== void 0 ? _c : {};
+        const fromGallery = ((_d = req.body) === null || _d === void 0 ? void 0 : _d.fromGallery) === true;
         if (!validId(avatarId) || !validId(mediaId) || !Number.isFinite(timeInSeconds) || timeInSeconds < 0) {
             throw new PosterError(400, 'Ungültige Frame-Auswahl.');
         }
         const db = admin.firestore();
-        const video = await db.runTransaction(tx => currentVideo(tx, avatarId, mediaId, user.uid));
+        const video = await db.runTransaction(tx => currentVideo(tx, avatarId, mediaId, user.uid, fromGallery));
         const source = video.get('url');
         if (typeof source !== 'string' || (videoUrl && videoUrl !== source)) {
             throw new PosterError(409, 'Video wurde inzwischen geändert.');
@@ -158,7 +170,7 @@ exports.extractVideoFrameAtPosition = functions
         const thumbUrl = download.toString();
         step = 'publish-frame';
         await db.runTransaction(async (tx) => {
-            const latest = await currentVideo(tx, avatarId, mediaId, user.uid);
+            const latest = await currentVideo(tx, avatarId, mediaId, user.uid, fromGallery);
             if (latest.get('url') !== source || latest.get('thumbUrl') !== video.get('thumbUrl')) {
                 throw new PosterError(409, 'Video oder Vorschau wurde inzwischen geändert.');
             }
@@ -174,7 +186,7 @@ exports.extractVideoFrameAtPosition = functions
         const status = error instanceof PosterError ? error.status : 500;
         if (status === 500)
             functions.logger.error('Video poster could not be saved', {
-                step, code: (_d = error === null || error === void 0 ? void 0 : error.code) !== null && _d !== void 0 ? _d : 'internal',
+                step, code: (_e = error === null || error === void 0 ? void 0 : error.code) !== null && _e !== void 0 ? _e : 'internal',
             });
         res.status(status).json({ error: error instanceof PosterError ? error.message : 'Vorschaubild konnte nicht gespeichert werden.' });
     }

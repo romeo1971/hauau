@@ -34,17 +34,24 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.discountCents = exports.defaultPrices = void 0;
-exports.audioPrice = audioPrice;
+exports.preparedAudioPrice = preparedAudioPrice;
 exports.validatePrices = validatePrices;
 exports.prices = prices;
 exports.setPrices = setPrices;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
+function preparedAudioPrice(text, answerId) {
+    const rate = 2;
+    if (!answerId)
+        return rate;
+    // Count the Unicode characters in the exact trimmed text sent to speech synthesis.
+    return rate * Math.ceil(Array.from(text.trim()).length / 1000);
+}
 exports.defaultPrices = {
     packages: [100, 250, 500, 1000, 2500].map(credits => ({
         credits, cents: credits + 25, discount: 0,
     })),
-    audioPer100: 2,
+    audioPer100: 2, // Legacy field in saved campaign price revisions.
     ownerBudget: 25000,
     ownerFee: 1900,
     feeDiscount: 0,
@@ -53,11 +60,6 @@ exports.defaultPrices = {
 const priceRef = () => admin.firestore().doc('campaignSettings/prices');
 const discountCents = (cents, percent) => Math.round(cents * (100 - percent) / 100);
 exports.discountCents = discountCents;
-// Both the owner's quote and the generation transaction use the same saved-text tariff.
-function audioPrice(text, tariff) {
-    const characterCount = Array.from(text.trim()).length;
-    return Math.ceil(characterCount / 100) * tariff.audioPer100;
-}
 function integer(value, min, max) {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
         throw new https_1.HttpsError('invalid-argument', 'Invalid price or discount.');

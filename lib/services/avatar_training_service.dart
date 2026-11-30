@@ -4,10 +4,13 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/profile_media.dart';
 
 /// Retain the operation ID across timeouts and process restarts until the
 /// server has committed the result or the corresponding refund.
 class AvatarTrainingService {
+  static const voiceCloneCredits = 10;
+
   static String _requestKey({
     required String uid,
     required String avatarId,
@@ -23,6 +26,11 @@ class AvatarTrainingService {
                     parameters?['answerId'],
                     parameters?['voiceId'],
                     parameters?['text'],
+                    if (parameters?['audition'] == true) 'audition',
+                    if (parameters?['renderKey'] != null)
+                      parameters!['renderKey'],
+                    if (parameters?['replaceVersion'] != null)
+                      parameters!['replaceVersion'],
                   ]),
                 ),
               )
@@ -55,22 +63,28 @@ class AvatarTrainingService {
     required int maxCredits,
     String? sample,
     String? resumeRequestId,
+    String? voiceConsentVersion,
     String? dynamicsId,
     Map<String, dynamic>? parameters,
     Future<void> Function(Map<String, dynamic>)? onReady,
   }) async {
     final db = FirebaseFirestore.instance;
     final prefs = await SharedPreferences.getInstance();
-    final key = _requestKey(
+    final baseKey = _requestKey(
       uid: uid,
       avatarId: avatarId,
       service: service,
       dynamicsId: dynamicsId,
       parameters: parameters,
     );
-    final requestId =
+    final key = service == 'voiceClone' && sample != null
+        ? '$baseKey.${sha256.convert(utf8.encode(ProfileMedia.key(sample)))}'
+        : baseKey;
+    final legacyId = key == baseKey ? null : prefs.getString(baseKey);
+    var requestId =
         resumeRequestId ??
         prefs.getString(key) ??
+        legacyId ??
         db.collection('avatars').doc().id;
     if (resumeRequestId == null && !await prefs.setString(key, requestId)) {
       throw StateError('Generation request could not be saved');
@@ -82,32 +96,51 @@ class AvatarTrainingService {
       'generateAvatarTraining',
       options: HttpsCallableOptions(timeout: const Duration(minutes: 5)),
     );
-    final HttpsCallableResult<dynamic> result;
+    Future<HttpsCallableResult<dynamic>> submit() => call.call({
+      'requestId': requestId,
+      'avatarId': avatarId,
+      'service': service,
+      'maxCredits': maxCredits,
+      'creditUnit': 'cent',
+      'voiceConsentVersion': ?voiceConsentVersion,
+      'sample': ?sample,
+      'dynamicsId': ?dynamicsId,
+      'parameters': ?parameters,
+    });
+    HttpsCallableResult<dynamic> result;
     try {
-      result = await call.call({
-        'requestId': requestId,
-        'avatarId': avatarId,
-        'service': service,
-        'maxCredits': maxCredits,
-        'creditUnit': 'cent',
-        'sample': ?sample,
-        'dynamicsId': ?dynamicsId,
-        'parameters': ?parameters,
-      });
+      result = await submit();
     } on FirebaseFunctionsException catch (e) {
-      if (service == 'voiceClonePreview' &&
-          e.code == 'failed-precondition' &&
-          e.message == 'NOT_ENOUGH_CREDITS' &&
-          prefs.getString(key) == requestId) {
-        await prefs.remove(key);
+      if (e.code == 'already-exists' &&
+          requestId == legacyId &&
+          resumeRequestId == null) {
+        // Older clients kept one ID for all samples. Preserve it for its original sample.
+        requestId = db.collection('avatars').doc().id;
+        if (!await prefs.setString(key, requestId)) {
+          throw StateError('Generation request could not be saved');
+        }
+        if (FirebaseAuth.instance.currentUser?.uid != uid) {
+          throw StateError('Account changed');
+        }
+        result = await submit();
+      } else {
+        if (service == 'voiceClonePreview' &&
+            e.code == 'failed-precondition' &&
+            e.message == 'NOT_ENOUGH_CREDITS' &&
+            prefs.getString(key) == requestId) {
+          await prefs.remove(key);
+        }
+        rethrow;
       }
-      rethrow;
     }
     final data = Map<String, dynamic>.from(result.data as Map);
     if (data['status'] == 'ready' && onReady != null) await onReady(data);
     if ((data['status'] == 'ready' || data['status'] == 'refunded') &&
         prefs.getString(key) == requestId) {
       await prefs.remove(key);
+      if (legacyId == requestId && prefs.getString(baseKey) == requestId) {
+        await prefs.remove(baseKey);
+      }
     }
     return {...data, 'requestId': requestId};
   }

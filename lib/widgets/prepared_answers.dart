@@ -2,7 +2,7 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/media_models.dart';
-import '../services/media_service.dart';
+import '../web/web_helpers.dart' as web;
 import 'media/avatar_setup_preview.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -11,41 +11,64 @@ import '../services/localization_service.dart';
 import '../services/prepared_content.dart';
 import 'custom_text_field.dart';
 import 'prepared_voice_button.dart';
+import 'voice_offer_button.dart';
+
+Future<void> showFileFaqEditor(
+  BuildContext context, {
+  required String avatarId,
+  required Map<String, String> scope,
+  required String fileName,
+  String? fileVersion,
+  ImageProvider? preview,
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  builder: (_) => FractionallySizedBox(
+    heightFactor: 0.85,
+    child: _Editor(
+      avatarId: avatarId,
+      scope: scope,
+      fileName: fileName,
+      fileVersion: fileVersion,
+      preview: preview,
+    ),
+  ),
+);
 
 class PreparedAnswersEditor extends StatelessWidget {
-  final String avatarId;
-  final Map<String, String>? scope;
-  final bool compact;
+  final AvatarMedia media;
+  final ImageProvider? Function()? previewImage;
   const PreparedAnswersEditor({
     super.key,
-    required this.avatarId,
-    this.scope,
-    this.compact = false,
+    required this.media,
+    this.previewImage,
   });
 
   @override
   Widget build(BuildContext context) {
-    final title = context.watch<LocalizationService>().t('qa.title');
-    void open() => showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (_) => FractionallySizedBox(
-        heightFactor: 0.85,
-        child: _Editor(avatarId: avatarId, scope: scope),
+    final loc = context.watch<LocalizationService>();
+    return Tooltip(
+      message: loc.t('qa.editFile'),
+      child: TextButton.icon(
+        style: TextButton.styleFrom(
+          foregroundColor: Colors.white,
+          backgroundColor: Colors.black87,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          minimumSize: const Size(48, 32),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        onPressed: () => showFileFaqEditor(
+          context,
+          avatarId: media.avatarId,
+          scope: preparedMediaScope(media),
+          fileName: media.fileName,
+          preview: previewImage?.call(),
+        ),
+        icon: const Icon(Icons.edit_outlined, size: 14),
+        label: Text(loc.t('qa.fileShort')),
       ),
     );
-    return compact
-        ? IconButton(
-            tooltip: title,
-            onPressed: open,
-            icon: const Icon(Icons.question_answer_outlined),
-          )
-        : TextButton.icon(
-            onPressed: open,
-            icon: const Icon(Icons.question_answer_outlined),
-            label: Text(title),
-          );
   }
 }
 
@@ -121,8 +144,17 @@ class _AnswerAttachmentState extends State<_AnswerAttachment> {
 
 class _Editor extends StatefulWidget {
   final String avatarId;
-  final Map<String, String>? scope;
-  const _Editor({required this.avatarId, this.scope});
+  final Map<String, String> scope;
+  final String fileName;
+  final String? fileVersion;
+  final ImageProvider? preview;
+  const _Editor({
+    required this.avatarId,
+    required this.scope,
+    required this.fileName,
+    this.fileVersion,
+    this.preview,
+  });
   @override
   State<_Editor> createState() => _EditorState();
 }
@@ -134,12 +166,20 @@ class _EditorState extends State<_Editor> {
   late String _id;
   int _revision = 0;
   bool _saving = false, _failed = false;
-  Map<String, String>? _attachment;
-  String? _attachmentName;
+  bool _hasOwnVoice = false;
+  String? _sourceVersion;
+  int _loadGeneration = 0;
+  late final VoidCallback _notifyFileChanged;
   bool get current => mounted && _uid == FirebaseAuth.instance.currentUser?.uid;
   @override
   void initState() {
     super.initState();
+    final avatarId = widget.avatarId, scope = widget.scope;
+    _notifyFileChanged = () {
+      if (_uid != null && FirebaseAuth.instance.currentUser?.uid == _uid) {
+        web.notifyFileFaqChanged(_uid, avatarId, scope);
+      }
+    };
     _select(null);
     unawaited(_load());
   }
@@ -148,78 +188,90 @@ class _EditorState extends State<_Editor> {
     _id =
         row?['id'] ?? FirebaseFirestore.instance.collection('avatars').doc().id;
     _revision = row?['revision'] ?? 0;
-    final linked = row?['attachment'];
-    _attachment = linked == null
-        ? null
-        : Map<String, String>.from(linked['source'] as Map);
-    _attachmentName = linked?['name'];
     _question.text = row?['question'] ?? '';
     _answer.text = row?['answer'] ?? '';
   }
 
   Future<void> _load() async {
+    final request = ++_loadGeneration;
     try {
       final list = await preparedContent(
         widget.avatarId,
         'list',
         scope: widget.scope,
+        fields: {'fileVersion': ?widget.fileVersion},
       );
-      if (current) {
+      if (current && request == _loadGeneration) {
+        if (_sourceVersion != null && list['sourceVersion'] != _sourceVersion) {
+          setState(() => _failed = true);
+          return;
+        }
         setState(() {
+          final firstLoad = _items == null;
           _items = _rows(list);
+          _sourceVersion = list['sourceVersion'];
+          if (firstLoad &&
+              _items!.isNotEmpty &&
+              _question.text.isEmpty &&
+              _answer.text.isEmpty) {
+            _select(_items!.first);
+          }
+          _hasOwnVoice = (list['hasOwnVoice'] ?? list['canRecord']) == true;
           _failed = false;
         });
       }
     } catch (_) {
-      if (current) setState(() => _failed = true);
+      if (current && request == _loadGeneration) setState(() => _failed = true);
     }
   }
 
-  Future<void> _chooseAttachment() async {
+  Future<void> _delete() async {
     if (_saving || !current) return;
     setState(() => _saving = true);
+    final loc = context.read<LocalizationService>();
     try {
-      final gallery = await MediaService().list(widget.avatarId);
-      if (!mounted || !current) return;
-      final files = gallery.where((m) => m.isFreeMedia).toList();
-      final loc = context.read<LocalizationService>();
-      final chosen = await showDialog<AvatarMedia>(
+      final confirmed = await showDialog<bool>(
         context: context,
-        builder: (ctx) => SimpleDialog(
-          title: Text(loc.t('qa.attachment')),
-          children: [
-            if (files.isEmpty)
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Text(loc.t('qa.noFiles')),
-              ),
-            for (final m in files)
-              SimpleDialogOption(
-                onPressed: () => Navigator.pop(ctx, m),
-                child: Text(m.fileName),
-              ),
+        builder: (ctx) => AlertDialog(
+          title: Text(loc.t('qa.remove')),
+          content: Text(_question.text),
+          actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx),
+              onPressed: () => Navigator.pop(ctx, false),
               child: Text(loc.t('buttons.cancel')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(loc.t('qa.remove')),
             ),
           ],
         ),
       );
-      if (current && chosen != null) {
-        setState(() {
-          _attachment = preparedMediaScope(chosen);
-          _attachmentName = chosen.fileName;
-        });
+      if (confirmed != true || !current) return;
+      await preparedContent(
+        widget.avatarId,
+        'delete',
+        scope: widget.scope,
+        answerId: _id,
+        fields: {
+          'revision': _revision,
+          'fileVersion': ?widget.fileVersion,
+          'expectedSourceVersion': ?_sourceVersion,
+        },
+      );
+      _notifyFileChanged();
+      if (!current) return;
+      _select(null);
+      await _load();
+      if (current && _items?.isNotEmpty == true) {
+        setState(() => _select(_items!.first));
       }
     } catch (_) {
-      if (mounted) {
+      if (mounted && current) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              context.read<LocalizationService>().t('training.failed'),
-            ),
-          ),
+          SnackBar(content: Text(loc.t('avatars.details.saveFailed'))),
         );
+        await _load();
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -230,7 +282,7 @@ class _EditorState extends State<_Editor> {
     if (_saving ||
         !current ||
         _question.text.trim().isEmpty ||
-        (_answer.text.trim().isEmpty && _attachment == null)) {
+        _answer.text.trim().isEmpty) {
       return;
     }
     setState(() => _saving = true);
@@ -244,9 +296,11 @@ class _EditorState extends State<_Editor> {
           'question': _question.text.trim(),
           'answer': _answer.text.trim(),
           'revision': _revision,
-          'attachment': _attachment,
+          'fileVersion': ?widget.fileVersion,
+          'expectedSourceVersion': ?_sourceVersion,
         },
       );
+      _notifyFileChanged();
       if (!current) return;
       _revision = result['revision'];
       await _load();
@@ -282,105 +336,200 @@ class _EditorState extends State<_Editor> {
     final saved =
         selected != null &&
         selected['question'] == _question.text.trim() &&
-        selected['answer'] == _answer.text.trim() &&
-        selected['attachment']?['source']?['documentId'] ==
-            _attachment?['documentId'] &&
-        selected['attachment']?['source']?['mediaType'] ==
-            _attachment?['mediaType'];
-    return ListView(
-      padding: EdgeInsets.fromLTRB(
-        16,
-        12,
-        16,
-        MediaQuery.viewInsetsOf(context).bottom + 16,
+        selected['answer'] == _answer.text.trim();
+    final canAdd = _items != null && _items!.length < 5;
+    final kind = AvatarMediaType.values.byName(widget.scope['mediaType']!);
+    final typeLabel = loc.t('campaignShop.${kind.name}');
+    final (icon, tint) = switch (kind) {
+      AvatarMediaType.image => (Icons.image_outlined, const Color(0xff83c9e1)),
+      AvatarMediaType.video => (
+        Icons.play_circle_outline,
+        const Color(0xff8fbaff),
       ),
+      AvatarMediaType.audio => (Icons.graphic_eq, const Color(0xfff0a2df)),
+      AvatarMediaType.document => (
+        Icons.description_outlined,
+        const Color(0xffe4c58c),
+      ),
+    };
+    return Column(
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                loc.t('qa.title'),
-                style: Theme.of(context).textTheme.titleLarge,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 12, 0),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  loc.t('qa.editFile'),
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
               ),
-            ),
-            IconButton(
-              tooltip: loc.t('playlists.create'),
-              onPressed: _saving ? null : () => setState(() => _select(null)),
-              icon: const Icon(Icons.add),
-            ),
-          ],
-        ),
-        if (_failed)
-          IconButton(onPressed: _load, icon: const Icon(Icons.refresh))
-        else if (_items == null)
-          const LinearProgressIndicator(),
-        for (final row in _items ?? <Map<String, dynamic>>[])
-          ListTile(
-            selected: row['id'] == _id,
-            title: Text(row['question']),
-            onTap: _saving ? null : () => setState(() => _select(row)),
-            trailing: const Icon(Icons.edit_outlined, size: 18),
-          ),
-        const SizedBox(height: 12),
-        CustomTextArea(
-          label: loc.t('qa.question'),
-          controller: _question,
-          enabled: !_saving,
-          minLines: 1,
-          maxLines: 3,
-          onChanged: (_) => setState(() {}),
-        ),
-        const SizedBox(height: 12),
-        CustomTextArea(
-          label: loc.t('qa.answer'),
-          controller: _answer,
-          enabled: !_saving,
-          onChanged: (_) => setState(() {}),
-        ),
-        Row(
-          children: [
-            Expanded(
-              child: TextButton.icon(
-                onPressed: _saving ? null : _chooseAttachment,
-                icon: const Icon(Icons.attach_file),
-                label: Text(_attachmentName ?? loc.t('qa.attachment')),
-              ),
-            ),
-            if (_attachment != null)
               IconButton(
-                icon: const Icon(Icons.link_off),
-                onPressed: _saving
+                tooltip: loc.t('playlists.create'),
+                onPressed: _saving || !canAdd
                     ? null
-                    : () => setState(() {
-                        _attachment = null;
-                        _attachmentName = null;
-                      }),
+                    : () => setState(() => _select(null)),
+                icon: const Icon(Icons.add),
               ),
-          ],
+              const CloseButton(),
+            ],
+          ),
         ),
-        Row(
-          children: [
-            TextButton.icon(
-              onPressed:
-                  _saving ||
-                      saved ||
-                      _question.text.trim().isEmpty ||
-                      (_answer.text.trim().isEmpty && _attachment == null)
-                  ? null
-                  : _save,
-              icon: const Icon(Icons.save_outlined),
-              label: Text(loc.t('avatars.details.saveTooltip')),
-            ),
-            if (saved && _answer.text.trim().isNotEmpty)
-              PreparedVoiceButton(
-                key: ValueKey((_id, _revision)),
-                avatarId: widget.avatarId,
-                answerId: _id,
-                text: _answer.text.trim(),
-                scope: widget.scope,
-                owner: true,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          child: Row(
+            children: [
+              Semantics(
+                image: true,
+                label: '$typeLabel · ${widget.fileName}',
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: SizedBox(
+                    width: 104,
+                    height: 78,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [
+                                Color.alphaBlend(
+                                  tint.withValues(alpha: .28),
+                                  const Color(0xff181820),
+                                ),
+                                const Color(0xff17171c),
+                              ],
+                            ),
+                          ),
+                          child: Icon(icon, size: 38, color: tint),
+                        ),
+                        if (widget.preview case final image?)
+                          Image(
+                            image: image,
+                            fit: BoxFit.contain,
+                            excludeFromSemantics: true,
+                            frameBuilder: (_, child, frame, _) => frame == null
+                                ? const SizedBox.shrink()
+                                : ColoredBox(
+                                    color: const Color(0xff17171c),
+                                    child: child,
+                                  ),
+                            errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-          ],
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.fileName,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      [
+                        typeLabel,
+                        if (_items != null) '${_items!.length} / 5',
+                      ].join(' · '),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: ListView(
+            padding: EdgeInsets.fromLTRB(
+              16,
+              0,
+              16,
+              MediaQuery.viewInsetsOf(context).bottom + 16,
+            ),
+            children: [
+              if (_failed)
+                IconButton(onPressed: _load, icon: const Icon(Icons.refresh))
+              else if (_items == null)
+                const LinearProgressIndicator(),
+              for (final row in _items ?? <Map<String, dynamic>>[])
+                ListTile(
+                  selected: row['id'] == _id,
+                  title: Text(row['question']),
+                  onTap: _saving ? null : () => setState(() => _select(row)),
+                  trailing: const Icon(Icons.edit_outlined, size: 18),
+                ),
+              const SizedBox(height: 12),
+              CustomTextArea(
+                label: loc.t('qa.question'),
+                controller: _question,
+                enabled: !_saving,
+                minLines: 1,
+                maxLines: 3,
+                onChanged: (_) => setState(() {}),
+              ),
+              const SizedBox(height: 12),
+              CustomTextArea(
+                label: loc.t('qa.answer'),
+                controller: _answer,
+                enabled: !_saving,
+                onChanged: (_) => setState(() {}),
+              ),
+              if (_items != null && !_hasOwnVoice)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: VoiceOfferButton(
+                    avatarId: widget.avatarId,
+                    forAnswer: true,
+                    onReturn: _load,
+                  ),
+                ),
+              Row(
+                children: [
+                  TextButton.icon(
+                    onPressed:
+                        _saving ||
+                            _failed ||
+                            _items == null ||
+                            (!canAdd && selected == null) ||
+                            saved ||
+                            _question.text.trim().isEmpty ||
+                            _answer.text.trim().isEmpty
+                        ? null
+                        : _save,
+                    icon: const Icon(Icons.save_outlined),
+                    label: Text(loc.t('avatars.details.saveTooltip')),
+                  ),
+                  if (selected != null)
+                    IconButton(
+                      tooltip: loc.t('qa.remove'),
+                      onPressed: _saving || _failed ? null : _delete,
+                      icon: const Icon(Icons.delete_outline),
+                    ),
+                  if (saved && _answer.text.trim().isNotEmpty)
+                    PreparedVoiceButton(
+                      key: ValueKey((_id, _revision)),
+                      avatarId: widget.avatarId,
+                      answerId: _id,
+                      text: _answer.text.trim(),
+                      scope: widget.scope,
+                      owner: true,
+                      onRecorded: _notifyFileChanged,
+                    ),
+                ],
+              ),
+            ],
+          ),
         ),
       ],
     );

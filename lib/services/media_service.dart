@@ -1,6 +1,7 @@
 import 'media_revision.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/media_models.dart';
+import '../models/profile_media.dart';
 import 'avatar_section_session.dart';
 import 'firebase_storage_service.dart';
 
@@ -182,7 +183,10 @@ class MediaService {
       expected.type,
     ).doc(expected.documentId);
     final stamp = expected.mediaCreatedAt;
-    if (stamp != null) {
+    final visual =
+        expected.type == AvatarMediaType.image ||
+        expected.type == AvatarMediaType.video;
+    if (stamp != null && !visual) {
       // The rules reject changing this timestamp, even after a delete/recreate.
       await ref.update({
         ...changes,
@@ -194,13 +198,23 @@ class MediaService {
     await _fs.runTransaction((tx) async {
       final row = (await tx.get(ref)).data();
       if (row == null ||
-          row['mediaCreatedAt'] != null ||
-          row['url'] != expected.url ||
-          (row['id'] ?? ref.id) != expected.id ||
-          AvatarMedia.fromMap(row).createdAt != expected.createdAt) {
+          row['mediaCreatedAt'] != stamp ||
+          (stamp == null &&
+              (row['url'] != expected.url ||
+                  (row['id'] ?? ref.id) != expected.id ||
+                  AvatarMedia.fromMap(row).createdAt != expected.createdAt))) {
         throw StateError('Media changed before price update');
       }
-      tx.update(ref, changes);
+      await requireGalleryEditable(
+        tx,
+        ref.parent.parent!,
+        expected,
+        currentUrl: row['url'] as String?,
+      );
+      tx.update(ref, {
+        ...changes,
+        if (stamp != null) 'priceEditedAt': FieldValue.serverTimestamp(),
+      });
     });
   }
 
@@ -262,6 +276,27 @@ class MediaService {
         row['trimOriginalUrl'] ?? row['trimSourceUrl'] ?? sourceUrl,
   };
 
+  /// Re-read profile membership in the same transaction as a gallery write.
+  /// A profile edit in another tab makes Firestore retry against the new state.
+  static Future<void> requireGalleryEditable(
+    Transaction tx,
+    DocumentReference<Map<String, dynamic>> avatar,
+    AvatarMedia media, {
+    String? currentUrl,
+  }) async {
+    if (media.type != AvatarMediaType.image &&
+        media.type != AvatarMediaType.video) {
+      return;
+    }
+    final fields = (await tx.get(avatar)).data();
+    if (fields == null ||
+        ProfileMedia.galleryExclusions(
+          fields,
+        ).contains(ProfileMedia.galleryKey(currentUrl ?? media.url))) {
+      throw StateError('Profilfoto oder Profilvideo im Profil bearbeiten.');
+    }
+  }
+
   Future<void> replaceTrimmedVideo(
     AvatarMedia media,
     String replacement, {
@@ -289,6 +324,7 @@ class MediaService {
         return true;
       }
       if (row['url'] != media.url) return false;
+      await requireGalleryEditable(tx, ref.parent.parent!, media);
       revision?.publish(tx);
       tx.update(
         ref,
@@ -317,26 +353,38 @@ class MediaService {
           AvatarMedia.fromMap(data).createdAt != media.createdAt) {
         return false;
       }
+      await requireGalleryEditable(tx, ref.parent.parent!, media);
       tx.delete(ref);
       return true;
     });
     if (!matched) throw StateError('Media changed before deletion');
   }
 
-  Future<void> update(
-    String avatarId,
-    String id,
-    AvatarMediaType type, {
-    String? url,
+  Future<void> updateGalleryMetadata(
+    AvatarMedia media, {
     double? aspectRatio,
     List<String>? tags,
   }) async {
     final Map<String, dynamic> updates = {};
-    if (url != null) updates['url'] = url;
     if (aspectRatio != null) updates['aspectRatio'] = aspectRatio;
     if (tags != null) updates['tags'] = tags;
-    if (updates.isNotEmpty) {
-      await collection(avatarId, type).doc(id).update(updates);
+    if (updates.isEmpty) return;
+    final ref = collection(media.avatarId, media.type).doc(media.documentId);
+    if (media.type != AvatarMediaType.image &&
+        media.type != AvatarMediaType.video) {
+      await ref.update(updates);
+      return;
     }
+    await _fs.runTransaction((tx) async {
+      final row = (await tx.get(ref)).data();
+      if (row == null ||
+          row['url'] != media.url ||
+          (row['id'] ?? ref.id) != media.id ||
+          AvatarMedia.fromMap(row).createdAt != media.createdAt) {
+        throw StateError('Media changed before metadata update');
+      }
+      await requireGalleryEditable(tx, ref.parent.parent!, media);
+      tx.update(ref, updates);
+    });
   }
 }

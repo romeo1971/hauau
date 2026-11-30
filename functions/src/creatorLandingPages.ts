@@ -46,9 +46,15 @@ function ownRows(uid:string,avatarId:string,rows:unknown){
 function refFields(o:MediaOffer){
   return {avatarId:o.avatarId,mediaId:o.mediaId,documentId:o.documentId,mediaType:o.mediaType,name:o.mediaName,version:sourceVersion(o)};
 }
+type FileQuestions=Awaited<ReturnType<typeof productQuestions>>;
+function faqSignature(sets:(FileQuestions|null)[]){
+  return mediaKey([JSON.stringify(sets.map(rows=>rows?.map(q=>[q.id,q.revision,q.audioVersion??null])??null))]);
+}
 async function ownerMediaRow(tx:Tx,offer:MediaOffer,withQuestions=true){
   const avatar=offer.avatar,o=campaignPrice(offer);
-  const thumbnail=separatePreviewUrl(o.thumbUrl,o.mediaUrl);
+  const covers=o.mediaType==='audio'?(await tx.get(avatar.ref.collection(mediaFolders.audio).doc(o.documentId))).get('coverImages'):null;
+  const firstCover=Array.isArray(covers)?[...covers].filter(c=>c?.thumbUrl||c?.url).sort((a,b)=>(a.index??0)-(b.index??0))[0]:null;
+  const thumbnail=separatePreviewUrl(firstCover?.thumbUrl||firstCover?.url,o.mediaUrl)||separatePreviewUrl(o.thumbUrl,o.mediaUrl);
   return {...refFields(o),ownerId:o.sellerId,publicName:releasedAvatarName(projectPublicAvatar(avatar.id,avatar.data())),
     ...(thumbnail?.startsWith('https://')&&{thumbnail}),cents:o.cents,currency:o.currency,creditPriceEurCents:o.credits,
     questions:withQuestions?await productQuestions(tx,o):[]};
@@ -108,7 +114,8 @@ export async function creatorDraft(uid:string,id:unknown){
       }
       return {...r,unavailable:true};
     }));
-    return {id:doc.id,revision:doc.get('revision'),publishedRevision:doc.get('publishedRevision'),avatarId:doc.get('avatarId'),
+    const fileFaqChanged=doc.get('includeQuestions')===true&&faqSignature(items.map(i=>i&&'questions' in i?i.questions:null))!==doc.get('faqSignature');
+    return {id:doc.id,revision:doc.get('revision'),publishedRevision:doc.get('publishedRevision'),avatarId:doc.get('avatarId'),fileFaqChanged,
       items,design:doc.get('design'),includeQuestions:doc.get('includeQuestions')};
   },{readOnly:true});
 }
@@ -126,15 +133,17 @@ export async function saveCreatorDraft(uid:string,data:any){
     await ownAvatar(tx,uid,data.avatarId);
     if(doc.exists&&doc.get('avatarId')!==data.avatarId)throw problem('Der Avatar eines gespeicherten Entwurfs kann nicht gewechselt werden.');
     const revision=doc.get('revision')||0,publishedRevision=doc.get('publishedRevision')||0;
-    const items=await Promise.all(rows.map(async row=>{
+    const selected=await Promise.all(rows.map(async row=>{
       if(!row)return null;
       const o=await readMediaOffer(tx,row);
       if(o.sellerId!==uid||sourceVersion(o)!==row.version||!sourcePath(o,o.mediaUrl))throw problem('Medium geändert. Bitte erneut auswählen.');
-      return refFields(o);
+      return {item:refFields(o),questions:data.includeQuestions?await productQuestions(tx,o):null};
     }));
-    if(doc.get('signature')===signature&&(revision===expected||revision===expected+1))return {id,revision,publishedRevision};
+    const faq=data.includeQuestions?faqSignature(selected.map(row=>row?.questions??null)):null;
+    const items=selected.map(row=>row?.item??null);
+    if(doc.get('signature')===signature&&(doc.get('faqSignature')??null)===faq&&(revision===expected||revision===expected+1))return {id,revision,publishedRevision};
     if(revision!==expected)throw revisionConflict();
-    tx.set(ref,{avatarId:data.avatarId,items,signature,design:page,includeQuestions:data.includeQuestions,
+    tx.set(ref,{avatarId:data.avatarId,items,signature,faqSignature:faq,design:page,includeQuestions:data.includeQuestions,
       revision:revision+1,publishedRevision,updatedAt:stamp()});
     return {id,revision:revision+1,publishedRevision};
   });
@@ -154,6 +163,8 @@ export async function publishCreator(uid:string,data:any){
     const offers=await currentItems(tx,live,true,rows,true);
     if(offers.some(o=>o.sellerId!==uid||o.avatarId!==doc.get('avatarId')||!sourcePath(o,o.mediaUrl)))throw denied();
     if(same)return {id:ref.id,revision,publishedRevision:revision,url};
+    if(doc.get('includeQuestions')&&doc.get('faqSignature')&&
+        faqSignature(await Promise.all(offers.map(o=>productQuestions(tx,o))))!==doc.get('faqSignature'))throw revisionConflict();
     const items=offers.map(o=>({...refFields(o),ownerId:uid,owner:releasedAvatarName(projectPublicAvatar(o.avatarId,o.avatar.data()))}));
     const page=publishedDesign(rawPage,masterCopy(defaults)),signature=mediaKey([uid,doc.get('signature'),JSON.stringify(page),String(revision)]);
     // Self-published pages have no recruiting seats or expiry. Premium and seller

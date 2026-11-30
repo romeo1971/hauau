@@ -689,7 +689,6 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             'avatars.setup.intro',
             'avatars.setup.photoHint',
             'avatars.setup.videoHint',
-            'avatars.setup.voiceHint',
             'avatars.emptyTitle',
             'avatars.emptySubtitle',
             'navigation.home',
@@ -1104,7 +1103,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
               loc.t('avatars.setup.intro'),
               style: Theme.of(context).textTheme.titleMedium,
             ),
-            for (final (index, kind) in ['photo', 'video', 'voice'].indexed)
+            for (final (index, kind) in ['photo', 'video'].indexed)
               Padding(
                 padding: const EdgeInsets.only(top: 16),
                 child: Row(
@@ -1113,7 +1112,6 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                       const [
                         Icons.portrait_outlined,
                         Icons.videocam_outlined,
-                        Icons.mic_none_rounded,
                       ][index],
                       size: 48,
                       color: AppColors.lightBlue,

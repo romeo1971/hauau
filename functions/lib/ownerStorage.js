@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.reserveOwnerStorage = exports.ownerObjectDeleted = exports.ownerObjectFinalized = void 0;
 exports.activeStorageSubscription = activeStorageSubscription;
+exports.ownerHasPremium = ownerHasPremium;
 exports.galleryCapacity = galleryCapacity;
 exports.storageUsage = storageUsage;
 const admin = __importStar(require("firebase-admin"));
@@ -44,6 +45,9 @@ const node_crypto_1 = require("node:crypto");
 const freeBytes = 250000000;
 function activeStorageSubscription(data, now = Date.now()) {
     return ((data === null || data === void 0 ? void 0 : data.plan) === 'month' || (data === null || data === void 0 ? void 0 : data.plan) === 'year') && Number.isSafeInteger(data === null || data === void 0 ? void 0 : data.paidUntil) && data.paidUntil > now;
+}
+async function ownerHasPremium(tx, uid) {
+    return activeStorageSubscription((await tx.get(store(uid))).data());
 }
 function galleryCapacity(data, now = Date.now()) {
     if (!activeStorageSubscription(data, now))

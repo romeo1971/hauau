@@ -47,11 +47,13 @@ class OwnerToolFrame extends StatefulWidget {
     required this.onMenu,
     required this.onOpen,
     required this.onLocation,
+    required this.onFileFaq,
   });
   final Uri page;
   final bool active, interactive;
   final VoidCallback onMenu, onHeaderReady;
   final ValueChanged<Uri> onOpen, onLocation;
+  final Future<void> Function(Map<String, String>) onFileFaq;
   @override
   State<OwnerToolFrame> createState() => _OwnerToolFrameState();
 }
@@ -64,7 +66,52 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
     'hauau-owner-menu',
     'hauau-owner-open',
     'hauau-owner-location',
+    'hauau-owner-file-faq',
   ];
+
+  bool _editingFaq = false;
+
+  Future<void> _openFileFaq(String payload) async {
+    if (_editingFaq ||
+        !widget.active ||
+        !widget.interactive ||
+        widget.page.path != '/creator-landing.html') {
+      return;
+    }
+    final dynamic input;
+    try {
+      input = jsonDecode(payload);
+    } on FormatException {
+      return;
+    }
+    if (input is! Map ||
+        !input.values.every((value) => value is String) ||
+        ![
+          'uid',
+          'avatarId',
+          'mediaId',
+          'documentId',
+          'mediaType',
+          'name',
+          'version',
+        ].every((key) => input[key] is String) ||
+        !const {
+          'image',
+          'video',
+          'audio',
+          'document',
+        }.contains(input['mediaType'])) {
+      return;
+    }
+    _editingFaq = true;
+    _sync();
+    try {
+      await widget.onFileFaq(Map<String, String>.from(input));
+    } finally {
+      _editingFaq = false;
+      if (mounted) _sync();
+    }
+  }
 
   void _onOwnerAction(html.Event event) {
     if (!mounted || event.currentTarget != _frame) return;
@@ -77,6 +124,10 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
       return;
     }
     if (event is! html.CustomEvent || event.detail is! String) return;
+    if (event.type == 'hauau-owner-file-faq') {
+      unawaited(_openFileFaq(event.detail as String));
+      return;
+    }
     final url = Uri.tryParse(event.detail as String);
     if (url == null ||
         url.scheme != Uri.base.scheme ||
@@ -107,7 +158,7 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
   void _sync() {
     final frame = _frame;
     if (frame == null) return;
-    final enabled = widget.active && widget.interactive;
+    final enabled = widget.active && widget.interactive && !_editingFaq;
     frame.style.pointerEvents = enabled ? 'auto' : 'none';
     frame.style.visibility = widget.active ? 'visible' : 'hidden';
     if (enabled) {
@@ -180,6 +231,23 @@ class _OwnerToolFrameState extends State<OwnerToolFrame> {
       _sync();
     },
   );
+}
+
+void notifyFileFaqChanged(
+  String uid,
+  String avatarId,
+  Map<String, String> scope,
+) {
+  try {
+    html.window.localStorage['hauau.fileFaq.changed'] = jsonEncode({
+      'uid': uid,
+      'avatarId': avatarId,
+      ...scope,
+      'time': DateTime.now().microsecondsSinceEpoch,
+    });
+  } catch (_) {
+    // Storage is optional. A newly opened landing editor reads the file again.
+  }
 }
 
 void releaseVideoBlob(String url) => web.URL.revokeObjectURL(url);

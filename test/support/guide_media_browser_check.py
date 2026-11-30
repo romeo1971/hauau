@@ -2,9 +2,7 @@
 
 import argparse
 import base64
-import io
 import re
-import wave
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,11 +12,6 @@ from playwright.sync_api import sync_playwright
 def check_guide(url, sdk_dir, video_sources=None):
     if urlsplit(url).hostname not in {"localhost", "127.0.0.1"}:
         raise ValueError("Loopback fixture URL required")
-    output = io.BytesIO()
-    with wave.open(output, "wb") as sound:
-        sound.setparams((1, 1, 8000, 0, "NONE", ""))
-        sound.writeframes(bytes([128]) * 8000 * 12)
-    wav = output.getvalue()
     sample_requests = []
 
     def local_only(route):
@@ -29,55 +22,25 @@ def check_guide(url, sdk_dir, video_sources=None):
                 return route.fulfill(path=sdk, content_type="application/javascript", headers={"Access-Control-Allow-Origin": "*"})
         if source.hostname not in {"localhost", "127.0.0.1"}:
             return route.abort()
-        if source.path != "/guide-audio.wav":
-            return route.continue_()
-        sample_requests.append(route.request.method)
-        headers = {"Accept-Ranges": "bytes"}
-        span = route.request.headers.get("range")
-        if span:
-            start, stop = span.removeprefix("bytes=").split("-")
-            first, last = int(start), int(stop) if stop else len(wav) - 1
-            headers["Content-Range"] = f"bytes {first}-{last}/{len(wav)}"
-            return route.fulfill(status=206, content_type="audio/wav", headers=headers, body=wav[first:last + 1])
-        return route.fulfill(content_type="audio/wav", headers=headers, body=wav)
+        if source.path == "/guide-audio.wav":
+            sample_requests.append(source.path)
+            return route.abort()
+        return route.continue_()
 
     with sync_playwright() as driver:
         with driver.chromium.launch(channel="chrome", args=["--disable-background-networking"]) as browser:
             context = browser.new_context(service_workers="block")
             context.route("**/*", local_only)
             page = context.new_page()
-            # just_audio does not attach its media element to the visible DOM.
-            page.add_init_script("""const play = HTMLMediaElement.prototype.play;
-                HTMLMediaElement.prototype.play = function() {
-                    if (this instanceof HTMLAudioElement) window.guidePlayer = this;
-                    return play.apply(this, arguments);
-                };""")
             page.goto(url)
             page.locator("flt-semantics-placeholder").evaluate("e => e.click()")
             if video_sources:
                 check_video_cache(page, context, video_sources)
                 return
-            advance = page.get_by_role("button", name="Überspringen")
-            play = page.get_by_role("button", name="Abspielen oder pausieren")
-            advance.click()
-            play.click()
-            page.wait_for_function("window.guidePlayer?.currentTime >= 1.25")
-            page.evaluate("window.firstGuidePlayer = window.guidePlayer")
-            page.get_by_role("button", name="Zurück").click()
-            page.wait_for_function("window.firstGuidePlayer.paused")
-            paused = page.evaluate("window.firstGuidePlayer.currentTime")
-            downloads = len(sample_requests)
-            assert downloads > 0 and paused > 0
-            advance.click()
-            play.wait_for()
-            assert page.evaluate("window.firstGuidePlayer.paused")
-            assert abs(paused - page.evaluate("window.firstGuidePlayer.currentTime")) < 0.1
-            page.get_by_text(f"00:{int(paused):02d} / 00:12", exact=True).wait_for()
-            play.click()
-            page.wait_for_function("t => window.guidePlayer.currentTime > t + 0.3", arg=paused)
-            assert page.evaluate("window.firstGuidePlayer === window.guidePlayer")
-            assert len(sample_requests) == downloads
-            print(f"PASS voice sample paused at {paused:.2f} s, resumed on the same player, {downloads} media request(s) in total")
+            page.get_by_role("heading", name=re.compile(r"^2/2")).wait_for()
+            assert not page.get_by_role("button", name=re.compile("Stimm|Klon|Premium", re.I)).count()
+            assert not sample_requests
+            print("PASS returning owner opens the optional video step without voice controls or a sample download")
             check_close_during_upload(page, context)
 
 
@@ -103,9 +66,7 @@ def check_video_cache(page, context, sources):
         return route.fulfill(headers=headers, content_type='video/mp4', body=data)
 
     context.route('**/guide-cache-*.mp4', video)
-    page.get_by_role('heading', name=re.compile(r'^[123]\/3')).wait_for()
-    if page.get_by_role('heading', name=re.compile(r'^3\/3')).count():
-        page.get_by_role('button', name='Zurück').click()
+    page.get_by_role('heading', name=re.compile(r'^2/2')).wait_for()
     page.evaluate("""async () => {
         const appUrl = performance.getEntriesByType('resource').find(e => e.name.endsWith('/firebase-app.js')).name;
         const module = name => import(new URL(name, appUrl).href);
@@ -178,7 +139,6 @@ def check_video_cache(page, context, sources):
 def check_close_during_upload(page, context):
     back = page.get_by_role("button", name="Zurück")
     back.click()
-    back.click()
     page.evaluate("""async () => {
         const appUrl = performance.getEntriesByType('resource').find(e => e.name.endsWith('/firebase-app.js')).name;
         const module = name => import(new URL(name, appUrl).href);
@@ -212,7 +172,7 @@ def check_close_during_upload(page, context):
     with page.expect_request(lambda req: urlsplit(req.url).port == 19192 and req.method == 'POST'):
         page.get_by_role("button", name="Zuschneiden").last.click()
     page.get_by_role("button", name=re.compile("Close|Schließen")).click()
-    page.get_by_role("heading", name="1/3 · Profilfoto").wait_for(state="detached")
+    page.get_by_role("heading", name="1/2 · Profilfoto").wait_for(state="detached")
     assert len(pending) == 1 and page.evaluate("window.guidePhotoState()")["pending"]
     pending[0].continue_()
     page.wait_for_function("""async previous => {

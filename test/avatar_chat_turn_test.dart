@@ -58,6 +58,7 @@ void main() {
         http.Response('{"answer":"ok"}', 200),
       ];
       final result = await submitAvatarChatTurn(
+        hasPythonBackend: true,
         post: (python) async {
           calls.add(python);
           return responses.removeAt(0);
@@ -74,6 +75,7 @@ void main() {
     final calls = <bool>[];
     final pending = Completer<http.Response>();
     final result = await submitAvatarChatTurn(
+      hasPythonBackend: true,
       post: (python) {
         calls.add(python);
         return python
@@ -92,6 +94,7 @@ void main() {
     final calls = <bool>[];
     await expectLater(
       submitAvatarChatTurn(
+        hasPythonBackend: true,
         post: (python) async {
           calls.add(python);
           return http.Response('', 403);
@@ -107,6 +110,7 @@ void main() {
     var current = true;
     await expectLater(
       submitAvatarChatTurn(
+        hasPythonBackend: true,
         post: (_) async {
           current = false;
           return http.Response('{"answer":"private"}', 200);
@@ -116,4 +120,26 @@ void main() {
       throwsStateError,
     );
   });
+
+  test(
+    'A Functions-only deployment keeps the original server or network error',
+    () async {
+      for (final offline in [false, true]) {
+        final calls = <bool>[];
+        await expectLater(
+          submitAvatarChatTurn(
+            hasPythonBackend: false,
+            stillAuthorized: () => true,
+            post: (python) async {
+              calls.add(python);
+              if (offline) throw http.ClientException('offline');
+              return http.Response('', 500);
+            },
+          ),
+          throwsA(offline ? isA<http.ClientException>() : isA<StateError>()),
+        );
+        expect(calls, [false]);
+      }
+    },
+  );
 }

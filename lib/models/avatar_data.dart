@@ -291,33 +291,16 @@ class AvatarData {
   }
 
   List<String?> get setupMediaUrls {
-    final voice = training?['voice']?['activeUrl'] as String?;
     return [
       setupPhotoUrl,
       videoUrls.isEmpty ? null : training?['heroVideoUrl'] as String?,
-      voice ?? audioUrls.firstOrNull,
     ].map((url) => url == null || url.isEmpty ? null : url).toList();
   }
 
   bool get needsMediaSetup => setupPhotoUrl == null;
 
-  bool get hasSetupVoice {
-    final voice = training?['voice'];
-    if (voice is! Map) return false;
-    final clone = (voice['cloneVoiceId'] as String?)?.trim() ?? '';
-    final selected = (voice['elevenVoiceId'] as String?)?.trim() ?? '';
-    return switch (voice['useOwnVoice']) {
-      true => clone.isNotEmpty,
-      false => selected.isNotEmpty && selected != clone,
-      _ => selected.isNotEmpty || clone.isNotEmpty,
-    };
-  }
-
-  // A saved sample is the input to cloning. Owners can resume here even
-  // after an older guide already released the required onboarding slot.
   int? get openOptionalGuideStep {
     if (needsMediaSetup) return null;
-    if (!hasSetupVoice) return 2;
     return setupMediaUrls[1] == null ? 1 : null;
   }
 

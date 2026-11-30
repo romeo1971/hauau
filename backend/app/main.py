@@ -1710,8 +1710,6 @@ def memory_query(payload: QueryRequest) -> QueryResponse:
         return QueryResponse(namespace=namespace, results=[])
 
 class ChatRequest(BaseModel):
-    media_scope: dict | None = None
-    utc_offset_minutes: int = 0
     turn_id: str | None = None
     user_id: str
     avatar_id: str
@@ -2186,18 +2184,6 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
         cls_result = lang_future.result()
     context_items = qres.results
     context_texts = []
-    try:
-        project = firebase_admin.get_app().project_id
-        extra = requests.post(f"https://us-central1-{project}.cloudfunctions.net/preparedChatContext",
-                              headers={"Authorization": request.headers["Authorization"]},
-                              json={"data":{"avatarId":payload.avatar_id, "query":payload.message,
-                                            "scope":payload.media_scope, "utcOffsetMinutes":payload.utc_offset_minutes}},
-                              timeout=8, allow_redirects=False)
-        if extra.ok:
-            context_texts.extend("- " + t for t in extra.json()["result"]["texts"] if isinstance(t, str))
-    except Exception:
-        logger.warning("Prepared answers unavailable for this turn")
-
     for it in context_items:
         md = it.get("metadata") or {}
         t = md.get("text")

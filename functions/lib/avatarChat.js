@@ -35,7 +35,6 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.avatarChat = void 0;
 exports.confirmChatSpeech = confirmChatSpeech;
-const preparedContent_1 = require("./preparedContent");
 const avatarHttpAccess_1 = require("./avatarHttpAccess");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 const https_1 = require("firebase-functions/v2/https");
@@ -118,7 +117,6 @@ exports.avatarChat = (0, https_1.onRequest)({
         const rag = new rag_service_1.RAGService();
         const response = await rag.generateAvatarResponse({
             query: message,
-            mediaScope: (0, preparedContent_1.parseScope)(req.body.mediaScope), utcOffsetMinutes: req.body.utcOffsetMinutes,
             userId,
             avatarId,
         });

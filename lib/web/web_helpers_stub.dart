@@ -37,14 +37,22 @@ class OwnerToolFrame extends StatelessWidget {
     required this.onMenu,
     required this.onOpen,
     required this.onLocation,
+    required this.onFileFaq,
   });
   final Uri page;
   final bool active, interactive;
   final VoidCallback onMenu, onHeaderReady;
   final ValueChanged<Uri> onOpen, onLocation;
+  final Future<void> Function(Map<String, String>) onFileFaq;
   @override
   Widget build(BuildContext context) => const SizedBox.shrink();
 }
+
+void notifyFileFaqChanged(
+  String uid,
+  String avatarId,
+  Map<String, String> scope,
+) {}
 
 void releaseVideoBlob(String url) {}
 

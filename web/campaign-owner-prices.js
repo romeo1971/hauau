@@ -20,7 +20,9 @@ export async function ownGalleryPrices(items,{privatePreview=false}={}){
       const currency=media.isFree===true?(media.currency??standard?.currency):global||media.price==null?standard?.currency:media.currency;
       const code=String(currency??'EUR').trim().toUpperCase(),iso=({'':'EUR','€':'EUR','$':'USD','US$':'USD','£':'GBP','¥':'JPY'})[code]??code;
       if(!['EUR','USD','GBP','JPY','CHF'].includes(iso)||!Number.isFinite(price)||price<0||!Number.isSafeInteger(Math.round(price*100)))return;
-      const image=item.mediaType==='image',thumbnail=media.thumbUrl||(image?media.url:null);
+      const cover=item.mediaType==='audio'&&Array.isArray(media.coverImages)?
+        [...media.coverImages].filter(c=>c?.thumbUrl||c?.url).sort((a,b)=>(a.index??0)-(b.index??0))[0]:null;
+      const image=item.mediaType==='image',thumbnail=cover?.thumbUrl||cover?.url||media.thumbUrl||(image?media.url:null);
       const source=item.mediaType==='document'?media.thumbUrl:media.url;
       quotes.push({avatarId:id,mediaType:item.mediaType,documentId:item.documentId,cents:Math.round(price*100),currency:iso.toLowerCase(),configuredCredits:media.creditPriceEurCents??null,creditPriceEurCents:media.creditPriceEurCents??null,
         ...(privatePreview&&typeof thumbnail==='string'&&thumbnail.startsWith('https://')&&{thumbnail}),

@@ -1,3 +1,9 @@
+typedef GalleryProfileMedia = ({
+  Set<String> files,
+  String? photo,
+  String? video,
+});
+
 /// Ordered profile media and their URL-keyed settings from one avatar snapshot.
 class ProfileMedia {
   static const imageLimit = 15;
@@ -111,6 +117,20 @@ class ProfileMedia {
       ].whereType<String>())
         if (url.isNotEmpty) galleryKey(url),
     };
+  }
+
+  static GalleryProfileMedia gallerySelection(Map<String, dynamic>? profile) {
+    if (profile == null) return (files: <String>{}, photo: null, video: null);
+    String? selectedKey({required bool video}) {
+      final url = ProfileMedia.fromAvatar(profile, video: video).hero;
+      return url == null ? null : galleryKey(url);
+    }
+
+    return (
+      files: galleryExclusions(profile),
+      photo: selectedKey(video: false),
+      video: selectedKey(video: true),
+    );
   }
 
   static bool isTrimmedVideo(String url) {

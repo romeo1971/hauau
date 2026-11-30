@@ -154,7 +154,7 @@
   <title>hauau - HOW•ARE•U</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
-  <link rel="preload" href="avatar-list-start.js?navigation=13" as="script">
+  <link rel="preload" href="avatar-list-start.js?navigation=14" as="script">
   <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="manifest" href="manifest.json">
@@ -175,7 +175,7 @@
         <button data-start-guide data-label="avatars.setup.start" type="button"></button>
       </div><strong data-label="avatars.setup.intro"></strong>        <p><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M3 3h18v18H3zm2 2v14h14V5zm7 1a3 3 0 1 1 0 6 3 3 0 0 1 0-6m0 7c2.7 0 6 1.4 6 3.5V18H6v-1.5C6 14.4 9.3 13 12 13"/></svg><span data-label="avatars.setup.photoHint"></span></p>
         <p><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M3 6h13v5l5-5v12l-5-5v5H3zm2 2v8h9V8z"/></svg><span data-label="avatars.setup.videoHint"></span></p>
-        <p><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3m5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/></svg><span data-label="avatars.setup.voiceHint"></span></p></section>
+      </section>
       <div hidden data-status role="status"></div><div hidden data-empty><button type="button" data-list-action="create"><span data-glyph></span></button><h2 data-label="avatars.emptyTitle"></h2><p data-label="avatars.emptySubtitle"></p></div>
       <div hidden data-pages><button type="button" data-list-action="previous">‹</button> <span></span> <button type="button" data-list-action="next">›</button></div>
     </main>
@@ -184,7 +184,7 @@
     <main><button data-home-menu type="button" aria-haspopup="menu" aria-label="Menü"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
       <img src="assets/assets/logo/logo_hauau.png" alt="hauau" width="240" height="240">
       <h1 data-label="avatars.introTitle">Dein Avatar in 2 Minuten</h1>
-      <p data-label="avatars.introHint">Upload Dein Foto und Deine Stimmprobe und los geht's</p>
+      <p data-label="avatars.introHint">Lade dein Profilfoto hoch, um zu starten.</p>
       <small hidden>Noch keine öffentlichen Avatare</small>
     </main>
   </template>
@@ -251,7 +251,7 @@
       }
       document.body.append(host);
       try {
-        const saved = JSON.parse(sessionStorage.getItem('hauau.start.labels'));
+        const saved = JSON.parse(sessionStorage.getItem('hauau.start.labels.v2'));
         if (saved?.code === sessionStorage.getItem('hauau.avatarListLocale')) {
           for (const item of document.querySelectorAll('[data-label]')) {
             const label = saved.labels?.[item.dataset.label];
@@ -272,7 +272,7 @@
     })();
   </script>
   <script src="owner-avatar-connection.js?v=2" defer></script>
-  <script src="avatar-list-start.js?navigation=13" defer></script>
+  <script src="avatar-list-start.js?navigation=14" defer></script>
   <script>
     function loadOnDemand(url, configure) {
       let pending;

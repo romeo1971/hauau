@@ -87,7 +87,7 @@ void main() {
   });
 
   test(
-    'a skipped voice or an uploaded sample can resume on an existing card',
+    'only a missing video reopens the optional guide, regardless of the voice',
     () {
       final existing = avatar(
         'alice',
@@ -96,26 +96,11 @@ void main() {
         training: {'heroVideoUrl': 'video', 'voice': voice},
       );
       expect(existing.needsMediaSetup, isFalse);
-      expect(
-        configured({'activeUrl': 'private audio'}).openOptionalGuideStep,
-        2,
-      );
-      expect(
-        configured({
-          'useOwnVoice': true,
-          'elevenVoiceId': 'external',
-        }).openOptionalGuideStep,
-        2,
-      );
-      expect(
-        configured({
-          'useOwnVoice': false,
-          'elevenVoiceId': 'old',
-          'cloneVoiceId': 'old',
-        }).openOptionalGuideStep,
-        2,
-      );
-      for (final voice in [
+      for (final voice in <Map<String, dynamic>>[
+        {},
+        {'activeUrl': 'private audio'},
+        {'useOwnVoice': true, 'elevenVoiceId': 'external'},
+        {'useOwnVoice': false, 'elevenVoiceId': 'old', 'cloneVoiceId': 'old'},
         {'useOwnVoice': true, 'cloneVoiceId': 'clone'},
         {'useOwnVoice': false, 'elevenVoiceId': 'external'},
         {'cloneVoiceId': 'legacy'},

@@ -1,11 +1,18 @@
 import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v2/https';
 
+export function preparedAudioPrice(text: string, answerId: string | null): number {
+  const rate = 2;
+  if (!answerId) return rate;
+  // Count the Unicode characters in the exact trimmed text sent to speech synthesis.
+  return rate * Math.ceil(Array.from(text.trim()).length / 1000);
+}
+
 export const defaultPrices = {
   packages: [100, 250, 500, 1000, 2500].map(credits => ({
     credits, cents: credits + 25, discount: 0,
   })),
-  audioPer100: 2,
+  audioPer100: 2, // Legacy field in saved campaign price revisions.
   ownerBudget: 25000,
   ownerFee: 1900,
   feeDiscount: 0,
@@ -16,12 +23,6 @@ const priceRef = () => admin.firestore().doc('campaignSettings/prices');
 
 export const discountCents = (cents: number, percent: number) =>
   Math.round(cents * (100 - percent) / 100);
-
-// Both the owner's quote and the generation transaction use the same saved-text tariff.
-export function audioPrice(text: string, tariff: Prices) {
-  const characterCount = Array.from(text.trim()).length;
-  return Math.ceil(characterCount / 100) * tariff.audioPer100;
-}
 
 function integer(value: unknown, min: number, max: number) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {

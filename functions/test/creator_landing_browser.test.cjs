@@ -60,7 +60,15 @@ async function scenario(){
   const filenames=()=>doc().querySelectorAll('#ownerLibrary .assign');
   filenames()[0].click();filenames()[1].click();
   check(el('ownerSlots').children[0].textContent.includes('Küstenbild')&&el('ownerSlots').children[1].textContent.includes('Wald'),'Gezielte Platzbelegung');
+  const faqRequests=[];
   await wait(()=>photos('ownerSlots',2),'Beide belegten Plätze zeigen Fotos');
+  frame.addEventListener('hauau-owner-file-faq',e=>faqRequests.push(JSON.parse(e.detail)));
+  el('ownerSlots').children[0].querySelector('.file-faq').click();
+  el('ownerLibrary').querySelector('.file-faq').click();
+  await wait(()=>faqRequests.length===2,'Beide Datei-FAQs öffnen');
+  check(faqRequests.length===2&&faqRequests[0].documentId===faqRequests[1].documentId&&
+    faqRequests[0].name==='Küstenbild'&&faqRequests[0].uid==='local-owner'&&faqRequests[0].version&&faqRequests[0].preview?.startsWith('data:image/'),
+    'Datei-FAQ aus belegtem Platz und Bibliothek öffnet dieselbe Datei');
   const bar=doc().querySelector('.owner-bar'),menuButton=bar.querySelector('button');
   let menuClicks=0;
   frame.addEventListener('hauau-owner-menu',()=>menuClicks++);

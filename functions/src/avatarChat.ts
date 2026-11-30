@@ -1,4 +1,3 @@
-import {parseScope} from './preparedContent';
 import { authorizeAvatar } from './avatarHttpAccess';
 import { projectChatPlayback } from './publicAvatarDirectory';
 import { onRequest } from 'firebase-functions/v2/https';
@@ -90,7 +89,6 @@ export const avatarChat = onRequest({
     const rag = new RAGService();
     const response = await rag.generateAvatarResponse({
       query: message,
-      mediaScope:parseScope(req.body.mediaScope), utcOffsetMinutes:req.body.utcOffsetMinutes,
       userId,
       avatarId,
     });

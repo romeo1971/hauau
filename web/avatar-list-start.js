@@ -231,8 +231,7 @@
     public: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20m-1 17.94A8 8 0 0 1 4 12c0-.62.07-1.22.2-1.8L9 15v1a2 2 0 0 0 2 2zm6.9-2.54A2 2 0 0 0 16 16h-1v-3a1 1 0 0 0-1-1H8v-2h2a1 1 0 0 0 1-1V7h2a2 2 0 0 0 2-2v-.41a8 8 0 0 1 2.9 12.81',
     refresh: 'M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.93 9h-2.02A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z',
     photo: 'M3 3h18v18H3zm2 2v14h14V5zm7 1a3 3 0 1 1 0 6 3 3 0 0 1 0-6m0 7c2.7 0 6 1.4 6 3.5V18H6v-1.5C6 14.4 9.3 13 12 13',
-    video: 'M3 6h13v5l5-5v12l-5-5v5H3zm2 2v8h9V8z',
-    voice: 'M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3m5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z'
+    video: 'M3 6h13v5l5-5v12l-5-5v5H3zm2 2v8h9V8z'
   };
   const symbol = name => '<svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="' + icons[name] + '"/></svg>';
   const portrait = '<span data-portrait aria-hidden="true">' + symbol('person') + '</span>';
@@ -634,7 +633,7 @@
       try {
         const locale = new Intl.Locale(language);
         const code = locale.language === 'zh' ? 'zh-' + locale.maximize().script : locale.language;
-        const cached = json(storage('sessionStorage', 'hauau.start.labels'));
+        const cached = json(storage('sessionStorage', 'hauau.start.labels.v2'));
         if (cached?.code === code && cached.labels?.['avatars.title']) {
           applyLabels(cached.labels, code);
           const binding = await pageBinding();
@@ -649,7 +648,7 @@
         applyLabels(selected, code);
         const binding = await pageBinding();
         if (request === labelRequest && binding) {
-          try { sessionStorage.setItem('hauau.start.labels', JSON.stringify({...currentLabels, build:binding.build})); } catch (_) {}
+          try { sessionStorage.setItem('hauau.start.labels.v2', JSON.stringify({...currentLabels, build:binding.build})); } catch (_) {}
         }
         return;
       } catch (_) {}

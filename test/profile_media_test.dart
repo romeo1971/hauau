@@ -168,6 +168,25 @@ void main() {
     }
   });
 
+  test('gallery keeps every profile file protected when the hero changes', () {
+    final fields = <String, dynamic>{
+      'imageUrls': ['first', 'second'],
+      'videoUrls': ['clip'],
+    };
+    final before = ProfileMedia.gallerySelection(fields);
+    expect(before.photo, 'first');
+    expect(before.video, isNull);
+    fields['avatarImageUrl'] = 'second';
+    fields['training'] = {'heroVideoUrl': 'clip'};
+    final after = ProfileMedia.gallerySelection(fields);
+    expect(after.photo, 'second');
+    expect(after.video, 'clip');
+    expect(after.files, before.files);
+    expect(after.files, {'first', 'second', 'clip'});
+    fields['videoUrls'] = <String>[];
+    expect(ProfileMedia.gallerySelection(fields).video, isNull);
+  });
+
   test('a selected image stays first and visible on reload', () {
     final image = ProfileMedia.fromAvatar({
       'imageUrls': ['a', 'b'],
@@ -430,6 +449,35 @@ void main() {
       );
     },
   );
+
+  testWidgets('a legacy voice checkpoint finishes on the optional video step', (
+    tester,
+  ) async {
+    var finished = false;
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: LocalizationService(),
+        child: MaterialApp(
+          theme: ThemeData.dark().copyWith(
+            extensions: [AppGradients.defaultDark()],
+          ),
+          home: AvatarMediaSetupScreen(
+            urls: const ['stored-photo', null],
+            initialStep: 2,
+            busy: false,
+            onUpload: (_) {},
+            onFinish: () {
+              finished = true;
+            },
+          ),
+        ),
+      ),
+    );
+    expect(find.text('2/2 · avatars.setup.video'), findsOneWidget);
+    expect(find.textContaining('avatars.setup.voice'), findsNothing);
+    await tester.tap(find.text('avatars.setup.skip'));
+    expect(finished, isTrue);
+  });
 
   testWidgets(
     'replacing a photo keeps preparation and transfer visible on black',
