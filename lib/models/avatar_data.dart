@@ -26,6 +26,8 @@ class AvatarData {
   final String? greetingText;
   final String? shortBio;
   final bool hasFeedVideo;
+  // Present only on owner-list rows from a confirmed snapshot. Never serialized.
+  final ({bool deleting, Map? visibleImages})? ownerFeedSource;
   // Visitor entitlement from the public directory. Never written to an avatar.
   final int privateChatUntilMs;
   bool get offersPrivateChat =>
@@ -68,6 +70,7 @@ class AvatarData {
     this.greetingText,
     this.shortBio,
     this.hasFeedVideo = false,
+    this.ownerFeedSource,
     this.privateChatUntilMs = 0,
     this.role,
     this.publicationEpoch = 0,
@@ -92,7 +95,10 @@ class AvatarData {
     return DateTime.fromMillisecondsSinceEpoch(0);
   }
 
-  factory AvatarData.fromMap(Map<String, dynamic> map) {
+  factory AvatarData.fromMap(
+    Map<String, dynamic> map, {
+    bool confirmedOwnerRow = false,
+  }) {
     return AvatarData(
       id: map['id'] ?? '',
       userId: map['userId'] ?? '',
@@ -124,6 +130,15 @@ class AvatarData {
           : null,
       role: map['role'],
       hasFeedVideo: map['hasFeedVideo'] == true,
+      ownerFeedSource: confirmedOwnerRow
+          ? (
+              deleting: map['deleting'] == true,
+              visibleImages: switch (map['imageTimeline']) {
+                {'explorerVisible': final Map visible} => visible,
+                _ => null,
+              },
+            )
+          : null,
       privateChatUntilMs: map['privateChatUntilMs'] as int? ?? 0,
       isPublic: map['isPublic'],
       publicationEpoch: map['publicationEpoch'] as int? ?? 0,
@@ -308,6 +323,50 @@ class AvatarData {
     final photo = avatarImageUrl;
     if (photo != null && photo.isNotEmpty) return photo;
     return imageUrls.where((url) => url.isNotEmpty).firstOrNull;
+  }
+
+  /// The owner's feed renders the same released fields as projectPublicAvatar.
+  /// A missing confirmed row uses the regular public lookup.
+  List<AvatarData>? ownerFeed(String uid, int paidUntil) {
+    final source = ownerFeedSource;
+    if (source == null || uid != userId) return null;
+    if (source.deleting || isPublic != true) return const [];
+    final hero = setupPhotoUrl;
+    final clip = training?['heroVideoUrl'];
+    final hasClip = clip is String && clip.trim().isNotEmpty;
+    return [
+      AvatarData(
+        id: id,
+        userId: '',
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+        publicationEpoch: publicationEpoch,
+        isPublic: true,
+        firstNamePublic: firstNamePublic,
+        nicknamePublic: nicknamePublic,
+        lastNamePublic: lastNamePublic,
+        firstName: firstNamePublic == true && firstName.isNotEmpty
+            ? firstName
+            : 'Avatar',
+        nickname: nicknamePublic == true ? nickname : null,
+        lastName: lastNamePublic == true ? lastName : null,
+        role: role,
+        greetingText: greetingText,
+        shortBio: shortBio == null
+            ? null
+            : String.fromCharCodes(shortBio!.trim().runes.take(maxBioLength)),
+        avatarImageUrl: hero,
+        imageUrls: {
+          ?hero,
+          ...imageUrls.where(
+            (url) => url.isNotEmpty && source.visibleImages?[url] == true,
+          ),
+        }.toList(),
+        hasFeedVideo: hasClip,
+        training: hasClip ? {'heroVideoUrl': clip} : null,
+        privateChatUntilMs: paidUntil,
+      ),
+    ];
   }
 
   List<String?> get setupMediaUrls {

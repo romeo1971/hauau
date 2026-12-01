@@ -2,6 +2,26 @@ import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// Collects taps while one write is in flight. The last choice wins.
+class HeroMediaChoice {
+  HeroMediaChoice(this.confirmed) : photos = confirmed;
+  bool confirmed;
+  bool photos;
+
+  Future<void> persist(Future<void> Function(bool) save) async {
+    while (photos != confirmed) {
+      final target = photos;
+      try {
+        await save(target);
+        confirmed = target;
+      } catch (_) {
+        if (photos == target) rethrow;
+        // A later tap already restored the confirmed mode.
+      }
+    }
+  }
+}
+
 class HeroMediaPreference {
   static String guestKey(String? avatarId) =>
       'hauau.guestHeroPhotos.${jsonEncode([FirebaseFirestore.instance.app.options.projectId, avatarId])}';

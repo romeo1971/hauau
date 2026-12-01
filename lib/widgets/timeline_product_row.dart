@@ -143,7 +143,7 @@ class TimelineProductRow extends StatelessWidget {
     final media = item.media, photo = item.avatarPhoto;
     final credits = media.priceInCredits;
     final showCreditLine = showBothPrices && !item.free && credits != null;
-    const removeWidth = 36.0;
+    const lineHeight = 32.0;
     final showCash = cash || showBothPrices;
     final price = item.free
         ? loc.t('gallery.price.free')
@@ -185,52 +185,24 @@ class TimelineProductRow extends StatelessWidget {
         const SizedBox(width: 8),
         Expanded(
           child: Column(
-            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 32),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Tooltip(
-                        message: media.fileName,
-                        child: Text(
-                          media.fileName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
+              SizedBox(
+                height: lineHeight,
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Tooltip(
+                    message: media.fileName,
+                    child: Text(
+                      media.fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    if (selected != null)
-                      SizedBox(
-                        width: 36,
-                        height: 32,
-                        child: Checkbox(
-                          value: selected,
-                          activeColor: AppColors.lightBlue,
-                          onChanged: onSelect == null
-                              ? null
-                              : (v) => onSelect!(v == true),
-                        ),
-                      ),
-                    const SizedBox(width: 4),
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: MediaQuery.sizeOf(context).width * .34,
-                      ),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: Text(price, textAlign: TextAlign.end),
-                      ),
-                    ),
-                    if (showCreditLine && onRemove != null)
-                      const SizedBox(width: removeWidth),
-                  ],
+                  ),
                 ),
               ),
               SizedBox(
-                height: 32,
+                height: lineHeight,
                 child: Row(
                   children: [
                     ClipOval(
@@ -282,46 +254,86 @@ class TimelineProductRow extends StatelessWidget {
                         ],
                       ),
                     ),
-                    if (showCreditLine)
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: MediaQuery.sizeOf(context).width * .34,
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (selected != null || onRemove != null || processing)
+          SizedBox(
+            width: 36,
+            child: Column(
+              children: [
+                SizedBox(
+                  height: lineHeight,
+                  child: selected == null
+                      ? null
+                      : Checkbox(
+                          value: selected,
+                          activeColor: AppColors.lightBlue,
+                          onChanged: onSelect == null
+                              ? null
+                              : (v) => onSelect!(v == true),
                         ),
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.diamond_outlined,
-                                color: AppColors.lightBlue,
-                                size: 14,
-                              ),
-                              const SizedBox(width: 2),
-                              Text('$credits'),
-                            ],
+                ),
+                SizedBox(
+                  height: lineHeight,
+                  child: processing
+                      ? const Center(
+                          child: SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
                           ),
-                        ),
-                      ),
-                    if (processing)
-                      const SizedBox.square(
-                        dimension: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    else if (onRemove != null)
-                      SizedBox(
-                        width: removeWidth,
-                        child: IconButton(
+                        )
+                      : onRemove == null
+                      ? null
+                      : IconButton(
                           tooltip: loc.t('campaignShop.remove'),
-                          visualDensity: VisualDensity.compact,
                           padding: EdgeInsets.zero,
-                          alignment: AlignmentDirectional.centerEnd,
                           icon: const Icon(Icons.delete_outline, size: 20),
                           onPressed: onRemove,
                         ),
-                      ),
-                  ],
                 ),
+              ],
+            ),
+          ),
+        const SizedBox(width: 4),
+        ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.sizeOf(context).width * .34,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              SizedBox(
+                height: lineHeight,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: Text(price, textAlign: TextAlign.end),
+                ),
+              ),
+              SizedBox(
+                height: lineHeight,
+                child: showCreditLine
+                    ? FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: AlignmentDirectional.centerEnd,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.diamond_outlined,
+                              color: AppColors.lightBlue,
+                              size: 14,
+                            ),
+                            const SizedBox(width: 2),
+                            Text('$credits'),
+                          ],
+                        ),
+                      )
+                    : null,
               ),
             ],
           ),

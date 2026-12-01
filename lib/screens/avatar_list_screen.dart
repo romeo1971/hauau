@@ -6,7 +6,9 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../theme/app_theme.dart';
 import '../models/avatar_data.dart' as model;
 import '../widgets/app_drawer.dart';
+import '../widgets/chat_hero_video.dart';
 import '../services/avatar_service.dart';
+import '../services/chat_capabilities.dart';
 import '../services/avatar_guide_draft.dart';
 import '../services/owner_start_session.dart';
 import '../services/localization_service.dart';
@@ -54,6 +56,7 @@ avatarListPage(
 }
 
 class AvatarListScreen extends StatefulWidget {
+  final HeroVideoCache? videos;
   final VoidCallback? onOpenMoments;
   final ValueChanged<int>? onSelectTab;
   final VoidCallback? onOpenStartupCard;
@@ -63,6 +66,7 @@ class AvatarListScreen extends StatefulWidget {
     this.onOpenMoments,
     this.onSelectTab,
     this.onOpenStartupCard,
+    this.videos,
   });
 
   @override
@@ -76,11 +80,14 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   StreamSubscription<List<model.AvatarData>?>? _updates;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _premiumSubscription;
-  int _paidUntil = 0;
+  final _premiumTerm = ValueNotifier<int>(0);
+  int get _paidUntil => _premiumTerm.value;
   bool get _canEmbedChat => _paidUntil > DateTime.now().millisecondsSinceEpoch;
   List<model.AvatarData> _avatars = [];
   List<model.AvatarData> _filteredAvatars = [];
-  int _listRevision = 0;
+  final _listChanges = ValueNotifier<int>(0);
+  OwnerCardVisit? _lastVisit;
+  int get _listRevision => _listChanges.value;
   bool _isLoading = true;
   bool _refreshing = false;
   Timer? _refreshConfirmation;
@@ -182,8 +189,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     final owner = ownerLoginFor(user);
     if (!mounted || owner != currentOwnerLogin() || owner == _owner) return;
     _updates?.cancel();
+    _lastVisit = null;
     _premiumSubscription?.cancel();
-    _paidUntil = 0;
+    _premiumTerm.value = 0;
     _refreshConfirmation?.cancel();
     _refreshConfirmation = null;
     final position = owner == null
@@ -202,7 +210,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       _loadError = null;
       _avatars = [];
       _filteredAvatars = [];
-      _listRevision++;
+      _listChanges.value++;
       _currentPage = position?.page ?? 0;
       _searchTerm = position?.search ?? '';
       _searchController.text = _searchTerm;
@@ -210,7 +218,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     });
     if (user == null) return;
     void updateTerm(int until) {
-      if (_ownsScreen(owner)) _paidUntil = until;
+      if (_ownsScreen(owner)) _premiumTerm.value = until;
     }
 
     _premiumSubscription = FirebaseFirestore.instance
@@ -238,20 +246,20 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     _updates = _avatarService.getUserAvatarsStream().listen(
       (avatars) {
         if (!_ownsScreen(owner)) return;
-        _listRevision++;
         _avatars = avatars ?? [];
         _loadError = null;
         _isLoading = avatars == null;
+        _listChanges.value++;
         _applyFilter();
       },
       onError: (Object error) {
         if (!_ownsScreen(owner)) return;
         setState(() {
-          _listRevision++;
           _avatars = [];
           _filteredAvatars = [];
           _loadError = error;
           _isLoading = false;
+          _listChanges.value++;
         });
       },
     );
@@ -259,6 +267,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
 
   @override
   void dispose() {
+    _premiumTerm.dispose();
+    _listChanges.dispose();
     _accounts?.cancel();
     _updates?.cancel();
     _premiumSubscription?.cancel();
@@ -293,6 +303,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         if (revision == _listRevision) {
           _avatars = avatars;
           _isLoading = false;
+          _listChanges.value++;
         }
         _refreshConfirmation = Timer(const Duration(seconds: 2), () {
           if (_ownsScreen(owner)) setState(() => _refreshConfirmation = null);
@@ -602,6 +613,32 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     );
   }
 
+  void _prepareCard(List<OwnerAvatarRow> cards) {
+    final owner = _owner;
+    if (liveVoiceChat ||
+        widget.videos == null ||
+        owner == null ||
+        !_ownsScreen(owner) ||
+        _isLoading ||
+        _loadError != null ||
+        !TickerMode.valuesOf(context).enabled ||
+        ModalRoute.isCurrentOf(context) != true) {
+      return;
+    }
+    final candidate =
+        cards.where((row) => row.id == _lastVisit?.id).firstOrNull ??
+        cards.firstOrNull;
+    final row = candidate?.source;
+    final url = row?.training?['heroVideoUrl'];
+    if (row != null &&
+        row.userId == owner.uid &&
+        row.ownerFeedSource?.deleting == false &&
+        url is String &&
+        url.trim().isNotEmpty) {
+      widget.videos!.prepare(row.id, url);
+    }
+  }
+
   Widget _browserList(
     OwnerLogin? owner,
     List<OwnerAvatarRow> rows,
@@ -622,6 +659,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       pending?.id,
       _currentPage,
     );
+    _prepareCard(cards);
     Map<String, Object?> card(OwnerAvatarRow r) => {
       'id': r.id,
       'name': r.fullName,
@@ -645,7 +683,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       key: ValueKey(owner),
       data: {
         'live': true,
-        if ((web.hasAvatarListStart || (visible && loading)) &&
+        if ((web.hasAvatarListStart || loading) &&
             owner?.login != null &&
             _ownsScreen(owner) &&
             ModalRoute.isCurrentOf(context) == true &&
@@ -850,7 +888,72 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     }
     switch (action) {
       case 'chat':
-        pushAvatarChat(context, id);
+        if (!_ownsScreen(owner) || owner == null) return;
+        final previous = _lastVisit;
+        if (previous != null &&
+            previous.owner == owner &&
+            previous.id == id &&
+            previous.stillVisible()) {
+          pushAvatarChat(context, id, card: previous);
+          return;
+        }
+        var revision = -1;
+        model.AvatarData? current;
+        model.AvatarData? currentCard() {
+          if (revision != _listRevision) {
+            revision = _listRevision;
+            current = _avatars
+                .where((a) => a.id == id && a.userId == owner.uid)
+                .firstOrNull;
+          }
+          return current;
+        }
+        final row = currentCard();
+        final photo = row?.setupPhotoUrl;
+        final cached = OwnerStartSession.forOwner(owner.uid)?.listPortrait(id);
+        bool matches(model.AvatarData live) =>
+            !live.needsMediaSetup &&
+            (row != null
+                ? live.setupPhotoUrl == photo
+                : cached != null &&
+                      OwnerAvatarRow.live(live).photoKey(owner) == cached.key);
+        final cachedMatches =
+            cached != null &&
+            (row == null ||
+                OwnerAvatarRow.live(row).photoKey(owner) == cached.key);
+        model.AvatarData? projectedRow;
+        int? projectedTerm;
+        List<model.AvatarData>? profiles;
+        final OwnerCardVisit visit = (
+          owner: owner,
+          id: id,
+          portrait: cachedMatches
+              ? MemoryImage(cached.bytes)
+              : photo == null || photo.isEmpty
+              ? null
+              : NetworkImage(photo),
+          changes: Listenable.merge([_listChanges, _premiumTerm]),
+          mediaPosition: HeroMediaPosition(videos: widget.videos),
+          profiles: () {
+            if (!_ownsScreen(owner)) return null;
+            final live = currentCard();
+            if (!identical(projectedRow, live) || projectedTerm != _paidUntil) {
+              projectedRow = live;
+              projectedTerm = _paidUntil;
+              profiles = live?.ownerFeed(owner.uid, _paidUntil);
+            }
+            return profiles;
+          },
+          stillVisible: () {
+            if (!_ownsScreen(owner)) return false;
+            final live = currentCard();
+            return live == null
+                ? row == null && _isLoading && _loadError == null
+                : matches(live);
+          },
+        );
+        _lastVisit = visit;
+        pushAvatarChat(context, id, card: visit);
       case 'moments':
         if (widget.onOpenMoments case final open?) {
           open();
@@ -897,6 +1000,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       pending?.id,
       _currentPage,
     );
+    _prepareCard(cards);
 
     return Column(
       children: [

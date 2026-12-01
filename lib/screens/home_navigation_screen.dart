@@ -25,6 +25,7 @@ import '../widgets/prepared_answers.dart' deferred as file_faq;
 import '../widgets/campaign_entry.dart' show promotion;
 import '../widgets/app_drawer.dart';
 import '../widgets/home_tab_bar.dart';
+import '../widgets/chat_hero_video.dart';
 import 'user_profile_screen.dart';
 
 /// Home Navigation mit TikTok-Style Bottom Bar
@@ -33,12 +34,14 @@ class HomeNavigationScreen extends StatefulWidget {
   static const int _profileIndex = 6;
   final int initialIndex;
   final Uri? initialOwnerPage;
+  final bool prepareAvatarReturn;
   final FirebaseAuth? auth;
   final Future<bool> Function()? checkAdminRole;
 
   const HomeNavigationScreen({
     super.key,
     this.initialIndex = 0,
+    this.prepareAvatarReturn = false,
     this.initialOwnerPage,
     this.auth,
     this.checkAdminRole,
@@ -48,6 +51,7 @@ class HomeNavigationScreen extends StatefulWidget {
     this.auth,
     this.checkAdminRole,
   }) : initialIndex = _momentsIndex,
+       prepareAvatarReturn = false,
        initialOwnerPage = null;
 
   const HomeNavigationScreen.profile({
@@ -55,6 +59,7 @@ class HomeNavigationScreen extends StatefulWidget {
     this.auth,
     this.checkAdminRole,
   }) : initialIndex = _profileIndex,
+       prepareAvatarReturn = false,
        initialOwnerPage = null;
 
   @override
@@ -103,6 +108,12 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   }
 
   late int _currentIndex;
+  static bool returnToTab(NavigatorState navigator, int index) => returnToHome(
+    navigator,
+    (home) => home._selectTab(index),
+    allowPendingRole: index == 1,
+  );
+
   static void returnToAvatars(BuildContext context) {
     final navigator = Navigator.of(context);
     if (!returnToHome(
@@ -139,6 +150,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       GlobalKey<ExploreScreenState>();
 
   final _visitedTabs = <int>{};
+  final _videos = HeroVideoCache();
   late final List<Widget> _screens;
   static const _creator = 4, _offers = 5;
   static const _profile = HomeNavigationScreen._profileIndex;
@@ -153,9 +165,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     _currentIndex = widget.initialIndex;
 
     _screens = [
-      ExploreScreen(key: _exploreKey, inHomeNavigation: true),
+      ExploreScreen(key: _exploreKey, inHomeNavigation: true, videos: _videos),
       ScaffoldMessenger(
         child: AvatarListScreen(
+          videos: _videos,
           onOpenStartupCard: () => _openedDuringRoleCheck = _checkingRole,
           onOpenMoments: () => _selectTab(HomeNavigationScreen._momentsIndex),
           onSelectTab: _selectTab,
@@ -184,6 +197,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     }
     if (_authResolved && owner == _owner) return;
     final firstAccount = !_authResolved;
+    if (!firstAccount) _videos.clear();
     if (!firstAccount) _finishProvisionalNavigation(allow: false);
     final revision = ++_accountRevision;
     _profileHistory?.remove();
@@ -397,6 +411,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       _lastHome[navigator] = null;
     }
     ++_returnVersion;
+    _videos.clear();
     _authReturn?.cancel();
     for (final sub in _receipts) {
       unawaited(sub.cancel());
@@ -645,6 +660,17 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         _owner == _currentOwner &&
         (ModalRoute.isCurrentOf(context) == true || _openedDuringRoleCheck);
     if (_checkingRole && !prepareAvatarList) {
+      if (_currentIndex == 1 && _owner != null && _owner == _currentOwner) {
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(
+              context.watch<LocalizationService>().t('avatars.title'),
+            ),
+          ),
+          body: const Center(child: CircularProgressIndicator()),
+          bottomNavigationBar: HomeTabBar(selected: 1, onSelect: _selectTab),
+        );
+      }
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     if (_roleCheckFailed) {
@@ -763,6 +789,11 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         (_checkingRole ||
             (!onboarding.hasData &&
                 onboarding.connectionState == ConnectionState.waiting));
+    final listPreview =
+        preparingTab &&
+        _currentIndex == 1 &&
+        !onboarding.hasError &&
+        onboarding.data != false;
     if ((web.hasVisibleAvatarListStart && showTabs && _currentIndex != 1) ||
         (web.hasAvatarListStart && authenticated && onboarding.hasError)) {
       _dismissAvatarListStart();
@@ -797,8 +828,13 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     }
     // The signed-in web home and the avatar tab share one mounted list and
     // one owner subscription, including when the user switches straight away.
-    if (kIsWeb && showTabs && currentRoute && _currentIndex == 0) {
-      _visitedTabs.add(1);
+    final preparingReturn =
+        widget.prepareAvatarReturn && onboarding.data == true;
+    if (showTabs && (currentRoute || preparingReturn)) {
+      _visitedTabs.add(0);
+      if (kIsWeb && (_currentIndex == 0 || preparingReturn)) {
+        _visitedTabs.add(1);
+      }
     }
     if (web.hasHomeStart &&
         currentRoute &&
@@ -821,7 +857,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
               (authenticated &&
                   (_visitedTabs.contains(_profile) || _toolPages.isNotEmpty)))
             Visibility(
-              visible: showTabs || showOwner,
+              visible: showTabs || showOwner || listPreview,
               maintainState: true,
               child: IndexedStack(
                 index: _currentIndex,
@@ -830,7 +866,15 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                     if (_visitedTabs.contains(i))
                       TickerMode(
                         enabled: showTabs && i == _currentIndex,
-                        child: _screens[i],
+                        child: i == 1
+                            ? AbsorbPointer(
+                                absorbing: !showTabs,
+                                child: ExcludeFocus(
+                                  excluding: !showTabs,
+                                  child: _screens[i],
+                                ),
+                              )
+                            : _screens[i],
                       )
                     else
                       const SizedBox.shrink(),
@@ -904,9 +948,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                     }
                   : null,
             )
-          else if (!showTabs && preparingTab && _currentIndex == 0)
-            const HomeDirectoryIntro()
-          else if (!showTabs && !showOwner)
+          else if (!showTabs && !showOwner && !listPreview)
             const Center(
               child: CircularProgressIndicator(color: AppColors.lightBlue),
             ),
@@ -920,8 +962,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
             ),
         ],
       ),
-      bottomNavigationBar:
-          (showTabs || showOwner) && _activeChatAvatarId == null
+      bottomNavigationBar: showTabs || showOwner || listPreview
           ? HomeTabBar(selected: _currentIndex, onSelect: _selectTab)
           : null,
     );

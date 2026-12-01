@@ -42,6 +42,32 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     }
     assert.deepEqual(await canBuy('image'), []);
     assert.deepEqual(await canBuy('video'), [true]);
+    // Items with the same order in multiple playlists must cross pages exactly once.
+    const second = avatar.collection('playlists').doc('second');
+    await second.set((await playlist.get()).data());
+    await second.collection('timelineAssets').doc('media').set({type:'image',mediaDocumentId:'unique'});
+    const batch = db.batch();
+    for (let i=0; i<17; i++) {
+      batch.set(second.collection('timelineItems').doc(String(i).padStart(2,'0')), {assetId:'media',order:i % 3});
+    }
+    await batch.commit();
+    const buyer = db.doc('users/buyer');
+    await buyer.collection('purchased_media').doc('shared').set({avatarId:avatar.id,type:'image',mediaUrl:'image'});
+    const full = await getMediaTimelineOffers.run(input, {auth:{uid:'buyer'}});
+    const paged = [];
+    let after, pages = 0;
+    do {
+      const page = await getMediaTimelineOffers.run({...input,paged:true,after}, {auth:{uid:'buyer'}});
+      assert.ok(page.items.length <= 8);
+      paged.push(...page.items);
+      after = page.next;
+      assert.ok(++pages < 10);
+    } while (after);
+    assert.ok(pages > 1);
+    assert.deepEqual(paged,full);
+    await playlist.collection('confirmedItems').doc('previous').set({userId:'buyer',type:'image',mediaId:'unique',mediaUrl:'unique'});
+    const later = await getMediaTimelineOffers.run({...input,paged:true,after:{order:0,playlistId:'second',itemId:'06'}}, {auth:{uid:'buyer'}});
+    assert.deepEqual(later.items,[]);
     await playlist.update({timelineEnabled:false});
     assert.deepEqual(await canBuy('video'), []);
   } finally {

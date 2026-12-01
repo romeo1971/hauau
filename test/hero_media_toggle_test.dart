@@ -1,0 +1,227 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:sunriza26/services/hero_media_preference.dart';
+import 'package:sunriza26/services/localization_service.dart';
+import 'package:sunriza26/widgets/chat_hero_video.dart';
+// The player platform is replaced locally to count prepares, plays and disposals.
+// ignore: depend_on_referenced_packages
+import 'package:video_player_platform_interface/video_player_platform_interface.dart';
+
+class _Clip extends VideoPlayerPlatform {
+  int creates = 0, disposals = 0;
+  bool playing = false;
+  Duration position = Duration.zero;
+  @override
+  Future<void> init() async {}
+  @override
+  Future<int?> createWithOptions(VideoCreationOptions options) async =>
+      ++creates;
+  @override
+  Stream<VideoEvent> videoEventsFor(int playerId) => events.stream;
+  final events = StreamController<VideoEvent>(onCancel: () async {})
+    ..add(
+      VideoEvent(
+        eventType: VideoEventType.initialized,
+        duration: const Duration(seconds: 10),
+        size: const Size(640, 480),
+      ),
+    );
+  @override
+  Future<void> dispose(int playerId) async {
+    disposals++;
+    await events.close();
+  }
+
+  @override
+  Widget buildViewWithOptions(VideoViewOptions options) =>
+      const ColoredBox(color: Colors.black);
+  @override
+  Future<void> setVolume(int playerId, double volume) async {}
+  @override
+  Future<void> setLooping(int playerId, bool looping) async {}
+  @override
+  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+  @override
+  Future<Duration> getPosition(int playerId) async {
+    if (playing) position += const Duration(milliseconds: 100);
+    return position;
+  }
+
+  @override
+  Future<void> play(int playerId) async {
+    playing = true;
+  }
+
+  @override
+  Future<void> pause(int playerId) async {
+    playing = false;
+  }
+}
+
+void main() {
+  testWidgets(
+    'the visible avatar prepares one paused player and keeps its full-size photo across taps',
+    (tester) async {
+      final old = VideoPlayerPlatform.instance;
+      final platform = _Clip();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = old);
+      final save = Completer<void>();
+      final choice = HeroMediaChoice(true);
+      final writes = <bool>[];
+      var saving = false;
+      const posterKey = ValueKey('test poster');
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            home: StatefulBuilder(
+              builder: (context, update) => Scaffold(
+                appBar: AppBar(
+                  actions: [
+                    HeroMediaToggle(
+                      photos: choice.photos,
+                      onPressed: () async {
+                        update(() => choice.photos = !choice.photos);
+                        if (saving) return;
+                        saving = true;
+                        await choice.persist((photos) async {
+                          writes.add(photos);
+                          await save.future;
+                        });
+                        saving = false;
+                      },
+                    ),
+                  ],
+                ),
+                body: Center(
+                  child: SizedBox(
+                    width: 320,
+                    height: 400,
+                    child: ChatHeroVideo(
+                      url: 'https://example.invalid/hero.mp4',
+                      active: !choice.photos,
+                      fallback: const ColoredBox(
+                        key: posterKey,
+                        color: Colors.amber,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final finder = find.byKey(posterKey);
+      final poster = tester.element(finder);
+      expect(tester.getSize(finder), const Size(320, 400));
+      expect(platform.creates, 1);
+      expect(platform.playing, isFalse);
+      await tester.tap(find.byIcon(Icons.videocam_outlined));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(platform.playing, isTrue);
+      expect(finder, findsNothing);
+      expect(
+        tester.element(find.byKey(posterKey, skipOffstage: false)),
+        same(poster),
+      );
+      await tester.tap(find.byIcon(Icons.photo_library_outlined));
+      await tester.pump();
+      expect(platform.playing, isFalse);
+      expect(tester.getSize(finder), const Size(320, 400));
+      expect(tester.element(finder), same(poster));
+      expect(platform.creates, 1);
+      expect(writes, [false]);
+      save.complete();
+      await tester.pump();
+      expect(writes, [false, true]);
+      expect(choice.confirmed, isTrue);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(poster.mounted, isFalse);
+      expect(platform.disposals, 1);
+    },
+  );
+
+  testWidgets(
+    'a prepared avatar resumes across route visits and repeated mode switches',
+    (tester) async {
+      final old = VideoPlayerPlatform.instance;
+      final platform = _Clip();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = old);
+      final cache = HeroVideoCache();
+      const url = 'https://example.invalid/reel.mp4';
+      const portrait = ValueKey('portrait');
+      cache.prepare('dog', url);
+      await tester.pump();
+      expect(platform.creates, 1);
+      expect(platform.playing, isFalse);
+      Widget screen(bool video) => MaterialApp(
+        home: ChatHeroVideo(
+          avatarId: 'dog',
+          url: url,
+          active: video,
+          videos: cache,
+          fallback: const SizedBox(key: portrait),
+        ),
+      );
+
+      for (var visit = 0; visit < 2; visit++) {
+        for (var toggle = 0; toggle < 3; toggle++) {
+          await tester.pumpWidget(screen(true));
+          expect(find.byKey(portrait), findsNothing);
+          expect(platform.playing, isTrue);
+          if (toggle == 1) {
+            platform.playing = false;
+            platform.events.add(
+              VideoEvent(
+                eventType: VideoEventType.isPlayingStateUpdate,
+                isPlaying: false,
+              ),
+            );
+            await tester.pump();
+            await tester.pump();
+            expect(platform.playing, isTrue);
+          }
+          final before = platform.position;
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(platform.position, greaterThan(before));
+          await tester.pumpWidget(screen(false));
+          expect(platform.playing, isFalse);
+          expect(find.byKey(portrait), findsOneWidget);
+        }
+        await tester.pumpWidget(const SizedBox());
+        expect(platform.disposals, 0);
+      }
+      cache.clear();
+      await tester.pump();
+      expect(platform.creates, 1);
+      expect(platform.disposals, 1);
+    },
+  );
+
+  test(
+    'a rejected final preference retains the last successful choice',
+    () async {
+      final choice = HeroMediaChoice(false)..photos = true;
+      final firstSave = Completer<void>();
+      final result = choice.persist((photos) async {
+        if (photos) return firstSave.future;
+        throw StateError('write rejected');
+      });
+      choice.photos = false;
+      firstSave.complete();
+      await expectLater(result, throwsStateError);
+      expect(choice.confirmed, isTrue);
+    },
+  );
+}

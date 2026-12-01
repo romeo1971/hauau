@@ -1,4 +1,4 @@
-import {publicSeller, SellerDisclosure} from './sellerDisclosure';
+import {publicSeller} from './sellerDisclosure';
 import {projectPublicAvatar} from './publicAvatarDirectory';
 import {isLiveAvatar} from './avatarPublication';
 import * as admin from 'firebase-admin';
@@ -57,6 +57,26 @@ async function linkedMedia(tx: FirebaseFirestore.Transaction, avatar: FirebaseFi
   return matches.length === 1 ? matches[0] : null;
 }
 
+async function readDocuments(tx: FirebaseFirestore.Transaction, refs: Map<string, FirebaseFirestore.DocumentReference>) {
+  const pending = [...refs.values()];
+  const documents: FirebaseFirestore.DocumentSnapshot[] = [];
+  for (let start = 0; start < pending.length; start += 100) {
+    documents.push(...await tx.getAll(...pending.slice(start, start + 100)));
+  }
+  return documents;
+}
+
+function mediaLink(item: FirebaseFirestore.DocumentData, asset?: FirebaseFirestore.DocumentData) {
+  const types = [item.type, item.mediaType, asset?.type, asset?.mediaType].filter(t => t != null);
+  const type = types[0];
+  if (types.some(t => t !== type)) return null;
+  const documentId = asset?.mediaDocumentId ?? item.mediaDocumentId;
+  const id = documentId ?? asset?.mediaId ?? item.mediaId ?? item.assetId;
+  if (!validKey(id)) return null;
+  const exact = documentId != null;
+  return {type, id, exact, key: JSON.stringify([type, id, exact])};
+}
+
 export function sellerReadyForSales(profile: FirebaseFirestore.DocumentData | undefined) {
   if (!profile?.payoutsEnabled || profile.sellerDisconnecting || !profile.stripeConnectAccountId) return false;
   const address = profile.address ?? {};
@@ -73,9 +93,40 @@ export function requireReadySeller(profile: FirebaseFirestore.DocumentData | und
   }
 }
 
-/** Only exact, currently published playlist occurrences can expose an offer to a buyer. */
+type TimelineCursor = {order:number; playlistId:string; itemId:string};
+type TimelinePage = {after?:TimelineCursor; next?:TimelineCursor};
+const pageSize = 8;
+const compareId = (a:string, b:string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+
+async function firstOccurrences(tx:FirebaseFirestore.Transaction, lists:FirebaseFirestore.DocumentSnapshot[], page:TimelinePage) {
+  const after = page.after;
+  const groups = await Promise.all(lists.map(async list => {
+    let query = list.ref.collection('timelineItems').orderBy('order').orderBy(admin.firestore.FieldPath.documentId());
+    if (after) {
+      const side = compareId(list.id, after.playlistId);
+      if (side === 0) query = query.startAfter(after.order, after.itemId);
+      else if (side < 0) query = query.startAfter(after.order);
+      else query = query.startAt(after.order);
+    }
+    return (await tx.get(query.limit(pageSize + 1))).docs.map(doc => ({
+      doc, cursor:{order:doc.get('order'), playlistId:list.id, itemId:doc.id},
+    }));
+  }));
+  const ordered = groups.flat().sort((a,b) => a.cursor.order - b.cursor.order ||
+    compareId(a.cursor.playlistId,b.cursor.playlistId) || compareId(a.doc.id,b.doc.id));
+  if (ordered.length > pageSize) page.next = ordered[pageSize - 1].cursor;
+  const byList = new Map<string, FirebaseFirestore.DocumentSnapshot[]>();
+  for (const {doc,cursor} of ordered.slice(0,pageSize)) {
+    const docs = byList.get(cursor.playlistId) ?? [];
+    docs.push(doc);
+    byList.set(cursor.playlistId, docs);
+  }
+  return byList;
+}
+
+/** Only currently published occurrences can expose an offer to a buyer. */
 export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: string | null, avatar: FirebaseFirestore.DocumentSnapshot,
-    input: any, wanted?: {documentId: string; mediaType: string}) {
+    input: any, wanted?: {documentId: string; mediaType: string}, page?:TimelinePage) {
   const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
   if (avatar.get('deleting') || (!owner && !isLiveAvatar(avatar))) throw new https.HttpsError('permission-denied', 'Avatar is private');
   const named=owner?avatar.data():projectPublicAvatar(avatar.id,avatar.data());
@@ -86,17 +137,23 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
   if (specified && (!validKey(input.playlistId) || !validKey(input.itemId))) throw new https.HttpsError('invalid-argument', 'Invalid publication reference');
   const users = avatar.ref.firestore.collection('users');
   const buyer = uid ? users.doc(uid) : null;
-  const profile = buyer ? (await tx.get(buyer)).data() ?? {} : {};
-  let sellerReady = false;
-  let sellerDisclosure:SellerDisclosure|null=null;
-  if (!wanted) {
-    const sellerId = avatar.get('userId');
-    if (validKey(sellerId)) {
-      const seller = sellerId === uid ? profile : (await tx.get(users.doc(sellerId))).data() ?? {};
-      sellerDisclosure = publicSeller(seller.sellerDisclosure);
-      sellerReady = sellerReadyForSales(seller) && !!sellerDisclosure;
-    }
-  }
+  const collection = avatar.ref.collection('playlists');
+  const [buyerDoc, lists] = await Promise.all([
+    buyer ? tx.get(buyer) : null,
+    specified ? tx.get(collection.doc(input.playlistId)).then(p => [p]) : tx.get(collection).then(q => q.docs),
+  ]);
+  const profile = buyerDoc?.data() ?? {};
+  const now = Date.now();
+  const day = new Date(now + offset * 60000).getUTCDay() || 7;
+  const eligible = lists.filter(playlist => {
+    const p = playlist.data();
+    if (!p || p.timelineEnabled === false) return false;
+    return owner ? Array.isArray(p.weeklySchedules) && p.weeklySchedules.some((e: any) => Number(e?.weekday) === day)
+      : active(p, profile, offset, now);
+  });
+  if (!eligible.length) return [];
+  const window = page ? await firstOccurrences(tx, eligible, page) : null;
+  if (window?.size === 0) return [];
   const historical = new Map<string, FirebaseFirestore.DocumentData[]>();
   function remember(row: FirebaseFirestore.DocumentData, fallbackId?: string) {
     const id = row.mediaId || fallbackId;
@@ -106,48 +163,96 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
     records.push(row);
     historical.set(key, records);
   }
-  if (!wanted && buyer) {
-    for (const table of ['purchased_media', 'moments']) {
-      const records = await tx.get(buyer.collection(table).where('avatarId', '==', avatar.id));
-      records.docs.forEach(doc => remember({...doc.data(), recordedAt:doc.createTime}, table === 'purchased_media' ? doc.id : undefined));
-    }
-  }
-  const collection = avatar.ref.collection('playlists');
-  const lists = specified ? [await tx.get(collection.doc(input.playlistId))] : (await tx.get(collection)).docs;
+  const sellerId = avatar.get('userId');
+  const seller = !wanted && validKey(sellerId) && sellerId !== uid ? tx.get(users.doc(sellerId)) : buyerDoc;
+  const history = !wanted && !page && buyer ? ['purchased_media', 'moments'].map(async table => {
+    const records = await tx.get(buyer.collection(table).where('avatarId', '==', avatar.id));
+    for (const doc of records.docs) remember({...doc.data(), recordedAt:doc.createTime}, table === 'purchased_media' ? doc.id : undefined);
+  }) : [];
+  const sellerTerms = Promise.resolve(seller).then(doc => {
+    const data = !wanted && validKey(sellerId) ? doc?.data() : undefined;
+    const sellerDisclosure = publicSeller(data?.sellerDisclosure);
+    return {sellerDisclosure, sellerReady: !!sellerDisclosure && sellerReadyForSales(data)};
+  });
+  const details = Promise.all([sellerTerms, ...history] as const);
   const result: any[] = [];
-  const assets = new Map<string, FirebaseFirestore.DocumentData | undefined>();
   const sources = new Map<string, Awaited<ReturnType<typeof linkedMedia>>>();
   const aliases = new Map<string, FirebaseFirestore.DocumentSnapshot[]>();
-  for (const playlist of lists) {
-    const p = playlist.data();
-    if (!p || p.timelineEnabled === false) continue;
-    if (owner) {
-      const day = new Date(Date.now() + offset * 60000).getUTCDay() || 7;
-      if (!Array.isArray(p.weeklySchedules) || !p.weeklySchedules.some((e: any) => Number(e?.weekday) === day)) continue;
-    } else if (!active(p, profile, offset)) continue;
-    if (!wanted && buyer) {
-      const confirmed = await tx.get(playlist.ref.collection('confirmedItems').where('userId', '==', uid));
-      confirmed.docs.forEach(doc => remember({...doc.data(), recordedAt:doc.createTime}));
-    }
+  const confirmationLists: FirebaseFirestore.DocumentReference[] = [];
+  for (const playlist of eligible) {
+    if (!wanted && buyer) confirmationLists.push(playlist.ref);
+    const pageItems = window?.get(playlist.id);
+    if (window && !pageItems) continue;
+    const p = playlist.data()!;
     const occurrences = playlist.ref.collection('timelineItems');
-    const items = specified ? [await tx.get(occurrences.doc(input.itemId))] : (await tx.get(occurrences.orderBy('order'))).docs;
+    const [[{sellerDisclosure, sellerReady}], confirmed, items] = await Promise.all([details,
+      Promise.all(confirmationLists.splice(0).map(ref =>
+        tx.get(ref.collection('confirmedItems').where('userId', '==', uid)))),
+      pageItems ?? (specified ? tx.get(occurrences.doc(input.itemId)).then(doc => [doc]) : tx.get(occurrences.orderBy('order')).then(q => q.docs)),
+    ]);
+    for (const snapshot of confirmed) {
+      snapshot.docs.forEach(doc => remember({...doc.data(), recordedAt:doc.createTime}));
+    }
+    const assetRefs = new Map<string, FirebaseFirestore.DocumentReference>();
     for (const snap of items) {
       const item = snap.data();
       if (!item || item.activity === false || !validKey(item.assetId)) continue;
-      const assetRef = playlist.ref.collection('timelineAssets').doc(item.assetId);
-      if (!assets.has(assetRef.path)) assets.set(assetRef.path, (await tx.get(assetRef)).data());
-      const asset = assets.get(assetRef.path);
-      if (!asset && !owner) continue;
-      const declaredTypes = [item.type, item.mediaType, asset?.type, asset?.mediaType].filter(t => t != null);
-      const type = declaredTypes[0];
-      if (declaredTypes.some(t => t !== type)) continue;
-      const documentId = asset?.mediaDocumentId ?? item.mediaDocumentId;
-      const id = documentId ?? asset?.mediaId ?? item.mediaId ?? item.assetId;
-      if (!validKey(id)) continue;
-      const exact = documentId != null;
-      const sourceKey = JSON.stringify([type, id, exact]);
-      if (!sources.has(sourceKey)) sources.set(sourceKey, await linkedMedia(tx, avatar.ref, type, id, exact));
-      const found = sources.get(sourceKey);
+      assetRefs.set(item.assetId, playlist.ref.collection('timelineAssets').doc(item.assetId));
+    }
+    const assets = new Map((wanted ? [] : await readDocuments(tx, assetRefs)).map(doc => [doc.id, doc.data()]));
+    const mediaRefs = new Map<string, FirebaseFirestore.DocumentReference>();
+    const links = new Map<string, ReturnType<typeof mediaLink>>();
+    if (!wanted) for (const snap of items) {
+      const item = snap.data();
+      if (!item || item.activity === false || !assetRefs.has(item.assetId)) continue;
+      const asset = assets.get(item.assetId);
+      const link = asset || owner ? mediaLink(item, asset) : null;
+      links.set(snap.id, link);
+      if (link?.exact && Object.prototype.hasOwnProperty.call(mediaFolders, link.type) && !sources.has(link.key)) {
+        mediaRefs.set(link.key, avatar.ref.collection(mediaFolders[link.type as MediaType]).doc(link.id));
+      }
+    }
+    const direct = new Map((await readDocuments(tx, mediaRefs)).map(doc => [doc.ref.path, doc]));
+    async function resolve(link:NonNullable<ReturnType<typeof mediaLink>>) {
+      if (!sources.has(link.key)) {
+        const ref = mediaRefs.get(link.key);
+        const doc = ref && direct.get(ref.path);
+        sources.set(link.key, doc ? (doc.exists ? {doc, type:link.type as MediaType} : null)
+          : await linkedMedia(tx, avatar.ref, link.type, link.id, link.exact));
+      }
+      return sources.get(link.key);
+    }
+    if (page && buyer) {
+      const unique = new Map([...links.values()].filter(link => !!link).map(link => [link!.key, link!]));
+      const found = await Promise.all([...unique.values()].map(resolve));
+      const ids = [...new Set(found.flatMap(media => media ? [media.doc.get('id') || media.doc.id] : []))];
+      if (ids.length) {
+        const owned = buyer.collection('purchased_media');
+        const oldIds = ids.filter(validKey);
+        const receipts = await Promise.all([
+          tx.get(owned.where('mediaId','in',ids)),
+          tx.get(buyer.collection('moments').where('mediaId','in',ids)),
+          oldIds.length ? tx.get(owned.where(admin.firestore.FieldPath.documentId(),'in',oldIds)) : null,
+        ]);
+        const seen = new Set<string>();
+        for (const q of receipts) for (const doc of q?.docs ?? []) {
+          if (doc.get('avatarId') !== avatar.id || seen.has(doc.ref.path)) continue;
+          seen.add(doc.ref.path);
+          remember({...doc.data(), recordedAt:doc.createTime}, doc.ref.parent.id === 'purchased_media' ? doc.id : undefined);
+        }
+      }
+    }
+    for (const snap of items) {
+      const item = snap.data();
+      if (!item || item.activity === false || !assetRefs.has(item.assetId)) continue;
+      let link = links.get(snap.id);
+      if (wanted) {
+        if (!assets.has(item.assetId)) assets.set(item.assetId, (await tx.get(assetRefs.get(item.assetId)!)).data());
+        const asset = assets.get(item.assetId);
+        link = asset || owner ? mediaLink(item, asset) : null;
+      }
+      if (!link) continue;
+      const found = await resolve(link);
       if (!found || (wanted && (found.type !== wanted.mediaType || found.doc.id !== wanted.documentId))) continue;
       if (wanted) return [true];
       const m = found.doc.data()!;
@@ -204,5 +309,15 @@ export const getMediaTimelineOffers = https.onCall(async (data, context) => {
   if (!validKey(data?.avatarId)) throw new https.HttpsError('invalid-argument', 'Invalid avatar');
   const uid = context.auth?.token?.firebase?.sign_in_provider === 'anonymous' ? null : context.auth?.uid ?? null;
   const db = admin.firestore();
-  return db.runTransaction(async tx => publishedItems(tx, uid, await tx.get(db.collection('avatars').doc(data.avatarId)), data), {readOnly: true});
+  const after = data.after;
+  if (data.paged === true && (data.playlistId != null || data.itemId != null ||
+      (after != null && (!Number.isFinite(after.order) || !validKey(after.playlistId) || !validKey(after.itemId))))) {
+    throw new https.HttpsError('invalid-argument', 'Invalid timeline page');
+  }
+  return db.runTransaction(async tx => {
+    const avatar = await tx.get(db.collection('avatars').doc(data.avatarId));
+    const page:TimelinePage | undefined = data.paged === true ? {after} : undefined;
+    const items = await publishedItems(tx, uid, avatar, data, undefined, page);
+    return page ? {items, next:page.next ?? null} : items;
+  }, {readOnly: true});
 });

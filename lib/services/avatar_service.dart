@@ -389,7 +389,14 @@ class AvatarService {
       }
 
       return querySnapshot.docs
-          .map((doc) => AvatarData.fromMap({...doc.data(), 'id': doc.id}))
+          .map(
+            (doc) => AvatarData.fromMap(
+              {...doc.data(), 'id': doc.id},
+              confirmedOwnerRow:
+                  !querySnapshot.metadata.isFromCache &&
+                  !querySnapshot.metadata.hasPendingWrites,
+            ),
+          )
           .toList();
     } on FirebaseException {
       // Reiche spezifische Firestore-Fehler nach oben weiter (Index, Rules etc.)
@@ -653,7 +660,7 @@ class AvatarService {
     if (user == null) return Stream.value([]);
     final session = OwnerStartSession.forOwner(user.uid);
     final owner = ownerLoginFor(user);
-    Stream<List<Map<String, dynamic>>?> documents() async* {
+    Stream<List<AvatarData>?> documents() async* {
       if (kIsWeb && owner != null && owner.login != null) {
         final shared = web.subscribeAvatarRows(
           owner.project,
@@ -661,7 +668,11 @@ class AvatarService {
           owner.login!,
         );
         if (shared != null) {
-          yield* shared;
+          yield* shared.map(
+            (rows) => rows
+                ?.map((row) => AvatarData.fromMap(row, confirmedOwnerRow: true))
+                .toList(),
+          );
           if (currentOwnerLogin() != owner) return;
         }
       }
@@ -672,7 +683,13 @@ class AvatarService {
           yield null;
         } else if (!kIsWeb || !snapshot.metadata.hasPendingWrites) {
           yield [
-            for (final doc in snapshot.docs) {...doc.data(), 'id': doc.id},
+            for (final doc in snapshot.docs)
+              AvatarData.fromMap(
+                {...doc.data(), 'id': doc.id},
+                confirmedOwnerRow:
+                    !snapshot.metadata.isFromCache &&
+                    !snapshot.metadata.hasPendingWrites,
+              ),
           ];
         }
       }
@@ -680,13 +697,12 @@ class AvatarService {
 
     Stream<List<AvatarData>?> read() async* {
       try {
-        await for (final rows in documents()) {
+        await for (final avatars in documents()) {
           if (currentOwnerLogin() != owner) return;
-          if (rows == null) {
+          if (avatars == null) {
             yield null;
             continue;
           }
-          final avatars = rows.map(AvatarData.fromMap).toList();
           session?.saveList(avatars);
           yield avatars;
         }

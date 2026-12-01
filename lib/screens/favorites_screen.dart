@@ -7,7 +7,9 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../models/avatar_data.dart';
 import '../services/account_profile_documents.dart';
 import '../services/public_avatar_service.dart';
-import '../theme/app_theme.dart';
+import 'package:provider/provider.dart';
+import '../services/localization_service.dart';
+import '../widgets/avatar_bookmark.dart';
 import '../widgets/app_drawer.dart';
 import 'deferred_avatar_chat.dart';
 
@@ -26,6 +28,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   bool _authReady = false;
   Stream<DocumentSnapshot<Map<String, dynamic>>>? _userChanges;
   List<String> _visibleIds = [];
+  final _removing = <String>{};
   PublicAvatarPages? _profiles;
 
   @override
@@ -49,6 +52,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                       !doc.metadata.hasPendingWrites,
                 );
       _visibleIds = [];
+      _removing.clear();
       _profiles = null;
     });
   }
@@ -148,7 +152,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Icon(
-                    Icons.favorite_border,
+                    Icons.star_border,
                     size: 64,
                     color: Colors.white.withValues(alpha: 0.3),
                   ),
@@ -160,14 +164,6 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                       fontSize: 16,
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Markiere Avatare mit ❤️ beim Entdecken',
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.4),
-                      fontSize: 13,
-                    ),
-                  ),
                 ],
               ),
             );
@@ -177,6 +173,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
           return StreamBuilder<List<AvatarData>?>(
             key: ObjectKey(profiles),
             stream: profiles.results,
+            initialData: profiles.initialData,
             builder: (context, avatarSnapshot) {
               if (avatarSnapshot.hasError) {
                 return Center(
@@ -216,124 +213,54 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   }
 
   Widget _buildFavoriteCard(AvatarData avatar) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1A1A1A),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: 0.1),
-          width: 1,
-        ),
-      ),
+    final photo = avatar.avatarImageUrl;
+    final removing = _removing.contains(avatar.id);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
       child: Material(
-        color: Colors.transparent,
+        color: const Color(0xFF1A1A1A),
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(16),
           onTap: () => _startConversation(avatar),
           child: Padding(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsetsDirectional.fromSTEB(10, 4, 4, 4),
             child: Row(
               children: [
-                // Avatar Bild 9:16
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: avatar.avatarImageUrl != null
-                      ? Image.network(
-                          avatar.avatarImageUrl!,
-                          width: 54,
-                          height: 96,
-                          fit: BoxFit.cover,
-                        )
-                      : Container(
-                          width: 54,
-                          height: 96,
-                          color: Colors.grey.shade800,
-                          child: Center(
-                            child: Text(
-                              avatar.firstName[0].toUpperCase(),
-                              style: const TextStyle(fontSize: 24),
-                            ),
+                  borderRadius: BorderRadius.circular(6),
+                  child: SizedBox.square(
+                    dimension: 36,
+                    child: photo == null || photo.isEmpty
+                        ? const Icon(Icons.person_outline)
+                        : Image.network(
+                            photo,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) =>
+                                const Icon(Icons.person_outline),
                           ),
-                        ),
-                ),
-                const SizedBox(width: 16),
-                // Info
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '${avatar.firstName} ${avatar.nickname != null ? '"${avatar.nickname}"' : ''} ${avatar.lastName ?? ''}',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      if (avatar.role != null)
-                        Text(
-                          avatar.role!,
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.6),
-                            fontSize: 13,
-                          ),
-                        ),
-                      const SizedBox(height: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.transparent,
-                          border: Border.all(color: Colors.white, width: 1),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: const Text(
-                          'Conversation starten',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                    ],
                   ),
                 ),
-                // Entfernen Button - Herz mit GMBC Gradient
-                GestureDetector(
-                  onTap: () => _removeFavorite(avatar.id),
-                  child: SizedBox(
-                    width: 28,
-                    height: 28,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        // Weißer 1px-Rand (Outline)
-                        const Icon(
-                          Icons.favorite_border,
-                          color: Colors.white,
-                          size: 26,
-                        ),
-                        // Herzfüllung mit GMBC-Gradient
-                        ShaderMask(
-                          shaderCallback: (bounds) => const LinearGradient(
-                            colors: [
-                              Color(0xFFE91E63), // Magenta
-                              AppColors.lightBlue, // Blue
-                              Color(0xFF00E5FF), // Cyan
-                            ],
-                          ).createShader(bounds),
-                          child: const Icon(
-                            Icons.favorite,
-                            color: Colors.white,
-                            size: 24,
-                          ),
-                        ),
-                      ],
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    avatar.displayName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                Semantics(
+                  container: true,
+                  toggled: !removing,
+                  child: IconButton(
+                    tooltip: context.watch<LocalizationService>().t(
+                      'avatars.details.removeTooltip',
                     ),
+                    onPressed: removing
+                        ? null
+                        : () => _removeFavorite(avatar.id),
+                    icon: AvatarFavoriteStar(selected: !removing),
                   ),
                 ),
               ],
@@ -350,7 +277,8 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
   Future<void> _removeFavorite(String avatarId) async {
     final userId = FirebaseAuth.instance.currentUser?.uid;
-    if (userId == null || userId != _owner) return;
+    if (userId == null || userId != _owner || !_removing.add(avatarId)) return;
+    setState(() {});
 
     try {
       await FirebaseFirestore.instance.collection('users').doc(userId).update({
@@ -372,6 +300,10 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
         );
+      }
+    } finally {
+      if (mounted && userId == _owner) {
+        setState(() => _removing.remove(avatarId));
       }
     }
   }

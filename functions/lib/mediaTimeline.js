@@ -102,6 +102,27 @@ async function linkedMedia(tx, avatar, type, id, exact) {
     const matches = groups.flat();
     return matches.length === 1 ? matches[0] : null;
 }
+async function readDocuments(tx, refs) {
+    const pending = [...refs.values()];
+    const documents = [];
+    for (let start = 0; start < pending.length; start += 100) {
+        documents.push(...await tx.getAll(...pending.slice(start, start + 100)));
+    }
+    return documents;
+}
+function mediaLink(item, asset) {
+    var _a, _b, _c;
+    const types = [item.type, item.mediaType, asset === null || asset === void 0 ? void 0 : asset.type, asset === null || asset === void 0 ? void 0 : asset.mediaType].filter(t => t != null);
+    const type = types[0];
+    if (types.some(t => t !== type))
+        return null;
+    const documentId = (_a = asset === null || asset === void 0 ? void 0 : asset.mediaDocumentId) !== null && _a !== void 0 ? _a : item.mediaDocumentId;
+    const id = (_c = (_b = documentId !== null && documentId !== void 0 ? documentId : asset === null || asset === void 0 ? void 0 : asset.mediaId) !== null && _b !== void 0 ? _b : item.mediaId) !== null && _c !== void 0 ? _c : item.assetId;
+    if (!(0, mediaPricing_1.validMediaId)(id))
+        return null;
+    const exact = documentId != null;
+    return { type, id, exact, key: JSON.stringify([type, id, exact]) };
+}
 function sellerReadyForSales(profile) {
     var _a;
     if (!(profile === null || profile === void 0 ? void 0 : profile.payoutsEnabled) || profile.sellerDisconnecting || !profile.stripeConnectAccountId)
@@ -117,9 +138,41 @@ function requireReadySeller(profile) {
         throw new v1_1.https.HttpsError('failed-precondition', 'Der Anbieter muss zuerst sein Auszahlungskonto und seine Verkäuferdaten vervollständigen.');
     }
 }
-/** Only exact, currently published playlist occurrences can expose an offer to a buyer. */
-async function publishedItems(tx, uid, avatar, input, wanted) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t;
+const pageSize = 8;
+const compareId = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+async function firstOccurrences(tx, lists, page) {
+    var _a;
+    const after = page.after;
+    const groups = await Promise.all(lists.map(async (list) => {
+        let query = list.ref.collection('timelineItems').orderBy('order').orderBy(admin.firestore.FieldPath.documentId());
+        if (after) {
+            const side = compareId(list.id, after.playlistId);
+            if (side === 0)
+                query = query.startAfter(after.order, after.itemId);
+            else if (side < 0)
+                query = query.startAfter(after.order);
+            else
+                query = query.startAt(after.order);
+        }
+        return (await tx.get(query.limit(pageSize + 1))).docs.map(doc => ({
+            doc, cursor: { order: doc.get('order'), playlistId: list.id, itemId: doc.id },
+        }));
+    }));
+    const ordered = groups.flat().sort((a, b) => a.cursor.order - b.cursor.order ||
+        compareId(a.cursor.playlistId, b.cursor.playlistId) || compareId(a.doc.id, b.doc.id));
+    if (ordered.length > pageSize)
+        page.next = ordered[pageSize - 1].cursor;
+    const byList = new Map();
+    for (const { doc, cursor } of ordered.slice(0, pageSize)) {
+        const docs = (_a = byList.get(cursor.playlistId)) !== null && _a !== void 0 ? _a : [];
+        docs.push(doc);
+        byList.set(cursor.playlistId, docs);
+    }
+    return byList;
+}
+/** Only currently published occurrences can expose an offer to a buyer. */
+async function publishedItems(tx, uid, avatar, input, wanted, page) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q;
     const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
     if (avatar.get('deleting') || (!owner && !(0, avatarPublication_1.isLiveAvatar)(avatar)))
         throw new v1_1.https.HttpsError('permission-denied', 'Avatar is private');
@@ -133,17 +186,26 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
         throw new v1_1.https.HttpsError('invalid-argument', 'Invalid publication reference');
     const users = avatar.ref.firestore.collection('users');
     const buyer = uid ? users.doc(uid) : null;
-    const profile = buyer ? (_b = (await tx.get(buyer)).data()) !== null && _b !== void 0 ? _b : {} : {};
-    let sellerReady = false;
-    let sellerDisclosure = null;
-    if (!wanted) {
-        const sellerId = avatar.get('userId');
-        if ((0, mediaPricing_1.validMediaId)(sellerId)) {
-            const seller = sellerId === uid ? profile : (_c = (await tx.get(users.doc(sellerId))).data()) !== null && _c !== void 0 ? _c : {};
-            sellerDisclosure = (0, sellerDisclosure_1.publicSeller)(seller.sellerDisclosure);
-            sellerReady = sellerReadyForSales(seller) && !!sellerDisclosure;
-        }
-    }
+    const collection = avatar.ref.collection('playlists');
+    const [buyerDoc, lists] = await Promise.all([
+        buyer ? tx.get(buyer) : null,
+        specified ? tx.get(collection.doc(input.playlistId)).then(p => [p]) : tx.get(collection).then(q => q.docs),
+    ]);
+    const profile = (_b = buyerDoc === null || buyerDoc === void 0 ? void 0 : buyerDoc.data()) !== null && _b !== void 0 ? _b : {};
+    const now = Date.now();
+    const day = new Date(now + offset * 60000).getUTCDay() || 7;
+    const eligible = lists.filter(playlist => {
+        const p = playlist.data();
+        if (!p || p.timelineEnabled === false)
+            return false;
+        return owner ? Array.isArray(p.weeklySchedules) && p.weeklySchedules.some((e) => Number(e === null || e === void 0 ? void 0 : e.weekday) === day)
+            : active(p, profile, offset, now);
+    });
+    if (!eligible.length)
+        return [];
+    const window = page ? await firstOccurrences(tx, eligible, page) : null;
+    if ((window === null || window === void 0 ? void 0 : window.size) === 0)
+        return [];
     const historical = new Map();
     function remember(row, fallbackId) {
         var _a, _b, _c;
@@ -155,69 +217,116 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
         records.push(row);
         historical.set(key, records);
     }
-    if (!wanted && buyer) {
-        for (const table of ['purchased_media', 'moments']) {
-            const records = await tx.get(buyer.collection(table).where('avatarId', '==', avatar.id));
-            records.docs.forEach(doc => remember({ ...doc.data(), recordedAt: doc.createTime }, table === 'purchased_media' ? doc.id : undefined));
-        }
-    }
-    const collection = avatar.ref.collection('playlists');
-    const lists = specified ? [await tx.get(collection.doc(input.playlistId))] : (await tx.get(collection)).docs;
+    const sellerId = avatar.get('userId');
+    const seller = !wanted && (0, mediaPricing_1.validMediaId)(sellerId) && sellerId !== uid ? tx.get(users.doc(sellerId)) : buyerDoc;
+    const history = !wanted && !page && buyer ? ['purchased_media', 'moments'].map(async (table) => {
+        const records = await tx.get(buyer.collection(table).where('avatarId', '==', avatar.id));
+        for (const doc of records.docs)
+            remember({ ...doc.data(), recordedAt: doc.createTime }, table === 'purchased_media' ? doc.id : undefined);
+    }) : [];
+    const sellerTerms = Promise.resolve(seller).then(doc => {
+        const data = !wanted && (0, mediaPricing_1.validMediaId)(sellerId) ? doc === null || doc === void 0 ? void 0 : doc.data() : undefined;
+        const sellerDisclosure = (0, sellerDisclosure_1.publicSeller)(data === null || data === void 0 ? void 0 : data.sellerDisclosure);
+        return { sellerDisclosure, sellerReady: !!sellerDisclosure && sellerReadyForSales(data) };
+    });
+    const details = Promise.all([sellerTerms, ...history]);
     const result = [];
-    const assets = new Map();
     const sources = new Map();
     const aliases = new Map();
-    for (const playlist of lists) {
+    const confirmationLists = [];
+    for (const playlist of eligible) {
+        if (!wanted && buyer)
+            confirmationLists.push(playlist.ref);
+        const pageItems = window === null || window === void 0 ? void 0 : window.get(playlist.id);
+        if (window && !pageItems)
+            continue;
         const p = playlist.data();
-        if (!p || p.timelineEnabled === false)
-            continue;
-        if (owner) {
-            const day = new Date(Date.now() + offset * 60000).getUTCDay() || 7;
-            if (!Array.isArray(p.weeklySchedules) || !p.weeklySchedules.some((e) => Number(e === null || e === void 0 ? void 0 : e.weekday) === day))
-                continue;
-        }
-        else if (!active(p, profile, offset))
-            continue;
-        if (!wanted && buyer) {
-            const confirmed = await tx.get(playlist.ref.collection('confirmedItems').where('userId', '==', uid));
-            confirmed.docs.forEach(doc => remember({ ...doc.data(), recordedAt: doc.createTime }));
-        }
         const occurrences = playlist.ref.collection('timelineItems');
-        const items = specified ? [await tx.get(occurrences.doc(input.itemId))] : (await tx.get(occurrences.orderBy('order'))).docs;
+        const [[{ sellerDisclosure, sellerReady }], confirmed, items] = await Promise.all([details,
+            Promise.all(confirmationLists.splice(0).map(ref => tx.get(ref.collection('confirmedItems').where('userId', '==', uid)))), pageItems !== null && pageItems !== void 0 ? pageItems : (specified ? tx.get(occurrences.doc(input.itemId)).then(doc => [doc]) : tx.get(occurrences.orderBy('order')).then(q => q.docs)),
+        ]);
+        for (const snapshot of confirmed) {
+            snapshot.docs.forEach(doc => remember({ ...doc.data(), recordedAt: doc.createTime }));
+        }
+        const assetRefs = new Map();
         for (const snap of items) {
             const item = snap.data();
             if (!item || item.activity === false || !(0, mediaPricing_1.validMediaId)(item.assetId))
                 continue;
-            const assetRef = playlist.ref.collection('timelineAssets').doc(item.assetId);
-            if (!assets.has(assetRef.path))
-                assets.set(assetRef.path, (await tx.get(assetRef)).data());
-            const asset = assets.get(assetRef.path);
-            if (!asset && !owner)
+            assetRefs.set(item.assetId, playlist.ref.collection('timelineAssets').doc(item.assetId));
+        }
+        const assets = new Map((wanted ? [] : await readDocuments(tx, assetRefs)).map(doc => [doc.id, doc.data()]));
+        const mediaRefs = new Map();
+        const links = new Map();
+        if (!wanted)
+            for (const snap of items) {
+                const item = snap.data();
+                if (!item || item.activity === false || !assetRefs.has(item.assetId))
+                    continue;
+                const asset = assets.get(item.assetId);
+                const link = asset || owner ? mediaLink(item, asset) : null;
+                links.set(snap.id, link);
+                if ((link === null || link === void 0 ? void 0 : link.exact) && Object.prototype.hasOwnProperty.call(mediaPricing_1.mediaFolders, link.type) && !sources.has(link.key)) {
+                    mediaRefs.set(link.key, avatar.ref.collection(mediaPricing_1.mediaFolders[link.type]).doc(link.id));
+                }
+            }
+        const direct = new Map((await readDocuments(tx, mediaRefs)).map(doc => [doc.ref.path, doc]));
+        async function resolve(link) {
+            if (!sources.has(link.key)) {
+                const ref = mediaRefs.get(link.key);
+                const doc = ref && direct.get(ref.path);
+                sources.set(link.key, doc ? (doc.exists ? { doc, type: link.type } : null)
+                    : await linkedMedia(tx, avatar.ref, link.type, link.id, link.exact));
+            }
+            return sources.get(link.key);
+        }
+        if (page && buyer) {
+            const unique = new Map([...links.values()].filter(link => !!link).map(link => [link.key, link]));
+            const found = await Promise.all([...unique.values()].map(resolve));
+            const ids = [...new Set(found.flatMap(media => media ? [media.doc.get('id') || media.doc.id] : []))];
+            if (ids.length) {
+                const owned = buyer.collection('purchased_media');
+                const oldIds = ids.filter(mediaPricing_1.validMediaId);
+                const receipts = await Promise.all([
+                    tx.get(owned.where('mediaId', 'in', ids)),
+                    tx.get(buyer.collection('moments').where('mediaId', 'in', ids)),
+                    oldIds.length ? tx.get(owned.where(admin.firestore.FieldPath.documentId(), 'in', oldIds)) : null,
+                ]);
+                const seen = new Set();
+                for (const q of receipts)
+                    for (const doc of (_c = q === null || q === void 0 ? void 0 : q.docs) !== null && _c !== void 0 ? _c : []) {
+                        if (doc.get('avatarId') !== avatar.id || seen.has(doc.ref.path))
+                            continue;
+                        seen.add(doc.ref.path);
+                        remember({ ...doc.data(), recordedAt: doc.createTime }, doc.ref.parent.id === 'purchased_media' ? doc.id : undefined);
+                    }
+            }
+        }
+        for (const snap of items) {
+            const item = snap.data();
+            if (!item || item.activity === false || !assetRefs.has(item.assetId))
                 continue;
-            const declaredTypes = [item.type, item.mediaType, asset === null || asset === void 0 ? void 0 : asset.type, asset === null || asset === void 0 ? void 0 : asset.mediaType].filter(t => t != null);
-            const type = declaredTypes[0];
-            if (declaredTypes.some(t => t !== type))
+            let link = links.get(snap.id);
+            if (wanted) {
+                if (!assets.has(item.assetId))
+                    assets.set(item.assetId, (await tx.get(assetRefs.get(item.assetId))).data());
+                const asset = assets.get(item.assetId);
+                link = asset || owner ? mediaLink(item, asset) : null;
+            }
+            if (!link)
                 continue;
-            const documentId = (_d = asset === null || asset === void 0 ? void 0 : asset.mediaDocumentId) !== null && _d !== void 0 ? _d : item.mediaDocumentId;
-            const id = (_f = (_e = documentId !== null && documentId !== void 0 ? documentId : asset === null || asset === void 0 ? void 0 : asset.mediaId) !== null && _e !== void 0 ? _e : item.mediaId) !== null && _f !== void 0 ? _f : item.assetId;
-            if (!(0, mediaPricing_1.validMediaId)(id))
-                continue;
-            const exact = documentId != null;
-            const sourceKey = JSON.stringify([type, id, exact]);
-            if (!sources.has(sourceKey))
-                sources.set(sourceKey, await linkedMedia(tx, avatar.ref, type, id, exact));
-            const found = sources.get(sourceKey);
+            const found = await resolve(link);
             if (!found || (wanted && (found.type !== wanted.mediaType || found.doc.id !== wanted.documentId)))
                 continue;
             if (wanted)
                 return [true];
             const m = found.doc.data();
             const logical = m.id || found.doc.id;
-            const receipts = [...((_g = historical.get(JSON.stringify([found.type, logical]))) !== null && _g !== void 0 ? _g : []),
-                ...((_h = historical.get(JSON.stringify(['', logical]))) !== null && _h !== void 0 ? _h : [])];
+            const receipts = [...((_d = historical.get(JSON.stringify([found.type, logical]))) !== null && _d !== void 0 ? _d : []),
+                ...((_e = historical.get(JSON.stringify(['', logical]))) !== null && _e !== void 0 ? _e : [])];
             let purchased = false;
             for (const receipt of receipts) {
-                const known = (0, mediaPricing_1.historicalMatch)(receipt, found.doc.id, (_j = found.doc.createTime) === null || _j === void 0 ? void 0 : _j.toMillis(), [m.url, m.trimOriginalUrl, m.trimSourceUrl, m.cropOriginalUrl, m.cropSourceUrl], found.doc.createTime);
+                const known = (0, mediaPricing_1.historicalMatch)(receipt, found.doc.id, (_f = found.doc.createTime) === null || _f === void 0 ? void 0 : _f.toMillis(), [m.url, m.trimOriginalUrl, m.trimSourceUrl, m.cropOriginalUrl, m.cropSourceUrl], found.doc.createTime);
                 if (known === true) {
                     purchased = true;
                     break;
@@ -239,7 +348,7 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
                 continue;
             let price;
             try {
-                price = (0, mediaPricing_1.mediaPrice)(m, (_l = (_k = avatar.data()) === null || _k === void 0 ? void 0 : _k.globalPricing) === null || _l === void 0 ? void 0 : _l[found.type]);
+                price = (0, mediaPricing_1.mediaPrice)(m, (_h = (_g = avatar.data()) === null || _g === void 0 ? void 0 : _g.globalPricing) === null || _h === void 0 ? void 0 : _h[found.type]);
             }
             catch (error) {
                 if (error instanceof v1_1.https.HttpsError && error.code === 'failed-precondition')
@@ -247,7 +356,7 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
                 throw error;
             }
             const restricted = !owner && price.cents > 0;
-            const thumb = restricted ? separatePreviewUrl(m.thumbUrl, m.url) : (_m = m.thumbUrl) !== null && _m !== void 0 ? _m : null;
+            const thumb = restricted ? separatePreviewUrl(m.thumbUrl, m.url) : (_j = m.thumbUrl) !== null && _j !== void 0 ? _j : null;
             const covers = (Array.isArray(m.coverImages) ? m.coverImages : []).flatMap(c => {
                 var _a, _b;
                 if (!c)
@@ -258,15 +367,15 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
                 return url || thumbUrl ? [{ url: url !== null && url !== void 0 ? url : thumbUrl, thumbUrl: thumbUrl !== null && thumbUrl !== void 0 ? thumbUrl : url, aspectRatio: (_a = c.aspectRatio) !== null && _a !== void 0 ? _a : 1, index: (_b = c.index) !== null && _b !== void 0 ? _b : 0 }] : [];
             });
             const url = owner || !price.cents ? m.url : found.type === 'image' ? thumb : '';
-            result.push({ playlistId: playlist.id, itemId: snap.id, order: (_o = item.order) !== null && _o !== void 0 ? _o : 0,
+            result.push({ playlistId: playlist.id, itemId: snap.id, order: (_k = item.order) !== null && _k !== void 0 ? _k : 0,
                 avatarName,
                 sellerReady, ...(price.cents > 0 && sellerDisclosure && { sellerDisclosure }),
                 minDropdown: (typeof item.delaySec === 'number' && item.delaySec > 0
-                    ? Math.max(1, Math.round(item.delaySec / 60)) : (_q = (_p = item.minDropdown) !== null && _p !== void 0 ? _p : item.minutes) !== null && _q !== void 0 ? _q : 1), timelineLoop: p.timelineLoop === true,
+                    ? Math.max(1, Math.round(item.delaySec / 60)) : (_m = (_l = item.minDropdown) !== null && _l !== void 0 ? _l : item.minutes) !== null && _m !== void 0 ? _m : 1), timelineLoop: p.timelineLoop === true,
                 timelineShowAsDuration: p.timelineShowAsDuration === true, documentId: found.doc.id,
                 media: { id: m.id || found.doc.id, avatarId: avatar.id, type: found.type,
-                    url: url || '', thumbUrl: thumb, originalFileName: (_r = m.originalFileName) !== null && _r !== void 0 ? _r : null,
-                    aspectRatio: (_s = m.aspectRatio) !== null && _s !== void 0 ? _s : null, durationMs: (_t = m.durationMs) !== null && _t !== void 0 ? _t : null,
+                    url: url || '', thumbUrl: thumb, originalFileName: (_o = m.originalFileName) !== null && _o !== void 0 ? _o : null,
+                    aspectRatio: (_p = m.aspectRatio) !== null && _p !== void 0 ? _p : null, durationMs: (_q = m.durationMs) !== null && _q !== void 0 ? _q : null,
                     coverImages: covers, price: price.price, currency: price.currency, creditPriceEurCents: price.credits,
                     isFree: price.cents === 0 } });
         }
@@ -279,6 +388,17 @@ exports.getMediaTimelineOffers = v1_1.https.onCall(async (data, context) => {
         throw new v1_1.https.HttpsError('invalid-argument', 'Invalid avatar');
     const uid = ((_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.token) === null || _b === void 0 ? void 0 : _b.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) === 'anonymous' ? null : (_e = (_d = context.auth) === null || _d === void 0 ? void 0 : _d.uid) !== null && _e !== void 0 ? _e : null;
     const db = admin.firestore();
-    return db.runTransaction(async (tx) => publishedItems(tx, uid, await tx.get(db.collection('avatars').doc(data.avatarId)), data), { readOnly: true });
+    const after = data.after;
+    if (data.paged === true && (data.playlistId != null || data.itemId != null ||
+        (after != null && (!Number.isFinite(after.order) || !(0, mediaPricing_1.validMediaId)(after.playlistId) || !(0, mediaPricing_1.validMediaId)(after.itemId))))) {
+        throw new v1_1.https.HttpsError('invalid-argument', 'Invalid timeline page');
+    }
+    return db.runTransaction(async (tx) => {
+        var _a;
+        const avatar = await tx.get(db.collection('avatars').doc(data.avatarId));
+        const page = data.paged === true ? { after } : undefined;
+        const items = await publishedItems(tx, uid, avatar, data, undefined, page);
+        return page ? { items, next: (_a = page.next) !== null && _a !== void 0 ? _a : null } : items;
+    }, { readOnly: true });
 });
 //# sourceMappingURL=mediaTimeline.js.map

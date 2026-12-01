@@ -143,7 +143,7 @@ flutter:
     - assets/screenshots/
     - assets/scraped/data/
     - assets/lang/
-    - assets/community/panel.html
+    - assets/community/avatar_panel_v2.html
     - assets/legal/
   generate: true
 

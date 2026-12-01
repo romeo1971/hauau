@@ -35,6 +35,15 @@
         return !!stamp && /^\d+$/.test(stamp) && Number(stamp) <= Date.now();
       } catch { return false; }
     }
+    function syncHomeIntro(host, project) {
+      const content = host.querySelector('[data-directory-content]');
+      if (!content) return;
+      if (homeDirectoryWasEmpty(project)) {
+        if (!content.firstElementChild) content.append(document.getElementById('home-empty').content.cloneNode(true));
+      } else if (content.firstElementChild) {
+        content.replaceChildren();
+      }
+    }
     // A previously visited owner area can paint its public navigation before
     // Firebase restores the session. No account data is read or displayed here.
     const returningOwnerShell = (() => {
@@ -77,6 +86,7 @@
       @font-face { font-family:'Plus Jakarta Sans'; src:url('assets/assets/fonts/PlusJakartaSans-Italic.ttf') format('truetype'); font-weight:200 800; font-style:italic; font-display:block; }
       #home-start, .hauau-avatar-list { position:fixed; inset:0; z-index:10; overflow:auto; color:white; font:16px 'Plus Jakarta Sans',sans-serif; }
       #home-start main { position:relative; box-sizing:border-box; width:min(100%,430px); min-height:100%; margin:auto; padding:0 0 calc(64px + env(safe-area-inset-bottom,0px)); background:#000; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; }
+      #home-start [data-directory-content] { display:contents; }
       #home-start [data-home-menu] { position:absolute; top:4px; left:4px; display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; border-radius:50%; background:transparent; color:white; cursor:pointer; }
       #home-start [data-home-menu] svg { width:24px; height:24px; }
       #home-start img { width:240px; height:240px; object-fit:contain; }
@@ -169,7 +179,7 @@
   <title>hauau - HOW•ARE•U</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
-  <link rel="preload" href="avatar-list-start.js?navigation=16" as="script">
+  <link rel="preload" href="avatar-list-start.js?navigation=17" as="script">
   <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="manifest" href="manifest.json">
@@ -197,11 +207,14 @@
   </template>
   <template id="home-intro">
     <main><button data-home-menu type="button" aria-haspopup="menu" aria-label="Menü"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
+      <div data-directory-content></div>
+    </main>
+  </template>
+  <template id="home-empty">
       <img src="assets/assets/logo/logo_hauau.png" alt="hauau" width="240" height="240">
       <h1 data-label="avatars.introTitle">Dein Avatar in 2 Minuten</h1>
       <p data-label="avatars.introHint">Lade dein Profilfoto hoch, um zu starten.</p>
-      <small hidden>Noch keine öffentlichen Avatare</small>
-    </main>
+      <small>Noch keine öffentlichen Avatare</small>
   </template>
   <nav class="hauau-start-nav" hidden>
     <a href="#/home"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M12 5.69l5 4.5V18h-2v-6H9v6H7v-7.81l5-4.5M12 3L2 12h3v8h6v-6h2v6h6v-8h3L12 3z"/><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg><span data-label="navigation.home">Startseite</span></a>
@@ -248,7 +261,7 @@
       host.id = home ? 'home-start' : initialRoute === '#/avatar-list' ? 'avatar-list-start' : 'section-start';
       if (home) {
         host.append(document.querySelector('#home-intro').content.cloneNode(true));
-        host.querySelector('small').hidden = !homeDirectoryWasEmpty();
+        syncHomeIntro(host);
         host.onclick = event => {
           if ((initialRoute === '#/explore' || returningOwnerShell) && event.target.closest('[data-home-menu]')) {
             host.dataset.openMenu = 'true';
@@ -287,7 +300,7 @@
     })();
   </script>
   <script src="owner-avatar-connection.js?v=2" defer></script>
-  <script src="avatar-list-start.js?navigation=16" defer></script>
+  <script src="avatar-list-start.js?navigation=17" defer></script>
   <script>
     function loadOnDemand(url, configure) {
       let pending;

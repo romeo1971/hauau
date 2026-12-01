@@ -797,6 +797,15 @@
       cursor: pointer;
     }
 #rail{position:static;align-items:center}#overlayComments .sheet.sheet-comments .sheet-close{display:block;color:#222;z-index:5} .sheet{background:white} @media(prefers-reduced-motion:reduce){.sheet{animation:none!important}}
+    #rail { gap: clamp(2px, calc((100vh - 156px) / 3), 7px); padding-top: 6px; }
+    .rail-group { display: contents; }
+    .community-loading .rail-group { visibility: hidden; }
+    #railFavorite { position: relative; width: 44px; }
+    #railFavorite path { fill: none; stroke: white; stroke-width: 1.8; stroke-linejoin: round; }
+    #railFavorite[aria-pressed="true"] path { fill: url(#favoriteGradient); stroke: url(#favoriteGradient); }
+    #railFavorite[aria-busy="true"]::after {
+      content: ''; position: absolute; bottom: 0; width: 14px; height: 1px; background: white;
+    }
     .card-media-caption-hit {
       display: block;
       flex: 1;
@@ -1096,7 +1105,21 @@
       </div>
     </div>
   </div>
-  <div class="card-side-actions" id="rail" hidden></div>
+  <div class="card-side-actions" id="rail" hidden>
+    <div id="railLike" class="rail-group"></div>
+    <button type="button" class="card-side-action" id="railFavorite" data-act="favorite" aria-pressed="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <defs>
+          <linearGradient id="favoriteGradient">
+            <stop offset="0" stop-color="var(--favorite-start)"/>
+            <stop offset="1" stop-color="var(--favorite-end)"/>
+          </linearGradient>
+        </defs>
+        <path d="m12 2.8 2.8 5.9 6.5 1-4.7 4.6 1.1 6.5-5.7-3.1-5.7 3.1 1.1-6.5-4.7-4.6 6.5-1z"/>
+      </svg>
+    </button>
+    <div id="railDiscussion" class="rail-group"></div>
+  </div>
   <div class="overlay" id="overlayComments" hidden role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="commentsSheetTitle">
     <div class="sheet sheet-comments">
       <span class="comments-sheet-handle" aria-hidden="true"></span>
@@ -1123,6 +1146,7 @@ const pending = new Map(), writes = new Set();
 const overlay = document.getElementById('overlayComments');
 const body = document.getElementById('commentsSheetBody');
 const rail = document.getElementById('rail');
+const favorite = rail.querySelector('#railFavorite');
 const tr = key => state.labels?.[key] || '';
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1692,12 +1716,25 @@ function drawRail() {
         '</span>' +
         '</button>';
     }
-rail.innerHTML=likeBadgeHtml+commentBadgeHtml+shareBadgeHtml;
+  document.getElementById('railLike').innerHTML = likeBadgeHtml;
+  document.getElementById('railDiscussion').innerHTML = commentBadgeHtml + shareBadgeHtml;
+  rail.classList.toggle('community-loading', !state.ready);
+  favorite.setAttribute('aria-label', tr('favorite'));
+  favorite.title = tr('favorite');
+  favorite.setAttribute('aria-pressed', String(state.favoriteSelected));
+  favorite.setAttribute('aria-busy', String(state.favoriteSaving));
+  favorite.disabled = !state.favoriteEnabled;
+  favorite.style.setProperty('--favorite-start', state.favoriteStart);
+  favorite.style.setProperty('--favorite-end', state.favoriteEnd);
 }
 rail.onclick=ev=>{
   const button=ev.target.closest('button');
   if(!button) return;
   const act=button.dataset.act;
+  if (act === 'favorite' && !writes.has('favorite')) {
+    writes.add('favorite');
+    rpc('favorite').catch(() => {}).finally(() => writes.delete('favorite'));
+  }
   if(act==='like') heart('entry',state.liked).catch(()=>{});
   if(act==='comments') rpc(currentUserUid?'open':'login').catch(()=>{});
   if(act==='share') rpc('share').catch(()=>{});
@@ -1759,7 +1796,7 @@ function update(next) {
   }
   document.getElementById('commentsSheetTitle').textContent=tr('commentsTitle');
   document.getElementById('commentsSheetClose').ariaLabel=tr('common.close');
-  rail.hidden=!!state.panel || !state.ready;
+  rail.hidden=!!state.panel;
   updateShare();
   if(!rail.hidden) drawRail();
   overlay.hidden=!state.open || !state.visible;

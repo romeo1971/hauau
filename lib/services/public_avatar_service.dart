@@ -77,7 +77,6 @@ class PublicAvatarPages {
     this.complete = false,
     this.oneRequestPerPage = false,
     this.emptyHint,
-    this.checkEmptyImmediately = false,
   });
 
   // True when the revision document exists. Each later event invalidates all pages.
@@ -86,7 +85,6 @@ class PublicAvatarPages {
   final bool complete;
   final bool oneRequestPerPage;
   final PublicDirectoryEmptyHint? emptyHint;
-  final bool checkEmptyImmediately;
   late final _results = StreamController<List<AvatarData>?>.broadcast(
     onListen: _listen,
     onCancel: _stop,
@@ -127,27 +125,10 @@ class PublicAvatarPages {
     final version = ++_subscriptionVersion;
     var firstRevision = true;
     final restored = initialData;
-    final probeEmpty = checkEmptyImmediately && restored == null;
-    final startingRevision = _revision;
-    bool? baselineExists;
-    bool? firstPageEmpty;
-    void validateAfterBaseline() {
-      if (baselineExists == null || firstPageEmpty == null) return;
-      // An existing revision may have been published between the page read
-      // and the initial listener snapshot. The callable has no server readTime.
-      if (baselineExists == true || firstPageEmpty == false) _requestPage();
-    }
-
     if (restored != null) _results.add(_latest = restored);
     _subscription = _changes().listen(
-      (hasRevision) {
+      (_) {
         if (version != _subscriptionVersion) return;
-        if (probeEmpty && firstRevision) {
-          firstRevision = false;
-          baselineExists = hasRevision;
-          validateAfterBaseline();
-          return;
-        }
         _reset();
         if (!firstRevision) emptyHint?.clear();
         if (!firstRevision || restored == null) {
@@ -165,26 +146,6 @@ class PublicAvatarPages {
         _fail(error, stack);
       },
     );
-
-    if (probeEmpty) {
-      Future<void> checkFirstPage() async {
-        try {
-          final page = await _readPage(null);
-          if (startingRevision != _revision) return;
-          firstPageEmpty = page.items.isEmpty && page.next == null;
-          if (firstPageEmpty == true) {
-            emptyHint?.confirm();
-            _results.add(_latest = const []);
-          }
-          // Only a read started after the baseline may publish actual profiles.
-          validateAfterBaseline();
-        } catch (error, stack) {
-          if (startingRevision == _revision) _fail(error, stack);
-        }
-      }
-
-      unawaited(checkFirstPage());
-    }
   }
 
   void _requestPage() {
@@ -383,7 +344,6 @@ class PublicAvatarService {
     },
     complete: complete,
     oneRequestPerPage: search != null,
-    checkEmptyImmediately: id == null && search == null && !complete,
     emptyHint: emptyHint,
   );
 

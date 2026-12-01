@@ -26,7 +26,7 @@ Future<bool> showTimelineCart(
     await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
-      isDismissible: false,
+      isDismissible: true,
       enableDrag: false,
       backgroundColor: const Color(0xFF1A1A1A),
       builder: (_) => ListenableBuilder(

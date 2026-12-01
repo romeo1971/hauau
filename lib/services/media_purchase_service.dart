@@ -15,6 +15,23 @@ class TimelineMediaOffer {
   TimelineMediaOffer(this.media, this.occurrence);
 }
 
+class TimelineOfferPage {
+  const TimelineOfferPage(this.items, this.next);
+  final List<TimelineMediaOffer> items;
+  final Map<String, dynamic>? next;
+
+  factory TimelineOfferPage.decode(dynamic data) {
+    final rows = (data is List ? data : data['items']) as List;
+    return TimelineOfferPage([
+      for (final row in rows)
+        TimelineMediaOffer(
+          AvatarMedia.fromMap(row['media'], documentId: row['documentId']),
+          row,
+        ),
+    ], data is Map ? data['next'] as Map<String, dynamic>? : null);
+  }
+}
+
 String mediaPurchaseError(Object error, LocalizationService localization) {
   if (error is FirebaseFunctionsException) {
     final details = error.details;
@@ -32,22 +49,29 @@ class MediaPurchaseService {
   final _firestore = FirebaseFirestore.instance;
   final _functions = FirebaseFunctions.instance;
 
-  Future<List<TimelineMediaOffer>> timeline(String avatarId) async {
+  Future<List<TimelineMediaOffer>> timeline(String avatarId) async =>
+      (await _offers(avatarId)).items;
+
+  Future<TimelineOfferPage> timelinePage(
+    String avatarId, {
+    Map<String, dynamic>? after,
+  }) => _offers(avatarId, paged: true, after: after);
+
+  Future<TimelineOfferPage> _offers(
+    String avatarId, {
+    bool paged = false,
+    Map<String, dynamic>? after,
+  }) async {
     final response = await _functions
         .httpsCallable('getMediaTimelineOffers')
         .call({
           'avatarId': avatarId,
+          if (paged) 'paged': true,
+          'after': ?after,
           'utcOffsetMinutes': DateTime.now().timeZoneOffset.inMinutes,
         });
     // The callable codec can return maps with Object? keys at nested levels.
-    final rows = jsonDecode(jsonEncode(response.data)) as List;
-    return [
-      for (final row in rows)
-        TimelineMediaOffer(
-          AvatarMedia.fromMap(row['media'], documentId: row['documentId']),
-          row,
-        ),
-    ];
+    return TimelineOfferPage.decode(jsonDecode(jsonEncode(response.data)));
   }
 
   Future<String> preview(

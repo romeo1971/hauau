@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 
 import '../models/avatar_data.dart';
 import '../widgets/deferred_route.dart';
+import '../widgets/chat_hero_video.dart';
 import '../services/owner_start_session.dart';
 import '../widgets/account_session_view.dart';
 import 'explore_screen.dart';
@@ -28,15 +29,36 @@ Future<void> openPrivateAvatar(
   arguments: visit,
 );
 
-void pushAvatarChat(BuildContext context, String avatarId) {
+typedef OwnerCardVisit = ({
+  OwnerLogin owner,
+  String id,
+  ImageProvider? portrait,
+  bool Function() stillVisible,
+  List<AvatarData>? Function() profiles,
+  HeroMediaPosition mediaPosition,
+  Listenable changes,
+});
+
+void pushAvatarChat(
+  BuildContext context,
+  String avatarId, {
+  OwnerCardVisit? card,
+}) {
   final location = Uri(
     path: '/avatar-chat',
     queryParameters: {'avatarId': avatarId},
   );
-  Navigator.of(context).pushNamed(location.toString(), arguments: avatarId);
+  Navigator.of(
+    context,
+  ).pushNamed(location.toString(), arguments: card ?? avatarId);
 }
 
-final avatarChatRoute = DeferredRoute(chat.loadLibrary, (context) {
+final _privateChat = DeferredRoute(
+  chat.loadLibrary,
+  (_) => chat.AvatarChatScreen(),
+);
+
+Widget buildAvatarChatRoute(BuildContext context) {
   final settings = ModalRoute.of(context)?.settings;
   final args = settings?.arguments;
   final id =
@@ -53,11 +75,21 @@ final avatarChatRoute = DeferredRoute(chat.loadLibrary, (context) {
   final visit = args is PrivateChatVisit && args.login == currentOwnerLogin()
       ? args
       : null;
-  final privateChat = chat.AvatarChatScreen(
-    avatarId: avatarId,
-    restoreHistory: true,
-    visit: visit,
-    fromFeed: privateMode && avatarId != null,
+  final ownerCard =
+      args is OwnerCardVisit &&
+          args.id == avatarId &&
+          args.owner == currentOwnerLogin()
+      ? args
+      : null;
+  final privateChat = _privateChat.build(
+    context,
+    builder: (_) => chat.AvatarChatScreen(
+      avatarId: avatarId,
+      restoreHistory: true,
+      visit: visit,
+      fromFeed: privateMode && avatarId != null,
+      mediaPosition: privateMode ? null : ownerCard?.mediaPosition,
+    ),
   );
   if (avatarId == null) return privateChat;
   if (privateMode)
@@ -72,12 +104,13 @@ final avatarChatRoute = DeferredRoute(chat.loadLibrary, (context) {
   return ExploreScreen(
     initialAvatarId: avatarId,
     publicEntry: true,
+    ownerCard: ownerCard,
     ownerTestView: AccountSessionView(
       ownerAvatarId: avatarId,
       child: privateChat,
     ),
   );
-});
+}
 
 Widget buildAvatarChatOverlay(
   BuildContext context, {

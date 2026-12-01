@@ -679,6 +679,7 @@ void replaceHomeTabRoute(String path) {
   final section =
       queryStart >= 0 &&
       const {
+        '#/avatar-chat',
         '#/media-gallery',
         '#/bol',
         '#/avatar-review-facts',

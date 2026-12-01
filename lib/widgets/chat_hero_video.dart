@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:video_player/video_player.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
@@ -8,10 +9,9 @@ class HeroMediaToggle extends StatelessWidget {
   const HeroMediaToggle({
     super.key,
     required this.photos,
-    required this.saving,
     required this.onPressed,
   });
-  final bool photos, saving;
+  final bool photos;
   final VoidCallback? onPressed;
 
   @override
@@ -20,16 +20,8 @@ class HeroMediaToggle extends StatelessWidget {
     tooltip: context.watch<LocalizationService>().t(
       photos ? 'gallery.menu.video' : 'campaignShop.photos',
     ),
-    icon: saving
-        ? const SizedBox.square(
-            dimension: 20,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: Colors.white,
-            ),
-          )
-        : Icon(photos ? Icons.videocam_outlined : Icons.photo_library_outlined),
-    onPressed: saving ? null : onPressed,
+    icon: Icon(photos ? Icons.videocam_outlined : Icons.photo_library_outlined),
+    onPressed: onPressed,
   );
 }
 
@@ -57,16 +49,114 @@ class AvatarHeaderShade extends StatelessWidget {
   );
 }
 
+/// Scoped to one signed-in navigation session. Only idle clips are evictable.
+/// Each platform view has one visible owner even while two routes overlap.
+class HeroVideoCache {
+  final _clips = <(String, String), _HeroClip>{};
+
+  _HeroClip _clip(String avatar, String url) {
+    final key = (avatar, url);
+    final existing = _clips.remove(key);
+    if (existing != null && !existing.failed) {
+      return _clips[key] = existing;
+    }
+    existing?.evict();
+    return _clips[key] = _HeroClip(url);
+  }
+
+  void prepare(String avatar, String url) {
+    final key = (avatar, url);
+    if (_clips.containsKey(key)) return;
+    _clip(avatar, url);
+    _trim();
+  }
+
+  _HeroClip _take(String avatar, String url, Object viewer) {
+    final clip = _clip(avatar, url)..viewer = viewer;
+    _trim();
+    return clip;
+  }
+
+  void _trim() {
+    final idle = _clips.keys
+        .where((key) => _clips[key]!.viewer == null)
+        .toList();
+    for (final key in idle.take(idle.length > 2 ? idle.length - 2 : 0)) {
+      _clips.remove(key)!.evict();
+    }
+  }
+
+  void clear() {
+    for (final clip in _clips.values) {
+      clip.evict();
+    }
+    _clips.clear();
+  }
+}
+
+class _HeroClip {
+  _HeroClip(String url)
+    : controller = VideoPlayerController.networkUrl(Uri.parse(url)) {
+    ready = _prepare();
+  }
+  final VideoPlayerController controller;
+  late final Future<void> ready;
+  Object? viewer;
+  bool initialized = false, failed = false, evicted = false, disposed = false;
+
+  Future<void> _prepare() async {
+    try {
+      await controller.initialize();
+      if (disposed) return;
+      await controller.setVolume(0);
+      if (disposed) return;
+      await controller.setLooping(true);
+      initialized = !disposed;
+    } catch (_) {
+      failed = true;
+    }
+  }
+
+  void evict() {
+    evicted = true;
+    if (viewer == null && !disposed) {
+      disposed = true;
+      unawaited(controller.dispose());
+    }
+  }
+}
+
+class HeroMediaPosition {
+  HeroMediaPosition({this.videos});
+  final HeroVideoCache? videos;
+  String? photoUrl;
+  String? _url;
+  Duration _position = Duration.zero;
+  Duration forUrl(String url) => _url == url ? _position : Duration.zero;
+  void remember(String url, Duration position) {
+    _url = url;
+    _position = position;
+  }
+}
+
 /// Plays the selected profile clip silently, without opening a live session.
 class ChatHeroVideo extends StatefulWidget {
   final String url;
   final bool active;
   final Widget fallback;
+  final HeroMediaPosition? resume;
+  final String avatarId;
+  final HeroVideoCache? videos;
+  final bool modeReady;
   const ChatHeroVideo({
     super.key,
     required this.url,
     required this.active,
     required this.fallback,
+    this.resume,
+    this.avatarId = '',
+    this.videos,
+    this.modeReady = true,
   });
   @override
   State<ChatHeroVideo> createState() => _ChatHeroVideoState();
@@ -74,38 +164,104 @@ class ChatHeroVideo extends StatefulWidget {
 
 class _ChatHeroVideoState extends State<ChatHeroVideo>
     with WidgetsBindingObserver {
-  VideoPlayerController? _video;
-  bool _ready = false;
-  bool _visible = true;
+  _HeroClip? _clip;
+  final _localCache = HeroVideoCache();
+  HeroVideoCache _cacheFor(ChatHeroVideo view) =>
+      view.videos ?? view.resume?.videos ?? _localCache;
+  bool _visible = false;
   bool _foreground = true;
+  bool _reportedPlaying = false;
+  bool _retriedAttachment = false;
+
+  bool get _wantsPlayback =>
+      _visible && _foreground && widget.active && widget.modeReady;
+
+  bool _canPlayIn(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      (kIsWeb && state == AppLifecycleState.inactive);
+
+  void _onPlaybackChanged() {
+    final clip = _clip;
+    if (clip == null || clip.viewer != this) return;
+    final value = clip.controller.value;
+    final interrupted = _reportedPlaying && !value.isPlaying;
+    _reportedPlaying = value.isPlaying;
+    if (!interrupted ||
+        !_wantsPlayback ||
+        _retriedAttachment ||
+        value.hasError ||
+        value.isCompleted) {
+      return;
+    }
+    // Moving a web video into its new platform view can asynchronously pause
+    // it after play() succeeded. Resume once after the new view is attached.
+    _retriedAttachment = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          identical(_clip, clip) &&
+          clip.viewer == this &&
+          _wantsPlayback) {
+        _sync();
+      }
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     final state = WidgetsBinding.instance.lifecycleState;
-    _foreground = state == null || state == AppLifecycleState.resumed;
+    _foreground = _canPlayIn(state);
   }
 
-  Future<void> _load(VideoPlayerController video) async {
-    try {
-      await video.initialize();
-      if (!mounted) return;
-      await video.setVolume(0);
-      if (!mounted) return;
-      await video.setLooping(true);
-      if (!mounted) return;
-      setState(() => _ready = true);
-      _sync();
-    } catch (_) {
-      /* Keep the profile photo if the clip is unavailable. */
+  void _release(ChatHeroVideo previous) {
+    final clip = _clip;
+    _clip = null;
+    if (clip == null) return;
+    clip.controller.removeListener(_onPlaybackChanged);
+    if (clip.viewer != this) return;
+    clip.viewer = null;
+    if (clip.initialized) {
+      previous.resume?.remember(previous.url, clip.controller.value.position);
+      if (clip.controller.value.isPlaying) {
+        unawaited(clip.controller.pause().catchError((Object _) {}));
+      }
     }
+    if (clip.evicted) clip.evict();
+    _cacheFor(previous)._trim();
+  }
+
+  Future<void> _whenReady(_HeroClip clip) async {
+    await clip.ready;
+    if (!mounted || clip.viewer != this || _clip != clip) return;
+    if (clip.initialized && clip.controller.value.position == Duration.zero) {
+      final position = widget.resume?.forUrl(widget.url) ?? Duration.zero;
+      if (position > Duration.zero &&
+          position < clip.controller.value.duration) {
+        try {
+          await clip.controller.seekTo(position);
+        } catch (_) {
+          // Some streams only support playback from the current position.
+        }
+      }
+    }
+    if (!mounted || clip.viewer != this || _clip != clip) return;
+    setState(() {});
+    _sync();
   }
 
   @override
   void didUpdateWidget(ChatHeroVideo oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active != oldWidget.active) _sync();
+    if (widget.active != oldWidget.active) _retriedAttachment = false;
+    if (oldWidget.url != widget.url ||
+        oldWidget.avatarId != widget.avatarId ||
+        _cacheFor(oldWidget) != _cacheFor(widget)) {
+      _release(oldWidget);
+    }
+    _sync();
   }
 
   @override
@@ -119,52 +275,80 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _foreground = state == AppLifecycleState.resumed;
-    _sync();
+    _foreground = _canPlayIn(state);
+    // Keep an attached browser video on a backgrounded tab and resume on focus.
+    setState(_sync);
   }
 
   void _sync() {
-    final play = widget.active && _visible && _foreground;
-    final video = _video;
-    if (video == null) {
-      if (play) {
-        final controller = VideoPlayerController.networkUrl(
-          Uri.parse(widget.url),
-        );
-        _video = controller;
-        unawaited(_load(controller));
-      }
+    if (!_visible) {
+      _release(widget);
       return;
     }
-    if (!_ready || play == video.value.isPlaying) return;
-    unawaited((play ? video.play() : video.pause()).catchError((Object _) {}));
+    var clip = _clip;
+    if (clip == null) {
+      if (!_foreground) return;
+      clip = _cacheFor(widget)._take(widget.avatarId, widget.url, this);
+      _clip = clip;
+      _retriedAttachment = false;
+      _reportedPlaying = clip.controller.value.isPlaying;
+      clip.controller.addListener(_onPlaybackChanged);
+      if (!clip.initialized) {
+        unawaited(_whenReady(clip));
+        return;
+      }
+    }
+    if (clip.viewer != this || !clip.initialized) return;
+    final video = clip.controller;
+    final play = _foreground && widget.active && widget.modeReady;
+    if (play != video.value.isPlaying) {
+      unawaited(
+        (play ? video.play() : video.pause()).catchError((Object _) {}),
+      );
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _video?.dispose();
+    _release(widget);
+    _localCache.clear();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final video = _video;
-    if (!widget.active || !_ready || video == null || video.value.hasError) {
-      return widget.fallback;
-    }
-    final size = video.value.size;
-    return ClipRect(
-      child: SizedBox.expand(
-        child: FittedBox(
-          fit: BoxFit.cover,
-          child: SizedBox(
-            width: size.width,
-            height: size.height,
-            child: VideoPlayer(video),
+    final clip = _clip;
+    final video = clip?.controller;
+    final playable =
+        clip?.viewer == this &&
+        clip?.initialized == true &&
+        video != null &&
+        !video.value.hasError;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (playable)
+          ClipRect(
+            child: FittedBox(
+              fit: BoxFit.cover,
+              child: SizedBox(
+                width: video.value.size.width,
+                height: video.value.size.height,
+                child: VideoPlayer(video),
+              ),
+            ),
           ),
+        Offstage(
+          key: const ValueKey('hero-photo'),
+          offstage:
+              !widget.modeReady ||
+              (widget.active &&
+                  clip?.failed != true &&
+                  video?.value.hasError != true),
+          child: SizedBox.expand(child: widget.fallback),
         ),
-      ),
+      ],
     );
   }
 }

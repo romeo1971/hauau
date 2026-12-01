@@ -148,6 +148,24 @@ void main() {
     },
   );
 
+  test('the opening photo belongs to the displayed card and sign-in', () {
+    final session = bind(alice);
+    final card = avatar('alice').copyWith(imageUrls: ['photo']);
+    session.saveList([card]);
+    final key = OwnerAvatarRow.live(card).photoKey(alice)!;
+    tab[key] = 'data:image/webp;base64,AQID';
+    expect(session.listPortrait(card.id)?.bytes, [1, 2, 3]);
+    expect(session.listPortrait('another'), isNull);
+    tab[key] = 'data:image/webp;base64,%';
+    expect(session.listPortrait(card.id), isNull);
+    tab[key] = 'data:image/webp;base64,AQID';
+    current = bob;
+    expect(session.listPortrait(card.id), isNull);
+    current = alice;
+    session.saveList([]);
+    expect(session.listPortrait(card.id), isNull);
+  });
+
   test('only finished rows carry a display preview for this sign-in', () {
     final first = bind(alice);
     first.saveProfile(true, 'card');

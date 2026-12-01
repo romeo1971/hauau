@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -215,6 +216,32 @@ class OwnerStartSession {
 
   void invalidateProfile() {
     if (isCurrent) _removeStorage('${_prefix}profile');
+  }
+
+  ({String key, Uint8List bytes})? listPortrait(String avatarId) {
+    final rows = _read('list');
+    if (rows is! List) return null;
+    final row = rows
+        .whereType<Map>()
+        .where((row) => row['id'] == avatarId)
+        .firstOrNull;
+    final key = row?['photoKey'];
+    if (key is! String || !key.startsWith(_portraitPrefix(owner))) return null;
+    final raw = _readStorage(key);
+    if (raw == null ||
+        !(raw.startsWith('data:image/webp;base64,') ||
+            raw.startsWith('data:image/png;base64,') ||
+            raw.startsWith('data:image/jpeg;base64,'))) {
+      return null;
+    }
+    try {
+      return (
+        key: key,
+        bytes: base64Decode(raw.substring(raw.indexOf(',') + 1)),
+      );
+    } on FormatException {
+      return null;
+    }
   }
 
   void invalidateList() {

@@ -368,7 +368,7 @@
 
   let search;
   let currentLabels = null;
-  const labelKeys = [...(listTemplate.innerHTML + homeTemplate.innerHTML + nav.innerHTML).matchAll(/data-label="([^"]+)"/g)].map(m => m[1]);
+  const labelKeys = [...(listTemplate.innerHTML + homeTemplate.innerHTML + document.getElementById('home-empty').innerHTML + nav.innerHTML).matchAll(/data-label="([^"]+)"/g)].map(m => m[1]);
   labelKeys.push('navigation.menu', 'avatars.setup.next', 'avatars.openChat');
   labelKeys.push('creatorLanding.heading', 'campaign.offers', 'profile', 'avatars.setup.back');
   function applyLabels(labels, code) {
@@ -500,7 +500,7 @@
       if (!passwordAccepted() || (route() !== '#/explore' && profile?.onboarded === false)) {
         delete host.dataset.openMenu;
       }
-      host.querySelector('small').hidden = !homeDirectoryWasEmpty(project);
+      syncHomeIntro(host, project);
       if (isRoot() && !profile?.onboarded) host.remove();
       return;
     }

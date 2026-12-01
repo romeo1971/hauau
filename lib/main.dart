@@ -154,7 +154,6 @@ Future<void> main() async {
 }
 
 final _deferredRoutes = <String, DeferredRoute>{
-  '/avatar-chat': avatarChatRoute,
   '/avatar-details': DeferredRoute(
     details.loadLibrary,
     (_) => details.AvatarDetailsScreen(),
@@ -642,9 +641,20 @@ class HauauApp extends StatelessWidget {
                 );
               }
               if (uri.path == '/avatar-chat') {
+                if (settings.arguments is OwnerCardVisit) {
+                  // The selected card and its player are already prepared. A
+                  // cross-fade would keep the old list intercepting taps.
+                  return PageRouteBuilder<void>(
+                    settings: settings,
+                    transitionDuration: Duration.zero,
+                    reverseTransitionDuration: Duration.zero,
+                    pageBuilder: (context, _, _) =>
+                        buildAvatarChatRoute(context),
+                  );
+                }
                 return MaterialPageRoute(
                   settings: settings,
-                  builder: avatarChatRoute.build,
+                  builder: buildAvatarChatRoute,
                 );
               }
               if (kIsWeb &&
@@ -778,8 +788,7 @@ class _ResumeRouterState extends State<_ResumeRouter>
   String? _lastHandledSessionId;
   bool _homeWasVisible = false;
   // AuthGate restores the sign-in. The requested return tab is known already.
-  late final _avatarParent =
-      kIsWeb && _isOwnerSection(Uri.tryParse(Uri.base.fragment) ?? Uri());
+  late final _entry = kIsWeb ? Uri.tryParse(Uri.base.fragment) : null;
 
   @override
   void initState() {
@@ -839,8 +848,15 @@ class _ResumeRouterState extends State<_ResumeRouter>
   Widget build(BuildContext context) {
     // On a direct avatar link the parent owns the guarded return destination.
     // Its list subscribes only when visible. Role resolution can run meanwhile.
-    if (_avatarParent)
+    if (_entry != null && _isOwnerSection(_entry)) {
       return const PasswordGate(child: AuthGate(initialTab: 1));
+    }
+    if (_entry?.path == '/avatar-chat' ||
+        _entry?.pathSegments.firstOrNull == 'feed') {
+      return const PasswordGate(
+        child: AuthGate(publicLanding: true, prepareAvatarReturn: true),
+      );
+    }
     if (!_homeWasVisible) {
       _homeWasVisible = ModalRoute.isCurrentOf(context) ?? true;
     }

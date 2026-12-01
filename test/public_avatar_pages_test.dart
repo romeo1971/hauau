@@ -1,8 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/avatar_data.dart';
+import 'package:sunriza26/screens/deferred_avatar_chat.dart';
+import 'package:sunriza26/screens/explore_screen.dart';
 import 'package:sunriza26/services/public_avatar_service.dart';
+import 'package:sunriza26/widgets/chat_hero_video.dart';
 
 Map<String, dynamic> profile(String id) => {'id': id, 'firstName': id};
 
@@ -24,7 +28,6 @@ void main() {
   void listen({
     bool complete = false,
     bool oneRequestPerPage = false,
-    bool checkEmptyImmediately = false,
     PublicDirectoryEmptyHint? hint,
   }) {
     feed = PublicAvatarPages(
@@ -36,7 +39,6 @@ void main() {
       },
       complete: complete,
       oneRequestPerPage: oneRequestPerPage,
-      checkEmptyImmediately: checkEmptyImmediately,
       emptyHint: hint,
     );
     subscription = feed.results.listen(
@@ -53,6 +55,93 @@ void main() {
     errors = [];
   });
   tearDown(() => changes.close());
+
+  testWidgets(
+    'confirmed owner card renders on first frame and reopens without a directory read',
+    (tester) async {
+      final revision = ValueNotifier(0);
+      addTearDown(revision.dispose);
+      final source = {
+        'id': 'dog',
+        'userId': 'owner',
+        'isPublic': true,
+        'firstName': 'hidden',
+        'nickname': 'Struppi',
+        'nicknamePublic': true,
+        'avatarImageUrl': 'cover',
+        'imageUrls': ['cover', 'public-photo', 'private-photo'],
+        'imageTimeline': {
+          'explorerVisible': {'public-photo': true},
+        },
+        'training': {'heroVideoUrl': 'clip', 'secret': 'private-setting'},
+      };
+      AvatarData owned(Map<String, dynamic> fields) =>
+          AvatarData.fromMap(fields, confirmedOwnerRow: true);
+      var row = owned(source);
+      expect(AvatarData.fromMap(source).ownerFeed('owner', 0), isNull);
+      expect(row.ownerFeed('someone-else', 0), isNull);
+      expect(
+        owned({...source, 'deleting': true}).ownerFeed('owner', 0),
+        isEmpty,
+      );
+      final projected = row.ownerFeed('owner', 4321)!.single;
+      expect(projected.privateChatUntilMs, 4321);
+      expect(projected.firstName, 'Avatar');
+      expect(projected.imageUrls, ['cover', 'public-photo']);
+      expect(projected.training, {'heroVideoUrl': 'clip'});
+
+      final card = (
+        owner: (project: 'dev', uid: 'owner', login: 1),
+        id: 'dog',
+        portrait: null,
+        changes: revision,
+        stillVisible: () => true,
+        profiles: () => row.ownerFeed('owner', 0),
+        mediaPosition: HeroMediaPosition(),
+      );
+      var reads = 0, subscriptions = 0;
+      final fallback = PublicAvatarPages(
+        () {
+          subscriptions++;
+          return changes.stream;
+        },
+        (_) async {
+          reads++;
+          return page(['public']);
+        },
+      );
+      Widget detail(OwnerCardVisit? visit) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: AvatarFeedProfiles(
+          pages: fallback,
+          ownerCard: visit,
+          builder: (_, state) => Text(
+            state.data == null
+                ? 'Loading'
+                : state.data!.firstOrNull?.displayName ?? 'Empty',
+          ),
+        ),
+      );
+      for (var visit = 0; visit < 3; visit++) {
+        await tester.pumpWidget(detail(card));
+        expect(find.text('Struppi'), findsOneWidget);
+        expect(subscriptions, 0);
+        expect(reads, 0);
+        await tester.pumpWidget(const SizedBox());
+      }
+      await tester.pumpWidget(detail(card));
+      row = owned({...source, 'isPublic': false});
+      revision.value++;
+      await tester.pump();
+      expect(find.text('Empty'), findsOneWidget);
+      expect(subscriptions, 0);
+      await tester.pumpWidget(detail(null));
+      expect(find.text('Loading'), findsOneWidget);
+      changes.add(true);
+      await tester.pump();
+      expect(reads, 1);
+    },
+  );
 
   test('private chat belongs to the public projection and is never saved', () {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -188,84 +277,22 @@ void main() {
     },
   );
 
-  for (final baselineFirst in [false, true]) {
-    test(
-      'first Home empty page overlaps baseline, baselineFirst=$baselineFirst',
-      () async {
-        listen(checkEmptyImmediately: true);
-        expect(requests, hasLength(1));
-        if (baselineFirst) changes.add(false);
-        requests.single.complete(page([]));
-        await drain();
-        expect(output.last, isEmpty);
-        if (!baselineFirst) changes.add(false);
-        await drain();
-        expect(requests, hasLength(1));
-        changes.add(true);
-        await drain();
-        expect(output.last, isNull);
-        requests.last.complete(page(['published']));
-        await drain();
-        expect(output.last, ['published']);
-        await subscription.cancel();
-      },
-    );
-  }
-
   test(
-    'Home keeps an early empty preview while checking an existing baseline',
+    'Home reads a single first page and discards a read racing a publication change',
     () async {
-      listen(checkEmptyImmediately: true);
-      requests.single.complete(page([]));
-      await drain();
+      listen();
+      expect(requests, isEmpty);
       changes.add(true);
-      expect(requests, hasLength(2));
-      expect(feed.initialData, isEmpty);
-      requests.last.complete(page(['published-between-requests']));
-      await drain();
-      expect(output.last, ['published-between-requests']);
-      await subscription.cancel();
-    },
-  );
-
-  test(
-    'Home drops speculative profiles and pages racing actual revisions',
-    () async {
-      listen(checkEmptyImmediately: true);
+      expect(requests, hasLength(1));
+      changes.add(true);
       requests.single.complete(page(['revoked']));
       await drain();
-      expect(output, isEmpty);
-      changes.add(true);
       expect(requests, hasLength(2));
-      changes.add(true);
-      requests.last.complete(page(['obsolete']));
-      await drain();
-      expect(requests, hasLength(3));
       requests.last.complete(page(['live']));
       await drain();
       expect(output.whereType<List<String>>(), [
         ['live'],
       ]);
-      await subscription.cancel();
-    },
-  );
-
-  test(
-    'an old Home probe cannot publish a result after retry or revocation',
-    () async {
-      listen(checkEmptyImmediately: true);
-      requests.single.completeError(StateError('offline'));
-      await drain();
-      expect(errors, hasLength(1));
-      feed.retry();
-      changes.add(false);
-      changes.add(true);
-      expect(requests, hasLength(3));
-      requests[2].complete(page(['live']));
-      await drain();
-      requests[1].complete(page([]));
-      await drain();
-      expect(feed.initialData!.single.id, 'live');
       await subscription.cancel();
     },
   );

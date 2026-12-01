@@ -24,6 +24,7 @@ import 'package:crypto/crypto.dart' show sha256;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import '../services/account_profile_documents.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/avatar_data.dart';
 import '../models/profile_media.dart';
@@ -67,6 +68,7 @@ final Map<String, DateTime> _globalActiveMuseTalkRooms = {};
 
 class AvatarChatScreen extends StatelessWidget {
   final PrivateChatVisit? visit;
+  final HeroMediaPosition? mediaPosition;
   final bool fromFeed;
   final String? avatarId; // Optional: Für Overlay-Chat
   final VoidCallback? onClose; // Optional: Für Overlay-Chat
@@ -78,6 +80,7 @@ class AvatarChatScreen extends StatelessWidget {
     this.onClose,
     this.restoreHistory = false,
     this.visit,
+    this.mediaPosition,
     this.fromFeed = false,
   });
 
@@ -88,6 +91,7 @@ class AvatarChatScreen extends StatelessWidget {
       onClose: onClose,
       restoreHistory: restoreHistory,
       visit: visit,
+      mediaPosition: mediaPosition,
       fromFeed: fromFeed,
       key: ValueKey(avatarId),
     ),
@@ -101,9 +105,11 @@ class _AccountChat extends StatefulWidget {
     this.onClose,
     required this.restoreHistory,
     required this.visit,
+    required this.mediaPosition,
     required this.fromFeed,
   });
   final PrivateChatVisit? visit;
+  final HeroMediaPosition? mediaPosition;
   final bool fromFeed;
   final bool restoreHistory;
   final String? avatarId;
@@ -245,7 +251,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   bool _heroRouteVisible = false;
   bool _heroForeground = true;
   bool? _viewerPhotos;
-  bool _savingHeroMode = false;
+  HeroMediaChoice? _heroChoice;
 
   bool get _hasHeroVideo =>
       !liveVoiceChat &&
@@ -274,10 +280,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
             ) ??
             false;
       } else {
-        final snapshot = await FirebaseFirestore.instance
-            .collection('users')
-            .doc(uid)
-            .get();
+        final snapshot =
+            AccountProfileDocuments.instance.confirmed(uid) ??
+            await FirebaseFirestore.instance.collection('users').doc(uid).get();
         final data = snapshot.data();
         if (data != null) {
           credits = walletCredits(data);
@@ -297,23 +302,31 @@ class _AvatarChatScreenState extends State<_AccountChat>
   Future<void> _toggleHeroMode() async {
     final previous = _viewerPhotos;
     final avatar = _avatarData?.id;
-    if (previous == null ||
-        avatar == null ||
-        !_canSwitchHero ||
-        _savingHeroMode) {
-      return;
-    }
-    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (previous == null || avatar == null || !_canSwitchHero) return;
+    final pending = _heroChoice;
+    final choice = pending ?? HeroMediaChoice(previous);
     setState(() {
-      _savingHeroMode = true;
-      _viewerPhotos = !previous;
+      choice.photos = !previous;
+      _viewerPhotos = choice.photos;
+      _heroChoice = choice;
     });
     _startImageTimer();
+    if (pending != null) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
     try {
-      await HeroMediaPreference.save(uid, avatar, !previous);
+      await choice.persist((photos) {
+        if (FirebaseAuth.instance.currentUser?.uid != uid) {
+          throw StateError('Account changed');
+        }
+        return HeroMediaPreference.save(uid, avatar, photos);
+      });
     } catch (_) {
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
-      setState(() => _viewerPhotos = previous);
+      if (!mounted ||
+          _heroChoice != choice ||
+          FirebaseAuth.instance.currentUser?.uid != uid) {
+        return;
+      }
+      setState(() => _viewerPhotos = choice.confirmed);
       _startImageTimer();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -323,7 +336,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
         ),
       );
     } finally {
-      if (mounted) setState(() => _savingHeroMode = false);
+      if (_heroChoice == choice) _heroChoice = null;
     }
   }
 
@@ -1418,7 +1431,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
         _currentBackgroundImage ?? _avatarData?.avatarImageUrl;
 
     // Wenn Chunks existieren: Nutze heroImageChunkUrl als Background
-    if (!_showHeroPhotos &&
+    if (!_hasHeroVideo &&
+        !_showHeroPhotos &&
         _hasIdleDynamics &&
         _cachedHeroChunkUrl != null &&
         _cachedHeroChunkUrl!.isNotEmpty) {
@@ -1458,7 +1472,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
               if (_canSwitchHero)
                 HeroMediaToggle(
                   photos: _showHeroPhotos,
-                  saving: _savingHeroMode,
                   onPressed: _viewerPhotos == null ? null : _toggleHeroMode,
                 ),
               Flexible(
@@ -2062,14 +2075,23 @@ class _AvatarChatScreenState extends State<_AccountChat>
     if (!liveVoiceChat) {
       final url = _avatarData?.training?['heroVideoUrl'] as String?;
       final image = backgroundImage == null
-          ? const SizedBox.shrink()
-          : Image.network(backgroundImage, fit: BoxFit.cover);
+          ? const SizedBox.expand()
+          : Image.network(
+              backgroundImage,
+              width: double.infinity,
+              height: double.infinity,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+            );
       return url == null || url.isEmpty
           ? image
           : ChatHeroVideo(
               key: ValueKey((_avatarData?.id, url)),
               url: url,
-              active: _viewerPhotos != null && !_showHeroPhotos,
+              avatarId: _avatarData!.id,
+              resume: widget.mediaPosition,
+              modeReady: _viewerPhotos != null,
+              active: !_showHeroPhotos,
               fallback: image,
             );
     }

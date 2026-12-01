@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'community_surface_native.dart'
     if (dart.library.html) 'community_surface_web.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -13,6 +14,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/localization_service.dart';
+import 'avatar_bookmark.dart';
 
 typedef _Doc = DocumentReference<Map<String, dynamic>>;
 
@@ -72,16 +74,23 @@ class CommunityActions extends StatefulWidget {
     required this.heading,
     required this.bio,
     required this.onPanel,
+    required this.timeline,
+    required this.favorite,
+    required this.socialButton,
   });
   static const double captionHeight = 78;
   final String avatarId, heading, bio;
+  final Widget timeline, socialButton;
+  final AvatarFavoriteButton favorite;
   final ValueChanged<bool> onPanel;
   @override
   State<CommunityActions> createState() => _CommunityActionsState();
 }
 
 class _CommunityActionsState extends State<CommunityActions> {
-  static final _source = rootBundle.loadString('assets/community/panel.html');
+  static final _source = rootBundle.loadString(
+    'assets/community/avatar_panel_v2.html',
+  );
   late final _ref = _feed(widget.avatarId);
   final _viewer = FirebaseAuth.instance.currentUser;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _summary, _heart;
@@ -291,6 +300,10 @@ class _CommunityActionsState extends State<CommunityActions> {
       switch (m['action']) {
         case 'ready':
           break;
+        case 'favorite':
+          if (!_expanded && widget.favorite.enabled) {
+            await widget.favorite.onPressed();
+          }
         case 'login':
           _login(context);
         case 'open':
@@ -473,13 +486,17 @@ class _CommunityActionsState extends State<CommunityActions> {
       'commentRequired': loc.t('feed.write'),
       'commentSendError': loc.t('campaignLook.designWaiting'),
       'shareListing': loc.t('campaignShop.share'),
+      'favorite': loc.t('navigation.favorites'),
       'more': mat.nextPageTooltip,
       'retry': loc.t('creatorLanding.retry'),
       'copy': loc.t('creatorLanding.copy'),
       'mail': loc.t('campaignShop.email'),
       'captionMore': mat.moreButtonTooltip,
     };
-    final state = jsonEncode({
+    final favoriteColors = AvatarFavoriteButton.gradientOf(context).colors;
+    String cssColor(Color color) =>
+        '#${color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
+    final state = {
       'ready': _data != null,
       'panel': _panel,
       'bio': widget.bio,
@@ -493,6 +510,8 @@ class _CommunityActionsState extends State<CommunityActions> {
       'hearts': _data?['hearts'] ?? 0,
       'count': _data?['comments'] ?? 0,
       'liked': _liked == true,
+      'favoriteStart': cssColor(favoriteColors.first),
+      'favoriteEnd': cssColor(favoriteColors.last),
       'rows': _rows,
       'likes': _likes,
       'more': _more,
@@ -500,15 +519,17 @@ class _CommunityActionsState extends State<CommunityActions> {
       'labels': labels,
       'lang': loc.activeCode,
       'rtl': Directionality.of(context) == TextDirection.rtl,
-    });
+    };
     return FutureBuilder(
       future: _source,
       builder: (context, snap) {
         final html = snap.data;
-        if (html == null) return const SizedBox.shrink();
+        final railBottom =
+            (widget.bio.isEmpty ? 8.0 : CommunityActions.captionHeight) - 20;
+
         return Stack(
           children: [
-            if (widget.bio.isNotEmpty)
+            if (html != null && widget.bio.isNotEmpty)
               Positioned(
                 left: 0,
                 right: 0,
@@ -535,24 +556,55 @@ class _CommunityActionsState extends State<CommunityActions> {
               top: _expanded ? 0 : null,
               start: _expanded ? 0 : null,
               end: _expanded ? 0 : 8,
-              bottom: _expanded
-                  ? 0
-                  : (widget.bio.isEmpty
-                        ? 100
-                        : CommunityActions.captionHeight + 64),
+              bottom: _expanded ? 0 : math.max(0.0, railBottom),
               width: _expanded ? null : 48,
-              height: _expanded ? null : 158,
-              child: _statsFailed && !_expanded
-                  ? IconButton(
-                      icon: const Icon(Icons.refresh),
-                      tooltip: mat.refreshIndicatorSemanticLabel,
-                      onPressed: _subscribe,
-                    )
-                  : CommunitySurface(
-                      htmlSource: html,
-                      state: state,
-                      onMessage: _message,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!_expanded) widget.timeline,
+                  Flexible(
+                    key: const ValueKey('community-panel'),
+                    fit: _expanded ? FlexFit.tight : FlexFit.loose,
+                    child: SizedBox(
+                      width: double.infinity,
+                      // Use the surface's spare bottom space when there is no caption.
+                      height: _expanded
+                          ? null
+                          : 178 + math.min(0.0, railBottom),
+                      child: (_statsFailed || html == null) && !_expanded
+                          ? Column(
+                              children: [
+                                if (_statsFailed)
+                                  IconButton(
+                                    icon: const Icon(Icons.refresh),
+                                    tooltip: mat.refreshIndicatorSemanticLabel,
+                                    onPressed: _subscribe,
+                                  ),
+                                widget.favorite,
+                              ],
+                            )
+                          : html == null
+                          ? null
+                          : ListenableBuilder(
+                              listenable: widget.favorite.favorites,
+                              builder: (_, _) => CommunitySurface(
+                                htmlSource: html,
+                                state: jsonEncode({
+                                  ...state,
+                                  'favoriteSelected': widget.favorite.favorites
+                                      .selected(widget.avatarId),
+                                  'favoriteSaving': widget.favorite.favorites
+                                      .saving(widget.avatarId),
+                                  'favoriteEnabled': widget.favorite.enabled,
+                                }),
+                                onMessage: _message,
+                              ),
+                            ),
                     ),
+                  ),
+                  if (!_expanded) widget.socialButton,
+                ],
+              ),
             ),
           ],
         );

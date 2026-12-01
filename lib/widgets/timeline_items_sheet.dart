@@ -1,23 +1,150 @@
 import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/media_models.dart';
 import '../services/localization_service.dart';
 import '../services/media_purchase_service.dart';
+import '../services/moments_service.dart';
+import '../services/owner_start_session.dart';
 import '../services/timeline_cart.dart';
 import '../theme/app_theme.dart';
+import '../web/web_helpers.dart' as web;
 import 'timeline_product_row.dart';
 import 'timeline_cart_sheet.dart';
+
+/// Kept by the avatar view, so closing the sheet does not discard its result.
+class AvatarTimelineView {
+  AvatarTimelineView(this.avatarId, {this.version = ''});
+  final String avatarId;
+  final String version;
+  static const _browserKey = 'hauau.timeline.first.v1';
+  final _service = MediaPurchaseService();
+  (OwnerLogin?, int, int)? _scope;
+  Future<TimelineOfferPage>? _request;
+  final _pages = <String, Future<TimelineOfferPage>>{};
+  DateTime? _expires;
+  bool paid = false;
+  AvatarMediaType? type;
+
+  Future<TimelineOfferPage> more(Map<String, dynamic> after) {
+    final key = jsonEncode(after);
+    final cached = _pages[key];
+    if (cached != null) return cached;
+    final request = _pages[key] = _service.timelinePage(avatarId, after: after);
+    request.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {
+        if (identical(_pages[key], request)) _pages.remove(key);
+      },
+    );
+    return request;
+  }
+
+  Future<TimelineOfferPage> load() {
+    final now = DateTime.now();
+    final scope = (
+      currentOwnerLogin(),
+      now.timeZoneOffset.inMinutes,
+      MomentsService.refreshTicker.value,
+    );
+    if (scope != _scope) {
+      if (_scope != null && kIsWeb) web.removeSessionStorage(_browserKey);
+      _scope = scope;
+      _request = null;
+      _pages.clear();
+      _expires = null;
+      paid = false;
+      type = null;
+    }
+    final request = _request;
+    if (request != null && (_expires == null || now.isBefore(_expires!))) {
+      return request;
+    }
+    final login = scope.$1;
+    final key = !kIsWeb || login?.login == null
+        ? null
+        : jsonEncode([
+            login!.project,
+            login.uid,
+            login.login,
+            avatarId,
+            version,
+            scope.$2,
+          ]);
+    final raw = key == null ? null : web.getSessionStorage(_browserKey);
+    if (raw != null) {
+      try {
+        final saved = jsonDecode(raw);
+        final expiry = DateTime.fromMillisecondsSinceEpoch(saved['expires']);
+        if (saved['key'] == key &&
+            expiry.isAfter(now) &&
+            expiry.difference(now) <= const Duration(seconds: 30)) {
+          final page = TimelineOfferPage.decode(saved['page']);
+          if (page.items.every((offer) => offer.media.avatarId == avatarId)) {
+            _expires = expiry;
+            return _request = Future.value(page);
+          }
+        }
+      } catch (_) {
+        // A missing or incomplete tab entry falls through to the callable.
+      }
+    }
+    _pages.clear();
+    _expires = null;
+    final next = _request = _service.timelinePage(avatarId);
+    next.then<void>(
+      (page) {
+        if (identical(next, _request) && currentOwnerLogin() == login) {
+          final nextMinute = now
+              .copyWith(second: 0, millisecond: 0, microsecond: 0)
+              .add(const Duration(minutes: 1));
+          final limit = now.add(const Duration(seconds: 30));
+          _expires = limit.isBefore(nextMinute) ? limit : nextMinute;
+          if (key != null &&
+              page.items.length <= 8 &&
+              _expires!.isAfter(DateTime.now())) {
+            final entry = jsonEncode({
+              'key': key,
+              'expires': _expires!.millisecondsSinceEpoch,
+              'page': {
+                'items': [for (final offer in page.items) offer.occurrence],
+                'next': page.next,
+              },
+            });
+            if (entry.length <= 128 * 1024) {
+              web.setSessionStorage(_browserKey, entry);
+            }
+          }
+        }
+      },
+      onError: (Object _, StackTrace _) {
+        if (identical(next, _request)) invalidate();
+      },
+    );
+    return next;
+  }
+
+  void invalidate() {
+    _request = null;
+    _pages.clear();
+    _expires = null;
+    if (kIsWeb) web.removeSessionStorage(_browserKey);
+  }
+}
 
 class TimelineItemsSheet extends StatefulWidget {
   final String avatarId;
   final String avatarName;
   final String? avatarPhoto;
+  final AvatarTimelineView? view;
   const TimelineItemsSheet({
     super.key,
     required this.avatarId,
     required this.avatarName,
+    this.view,
     this.avatarPhoto,
   });
 
@@ -26,27 +153,31 @@ class TimelineItemsSheet extends StatefulWidget {
 }
 
 class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
-  final _purchases = MediaPurchaseService();
   late final _cart = TimelineCart.forAuth(FirebaseAuth.instance);
   late final StreamSubscription<User?> _authChanges;
   List<TimelineCartItem> _items = [];
-  bool _loading = true, _error = false, _paid = false;
-  AvatarMediaType? _type;
+  bool _loading = true, _error = false;
+  late AvatarTimelineView _view;
+  bool get _paid => _view.paid;
+  set _paid(bool value) => _view.paid = value;
+  AvatarMediaType? get _type => _view.type;
+  set _type(AvatarMediaType? value) => _view.type = value;
   int _loadVersion = 0;
-  String? _offersUser;
-  String? get _uid {
-    final user = FirebaseAuth.instance.currentUser;
-    return user == null || user.isAnonymous ? null : user.uid;
-  }
+  Map<String, dynamic>? _next;
+  Future<void>? _pendingPage;
+  bool _pageError = false;
+  OwnerLogin? _offersUser;
 
   @override
   void initState() {
     super.initState();
-    _offersUser = _uid;
+    _view = widget.view ?? AvatarTimelineView(widget.avatarId);
+    _offersUser = currentOwnerLogin();
     _cart.addListener(_basketChanged);
     _authChanges = FirebaseAuth.instance.authStateChanges().listen((_) {
-      if (_offersUser == _uid) return;
-      _offersUser = _uid;
+      final session = currentOwnerLogin();
+      if (_offersUser == session) return;
+      _offersUser = session;
       _load();
     });
     _load();
@@ -55,9 +186,9 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
   @override
   void didUpdateWidget(covariant TimelineItemsSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.avatarId != oldWidget.avatarId) {
-      _type = null;
-      _paid = false;
+    if (widget.avatarId != oldWidget.avatarId ||
+        widget.view != oldWidget.view) {
+      _view = widget.view ?? AvatarTimelineView(widget.avatarId);
       _load();
     }
   }
@@ -74,34 +205,27 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
   }
 
   Future<void> _load() async {
-    final version = ++_loadVersion, uid = _uid;
+    final version = ++_loadVersion, session = currentOwnerLogin();
     setState(() {
+      _pendingPage = null;
+      _next = null;
+      _pageError = false;
       _loading = true;
       _error = false;
       _items = [];
     });
     try {
-      final offers = await _purchases.timeline(widget.avatarId);
-      if (!mounted || version != _loadVersion || uid != _uid) return;
-      final rows = <String, TimelineCartItem>{};
-      for (final offer in offers) {
-        rows.putIfAbsent(
-          offer.key,
-          () => TimelineCartItem(
-            offer,
-            avatarName: widget.avatarName,
-            avatarPhoto: widget.avatarPhoto,
-          ),
-        );
+      final page = await _view.load();
+      if (!mounted ||
+          version != _loadVersion ||
+          session != currentOwnerLogin()) {
+        return;
       }
-      _cart.reconcile(widget.avatarId, rows.values);
-      setState(() {
-        _items = rows.values.toList();
-        _chooseAvailableTab();
-        _loading = false;
-      });
+      _append(page);
     } catch (_) {
-      if (mounted && version == _loadVersion && uid == _uid) {
+      if (mounted &&
+          version == _loadVersion &&
+          session == currentOwnerLogin()) {
         setState(() {
           _loading = false;
           _error = true;
@@ -109,6 +233,79 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
       }
     }
   }
+
+  void _append(TimelineOfferPage page) {
+    final firstItems = _items.isEmpty;
+    final rows = {for (final item in _items) item.key: item};
+    for (final offer in page.items) {
+      rows.putIfAbsent(
+        offer.key,
+        () => TimelineCartItem(
+          offer,
+          avatarName: widget.avatarName,
+          avatarPhoto: widget.avatarPhoto,
+        ),
+      );
+    }
+    _cart.reconcile(widget.avatarId, rows.values, complete: page.next == null);
+    setState(() {
+      _items = rows.values.toList();
+      _next = page.next;
+      _loading = false;
+      if (firstItems) _chooseAvailableTab();
+    });
+  }
+
+  Future<void> _loadMore() {
+    final next = _next;
+    if (next == null) return Future.value();
+    return _pendingPage ??= _readMore(next, _loadVersion, currentOwnerLogin());
+  }
+
+  Future<void> _readMore(
+    Map<String, dynamic> next,
+    int version,
+    OwnerLogin? session,
+  ) async {
+    try {
+      final page = await _view.more(next);
+      if (mounted &&
+          version == _loadVersion &&
+          session == currentOwnerLogin()) {
+        _pageError = false;
+        _append(page);
+      }
+    } catch (_) {
+      if (mounted &&
+          version == _loadVersion &&
+          session == currentOwnerLogin()) {
+        setState(() => _pageError = true);
+      }
+    } finally {
+      if (version == _loadVersion) _pendingPage = null;
+    }
+  }
+
+  Future<void> _selectAll(bool selected) async {
+    final version = _loadVersion, type = _type, paid = _paid;
+    final session = currentOwnerLogin();
+    while (_next != null) {
+      await _loadMore();
+      if (!mounted ||
+          version != _loadVersion ||
+          _pageError ||
+          session != currentOwnerLogin() ||
+          paid != _paid ||
+          type != _type) {
+        return;
+      }
+    }
+    _cart.select(_visibleRows, selected);
+  }
+
+  List<TimelineCartItem> get _visibleRows => _items
+      .where((e) => e.free != _paid && (_type == null || e.media.type == _type))
+      .toList();
 
   void _chooseAvailableTab() {
     if (_items.isNotEmpty && !_items.any((item) => item.free != _paid)) {
@@ -122,7 +319,13 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
       cart: _cart,
       onRefreshed: (avatarId, items) {
         if (mounted && widget.avatarId == avatarId) {
+          _view.invalidate();
+          ++_loadVersion;
           setState(() {
+            _next = null;
+            _pendingPage = null;
+            _loading = false;
+            _error = false;
             _items = items;
             _chooseAvailableTab();
           });
@@ -130,6 +333,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
       },
       onReceived: (item) {
         if (mounted) {
+          _view.invalidate();
           setState(() {
             _items.removeWhere((e) => e.key == item.key);
             _chooseAvailableTab();
@@ -145,11 +349,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
   @override
   Widget build(BuildContext context) {
     final loc = context.watch<LocalizationService>();
-    final rows = _items
-        .where(
-          (e) => e.free != _paid && (_type == null || e.media.type == _type),
-        )
-        .toList();
+    final rows = _visibleRows;
     final count = '${loc.t('campaignShop.cart')} (${_cart.count})';
     final selectedCount = rows.where((item) => _cart.contains(item.key)).length;
     return SafeArea(
@@ -184,122 +384,138 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                 ],
               ),
             ),
-            if (_loading)
-              const Expanded(child: Center(child: CircularProgressIndicator()))
-            else if (_error)
-              Expanded(
-                child: Center(
-                  child: TextButton.icon(
-                    icon: const Icon(Icons.refresh),
-                    label: Text(loc.t('campaignShop.retryTranslation')),
-                    onPressed: _load,
-                  ),
-                ),
-              )
-            else ...[
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            for (final paid in [false, true])
-                              Padding(
-                                padding: const EdgeInsetsDirectional.only(
-                                  end: 6,
-                                ),
-                                child: ChoiceChip(
-                                  label: Text(
-                                    loc.t(
-                                      paid
-                                          ? 'gallery.price.paid'
-                                          : 'gallery.price.free',
-                                    ),
-                                  ),
-                                  selected: _paid == paid,
-                                  onSelected: (_) =>
-                                      setState(() => _paid = paid),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    TimelineSelectAll(
-                      count: rows.length,
-                      checked: selectedCount,
-                      onChanged: (v) => _cart.select(rows, v),
-                    ),
-                  ],
-                ),
-              ),
-              Row(
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
                 children: [
-                  for (final type in [
-                    null,
-                    AvatarMediaType.image,
-                    AvatarMediaType.video,
-                    AvatarMediaType.document,
-                    AvatarMediaType.audio,
-                  ])
-                    Expanded(
-                      child: IconButton(
-                        tooltip: loc.t(
-                          type == null
-                              ? 'campaignAdmin.files.allTypes'
-                              : 'campaignShop.${type.name}',
-                        ),
-                        isSelected: _type == type,
-                        color: _type == type
-                            ? AppColors.lightBlue
-                            : Colors.white70,
-                        icon: Icon(mediaTypeIcon(type)),
-                        onPressed: () => setState(() => _type = type),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final paid in [false, true])
+                            Padding(
+                              padding: const EdgeInsetsDirectional.only(end: 6),
+                              child: ChoiceChip(
+                                label: Text(
+                                  loc.t(
+                                    paid
+                                        ? 'gallery.price.paid'
+                                        : 'gallery.price.free',
+                                  ),
+                                ),
+                                selected: _paid == paid,
+                                onSelected: (_) => setState(() => _paid = paid),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
+                  ),
+                  TimelineSelectAll(
+                    count:
+                        rows.length +
+                        (_next != null && rows.isNotEmpty ? 1 : 0),
+                    checked: selectedCount,
+                    onChanged: _selectAll,
+                  ),
                 ],
               ),
-              Expanded(
-                child: rows.isEmpty
-                    ? Center(child: Text(loc.t('sharedMoments.empty')))
-                    : ListView.separated(
-                        key: PageStorageKey((widget.avatarId, _paid, _type)),
-                        itemCount: rows.length,
-                        separatorBuilder: (_, _) =>
-                            const Divider(height: 1, color: Colors.white12),
-                        itemBuilder: (_, index) {
-                          final item = rows[index];
-                          final selected = _cart.contains(item.key);
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 14),
-                            child: TimelineProductRow(
-                              item: item,
-                              cash: _cart.cash,
-                              showBothPrices: true,
-                              selected: selected,
-                              onSelect: (value) => _cart.select([item], value),
-                              onRemove: !selected
-                                  ? null
-                                  : () async {
-                                      final scope = _cart.scope;
-                                      if (await confirmTimelineRemoval(
-                                            context,
-                                            item,
-                                          ) &&
-                                          mounted &&
-                                          _cart.scope == scope) {
-                                        _cart.select([item], false);
-                                      }
-                                    },
-                            ),
-                          );
-                        },
+            ),
+            Row(
+              children: [
+                for (final type in [
+                  null,
+                  AvatarMediaType.image,
+                  AvatarMediaType.video,
+                  AvatarMediaType.document,
+                  AvatarMediaType.audio,
+                ])
+                  Expanded(
+                    child: IconButton(
+                      tooltip: loc.t(
+                        type == null
+                            ? 'campaignAdmin.files.allTypes'
+                            : 'campaignShop.${type.name}',
                       ),
-              ),
-            ],
+                      isSelected: _type == type,
+                      color: _type == type
+                          ? AppColors.lightBlue
+                          : Colors.white70,
+                      icon: Icon(mediaTypeIcon(type)),
+                      onPressed: () => setState(() => _type = type),
+                    ),
+                  ),
+              ],
+            ),
+            Expanded(
+              child: _loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : _error
+                  ? Center(
+                      child: TextButton.icon(
+                        icon: const Icon(Icons.refresh),
+                        label: Text(loc.t('campaignShop.retryTranslation')),
+                        onPressed: _load,
+                      ),
+                    )
+                  : rows.isEmpty && _next == null
+                  ? Center(child: Text(loc.t('sharedMoments.empty')))
+                  : ListView.separated(
+                      key: PageStorageKey((widget.avatarId, _paid, _type)),
+                      cacheExtent: 0,
+                      itemCount: rows.length + (_next == null ? 0 : 1),
+                      separatorBuilder: (_, _) =>
+                          const Divider(height: 1, color: Colors.white12),
+                      itemBuilder: (_, index) {
+                        if (index == rows.length) {
+                          if (_pageError) {
+                            return Center(
+                              child: IconButton(
+                                tooltip: loc.t('campaignShop.retryTranslation'),
+                                icon: const Icon(Icons.refresh),
+                                onPressed: _loadMore,
+                              ),
+                            );
+                          }
+                          final cursor = _next;
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted && _next == cursor && !_pageError) {
+                              _loadMore();
+                            }
+                          });
+                          return const Center(
+                            child: CircularProgressIndicator(),
+                          );
+                        }
+                        final item = rows[index];
+                        final selected = _cart.contains(item.key);
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: TimelineProductRow(
+                            item: item,
+                            cash: _cart.cash,
+                            showBothPrices: true,
+                            selected: selected,
+                            onSelect: (value) => _cart.select([item], value),
+                            onRemove: !selected
+                                ? null
+                                : () async {
+                                    final scope = _cart.scope;
+                                    if (await confirmTimelineRemoval(
+                                          context,
+                                          item,
+                                        ) &&
+                                        mounted &&
+                                        _cart.scope == scope) {
+                                      _cart.select([item], false);
+                                    }
+                                  },
+                          ),
+                        );
+                      },
+                    ),
+            ),
           ],
         ),
       ),

@@ -11,16 +11,11 @@ const {promisify} = require('node:util');
 function captureInlineStart() {
   const nav = document.querySelector('nav');
   const logo = document.querySelector('#home-start img');
-  const hint = document.querySelector('#home-start small');
   const header = document.querySelector('#section-start header, #avatar-list-start header');
   const search = document.querySelector('#avatar-list-start input');
   const refresh = document.querySelector('#avatar-list-start [data-list-action=refresh]');
-  const y = logo?.getBoundingClientRect().y;
-  if (hint) hint.hidden = false;
-  const stable = logo?.getBoundingClientRect().y === y;
-  if (hint) hint.hidden = true;
   window.initialView = {nav, links:[...nav.children], visible:nav.getBoundingClientRect().height > 0,
-    selected:nav.querySelector('[aria-current]')?.hash, logo, stable, header,
+    selected:nav.querySelector('[aria-current]')?.hash, logo, header,
     title:header?.innerText.trim(), search, refreshX:refresh?.getBoundingClientRect().x};
   if (search) search.value = 'initial search';
   nav.children[2].click();
@@ -113,8 +108,16 @@ async function checkHandoff() {
     check(previewRows().length === 0, 'Deleted card retained');
   }
   if (home) {
-    check(initial.logo && initial.stable && initial.logo === document.querySelector('#home-start img'),
-      'Home content moves when empty hint changes, or logo replaced');
+    const shell = document.getElementById('home-start');
+    check(!initial.logo && !shell.querySelector('img, h1'), 'Unknown directory showed onboarding');
+    const emptyKey = 'hauau.publicDirectory.empty.v1.fixture';
+    sessionStorage.setItem(emptyKey, String(Date.now()));
+    syncHomeIntro(shell, 'fixture');
+    check(shell.querySelector('img') && shell.querySelector('small')?.textContent.includes('Avatare'),
+      'Confirmed empty directory has no onboarding');
+    sessionStorage.removeItem(emptyKey);
+    syncHomeIntro(shell, 'fixture');
+    check(!shell.querySelector('img, h1'), 'Expired empty state persisted');
     const owner = {project:'fixture',uid:'owner',login:1000};
     const save = (part,data) => sessionStorage.setItem('owner.start.v1.fixture.' + part,
       JSON.stringify({...owner,at:Date.now(),data}));
@@ -131,7 +134,8 @@ async function checkHandoff() {
     const card = target.querySelector('[data-row="finished"]');
     check(card && target.querySelectorAll('[data-row]').length === 1, 'Missing finished card before first server result');
     card.querySelector('[data-list-action=chat]').click();
-    check(actions[0]?.join('/') === 'open:chat/finished' && card.querySelector('[data-list-action=visibility]').disabled,
+    check(actions[0]?.join('/') === 'open:chat/finished' && card.querySelector('[data-list-action=set-live]').disabled &&
+      card.querySelector('[data-list-action=set-test]').disabled,
       'Cached card must allow opening while the publication action waits for confirmation');
     render({previewOwner:{...owner, login:2000}});
     check(!target.querySelector('[data-row]'), 'A different sign-in received a cached card');

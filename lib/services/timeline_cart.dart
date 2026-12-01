@@ -109,12 +109,14 @@ class TimelineCart extends ChangeNotifier {
     String avatarId,
     Iterable<TimelineCartItem> offers, {
     Set<String>? reviewing,
+    bool complete = true,
   }) {
     final latest = {for (final item in offers) item.key: item};
     var termsChanged = false;
     for (final entry in _items.entries.toList()) {
       if (entry.value.media.avatarId != avatarId) continue;
       final fresh = latest[entry.key];
+      if (fresh == null && !complete) continue;
       if ((reviewing == null || reviewing.contains(entry.key)) &&
           (fresh == null || !entry.value.sameTerms(fresh))) {
         termsChanged = true;

@@ -6,6 +6,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'screens/auth_screen.dart';
 import 'services/auth_service.dart';
+import 'services/owner_start_session.dart';
 import 'screens/explore_screen.dart';
 import 'screens/home_navigation_screen.dart';
 
@@ -48,8 +49,14 @@ class _FeedSignInState extends State<FeedSignInScreen> {
 }
 
 class AuthGate extends StatefulWidget {
-  const AuthGate({super.key, this.initialTab = 0, this.publicLanding = false});
+  const AuthGate({
+    super.key,
+    this.initialTab = 0,
+    this.publicLanding = false,
+    this.prepareAvatarReturn = false,
+  });
   final bool publicLanding;
+  final bool prepareAvatarReturn;
   final int initialTab;
 
   @override
@@ -89,6 +96,16 @@ class _AuthGateState extends State<AuthGate> {
         }
 
         final user = snapshot.data;
+        // A returning member can resolve the home destination while reading
+        // a direct avatar link. Guests and first visits do no hidden work.
+        if (widget.prepareAvatarReturn &&
+            ModalRoute.isCurrentOf(context) == false &&
+            (user == null ||
+                user.isAnonymous ||
+                OwnerStartSession.forOwner(user.uid)?.profile?.onboarded !=
+                    true)) {
+          return const SizedBox.shrink();
+        }
         if (user == null) {
           return widget.publicLanding
               ? const ExploreScreen()
@@ -96,7 +113,10 @@ class _AuthGateState extends State<AuthGate> {
         }
 
         // User ist eingeloggt → direkt zur App navigieren
-        return HomeNavigationScreen(initialIndex: widget.initialTab);
+        return HomeNavigationScreen(
+          initialIndex: widget.initialTab,
+          prepareAvatarReturn: widget.prepareAvatarReturn,
+        );
 
         /* if (user == null || !user.emailVerified) {
           // Wenn User eingeloggt, aber nicht verifiziert, sofort ausloggen

@@ -29,6 +29,13 @@ class _Buyer extends Fake
   String get uid => 'checkout-buyer';
   @override
   bool get isAnonymous => false;
+  @override
+  UserMetadata get metadata => _SessionMetadata();
+}
+
+class _SessionMetadata extends Fake implements UserMetadata {
+  @override
+  DateTime? get lastSignInTime => null;
 }
 
 class _Auth extends FirebaseAuthPlatform {
@@ -114,6 +121,29 @@ class _TimelineCall extends HttpsCallablePlatform {
     }
     expect(name, 'getMediaTimelineOffers');
     backend.reads.add(artist);
+    if (artist == 'Paged') {
+      expect(parameters['paged'], isTrue);
+      final more = parameters['after'] != null;
+      return {
+        'next': more ? null : {'order': 7, 'playlistId': 'pl', 'itemId': '7'},
+        'items': [
+          for (var i = more ? 8 : 0; i < (more ? 9 : 8); i++)
+            {
+              'documentId': 'id$i',
+              'playlistId': 'pl',
+              'itemId': '$i',
+              'media': {
+                'avatarId': artist,
+                'id': 'id$i',
+                'type': 'audio',
+                'url': '',
+                'originalFileName': 'Track $i',
+                'price': 5,
+              },
+            },
+        ],
+      };
+    }
     return [
       {
         'documentId': 'same-id',
@@ -191,6 +221,8 @@ void main() {
       cart.select([a, b, a], true);
       expect(cart.count, 2);
       expect(cart.reconcile('A', [a]), isFalse);
+      expect(cart.reconcile('A', [], complete: false), isFalse);
+      expect(cart.contains(a.key), isTrue);
       expect(cart.reconcile('A', [row('A', 21)]), isTrue);
       expect(cart.reconcile('A', []), isTrue);
       expect(cart.items.single.key, b.key);
@@ -270,7 +302,20 @@ void main() {
         tester.getCenter(find.text('Alle')).dx,
         lessThan(tester.getCenter(allBox).dx),
       );
-      await tap(itemBox.first);
+      final checkbox = find.descendant(of: product, matching: itemBox);
+      final checkboxCenter = tester.getCenter(checkbox);
+      final moneyRect = tester.getRect(money);
+      final creditRect = tester.getRect(credits);
+      await tap(checkbox);
+      final trash = find.descendant(
+        of: product,
+        matching: find.byIcon(Icons.delete_outline),
+      );
+      expect(tester.getCenter(trash).dx, closeTo(checkboxCenter.dx, 0.1));
+      expect(tester.getCenter(trash).dy, greaterThan(checkboxCenter.dy));
+      expect(tester.getCenter(checkbox), checkboxCenter);
+      expect(tester.getRect(money), moneyRect);
+      expect(tester.getRect(credits), creditRect);
       expect(tester.widget<Checkbox>(allBox).value, isNull);
       await tap(find.text('Alle'));
       expect(tester.widget<Checkbox>(allBox).value, isTrue);
@@ -301,6 +346,14 @@ void main() {
       expect(tester.widget<Checkbox>(checkAll).value, isNull);
       expect(find.text('49 Credits').hitTestable(), findsNWidgets(3));
       expect(find.text('Warenkorb (2)').hitTestable(), findsOneWidget);
+      final sheetTop = tester.getTopLeft(find.byType(BottomSheet).last).dy;
+      await tester.tapAt(Offset(180, sheetTop / 2));
+      await tester.pumpAndSettle();
+      expect(find.text('Aktuelle Timeline').hitTestable(), findsOneWidget);
+      expect(find.text('Track B').hitTestable(), findsOneWidget);
+      await tap(find.text('Warenkorb (2)').hitTestable());
+      expect(tester.widget<Checkbox>(checkAll).value, isNull);
+      expect(find.text('49 Credits').hitTestable(), findsNWidgets(3));
       await tap(find.text('Alle').hitTestable());
       expect(tester.widget<Checkbox>(checkAll).value, isTrue);
       await tap(checkAll);
@@ -446,6 +499,49 @@ void main() {
       expect(cart.items.single.avatarName, 'B');
       expect(cart.checkedItems, isEmpty);
       expect(find.text('Warenkorb (1)'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a short viewport requests only the first page until selecting all',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      backend.reads.clear();
+      final view = AvatarTimelineView('Paged');
+      final cart = TimelineCart.forAuth(app_auth.FirebaseAuth.instance);
+      final otherItems = cart.count;
+      final first = view.load();
+      expect(identical(first, view.load()), isTrue);
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: MaterialApp(
+            home: Scaffold(
+              body: TimelineItemsSheet(
+                avatarId: 'Paged',
+                avatarName: 'Artist',
+                view: view,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Track 0'), findsOneWidget);
+      expect(backend.reads, ['Paged']);
+      await tester.tap(
+        find.byWidgetPredicate((w) => w is Checkbox && w.tristate),
+      );
+      await tester.pumpAndSettle();
+      expect(backend.reads, ['Paged', 'Paged']);
+      expect(
+        cart.items.where((item) => item.media.avatarId == 'Paged'),
+        hasLength(9),
+      );
+      expect(find.text('Warenkorb (${otherItems + 9})'), findsOneWidget);
     },
   );
 }
