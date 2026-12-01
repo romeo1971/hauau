@@ -4,7 +4,6 @@ import Stripe from 'stripe';
 import {activeProjectId} from './config';
 import {campaignRef,campaignAccess} from './campaignOffers';
 import {sourceVersion} from './campaignSeats';
-import {publicationDeadline} from './avatarPublication';
 import {mediaKey,readMediaOffer,campaignPrice,MediaOffer,checkMediaQuote,checkedCreditPrice,stripeUnitAmount,scopedReceipt,legacyOwnership} from './mediaPricing';
 import {digitalConsent,bookMediaSale,debitWallet,mediaMinimumFeeCents} from './marketWallet';
 import {quotedSeller} from './sellerDisclosure';
@@ -70,7 +69,7 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     const hour=Math.floor(Date.now()/3600000),count=limit.get('hour')===hour?limit.get('count'):0;
     if(count>=30)throw new functions.https.HttpsError('resource-exhausted','Bitte später erneut versuchen.');
     const snap=await tx.get(campaign);
-    let deadline=Math.min(Date.now()+86400000,snap.data()?.end||0);
+    const deadline=Math.min(Date.now()+86400000,snap.data()?.end||0);
     const lines:Line[]=[],keys=new Set<string>();
     for(const input of inputs){
       const offer=campaignPrice(await readMediaOffer(tx,input));
@@ -88,7 +87,6 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
       const existing=lines.find(l=>l.key===offer.key);
       const generation=existing?.generation??String((await creditSourceMetadata(original)).generation);
       const {avatar,...rest}=offer;
-      deadline=Math.min(deadline,await publicationDeadline(avatar,tx));
       const line={...rest,...(positioned&&{position:input.position}),
         ...(method==='stripe'&&unit>0&&{issuer:profile!.stripeConnectAccountId as string}),
         stage:mediaKey([ref.id,offer.key]),generation,unit,consent};

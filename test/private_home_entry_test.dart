@@ -21,6 +21,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:sunriza26/screens/home_navigation_screen.dart';
+import 'package:sunriza26/screens/explore_screen.dart' show ExploreScreen;
 import 'package:sunriza26/screens/user_profile_public_screen.dart';
 import 'package:sunriza26/screens/user_profile_screen.dart';
 import 'package:sunriza26/services/auth_service.dart';
@@ -821,7 +822,8 @@ void main() {
       await tester.tap(find.text('navigation.home'));
       await tester.pumpAndSettle();
       expect(backend.avatarQueries, 1);
-      expect(find.byType(FirstAvatarIntro), findsOneWidget);
+      expect(find.byType(ExploreScreen), findsOneWidget);
+      expect(find.byType(FirstAvatarIntro), findsNothing);
       expect(find.byType(UserProfileScreen), findsNothing);
       expect(
         tester.state(find.byType(UserProfileScreen, skipOffstage: false)),

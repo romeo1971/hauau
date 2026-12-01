@@ -3,6 +3,7 @@ import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import '../models/media_models.dart';
+import '../models/playlist_models.dart';
 import '../web/web_helpers.dart' as web;
 
 /// Last confirmed gallery data for this signed-in owner in this browser tab.
@@ -110,9 +111,63 @@ class GallerySessionCache {
   void forget(AvatarMediaType type) =>
       web.removeSessionStorage('$_prefix.${type.name}');
 
+  List<Playlist>? get playlists {
+    final rows = _read('playlists');
+    if (rows is! List) return null;
+    try {
+      final result = rows
+          .cast<Map<String, dynamic>>()
+          .map(Playlist.fromMap)
+          .toList();
+      return result.every((p) => p.avatarId == avatarId && p.id.isNotEmpty)
+          ? result
+          : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void savePlaylists(List<Playlist> rows) =>
+      _write('playlists', rows.map((p) => p.toMap()).toList());
+
+  String? get playlistOrigin => switch (_read('playlistOrigin')) {
+    String route => route,
+    _ => null,
+  };
+  void savePlaylistOrigin(String route) => _write('playlistOrigin', route);
+
+  late bool _showTotalSize = _read('totalSizeView') == true;
+  bool get showTotalSize => _showTotalSize;
+  set showTotalSize(bool value) {
+    _showTotalSize = value;
+    _write('totalSizeView', value);
+  }
+
+  final _fileSizes = <AvatarMediaType, Map<String, int>>{};
+  Map<String, int> fileSizes(AvatarMediaType type) =>
+      _fileSizes.putIfAbsent(type, () {
+        final saved = _read('sizes.${type.name}');
+        return {
+          if (saved is Map)
+            for (final e in saved.entries)
+              if (e.key is String && e.value is int && e.value >= 0)
+                e.key as String: e.value as int,
+        };
+      });
+
+  void saveFileSizes(AvatarMediaType type, Map<String, int> sizes) {
+    _fileSizes[type] = sizes;
+    _write('sizes.${type.name}', sizes);
+  }
+
   void clear() {
+    _fileSizes.clear();
+    web.removeSessionStorage('$_prefix.totalSizeView');
+    web.removeSessionStorage('$_prefix.playlists');
+    web.removeSessionStorage('$_prefix.playlistOrigin');
     web.removeSessionStorage('$_prefix.settings');
     for (final type in AvatarMediaType.values) {
+      web.removeSessionStorage('$_prefix.sizes.${type.name}');
       forget(type);
     }
   }

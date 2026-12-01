@@ -204,6 +204,19 @@ class _StoragePlanCardState extends State<StoragePlanCard>
             if (_busy) const LinearProgressIndicator(),
             if (_error) Text(loc.t('shop.subscriptionError')),
             if (data != null) ...[
+              if (data['giftUntil'] case final int until
+                  when until > DateTime.now().millisecondsSinceEpoch)
+                Text(
+                  loc.t(
+                    'storage.giftUntil',
+                    params: {
+                      'date': MaterialLocalizations.of(context)
+                          .formatMediumDate(
+                            DateTime.fromMillisecondsSinceEpoch(until),
+                          ),
+                    },
+                  ),
+                ),
               if (!inEditor)
                 Text(
                   loc.t(

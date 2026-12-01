@@ -156,7 +156,6 @@ test('four owner messages, consent, separate payment states, timed publication a
     seed.set(db.doc('users/'+uid),seller);
     seed.set(db.doc('avatars/'+uid),{userId:uid,isPublic:true,name:'Artist '+index});
     seed.set(db.doc('avatars/'+uid+'/audios/single'),{url:'https://example.invalid/'+uid,originalFileName:'Single '+index,price:3,currency:'EUR'});
-    seed.set(db.doc('ownerStorage/'+uid),{plan:'month',paidUntil:now+86400000});
   }
   await seed.commit();
   t.mock.method(catalog,'campaignRole',async uid=>uid==='curator'?'admin':'none');
@@ -353,10 +352,12 @@ test('curation, actual recipients, 24-hour FIFO replacement, paid lineup and reu
       await assert.rejects(clip(adminId,index,{offset:32,partKey:'obsolete'}),/Videoabschnitt/);
       assert.deepEqual(await clip(adminId,index,{knownKey:entry.key}),{key:entry.key,unchanged:true});
     }
-    const sellerPlan=db.doc('ownerStorage/'+owners[2]);
-    await sellerPlan.update({paidUntil:Date.now()-1});
-    try{await assert.rejects(clip(adminId,0,{knownKey:clips[0].key}),/Premium/);}
-    finally{await sellerPlan.update({paidUntil:now+60*day});}
+    await db.doc('ownerStorage/'+owners[2]).update({paidUntil:Date.now()-1});
+    assert.deepEqual(await clip(adminId,0,{knownKey:clips[0].key}),{key:clips[0].key,unchanged:true});
+    const sourceAvatar=db.doc('avatars/'+avatarIds[2]);
+    await sourceAvatar.update({isPublic:false});
+    try{await assert.rejects(clip(adminId,0,{knownKey:clips[0].key}),/live/);}
+    finally{await sourceAvatar.update({isPublic:true});}
   }
   assert.equal((await job.get()).get('nextAttemptAt'),input.end);
   assert.equal((await job.collection('operations').get()).empty,true);

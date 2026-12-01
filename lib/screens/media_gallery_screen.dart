@@ -26,6 +26,7 @@ import '../widgets/media_price_editor.dart';
 import 'dart:ui' as ui;
 import '../services/media_service.dart';
 import '../services/gallery_media_upload.dart';
+import '../widgets/gallery_storage_usage.dart';
 import '../services/gallery_upload_recovery.dart';
 import '../services/avatar_section_session.dart';
 import '../services/firebase_storage_service.dart';
@@ -48,6 +49,7 @@ import '../widgets/video_player_widget.dart';
 import '../widgets/media/gallery_video_poster.dart';
 import '../widgets/media/gallery_network_thumbnail.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
+import 'home_navigation_screen.dart';
 import '../services/avatar_service.dart';
 import '../web/web_helpers.dart' as web;
 import '../widgets/custom_text_field.dart';
@@ -122,6 +124,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   final _searchController = TextEditingController();
 
   int _loadGeneration = 0;
+  int _storageRefresh = 0;
   String? _galleryUid;
   StreamSubscription<User?>? _authSubscription;
   StreamSubscription<void>? _visitClosed;
@@ -193,33 +196,28 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   final _audioPriceDrafts = <(String, Object), MediaPriceDraft>{};
   final _priceRevision = ValueNotifier<int>(0);
 
-  // Statische Referenz um Player über Hot-Reload hinweg zu tracken
-  static AudioPlayer? _globalAudioPlayer;
   Future<void> _disposeAudioPlayers() async {
-    // Cancel alle Listener
-    await _positionSubscription?.cancel();
-    await _completeSubscription?.cancel();
-    await _durationSubscription?.cancel();
+    final subscriptions = [
+      _positionSubscription,
+      _completeSubscription,
+      _durationSubscription,
+    ];
+    final local = _audioPlayer;
+    _audioPlayer = null;
     _positionSubscription = null;
     _completeSubscription = null;
     _durationSubscription = null;
 
-    final local = _audioPlayer;
-    final global = _globalAudioPlayer;
+    await Future.wait([
+      for (final subscription in subscriptions)
+        if (subscription != null) subscription.cancel(),
+    ]);
     if (local != null) {
       try {
         await local.stop();
         await local.dispose();
       } catch (_) {}
     }
-    if (global != null && !identical(global, local)) {
-      try {
-        await global.stop();
-        await global.dispose();
-      } catch (_) {}
-    }
-    _audioPlayer = null;
-    _globalAudioPlayer = null;
   }
 
   @override
@@ -1017,6 +1015,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     late final List<AvatarMedia> recovered;
     try {
       recovered = await recovery.resume(
+        visit: reviewMissing ? null : AvatarSectionSession.lookup(avatarId),
         discardMissing: reviewMissing
             ? (upload) async {
                 if (!_currentLoad(generation)) return false;
@@ -1069,6 +1068,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final generation = _loadGeneration;
     final avatarId = _effectiveAvatarId;
     _refreshGeneration = generation;
+    setState(() => _storageRefresh++);
     try {
       final visit = AvatarSectionSession.lookup(avatarId);
       _galleryProfile = _readGallerySettings(
@@ -2181,37 +2181,6 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
   }
 
-  void _handleBackNavigation(BuildContext context) async {
-    final nav = Navigator.of(context);
-    final openedFromApp = ModalRoute.of(context)?.settings.arguments != null;
-    // WICHTIG: Audio Player STOPPEN beim Verlassen des Screens
-    await _disposeAudioPlayers();
-    if (!mounted) return;
-    setState(() {
-      _playingAudioUrl = null;
-      _currentAudioUrl = null;
-      _audioProgress.clear();
-      _audioCurrentTime.clear();
-      _audioTotalTime.clear();
-    });
-
-    if (openedFromApp && nav.canPop()) {
-      nav.pop();
-    } else if (widget.fromScreen == 'avatar-list') {
-      nav.pushNamedAndRemoveUntil('/avatar-list', (route) => false);
-    } else {
-      // Von anderen Screens → zurück zu Avatar Details
-      final avatarService = AvatarService();
-      final avatar = await avatarService.getAvatar(_effectiveAvatarId);
-      if (!mounted) return;
-      if (avatar != null) {
-        nav.pushReplacementNamed('/avatar-details', arguments: avatar);
-      } else {
-        nav.pop();
-      }
-    }
-  }
-
   /// Audio abspielen / pausieren
   Future<void> _toggleAudioPlayback(AvatarMedia media) async {
     if (_audioBusy) return;
@@ -2252,9 +2221,14 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         } catch (_) {}
       }
 
+      if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
       _audioPlayer = AudioPlayer();
       await _audioPlayer!.setReleaseMode(ReleaseMode.stop);
-      _globalAudioPlayer = _audioPlayer;
+      if (!mounted ||
+          _audioPlayer == null ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
 
       // Speichere aktuelle URL
       _currentAudioUrl = media.url;
@@ -2358,12 +2332,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
   Widget build(BuildContext context) {
     super.build(context);
     final loc = context.read<LocalizationService>();
+    final usageVisit = AvatarSectionSession.lookup(_effectiveAvatarId);
     return Scaffold(
       appBar: AppBar(
         title: Text(loc.t('gallery.title')),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: Colors.white),
-          onPressed: () => _handleBackNavigation(context),
+          onPressed: () => HomeNavigationScreenState.returnToAvatars(context),
         ),
         actions: [
           IconButton(
@@ -2470,7 +2445,15 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         ),
                       ),
                     ),
-                    const Spacer(),
+                    Expanded(
+                      child: usageVisit?.hasLiveOwner == true
+                          ? GalleryStorageUsage(
+                              key: ObjectKey(usageVisit),
+                              visit: usageVisit!,
+                              refresh: _storageRefresh,
+                            )
+                          : const SizedBox.shrink(),
+                    ),
                     // Portrait/Landscape Toggle (ausgeblendet bei Audio)
                     if (_mediaTab != 'audio')
                       SizedBox(
@@ -3009,6 +2992,11 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       bottomNavigationBar: AvatarBottomNavBar(
         avatarId: _effectiveAvatarId,
         currentScreen: 'media',
+        onOpeningPlaylists: () {
+          if (_playingAudioUrl == null) return;
+          unawaited(_audioPlayer?.pause());
+          setState(() => _playingAudioUrl = null);
+        },
       ),
     );
   }

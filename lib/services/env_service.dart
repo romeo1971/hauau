@@ -78,6 +78,21 @@ class EnvService {
     _safeEnv('CLOUDFUNCTIONS_BASE_URL'),
   ], () => AppConfig.backendUrl);
 
+  static Uri avatarChatEndpoint() {
+    const port = int.fromEnvironment('HAUAU_CHAT_LOCAL_PORT');
+    if (kIsWeb &&
+        port > 0 &&
+        ['localhost', '127.0.0.1'].contains(Uri.base.host)) {
+      return Uri(
+        scheme: 'http',
+        host: Uri.base.host,
+        port: port,
+        path: '/avatarChat',
+      );
+    }
+    return Uri.parse('${cloudFunctionsBaseUrl()}/avatarChat');
+  }
+
   static bool ttsIsCloudFunctions(String baseUrl) =>
       Uri.tryParse(baseUrl)?.host.endsWith('.cloudfunctions.net') ?? false;
 

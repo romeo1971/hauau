@@ -226,6 +226,32 @@ async function legacyScenario(){
 
 }
 
+async function premiumGrantScenario(){
+  const frame=document.querySelector('iframe'),el=id=>frame.contentDocument.getElementById(id);
+  async function wait(predicate){
+    for(let i=0;i<450;i++){if(predicate())return;await new Promise(r=>setTimeout(r,20));}
+    throw Error('Premiumformular: '+el('status')?.textContent);
+  }
+  await wait(()=>el('desk')&&!el('desk').hidden&&!el('gifts').hidden);
+  const form=el('giftForm');
+  form.operation.value='premium';form.operation.dispatchEvent(new Event('change'));
+  for(const width of [320,900]){
+    frame.width=width;
+    const box=form.months.getBoundingClientRect();
+    if(!box.width||box.right>frame.contentWindow.innerWidth||form.credits.getBoundingClientRect().width)throw Error('Monatsfeld '+width);
+  }
+  form.recipient.value='member@example.test';form.months.value='2';
+  frame.contentWindow.confirm=message=>message.includes('2 Monate')&&message.includes(form.recipient.value);
+  form.requestSubmit();form.requestSubmit();
+  await wait(()=>el('walletLog').textContent.includes('2 Monate'));
+  if(!el('status').textContent.includes('Geschenktes Premium bis')||form.operation.value!=='gift'||form.credits.disabled||!form.months.disabled){
+    throw Error('Bestätigung, Verlauf oder Wechsel zurück zu Credits fehlt');
+  }
+  const previous=frame.contentDocument;
+  frame.contentWindow.location.reload();
+  await wait(()=>frame.contentDocument!==previous&&el('walletLog')?.textContent.includes('member@example.test'));
+}
+
 async function adminCheckoutScenario(){
   const frame=document.querySelector('iframe'),doc=()=>frame.contentDocument,el=id=>doc().getElementById(id);
   async function wait(predicate,message){
@@ -661,7 +687,15 @@ function fixture(mode){
       return {translations:input.texts.map(text=>translations[text]||text)};
     }
     if(mode==='member'&&input.action==='role')return {role:'none'};
-    if(mode==='admin'){
+    if(mode==='premium'){
+      if(input.action==='role')return {role:'principal'};
+      if(input.action==='walletHistory')return {items:calls.filter(c=>c.input.action==='giftCredits').map(c=>({
+        ...c.input,action:'premium',at:Date.now(),giftUntil:Date.UTC(2027,1,1),issuer:'principal'
+      })),more:false};
+      if(input.action==='payoutTariff')return {tariff:null};
+      if(input.action==='giftCredits')return {id:input.id,months:input.months,giftUntil:Date.UTC(2027,1,1)};
+    }
+    if(mode==='admin'||mode==='premium'){
       if(input.action==='adminLandingDesign')return {draft:adminDesigns.get(input.id||lastAdminPage)||null};
       if(input.action==='saveAdminLandingDesign'){
         const old=adminDesigns.get(input.id);
@@ -715,6 +749,7 @@ for(const [mode,flow,title] of [['cold',coldStartScenario,'both owner pages pain
   ['guest',normalEntryScenario,'signed-out administration opens the shared app login'],
   ['creator-guest',directOwnerEntryScenario,'direct and unmarked owner links enter the top-level app with their complete destination'],
   ['admin',adminCheckoutScenario,'admin previews a four-position draft, visits standalone checkout and restores the current slot and basket'],
+  ['premium',premiumGrantScenario,'principal grants Premium months to a member from the responsive admin form and sees the booking after reload'],
   ['legacy',legacyScenario,'old localhost server supports owner-only private preview and reload without remote writes'],
   ['unavailable',unavailableScenario,'unavailable owner reads and expired checkout previews keep members out of administration'],
   ['upgrade',upgradeScenario,'private drafts survive a localhost server upgrade until their owner explicitly saves']]){
@@ -733,7 +768,8 @@ test(title, {skip:!existsSync(chrome),timeout:55000},async t=>{
     try{
       if(mode==='tabs'&&name==='editor-tab')return end('text/html;charset=utf-8','<!doctype html><iframe data-hauau-owner-tool width="900" height="760" src="/creator-landing.html?lang=de&amp;page='+encodeURIComponent(url.searchParams.get('page'))+'"></iframe>');
       if(name==='fixture'){
-        const content=['admin','member','guest'].includes(mode)?'<iframe width="900" height="760" src="/kampagnen-admin.html#catalog/landingpage"></iframe>':
+        const content=mode==='premium'?'<iframe width="900" height="760" src="/kampagnen-admin.html#gifts"></iframe>':
+          ['admin','member','guest'].includes(mode)?'<iframe width="900" height="760" src="/kampagnen-admin.html#catalog/landingpage"></iframe>':
           mode==='creator-guest'?'':'<iframe data-hauau-owner-tool width="900" height="760" src="/creator-landing.html?lang=de"></iframe>';
         return end('text/html;charset=utf-8','<!doctype html><html><body>'+content+'<script>('+flow.toString()+')().then(()=>document.documentElement.dataset.check="passed").catch(error=>document.documentElement.dataset.check=error.message)</script></body></html>');
       }
@@ -822,6 +858,11 @@ test(title, {skip:!existsSync(chrome),timeout:55000},async t=>{
   assert.equal(stdout.match(/<html[^>]*data-check="([^"]+)"/)?.[1],'passed',backend.calls.map(c=>c.input.action).join(', '));
   if(['member','guest','creator-guest'].includes(mode)){
     assert.deepEqual(backend.calls.map(c=>c.input.action),mode==='member'?['role']:[]);
+    return;
+  }
+  if(mode==='premium'){
+    const gifts=backend.calls.filter(c=>c.input.action==='giftCredits');
+    assert.equal(gifts.length,1);assert.equal(gifts[0].input.months,2);assert.equal(gifts[0].input.credits,0);
     return;
   }
   if(mode==='admin'){

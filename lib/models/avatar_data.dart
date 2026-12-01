@@ -25,6 +25,11 @@ class AvatarData {
   final Map<String, dynamic>? training;
   final String? greetingText;
   final String? shortBio;
+  final bool hasFeedVideo;
+  // Visitor entitlement from the public directory. Never written to an avatar.
+  final int privateChatUntilMs;
+  bool get offersPrivateChat =>
+      privateChatUntilMs > DateTime.now().millisecondsSinceEpoch;
   static const maxBioLength = 2500;
   final String? role;
   final int publicationEpoch;
@@ -62,6 +67,8 @@ class AvatarData {
     this.training,
     this.greetingText,
     this.shortBio,
+    this.hasFeedVideo = false,
+    this.privateChatUntilMs = 0,
     this.role,
     this.publicationEpoch = 0,
     this.isPublic,
@@ -116,6 +123,8 @@ class AvatarData {
           ? (map['shortBio'] as String).trim()
           : null,
       role: map['role'],
+      hasFeedVideo: map['hasFeedVideo'] == true,
+      privateChatUntilMs: map['privateChatUntilMs'] as int? ?? 0,
       isPublic: map['isPublic'],
       publicationEpoch: map['publicationEpoch'] as int? ?? 0,
       firstNamePublic: map['firstNamePublic'],
@@ -243,6 +252,8 @@ class AvatarData {
       training: training ?? this.training,
       greetingText: greetingText ?? this.greetingText,
       shortBio: shortBio ?? this.shortBio,
+      hasFeedVideo: hasFeedVideo,
+      privateChatUntilMs: privateChatUntilMs,
       role: role ?? this.role,
       isPublic: isPublic ?? this.isPublic,
       publicationEpoch: publicationEpoch ?? this.publicationEpoch,

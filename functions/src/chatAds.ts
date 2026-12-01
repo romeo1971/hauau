@@ -2,8 +2,8 @@ import * as admin from 'firebase-admin';
 import {createHash, randomUUID} from 'node:crypto';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {mediaKey, validMediaId} from './mediaPricing';
-import {publicationDeadline} from './avatarPublication';
-import {AgentAdsBidError, chatAdContext, reserveChatAd, reportDisplayedChatAd} from './chatAdProvider';
+import {privateChatDeadline} from './avatarPublication';
+import {AgentAdsBidError, reserveChatAd, reportDisplayedChatAd} from './chatAdProvider';
 
 const months = () => admin.firestore().collection('agentAdsMonths');
 const turnPattern = /^[a-zA-Z0-9_-]{16,80}$/;
@@ -13,6 +13,8 @@ export const chatAdPlacement = onCall({region: 'us-central1', secrets: ['AGENTAD
   if (!auth) throw new HttpsError('unauthenticated', 'Sign in required');
   if (!validMediaId(data?.avatarId) || typeof data.turnId !== 'string' || !turnPattern.test(data.turnId) ||
       !['reserve', 'displayed'].includes(data.action)) throw new HttpsError('invalid-argument', 'Invalid chat turn');
+  // Keep old clients and pending impression retries dormant during the pause.
+  if (process.env.HAUAU_AGENTADS_ENABLED !== 'true') return {};
   const key = process.env.AGENTADS_PUBLISHER_KEY;
   if (!key || process.env.FUNCTIONS_EMULATOR === 'true') return {};
   const db = admin.firestore();
@@ -43,16 +45,18 @@ export const chatAdPlacement = onCall({region: 'us-central1', secrets: ['AGENTAD
     const [previous, avatar, question, reply] = await tx.getAll(row, db.collection('avatars').doc(data.avatarId),
       chat.collection('messages').doc('u-' + data.turnId), chat.collection('messages').doc('a-' + data.turnId));
     if (previous.exists || !avatar.exists || avatar.get('deleting') ||
-        (avatar.get('userId') !== auth.uid && !(await publicationDeadline(avatar, tx)))) return null;
+        (avatar.get('userId') !== auth.uid && !(await privateChatDeadline(avatar, tx)))) return null;
     if (!question.exists || !reply.exists || question.get('sender') !== 'user' || reply.get('sender') !== 'avatar' ||
         reply.get('user_id') !== auth.uid || reply.get('avatar_id') !== data.avatarId ||
         typeof question.get('content') !== 'string' || typeof reply.get('content') !== 'string' ||
         createHash('sha256').update(question.get('content')).digest('hex') !== turn.get('digest') ||
         !reply.createTime?.isEqual(reply.updateTime!)) return null;
-    const context = chatAdContext(question.get('content'), reply.get('content'), avatar.get('chatAdTopics'));
+    const query: string = question.get('content');
+    const response: string = reply.get('content');
+    if (!query.trim() || !response.trim()) return null;
     tx.create(row, {requestedAt: admin.firestore.FieldValue.serverTimestamp(), delivered: false, displayed: false,
-      avatarTopicCount: context.avatarTopicCount, chatTopicCount: context.chatTopicCount});
-    return context;
+      providerAttempted: true});
+    return {query, response};
   });
   if (!input) return {};
   let bid: Awaited<ReturnType<typeof reserveChatAd>>;
@@ -62,7 +66,7 @@ export const chatAdPlacement = onCall({region: 'us-central1', secrets: ['AGENTAD
       ...(error instanceof AgentAdsBidError && error.httpStatus ? {providerHttpStatus: error.httpStatus} : {})});
     return {};
   }
-  const receipt = bid.providerRequestId ? {providerRequestId: bid.providerRequestId} : {};
+  const receipt = bid.receipt;
   if (!('creative' in bid)) {
     await row.update({...receipt, delivered: bid.delivered, bidStatus: bid.delivered ? 'unusable' : 'noFill'});
     return {};
@@ -75,12 +79,12 @@ export const chatAdPlacement = onCall({region: 'us-central1', secrets: ['AGENTAD
 export async function chatAdReport(period: unknown) {
   if (typeof period !== 'string' || !periodPattern.test(period)) throw new HttpsError('invalid-argument', 'Invalid month');
   const month = months().doc(period), turns = month.collection('turns');
-  const [requests, delivered, displayed, report] = await Promise.all([
-    turns.count().get(), turns.where('delivered', '==', true).count().get(),
-    turns.where('displayed', '==', true).count().get(), month.get(),
-  ]);
+  const [requests, notAttempted, delivered, displayed, report] = await month.firestore.runTransaction(tx => Promise.all([
+    tx.get(turns.count()), tx.get(turns.where('providerAttempted', '==', false).count()),
+    tx.get(turns.where('delivered', '==', true).count()), tx.get(turns.where('displayed', '==', true).count()), tx.get(month),
+  ]), {readOnly: true});
   return {period, configured: Boolean(process.env.AGENTADS_PUBLISHER_KEY),
-    requests: requests.data().count, delivered: delivered.data().count,
+    requests: requests.data().count - notAttempted.data().count, delivered: delivered.data().count,
     displayed: displayed.data().count, statement: report.get('statement') ?? null};
 }
 

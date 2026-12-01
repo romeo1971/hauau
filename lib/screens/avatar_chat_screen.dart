@@ -2,8 +2,10 @@ import '../services/firebase_http_headers.dart';
 import '../services/owner_start_session.dart';
 import '../widgets/account_session_view.dart';
 import '../services/avatar_chat_turn.dart';
+import '../services/gravity_chat_ad.dart';
 import '../services/chat_capabilities.dart';
 import '../widgets/chat_hero_video.dart';
+import '../services/hero_media_preference.dart';
 import '../widgets/prepared_voice_button.dart';
 import '../services/public_avatar_service.dart';
 import 'package:flutter/material.dart';
@@ -13,6 +15,8 @@ import '../widgets/chat_ad_banner.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import 'dart:async';
+import 'deferred_avatar_chat.dart' show PrivateChatVisit, publicFeedPath;
+import '../widgets/avatar_community.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:http/http.dart' as http;
@@ -22,6 +26,7 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/avatar_data.dart';
+import '../models/profile_media.dart';
 import '../services/env_service.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:record/record.dart';
@@ -61,6 +66,8 @@ import '../helpers/web_audio_recorder.dart';
 final Map<String, DateTime> _globalActiveMuseTalkRooms = {};
 
 class AvatarChatScreen extends StatelessWidget {
+  final PrivateChatVisit? visit;
+  final bool fromFeed;
   final String? avatarId; // Optional: Für Overlay-Chat
   final VoidCallback? onClose; // Optional: Für Overlay-Chat
 
@@ -70,6 +77,8 @@ class AvatarChatScreen extends StatelessWidget {
     this.avatarId,
     this.onClose,
     this.restoreHistory = false,
+    this.visit,
+    this.fromFeed = false,
   });
 
   @override
@@ -78,6 +87,8 @@ class AvatarChatScreen extends StatelessWidget {
       avatarId: avatarId,
       onClose: onClose,
       restoreHistory: restoreHistory,
+      visit: visit,
+      fromFeed: fromFeed,
       key: ValueKey(avatarId),
     ),
   );
@@ -89,7 +100,11 @@ class _AccountChat extends StatefulWidget {
     this.avatarId,
     this.onClose,
     required this.restoreHistory,
+    required this.visit,
+    required this.fromFeed,
   });
+  final PrivateChatVisit? visit;
+  final bool fromFeed;
   final bool restoreHistory;
   final String? avatarId;
   final VoidCallback? onClose;
@@ -114,7 +129,11 @@ class _AvatarChatScreenState extends State<_AccountChat>
   bool _isRecording = false;
   bool _isTyping = false;
   bool _sendingTurn = false;
+  static const _agentAdsEnabled = bool.fromEnvironment(
+    'HAUAU_AGENTADS_ENABLED',
+  );
   String? _answeredAdTurn;
+  GravityChatAdTurn? _gravityAd;
   ({String uid, String avatar, String text, String id})? _retryTurn;
   bool _isProcessingResponse =
       false; // Gesamter Response-Zyklus (bis TTS/Streaming fertig)
@@ -219,13 +238,20 @@ class _AvatarChatScreenState extends State<_AccountChat>
   // Image Timeline für automatischen Bildwechsel
   String? _currentBackgroundImage;
   Timer? _imageTimer;
-  int _currentImageIndex = 0;
-  List<String> _imageUrls = [];
   List<String> _activeImageUrls = []; // Nur aktive Bilder
   Map<String, int> _imageDurations = {}; // URL -> Sekunden
-  Map<String, bool> _imageActive = {}; // URL -> aktiv
   bool _isImageLoopMode = true;
   bool _isTimelineEnabled = true;
+  bool _heroRouteVisible = false;
+  bool _heroForeground = true;
+  bool? _viewerPhotos;
+  bool _savingHeroMode = false;
+
+  bool get _hasHeroVideo =>
+      !liveVoiceChat &&
+      (_avatarData?.training?['heroVideoUrl'] as String?)?.isNotEmpty == true;
+  bool get _canSwitchHero => _hasHeroVideo && _activeImageUrls.isNotEmpty;
+  bool get _showHeroPhotos => _canSwitchHero && _viewerPhotos == true;
 
   // VoiceClone On/Off (wird pro Avatar gespeichert)
   bool _voiceCloneEnabled = true;
@@ -236,13 +262,69 @@ class _AvatarChatScreenState extends State<_AccountChat>
   // Web STT (Speech-to-Text) Tracking
   final int _totalSttSeconds = 0; // kumulierte Sprechzeit in Sekunden
 
-  Future<void> _loadUserCredits() async {
+  Future<void> _loadViewerSettings() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    var photos = false;
+    var credits = 0;
     try {
-      final c = await CreditsService.getUserCredits();
-      if (mounted) {
-        setState(() => _userCredits = c);
+      if (uid == null) {
+        photos =
+            (await SharedPreferences.getInstance()).getBool(
+              HeroMediaPreference.guestKey(widget.avatarId),
+            ) ??
+            false;
+      } else {
+        final snapshot = await FirebaseFirestore.instance
+            .collection('users')
+            .doc(uid)
+            .get();
+        final data = snapshot.data();
+        if (data != null) {
+          credits = walletCredits(data);
+          final modes = data['chatHeroPhotos'];
+          photos = modes is Map && modes[widget.avatarId] == true;
+        }
       }
     } catch (_) {}
+    if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+    setState(() {
+      _userCredits = credits;
+      _viewerPhotos = photos;
+    });
+    _startImageTimer();
+  }
+
+  Future<void> _toggleHeroMode() async {
+    final previous = _viewerPhotos;
+    final avatar = _avatarData?.id;
+    if (previous == null ||
+        avatar == null ||
+        !_canSwitchHero ||
+        _savingHeroMode) {
+      return;
+    }
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    setState(() {
+      _savingHeroMode = true;
+      _viewerPhotos = !previous;
+    });
+    _startImageTimer();
+    try {
+      await HeroMediaPreference.save(uid, avatar, !previous);
+    } catch (_) {
+      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+      setState(() => _viewerPhotos = previous);
+      _startImageTimer();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            context.read<LocalizationService>().t('avatars.details.saveFailed'),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingHeroMode = false);
+    }
   }
 
   Future<void> _loadVoiceCloneUsage() async {
@@ -265,141 +347,75 @@ class _AvatarChatScreenState extends State<_AccountChat>
     try {
       final data = snapshot ?? await PublicAvatarService.readable(avatarId);
       if (data == null || !mounted || _avatarData?.id != avatarId) return;
-      _imageUrls = [];
-      _imageActive = {};
-      _imageDurations = {};
-      _currentBackgroundImage = null;
-      _stopImageTimer();
-
-      // ImageUrls laden
-      final images = data['imageUrls'] as List<dynamic>?;
-      if (images != null && images.isNotEmpty) {
-        _imageUrls = images.cast<String>();
-      }
-
-      // Timeline-Daten laden
-      final timeline = data['imageTimeline'] as Map<String, dynamic>?;
-      if (timeline != null) {
-        final durationsMap = timeline['durations'] as Map<String, dynamic>?;
-        if (durationsMap != null) {
-          _imageDurations = durationsMap.map((k, v) {
-            final duration = (v as int?) ?? 60;
-            // WICHTIG: Mindestens 60 Sekunden (1 Minute)
-            return MapEntry(k, duration < 60 ? 60 : duration);
-          });
-        }
-        final loopMode = timeline['loopMode'];
-        if (loopMode is bool) {
-          _isImageLoopMode = loopMode;
-        }
-        final enabled = timeline['enabled'];
-        if (enabled is bool) {
-          _isTimelineEnabled = enabled;
-        }
-        final activeMap = timeline['active'] as Map<String, dynamic>?;
-        if (activeMap != null) {
-          _imageActive = activeMap.map(
-            (k, v) => MapEntry(k, v as bool? ?? true),
-          );
-        }
-      }
-
-      // Filtere nur aktive Bilder
-      // Hero-Image (Position 0) ist IMMER aktiv
-      _activeImageUrls = _imageUrls
-          .asMap()
-          .entries
-          .where((entry) {
-            final index = entry.key;
-            final url = entry.value;
-            final isHero = index == 0; // Hero-Image ist IMMER Position 0
-            final isActive =
-                isHero || (_imageActive[url] ?? true); // Hero IMMER aktiv
-            return isActive; // Alle aktiven Bilder anzeigen
-          })
-          .map((entry) => entry.value)
+      final photos = ProfileMedia.fromAvatar(data, video: false);
+      final active = photos.urls
+          .where((url) => photos.isHero(url) || photos.active[url] != false)
           .toList();
-
-      // Starte mit erstem AKTIVEN Bild (Hero-Image) - nur wenn Timeline aktiviert
-      if (_isTimelineEnabled && _activeImageUrls.isNotEmpty) {
-        _currentImageIndex = 0;
-        _currentBackgroundImage = _activeImageUrls[0];
-        // Lade erstes Bild vor, um Flackern zu vermeiden
-        if (_activeImageUrls.isNotEmpty && mounted) {
-          precacheImage(NetworkImage(_activeImageUrls[0]), context);
-        }
-        _startImageTimer();
-      } else if (_imageUrls.isNotEmpty) {
-        // Timeline deaktiviert: Zeige nur Hero-Image (statisch)
-        _currentBackgroundImage = _imageUrls[0];
-        // Lade Hero-Image vor
-        if (mounted) {
-          precacheImage(NetworkImage(_imageUrls[0]), context);
-        }
+      final durations = <String, int>{
+        for (final url in active)
+          url: ProfileMedia.imageDurationSeconds(photos.durations[url]),
+      };
+      final enabled = photos.timeline['enabled'] != false;
+      final loop = photos.timeline['loopMode'] != false;
+      final changed =
+          !listEquals(active, _activeImageUrls) ||
+          !mapEquals(durations, _imageDurations) ||
+          enabled != _isTimelineEnabled ||
+          loop != _isImageLoopMode;
+      _activeImageUrls = active;
+      _imageDurations = durations;
+      _isTimelineEnabled = enabled;
+      _isImageLoopMode = loop;
+      if (!active.contains(_currentBackgroundImage) ||
+          (!enabled && !_showHeroPhotos)) {
+        _currentBackgroundImage = active.firstOrNull;
       }
-
-      debugPrint(
-        '✅ Image Timeline geladen: ${_activeImageUrls.length}/${_imageUrls.length} aktive Bilder, Loop: $_isImageLoopMode, Enabled: $_isTimelineEnabled',
-      );
-      if (_activeImageUrls.isNotEmpty) {
-        final firstUrl = _activeImageUrls[0];
-        final firstDuration = _imageDurations[firstUrl] ?? 60;
-        debugPrint('⏱️ Erste Bild-Duration: $firstDuration Sekunden');
-      }
+      _startImageTimer(restart: changed);
     } catch (e) {
       debugPrint('❌ Fehler beim Laden der Image Timeline: ${e.runtimeType}');
     }
   }
 
-  // Timer für Bildwechsel starten (nur aktive Bilder)
-  void _startImageTimer() {
-    _imageTimer?.cancel();
-    if (_activeImageUrls.isEmpty || !_isTimelineEnabled) return;
-
-    // Duration für aktuelles AKTIVES Bild
-    final currentUrl = _activeImageUrls[_currentImageIndex];
-    final duration = Duration(seconds: _imageDurations[currentUrl] ?? 60);
-
-    // VORLADEN: Nächstes Bild bereits jetzt in den Cache laden
-    final nextIndex = (_currentImageIndex + 1) % _activeImageUrls.length;
-    if (nextIndex < _activeImageUrls.length) {
-      final nextUrl = _activeImageUrls[nextIndex];
-      precacheImage(NetworkImage(nextUrl), context);
+  void _startImageTimer({bool restart = false}) {
+    final photos = _showHeroPhotos;
+    if (!_heroRouteVisible ||
+        !_heroForeground ||
+        _activeImageUrls.length < 2 ||
+        (!photos && (_hasHeroVideo || !_isTimelineEnabled))) {
+      _stopImageTimer();
+      return;
     }
-
-    _imageTimer = Timer(duration, () {
-      if (!mounted) return;
-
-      // Berechne nächstes Bild VORHER
-      int nextImageIndex = _currentImageIndex + 1;
-
-      // Loop oder Ende?
-      if (nextImageIndex >= _activeImageUrls.length) {
-        if (_isImageLoopMode) {
-          nextImageIndex = 0; // Zurück zum Anfang
-        } else {
-          // Ende: Bleibt beim letzten
-          _imageTimer?.cancel();
-          return;
-        }
-      }
-
-      // Setze neues Bild (ist bereits gecached → kein Flackern)
-      setState(() {
-        _currentImageIndex = nextImageIndex;
-        _currentBackgroundImage = _activeImageUrls[_currentImageIndex];
-      });
-
-      // Nächsten Timer starten
-      _startImageTimer();
-    });
+    if (!restart && _imageTimer?.isActive == true) return;
+    _stopImageTimer();
+    final index = _activeImageUrls.indexOf(_currentBackgroundImage ?? '');
+    final next = (index + 1) % _activeImageUrls.length;
+    if (next == 0 && !photos && !_isImageLoopMode) return;
+    final nextUrl = _activeImageUrls[next];
+    precacheImage(NetworkImage(nextUrl), context);
+    _imageTimer = Timer(
+      Duration(seconds: _imageDurations[_currentBackgroundImage] ?? 60),
+      () {
+        if (!mounted) return;
+        setState(() => _currentBackgroundImage = nextUrl);
+        _startImageTimer();
+      },
+    );
   }
 
-  // Timer stoppen
-  // ignore: unused_element
   void _stopImageTimer() {
     _imageTimer?.cancel();
     _imageTimer = null;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _heroRouteVisible =
+        TickerMode.valuesOf(context).enabled &&
+        (ModalRoute.isCurrentOf(context) ?? true);
+    final state = WidgetsBinding.instance.lifecycleState;
+    _heroForeground = state == null || state == AppLifecycleState.resumed;
+    _startImageTimer();
   }
 
   static const int _silenceThresholdDb = -40;
@@ -766,6 +782,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
   StreamSubscription<Map<String, dynamic>?>? _avatarSub;
 
   bool _loadingAvatar = true;
+  bool _privateDenied = false;
+  bool _leavingPrivate = false;
   int _chatGeneration = 0;
   int _avatarRead = 0;
   final _heroProfile = StreamController<AvatarData?>.broadcast();
@@ -774,12 +792,16 @@ class _AvatarChatScreenState extends State<_AccountChat>
     _avatarSub?.cancel();
     setState(() => _loadingAvatar = true);
 
-    void clearProfile() {
+    void clearProfile({bool checking = false}) {
       if (!mounted || _avatarRead != revision) return;
       ++_chatGeneration;
       _heroProfile.add(null);
       _stopImageTimer();
       if (_avatarData != null) {
+        unawaited(_player.stop());
+        _timelineScheduleTicker?.cancel();
+        _timelineHideTimer?.cancel();
+        _pauseTimeline();
         unawaited(_lipsync.stop());
         if (LiveKitService().roomName != null) {
           unawaited(LiveKitService().leave());
@@ -794,7 +816,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
         }
       }
       setState(() {
-        _loadingAvatar = false;
+        _loadingAvatar = checking;
         _avatarData = null;
         _isLoadingMore = false;
         _isProcessingResponse = false;
@@ -803,17 +825,20 @@ class _AvatarChatScreenState extends State<_AccountChat>
         _cachedHeroChunkUrl = null;
         _cachedVoiceId = null;
         _currentBackgroundImage = null;
-        _imageUrls = [];
         _activeImageUrls = [];
       });
     }
 
-    _avatarSub = PublicAvatarService.watchReadable(avatarId, playback: true)
-        .listen(
+    _avatarSub =
+        PublicAvatarService.watchReadable(
+          avatarId,
+          playback: true,
+          publicOnly: widget.fromFeed,
+        ).listen(
           (profile) {
             if (!mounted || _avatarRead != revision) return;
             if (profile == null) {
-              clearProfile();
+              clearProfile(checking: widget.fromFeed);
               return;
             }
             final data = AvatarData.fromMap(profile);
@@ -830,17 +855,45 @@ class _AvatarChatScreenState extends State<_AccountChat>
               unawaited(_initializeChat(++_chatGeneration));
             }
           },
-          onError: (Object _) => clearProfile(),
-          onDone: clearProfile,
+          onError: (Object error) {
+            if (!mounted || _avatarRead != revision) return;
+            if (widget.fromFeed && error is PrivateChatUnavailable) {
+              _privateDenied = true;
+              unawaited(_avatarSub?.cancel());
+            }
+            clearProfile();
+          },
+          onDone: () => clearProfile(),
         );
+  }
+
+  void _returnToPublic() {
+    final navigator = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    if (_leavingPrivate || route?.isCurrent != true) return;
+    _leavingPrivate = true;
+    if (widget.visit != null && navigator.canPop()) {
+      navigator.pop();
+    } else {
+      navigator.pushReplacementNamed(publicFeedPath(widget.avatarId!));
+    }
   }
 
   @override
   void initState() {
     super.initState();
+    final visit = widget.visit;
+    if (visit != null && visit.login == currentOwnerLogin()) {
+      _messageController.value = visit.draft;
+      _messageController.addListener(() {
+        if (visit.login == currentOwnerLogin()) {
+          visit.draft = _messageController.value;
+        }
+      });
+    }
     WidgetsBinding.instance.addObserver(this);
     // Credits & VoiceClone-Nutzung für Anzeige laden
-    unawaited(_loadUserCredits());
+    unawaited(_loadViewerSettings());
     if (liveVoiceChat) unawaited(_loadVoiceCloneUsage());
 
     // Initialize Lipsync Strategy (Streaming bevorzugt; fallback per Flag)
@@ -1080,20 +1133,45 @@ class _AvatarChatScreenState extends State<_AccountChat>
           setState(() => _isGreetingInProgress = false);
           return;
         }
-        final id = FirebaseFirestore.instance
-            .collection('avatarUserChats')
-            .doc()
-            .id;
-        _greetingToPlay = id;
-        await _addMessage(greet, false, id: id);
-        debugPrint('🎙️ Auto‑Greeting DONE');
-
-        // Input freigeben (war initial gesperrt)
-        if (mounted) {
-          debugPrint('🔓 Input wird jetzt FREIGEGEBEN');
-          setState(() => _isGreetingInProgress = false);
-        } else {
-          debugPrint('⚠️ Screen disposed - Input NICHT freigegeben');
+        try {
+          final uid = FirebaseAuth.instance.currentUser?.uid;
+          if (uid == null) return;
+          final avatar = _avatarData!.id;
+          final now = DateTime.now();
+          final day = now.toIso8601String().split('T').first;
+          final db = FirebaseFirestore.instance;
+          final ref = db
+              .collection('avatarUserChats')
+              .doc('${uid}_$avatar')
+              .collection('messages')
+              .doc('greeting-$day');
+          final created = await db.runTransaction((tx) async {
+            if ((await tx.get(ref)).exists ||
+                !current() ||
+                FirebaseAuth.instance.currentUser?.uid != uid) {
+              return false;
+            }
+            tx.set(ref, {
+              'message_id': ref.id,
+              'sender': 'avatar',
+              'content': greet,
+              'timestamp': now.millisecondsSinceEpoch,
+              'avatar_id': avatar,
+              'user_id': uid,
+              'isUser': false,
+            });
+            return true;
+          });
+          if (created &&
+              current() &&
+              FirebaseAuth.instance.currentUser?.uid == uid) {
+            _greetingToPlay = ref.id;
+            await _addMessage(greet, false, id: ref.id, skipPersist: true);
+          }
+        } on FirebaseException catch (error) {
+          debugPrint('Daily greeting unavailable: ${error.code}');
+        } finally {
+          if (current()) setState(() => _isGreetingInProgress = false);
         }
       });
     }
@@ -1310,6 +1388,29 @@ class _AvatarChatScreenState extends State<_AccountChat>
   Widget build(BuildContext context) {
     super.build(context); // wichtig für AutomaticKeepAliveClientMixin
 
+    if (widget.fromFeed && _avatarData == null) {
+      if (_privateDenied && ModalRoute.isCurrentOf(context) == true) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _returnToPublic();
+        });
+      }
+      return Scaffold(
+        backgroundColor: Colors.black,
+        appBar: AppBar(leading: BackButton(onPressed: _returnToPublic)),
+        body: Center(
+          child: _loadingAvatar || _privateDenied
+              ? const CircularProgressIndicator()
+              : IconButton(
+                  tooltip: MaterialLocalizations.of(
+                    context,
+                  ).refreshIndicatorSemanticLabel,
+                  icon: const Icon(Icons.refresh),
+                  onPressed: () => _startAvatarListener(widget.avatarId!),
+                ),
+        ),
+      );
+    }
+
     // Hero Image = IMMER Background Layer
     // WENN idle.mp4 existiert → nutze heroImageChunkUrl (erster Frame, nahtloser Übergang!)
     // SONST → nutze avatarImageUrl (echtes Hero Image)
@@ -1317,7 +1418,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
         _currentBackgroundImage ?? _avatarData?.avatarImageUrl;
 
     // Wenn Chunks existieren: Nutze heroImageChunkUrl als Background
-    if (_hasIdleDynamics &&
+    if (!_showHeroPhotos &&
+        _hasIdleDynamics &&
         _cachedHeroChunkUrl != null &&
         _cachedHeroChunkUrl!.isNotEmpty) {
       backgroundImage = _cachedHeroChunkUrl;
@@ -1350,37 +1452,68 @@ class _AvatarChatScreenState extends State<_AccountChat>
               }
             },
           ),
-          title: Transform.translate(
-            offset: const Offset(0, 3),
-            child: Text(
-              (() {
-                final parts = <String>[];
-                if (_avatarData?.firstNamePublic == true) {
-                  parts.add(_avatarData!.firstName);
-                }
-                if (_avatarData?.nicknamePublic == true &&
-                    _avatarData?.nickname != null) {
-                  parts.add('"${_avatarData!.nickname}"');
-                }
-                if (_avatarData?.lastNamePublic == true &&
-                    _avatarData?.lastName != null) {
-                  parts.add(_avatarData!.lastName!);
-                }
-                return parts.isEmpty ? '' : parts.join(' ');
-              })(),
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 20,
-                fontWeight: FontWeight.w300,
-                height: 1.0,
-                shadows: [Shadow(color: Colors.black87, blurRadius: 8)],
+          title: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_canSwitchHero)
+                HeroMediaToggle(
+                  photos: _showHeroPhotos,
+                  saving: _savingHeroMode,
+                  onPressed: _viewerPhotos == null ? null : _toggleHeroMode,
+                ),
+              Flexible(
+                child: Transform.translate(
+                  offset: const Offset(0, 3),
+                  child: Text(
+                    (() {
+                      final parts = <String>[];
+                      if (_avatarData?.firstNamePublic == true) {
+                        parts.add(_avatarData!.firstName);
+                      }
+                      if (_avatarData?.nicknamePublic == true &&
+                          _avatarData?.nickname != null) {
+                        parts.add(_avatarData!.nickname!);
+                      }
+                      if (_avatarData?.lastNamePublic == true &&
+                          _avatarData?.lastName != null) {
+                        parts.add(_avatarData!.lastName!);
+                      }
+                      return parts.isEmpty ? '' : parts.join(' ');
+                    })(),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w300,
+                      height: 1.0,
+                      shadows: [Shadow(color: Colors.black87, blurRadius: 8)],
+                    ),
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ),
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+            ],
           ),
           actions: [
+            if (widget.fromFeed && widget.avatarId != null)
+              IconButton(
+                icon: const Icon(Icons.public),
+                tooltip: context.watch<LocalizationService>().t('feed.public'),
+                onPressed: _returnToPublic,
+              ),
+            if (_avatarData != null &&
+                _avatarData!.userId == FirebaseAuth.instance.currentUser?.uid)
+              IconButton(
+                icon: const Icon(Icons.forum_outlined),
+                tooltip: context.watch<LocalizationService>().t(
+                  'feed.comments',
+                ),
+                onPressed: () => showModalBottomSheet(
+                  context: context,
+                  builder: (_) => CommunitySettings(avatarId: _avatarData!.id),
+                ),
+              ),
             IconButton(
               tooltip: MaterialLocalizations.of(
                 context,
@@ -1422,25 +1555,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
             : SizedBox.expand(
                 child: Stack(
                   children: [
-                    // Black transparent overlay für AppBar-Bereich
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      height: 100,
-                      child: Container(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              Colors.black.withValues(alpha: 0.6),
-                              Colors.transparent,
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
                     // Hero-Animation für nahtlosen Übergang vom Explorer!
                     // Positioned MUSS außen sein, Hero innen!
                     Positioned.fill(
@@ -1454,6 +1568,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
                         ),
                       ),
                     ),
+                    const AvatarHeaderShade(),
 
                     if (_avatarData?.id case final String avatarId)
                       Positioned(
@@ -1529,14 +1644,25 @@ class _AvatarChatScreenState extends State<_AccountChat>
                             // Input-Bereich
                             _buildInputArea(),
 
-                            ChatAdBanner(
-                              key: ValueKey(_avatarData!.id),
-                              avatarId: _avatarData!.id,
-                              turnId: _answeredAdTurn,
-                              adLabel: context
-                                  .watch<LocalizationService>()
-                                  .chatAdLabel,
-                            ),
+                            if (_gravityAd case final ad?)
+                              ChatAdBanner(
+                                key: ValueKey(ad.turnId),
+                                avatarId: _avatarData!.id,
+                                turnId: ad.turnId,
+                                adLabel: context
+                                    .watch<LocalizationService>()
+                                    .chatAdLabel,
+                                call: ad.call,
+                              )
+                            else if (_agentAdsEnabled)
+                              ChatAdBanner(
+                                key: ValueKey(_avatarData!.id),
+                                avatarId: _avatarData!.id,
+                                turnId: _answeredAdTurn,
+                                adLabel: context
+                                    .watch<LocalizationService>()
+                                    .chatAdLabel,
+                              ),
                           ],
                         ),
                       ),
@@ -1693,7 +1819,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
                 }
                 if (_avatarData?.nicknamePublic == true &&
                     _avatarData?.nickname != null) {
-                  nameParts.add('"${_avatarData!.nickname}"');
+                  nameParts.add(_avatarData!.nickname!);
                 }
                 if (_avatarData?.lastNamePublic == true &&
                     _avatarData?.lastName != null) {
@@ -1943,6 +2069,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
           : ChatHeroVideo(
               key: ValueKey((_avatarData?.id, url)),
               url: url,
+              active: _viewerPhotos != null && !_showHeroPhotos,
               fallback: image,
             );
     }
@@ -3163,6 +3290,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     if (text.isEmpty ||
         uid == null ||
         avatar == null ||
+        (widget.fromFeed && !_avatarData!.offersPrivateChat) ||
         _sendingTurn ||
         _isGreetingInProgress) {
       return;
@@ -3607,6 +3735,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     setState(() {
       _isTyping = true;
       _isProcessingResponse = true;
+      _gravityAd = null;
     });
     try {
       if (!current()) return;
@@ -3614,13 +3743,25 @@ class _AvatarChatScreenState extends State<_AccountChat>
       final cfBase = EnvService.cloudFunctionsBaseUrl();
       final pythonBase = EnvService.memoryApiBaseUrl();
       final headers = await firebaseJsonHeaders();
+      if (!current()) return;
+      final gravity = GravityChatAdTurn.enabled
+          ? GravityChatAdTurn(
+              turnId: turnId,
+              uid: uid,
+              avatar: avatarId,
+              locale: replyLang,
+              headers: headers,
+            )
+          : null;
       final res = await submitAvatarChatTurn(
         stillAuthorized: current,
         hasPythonBackend:
             pythonBase != cfBase &&
             !Uri.parse(pythonBase).host.endsWith('.cloudfunctions.net'),
         post: (python) => http.post(
-          Uri.parse(python ? '$pythonBase/avatar/chat' : '$cfBase/avatarChat'),
+          python
+              ? Uri.parse('$pythonBase/avatar/chat')
+              : EnvService.avatarChatEndpoint(),
           headers: headers,
           body: jsonEncode(
             python
@@ -3648,7 +3789,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
       if (!current()) return;
       await _addMessage(answer, false, id: 'a-$turnId', skipPersist: true);
       if (!current()) return;
-      setState(() => _answeredAdTurn = turnId);
+      if (_agentAdsEnabled) setState(() => _answeredAdTurn = turnId);
+      if (gravity != null) setState(() => _gravityAd = gravity);
       Future<void> playAudio() async {
         try {
           await _playReplyAudio(
@@ -4441,6 +4583,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _heroForeground = state == AppLifecycleState.resumed;
+    _startImageTimer();
     if (state == AppLifecycleState.resumed) {
       _checkForStripeSuccess();
     }
@@ -4515,6 +4659,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
     // Persist-Flag: Wenn LIVEKIT_PERSIST=1, dann NICHT automatisch stoppen/entkoppeln
     final bool persistLivekit =
+        !widget.fromFeed &&
         ((dotenv.env['LIVEKIT_PERSIST'] ?? '').trim() == '1');
 
     // WICHTIG: Lipsync Strategy STOP bevor dispose (stoppt Audio!)
@@ -4786,9 +4931,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     _timelineHideTimer?.cancel();
     _timelineScheduleTicker?.cancel();
     _chatStopwatch.stop();
-    showDialog(
-      context: context,
-      barrierDismissible: true,
+    _showChatOfferDialog<bool>(
       builder: (ctx) => TimelineMediaOverlay(
         media: media,
         occurrence: index >= 0
@@ -4796,15 +4939,14 @@ class _AvatarChatScreenState extends State<_AccountChat>
             : null,
         isPurchased: false,
         avatarId: _avatarData?.id,
-        onPurchase: () {
-          // Schließe Overlay
-          Navigator.pop(ctx);
-          // Öffne Purchase Dialog
-          _showTimelinePurchaseDialog(media);
-        },
+        onPurchase: () => Navigator.pop(ctx, true),
       ),
-    ).whenComplete(() {
+    ).then((openPurchase) async {
       if (!mounted) return;
+      if (openPurchase == true) {
+        await _showTimelinePurchaseDialog(media);
+        if (!mounted) return;
+      }
 
       // 1. Stopwatch wieder starten
       _chatStopwatch.start();
@@ -4890,22 +5032,50 @@ class _AvatarChatScreenState extends State<_AccountChat>
     });
   }
 
+  Future<T?> _showChatOfferDialog<T>({required WidgetBuilder builder}) {
+    return showDialog<T>(
+      context: context,
+      barrierColor: Colors.transparent,
+      builder: (context) => Stack(
+        fit: StackFit.expand,
+        children: [
+          // Keep the white toolbar above the visual dimming of the chat.
+          Positioned.fill(
+            top: kToolbarHeight,
+            child: IgnorePointer(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: const [
+                  SizedBox(
+                    height: AvatarHeaderShade.height - kToolbarHeight,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Colors.transparent, Colors.black26],
+                        ),
+                      ),
+                    ),
+                  ),
+                  Expanded(child: ColoredBox(color: Colors.black26)),
+                ],
+              ),
+            ),
+          ),
+          builder(context),
+        ],
+      ),
+    );
+  }
+
   /// Zeigt Kauf/Annahme Dialog
   Future<void> _showTimelinePurchaseDialog(AvatarMedia media) async {
-    // Slider ausblenden
-    final wasVisible = _timelineSliderVisible;
-    if (wasVisible) {
-      setState(() => _timelineSliderVisible = false);
-      _removeTimelineOverlay();
-    }
-
     final price = media.price ?? 0.0;
     final isFree = price == 0.0;
     final index = _timelineItems.indexOf(media);
 
-    await showDialog(
-      context: context,
-      barrierDismissible: false,
+    await _showChatOfferDialog<void>(
       builder: (ctx) => _TimelinePurchaseDialog(
         media: media,
         occurrence: index >= 0
@@ -4915,12 +5085,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
         isFree: isFree,
       ),
     );
-
-    // Slider wieder anzeigen wenn war sichtbar
-    if (wasVisible && _activeTimelineItem != null && mounted) {
-      setState(() => _timelineSliderVisible = true);
-      _showTimelineOverlay(_activeTimelineItem!, const Duration(seconds: 1));
-    }
 
     // Timeline fortsetzen
     _resumeTimeline();
@@ -5189,7 +5353,7 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
         : fileName;
     final artist = parts.isNotEmpty ? parts[0] : '';
 
-    return AlertDialog(
+    final dialog = AlertDialog(
       scrollable: true,
       backgroundColor: AppColors.darkSurface,
       title: Column(
@@ -5416,6 +5580,19 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
           ],
         ),
       ],
+    );
+    return PopScope(
+      canPop: !_isProcessing,
+      child: TapRegion(
+        // The desktop margins are outside the width-limited Navigator.
+        behavior: HitTestBehavior.translucent,
+        onTapUpOutside: (_) {
+          if (!_isProcessing && ModalRoute.isCurrentOf(context) == true) {
+            Navigator.maybePop(context);
+          }
+        },
+        child: dialog,
+      ),
     );
   }
 }

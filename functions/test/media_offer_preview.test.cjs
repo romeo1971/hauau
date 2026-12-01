@@ -33,7 +33,6 @@ test('real paid samples are playable, clipped, source-versioned and only made on
   const ready = [];
   try {
     await avatar.set({userId:owner.id, isPublic:true});
-    await db.doc('ownerStorage/'+owner.id).set({plan:'month',paidUntil:Date.now()+86400000});
     await buyer.set({credits:2});
     await list.set({weeklySchedules:[{weekday:new Date().getUTCDay() || 7}]});
     async function publish(type, name, thumbUrl) {
@@ -58,7 +57,8 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     assert.equal(media.length,4);
     assert.ok(media.every(row => !row.url && !row.thumbUrl));
     assert.ok((await Promise.all(ready.map(row => row.cache.exists()))).every(([exists]) => !exists));
-    await assert.rejects(getMediaOfferPreview.run(audio.args, {}), /Anmeldung/);
+    await assert.rejects(getMediaOfferPreview.run({...audio.args,creatorPreview:true}, {}), /Anmeldung/);
+    await assert.rejects(getMediaOfferPreview.run({...audio.args,itemId:video.doc.id}, {}), /veröffentlicht/);
     await assert.rejects(getMediaOfferPreview.run({...audio.args,itemId:video.doc.id}, auth), /veröffentlicht/);
     await assert.rejects(getMediaOfferPreview.run(doc.args, auth), /nicht verfügbar/);
 
@@ -71,7 +71,7 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     await Promise.all([['input.wav',audio], ['input.mp4',video], ['input.png',picture]].map(([name,row]) =>
       bucket.upload(file(name),{destination:row.input.name})));
     const request = row => getMediaOfferPreview.run(row.args, auth);
-    const [left,right,videoPreview,imagePreview] = await Promise.all([request(audio), request(audio), request(video), request(picture)]);
+    const [left,right,videoPreview,imagePreview] = await Promise.all([request(audio), getMediaOfferPreview.run(audio.args, {}), request(video), request(picture)]);
     assert.equal(left.url,right.url);
     async function fetchTo(url, output) {
       const r = await fetch(url);

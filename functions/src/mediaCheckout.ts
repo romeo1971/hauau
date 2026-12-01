@@ -1,4 +1,4 @@
-import {publicationDeadline} from './avatarPublication';
+import {isLiveAvatar} from './avatarPublication';
 import {bookMediaSale, digitalConsent} from './marketWallet';
 import {invoiceBasis} from './invoiceBasis';
 import * as functions from 'firebase-functions/v1';
@@ -27,7 +27,7 @@ export const getMediaStripe = (testOnly = false) => {
 export const createMediaCheckoutSession = functions
   .region('us-central1')
   .https.onCall(async (data: any, context: functions.https.CallableContext) => {
-    if (!context.auth) {
+    if (!context.auth || context.auth.token?.firebase?.sign_in_provider === 'anonymous') {
       throw new functions.https.HttpsError('unauthenticated', 'Nutzer muss angemeldet sein');
     }
 
@@ -59,16 +59,15 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
       requireReadySeller(seller);
       const consent=digitalConsent(data,quotedSeller(seller,data.sellerRevision));
       const amount = stripeUnitAmount(offer, promoted && offer.currency==='eur' ? 50 : 200);
-      let deadline = await publicationDeadline(offer.avatar,tx);
-      if(promoted)deadline=Math.min(deadline,(await tx.get(campaignRef(data.campaignId))).get('end'));
-      if (!deadline) throw new functions.https.HttpsError('permission-denied','Avatar is private');
+      if (!isLiveAvatar(offer.avatar)) throw new functions.https.HttpsError('permission-denied','Avatar is private');
+      const campaignEndsAt = promoted ? (await tx.get(campaignRef(data.campaignId))).get('end') as number : undefined;
       const active = await currentOrder(tx, uid, offer);
       if (!active) {
-        const order=reserveOrder(tx,uid,offer,amount,deadline,promoted?data.campaignId:undefined,consent,data.returnToLanding===true);
+        const order=reserveOrder(tx,uid,offer,amount,campaignEndsAt,promoted?data.campaignId:undefined,consent,data.returnToLanding===true);
         return {open:order} as const;
       }
       if (active.campaignId !== (promoted ? data.campaignId : undefined) || !!active.returnToLanding !== (promoted && data.returnToLanding===true) ||
-          active.expires > Math.floor(deadline / 1000) || active.deliveryConsent?.seller?.revision!==consent.seller.revision || active.closing || active.amount !== amount || active.currency !== offer.currency ||
+          (campaignEndsAt !== undefined && active.expires > Math.floor(campaignEndsAt / 1000)) || active.deliveryConsent?.seller?.revision!==consent.seller.revision || active.closing || active.amount !== amount || active.currency !== offer.currency ||
           active.mediaUrl !== offer.mediaUrl || active.sourceCreated !== offer.sourceCreated ||
           (active.sourceCreatedAt && !offer.sourceCreatedAt.isEqual(active.sourceCreatedAt)) ||
           active.mediaId !== offer.mediaId || active.sellerId !== offer.sellerId) {
@@ -292,7 +291,7 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
 export const copyMediaToMoments = functions
   .region('us-central1')
   .https.onCall(async (data: any, context: functions.https.CallableContext) => {
-    if (!context.auth) {
+    if (!context.auth || context.auth.token?.firebase?.sign_in_provider === 'anonymous') {
       throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
     }
     const userId = context.auth.uid;

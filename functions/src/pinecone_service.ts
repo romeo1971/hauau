@@ -1,4 +1,4 @@
-import {publicationDeadline} from './avatarPublication';
+import {privateChatDeadline} from './avatarPublication';
 import {AnswerScope, readableScope, scopeKey} from './preparedContent';
 import * as preparedAdmin from 'firebase-admin';
 /// Pinecone Service für RAG-System
@@ -290,7 +290,7 @@ export class PineconeService {
     if (!matches.length) return [];
     return db.runTransaction(async tx => {
       const profile = await tx.get(ref);
-      if (!profile.exists || profile.get('deleting') || (profile.get('userId') !== uid && !(await publicationDeadline(profile,tx)))) return [];
+      if (!profile.exists || profile.get('deleting') || (profile.get('userId') !== uid && !(await privateChatDeadline(profile,tx)))) return [];
       const docs = await tx.getAll(...matches.map(r => ref.collection('preparedAnswers').doc(r.id)));
       const access = new Map<string, Awaited<ReturnType<typeof readableScope>>>();
       const rows:DocumentVector[] = [];

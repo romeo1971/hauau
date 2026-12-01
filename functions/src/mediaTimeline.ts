@@ -1,6 +1,6 @@
 import {publicSeller, SellerDisclosure} from './sellerDisclosure';
 import {projectPublicAvatar} from './publicAvatarDirectory';
-import {publicationDeadline} from './avatarPublication';
+import {isLiveAvatar} from './avatarPublication';
 import * as admin from 'firebase-admin';
 import { https } from 'firebase-functions/v1';
 import { historicalMatch, mediaCandidates, mediaFolders, mediaPrice, MediaType, validMediaId as validKey } from './mediaPricing';
@@ -74,24 +74,25 @@ export function requireReadySeller(profile: FirebaseFirestore.DocumentData | und
 }
 
 /** Only exact, currently published playlist occurrences can expose an offer to a buyer. */
-export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: string, avatar: FirebaseFirestore.DocumentSnapshot,
+export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: string | null, avatar: FirebaseFirestore.DocumentSnapshot,
     input: any, wanted?: {documentId: string; mediaType: string}) {
-  const owner = avatar.exists && avatar.get('userId') === uid;
-  if (!owner && !(await publicationDeadline(avatar,tx))) throw new https.HttpsError('permission-denied', 'Avatar is private');
+  const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
+  if (avatar.get('deleting') || (!owner && !isLiveAvatar(avatar))) throw new https.HttpsError('permission-denied', 'Avatar is private');
   const named=owner?avatar.data():projectPublicAvatar(avatar.id,avatar.data());
   const avatarName = named?.nickname || named?.firstName || 'Avatar';
   const offset = input.utcOffsetMinutes ?? 0;
   if (!Number.isInteger(offset) || Math.abs(offset) > 14 * 60) throw new https.HttpsError('invalid-argument', 'Invalid timezone offset');
   const specified = input.playlistId != null || input.itemId != null;
   if (specified && (!validKey(input.playlistId) || !validKey(input.itemId))) throw new https.HttpsError('invalid-argument', 'Invalid publication reference');
-  const buyer = admin.firestore().collection('users').doc(uid);
-  const profile = (await tx.get(buyer)).data() ?? {};
+  const users = avatar.ref.firestore.collection('users');
+  const buyer = uid ? users.doc(uid) : null;
+  const profile = buyer ? (await tx.get(buyer)).data() ?? {} : {};
   let sellerReady = false;
   let sellerDisclosure:SellerDisclosure|null=null;
   if (!wanted) {
     const sellerId = avatar.get('userId');
     if (validKey(sellerId)) {
-      const seller = sellerId === uid ? profile : (await tx.get(buyer.parent.doc(sellerId))).data() ?? {};
+      const seller = sellerId === uid ? profile : (await tx.get(users.doc(sellerId))).data() ?? {};
       sellerDisclosure = publicSeller(seller.sellerDisclosure);
       sellerReady = sellerReadyForSales(seller) && !!sellerDisclosure;
     }
@@ -105,7 +106,7 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
     records.push(row);
     historical.set(key, records);
   }
-  if (!wanted) {
+  if (!wanted && buyer) {
     for (const table of ['purchased_media', 'moments']) {
       const records = await tx.get(buyer.collection(table).where('avatarId', '==', avatar.id));
       records.docs.forEach(doc => remember({...doc.data(), recordedAt:doc.createTime}, table === 'purchased_media' ? doc.id : undefined));
@@ -124,7 +125,7 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
       const day = new Date(Date.now() + offset * 60000).getUTCDay() || 7;
       if (!Array.isArray(p.weeklySchedules) || !p.weeklySchedules.some((e: any) => Number(e?.weekday) === day)) continue;
     } else if (!active(p, profile, offset)) continue;
-    if (!wanted) {
+    if (!wanted && buyer) {
       const confirmed = await tx.get(playlist.ref.collection('confirmedItems').where('userId', '==', uid));
       confirmed.docs.forEach(doc => remember({...doc.data(), recordedAt:doc.createTime}));
     }
@@ -200,9 +201,8 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
 }
 
 export const getMediaTimelineOffers = https.onCall(async (data, context) => {
-  if (!context.auth) throw new https.HttpsError('unauthenticated', 'Sign in required');
   if (!validKey(data?.avatarId)) throw new https.HttpsError('invalid-argument', 'Invalid avatar');
-  const uid = context.auth.uid;
+  const uid = context.auth?.token?.firebase?.sign_in_provider === 'anonymous' ? null : context.auth?.uid ?? null;
   const db = admin.firestore();
   return db.runTransaction(async tx => publishedItems(tx, uid, await tx.get(db.collection('avatars').doc(data.avatarId)), data), {readOnly: true});
 });

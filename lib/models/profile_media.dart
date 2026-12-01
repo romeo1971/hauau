@@ -7,6 +7,16 @@ typedef GalleryProfileMedia = ({
 /// Ordered profile media and their URL-keyed settings from one avatar snapshot.
 class ProfileMedia {
   static const imageLimit = 15;
+  static const _shortImageDurations = [10, 20, 30, 40, 50];
+  static final imageDurationOptions = List<int>.unmodifiable([
+    ..._shortImageDurations,
+    for (var minutes = 1; minutes <= 30; minutes++) minutes * 60,
+  ]);
+  static int imageDurationSeconds(Object? stored) =>
+      stored is int && (stored >= 60 || _shortImageDurations.contains(stored))
+      ? stored
+      : 60;
+
   static const storageLimitBytes = 50 * 1024 * 1024;
   static const guideVideoLimitBytes = 50 * 1000 * 1000;
   static bool acceptsGuideVideo(int bytes) =>

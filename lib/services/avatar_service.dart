@@ -413,19 +413,12 @@ class AvatarService {
     }
   }
 
-  Future<void> updateVisibility(
-    String id,
-    bool visible, {
-    int publicationEpoch = 0,
-  }) {
-    final uid = _auth.currentUser?.uid;
-    if (uid != null) OwnerStartSession.forOwner(uid)?.invalidateList();
-    return _avatarsCollection.doc(id).update({
-      'isPublic': visible,
-      'publicationEpoch': visible ? publicationEpoch : FieldValue.delete(),
-      'updatedAt': DateTime.now().millisecondsSinceEpoch,
-    });
-  }
+  // The owner list listener persists the new status with the existing portraits.
+  Future<void> updateVisibility(String id, bool visible) =>
+      _avatarsCollection.doc(id).update({
+        'isPublic': visible,
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      });
 
   Future<void> updateGreeting(String id, String greeting) =>
       _avatarsCollection.doc(id).update({

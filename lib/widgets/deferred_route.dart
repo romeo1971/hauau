@@ -22,6 +22,11 @@ class DeferredRoute {
 
   Future<void> _ensureLoaded() => _pending ??= _load();
 
+  // The actual route handles load errors and exposes its normal retry action.
+  void preload() {
+    if (!_loaded) _ensureLoaded().ignore();
+  }
+
   Widget build(BuildContext context, {WidgetBuilder? builder}) => _DeferredPage(
     key: ObjectKey(this),
     route: this,

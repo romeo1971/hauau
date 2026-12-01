@@ -10,7 +10,8 @@ import '../models/media_money.dart';
 class TimelineMediaOffer {
   final AvatarMedia media;
   final Map<String, dynamic> occurrence;
-  String get key => jsonEncode([media.type.name, media.documentId]);
+  String get key =>
+      jsonEncode([media.avatarId, media.type.name, media.documentId]);
   TimelineMediaOffer(this.media, this.occurrence);
 }
 

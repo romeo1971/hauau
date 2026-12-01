@@ -4,6 +4,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 import '../services/avatar_section_session.dart';
+import '../web/web_helpers.dart' as web;
 
 import '../services/owner_start_session.dart';
 
@@ -13,9 +14,11 @@ class AccountSessionView extends StatefulWidget {
     super.key,
     required this.child,
     this.ownerAvatarId,
+    this.onBack,
   });
 
   final String? ownerAvatarId;
+  final ValueChanged<BuildContext>? onBack;
 
   final Widget child;
 
@@ -40,6 +43,7 @@ class _AccountSessionViewState extends State<AccountSessionView> {
           : _OwnedAvatar(
               key: ValueKey(widget.ownerAvatarId),
               id: widget.ownerAvatarId!,
+              onBack: widget.onBack,
               child: widget.child,
             ),
     ),
@@ -47,7 +51,13 @@ class _AccountSessionViewState extends State<AccountSessionView> {
 }
 
 class _OwnedAvatar extends StatefulWidget {
-  const _OwnedAvatar({super.key, required this.id, required this.child});
+  const _OwnedAvatar({
+    super.key,
+    required this.id,
+    required this.child,
+    this.onBack,
+  });
+  final ValueChanged<BuildContext>? onBack;
   final String id;
   final Widget child;
   @override
@@ -58,6 +68,7 @@ class _OwnedAvatarState extends State<_OwnedAvatar> {
   late final _visit = AvatarSectionSession.forCurrentOwner(widget.id);
   StreamSubscription<void>? _closed;
   bool? _allowed;
+  late final _connectivity = web.browserConnectivity;
   @override
   void initState() {
     super.initState();
@@ -93,10 +104,19 @@ class _OwnedAvatarState extends State<_OwnedAvatar> {
   Widget build(BuildContext context) {
     if (_allowed == true) return widget.child;
     return Scaffold(
-      appBar: AppBar(),
+      appBar: AppBar(
+        leading: widget.onBack == null
+            ? null
+            : BackButton(onPressed: () => widget.onBack!(context)),
+      ),
       body: Center(
         child: _allowed == null
-            ? const CircularProgressIndicator()
+            ? StreamBuilder<bool>(
+                stream: _connectivity,
+                builder: (_, state) => state.data == false
+                    ? const Icon(Icons.wifi_off)
+                    : const CircularProgressIndicator(),
+              )
             : const Icon(Icons.lock_outline),
       ),
     );

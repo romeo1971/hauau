@@ -54,6 +54,63 @@ void main() {
   });
   tearDown(() => changes.close());
 
+  test('private chat belongs to the public projection and is never saved', () {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    AvatarData avatar([int? until]) => AvatarData.fromMap({
+      'id': 'live',
+      'isPublic': true,
+      'privateChatUntilMs': ?until,
+    });
+    expect(avatar().offersPrivateChat, isFalse);
+    expect(avatar(now - 1).offersPrivateChat, isFalse);
+    expect(avatar(now + 60000).copyWith().offersPrivateChat, isTrue);
+    expect(avatar(now + 60000).toMap(), isNot(contains('privateChatUntilMs')));
+  });
+
+  test(
+    'expired playback is hidden before checking renewal or returning to the feed',
+    () async {
+      final first = Completer<void>();
+      final refreshing = Completer<void>();
+      final denied = Completer<Object>();
+      final renewal = Completer<Map<String, dynamic>?>();
+      final seen = <String?>[];
+      var reads = 0;
+      final listener =
+          PublicAvatarService.watchPublicProfile(changes.stream, () async {
+            if (++reads == 1) {
+              return {
+                'id': 'live',
+                'privateChatUntilMs':
+                    DateTime.now().millisecondsSinceEpoch + 100,
+              };
+            }
+            if (reads == 2) {
+              refreshing.complete();
+              return renewal.future;
+            }
+            return null;
+          }, playback: true).listen((data) {
+            seen.add(data?['id'] as String?);
+            if (seen.length == 1) first.complete();
+          }, onError: denied.complete);
+      addTearDown(listener.cancel);
+      changes.add(true);
+      await first.future;
+      await refreshing.future;
+      expect(seen, ['live', null]);
+      renewal.complete({
+        'id': 'live',
+        'privateChatUntilMs': DateTime.now().millisecondsSinceEpoch + 60000,
+      });
+      await drain();
+      expect(seen, ['live', null, 'live']);
+      changes.add(true);
+      expect(await denied.future, isA<PrivateChatUnavailable>());
+      expect(seen, ['live', null, 'live', null]);
+    },
+  );
+
   test(
     'one live profile supplies the initial avatar and drops revoked viewer data',
     () async {

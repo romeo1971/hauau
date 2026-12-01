@@ -9,7 +9,6 @@ import '../services/account_profile_documents.dart';
 import '../services/public_avatar_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_drawer.dart';
-import 'home_navigation_screen.dart';
 import 'deferred_avatar_chat.dart';
 
 /// Favoriten Screen - Gespeicherte Lieblings-Avatare
@@ -346,15 +345,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   }
 
   Future<void> _startConversation(AvatarData avatar) async {
-    // Direkt zum Chat - KEINE Dialoge!
-    final homeNav = context
-        .findAncestorStateOfType<HomeNavigationScreenState>();
-
-    if (homeNav != null) {
-      homeNav.openChat(avatar.id);
-    } else if (mounted) {
-      pushAvatarChat(context, avatar.id);
-    }
+    await Navigator.of(context).pushNamed(publicFeedPath(avatar.id));
   }
 
   Future<void> _removeFavorite(String avatarId) async {

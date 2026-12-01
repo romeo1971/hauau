@@ -2,6 +2,7 @@ import * as admin from 'firebase-admin';
 import {HttpsError,onCall} from 'firebase-functions/v2/https';
 import {onObjectDeleted,onObjectFinalized} from 'firebase-functions/v2/storage';
 import {createHash} from 'node:crypto';
+import {billingUntil} from './premiumGift';
 
 const freeBytes=250_000_000;
 export function activeStorageSubscription(data?:FirebaseFirestore.DocumentData, now=Date.now()) {
@@ -12,7 +13,7 @@ export async function ownerHasPremium(tx:FirebaseFirestore.Transaction, uid:stri
 }
 export function galleryCapacity(data?:FirebaseFirestore.DocumentData, now=Date.now()) {
   if(!activeStorageSubscription(data,now))return freeBytes;
-  return data!.plan==='year'?10_000_000_000:5_000_000_000;
+  return data!.plan==='year' && billingUntil(data)>now ? 10_000_000_000 : 5_000_000_000;
 }
 const store=(uid:string)=>admin.firestore().collection('ownerStorage').doc(uid);
 const hash=(path:string)=>createHash('sha256').update(path).digest('hex');

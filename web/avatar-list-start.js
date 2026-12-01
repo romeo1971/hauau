@@ -143,14 +143,17 @@
       observeAuth(app, window.firebase_auth, config);
     }
   }
-  function observeAuth(app, sdk, config) {
+  function initializeAuth(app, sdk) {
     // Match firebase_auth_web's getAuthInstance. getAuth() installs the JS
     // defaults and prevents FlutterFire from initializing this same app.
-    const auth = sdk.initializeAuth(app, {
+    return sdk.initializeAuth(app, {
       errorMap: sdk.debugErrorMap,
       persistence: [sdk.indexedDBLocalPersistence, sdk.browserLocalPersistence, sdk.browserSessionPersistence],
       popupRedirectResolver: sdk.browserPopupRedirectResolver
     });
+  }
+  function observeAuth(app, sdk, config) {
+    const auth = initializeAuth(app, sdk);
     if (observedAuth === auth) return;
     unsubscribe?.();
     observedAuth = auth;
@@ -185,10 +188,7 @@
   async function restoreAuth() {
     const handoff = json(storage('sessionStorage', reloadKey));
     try { sessionStorage.removeItem(reloadKey); } catch (_) {}
-    // On a first visit the release already knows its Firebase app. Other pages
-    // keep their existing startup path.
-    const currentRelease = route() === '#/avatar-list' && releaseConfig;
-    const saved = currentRelease || json(storage('sessionStorage', bindingKey) || storage('localStorage', bindingKey));
+    const saved = releaseConfig || json(storage('sessionStorage', bindingKey) || storage('localStorage', bindingKey));
     if (!saved || !passwordAccepted() || !/^\d+\.\d+\.\d+$/.test(saved.sdk)) return;
     const bound = await pageBinding();
     if (!bound || saved.build !== bound.build ||
@@ -217,18 +217,17 @@
     }
     const base = 'https://www.gstatic.com/firebasejs/' + saved.sdk + '/firebase-';
     const [core, sdk] = await Promise.all([import(base + 'app.js'), import(base + 'auth.js')]);
-    if (!host?.isConnected && (!isRoot() || firstFrame)) return;
+    if (!releaseConfig && !host?.isConnected && (!isRoot() || firstFrame)) return;
     const app = core.getApps().find(a => a.name === '[DEFAULT]') || core.initializeApp(saved.options);
     if (app.options.projectId !== saved.options.projectId || app.options.appId !== saved.options.appId) return;
-    observeAuth(app, sdk, saved);
+    if (host?.isConnected || isRoot()) observeAuth(app, sdk, saved);
+    else initializeAuth(app, sdk);
   }
   window.addEventListener('hauau-firebase-ready', () => { rememberApp().catch(() => {}); }, {once:true});
   window.addEventListener('flutter-first-frame', () => { firstFrame = true; }, {once:true});
 
   const icons = {
     person: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8m0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4',
-    lock: 'M18 8h-1V6a5 5 0 0 0-10 0v2H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2m-9-2a3 3 0 0 1 6 0v2H9zm9 14H6V10h12zm-6-3a2 2 0 1 0 0-4 2 2 0 0 0 0 4',
-    public: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20m-1 17.94A8 8 0 0 1 4 12c0-.62.07-1.22.2-1.8L9 15v1a2 2 0 0 0 2 2zm6.9-2.54A2 2 0 0 0 16 16h-1v-3a1 1 0 0 0-1-1H8v-2h2a1 1 0 0 0 1-1V7h2a2 2 0 0 0 2-2v-.41a8 8 0 0 1 2.9 12.81',
     refresh: 'M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.93 9h-2.02A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z',
     photo: 'M3 3h18v18H3zm2 2v14h14V5zm7 1a3 3 0 1 1 0 6 3 3 0 0 1 0-6m0 7c2.7 0 6 1.4 6 3.5V18H6v-1.5C6 14.4 9.3 13 12 13',
     video: 'M3 6h13v5l5-5v12l-5-5v5H3zm2 2v8h9V8z'
@@ -440,7 +439,14 @@
       }
       const guide = control.hasAttribute('data-start-guide');
       const action = guide ? 'guide' : control.dataset.listAction;
-      const id = guide ? view.dataset.guideId : control.closest('[data-row]')?.dataset.row;
+      const id = control.closest('[data-guide-owner]') ? view.dataset.guideId : control.closest('[data-row]')?.dataset.row;
+      const publication = control.closest('[data-publication]');
+      if (publication) {
+        if (!view.onAvatarAction || control.getAttribute('aria-pressed') === 'true' ||
+            publication.getAttribute('aria-busy') === 'true') return;
+        publication.setAttribute('aria-busy', 'true');
+        for (const button of publication.children) button.disabled = true;
+      }
       if (view.onAvatarAction) view.onAvatarAction(action, id || '');
       else if (guide && id) {
         delete view.dataset.listAction;
@@ -527,6 +533,30 @@
     if (node.textContent !== text) node.textContent = text;
   }
 
+  function drawPublication(group, row, state, labels) {
+    if (!group.hasChildNodes()) {
+      group.setAttribute('role', 'group');
+      for (const mode of ['test', 'live']) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.listAction = 'set-' + mode;
+        group.append(button);
+      }
+    }
+    group.setAttribute('aria-label', row?.nickname || row?.name || '');
+    group.setAttribute('aria-busy', String(!!row?.busy));
+    if (row?.visibilityLabel) group.title = row.visibilityLabel;
+    else group.removeAttribute('title');
+    for (const button of group.children) {
+      const live = button.dataset.listAction === 'set-live';
+      const key = live ? 'avatars.modeLive' : 'avatars.modeTest';
+      button.dataset.label = key;
+      putText(button, labels[key] || (live ? 'LIVE' : 'TEST'));
+      button.setAttribute('aria-pressed', String(!!row && live === row.public));
+      button.disabled = !(state.live && row?.live) || !!row?.busy;
+    }
+  }
+
   function drawCards(view, guide, rows, labels, state) {
     const owner = view.querySelector('[data-guide-owner]');
     view.querySelector('section').hidden = !guide;
@@ -534,12 +564,12 @@
     if (view.dataset.guideId !== (guide?.id || '')) {
       view.dataset.guideId = guide?.id || '';
       delete view.dataset.openGuide;
-      owner.querySelector('button').disabled = false;
+      owner.querySelector('[data-start-guide]').disabled = false;
     }
     owner.toggleAttribute('data-ready', !!guide);
     putText(owner.querySelector('h2'), guide?.nickname || guide?.name || '');
     putText(owner.querySelector('[data-subtitle]'), guide?.nickname ? guide.name : '');
-    owner.querySelector('[data-visibility]').innerHTML = guide ? symbol(guide.public ? 'public' : 'lock') : '';
+    drawPublication(owner.querySelector('[data-publication]'), guide, state, labels);
     const slot = owner.querySelector('[data-portrait]');
     // Retain a decoded, server-confirmed portrait while a projection of the
     // same card without a URL is handed over. A confirmed change replaces it.
@@ -559,9 +589,10 @@
       if (!card) {
         card = document.createElement('article');
         card.dataset.row = row.id;
-        card.innerHTML = '<div data-summary><button disabled type="button" data-list-action="chat" data-portrait>' + symbol('person') + '</button><div><h2></h2><span data-row-name></span><button hidden type="button" data-list-action="embed">Embed-Link</button><button hidden type="button" data-list-action="resume"></button><span data-message></span></div></div><div data-row-tools></div>';
+        card.innerHTML = '<div data-summary><button disabled type="button" data-list-action="chat" data-portrait>' + symbol('person') + '</button><div><div data-publication></div><h2></h2><span data-row-name></span><button hidden type="button" data-list-action="embed">Embed-Link</button><button hidden type="button" data-list-action="resume"></button><span data-message></span></div></div><div data-row-tools></div>';
       }
       previous.delete(row.id);
+      drawPublication(card.querySelector('[data-publication]'), row, state, labels);
       putText(card.querySelector('h2'), row.nickname || row.name);
       putText(card.querySelector('[data-row-name]'), row.nickname ? row.name : '');
       if (!state.live) {
@@ -578,25 +609,24 @@
       }
       if (state.glyphs) {
         putText(card.querySelector('[data-message]'), row.message || '');
-        if (!card.querySelector('[data-list-action=visibility]')) {
-          for (const action of ['facts','gallery','playlists','moments','edit','visibility']) {
+        if (!card.querySelector('[data-list-action=facts]')) {
+          for (const action of ['facts','gallery','playlists','moments','edit']) {
             const b = document.createElement('button');
             b.type = 'button';
             b.dataset.listAction = action;
             b.innerHTML = '<span aria-hidden="true" data-glyph></span>';
-            (action === 'visibility' ? card : card.querySelector('[data-row-tools]')).append(b);
+            card.querySelector('[data-row-tools]').append(b);
           }
         }
-        for (const b of card.querySelectorAll('button')) {
+        for (const b of card.querySelectorAll('button:not([data-publication] > button)')) {
           const action = b.dataset.listAction;
           b.disabled = (!row.live && (state.live || !previewPages.has(action))) ||
-            (action === 'visibility' && row.busy) || (action === 'resume' && state.guideBusy);
+            (action === 'resume' && state.guideBusy);
           b.hidden = action === 'resume' && !row.canResume;
           if (state.live) {
             b.removeAttribute('aria-hidden');
             if (action === 'resume') putText(b, state.titles.resume);
-            b.title = action === 'chat' ? row.chatLabel :
-              action === 'visibility' ? row.visibilityLabel : state.titles[action];
+            b.title = action === 'chat' ? row.chatLabel : state.titles[action];
             b.setAttribute('aria-label', b.title);
           } else if (previewPages.has(action)) {
             b.removeAttribute('aria-hidden');
@@ -609,7 +639,7 @@
             b.setAttribute('aria-hidden', 'true');
           }
           if (b.firstElementChild?.hasAttribute('data-glyph')) {
-            const glyph = state.glyphs[action === 'visibility' ? (row.public ? 'public' : 'lock') : action];
+            const glyph = state.glyphs[action];
             if (Number.isInteger(glyph) && glyph > 0 && glyph <= 0x10ffff) putText(b.firstElementChild,String.fromCodePoint(glyph));
           }
         }
@@ -779,7 +809,10 @@
   };
 
   if (!passwordAccepted()) { host?.remove(); host = null; }
-  if (!host && !isRoot()) return;
+  if (!host && !isRoot()) {
+    if (releaseConfig) restoreAuth().catch(() => {});
+    return;
+  }
   mount();
   if (host || storage('localStorage', bindingKey) || storage('sessionStorage', bindingKey)) loadLabels();
   window.addEventListener('hauau-start-locale-changed', loadLabels);

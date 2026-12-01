@@ -1,0 +1,1785 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: http://localhost:* http://127.0.0.1:* data:; media-src https: http://localhost:* http://127.0.0.1:*; form-action 'none'; base-uri 'none'"><style>
+:root {--app-max:440px} *{box-sizing:border-box} body{margin:0;font:16px system-ui,sans-serif;background:transparent} button,textarea{font:inherit} [hidden]{display:none!important}.overlay{position:fixed;inset:0;display:flex;justify-content:center}.muted{opacity:.68}
+    @keyframes feedSheetSlideUp {
+      from {
+        transform: translateY(100%);
+      }
+      to {
+        transform: translateY(0);
+      }
+    }
+    .card-side-actions {
+      position: absolute;
+      right: 10px;
+      bottom: max(136px, calc(104px + env(safe-area-inset-bottom, 0px)));
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      z-index: 3;
+    }
+    .card-side-action {
+      width: auto;
+      height: auto;
+      padding: 2px;
+      border: none;
+      background: transparent;
+      color: #fff;
+      display: inline-flex;
+      flex-direction: column;
+      gap: 3px;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      z-index: 3;
+      transition: transform 120ms ease, opacity 120ms ease;
+    }
+    .card-side-action:hover { transform: scale(1.06); opacity: 0.92; }
+    .card-side-action:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+    /* Readonly-Variante: identisches Look & Feel, aber keine Klick-/Hover-/Focus-Reaktion. */
+    .card-side-action.card-side-action--readonly { cursor: default; }
+    .card-side-action.card-side-action--readonly:hover { transform: none; opacity: 1; }
+    .card-side-action.card-side-action--readonly:focus,
+    .card-side-action.card-side-action--readonly:focus-visible { outline: none; }
+    /* `display: inline-flex` aus `.card-side-action` wuerde `[hidden]` (UA = display:none)
+       sonst ueberschreiben - explizit ausblenden, solange der Count <= 0 ist. */
+    .card-side-action[hidden] { display: none !important; }
+    .card-side-action svg,
+    .card-side-action img {
+      width: 26px;
+      height: 26px;
+      display: block;
+      overflow: visible;
+      filter: drop-shadow(0 2px 8px rgba(0,0,0,0.55));
+    }
+    .card-side-action.is-liked {
+      color: #ff4d6d;
+    }
+    .card-side-count {
+      min-height: 12px;
+      font-size: 12px;
+      line-height: 1;
+      font-weight: 600;
+      color: #fff;
+      text-shadow: 0 2px 8px rgba(0,0,0,0.55);
+    }
+    .feed-comments-inline {
+      margin: 14px 16px 0;
+      padding-top: 12px;
+      border-top: 1px solid rgba(255,255,255,0.14);
+    }
+    .feed-comments-inline.feed-comments-compose-only {
+      margin: 8px 0 0;
+      padding-top: 0;
+      border-top: 0;
+    }
+    #overlayMore .feed-comments-inline {
+      margin: 14px 0 0;
+      padding-bottom: 0;
+    }
+    #overlayComments .share-sheet-prompt.feed-comment-context {
+      margin: 2px 36px 8px 0;
+      font-size: 10px;
+      line-height: 1.25;
+      color: rgba(255,255,255,0.66);
+    }
+    .feed-comments-title {
+      margin: 0 0 8px;
+      font-size: 0.9rem;
+      color: #fff;
+    }
+    .feed-comments-list {
+      max-height: 240px;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .feed-comment-item {
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: transparent;
+      color: rgba(255,255,255,0.84);
+      font-size: 10px;
+      white-space: pre-wrap;
+    }
+    .feed-comment-day {
+      align-self: center;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.12);
+      color: rgba(255,255,255,0.74);
+      font-size: 10px;
+      line-height: 1.2;
+    }
+    .feed-comment-meta {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      margin-bottom: 3px;
+      color: rgba(255,255,255,0.58);
+      font-size: 9px;
+      line-height: 1.2;
+    }
+    .feed-comment-name {
+      color: #fff;
+      font-weight: 700;
+    }
+    .feed-comment-form {
+      display: grid;
+      gap: 4px;
+      margin: 6px 0 0;
+      padding: 0;
+      background: transparent;
+    }
+    .feed-comment-input-bar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 28px;
+      align-items: center;
+      gap: 6px;
+      position: relative;
+    }
+    .feed-comment-form textarea {
+      grid-column: 1;
+      grid-row: 1;
+      width: 100%;
+      min-height: 28px;
+      height: 28px;
+      max-height: 96px;
+      border: none;
+      border-radius: 14px;
+      background: rgba(255,255,255,0.96);
+      color: #111;
+      padding: 4px 30px 4px 10px;
+      font: inherit;
+      font-size: 11px;
+      line-height: 20px;
+      resize: none;
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+    .feed-comment-form textarea::placeholder {
+      color: rgba(0,0,0,0.48);
+    }
+    .feed-comment-input-emoji,
+    .feed-comment-input-send {
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: 999px;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      font: inherit;
+      padding: 0;
+    }
+    .feed-comment-input-emoji {
+      grid-column: 1;
+      grid-row: 1;
+      justify-self: end;
+      margin-right: 4px;
+      background: transparent;
+      color: rgba(0,0,0,0.55);
+      z-index: 1;
+    }
+    .feed-comment-input-send {
+      grid-column: 2;
+      grid-row: 1;
+      width: 28px;
+      height: 28px;
+      background: #25d366;
+      color: #fff;
+    }
+    .feed-comment-input-send svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+    }
+    .feed-comment-input-emoji svg {
+      width: 16px;
+      height: 16px;
+      display: block;
+    }
+    .feed-comment-emoji-wrap {
+      position: relative;
+      display: grid;
+      gap: 6px;
+    }
+    .feed-comment-emoji-row[data-comment-recent-emojis],
+    .feed-comment-emoji-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: -2px;
+    }
+    .feed-comment-emoji-row button {
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.1);
+      color: #fff;
+      font: inherit;
+      cursor: pointer;
+    }
+    .feed-comment-emoji-row .feed-comment-emoji-more {
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .feed-comment-emoji-all {
+      position: absolute;
+      left: 0;
+      right: 0;
+      width: 100%;
+      box-sizing: border-box;
+      bottom: calc(100% + 8px);
+      display: none;
+      gap: 8px;
+      padding: 38px 10px 10px;
+      max-height: min(42vh, 330px);
+      overflow: hidden;
+      border: 1px solid rgba(0,0,0,0.08);
+      border-radius: 24px 24px 0 0;
+      background: rgba(255,255,255,0.98);
+      box-shadow: 0 10px 28px rgba(0,0,0,0.35);
+      z-index: 4;
+    }
+    .feed-comment-emoji-close {
+      position: absolute;
+      top: 7px;
+      right: 7px;
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 999px;
+      background: rgba(0,0,0,0.08);
+      color: #111;
+      font-size: 18px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .feed-comment-emoji-tabs {
+      display: grid;
+      order: 2;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 8px;
+      padding: 8px 0 0;
+      border-top: 1px solid rgba(0,0,0,0.08);
+    }
+    .feed-comment-emoji-scroll {
+      display: grid;
+      order: 1;
+      flex: 1 1 auto;
+      gap: 12px;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      min-height: 0;
+      padding: 14px 0 4px;
+    }
+    .feed-comment-emoji-section {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px 8px;
+      justify-items: center;
+    }
+    .feed-comment-emoji-section:first-child {
+      padding-top: 8px;
+    }
+    .feed-comment-emoji-section-title {
+      grid-column: 1 / -1;
+      color: rgba(0,0,0,0.58);
+      font-size: 20px;
+      line-height: 1;
+      justify-self: start;
+    }
+    .feed-comment-emoji-all button {
+      width: 42px;
+      height: 42px;
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      color: #111;
+      font: 28px/1 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI Emoji", "Apple Color Emoji", sans-serif;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      padding: 0;
+    }
+    .feed-comment-emoji-all .feed-comment-emoji-close {
+      position: absolute;
+      top: 7px;
+      right: 7px;
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: rgba(0,0,0,0.08);
+      font-size: 18px;
+      line-height: 1;
+    }
+    .feed-comment-emoji-tabs button {
+      width: 100%;
+      height: 36px;
+      font-size: 24px;
+      border-radius: 10px;
+      background: rgba(0,0,0,0.06);
+    }
+    .feed-comment-emoji-close:hover,
+    .feed-comment-emoji-tabs button:hover {
+      background: rgba(0,0,0,0.12);
+    }
+    .feed-comment-emoji-all.open {
+      display: flex;
+      flex-direction: column;
+    }
+    .feed-comment-status {
+      min-height: 1.1em;
+      color: rgba(255,255,255,0.72);
+      font-size: 0.8rem;
+    }
+    #overlayComments.overlay {
+      align-items: flex-end;
+      padding: 0;
+      background: rgba(0, 0, 0, 0.45);
+    }
+    #overlayComments .sheet.sheet-comments {
+      width: 100%;
+      max-width: var(--app-max);
+      height: 86dvh;
+      height: 86vh;
+      max-height: 86dvh;
+      max-height: 86vh;
+      padding: 0;
+      border: none;
+      border-radius: 14px 14px 0 0;
+      background: #ffffff;
+      color: #0a0a0a;
+      box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.18);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+      animation: feedSheetSlideUp 0.28s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+    }
+    #overlayComments .comments-sheet-handle {
+      position: absolute;
+      top: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 36px;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.18);
+      pointer-events: none;
+      z-index: 4;
+    }
+    #overlayComments .sheet.sheet-comments h3 {
+      margin: 0;
+      padding: 18px 16px 14px;
+      border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+      font-size: 16px;
+      font-weight: 600;
+      text-align: center;
+      color: #0a0a0a;
+      flex-shrink: 0;
+    }
+    #overlayComments .sheet.sheet-comments .sheet-close {
+      display: none;
+    }
+    #overlayComments #commentsSheetBody {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+    #overlayComments .feed-comments-inline {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      margin: 0;
+      padding: 0;
+      border-top: 0;
+    }
+    #overlayComments .feed-comments-title { display: none; }
+    #overlayComments .feed-comments-list {
+      flex: 1;
+      max-height: none;
+      min-height: 0;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: 8px 14px calc(116px + env(safe-area-inset-bottom, 0px));
+      margin: 0;
+      gap: 0;
+      display: block;
+    }
+    #overlayComments .feed-comments-list .muted,
+    #overlayComments .feed-comments-list .err {
+      color: rgba(0, 0, 0, 0.55);
+      text-align: center;
+      padding: 24px 8px;
+      font-size: 13px;
+    }
+    #overlayComments .ig-comment {
+      display: grid;
+      grid-template-columns: 36px 1fr 36px;
+      column-gap: 10px;
+      padding: 10px 0 4px;
+      align-items: start;
+    }
+    #overlayComments .ig-comment.is-reply {
+      padding-left: 36px;
+      grid-template-columns: 28px 1fr 36px;
+    }
+    #overlayComments .ig-comment-avatar {
+      width: 36px;
+      height: 36px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #fcb045, #fd1d1d 50%, #833ab4);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 14px;
+      font-weight: 700;
+      text-transform: uppercase;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+    #overlayComments .ig-comment.is-reply .ig-comment-avatar {
+      width: 28px;
+      height: 28px;
+      font-size: 12px;
+    }
+    #overlayComments .ig-comment-body {
+      min-width: 0;
+      font-size: 13.5px;
+      line-height: 1.35;
+      color: #0a0a0a;
+    }
+    #overlayComments .ig-comment-meta {
+      display: inline;
+      font-size: 13.5px;
+      line-height: 1.35;
+      color: #0a0a0a;
+    }
+    #overlayComments .ig-comment-name {
+      font-weight: 600;
+      color: #0a0a0a;
+      margin-right: 6px;
+    }
+    #overlayComments .ig-comment-time {
+      color: rgba(0, 0, 0, 0.45);
+      font-size: 12px;
+      margin-left: 4px;
+    }
+    #overlayComments .ig-comment-text {
+      display: block;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin-top: 2px;
+      color: #0a0a0a;
+    }
+    #overlayComments .ig-mention {
+      color: #EA008C;
+      font-weight: 600;
+    }
+    #overlayComments .ig-comment-actions {
+      display: flex;
+      gap: 14px;
+      margin-top: 6px;
+      font-size: 12px;
+      color: rgba(0, 0, 0, 0.5);
+    }
+    #overlayComments .ig-comment-reply {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      color: rgba(0, 0, 0, 0.5);
+      cursor: pointer;
+    }
+    #overlayComments .ig-comment-show-replies {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 6px 0 4px 36px;
+      padding: 6px 0;
+      background: transparent;
+      border: 0;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      color: rgba(0, 0, 0, 0.5);
+      cursor: pointer;
+    }
+    #overlayComments .ig-comment-show-replies::before {
+      content: "";
+      display: block;
+      width: 24px;
+      height: 1px;
+      background: rgba(0, 0, 0, 0.25);
+    }
+    #overlayComments .ig-comment-side {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      padding-top: 4px;
+    }
+    #overlayComments .ig-comment-like {
+      width: 28px;
+      height: 28px;
+      border: 0;
+      background: transparent;
+      padding: 0;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      color: #8e8e8e;
+      outline: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #overlayComments .ig-comment-like:focus,
+    #overlayComments .ig-comment-like:focus-visible,
+    #overlayComments .ig-comment-like:active { outline: none; box-shadow: none; }
+    #overlayComments .ig-comment-like svg { width: 16px; height: 16px; display: block; fill: none; }
+    #overlayComments .ig-comment-like.is-active { color: #ed4956; }
+    #overlayComments .ig-comment-like.is-active svg { fill: currentColor; }
+    #overlayComments .ig-comment-like-count {
+      font-size: 11px;
+      color: rgba(0, 0, 0, 0.55);
+      line-height: 1;
+    }
+    #overlayComments .feed-comment-day { display: none; }
+    /* Reply-Banner entfällt; stattdessen sitzt der @-Mention-Chip grau direkt im Input. */
+    /* Footer-Bereich (Quick-Reactions + Input) klebt am Boden. */
+    #overlayComments .ig-footer {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 0 0 calc(8px + env(safe-area-inset-bottom, 0px));
+      background: #ffffff;
+      border-top: 1px solid rgba(0, 0, 0, 0.06);
+      z-index: 3;
+    }
+    #overlayComments .ig-quick-reactions {
+      display: flex;
+      align-items: center;
+      gap: 0;
+      padding: 8px 8px 6px;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    #overlayComments .ig-quick-reactions::-webkit-scrollbar { display: none; }
+    #overlayComments .ig-quick-reactions button {
+      flex: 1 0 auto;
+      min-width: 40px;
+      height: 36px;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      font: 22px/1 system-ui, -apple-system, "Segoe UI Emoji", "Apple Color Emoji", sans-serif;
+      padding: 0;
+    }
+    /* Eingabe-Reihe: Avatar | Emoji | Input | (GIF) | Send. */
+    #overlayComments .feed-comment-form {
+      position: relative;
+      display: block;
+      margin: 0;
+      padding: 0;
+      background: transparent;
+    }
+    #overlayComments .feed-comment-emoji-wrap {
+      position: relative;
+      padding: 4px 12px 6px;
+    }
+    #overlayComments .feed-comment-input-bar {
+      display: grid;
+      grid-template-columns: 32px 28px minmax(0, 1fr) 32px;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 0;
+    }
+    #overlayComments .ig-input-avatar {
+      grid-column: 1;
+      grid-row: 1;
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #fcb045, #fd1d1d 50%, #833ab4);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      overflow: hidden;
+    }
+    #overlayComments .feed-comment-input-emoji {
+      grid-column: 2;
+      grid-row: 1;
+      justify-self: center;
+      width: 28px;
+      height: 28px;
+      margin: 0;
+      background: transparent;
+      color: rgba(0, 0, 0, 0.7);
+      border: 0;
+      cursor: pointer;
+      padding: 0;
+      display: grid;
+      place-items: center;
+    }
+    #overlayComments .feed-comment-input-emoji svg { width: 22px; height: 22px; }
+    /* Eingabe-Wrapper: kombiniert (optionalen) @-Mention-Chip + Textarea zu einem Pill. */
+    #overlayComments .ig-input-text {
+      grid-column: 3;
+      grid-row: 1;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 32px;
+      max-height: 96px;
+      border: 1px solid rgba(0, 0, 0, 0.1);
+      border-radius: 999px;
+      background: #ffffff;
+      padding: 0 12px;
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+    #overlayComments .ig-input-mention {
+      display: none;
+      flex: 0 0 auto;
+      color: rgba(0, 0, 0, 0.45);
+      font-size: 13px;
+      line-height: 20px;
+      padding: 6px 0 6px 0;
+      white-space: nowrap;
+      cursor: pointer;
+      user-select: none;
+    }
+    #overlayComments .ig-input-mention.is-active { display: inline-flex; }
+    #overlayComments .ig-input-text textarea {
+      flex: 1 1 auto;
+      width: auto;
+      min-width: 0;
+      min-height: 32px;
+      height: 32px;
+      max-height: 96px;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: #0a0a0a;
+      padding: 6px 0;
+      /* iOS Safari zoomt fokussierte Formularfelder unter 16px automatisch. */
+      font-size: 16px;
+      line-height: 20px;
+      resize: none;
+      box-sizing: border-box;
+      overflow: hidden;
+      outline: none;
+    }
+    #overlayComments .ig-input-text textarea::placeholder { color: rgba(0, 0, 0, 0.42); }
+    /* Senden-Button: rund, grüner Gradient, Papierflieger-Icon. */
+    #overlayComments .feed-comment-input-send {
+      grid-column: 4;
+      grid-row: 1;
+      width: 32px;
+      height: 32px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #2fbf52 0%, #169c3a 55%, #0f7a3d 100%);
+      color: #fff;
+      border: 0;
+      cursor: pointer;
+      padding: 0;
+      display: grid;
+      place-items: center;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
+    }
+    #overlayComments .feed-comment-input-send svg { width: 16px; height: 16px; display: block; fill: currentColor; }
+    #overlayComments .feed-comment-input-send.is-empty { opacity: 0.4; pointer-events: none; }
+    /* Emoji-Picker: öffnet ÜBER der Eingabe; horizontal scrollbar zwischen den Kategorien. */
+    #overlayComments .feed-comment-emoji-all {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 100%;
+      width: 100%;
+      max-height: min(46vh, 360px);
+      padding: 28px 0 0;
+      border-radius: 12px 12px 0 0;
+      border: 0;
+      border-top: 1px solid rgba(0, 0, 0, 0.08);
+      background: #f7f7f7;
+      box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.15);
+      display: none;
+      flex-direction: column;
+    }
+    #overlayComments .feed-comment-emoji-all.open { display: flex; }
+    #overlayComments .feed-comment-emoji-close {
+      top: 4px; right: 8px;
+      background: rgba(0, 0, 0, 0.06);
+    }
+    #overlayComments .feed-comment-emoji-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: row;
+      overflow-x: auto;
+      overflow-y: hidden;
+      gap: 16px;
+      padding: 8px 12px 4px;
+      -webkit-overflow-scrolling: touch;
+      scroll-snap-type: x proximity;
+    }
+    #overlayComments .feed-comment-emoji-section {
+      flex: 0 0 auto;
+      display: grid;
+      grid-template-rows: auto repeat(4, 1fr);
+      grid-auto-flow: column;
+      grid-auto-columns: 36px;
+      gap: 6px 8px;
+      align-content: start;
+      scroll-snap-align: start;
+    }
+    #overlayComments .feed-comment-emoji-section-title {
+      grid-row: 1;
+      font-size: 18px;
+      line-height: 1;
+      color: rgba(0, 0, 0, 0.55);
+      justify-self: start;
+      align-self: center;
+      margin-bottom: 4px;
+    }
+    #overlayComments .feed-comment-emoji-tabs {
+      order: 0;
+      display: flex;
+      gap: 0;
+      padding: 6px 4px;
+      border-top: 1px solid rgba(0, 0, 0, 0.08);
+      background: #f0f0f0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    #overlayComments .feed-comment-emoji-tabs::-webkit-scrollbar { display: none; }
+    #overlayComments .feed-comment-emoji-tabs button {
+      flex: 1 0 auto;
+      min-width: 40px;
+      height: 32px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      font-size: 18px;
+      cursor: pointer;
+    }
+    #overlayComments .feed-comment-emoji-all button {
+      width: 36px; height: 36px;
+      font-size: 24px;
+    }
+    .sheet-close {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      width: 36px;
+      height: 36px;
+      border: none;
+      border-radius: 10px;
+      background: rgba(255,255,255,0.12);
+      color: #fff;
+      font-size: 1.25rem;
+      line-height: 1;
+      cursor: pointer;
+    }
+#rail{position:static;align-items:center}#overlayComments .sheet.sheet-comments .sheet-close{display:block;color:#222;z-index:5} .sheet{background:white} @media(prefers-reduced-motion:reduce){.sheet{animation:none!important}}
+    .card-media-caption-hit {
+      display: block;
+      flex: 1;
+      min-width: 0;
+      width: auto;
+      margin: 0;
+      padding: 0;
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+      font: inherit;
+      font-size: 12px;
+      color: inherit;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .card-media-caption-hit:focus-visible {
+      outline: 2px solid rgba(255, 255, 255, 0.45);
+      outline-offset: 3px;
+      border-radius: 4px;
+    }
+    .card-media-caption-hit .card-media-title-line {
+      margin: 0 0 4px;
+    }
+    .card-media-caption-flow {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.4;
+      font-weight: 400;
+      color: rgba(255, 255, 255, 0.84);
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+      text-align: left;
+    }
+    .card-media-title-line {
+      margin: 0 0 4px;
+      font-weight: 700;
+      font-size: 12px;
+      line-height: 1.25;
+      color: #fff;
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
+      display: -webkit-box;
+      -webkit-line-clamp: 1;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    #overlayMore.overlay {
+      align-items: flex-end;
+      justify-content: center;
+      padding: 0 0 12px;
+      background: transparent;
+      overflow: hidden;
+    }
+    #overlayMore.overlay::before {
+      content: "";
+      position: absolute;
+      left: 50%;
+      bottom: 0;
+      width: 100%;
+      max-width: var(--app-max);
+      height: 60vh;
+      height: calc(58dvh + 12px);
+      transform: translateX(-50%);
+      pointer-events: none;
+      /* Verlauf eine Ebene höher, damit der untere Abstand denselben Look hat und kein Balken sichtbar wird. */
+      background: linear-gradient(
+        to top,
+        rgba(0, 0, 0, 0.92) 0%,
+        rgba(0, 0, 0, 0.72) 28%,
+        rgba(0, 0, 0, 0.38) 58%,
+        rgba(0, 0, 0, 0.12) 82%,
+        rgba(0, 0, 0, 0) 100%
+      );
+    }
+    #overlayMore .sheet-more-panel {
+      width: 100%;
+      max-width: var(--app-max);
+      height: auto;
+      max-height: 58vh;
+      max-height: 58dvh;
+      border-radius: 0;
+      border: none;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      overflow: hidden;
+      box-shadow: none;
+      background: transparent;
+      animation: feedSheetSlideUp 0.3s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+      z-index: 1;
+    }
+    #overlayMore .sheet-more-body {
+      flex: 0 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: 56px 16px max(50px, calc(10px + env(safe-area-inset-bottom, 0px)));
+      position: relative;
+      z-index: 1;
+      font-size: 12px;
+    }
+    #overlayMore .more-sheet-title {
+      margin: 0 0 4px;
+      padding-right: 0;
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1.25;
+      color: #fff;
+      text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
+    }
+    #overlayMore .sheet-more-body .full-text {
+      white-space: pre-wrap;
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.4;
+      font-weight: 400;
+      color: rgba(255, 255, 255, 0.84);
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+    }
+    .more-sheet-close {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      width: 36px;
+      height: 36px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0;
+      padding: 0;
+      border: none;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      color: #fff;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+      z-index: 2;
+    }
+    .more-sheet-close:hover {
+      background: rgba(255, 255, 255, 0.2);
+    }
+    .more-sheet-close:focus-visible {
+      outline: 2px solid rgba(255, 255, 255, 0.45);
+      outline-offset: 2px;
+    }
+    .more-sheet-close svg { width: 18px; height: 18px; display: block; }
+    .card-media-overlay {
+      position: absolute;
+      inset: auto 0 7px;
+      padding: 0 12px;
+      text-align: start;
+    }
+    .card-media-caption-hit { width: 100%; }
+    .card-media-caption-hit, .card-media-caption-flow { text-align: start; overflow-wrap: anywhere; }
+    .card-media-caption-tail { white-space: nowrap; font-weight: 600; }
+    html:not(.compact-type) :is(.card-media-title-line, .card-media-caption-flow),
+    html:not(.compact-type) #overlayMore :is(.more-sheet-title, .full-text) { font-size: .95rem; }
+    #overlayMore .sheet-more-body { overflow-wrap: anywhere; }
+    @media (prefers-reduced-motion: reduce) {
+      #overlayMore .sheet-more-panel { animation: none; }
+    }
+    #overlayShare.overlay {
+      padding: 0;
+      background: transparent;
+    }
+    #overlayShare .sheet.sheet-share {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: auto;
+      min-width: 188px;
+      max-width: 228px;
+      padding: 10px 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      max-height: none;
+      border-radius: 18px;
+      background: rgba(24,24,28,0.94);
+      border: 1px solid rgba(255,255,255,0.12);
+      box-shadow: 0 16px 38px rgba(0,0,0,0.38);
+      backdrop-filter: blur(14px);
+      overflow: visible;
+    }
+    #overlayShare .sheet.sheet-share::after {
+      content: "";
+      position: absolute;
+      right: 22px;
+      bottom: -7px;
+      width: 14px;
+      height: 14px;
+      background: rgba(24,24,28,0.94);
+      border-right: 1px solid rgba(255,255,255,0.12);
+      border-bottom: 1px solid rgba(255,255,255,0.12);
+      transform: rotate(45deg);
+    }
+    #overlayShare .sheet.sheet-share h3 {
+      display: none;
+    }
+    #overlayShare .sheet.sheet-share .share-sheet-prompt {
+      display: none;
+    }
+    #overlayShare .sheet.sheet-share .share-actions {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    #overlayShare .sheet.sheet-share .share-link,
+    #overlayShare .sheet.sheet-share .share-copy-btn,
+    #overlayShare .sheet.sheet-share .share-close-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: #fff;
+      padding: 0;
+      border-radius: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      text-decoration: none;
+      font-size: 0.62rem;
+      text-align: center;
+      min-height: 0;
+      width: 58px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+    }
+    #overlayShare .sheet.sheet-share .share-link:hover,
+    #overlayShare .sheet.sheet-share .share-copy-btn:hover,
+    #overlayShare .sheet.sheet-share .share-close-btn:hover {
+      transform: translateY(-1px);
+    }
+    #overlayShare .sheet.sheet-share .share-tile-icon {
+      width: 31px;
+      height: 31px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      flex-shrink: 0;
+      border-radius: 999px;
+      background: #3c3f46;
+      box-shadow: 0 6px 14px rgba(0,0,0,0.24);
+    }
+    #overlayShare .sheet.sheet-share .share-tile-icon svg {
+      width: 16px;
+      height: 16px;
+      display: block;
+      fill: currentColor;
+      stroke: currentColor;
+    }
+    #overlayShare .sheet.sheet-share .share-tile-icon img {
+      width: 16px;
+      height: 16px;
+      display: block;
+      object-fit: contain;
+    }
+    #overlayShare .sheet.sheet-share .share-tile-icon.share-tile-icon-system { background: #6b7280; }
+    #overlayShare .sheet.sheet-share .share-tile-icon.share-tile-icon-whatsapp { background: #25d366; }
+    #overlayShare .sheet.sheet-share .share-tile-icon.share-tile-icon-messages { background: #34c759; }
+    #overlayShare .sheet.sheet-share .share-tile-icon.share-tile-icon-mail { background: #ea4335; }
+    #overlayShare .sheet.sheet-share .share-tile-icon.share-tile-icon-copy { background: #8b5cf6; }
+    #overlayShare .sheet.sheet-share .share-tile-label {
+      font-size: 10px;
+      line-height: 1.12;
+      text-align: center;
+      color: rgba(255,255,255,0.92);
+    }
+    #overlayShare .sheet.sheet-share .share-footer {
+      display: none;
+    }
+    #overlayShare .sheet.sheet-share .sheet-close {
+      display: none;
+    }
+    
+#overlayShare .sheet{z-index:5}</style></head><body>
+  <div class="card-media-overlay" id="caption" hidden>
+    <button type="button" class="card-media-caption-hit" aria-haspopup="dialog">
+      <span class="card-media-title-line"></span>
+      <span class="card-media-caption-flow"><span class="card-media-caption-text"></span><span class="card-media-caption-tail" hidden></span></span>
+    </button>
+  </div>
+  <div class="overlay" id="overlayMore" role="dialog" aria-modal="true" aria-labelledby="moreSheetHeading" hidden>
+    <div class="sheet-more-panel">
+      <button type="button" class="more-sheet-close" id="moreSheetCloseBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+      <div class="sheet-more-body">
+        <h2 class="more-sheet-title" id="moreSheetHeading"></h2>
+        <div class="full-text"></div>
+      </div>
+    </div>
+  </div>
+  <div class="card-side-actions" id="rail" hidden></div>
+  <div class="overlay" id="overlayComments" hidden role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="commentsSheetTitle">
+    <div class="sheet sheet-comments">
+      <span class="comments-sheet-handle" aria-hidden="true"></span>
+      <button type="button" class="sheet-close" id="commentsSheetClose" data-i18n-aria-label="common.close">×</button>
+      <h3 id="commentsSheetTitle" data-i18n="commentsTitle"></h3>
+      <div id="commentsSheetBody"></div>
+    </div>
+  </div>  <div class="overlay" id="overlayShare" hidden role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="shareSheetTitle">
+    <div class="sheet sheet-share">
+      <button type="button" class="sheet-close" id="shareSheetClose" data-i18n-aria-label="common.close">×</button>
+      <h3 id="shareSheetTitle" data-i18n="shareSheetTitle"></h3>
+      <p class="share-sheet-prompt" id="shareSheetPrompt"></p>
+      <div class="share-actions" id="shareSheetActions"></div>
+      <div class="share-footer">
+        <button type="button" class="share-close-btn" id="shareSheetCloseBtn" data-i18n="common.close"></button>
+      </div>
+    </div>
+  </div>
+<script>
+
+'use strict';
+let state = {}, currentUserUid = '', shape = '', previousRows = '', revision = 0;
+const pending = new Map(), writes = new Set();
+const overlay = document.getElementById('overlayComments');
+const body = document.getElementById('commentsSheetBody');
+const rail = document.getElementById('rail');
+const tr = key => state.labels?.[key] || '';
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function rpc(action, data = {}) {
+  const request = ++revision;
+  return new Promise((resolve,reject) => {
+    pending.set(request,{resolve,reject});
+    const message = JSON.stringify({request,action,...data});
+    if (window.flutter_inappwebview) window.flutter_inappwebview.callHandler('community',message);
+    else parent.postMessage(message,'*');
+  });
+}
+function receive(message) {
+  if (message.request) {
+    const job = pending.get(message.request);
+    if (job) {
+      pending.delete(message.request);
+      if (message.error) job.reject(new Error(message.error)); else job.resolve();
+    }
+  } else update(message);
+}
+window.receiveCommunity = receive;
+window.addEventListener('message',ev=>{
+  if (ev.source === parent && typeof ev.data === 'string') receive(JSON.parse(ev.data));
+});
+function relTime(date) {
+  if (!date) return '';
+  const seconds=Math.max(0,(Date.now()-date.getTime())/1000);
+  const intl=new Intl.RelativeTimeFormat(state.lang,{numeric:'auto'});
+  for(const [unit,width,end] of [['year',31536000,31536000],['month',2592000,3024000],['week',604800,604800],['day',86400,86400],['hour',3600,3600],['minute',60,60]])
+    if(seconds>=end) return intl.format(-Math.floor(seconds/width),unit);
+  return intl.format(0,'second');
+}
+function isEntryLikedCached() { return state.liked; }
+function commentsVisibleForEntry() { return state.visible; }
+function isCommentLikedCached(entryId,id) { return state.likes.includes(id); }
+async function heart(id,liked) {
+  if (!currentUserUid) return rpc('login');
+  if (writes.has(id)) return;
+  writes.add(id);
+  try { await rpc('heart',{row:id,liked:!liked}); } finally { writes.delete(id); }
+}
+function toggleLikeComment(entry,id) { heart(id,isCommentLikedCached(entry,id)).catch(()=>{}); }
+
+var commentAllEmojis = [
+  '😀', '😃', '😄', '😁', '😆', '🥹', '😅', '😂', '🤣', '🥲', '☺️', '😊', '😇', '🙂', '🙃', '😉',
+  '😌', '😍', '🥰', '😘', '😗', '😙', '😚', '😋', '😛', '😝', '😜', '🤪', '🤨', '🧐', '🤓', '😎',
+  '🥸', '🤩', '🥳', '😏', '😒', '😞', '😔', '😟', '😕', '🙁', '☹️', '😣', '😖', '😫', '😩', '🥺',
+  '😢', '😭', '😤', '😠', '😡', '🤬', '🤯', '😳', '🥵', '🥶', '😱', '😨', '😰', '😥', '😓', '🤗',
+  '🤔', '🫣', '🤭', '🫢', '🫡', '🤫', '🫠', '🤥', '😶', '😶‍🌫️', '😐', '😑', '😬', '🫨', '🙄', '😯',
+  '😦', '😧', '😮', '😲', '🥱', '😴', '🤤', '😪', '😮‍💨', '😵', '😵‍💫', '🤐', '🥴', '🤢', '🤮', '🤧',
+  '😷', '🤒', '🤕', '🤑', '🤠', '😈', '👿', '👹', '👺', '🤡', '💩', '👻', '💀', '☠️', '👽', '👾',
+  '🤖', '🎃', '😺', '😸', '😹', '😻', '😼', '😽', '🙀', '😿', '😾', '👋', '🤚', '🖐️', '✋', '🖖',
+  '👌', '🤌', '🤏', '✌️', '🤞', '🫰', '🤟', '🤘', '🤙', '👈', '👉', '👆', '🖕', '👇', '☝️', '👍',
+  '👎', '✊', '👊', '🤛', '🤜', '👏', '🙌', '🫶', '👐', '🤲', '🤝', '🙏', '✍️', '💅', '🤳', '💪',
+  '🦾', '🦿', '🦵', '🦶', '👂', '🦻', '👃', '🧠', '🫀', '🫁', '🦷', '🦴', '👀', '👁️', '👅', '👄',
+  '💋', '🩷', '❤️', '🧡', '💛', '💚', '💙', '🩵', '💜', '🤎', '🖤', '🩶', '🤍', '💔', '❤️‍🔥', '❤️‍🩹',
+  '❣️', '💕', '💞', '💓', '💗', '💖', '💘', '💝', '💟', '☮️', '✝️', '☪️', '🕉️', '☸️', '✡️', '🔯',
+  '🐶', '🐱', '🐭', '🐹', '🐰', '🦊', '🐻', '🐼', '🐻‍❄️', '🐨', '🐯', '🦁', '🐮', '🐷', '🐸', '🐵',
+  '🐔', '🐧', '🐦', '🐤', '🦆', '🦅', '🦉', '🦇', '🐺', '🐗', '🐴', '🦄', '🐝', '🪱', '🐛', '🦋',
+  '🐌', '🐞', '🐜', '🪰', '🪲', '🪳', '🦟', '🦗', '🕷️', '🦂', '🐢', '🐍', '🦎', '🦖', '🦕', '🐙',
+  '🦑', '🦐', '🦞', '🦀', '🪼', '🐡', '🐠', '🐟', '🐬', '🐳', '🐋', '🦈', '🦭', '🐊', '🐅', '🐆',
+  '🦓', '🦍', '🦧', '🦣', '🐘', '🦛', '🦏', '🐪', '🐫', '🦒', '🦘', '🦬', '🐃', '🐂', '🐄', '🐎',
+  '🐖', '🐏', '🐑', '🦙', '🐐', '🦌', '🐕', '🐩', '🦮', '🐕‍🦺', '🐈', '🐈‍⬛', '🪶', '🐓', '🦃', '🦤',
+  '🦚', '🦜', '🪽', '🕊️', '🐇', '🦝', '🦨', '🦡', '🦫', '🦦', '🦥', '🐁', '🐀', '🐿️', '🦔', '🐾',
+  '🌵', '🎄', '🌲', '🌳', '🌴', '🪵', '🌱', '🌿', '☘️', '🍀', '🎍', '🪴', '🎋', '🍃', '🍂', '🍁',
+  '🍄', '🐚', '🪨', '🌾', '💐', '🌷', '🪷', '🌹', '🥀', '🌺', '🌸', '🌼', '🌻', '🌞', '🌝', '🌛',
+  '🌜', '🌚', '🌕', '🌖', '🌗', '🌘', '🌑', '🌒', '🌓', '🌔', '🌙', '🌎', '🌍', '🌏', '🪐', '💫',
+  '⭐', '🌟', '✨', '⚡', '☄️', '💥', '🔥', '🌪️', '🌈', '☀️', '🌤️', '⛅', '🌥️', '☁️', '🌦️', '🌧️',
+  '⛈️', '🌩️', '🌨️', '❄️', '☃️', '⛄', '🌬️', '💨', '💧', '💦', '☔', '☂️', '🌊', '🍏', '🍎', '🍐',
+  '🍊', '🍋', '🍌', '🍉', '🍇', '🍓', '🫐', '🍈', '🍒', '🍑', '🥭', '🍍', '🥥', '🥝', '🍅', '🍆',
+  '🥑', '🥦', '🫛', '🥬', '🥒', '🌶️', '🫑', '🌽', '🥕', '🫒', '🧄', '🧅', '🥔', '🍠', '🫘', '🥐',
+  '🥯', '🍞', '🥖', '🥨', '🧀', '🥚', '🍳', '🧈', '🥞', '🧇', '🥓', '🥩', '🍗', '🍖', '🦴', '🌭',
+  '🍔', '🍟', '🍕', '🫓', '🥪', '🥙', '🧆', '🌮', '🌯', '🫔', '🥗', '🥘', '🫕', '🥫', '🍝', '🍜',
+  '🍲', '🍛', '🍣', '🍱', '🥟', '🦪', '🍤', '🍙', '🍚', '🍘', '🍥', '🥠', '🥮', '🍢', '🍡', '🍧',
+  '🍨', '🍦', '🥧', '🧁', '🍰', '🎂', '🍮', '🍭', '🍬', '🍫', '🍿', '🍩', '🍪', '🌰', '🥜', '🍯',
+  '🥛', '🍼', '☕', '🫖', '🍵', '🧃', '🥤', '🧋', '🍶', '🍺', '🍻', '🥂', '🍷', '🥃', '🍸', '🍹',
+  '🧉', '🍾', '🧊', '🥄', '🍴', '🍽️', '🥣', '🥡', '🥢', '🧂', '⚽', '🏀', '🏈', '⚾', '🥎', '🎾',
+  '🏐', '🏉', '🥏', '🎱', '🪀', '🏓', '🏸', '🏒', '🏑', '🥍', '🏏', '🪃', '🥅', '⛳', '🪁', '🏹',
+  '🎣', '🤿', '🥊', '🥋', '🎽', '🛹', '🛼', '🛷', '⛸️', '🥌', '🎿', '⛷️', '🏂', '🪂', '🏋️', '🤼',
+  '🤸', '⛹️', '🤺', '🤾', '🏌️', '🏇', '🧘', '🏄', '🏊', '🤽', '🚣', '🧗', '🚴', '🚵', '🎯', '🪀',
+  '🪄', '🎮', '🕹️', '🎲', '♟️', '🧩', '🧸', '🪅', '🪩', '🪆', '♥️', '♦️', '♣️', '♠️', '🎭', '🖼️',
+  '🎨', '🧵', '🪡', '🧶', '🪢', '🚗', '🚕', '🚙', '🚌', '🚎', '🏎️', '🚓', '🚑', '🚒', '🚐', '🛻',
+  '🚚', '🚛', '🚜', '🦯', '🦽', '🦼', '🛴', '🚲', '🛵', '🏍️', '🛺', '🚨', '🚔', '🚍', '🚘', '🚖',
+  '🚡', '🚠', '🚟', '🚃', '🚋', '🚞', '🚝', '🚄', '🚅', '🚈', '🚂', '🚆', '🚇', '🚊', '🚉', '✈️',
+  '🛫', '🛬', '🛩️', '💺', '🛰️', '🚀', '🛸', '🚁', '🛶', '⛵', '🚤', '🛥️', '🛳️', '⛴️', '🚢', '⚓',
+  '🛟', '🪝', '⛽', '🚧', '🚦', '🚥', '🛑', '🎡', '🎢', '🎠', '🏗️', '🌁', '🗼', '🏭', '⛲', '🎑',
+  '⛰️', '🏔️', '🗻', '🌋', '🏕️', '🏖️', '🏜️', '🏝️', '🏞️', '🏟️', '🏛️', '🏗️', '🧱', '🪨', '🪵', '🛖',
+  '🏘️', '🏚️', '🏠', '🏡', '🏢', '🏬', '🏣', '🏤', '🏥', '🏦', '🏨', '🏪', '🏫', '🏩', '💒', '🏯',
+  '🏰', '💌', '💐', '🎁', '🎀', '🎊', '🎉', '🎈', '🎂', '🕯️', '🪔', '💡', '🔦', '🏮', '🪄', '📱',
+  '💻', '⌨️', '🖥️', '🖨️', '🖱️', '🖲️', '💽', '💾', '💿', '📀', '📷', '📸', '📹', '🎥', '📽️', '🎞️',
+  '📞', '☎️', '📟', '📠', '📺', '📻', '🎙️', '🎚️', '🎛️', '🧭', '⏱️', '⏲️', '⏰', '🕰️', '⌛', '⏳',
+  '📡', '🔋', '🪫', '🔌', '💡', '🔦', '🕯️', '🧯', '🛢️', '💸', '💵', '💴', '💶', '💷', '🪙', '💰',
+  '💳', '💎', '⚖️', '🪜', '🧰', '🪛', '🔧', '🔨', '⚒️', '🛠️', '⛏️', '🪚', '🔩', '⚙️', '🪤', '🧱',
+  '⛓️', '🧲', '🔫', '💣', '🧨', '🪓', '🔪', '🗡️', '⚔️', '🛡️', '🚬', '⚰️', '🪦', '⚱️', '🏺', '🔮',
+  '📿', '🧿', '🪬', '💈', '⚗️', '🔭', '🔬', '🕳️', '🩹', '🩺', '💊', '💉', '🩸', '🧬', '🦠', '🧫',
+  '🧪', '🌡️', '🧹', '🪠', '🧽', '🧼', '🪥', '🪒', '🧴', '🛎️', '🔑', '🗝️', '🚪', '🪑', '🛋️', '🛏️',
+  '🛌', '🧸', '🖼️', '🛍️', '🛒', '🎁', '🎈', '🎏', '🎀', '🪄', '🔴', '🟠', '🟡', '🟢', '🔵', '🟣',
+  '🟤', '⚫', '⚪', '🟥', '🟧', '🟨', '🟩', '🟦', '🟪', '🟫', '⬛', '⬜', '◼️', '◻️', '◾', '◽',
+  '▪️', '▫️', '🔶', '🔷', '🔸', '🔹', '🔺', '🔻', '💯', '✅', '☑️', '✔️', '❌', '❎', '➕', '➖',
+  '➗', '➰', '➿', '〽️', '✳️', '✴️', '❇️', '©️', '®️', '™️', '#️⃣', '*️⃣', '0️⃣', '1️⃣', '2️⃣', '3️⃣',
+  '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣'
+];
+function formatLikeCount(n) {
+  var count = Number(n) || 0;
+  if (count < 1000) return String(count);
+  if (count < 10000) return (Math.round(count / 100) / 10).toFixed(1).replace(/\.0$/, '') + 'K';
+  return Math.round(count / 1000) + 'K';
+}
+function commentsBlockHtml(entryId, composeOnly, opts) {
+  var entryHeading = String((opts && opts.heading) || '').trim();
+  var composeEnabled = !opts || opts.composeEnabled !== false;
+  var commentPlaceholder = entryHeading
+    ? tr('commentTextPlaceholderFor').replace('{name}', entryHeading)
+    : tr('commentTextPlaceholder');
+  function emojiButtonsHtml(items) {
+    return items.map(function (emoji) {
+      return '<button type="button" data-comment-emoji="' + esc(emoji) + '" aria-label="' + esc(tr('commentEmojiLabel')) + '">' + esc(emoji) + '</button>';
+    }).join('');
+  }
+  function emojiPickerHtml() {
+    var cats = [
+      { id: 'faces', icon: '😀', start: 0 },
+      { id: 'animals', icon: '🐶', start: commentAllEmojis.indexOf('🐶') },
+      { id: 'food', icon: '🚀', start: commentAllEmojis.indexOf('🚀') },
+      { id: 'activities', icon: '👋', start: commentAllEmojis.indexOf('👋') },
+      { id: 'travel', icon: '🍻', start: commentAllEmojis.indexOf('🍻') },
+      { id: 'objects', icon: '❤️', start: commentAllEmojis.indexOf('❤️') },
+      { id: 'symbols', icon: '🍀', start: commentAllEmojis.indexOf('🍀') },
+    ].filter(function (cat) { return cat.start >= 0; }).sort(function (a, b) { return a.start - b.start; });
+    var tabsHtml = cats.map(function (cat) {
+      return '<button type="button" data-comment-emoji-category="' + esc(cat.id) + '" aria-label="' + esc(tr('commentEmojiAllLabel')) + '">' + esc(cat.icon) + '</button>';
+    }).join('');
+    var sectionsHtml = cats.map(function (cat, idx) {
+      var next = cats[idx + 1];
+      var items = commentAllEmojis.slice(cat.start, next ? next.start : commentAllEmojis.length);
+      return '<div class="feed-comment-emoji-section" data-comment-emoji-section="' + esc(cat.id) + '">' +
+        '<div class="feed-comment-emoji-section-title">' + esc(cat.icon) + '</div>' +
+        emojiButtonsHtml(items) +
+        '</div>';
+    }).join('');
+    return '<div class="feed-comment-emoji-tabs">' + tabsHtml + '</div>' +
+      '<button type="button" class="feed-comment-emoji-close" data-comment-emoji-close aria-label="' + esc(tr('common.close')) + '">×</button>' +
+      '<div class="feed-comment-emoji-scroll" data-comment-emoji-scroll>' + sectionsHtml + '</div>';
+  }
+  var quickReactions = ['❤️', '🙌', '🔥', '👏', '🥲', '😍', '😯', '😂'];
+  var quickReactionsHtml = '<div class="ig-quick-reactions" data-quick-reactions>' +
+    quickReactions.map(function (e) {
+      return '<button type="button" data-comment-emoji="' + esc(e) + '" aria-label="' + esc(tr('commentEmojiLabel')) + '">' + esc(e) + '</button>';
+    }).join('') + '</div>';
+  var formHtml = currentUserUid && composeEnabled
+    ? '<form class="feed-comment-form" data-comments-form>' +
+      '<div class="ig-footer">' +
+      quickReactionsHtml +
+      '<div class="feed-comment-emoji-wrap">' +
+      '<div class="feed-comment-emoji-all" data-comment-emoji-all>' +
+      emojiPickerHtml() +
+      '</div>' +
+      '<div class="feed-comment-input-bar">' +
+      '<span class="ig-input-avatar" data-input-avatar>•</span>' +
+      '<button type="button" class="feed-comment-input-emoji" data-comment-emoji-more aria-label="' + esc(tr('commentEmojiAllLabel')) + '">' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="0.9" fill="currentColor"/><circle cx="15" cy="10" r="0.9" fill="currentColor"/><path d="M8 14.5c1.2 1.4 2.6 2 4 2s2.8-.6 4-2"/></svg>' +
+      '</button>' +
+      '<div class="ig-input-text">' +
+      '<span class="ig-input-mention" data-reply-mention title="' + esc(tr('common.close')) + '"></span>' +
+      '<textarea name="comment" maxlength="1200" rows="1" placeholder="' + esc(commentPlaceholder) + '"></textarea>' +
+      '</div>' +
+      '<button type="submit" class="feed-comment-input-send is-empty" aria-label="' + esc(tr('commentSubmit')) + '" data-comments-send>' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5L21 4l-7.5 17-2-7.5-7.5-2z"/></svg>' +
+      '</button>' +
+      '</div>' +
+      '</div>' +
+      '</div>' +
+      '<div class="feed-comment-status" data-comments-status></div>' +
+      '</form>'
+    : '';
+  return '<div class="feed-comments-inline' + (composeOnly ? ' feed-comments-compose-only' : '') + '" data-comments-entry-id="' + esc(entryId) + '" data-comments-compose-enabled="' + (composeEnabled ? '1' : '0') + '">' +
+    (composeOnly ? '' : '<h3 class="feed-comments-title">' + esc(tr('commentsTitle')) + '</h3>') +
+    (composeOnly ? '' : '<div class="feed-comments-list" data-comments-list>' + esc(tr('commentsLoading')) + '</div>') +
+    formHtml +
+    '</div>';
+}
+function renderCommentsInto(block,entryId) {
+    const list=block.querySelector('[data-comments-list]');
+    if(!list) return;
+    if(state.readError){list.innerHTML='<button data-retry>'+esc(tr('retry'))+'</button>';list.firstChild.onclick=()=>rpc('retry');return;}
+    if(!state.rows){list.textContent=tr('commentsLoading');return;}
+    const expanded=Array.from(list.querySelectorAll('[data-replies-of]:not([hidden])'),el=>el.dataset.repliesOf);
+    const scroll=list.scrollTop;
+      function avatarLetter(name) {
+    var s = String(name || '').trim();
+    return s ? s.charAt(0).toUpperCase() : '?';
+  }
+  function commentTextHtml(comment) {
+    var m = String(comment || '').match(/^(@\S+)(\s+|$)([\s\S]*)$/);
+    if (!m) return esc(comment);
+    return '<span class="ig-mention">' + esc(m[1]) + '</span>' + esc(m[2] + m[3]);
+  }
+  function commentItemHtml(doc, isReply, threadRootId) {
+    var composeEnabled = block.getAttribute('data-comments-compose-enabled') !== '0';
+    var d = doc.data || {};
+    var name = String(d.username || d.displayName || '').trim() || tr('commentAnonymous');
+    var comment = String(d.comment || '').trim();
+    if (d.replyToName != null) comment = '@' + (d.replyToName || tr('commentAnonymous')) + ' ' + comment;
+    var created = d.createdAt ? new Date(d.createdAt) : null;
+    
+    var likes = d.hearts || 0;
+    var liked = isCommentLikedCached(entryId, doc.id);
+    return '<div class="ig-comment' + (isReply ? ' is-reply' : '') + '" data-comment-id="' + esc(doc.id) + '" data-comment-name="' + esc(name) + '">' +
+      '<div class="ig-comment-avatar">' + esc(avatarLetter(name)) + '</div>' +
+      '<div class="ig-comment-body">' +
+      '<span class="ig-comment-meta"><span class="ig-comment-name">' + esc(name) + '</span>' +
+      '<span class="ig-comment-time">' + esc(relTime(created)) + '</span></span>' +
+      '<span class="ig-comment-text">' + commentTextHtml(comment) + '</span>' +
+      '<div class="ig-comment-actions">' +
+      (composeEnabled
+        ? '<button type="button" class="ig-comment-reply" data-reply-target="' + esc(doc.id) + '" data-reply-root="' + esc(threadRootId || doc.id) + '" data-reply-name="' + esc(name) + '">' +
+          esc(tr('commentReplyAction')) +
+          '</button>'
+        : '') +
+      '</div>' +
+      '</div>' +
+      '<div class="ig-comment-side">' +
+      '<button type="button" class="ig-comment-like' + (liked ? ' is-active' : '') + '" data-like-entry-id="' + esc(entryId) + '" data-like-comment-id="' + esc(doc.id) + '" aria-label="' + esc(tr('likeListing')) + '">' +
+      '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>' +
+      '</button>' +
+      (likes > 0 ? '<span class="ig-comment-like-count">' + esc(formatLikeCount(likes)) + '</span>' : '') +
+      '</div>' +
+      '</div>';
+  }
+var roots=[];
+    var childrenByParent = Object.create(null);
+    state.rows.forEach(function (doc) {
+      var d = doc.data || {};
+      if (!String(d.comment || '').trim() && d.replyToName == null) return;
+      var entry = { id: doc.id, data: d };
+      var parent = String(d.parentCommentId || '').trim();
+      if (parent) {
+        if (!childrenByParent[parent]) childrenByParent[parent] = [];
+        childrenByParent[parent].push(entry);
+      } else {
+        roots.push(entry);
+      }
+    });
+    if (!roots.length) {
+      list.innerHTML = '<div class="muted">' + esc(tr('commentsEmpty')) + '</div>';
+      return;
+    }
+    function threadReplies(rootId) {
+      var out = [];
+      function addKids(parentId) {
+        (childrenByParent[parentId] || []).forEach(function (child) {
+          out.push(child);
+          addKids(child.id);
+        });
+      }
+      addKids(rootId);
+      return out;
+    }
+    var html = '';
+    roots.slice().reverse().forEach(function (root) {
+      html += commentItemHtml(root, false, root.id);
+      var kids = threadReplies(root.id);
+      if (kids.length) {
+        html += '<div class="ig-comment-replies" data-replies-of="' + esc(root.id) + '" hidden>' +
+          kids.map(function (k) { return commentItemHtml(k, true, root.id); }).join('') +
+          '</div>' +
+          '<button type="button" class="ig-comment-show-replies" data-toggle-replies="' + esc(root.id) + '">' +
+          tr('commentRepliesShow').replace('{n}', String(kids.length)) +
+          '</button>';
+      }
+    });
+    list.innerHTML = html;
+    for(const id of expanded){
+      const button=list.querySelector('[data-toggle-replies="'+id+'"]');
+      const group=list.querySelector('[data-replies-of="'+id+'"]');
+      if(group&&button){group.hidden=false;button.textContent=tr('commentRepliesHide');}
+    }
+    if(state.more){const more=document.createElement('button');more.textContent=tr('more');more.onclick=()=>rpc('more');list.append(more);}
+    list.scrollTop=scroll;
+  }
+function wireCommentListClicks(listEl2, entryId, onReply) {
+  if (!listEl2 || listEl2.dataset.commentListWired === '1') return;
+  listEl2.dataset.commentListWired = '1';
+  listEl2.addEventListener('click', function (ev) {
+    var t = ev.target;
+    if (!t || !t.closest) return;
+    var replyBtn = t.closest('[data-reply-target]');
+    if (replyBtn && typeof onReply === 'function') {
+      onReply(
+        replyBtn.getAttribute('data-reply-target') || '',
+        replyBtn.getAttribute('data-reply-name') || '',
+        replyBtn.getAttribute('data-reply-root') || ''
+      );
+      return;
+    }
+    var togBtn = t.closest('[data-toggle-replies]');
+    if (togBtn) {
+      var rid = togBtn.getAttribute('data-toggle-replies') || '';
+      var box = listEl2.querySelector('[data-replies-of="' + rid + '"]');
+      if (box) {
+        var hidden = box.hasAttribute('hidden');
+        if (hidden) box.removeAttribute('hidden'); else box.setAttribute('hidden', '');
+        togBtn.textContent = hidden
+          ? tr('commentRepliesHide')
+          : tr('commentRepliesShow').replace('{n}', String(box.children.length));
+      }
+      return;
+    }
+    var likeBtn = t.closest('.ig-comment-like');
+    if (likeBtn) {
+      var likeEntryId = likeBtn.getAttribute('data-like-entry-id') || entryId;
+      var cid = likeBtn.getAttribute('data-like-comment-id') || '';
+      if (!cid) {
+        var likeItem = likeBtn.closest('[data-comment-id]');
+        cid = likeItem ? (likeItem.getAttribute('data-comment-id') || '') : '';
+      }
+      toggleLikeComment(likeEntryId, cid);
+      try { likeBtn.blur(); } catch (_) {}
+    }
+  });
+}
+
+function wireCommentsBlock(root) {
+  if (!root) return;
+  root.querySelectorAll('[data-comments-entry-id]').forEach(function (block) {
+    var entryId = block.getAttribute('data-comments-entry-id') || '';
+    if (!entryId || block.dataset.commentsWired === '1') return;
+    block.dataset.commentsWired = '1';
+    renderCommentsInto(block, entryId);
+    var formEl = block.querySelector('[data-comments-form]');
+    var statusEl = block.querySelector('[data-comments-status]');
+    var listEl2 = block.querySelector('[data-comments-list]');
+    if (!formEl) {
+      wireCommentListClicks(listEl2, entryId, null);
+      return;
+    }
+    
+    var emojiPopup = block.querySelector('[data-comment-emoji-all]');
+    var emojiMore = block.querySelector('[data-comment-emoji-more]');
+    var mentionChip = block.querySelector('[data-reply-mention]');
+    var sendBtn = block.querySelector('[data-comments-send]');
+    var inputAvatar = block.querySelector('[data-input-avatar]');
+    var replyState = { commentId: '', rootId: '', name: '' };
+    function applyInputAvatar() {
+      if (!inputAvatar) return;
+      var letter = '';
+      try {
+        var n = state.initial || "";
+        letter = n ? String(n).trim().charAt(0).toUpperCase() : '';
+      } catch (_) {}
+      inputAvatar.textContent = letter || '•';
+    }
+    applyInputAvatar();
+    function setReplyTarget(commentId, name, rootId) {
+      replyState.commentId = commentId || '';
+      replyState.rootId = rootId || commentId || '';
+      replyState.name = name || '';
+      if (mentionChip) {
+        mentionChip.classList.toggle('is-active', !!replyState.commentId);
+        mentionChip.textContent = replyState.commentId ? ('@' + (name || '')) : '';
+      }
+      if (replyState.commentId) {
+        var ta2 = formEl.elements.comment;
+        if (ta2) { try { ta2.focus(); } catch (_) {} }
+      }
+      syncSendBtn();
+    }
+    function syncSendBtn() {
+      if (!sendBtn) return;
+      var v = String((formEl.elements.comment && formEl.elements.comment.value) || '').trim();
+      var hasContent = !!v || !!replyState.commentId;
+      sendBtn.classList.toggle('is-empty', !hasContent);
+    }
+    var ta = formEl.elements.comment;
+    if (ta) ta.addEventListener('input', syncSendBtn);
+    if (mentionChip) {
+      mentionChip.addEventListener('click', function () { setReplyTarget('', ''); });
+    }
+    wireCommentListClicks(listEl2, entryId, setReplyTarget);
+    if (emojiMore && emojiPopup) {
+      emojiMore.addEventListener('click', function () {
+        emojiPopup.classList.toggle('open');
+      });
+    }
+    block.addEventListener('click', function (ev) {
+      var closeBtn = ev.target && ev.target.closest ? ev.target.closest('[data-comment-emoji-close]') : null;
+      if (closeBtn && block.contains(closeBtn)) {
+        if (emojiPopup) emojiPopup.classList.remove('open');
+        return;
+      }
+      var catBtn = ev.target && ev.target.closest ? ev.target.closest('[data-comment-emoji-category]') : null;
+      if (catBtn && block.contains(catBtn)) {
+        var catId = catBtn.getAttribute('data-comment-emoji-category') || '';
+        var target = catId ? block.querySelector('[data-comment-emoji-section="' + catId + '"]') : null;
+        var scroller = block.querySelector('[data-comment-emoji-scroll]');
+        if (target && scroller) {
+          scroller.scrollTop = target.offsetTop - scroller.offsetTop;
+          scroller.scrollLeft = target.offsetLeft - scroller.offsetLeft;
+        }
+        return;
+      }
+      var btn = ev.target && ev.target.closest ? ev.target.closest('[data-comment-emoji]') : null;
+      if (!btn || !block.contains(btn)) return;
+      var textarea = formEl.elements.comment;
+      if (!textarea) return;
+      var emoji = btn.getAttribute('data-comment-emoji') || '';
+      var start = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : textarea.value.length;
+      var end = typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : textarea.value.length;
+      if (textarea.value.length - (end - start) + emoji.length > textarea.maxLength) return;
+      textarea.value = textarea.value.slice(0, start) + emoji + textarea.value.slice(end);
+      textarea.selectionStart = textarea.selectionEnd = start + emoji.length;
+      textarea.focus();
+      
+      
+      syncSendBtn();
+    });
+    formEl.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var rawText = String((formEl.elements.comment && formEl.elements.comment.value) || '').trim();
+      var comment = rawText;
+      if (replyState.commentId && replyState.name) {
+        comment = ('@' + replyState.name + (rawText ? ' ' + rawText : '')).trim();
+      }
+      if (!comment) {
+        if (statusEl) statusEl.textContent = tr('commentRequired');
+        return;
+      }
+      if (statusEl) statusEl.textContent = tr('commentSending');
+
+      if (formEl.dataset.pending === '1') return;
+      formEl.dataset.pending = '1';
+      const key = JSON.stringify([rawText, replyState.rootId, replyState.commentId]);
+      if (formEl.dataset.draft !== key) {
+        formEl.dataset.draft = key;
+        formEl.dataset.request = Array.from(crypto.getRandomValues(new Uint8Array(20)), n => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[n%62]).join('');
+      }
+      ta.readOnly = true;
+      formEl.inert = true;
+      rpc('comment',{text:rawText, root:replyState.rootId, replyTo:replyState.commentId, requestId:formEl.dataset.request}).then(()=>{
+        formEl.reset();
+        delete formEl.dataset.draft;
+        setReplyTarget('','');
+        syncSendBtn();
+        if(statusEl) statusEl.textContent=tr('commentSent');
+      }).catch(()=>{
+        if(statusEl) statusEl.textContent=tr('commentSendError');
+      }).finally(()=>{
+        ta.readOnly=false;
+        formEl.inert=false;
+        delete formEl.dataset.pending;
+      });
+    });
+  });
+}
+
+
+
+const shareIcons={"system":"<svg viewBox=\"0 0 24 24\" fill=\"#FFFFFF\">\n  <path d=\"M11 3h2v8.17l2.59-2.58L17 10l-5 5-5-5 1.41-1.41L11 11.17V3z\"/>\n  <path d=\"M5 14h2v5h10v-5h2v7H5z\"/>\n</svg>","whatsapp":"<svg viewBox=\"0 0 24 24\" fill=\"#FFFFFF\">\n  <path d=\"M19.05 4.94A9.87 9.87 0 0 0 12.02 2C6.56 2 2.1 6.45 2.1 11.93c0 1.75.46 3.45 1.33 4.95L2 22l5.28-1.38a9.84 9.84 0 0 0 4.73 1.2h.01c5.46 0 9.92-4.45 9.92-9.93 0-2.65-1.03-5.14-2.89-6.95zm-7.03 15.21h-.01a8.2 8.2 0 0 1-4.18-1.14l-.3-.18-3.13.82.84-3.05-.2-.31a8.26 8.26 0 0 1-1.28-4.36c0-4.57 3.71-8.28 8.28-8.28 2.21 0 4.28.86 5.84 2.42a8.2 8.2 0 0 1 2.42 5.85c0 4.56-3.72 8.27-8.28 8.27zm4.54-6.2c-.25-.12-1.47-.73-1.7-.81-.23-.09-.4-.12-.56.12-.17.24-.65.8-.8.97-.15.17-.29.18-.54.06-.25-.12-1.05-.39-2-1.25-.74-.66-1.24-1.47-1.39-1.72-.15-.24-.02-.38.11-.5.11-.11.25-.29.38-.43.13-.14.17-.24.25-.4.08-.17.04-.31-.02-.43-.06-.12-.56-1.35-.77-1.84-.2-.49-.41-.42-.56-.43h-.48c-.17 0-.43.06-.66.31-.23.24-.87.85-.87 2.08s.89 2.42 1.01 2.58c.12.17 1.75 2.67 4.23 3.74.59.26 1.05.41 1.41.53.59.19 1.12.16 1.54.1.47-.07 1.47-.6 1.68-1.18.21-.58.21-1.08.15-1.18-.06-.1-.22-.16-.47-.28z\"/>\n</svg>","messages":"<svg viewBox=\"0 0 24 24\" fill=\"#FFFFFF\">\n  <path d=\"M4 4h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H8l-4 3v-3H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z\"/>\n</svg>","mail":"<svg viewBox=\"0 0 24 24\" fill=\"#FFFFFF\">\n  <path d=\"M3 5h18a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm9 7 8-5H4l8 5zm0 2-8-5v8h16V9l-8 5z\"/>\n</svg>","copy":"<svg viewBox=\"0 0 24 24\" fill=\"#FFFFFF\">\n  <path d=\"M8 7a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2V7zm-4 4a2 2 0 0 1 2-2h1v8a4 4 0 0 0 4 4h5v1H8a4 4 0 0 1-4-4v-7z\"/>\n</svg>"};
+const shareSheet=document.querySelector('#overlayShare .sheet'), shareActions=document.getElementById('shareSheetActions');
+const shareOverlay=document.getElementById('overlayShare');
+          function positionShareSheet(anchorEl) {
+            if (!shareSheet) return;
+            var margin = 10;
+            var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+            var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+            var rect = anchorEl && anchorEl.getBoundingClientRect
+              ? anchorEl.getBoundingClientRect()
+              : null;
+            var sheetRect = shareSheet.getBoundingClientRect();
+            var left = rect
+              ? rect.right - sheetRect.width + 8
+              : vw - sheetRect.width - 14;
+            var top = rect
+              ? rect.top - sheetRect.height - 12
+              : vh - sheetRect.height - 150;
+            left = Math.max(margin, Math.min(left, vw - sheetRect.width - margin));
+            top = Math.max(margin, Math.min(top, vh - sheetRect.height - margin));
+            shareSheet.style.left = left + 'px';
+            shareSheet.style.top = top + 'px';
+          }
+function updateShare(){
+  shareOverlay.hidden=state.panel!=='share';
+  shareOverlay.setAttribute('aria-hidden',String(shareOverlay.hidden));
+  if(!shareOverlay.hidden){
+    document.getElementById('shareSheetTitle').textContent=tr('shareListing');
+    shareActions.replaceChildren();
+    for(const [id,label] of [['whatsapp','WhatsApp'],['messages','SMS'],['mail',tr('mail')],['copy',tr('copy')],['system',tr('shareListing')]]){
+      const el=document.createElement('button');el.type='button';el.className='share-copy-btn';
+      el.innerHTML='<span class="share-tile-icon share-tile-icon-'+id+'">'+shareIcons[id]+'</span><span class="share-tile-label">'+esc(label)+'</span>';
+      el.onclick=()=>rpc(id==='copy'?'copyLink':id==='system'?'systemShare':'shareTarget',{target:id}).catch(()=>{});
+      shareActions.append(el);
+    }
+    requestAnimationFrame(()=>positionShareSheet(null));
+  }
+}
+shareOverlay.onclick=ev=>{if(ev.target===shareOverlay)closeSheet();};
+window.addEventListener('resize',()=>{if(!shareOverlay.hidden)positionShareSheet(null);});
+
+function drawRail() {
+  const id='entry', d=state, likeCountByEntryId={entry:state.hearts}, commentsCountByEntryId={entry:state.count};
+      var shareBadgeHtml =
+      '<button type="button" class="card-side-action" data-act="share" data-id="' +
+          esc(id) +
+          '" aria-label="' +
+          esc(tr('shareListing')) +
+          '" title="' +
+          esc(tr('shareListing')) +
+          '">' +
+          '<svg viewBox="0 0 512 512" aria-hidden="true" fill="#ffffff">' +
+          '<path d="M512,253.001L295.204,36.204v144.388C132.168,180.592,0,312.76,0,475.796c59.893-109.171,178.724-165.462,295.204-151.033v145.034L512,253.001z"></path>' +
+          '</svg>' +
+          '</button>';
+    var likeBadgeHtml =
+      ('<button type="button" class="card-side-action' +
+          (isEntryLikedCached(id) ? ' is-liked' : '') +
+          '" data-act="like" data-id="' +
+          esc(id) +
+          '" aria-pressed="' +
+          (isEntryLikedCached(id) ? 'true' : 'false') +
+          '" aria-label="' +
+          esc(
+            isEntryLikedCached(id)
+              ? tr('unlikeListing')
+              : tr('likeListing')
+          ) +
+          '" title="' +
+          esc(
+            isEntryLikedCached(id)
+              ? tr('unlikeListing')
+              : tr('likeListing')
+          ) +
+          '">' +
+          '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">' +
+          '<path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54z"></path>' +
+          '</svg>' +
+          '<span class="card-side-count">' +
+          esc(formatLikeCount(likeCountByEntryId[id] || 0)) +
+          '</span>' +
+          '</button>');
+    
+    
+    
+    var commentBadgeHtml = '';
+    if (commentsVisibleForEntry(d)) {
+      var commentBadgeCount = commentsCountByEntryId[id] || 0;
+      var commentBadgeReadonly = !currentUserUid;
+      commentBadgeHtml =
+        '<button type="button" class="card-side-action' +
+        '" data-act="comments" data-id="' +
+        esc(id) +
+        '"' +
+        (commentBadgeReadonly
+          ? ' aria-haspopup="dialog" aria-expanded="false"'
+          : '') +
+        ' aria-label="' +
+        esc(tr('commentsTitle')) +
+        '" title="' +
+        esc(tr('commentsTitle')) +
+        '">' +
+        '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"></path>' +
+        '</svg>' +
+        '<span class="card-side-count">' +
+        esc(formatLikeCount(commentBadgeCount)) +
+        '</span>' +
+        '</button>';
+    }
+rail.innerHTML=likeBadgeHtml+commentBadgeHtml+shareBadgeHtml;
+}
+rail.onclick=ev=>{
+  const button=ev.target.closest('button');
+  if(!button) return;
+  const act=button.dataset.act;
+  if(act==='like') heart('entry',state.liked).catch(()=>{});
+  if(act==='comments') rpc(currentUserUid?'open':'login').catch(()=>{});
+  if(act==='share') rpc('share').catch(()=>{});
+};
+function closeSheet() { rpc('close').catch(()=>{}); }
+document.getElementById('commentsSheetClose').onclick=closeSheet;
+overlay.onclick=ev=>{if(ev.target===overlay)closeSheet();};
+document.addEventListener('keydown',ev=>{if(ev.key==='Escape' && state.panel) closeSheet();});
+const caption = document.getElementById('caption');
+const captionButton = caption.querySelector('button');
+const captionFlow = caption.querySelector('.card-media-caption-flow');
+const captionText = caption.querySelector('.card-media-caption-text');
+const captionTail = caption.querySelector('.card-media-caption-tail');
+const moreSheet = document.getElementById('overlayMore');
+const closeMore = document.getElementById('moreSheetCloseBtn');
+
+function fitCaption() {
+  if (!state.captionOnly || !captionFlow.clientWidth) return;
+  captionText.textContent = state.bio;
+  captionTail.hidden = true;
+  if (captionFlow.scrollHeight <= captionFlow.clientHeight + 1) return;
+  captionTail.textContent = ' … ' + tr('captionMore');
+  captionTail.hidden = false;
+  const chars = Array.from(state.bio);
+  let low = 0, high = chars.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    captionText.textContent = chars.slice(0, mid).join('').trimEnd();
+    if (captionFlow.scrollHeight <= captionFlow.clientHeight + 1) low = mid;
+    else high = mid - 1;
+  }
+  captionText.textContent = chars.slice(0, low).join('').trimEnd();
+}
+new ResizeObserver(fitCaption).observe(caption);
+captionButton.onclick = () => rpc('caption').catch(() => {});
+closeMore.onclick = closeSheet;
+moreSheet.onclick = event => { if (event.target === moreSheet) closeSheet(); };
+
+function update(next) {
+  state=next;
+  currentUserUid=state.signedIn?'viewer':'';
+  document.documentElement.lang=state.lang;
+  document.documentElement.dir=state.rtl?'rtl':'ltr';
+  document.documentElement.classList.toggle('compact-type', !!state.compactType);
+  if (state.captionOnly) {
+    caption.hidden = false;
+    caption.querySelector('.card-media-title-line').textContent = state.heading;
+    captionButton.setAttribute('aria-label', [state.heading, state.bio].filter(Boolean).join('. '));
+    fitCaption();
+    return;
+  }
+  const openingCaption = moreSheet.hidden && state.panel === 'caption';
+  moreSheet.hidden = state.panel !== 'caption';
+  if (!moreSheet.hidden) {
+    document.getElementById('moreSheetHeading').textContent = state.heading;
+    moreSheet.querySelector('.full-text').textContent = state.bio;
+    closeMore.setAttribute('aria-label', tr('common.close'));
+    if (openingCaption) closeMore.focus({preventScroll:true});
+  }
+  document.getElementById('commentsSheetTitle').textContent=tr('commentsTitle');
+  document.getElementById('commentsSheetClose').ariaLabel=tr('common.close');
+  rail.hidden=!!state.panel || !state.ready;
+  updateShare();
+  if(!rail.hidden) drawRail();
+  overlay.hidden=!state.open || !state.visible;
+  overlay.setAttribute('aria-hidden',String(overlay.hidden));
+  if(!state.visible){body.replaceChildren();shape='';previousRows='';return;}
+  if(overlay.hidden) return;
+  const layout=JSON.stringify([currentUserUid,state.compose,state.lang]);
+  if(layout!==shape){
+    shape=layout;previousRows='';
+    body.innerHTML=commentsBlockHtml('entry',false,{heading:state.heading,composeEnabled:state.compose});
+    wireCommentsBlock(body);
+  }
+  const signature=JSON.stringify([state.rows,state.likes,state.more,state.readError]);
+  if(signature!==previousRows) {
+    previousRows=signature;
+    renderCommentsInto(body.querySelector('[data-comments-entry-id]'),'entry');
+  }
+}
+function ready(){rpc('ready').catch(()=>{});}
+if(window.parent!==window || window.flutter_inappwebview) ready();
+else window.addEventListener('flutterInAppWebViewPlatformReady',ready,{once:true});
+
+</script></body></html>

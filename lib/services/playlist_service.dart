@@ -36,13 +36,35 @@ class PlaylistService {
   CollectionReference<Map<String, dynamic>> _col(String avatarId) =>
       _fs.collection('avatars').doc(avatarId).collection('playlists');
 
-  Future<Playlist?> getOne(String avatarId, String playlistId) async {
-    final d = await _col(avatarId).doc(playlistId).get();
-    if (!d.exists) return null;
+  Future<Map<String, dynamic>?> playlistFields(
+    String avatarId,
+    String playlistId, {
+    AvatarSectionSession? visit,
+  }) async {
+    if (visit != null && visit.hasLiveOwner) {
+      for (final key in ['playlists/ordered', 'playlists/unordered']) {
+        if (!visit.hasLiveRows(key)) continue;
+        final docs = visit.loadedRows(key)?.docs;
+        final found = docs?.where((doc) => doc.id == playlistId).firstOrNull;
+        if (found != null) return found.data();
+      }
+      final col = _col(avatarId);
+      final query = col.where(FieldPath.documentId, isEqualTo: playlistId);
+      final rows = await visit.rows('${col.path}/id/$playlistId', query);
+      return rows.docs.firstOrNull?.data();
+    }
+    return (await _col(avatarId).doc(playlistId).get()).data();
+  }
+
+  Future<Playlist?> getOne(
+    String avatarId,
+    String playlistId, {
+    AvatarSectionSession? visit,
+  }) async {
+    final data = await playlistFields(avatarId, playlistId, visit: visit);
+    if (data == null) return null;
     try {
-      final data = d.data();
-      if (data == null) return null;
-      return _readPlaylist(data, avatarId, d.id);
+      return _readPlaylist(data, avatarId, playlistId);
     } catch (_) {
       return null;
     }
@@ -52,25 +74,56 @@ class PlaylistService {
     String avatarId, {
     AvatarSectionSession? visit,
     bool fresh = false,
+    bool refresh = false,
   }) async {
+    Future<QuerySnapshot<Map<String, dynamic>>> read(
+      String key,
+      Query<Map<String, dynamic>> query,
+    ) => visit == null
+        ? query.get()
+        : visit.rows(
+            key,
+            query,
+            fresh: fresh || (refresh && !visit.hasLiveRows(key)),
+            onConfirmed: (snapshot) => visit.galleryCache.savePlaylists(
+              _decodeList(snapshot, avatarId),
+            ),
+          );
     QuerySnapshot<Map<String, dynamic>> qs;
     try {
       final query = _col(
         avatarId,
       ).orderBy('createdAt', descending: true).limit(200);
-      qs =
-          await (visit?.rows('playlists/ordered', query, fresh: fresh) ??
-                  query.get())
-              .timeout(const Duration(seconds: 8));
+      qs = await read(
+        'playlists/ordered',
+        query,
+      ).timeout(const Duration(seconds: 8));
     } catch (_) {
       // Fallback: ohne Sortierung laden (z. B. wenn Feldtypen inkonsistent sind)
       final query = _col(avatarId).limit(200);
-      qs =
-          await (visit?.rows('playlists/unordered', query, fresh: fresh) ??
-                  query.get())
-              .timeout(const Duration(seconds: 8));
+      qs = await read(
+        'playlists/unordered',
+        query,
+      ).timeout(const Duration(seconds: 8));
     }
 
+    return _decodeList(qs, avatarId);
+  }
+
+  List<Playlist>? cachedList(AvatarSectionSession visit) {
+    if (!visit.hasLiveOwner) return null;
+    final rows =
+        visit.loadedRows('playlists/ordered') ??
+        visit.loadedRows('playlists/unordered');
+    return rows == null
+        ? visit.galleryCache.playlists
+        : _decodeList(rows, visit.avatarId);
+  }
+
+  List<Playlist> _decodeList(
+    QuerySnapshot<Map<String, dynamic>> qs,
+    String avatarId,
+  ) {
     final List<Playlist> out = [];
     for (final d in qs.docs) {
       try {
@@ -326,7 +379,7 @@ class PlaylistService {
     return p;
   }
 
-  Future<void> replaceCover(
+  Future<Playlist> replaceCover(
     Playlist playlist,
     Uint8List cropped,
     String fileName,
@@ -363,16 +416,18 @@ class PlaylistService {
       );
       // A lost commit acknowledgement may mean both files are already live.
       unpublished = false;
-      if (!await _publishCover(
+      final published = await _publishCover(
         playlist,
         revision,
         url: url,
         thumbnail: thumb,
         fileName: fileName,
-      )) {
+      );
+      if (published == null) {
         unpublished = true;
         throw StateError('Playlist-Cover wurde inzwischen geändert.');
       }
+      return published;
     } finally {
       if (unpublished) {
         for (final path in staged) {
@@ -386,45 +441,76 @@ class PlaylistService {
     }
   }
 
-  Future<void> removeCover(Playlist playlist) async {
+  Future<Playlist> removeCover(Playlist playlist) async {
     final revision = _col(playlist.avatarId).doc().id;
-    if (!await _publishCover(playlist, revision)) {
+    final published = await _publishCover(playlist, revision);
+    if (published == null) {
       throw StateError('Playlist-Cover wurde inzwischen geändert.');
     }
+    return published;
   }
 
-  Future<bool> _publishCover(
+  Future<Playlist?> _publishCover(
     Playlist playlist,
     String revision, {
     String? url,
     String? thumbnail,
     String? fileName,
-  }) {
+  }) async {
     final ref = _col(playlist.avatarId).doc(playlist.id);
-    return _fs.runTransaction((tx) async {
-      final data = (await tx.get(ref)).data();
-      if (data == null) return false;
-      if (data['coverRevision'] == revision &&
-          data['coverImageUrl'] == url &&
-          data['coverThumbUrl'] == thumbnail &&
-          data['coverOriginalFileName'] == fileName) {
-        return true;
-      }
-      if (data['coverRevision'] != playlist.coverRevision ||
-          data['coverImageUrl'] != playlist.coverImageUrl ||
-          data['coverThumbUrl'] != playlist.coverThumbUrl ||
-          data['coverOriginalFileName'] != playlist.coverOriginalFileName) {
-        return false;
-      }
-      tx.update(ref, {
-        'coverRevision': revision,
-        'coverImageUrl': url ?? FieldValue.delete(),
-        'coverThumbUrl': thumbnail ?? FieldValue.delete(),
-        'coverOriginalFileName': fileName ?? FieldValue.delete(),
-        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    bool matchesAttempt(Map<String, dynamic> data) =>
+        data['coverRevision'] == revision &&
+        data['coverImageUrl'] == url &&
+        data['coverThumbUrl'] == thumbnail &&
+        data['coverOriginalFileName'] == fileName;
+    Map<String, dynamic>? committed;
+    try {
+      await _fs.runTransaction<void>((tx) async {
+        committed = null;
+        final data = (await tx.get(ref)).data();
+        if (data == null) return;
+        if (matchesAttempt(data)) {
+          committed = data;
+          return;
+        }
+        if (data['coverRevision'] != playlist.coverRevision ||
+            data['coverImageUrl'] != playlist.coverImageUrl ||
+            data['coverThumbUrl'] != playlist.coverThumbUrl ||
+            data['coverOriginalFileName'] != playlist.coverOriginalFileName) {
+          return;
+        }
+        final updatedAt = DateTime.now().millisecondsSinceEpoch;
+        tx.update(ref, {
+          'coverRevision': revision,
+          'coverImageUrl': url ?? FieldValue.delete(),
+          'coverThumbUrl': thumbnail ?? FieldValue.delete(),
+          'coverOriginalFileName': fileName ?? FieldValue.delete(),
+          'updatedAt': updatedAt,
+        });
+        committed = {
+          ...data,
+          'coverRevision': revision,
+          'coverImageUrl': url,
+          'coverThumbUrl': thumbnail,
+          'coverOriginalFileName': fileName,
+          'updatedAt': updatedAt,
+        };
       });
-      return true;
-    });
+    } catch (error, stack) {
+      if (committed == null) rethrow;
+      // The transaction may have reached the server before its reply was lost.
+      final latest = (await ref.get(
+        const GetOptions(source: Source.server),
+      )).data();
+      if (latest == null || !matchesAttempt(latest)) {
+        Error.throwWithStackTrace(error, stack);
+      }
+      committed = latest;
+    }
+    final data = committed;
+    return data == null
+        ? null
+        : _readPlaylist(data, playlist.avatarId, playlist.id);
   }
 
   Future<void> updateScheduler(
@@ -678,8 +764,10 @@ class PlaylistService {
 
   Future<List<Map<String, dynamic>>> listAssets(
     String avatarId,
-    String playlistId,
-  ) => listMediaLinks(avatarId, playlistId);
+    String playlistId, {
+    AvatarSectionSession? visit,
+    bool fresh = false,
+  }) => listMediaLinks(avatarId, playlistId, visit: visit, fresh: fresh);
 
   Future<List<Map<String, dynamic>>> listMediaLinks(
     String avatarId,
@@ -724,9 +812,12 @@ class PlaylistService {
 
   Future<List<Map<String, dynamic>>> listTimelineItems(
     String avatarId,
-    String playlistId,
-  ) async {
-    final qs = await _tItemsCol(avatarId, playlistId).orderBy('order').get();
+    String playlistId, {
+    AvatarSectionSession? visit,
+  }) async {
+    final col = _tItemsCol(avatarId, playlistId);
+    final query = col.orderBy('order');
+    final qs = await (visit?.rows('${col.path}/ordered', query) ?? query.get());
     return qs.docs.map((d) => {...d.data(), 'id': d.id}).toList();
   }
 

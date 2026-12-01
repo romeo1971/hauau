@@ -245,11 +245,13 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
       }
       const rows=(await q.get()).docs;
       return {items:rows.slice(0,50).map(d=>({id:d.id,email:d.get('email'),action:d.get('action')??'gift',reason:d.get('reason')??'',
-        issuer:d.get('issuer'),credits:d.get('credits'),balanceAfter:d.get('balanceAfter'),at:d.get('createdAt').toMillis()})),more:rows.length>50};
+        issuer:d.get('issuer'),at:d.get('createdAt').toMillis(),...(d.get('action')==='premium'
+          ? {months:d.get('months'),giftUntil:d.get('giftUntil')}
+          : {credits:d.get('credits'),balanceAfter:d.get('balanceAfter')})})),more:rows.length>50};
     }
     case 'giftCredits':
       if(role!=='principal')throw new HttpsError('permission-denied','Hauptadmin erforderlich.');
-      return grantCreditGift(db,admin.auth(),uid,{id:data.id,email:data.email,credits:data.credits,action:data.operation,reason:data.reason});
+      return grantCreditGift(db,admin.auth(),uid,{id:data.id,email:data.email,credits:data.credits,action:data.operation,reason:data.reason,months:data.months});
     case 'appoint':return appointAdmin(uid,data.email);
     case 'search':return catalogPage(data);
     case 'applications':{const p=await listApplications(undefined,data.after);return {...p,items:await participation(p.items)};}

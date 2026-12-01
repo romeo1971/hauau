@@ -1,4 +1,4 @@
-import {publicationDeadline} from './avatarPublication';
+import {privateChatDeadline} from './avatarPublication';
 import * as admin from 'firebase-admin';
 import type { Request, Response } from 'express';
 
@@ -31,7 +31,7 @@ export async function authorizeAvatar(req: Request, res: Response, claimedUid: u
   }
   const avatar = await admin.firestore().collection('avatars').doc(id).get();
   if (!avatar.exists || avatar.get('deleting') === true ||
-      (avatar.get('userId') !== user.uid && !(publicChat && await publicationDeadline(avatar)))) {
+      (avatar.get('userId') !== user.uid && !(publicChat && user.firebase?.sign_in_provider !== 'anonymous' && await privateChatDeadline(avatar)))) {
     res.sendStatus(403); return null;
   }
   return {uid: user.uid, avatar};

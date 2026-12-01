@@ -125,7 +125,6 @@
       .hauau-avatar-list [data-portrait] { display:grid; place-items:center; flex:none; position:relative; overflow:hidden; width:48px; height:64px; border-radius:8px; background:#202020; }
       .hauau-avatar-list [data-portrait] svg { width:30px; height:30px; color:#9e9e9e; }
       .hauau-avatar-list [data-portrait] img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
-      .hauau-avatar-list [data-visibility] svg { width:24px; height:24px; color:#bbb; }
       .hauau-avatar-list [data-row] [data-portrait] { width:84.375px; height:150px; border-radius:12px; }
       .hauau-avatar-list [hidden] { display:none; }
     @font-face { font-family:HauauMaterial; src:url('assets/fonts/MaterialIcons-Regular.otf') format('opentype'); }
@@ -144,15 +143,22 @@
     .hauau-avatar-list [data-summary] { display:flex; align-items:center; gap:16px; }
     .hauau-avatar-list [data-summary] > div { flex:1; min-width:0; }
     .hauau-avatar-list [data-row-name], .hauau-avatar-list [data-message] { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:#aaa; }
-    .hauau-avatar-list [data-summary] h2 { margin-inline-end:30px; }
     .hauau-avatar-list [data-row] button, .hauau-avatar-list [data-pages] button { border:0; color:white; background:transparent; cursor:pointer; }
     .hauau-avatar-list [data-row] button:disabled, .hauau-avatar-list [data-pages] button:disabled { color:#777; cursor:default; }
     .hauau-avatar-list [data-row] [data-portrait] { border:1px solid white; box-sizing:border-box; }
     .hauau-avatar-list [data-row] [data-list-action=embed] { border-radius:12px; margin-top:6px; padding:3px 12px; background:linear-gradient(110deg,#e91e63,#8ab4f8); font-size:12px; font-weight:600; }
     .hauau-avatar-list [data-row] [data-list-action=resume]:not([hidden]) { display:block; padding:6px 0; color:#8ab4f8; text-decoration:underline; }
     .hauau-avatar-list [data-row-tools] { display:flex; min-height:40px; margin-top:10px; }
-    .hauau-avatar-list [data-row-tools] button, .hauau-avatar-list [data-list-action=visibility] { width:40px; height:40px; }
-    .hauau-avatar-list [data-list-action=visibility] { position:absolute; top:12px; right:12px; border-radius:50%; border:2px solid #8ab4f8; }
+    .hauau-avatar-list [data-row-tools] button { width:40px; height:40px; }
+    .hauau-avatar-list [data-publication] { display:flex; flex:none; width:max-content; margin-inline-start:auto; border:1px solid #666; border-radius:22px; background:#151515; }
+    .hauau-avatar-list [data-summary] [data-publication] { margin-bottom:6px; }
+    .hauau-avatar-list [data-publication] button { min-width:44px; min-height:40px; border:0; border-radius:20px; padding:0 6px; font-size:12px; font-weight:700; color:var(--mode); background:transparent; cursor:pointer; }
+    .hauau-avatar-list [data-list-action=set-test] { --mode:#d3d3d3; }
+    .hauau-avatar-list [data-list-action=set-live] { --mode:#00ff94; }
+    .hauau-avatar-list [data-publication] button[aria-pressed=true] { color:#111; background:var(--mode); }
+    .hauau-avatar-list [data-publication] button:focus-visible { outline:2px solid white; outline-offset:2px; }
+    .hauau-avatar-list [data-publication] button:disabled { cursor:default; }
+    .hauau-avatar-list [data-publication][aria-busy=true] { opacity:.7; }
     .hauau-avatar-list [data-glyph] { font:20px/1 HauauMaterial; }
     .hauau-avatar-list [data-status], .hauau-avatar-list [data-pages] { text-align:center; padding:16px; }
     .hauau-avatar-list [data-empty] { padding:32px; text-align:center; }
@@ -163,7 +169,7 @@
   <title>hauau - HOW•ARE•U</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
-  <link rel="preload" href="avatar-list-start.js?navigation=14" as="script">
+  <link rel="preload" href="avatar-list-start.js?navigation=16" as="script">
   <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="manifest" href="manifest.json">
@@ -180,7 +186,7 @@
         <input id="avatar-start-search" type="search" aria-labelledby="avatar-start-label" autocomplete="off">
       </fieldset>
       <div data-rows aria-busy="true"></div>
-      <section hidden><div data-guide-owner><div data-guide-header><span data-portrait aria-hidden="true"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8m0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4"/></svg></span><div data-guide-name><h2></h2><div data-subtitle></div></div><span data-visibility></span></div>
+      <section hidden><div data-guide-owner><div data-guide-header><span data-portrait aria-hidden="true"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8m0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4"/></svg></span><div data-guide-name><h2></h2><div data-subtitle></div></div><div data-publication></div></div>
         <button data-start-guide data-label="avatars.setup.start" type="button"></button>
       </div><strong data-label="avatars.setup.intro"></strong>        <p><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M3 3h18v18H3zm2 2v14h14V5zm7 1a3 3 0 1 1 0 6 3 3 0 0 1 0-6m0 7c2.7 0 6 1.4 6 3.5V18H6v-1.5C6 14.4 9.3 13 12 13"/></svg><span data-label="avatars.setup.photoHint"></span></p>
         <p><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M3 6h13v5l5-5v12l-5-5v5H3zm2 2v8h9V8z"/></svg><span data-label="avatars.setup.videoHint"></span></p>
@@ -281,7 +287,7 @@
     })();
   </script>
   <script src="owner-avatar-connection.js?v=2" defer></script>
-  <script src="avatar-list-start.js?navigation=14" defer></script>
+  <script src="avatar-list-start.js?navigation=16" defer></script>
   <script>
     function loadOnDemand(url, configure) {
       let pending;

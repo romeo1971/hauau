@@ -9,14 +9,15 @@ const {getStorage} = local('firebase-admin/storage');
 for (const name of ['FIREBASE_AUTH_EMULATOR_HOST','FIRESTORE_EMULATOR_HOST','FIREBASE_STORAGE_EMULATOR_HOST']) {
   assert.match(process.env[name] || '', /^(localhost|127\.0\.0\.1):\d+$/);
 }
-const project = 'demo-hauau-media-delete';
+const project = process.env.GCLOUD_PROJECT || 'demo-hauau-media-delete';
+assert.match(project, /^demo-[a-z0-9-]+$/);
 const app = initializeApp({projectId:project, storageBucket:project+'.appspot.com'});
 const db = getFirestore(app), storage = getStorage(app).bucket(project+'.appspot.com');
 const base = 'http://'+process.env.FIRESTORE_EMULATOR_HOST+'/v1/projects/'+project+'/databases/(default)/documents/';
 const owner = {}, reader = {};
-async function signIn(user) {
+async function signIn(user, credentials = {}) {
   const url = 'http://'+process.env.FIREBASE_AUTH_EMULATOR_HOST+'/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo';
-  const response = await fetch(url, {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({returnSecureToken:true})});
+  const response = await fetch(url, {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...credentials,returnSecureToken:true})});
   assert.equal(response.status,200);
   const auth = await response.json();
   user.uid = auth.localId; user.token = auth.idToken;
@@ -114,12 +115,12 @@ before(async () => {
 });
 after(() => deleteApp(app));
 
-test('publication requires the owner paid term while a free user can keep a private draft and previous purchases', async () => {
+test('owners publish without Premium; visitors can write chat messages only during the owner paid term', async () => {
   const id='premium-draft', path='avatars/'+id;
   const data={id,userId:reader.uid,firstName:'Draft',createdAt:1,updatedAt:1};
-  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),403);
+  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),200);
   assert.equal(await status(reader,'PATCH',path,{...data,isPublic:false}),200);
-  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),403);
+  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),200);
   assert.equal(await status(reader,'PATCH','users/'+reader.uid,{sellerDisclosureConfirmedAt:123}),403);
   const term=db.doc('ownerStorage/'+reader.uid);
   await term.set({plan:'month',paidUntil:Date.now()+60000});
@@ -127,12 +128,20 @@ test('publication requires the owner paid term while a free user can keep a priv
   await db.doc(path+'/social_accounts/profile').set({name:'Fan preview'});
   assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
   await term.update({paidUntil:Date.now()-1});
-  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),403);
+  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
   await term.update({paidUntil:Date.now()+60000,publicationEpoch:789});
-  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),403);
+  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
   assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true,publicationEpoch:789}),200);
   assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
+  const visitor={};
+  await signIn(visitor, {email:'chat-visitor-'+Date.now()+'@example.test',password:'only-a-test'});
+  const chat='avatarUserChats/'+visitor.uid+'_'+id+'/messages/';
+  const message={avatar_id:id,user_id:visitor.uid,sender:'user',content:'Hi',timestamp:1};
+  assert.equal(await status(visitor,'PATCH',chat+'active',message),200);
+  await term.update({paidUntil:Date.now()-1});
+  assert.equal(await status(visitor,'PATCH',chat+'expired',message),403);
   assert.equal(await status(reader,'PATCH',path,{...data,isPublic:false}),200);
+  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),403);
   assert.equal(await status(reader,'GET','users/'+reader.uid+'/purchased_media/media_test'),200);
 });
 

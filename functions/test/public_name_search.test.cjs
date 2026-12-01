@@ -68,37 +68,40 @@ test('name search uses real cursors, indexes legacy pages once and honors curren
   assert.equal((await db.collection('publicAvatarNameSearch').doc(profile.id).get()).exists,false);
 });
 
-test('public reads and chat depend on the owner paid term; fans and private drafts need no subscription', async () => {
+test('Live stays public while private playback and visitor chat follow the owner subscription', async () => {
   const db=admin.firestore(), owner='publishing-owner', fan='free-fan';
   const avatar=db.doc('avatars/term-test'), term=db.doc('ownerStorage/'+owner);
-  const read=async()=> (await getPublicAvatars.run({data:{id:avatar.id}})).items.length;
+  const read=async (options={},auth)=> (await getPublicAvatars.run({auth,data:{id:avatar.id,...options}})).items;
+  const visitor={uid:fan,token:{firebase:{sign_in_provider:'password'}}};
   const {beginChatTurn}=require('../lib/chatTurn');
   const chat=uid=>beginChatTurn(db.doc('avatarUserChats/'+uid+'_'+avatar.id),uid,avatar.id,
     'term-test-question-001','Hi');
-  await avatar.set({userId:owner,isPublic:true});
-  assert.equal(await read(),0);
+  await avatar.set({userId:owner,isPublic:true,training:{heroVideoUrl:'example.mp4'},publicationEpoch:7});
+  assert.equal((await read())[0].privateChatForMs,0);
+  assert.deepEqual(await read({playback:true},visitor),[]);
+  assert.deepEqual(await read({feedVideo:true}),[{id:avatar.id,feedVideoUrl:'example.mp4'}]);
   await assert.rejects(chat(fan),{status:403});
-  const draft=await chat(owner);await draft.finish('Hi',[],0);
+  const draft=await chat(owner); await draft.finish('Hi',[],0);
   await term.set({plan:'year',paidUntil:Date.now()+60000});
-  assert.equal(await read(),1);
+  assert.ok((await read())[0].privateChatForMs>0);
+  assert.ok((await read({playback:true},visitor))[0].playback);
+  const guest={uid:'guest-fixture',token:{firebase:{sign_in_provider:'anonymous'}}};
+  await assert.rejects(read({playback:true},guest), e=>e.code==='unauthenticated');
+  const {avatarPreparedContent}=require('../lib/preparedContent');
+  await assert.rejects(avatarPreparedContent.run({data:{avatarId:avatar.id,action:'list'},auth:guest}),e=>e.code==='unauthenticated');
+  await assert.rejects(read({playback:true}),e=>e.code==='unauthenticated');
   const turn=await chat(fan);
   await term.update({paidUntil:Date.now()-1});
-  assert.equal(await read(),0);
+  assert.equal((await read())[0].privateChatForMs,0);
+  assert.deepEqual(await read({playback:true},visitor),[]);
   await assert.rejects(turn.finish('Old result',[],0),{status:403});
   await term.update({paidUntil:Date.now()+60000,publicationEpoch:1234});
-  assert.equal(await read(),0,'a new term cannot republish an avatar');
-  await assert.rejects(chat(fan),{status:403});
-  const sibling=db.doc('avatars/other-term-test');
-  await sibling.set({userId:owner,isPublic:true,publicationEpoch:1234});
-  const directory=()=>getPublicAvatars.run({data:{}});
-  const sameOwner=(await directory()).items.filter(x=>[sibling.id,avatar.id].includes(x.id));
-  // The first directory page may contain historical fixtures. Check per avatar as well.
-  assert.ok(!sameOwner.some(x=>x.id===avatar.id));
-  assert.equal((await getPublicAvatars.run({data:{id:sibling.id}})).items.length,1);
-  await avatar.update({publicationEpoch:1234});
-  assert.equal(await read(),1);
+  assert.ok((await read())[0].privateChatForMs>0);
+  const next=await beginChatTurn(db.doc('avatarUserChats/'+fan+'_'+avatar.id),fan,avatar.id,'renewed-question-0001','Hello');
+  await next.finish('Hello',[],0);
   await avatar.update({isPublic:false});
-  assert.equal(await read(),0);
+  assert.deepEqual(await read(),[]);
+  assert.deepEqual(await read({feedVideo:true}),[]);
   await assert.rejects(chat(fan),{status:403});
 });
 
@@ -131,7 +134,7 @@ test('explicit seller identity stays independent of Stripe legal form and is sna
   assert.equal(publicSeller({...trader,email:''}),null);
 });
 
-test('audio product sales stop at expiration and stay closed after a new term until the owner republishes', async t => {
+test('audio product sales and public offers on a live avatar are independent of owner premium', async t => {
   const originalUrl=process.env.APP_URL;
   process.env.APP_URL='http://localhost';
   t.after(()=>{if(originalUrl==null) delete process.env.APP_URL; else process.env.APP_URL=originalUrl;});
@@ -143,28 +146,47 @@ test('audio product sales stop at expiration and stay closed after a new term un
     mediaId:song.id,price:3,currency:'eur',amount:300,sellerRevision:party.revision,deliveryConsent:'digital-private-v1'};
   await Promise.all([seller.set({sellerDisclosure:party,payoutsEnabled:true,stripeConnectAccountId:'acct_demo', displayName:'Demo',
     address:{street:'Ring',city:'Bonn',postalCode:'53111',country:'DE'}}),buyer.set({walletVersion:2,credits:500}),
-    term.set({plan:'year',paidUntil:deadline,publicationEpoch:1}),avatar.set({userId:seller.id,isPublic:true,publicationEpoch:1}),
+    avatar.set({userId:seller.id,isPublic:true,publicationEpoch:1}),
     song.set({id:song.id,url:'https://media.invalid/test-song',price:3,currency:'eur'}),
     list.set({weeklySchedules:[{weekday:new Date().getUTCDay()||7}]}),
     list.collection('timelineAssets').doc(song.id).set({type:'audio',mediaId:song.id,mediaDocumentId:song.id}),
     list.collection('timelineItems').doc(song.id).set({type:'audio',assetId:song.id,mediaId:song.id,mediaDocumentId:song.id,order:0})]);
-  const {startMediaCheckout}=require('../lib/mediaCheckout');
-  const {buyMediaWithCredits}=require('../lib/mediaPurchase');
+  const {startMediaCheckout,createMediaCheckoutSession,copyMediaToMoments}=require('../lib/mediaCheckout');
+  const {buyMediaWithCredits,purchaseMediaWithCredits}=require('../lib/mediaPurchase');
   const local=require('./localMediaStripe.cjs').localMediaStripe();
   const card=()=>startMediaCheckout(buyer.id,input,local.client);
   const buy=(uid)=>buyMediaWithCredits(uid,input,local.client);
-  const timeline=await require('../lib/mediaTimeline').getMediaTimelineOffers.run({avatarId:avatar.id},{auth:{uid:buyer.id}});
+  const offers=(context={})=>require('../lib/mediaTimeline').getMediaTimelineOffers.run({avatarId:avatar.id},context);
+  const timeline=await offers();
   assert.deepEqual(timeline[0].sellerDisclosure,{kind:'private',name:'Singer',revision:party.revision});
+  assert.equal(timeline[0].media.url,'');
+  const signedIn={auth:{uid:buyer.id}};
+  assert.deepEqual(await offers(signedIn),timeline);
+  for (const context of [{},{auth:{uid:buyer.id,token:{firebase:{sign_in_provider:'anonymous'}}}}]) {
+    await assert.rejects(createMediaCheckoutSession.run(input,context), e=>e.code==='unauthenticated');
+    await assert.rejects(purchaseMediaWithCredits.run(input,context), e=>e.code==='unauthenticated');
+    await assert.rejects(copyMediaToMoments.run(input,context), e=>e.code==='unauthenticated');
+  }
+  await list.update({targeting:{gender:'female'}});
+  assert.deepEqual(await offers(),[]);
+  await buyer.update({gender:'female'});
+  assert.equal((await offers(signedIn)).length,1);
+  await list.update({targeting:{}});
   await assert.rejects(startMediaCheckout(buyer.id,{...input,sellerRevision:'obsolete'},local.client),/Seller details changed/);
+  const earliestExpiry=Math.floor(Date.now()/1000)+86400;
   const session=await card();
-  assert.equal(local.sessions.get(session.sessionId).expires_at,Math.floor(deadline/1000));
-  await term.update({paidUntil:Date.now()-100});
-  await assert.rejects(card(),/private|published/);
-  await assert.rejects(buy(buyer.id),/private|published/);
+  const expires=local.sessions.get(session.sessionId).expires_at;
+  assert.ok(expires>=earliestExpiry && expires<=Math.floor(Date.now()/1000)+86400);
+  await term.set({plan:'year',paidUntil:Date.now()-100,publicationEpoch:1});
+  assert.equal((await card()).sessionId,session.sessionId);
   await term.update({paidUntil:deadline,publicationEpoch:2});
+  assert.equal((await card()).sessionId,session.sessionId);
+  await avatar.update({isPublic:false});
+  await assert.rejects(offers(),e=>e.code==='permission-denied');
   await assert.rejects(card(),/private|published/);
   await assert.rejects(buy(buyer.id),/private|published/);
-  await avatar.update({publicationEpoch:2});
+  await avatar.update({isPublic:true});
+  await term.update({paidUntil:Date.now()-100});
   await buy(buyer.id);
   const [receipt]=(await buyer.collection('transactions').get()).docs;
   assert.equal(receipt.get('invoiceBasis.seller.name'),'Singer');
@@ -172,7 +194,7 @@ test('audio product sales stop at expiration and stay closed after a new term un
   assert.equal(receipt.get('invoiceBasis.seller.email'),undefined);
   assert.equal(receipt.get('deliveryConsent.version'),'digital-private-v1');
   assert.equal((await buyer.get()).get('credits'),200);
-  await term.update({paidUntil:Date.now()-100});
+  await avatar.update({isPublic:false});
   assert.equal((await buy(buyer.id)).ok,true,'previously purchased song remains available');
   assert.equal((await buyer.get()).get('credits'),200);
 });

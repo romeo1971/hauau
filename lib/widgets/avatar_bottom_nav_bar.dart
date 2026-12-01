@@ -6,10 +6,12 @@ class AvatarBottomNavBar extends StatelessWidget {
   final String avatarId;
   final String
   currentScreen; // 'details' | 'media' | 'playlists' | 'bol' | 'facts'
+  final VoidCallback? onOpeningPlaylists;
   const AvatarBottomNavBar({
     super.key,
     required this.avatarId,
     required this.currentScreen,
+    this.onOpeningPlaylists,
   });
 
   Color _iconColor(bool active) =>
@@ -99,8 +101,31 @@ class AvatarBottomNavBar extends StatelessWidget {
       child: GestureDetector(
         onTap: () {
           if (active) return;
-          Navigator.pushReplacementNamed(
-            context,
+          if (route == '/playlist-list') {
+            onOpeningPlaylists?.call();
+            Navigator.pushNamed(
+              context,
+              route,
+              arguments: {'avatarId': avatarId, 'fromScreen': currentScreen},
+            );
+            return;
+          }
+          final origin = ModalRoute.of(context)?.settings.arguments;
+          const sections = {
+            '/media-gallery': 'media',
+            '/avatar-details': 'details',
+            '/bol': 'bol',
+            '/avatar-review-facts': 'facts',
+          };
+          final nav = Navigator.of(context);
+          if (currentScreen == 'playlists' &&
+              origin is Map &&
+              sections.containsValue(origin['fromScreen']) &&
+              nav.canPop()) {
+            nav.pop();
+            if (origin['fromScreen'] == sections[route]) return;
+          }
+          nav.pushReplacementNamed(
             route,
             arguments: args ?? {'avatarId': avatarId},
           );

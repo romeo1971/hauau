@@ -676,7 +676,17 @@ void replaceHomeTabRoute(String path) {
   final ownerTool =
       hash.startsWith('#/creator-landing.html') ||
       hash.startsWith('#/promotion.html');
-  final query = queryStart < 0 || ownerTool ? '' : hash.substring(queryStart);
+  final section =
+      queryStart >= 0 &&
+      const {
+        '#/media-gallery',
+        '#/bol',
+        '#/avatar-review-facts',
+        '#/avatar-details',
+      }.contains(hash.substring(0, queryStart));
+  final query = queryStart < 0 || ownerTool || section
+      ? ''
+      : hash.substring(queryStart);
   final next = '#$path$query';
   if (next != hash) {
     html.window.history.replaceState(html.window.history.state, '', next);

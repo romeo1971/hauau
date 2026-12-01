@@ -1,4 +1,4 @@
-import {publicationDeadline} from './avatarPublication';
+import {privateChatDeadline} from './avatarPublication';
 import * as admin from 'firebase-admin';
 import Stripe from 'stripe';
 import {HttpsError} from 'firebase-functions/v2/https';
@@ -21,7 +21,7 @@ export async function sponsorOffer(uid:string,d:any){
   const ref=sponsors().doc(d.id),db=ref.firestore;
   return db.runTransaction(async tx=>{
     const avatar=await tx.get(db.collection('avatars').doc(d.avatarId));
-    if(!(await publicationDeadline(avatar,tx))) throw problem('Select a public chat.');
+    if(!(await privateChatDeadline(avatar,tx))) throw problem('Select a public chat.');
     const amount=(await prices(tx)).values.sponsor, old=await tx.get(ref);
     if(old.exists){
       if(old.get('createdBy')!==uid||old.get('partner')!==clean(d.partner)||old.get('avatarId')!==d.avatarId) throw problem('Offer changed.');
@@ -226,7 +226,7 @@ export async function chatSponsor(uid:string,d:any){
   const db=admin.firestore(), avatar=db.collection('avatars').doc(d.avatarId);
   return db.runTransaction(async tx=>{
     const a=await tx.get(avatar);
-    if(a.get('userId')===uid||!(await publicationDeadline(a,tx))) return {};
+    if(a.get('userId')===uid||!(await privateChatDeadline(a,tx))) return {};
     const mark=d.action==='impression';
     const visit=db.collection('chatSponsorVisits').doc(mediaKey([uid,d.avatarId]));
     const previous=await tx.get(visit), now=Date.now();

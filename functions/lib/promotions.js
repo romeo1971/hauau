@@ -342,13 +342,15 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
             return { items: rows.slice(0, 50).map(d => {
                     var _a, _b;
                     return ({ id: d.id, email: d.get('email'), action: (_a = d.get('action')) !== null && _a !== void 0 ? _a : 'gift', reason: (_b = d.get('reason')) !== null && _b !== void 0 ? _b : '',
-                        issuer: d.get('issuer'), credits: d.get('credits'), balanceAfter: d.get('balanceAfter'), at: d.get('createdAt').toMillis() });
+                        issuer: d.get('issuer'), at: d.get('createdAt').toMillis(), ...(d.get('action') === 'premium'
+                            ? { months: d.get('months'), giftUntil: d.get('giftUntil') }
+                            : { credits: d.get('credits'), balanceAfter: d.get('balanceAfter') }) });
                 }), more: rows.length > 50 };
         }
         case 'giftCredits':
             if (role !== 'principal')
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
-            return (0, creditGifts_1.grantCreditGift)(db, admin.auth(), uid, { id: data.id, email: data.email, credits: data.credits, action: data.operation, reason: data.reason });
+            return (0, creditGifts_1.grantCreditGift)(db, admin.auth(), uid, { id: data.id, email: data.email, credits: data.credits, action: data.operation, reason: data.reason, months: data.months });
         case 'appoint': return (0, campaignCatalog_1.appointAdmin)(uid, data.email);
         case 'search': return (0, campaignCatalog_1.catalogPage)(data);
         case 'applications': {

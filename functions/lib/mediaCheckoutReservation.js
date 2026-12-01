@@ -77,10 +77,10 @@ async function currentOrder(tx, uid, offer) {
     tx.update(legacy.ref, fields);
     return { ...legacy.data(), ...fields };
 }
-function reserveOrder(tx, uid, offer, amount, publishedUntil, campaignId, deliveryConsent, returnToLanding = false) {
+function reserveOrder(tx, uid, offer, amount, campaignEndsAt, campaignId, deliveryConsent, returnToLanding = false) {
     const { avatar, ...snapshot } = offer;
     const started = Math.floor(Date.now() / 1000);
-    const expires = Math.min(started + 86400, Math.floor(publishedUntil / 1000));
+    const expires = campaignEndsAt === undefined ? started + 86400 : Math.min(started + 86400, Math.floor(campaignEndsAt / 1000));
     // Stripe requires at least 30 minutes for a new hosted card checkout. An
     // existing shorter-lived checkout can still be resumed until its deadline.
     if (expires <= started + 1800)

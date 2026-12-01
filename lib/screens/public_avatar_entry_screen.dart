@@ -4,16 +4,24 @@ import 'package:flutter/material.dart';
 import '../screens/explore_screen.dart';
 import '../services/public_avatar_service.dart';
 
-/// Öffentlicher Einstiegspunkt für Avatar-URLs wie:
-/// https://www.hauau.de/#/avatar/<slug>
-///
-/// - Lädt den Avatar anhand des Slugs aus Firestore
-/// - Öffnet dann direkt den Avatar-Chat in der "Explore"-Ansicht (ohne Login-Zwang)
-class PublicAvatarEntryScreen extends StatelessWidget {
+/// Öffnet den öffentlichen Feed eines Avatars über seinen Hauau-Slug.
+class PublicAvatarEntryScreen extends StatefulWidget {
   final String slug;
   const PublicAvatarEntryScreen({super.key, required this.slug});
 
-  Future<String?> _resolveAvatarId() async {
+  @override
+  State<PublicAvatarEntryScreen> createState() => _PublicAvatarEntryState();
+}
+
+class _PublicAvatarEntryState extends State<PublicAvatarEntryScreen> {
+  late Future<String?> _resolved = _resolveAvatarId(widget.slug);
+  @override
+  void didUpdateWidget(PublicAvatarEntryScreen old) {
+    super.didUpdateWidget(old);
+    if (widget.slug != old.slug) _resolved = _resolveAvatarId(widget.slug);
+  }
+
+  Future<String?> _resolveAvatarId(String slug) async {
     try {
       // 1) Primär: slugs-Collection (slug -> avatarId), wie in deiner DB-Struktur
       final slugDoc = await FirebaseFirestore.instance
@@ -40,7 +48,7 @@ class PublicAvatarEntryScreen extends StatelessWidget {
     return Scaffold(
       backgroundColor: Colors.black,
       body: FutureBuilder<String?>(
-        future: _resolveAvatarId(),
+        future: _resolved,
         builder: (context, snapshot) {
           if (snapshot.connectionState == ConnectionState.waiting) {
             return const Center(

@@ -151,7 +151,7 @@ async function render(source: File, cache: File, type: 'image' | 'video' | 'audi
 async function publishedOffer(uid: string | undefined, data: any) {
   const curator = uid && data?.adminPreview === true && await campaignRole(uid) !== 'none';
   if (data?.adminMediaView===true && !curator) throw new functions.https.HttpsError('permission-denied','Admin required.');
-  if (!uid && !data?.campaignId) throw new functions.https.HttpsError('unauthenticated', 'Anmeldung erforderlich');
+  if (!uid && data?.creatorPreview === true) throw new functions.https.HttpsError('unauthenticated', 'Anmeldung erforderlich');
   const creator=!!uid&&data?.creatorPreview===true;
   if (!creator && !curator && !data?.campaignId && (!validMediaId(data?.playlistId) || !validMediaId(data?.itemId))) throw previewError();
   return admin.firestore().runTransaction(async tx => {
@@ -163,7 +163,7 @@ async function publishedOffer(uid: string | undefined, data: any) {
     }
     const available = curator || (data.campaignId
       ? await campaignAccess(tx, data.campaignId, offer, uid)
-      : uid && (await publishedItems(tx, uid, offer.avatar, data, offer)).length > 0);
+      : (await publishedItems(tx, uid ?? null, offer.avatar, data, offer)).length > 0);
     if (!available) {
       throw new functions.https.HttpsError('permission-denied', 'Angebot nicht veröffentlicht');
     }
@@ -229,9 +229,10 @@ export function preparedOfferPreview(offer:MediaOffer,recheck:OfferCheck) {
 }
 
 export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeconds:240}).https.onCall(async (data, context) => {
-  const recheck = () => publishedOffer(context.auth?.uid, data);
+  const uid = context.auth?.token?.firebase?.sign_in_provider === 'anonymous' ? undefined : context.auth?.uid;
+  const recheck = () => publishedOffer(uid, data);
   // publishedOffer verifies the seller and the exact source version for creator previews.
-  const ownerPhoto = !!context.auth?.uid && data.creatorPreview === true && data.mediaType === 'image';
+  const ownerPhoto = !!uid && data.creatorPreview === true && data.mediaType === 'image';
   if (data.adminMediaView === true || ownerPhoto) {
     const offer = await recheck();
     const thumbnail = separatePreviewUrl(offer.thumbUrl, offer.mediaUrl);

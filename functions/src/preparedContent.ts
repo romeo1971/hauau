@@ -1,4 +1,4 @@
-import {publicationDeadline} from './avatarPublication';
+import {privateChatDeadline} from './avatarPublication';
 import {sourceVersion} from './campaignSeats';
 import {ownerHasPremium} from './ownerStorage';
 import * as admin from 'firebase-admin';
@@ -53,7 +53,7 @@ export async function approvedRecording(tx:Tx,avatar:Doc,answerId:string|null,te
 // The media document's creation time distinguishes a replacement with a reused ID.
 export async function readableScope(tx: Tx, avatar: Doc, uid: string, s: AnswerScope | null, offset = 0, expectedFile?:string) {
   const owner = avatar.get('userId') === uid;
-  if (!s) return owner || await publicationDeadline(avatar,tx) ? {version:'avatar', name:null} : null;
+  if (!s) return owner || await privateChatDeadline(avatar,tx) ? {version:'avatar', name:null} : null;
   const offer = await readMediaOffer(tx, {avatarId:avatar.id, ...s});
   if (expectedFile != null && sourceVersion(offer)!==expectedFile) throw new HttpsError('aborted','File changed.');
   const source = {version:offer.sourceCreatedAt.seconds+'.'+offer.sourceCreatedAt.nanoseconds, name:offer.mediaName};
@@ -100,6 +100,9 @@ export const avatarPreparedContent = onCall({region:'us-central1'}, async ({auth
     const avatar = await tx.get(db.collection('avatars').doc(data.avatarId));
     if (!avatar.exists || avatar.get('deleting')) throw new HttpsError('not-found', 'Avatar unavailable.');
     const owner = avatar.get('userId') === uid;
+    if (!scope && !owner && auth.token?.firebase?.sign_in_provider === 'anonymous') {
+      throw new HttpsError('unauthenticated', 'Sign in for private chat.');
+    }
     const audition = data.audition === true;
     if (audition && (!owner || data.answerId != null || scope || !['status','audio'].includes(data.action))) {
       throw new HttpsError('permission-denied','Private voice preview.');

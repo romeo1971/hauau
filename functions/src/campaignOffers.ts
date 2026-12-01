@@ -1,7 +1,7 @@
 import * as admin from 'firebase-admin';
 import {requireReadySeller} from './mediaTimeline';
 import {publicSeller} from './sellerDisclosure';
-import {publicationDeadline} from './avatarPublication';
+import {isLiveAvatar} from './avatarPublication';
 import {HttpsError} from 'firebase-functions/v2/https';
 import {clean} from './campaignCatalog';
 import {prices,discountCents} from './campaignPrices';
@@ -182,8 +182,8 @@ export async function inviteMore(uid:string,data:any){
 export async function currentItems(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.DocumentSnapshot, publicRelease=true,items:any[]=c.get('items'),checkSeller=false) {
   const offers=(await Promise.all(items.map(i=>readMediaOffer(tx,i)))).map(campaignPrice);
   if(offers.some((o,i)=>sourceVersion(o)!==items[i].version || o.avatar.get('deleting'))) throw problem('Selected media changed.');
-  if(publicRelease && (await Promise.all(offers.map(o=>publicationDeadline(o.avatar,tx)))).some(until=>!until))
-    throw problem('Premium ist für die Veröffentlichung erforderlich.');
+  if(publicRelease && offers.some(o=>!isLiveAvatar(o.avatar)))
+    throw problem('Die ausgewählten Avatare müssen live sein.');
   if(checkSeller){
     for(const offer of offers.filter(o=>o.cents>0)){
       const profile=(await tx.get(c.ref.firestore.doc('users/'+offer.sellerId))).data();
@@ -221,7 +221,7 @@ export function mayPreview(c: FirebaseFirestore.DocumentSnapshot, uid?: string, 
 export async function campaignAccess(tx:FirebaseFirestore.Transaction,campaignId:unknown,offer:MediaOffer,previewUid?:string,position?:number) {
   if(!campaignId||offer.avatar.get('deleting'))return false;
   const c=await tx.get(campaignRef(campaignId));
-  if(!c.exists||!(mayPreview(c,previewUid)||(isLandingLive(c)&&await publicationDeadline(offer.avatar,tx))))return false;
+  if(!c.exists||!(mayPreview(c,previewUid)||(isLandingLive(c)&&isLiveAvatar(offer.avatar))))return false;
   const lineup=isRound(c)&&c.get('status')==='recruiting'?candidatesOf(c).filter(i=>i.ownerId===previewUid):c.get('items');
   const version=sourceVersion(offer);
   return position===undefined?lineup.some((i:any)=>i.version===version):

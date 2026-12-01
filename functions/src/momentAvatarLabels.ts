@@ -1,6 +1,6 @@
 import * as admin from 'firebase-admin';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
-import {publicTerms} from './avatarPublication';
+import {isLiveAvatar} from './avatarPublication';
 import {projectPublicAvatar} from './publicAvatarDirectory';
 
 export function momentAvatarLabel(uid:string, id:string, avatar?:FirebaseFirestore.DocumentData) {
@@ -23,10 +23,9 @@ export const getMomentAvatarLabels = onCall({region:'us-central1'}, async ({auth
   if (!ids.length) return [];
   const db = admin.firestore();
   const docs = await db.getAll(...ids.map(id => db.collection('avatars').doc(id)), {
-    fieldMask:['userId','deleting','isPublic','publicationEpoch','nickname','firstName','lastName','nicknamePublic',
+    fieldMask:['userId','deleting','isPublic','nickname','firstName','lastName','nicknamePublic',
       'firstNamePublic','lastNamePublic','avatarImageUrl','imageUrls'],
   });
-  const terms=await publicTerms(docs.filter(d=>d.get('userId')!==auth.uid));
-  return docs.filter(d=>d.get('userId')===auth.uid||terms.has(d.id))
+  return docs.filter(d=>d.get('userId')===auth.uid||isLiveAvatar(d))
     .map(doc=>momentAvatarLabel(auth.uid,doc.id,doc.data())).filter(Boolean);
 });

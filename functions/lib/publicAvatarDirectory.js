@@ -45,15 +45,25 @@ const admin = __importStar(require("firebase-admin"));
 const firestore_1 = require("firebase-functions/v2/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const region = 'us-central1';
-const displayFields = ['userId', 'deleting', 'publicationEpoch', 'isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
-    'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline'];
+const displayFields = ['userId', 'deleting', 'isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
+    'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline', 'training.heroVideoUrl'];
 /** This is the complete public schema, including for avatars created before the projection existed. */
-function projectPublicAvatar(id, data) {
+function projectPublicAvatar(id, data, includeHeroDurations = false) {
+    var _a, _b, _c;
     if ((data === null || data === void 0 ? void 0 : data.isPublic) !== true || data.deleting === true)
         return null;
     const urls = Array.isArray(data.imageUrls) ? data.imageUrls.filter((s) => typeof s === 'string' && s) : [];
     const hero = (typeof data.avatarImageUrl === 'string' && data.avatarImageUrl) || urls[0] || null;
     const images = [...new Set([...(hero ? [hero] : []), ...urls.filter(url => { var _a, _b; return ((_b = (_a = data.imageTimeline) === null || _a === void 0 ? void 0 : _a.explorerVisible) === null || _b === void 0 ? void 0 : _b[url]) === true; })])];
+    const heroImageDurations = {};
+    if (includeHeroDurations) {
+        for (const url of images) {
+            const seconds = (_b = (_a = data.imageTimeline) === null || _a === void 0 ? void 0 : _a.durations) === null || _b === void 0 ? void 0 : _b[url];
+            if (Number.isSafeInteger(seconds) && seconds >= 10 && seconds !== 60) {
+                heroImageDurations[url] = seconds;
+            }
+        }
+    }
     return {
         id, isPublic: true, firstNamePublic: data.firstNamePublic === true,
         firstName: data.firstNamePublic === true && typeof data.firstName === 'string' && data.firstName ? data.firstName : 'Avatar',
@@ -65,6 +75,8 @@ function projectPublicAvatar(id, data) {
         ...(typeof data.shortBio === 'string' && data.shortBio.trim() ? { shortBio: Array.from(data.shortBio.trim()).slice(0, 2500).join('') } : {}),
         greetingText: typeof data.greetingText === 'string' ? data.greetingText : null,
         avatarImageUrl: hero, imageUrls: images,
+        ...(typeof ((_c = data.training) === null || _c === void 0 ? void 0 : _c.heroVideoUrl) === 'string' && data.training.heroVideoUrl.trim() ? { hasFeedVideo: true } : {}),
+        ...(Object.keys(heroImageDurations).length ? { heroImageDurations } : {}),
     };
 }
 function releasedAvatarName(profile) {
@@ -104,12 +116,15 @@ const searchCollection = 'publicAvatarNameSearch';
 const nameFields = ['isPublic', 'deleting', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic', 'nickname', 'nicknamePublic'];
 const pageSize = 50;
 const overflowGram = '<overflow>';
-async function visibleProfiles(docs) {
-    const terms = await (0, avatarPublication_1.publicTerms)(docs);
+async function visibleProfiles(docs, includeHeroDurations = false) {
+    const deadlines = await (0, avatarPublication_1.privateChatDeadlines)(docs);
     return docs.flatMap(doc => {
-        const until = terms.get(doc.id);
-        const profile = until ? projectPublicAvatar(doc.id, doc.data()) : null;
-        return profile && until > Date.now() ? [{ ...profile, publicForMs: until - Date.now() }] : [];
+        var _a;
+        if (!(0, avatarPublication_1.isLiveAvatar)(doc))
+            return [];
+        const profile = projectPublicAvatar(doc.id, doc.data(), includeHeroDurations);
+        const privateChatForMs = Math.max(0, ((_a = deadlines.get(doc.get('userId'))) !== null && _a !== void 0 ? _a : 0) - Date.now());
+        return profile ? [{ ...profile, privateChatForMs }] : [];
     });
 }
 function searchableName(profile) {
@@ -177,16 +192,17 @@ async function searchPublicNames(db, term, after) {
     return { items, next: hits.size === pageSize ? hits.docs[pageSize - 1].id : coverage.complete ? null : coverage.through };
 }
 exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }) => {
-    const { id, slug, after, playback, search } = data !== null && data !== void 0 ? data : {};
-    if (playback && !auth)
+    var _a, _b, _c;
+    const { id, slug, after, playback, feedVideo, search } = data !== null && data !== void 0 ? data : {};
+    if (playback && (!auth || ((_b = (_a = auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous'))
         throw new https_1.HttpsError('unauthenticated', 'Sign in for live playback.');
-    if (playback && (!validKey(id) || slug || after))
+    if ((playback || feedVideo) && (!validKey(id) || slug || after || (playback && feedVideo)))
         throw new https_1.HttpsError('invalid-argument', 'One avatar is required for playback.');
     if (id !== undefined && !validKey(id) || after !== undefined && !validKey(after) ||
         slug !== undefined && !validKey(slug))
         throw new https_1.HttpsError('invalid-argument', 'Invalid avatar reference.');
     if (search !== undefined) {
-        if (typeof search !== 'string' || !search.trim() || id || slug || playback) {
+        if (typeof search !== 'string' || !search.trim() || id || slug || playback || feedVideo) {
             throw new https_1.HttpsError('invalid-argument', 'Invalid name search.');
         }
         return searchPublicNames(admin.firestore(), search.trim().toLowerCase(), after);
@@ -194,11 +210,15 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
     const avatars = admin.firestore().collection('avatars');
     let query = avatars.where('isPublic', '==', true);
     if (id) {
-        const fields = playback ? [...displayFields, ...playbackFields] : displayFields;
+        const fields = playback ? [...new Set([...displayFields, ...playbackFields])] : displayFields;
         const [doc] = await admin.firestore().getAll(avatars.doc(id), { fieldMask: fields });
         const source = doc.data();
-        const [profile] = await visibleProfiles([doc]);
-        return { items: profile && source ? [playback ? { ...profile, playback: projectChatPlayback(source) } : profile] : [], next: null };
+        if (feedVideo) {
+            const url = (_c = source === null || source === void 0 ? void 0 : source.training) === null || _c === void 0 ? void 0 : _c.heroVideoUrl;
+            return { items: (0, avatarPublication_1.isLiveAvatar)(doc) && typeof url === 'string' && url.trim() ? [{ id, feedVideoUrl: url }] : [], next: null };
+        }
+        const [profile] = await visibleProfiles([doc], true);
+        return { items: profile && source && (!playback || profile.privateChatForMs > 0) ? [playback ? { ...profile, playback: projectChatPlayback(source) } : profile] : [], next: null };
     }
     if (slug)
         query = query.where('slug', '==', slug);
@@ -213,14 +233,13 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
 exports.notifyPublicAvatarChange = (0, firestore_1.onDocumentWritten)({
     document: 'avatars/{avatarId}', region, retry: true,
 }, async (event) => {
-    var _a, _b, _c, _d;
+    var _a, _b;
     const id = event.params.avatarId;
-    const before = projectPublicAvatar(id, (_a = event.data) === null || _a === void 0 ? void 0 : _a.before.data());
-    const after = projectPublicAvatar(id, (_b = event.data) === null || _b === void 0 ? void 0 : _b.after.data());
+    const before = projectPublicAvatar(id, (_a = event.data) === null || _a === void 0 ? void 0 : _a.before.data(), true);
+    const after = projectPublicAvatar(id, (_b = event.data) === null || _b === void 0 ? void 0 : _b.after.data(), true);
     const playbackChanged = before && after && JSON.stringify(projectChatPlayback(event.data.before.data())) !==
         JSON.stringify(projectChatPlayback(event.data.after.data()));
-    if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged ||
-        ((_c = event.data) === null || _c === void 0 ? void 0 : _c.before.get('publicationEpoch')) !== ((_d = event.data) === null || _d === void 0 ? void 0 : _d.after.get('publicationEpoch'))) {
+    if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged) {
         const db = admin.firestore();
         const changes = db.doc('publicAvatarDirectory/changes');
         const revision = { revision: admin.firestore.FieldValue.serverTimestamp() };

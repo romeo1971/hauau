@@ -1,6 +1,6 @@
 import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v2/https';
-import {publicTerms} from './avatarPublication';
+import {isLiveAvatar} from './avatarPublication';
 import {sourceVersion} from './campaignSeats';
 import {mediaKey,mediaFolders, MediaType, validMediaId} from './mediaPricing';
 
@@ -52,8 +52,7 @@ export async function catalogPage(input: any) {
   const rows = page.docs.filter(d=>d.ref.path.split('/').length===4 && d.ref.path.startsWith('avatars/'));
   const parents = [...new Set(rows.map(d=>d.ref.parent.parent!.id))];
   const avatars = parents.length ? await db.getAll(...parents.map(id=>db.collection('avatars').doc(id))) : [];
-  const allowed=input.publicOnly===true?await publicTerms(avatars):null;
-  const byId = new Map(avatars.filter(a=>!allowed||allowed.has(a.id)).map(a=>[a.id,a]));
+  const byId = new Map(avatars.filter(a=>input.publicOnly!==true || isLiveAvatar(a)).map(a=>[a.id,a]));
   const search = clean(input.query).toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const tag = clean(input.tag).toLocaleLowerCase();
   const items = rows.flatMap(d=>{

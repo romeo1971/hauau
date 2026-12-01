@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:intl/intl.dart' show NumberFormat;
 import 'package:provider/provider.dart';
 
 import '../models/media_models.dart';
@@ -15,16 +14,6 @@ const _priceGradient = LinearGradient(
   colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
 );
 
-String _localizedAmount(
-  num amount,
-  String? currency,
-  LocalizationService loc,
-) => NumberFormat.currency(
-  locale: NumberFormat.localeExists(loc.activeCode) ? loc.activeCode : 'en',
-  symbol: mediaCurrencySymbol(currency),
-  decimalDigits: 2,
-).format(amount);
-
 String describeMediaPrice(ResolvedMediaPrice price, LocalizationService loc) {
   final key = switch (price.source) {
     MediaPriceSource.global => 'gallery.audioPrice.usingGlobal',
@@ -34,7 +23,7 @@ String describeMediaPrice(ResolvedMediaPrice price, LocalizationService loc) {
   };
   return loc.t(
     key,
-    params: {'price': _localizedAmount(price.amount, price.currency, loc)},
+    params: {'price': localizedMediaAmount(price.amount, price.currency, loc)},
   );
 }
 
@@ -391,8 +380,12 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
                         global
                             ? (own == null
                                   ? '—'
-                                  : _localizedAmount(own, draft._currency, loc))
-                            : _localizedAmount(
+                                  : localizedMediaAmount(
+                                      own,
+                                      draft._currency,
+                                      loc,
+                                    ))
+                            : localizedMediaAmount(
                                 (standard?['price'] as num?) ?? 0,
                                 globalCurrency,
                                 loc,

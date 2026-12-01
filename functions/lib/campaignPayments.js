@@ -66,7 +66,7 @@ async function sponsorOffer(uid, d) {
     const ref = (0, exports.sponsors)().doc(d.id), db = ref.firestore;
     return db.runTransaction(async (tx) => {
         const avatar = await tx.get(db.collection('avatars').doc(d.avatarId));
-        if (!(await (0, avatarPublication_1.publicationDeadline)(avatar, tx)))
+        if (!(await (0, avatarPublication_1.privateChatDeadline)(avatar, tx)))
             throw (0, campaignOffers_1.problem)('Select a public chat.');
         const amount = (await (0, campaignPrices_1.prices)(tx)).values.sponsor, old = await tx.get(ref);
         if (old.exists) {
@@ -332,7 +332,7 @@ async function chatSponsor(uid, d) {
     const db = admin.firestore(), avatar = db.collection('avatars').doc(d.avatarId);
     return db.runTransaction(async (tx) => {
         const a = await tx.get(avatar);
-        if (a.get('userId') === uid || !(await (0, avatarPublication_1.publicationDeadline)(a, tx)))
+        if (a.get('userId') === uid || !(await (0, avatarPublication_1.privateChatDeadline)(a, tx)))
             return {};
         const mark = d.action === 'impression';
         const visit = db.collection('chatSponsorVisits').doc((0, mediaPricing_1.mediaKey)([uid, d.avatarId]));

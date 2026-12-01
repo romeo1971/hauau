@@ -197,6 +197,19 @@ class OwnerStartSession {
     return null;
   }
 
+  ({String search, int page})? get listPosition {
+    if (_read('position') case {
+      'search': String search,
+      'page': int page,
+    } when page >= 0) {
+      return (search: search, page: page);
+    }
+    return null;
+  }
+
+  void rememberListPosition(String search, int page) =>
+      _write('position', {'search': search, 'page': page});
+
   void saveProfile(bool onboarded, String? guide) =>
       _write('profile', {'onboarded': onboarded, 'guide': guide});
 
@@ -251,5 +264,6 @@ class OwnerStartSession {
     _dropOldPortraits(const {});
     _removeStorage('${_prefix}profile');
     _removeStorage('${_prefix}list');
+    _removeStorage('${_prefix}position');
   }
 }

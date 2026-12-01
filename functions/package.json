@@ -21,6 +21,7 @@
     "@google-cloud/storage": "^7.17.1",
     "@google-cloud/text-to-speech": "^5.0.0",
     "@google-cloud/vertexai": "^1.0.0",
+    "@gravity-ai/api": "^1.7.0",
     "@pinecone-database/pinecone": "^2.0.0",
     "@types/pdfkit": "^0.17.3",
     "cors": "^2.8.5",

@@ -21,7 +21,7 @@ async function beginChatTurn(chat, userId, avatarId, id, message) {
     const digest = (0, node_crypto_1.createHash)('sha256').update(message, 'utf8').digest('hex');
     const claim = (0, node_crypto_1.randomUUID)();
     const requireAccess = async (doc, tx) => {
-        if (!doc.exists || doc.get('deleting') || (doc.get('userId') !== userId && !(await (0, avatarPublication_1.publicationDeadline)(doc, tx))))
+        if (!doc.exists || doc.get('deleting') || (doc.get('userId') !== userId && !(await (0, avatarPublication_1.privateChatDeadline)(doc, tx))))
             throw new TurnError(403, 'Avatar unavailable');
     };
     const replay = await chat.firestore.runTransaction(async (tx) => {

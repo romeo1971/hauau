@@ -49,10 +49,11 @@ const mediaTimeline_1 = require("./mediaTimeline");
 const mediaCheckoutReservation_1 = require("./mediaCheckoutReservation");
 const mediaCheckout_1 = require("./mediaCheckout");
 exports.purchaseMediaWithCredits = functions.https.onCall(async (data, context) => {
-    var _a;
+    var _a, _b, _c, _d;
     const uid = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid;
-    if (!uid)
+    if (!uid || ((_d = (_c = (_b = context.auth) === null || _b === void 0 ? void 0 : _b.token) === null || _c === void 0 ? void 0 : _c.firebase) === null || _d === void 0 ? void 0 : _d.sign_in_provider) === 'anonymous') {
         throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+    }
     return buyMediaWithCredits(uid, data);
 });
 exports.recordMomentDownload = functions.https.onCall(async (data, context) => {

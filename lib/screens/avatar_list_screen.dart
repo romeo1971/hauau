@@ -76,19 +76,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   StreamSubscription<List<model.AvatarData>?>? _updates;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _premiumSubscription;
-  Timer? _premiumExpiry;
   int _paidUntil = 0;
-  int _publicationEpoch = 0;
-  bool _published(model.AvatarData avatar) =>
-      _canPublish &&
-      avatar.isPublic == true &&
-      avatar.publicationEpoch == _publicationEpoch;
-  bool get _canPublish => _paidUntil > DateTime.now().millisecondsSinceEpoch;
-  OwnerAvatarRow _visibleRow(model.AvatarData avatar) => OwnerAvatarRow.live(
-    _published(avatar) || avatar.isPublic != true
-        ? avatar
-        : avatar.copyWith(isPublic: false),
-  );
+  bool get _canEmbedChat => _paidUntil > DateTime.now().millisecondsSinceEpoch;
   List<model.AvatarData> _avatars = [];
   List<model.AvatarData> _filteredAvatars = [];
   int _listRevision = 0;
@@ -194,11 +183,12 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     if (!mounted || owner != currentOwnerLogin() || owner == _owner) return;
     _updates?.cancel();
     _premiumSubscription?.cancel();
-    _premiumExpiry?.cancel();
     _paidUntil = 0;
-    _publicationEpoch = 0;
     _refreshConfirmation?.cancel();
     _refreshConfirmation = null;
+    final position = owner == null
+        ? null
+        : OwnerStartSession.forOwner(owner.uid)?.listPosition;
     setState(() {
       _owner = owner;
       _refreshing = false;
@@ -213,24 +203,14 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       _avatars = [];
       _filteredAvatars = [];
       _listRevision++;
-      _currentPage = 0;
+      _currentPage = position?.page ?? 0;
+      _searchTerm = position?.search ?? '';
+      _searchController.text = _searchTerm;
       _isLoading = user != null;
     });
     if (user == null) return;
-    void updateTerm(int until, int epoch) {
-      if (!_ownsScreen(owner)) return;
-      _premiumExpiry?.cancel();
-      setState(() {
-        _paidUntil = until;
-        _publicationEpoch = epoch;
-      });
-      final remaining = until - DateTime.now().millisecondsSinceEpoch;
-      if (remaining > 0) {
-        _premiumExpiry = Timer(
-          Duration(milliseconds: remaining.clamp(1, 1728000000)),
-          () => updateTerm(until, epoch),
-        );
-      }
+    void updateTerm(int until) {
+      if (_ownsScreen(owner)) _paidUntil = until;
     }
 
     _premiumSubscription = FirebaseFirestore.instance
@@ -244,9 +224,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             ['month', 'year'].contains(data?['plan'])
                 ? (data?['paidUntil'] as int? ?? 0)
                 : 0,
-            data?['publicationEpoch'] as int? ?? 0,
           );
-        }, onError: (Object error) => updateTerm(0, 0));
+        }, onError: (Object error) => updateTerm(0));
     if (owner != null) {
       unawaited(
         AvatarGuideDraft.read(owner).then((draft) {
@@ -283,7 +262,6 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     _accounts?.cancel();
     _updates?.cancel();
     _premiumSubscription?.cancel();
-    _premiumExpiry?.cancel();
     _refreshConfirmation?.cancel();
     _searchController.dispose();
     _searchFocus.dispose();
@@ -398,7 +376,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
 
   Widget _buildScreen(BuildContext context, AsyncSnapshot<String?> guide) {
     final owner = _owner;
-    final rows = _avatars.map(_visibleRow).toList();
+    final rows = _avatars.map(OwnerAvatarRow.live).toList();
     final pending = AvatarService.selectGuide(
       rows,
       guide.data,
@@ -640,7 +618,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         _ownsScreen(owner);
     final listReady = !loading && loc.hasLoaded(loc.activeCode);
     final (:page, :pages, :cards, :guide) = avatarListPage(
-      _filteredAvatars.map(_visibleRow),
+      _filteredAvatars.map(OwnerAvatarRow.live),
       pending?.id,
       _currentPage,
     );
@@ -684,6 +662,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         'labels': {
           for (final k in const [
             'avatars.title',
+            'avatars.modeTest',
+            'avatars.modeLive',
             'avatars.searchHint',
             'avatars.setup.start',
             'avatars.setup.next',
@@ -715,8 +695,6 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           'playlists': Icons.playlist_play.codePoint,
           'moments': Icons.collections_bookmark_outlined.codePoint,
           'edit': Icons.edit.codePoint,
-          'public': Icons.public.codePoint,
-          'lock': Icons.lock.codePoint,
           'create': Icons.person_add.codePoint,
           'check': Icons.check.codePoint,
         },
@@ -813,7 +791,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     messenger.showSnackBar(
       SnackBar(
         content: Text(
-          context.read<LocalizationService>().t('avatars.premiumToPublish'),
+          context.read<LocalizationService>().t('avatars.premiumChatEmbed'),
         ),
         action: SnackBarAction(
           label: 'Premium',
@@ -824,7 +802,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   }
 
   Future<void> _copyEmbed(String id) async {
-    if (!_canPublish) {
+    if (!_canEmbedChat) {
       _showPremium();
       return;
     }
@@ -846,8 +824,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         if (avatar.openOptionalGuideStep != null) {
           unawaited(_openGuide(OwnerAvatarRow.live(avatar), optional: true));
         }
-      case 'visibility':
-        unawaited(_togglePublic(avatar));
+      case 'set-live':
+      case 'set-test':
+        unawaited(_setPublic(avatar, action == 'set-live'));
       default:
         _openCardPage(action, avatar.id, avatar);
     }
@@ -863,6 +842,12 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   };
 
   void _openCardPage(String action, String id, [model.AvatarData? avatar]) {
+    final owner = _owner;
+    if (owner != null) {
+      OwnerStartSession.forOwner(
+        owner.uid,
+      )?.rememberListPosition(_searchTerm, _currentPage);
+    }
     switch (action) {
       case 'chat':
         pushAvatarChat(context, id);
@@ -881,7 +866,11 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         Navigator.pushNamed(
           context,
           '/avatar-details',
-          arguments: avatar ?? id,
+          arguments: {
+            'avatarId': id,
+            'avatar': ?avatar,
+            'fromScreen': 'avatar-list',
+          },
         );
       case 'facts' || 'gallery' || 'playlists':
         final route = switch (action) {
@@ -904,7 +893,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     bool guideReady,
   ) {
     final (:page, :pages, :cards, :guide) = avatarListPage(
-      _filteredAvatars.map(_visibleRow),
+      _filteredAvatars.map(OwnerAvatarRow.live),
       pending?.id,
       _currentPage,
     );
@@ -1064,10 +1053,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                     ],
                   ),
                 ),
-                Icon(
-                  avatar.isPublic ? Icons.public : Icons.lock_outline,
-                  color: Colors.white70,
-                ),
+                _publicationToggle(avatar, loc),
               ],
             ),
             const SizedBox(height: 12),
@@ -1185,6 +1171,10 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
+                          Align(
+                            alignment: AlignmentDirectional.centerEnd,
+                            child: _publicationToggle(avatar, loc),
+                          ),
                           // Nickname (falls vorhanden)
                           if (avatar.nickname != null &&
                               avatar.nickname!.isNotEmpty)
@@ -1334,57 +1324,73 @@ class _AvatarListScreenState extends State<AvatarListScreen>
               ],
             ),
           ),
-          // isPublic Toggle - oben rechts in der KACHEL (nicht im Bild)
-          Positioned(
-            top: 12,
-            right: 12,
-            child: Tooltip(
-              message: loc.t(
-                avatar.visibilityActionKey,
-                params: {'name': avatar.displayName},
-              ),
-              child: MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: GestureDetector(
-                  onTap:
-                      source == null || _visibilityPending.contains(avatar.id)
-                      ? null
-                      : () => _togglePublic(source),
-                  child: Container(
-                    width: 42,
-                    height: 42,
-                    padding: const EdgeInsets.all(2),
-                    decoration: const BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: LinearGradient(
-                        colors: [
-                          Color(0xFFE91E63),
-                          AppColors.lightBlue,
-                          Color(0xFF00E5FF),
-                        ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
+        ],
+      ),
+    );
+  }
+
+  Widget _publicationToggle(OwnerAvatarRow avatar, LocalizationService loc) {
+    final source = avatar.source;
+    final busy = _visibilityPending.contains(avatar.id);
+    const testColor = Color(0xFFD3D3D3);
+    const liveColor = AppColors.primaryGreen;
+    return Tooltip(
+      message: loc.t(
+        avatar.visibilityActionKey,
+        params: {'name': avatar.displayName},
+      ),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: const Color(0xFF151515),
+          border: Border.all(color: Colors.white38),
+          borderRadius: BorderRadius.circular(22),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(1),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (visible, label, color) in [
+                (false, loc.t('avatars.modeTest'), testColor),
+                (true, loc.t('avatars.modeLive'), liveColor),
+              ])
+                Semantics(
+                  selected: avatar.isPublic == visible,
+                  child: TextButton(
+                    onPressed: source == null || busy
+                        ? null
+                        : () => unawaited(_setPublic(source, visible)),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 40),
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      foregroundColor: avatar.isPublic == visible
+                          ? Colors.black
+                          : color,
+                      disabledForegroundColor: avatar.isPublic == visible
+                          ? Colors.black
+                          : color,
+                      backgroundColor: avatar.isPublic == visible
+                          ? color
+                          : Colors.transparent,
+                      disabledBackgroundColor: avatar.isPublic == visible
+                          ? color.withValues(alpha: busy ? 0.7 : 1)
+                          : Colors.transparent,
+                      shape: const StadiumBorder(),
+                      textStyle: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
                       ),
                     ),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: avatar.isPublic
-                            ? Colors.transparent
-                            : Colors.black.withValues(alpha: 0.85),
-                      ),
-                      child: Icon(
-                        avatar.isPublic ? Icons.public : Icons.lock,
-                        size: 22,
-                        color: Colors.white,
-                      ),
+                    child: Text(
+                      label,
+                      semanticsLabel: '${avatar.displayName} · $label',
                     ),
                   ),
                 ),
-              ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1525,85 +1531,25 @@ class _AvatarListScreenState extends State<AvatarListScreen>
 
   final _visibilityPending = <String>{};
 
-  /// Toggle isPublic für Avatar
-  Future<void> _togglePublic(model.AvatarData avatar) async {
+  Future<void> _setPublic(model.AvatarData avatar, bool visible) async {
     final owner = _owner;
     if (!_ownsScreen(owner) || avatar.userId != owner?.uid) return;
+    final selected = _avatars.where((item) => item.id == avatar.id).firstOrNull;
+    if (selected == null || (selected.isPublic == true) == visible) return;
     if (!_visibilityPending.add(avatar.id)) return;
     setState(() {});
     try {
-      final selected = _avatars
-          .where((item) => item.id == avatar.id)
-          .firstOrNull;
-      if (selected == null) return;
-      final newValue = _canPublish
-          ? !_published(selected)
-          : selected.isPublic != true;
-      if (!_canPublish) {
-        if (newValue) {
-          _showPremium();
-          return;
-        }
-        final loc = context.read<LocalizationService>();
-        final keepPrivate = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            content: Text(loc.t('avatars.premiumToPublish')),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text(
-                  loc.t(
-                    'avatars.makePrivate',
-                    params: {'name': selected.fullName},
-                  ),
-                ),
-              ),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Premium'),
-              ),
-            ],
-          ),
-        );
-        if (!_ownsScreen(owner) || keepPrivate == null) return;
-        if (!keepPrivate) {
-          if (mounted) await Navigator.pushNamed(context, '/payment-overview');
-          return;
-        }
-      }
-
-      final epoch = _publicationEpoch;
-      await _avatarService.updateVisibility(
-        avatar.id,
-        newValue,
-        publicationEpoch: epoch,
-      );
+      await _avatarService.updateVisibility(avatar.id, visible);
       if (!mounted || !_ownsScreen(owner)) return;
-      setState(() {
-        final index = _avatars.indexWhere((a) => a.id == avatar.id);
-        if (index != -1) {
-          _avatars[index] = _avatars[index].copyWith(
-            isPublic: newValue,
-            publicationEpoch: newValue ? epoch : 0,
-          );
-        }
-        _applyFilter();
-      });
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              newValue
-                  ? '✓ Avatar ist jetzt öffentlich sichtbar'
-                  : '✓ Avatar ist jetzt privat',
-            ),
-            backgroundColor: Colors.green,
-            duration: const Duration(seconds: 2),
-          ),
-        );
-      }
+      final status = context.read<LocalizationService>().t(
+        visible ? 'avatars.modeLive' : 'avatars.modeTest',
+      );
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('${selected.fullName} · $status'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
     } catch (e) {
       debugPrint('Fehler beim Toggle isPublic: $e');
       if (mounted && _ownsScreen(owner)) {

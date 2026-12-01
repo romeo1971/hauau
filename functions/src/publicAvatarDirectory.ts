@@ -1,19 +1,28 @@
-import {publicTerms} from './avatarPublication';
+import {isLiveAvatar, privateChatDeadlines} from './avatarPublication';
 import { liveVoiceChat } from './chatCapabilities';
 import * as admin from 'firebase-admin';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 
 const region = 'us-central1';
-const displayFields = ['userId','deleting','publicationEpoch','isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
-  'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline'];
+const displayFields = ['userId','deleting','isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
+  'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline', 'training.heroVideoUrl'];
 
 /** This is the complete public schema, including for avatars created before the projection existed. */
-export function projectPublicAvatar(id: string, data?: FirebaseFirestore.DocumentData) {
+export function projectPublicAvatar(id: string, data?: FirebaseFirestore.DocumentData, includeHeroDurations = false) {
   if (data?.isPublic !== true || data.deleting === true) return null;
   const urls: string[] = Array.isArray(data.imageUrls) ? data.imageUrls.filter((s: unknown) => typeof s === 'string' && s) : [];
   const hero = (typeof data.avatarImageUrl === 'string' && data.avatarImageUrl) || urls[0] || null;
   const images = [...new Set([...(hero ? [hero] : []), ...urls.filter(url => data.imageTimeline?.explorerVisible?.[url] === true)])];
+  const heroImageDurations: Record<string, number> = {};
+  if (includeHeroDurations) {
+    for (const url of images) {
+      const seconds = data.imageTimeline?.durations?.[url];
+      if (Number.isSafeInteger(seconds) && seconds >= 10 && seconds !== 60) {
+        heroImageDurations[url] = seconds;
+      }
+    }
+  }
   return {
     id, isPublic: true, firstNamePublic: data.firstNamePublic === true,
     firstName: data.firstNamePublic === true && typeof data.firstName === 'string' && data.firstName ? data.firstName : 'Avatar',
@@ -25,6 +34,8 @@ export function projectPublicAvatar(id: string, data?: FirebaseFirestore.Documen
     ...(typeof data.shortBio === 'string' && data.shortBio.trim() ? {shortBio: Array.from(data.shortBio.trim()).slice(0,2500).join('')} : {}),
     greetingText: typeof data.greetingText === 'string' ? data.greetingText : null,
     avatarImageUrl: hero, imageUrls: images,
+    ...(typeof data.training?.heroVideoUrl === 'string' && data.training.heroVideoUrl.trim() ? {hasFeedVideo:true} : {}),
+    ...(Object.keys(heroImageDurations).length ? {heroImageDurations} : {}),
   };
 }
 
@@ -69,12 +80,13 @@ const pageSize = 50;
 const overflowGram = '<overflow>';
 type Profile = NonNullable<ReturnType<typeof projectPublicAvatar>>;
 
-async function visibleProfiles(docs:FirebaseFirestore.DocumentSnapshot[]) {
-  const terms=await publicTerms(docs);
-  return docs.flatMap(doc=>{
-    const until=terms.get(doc.id);
-    const profile=until ? projectPublicAvatar(doc.id,doc.data()) : null;
-    return profile && until! > Date.now() ? [{...profile,publicForMs:until! - Date.now()}] : [];
+async function visibleProfiles(docs:FirebaseFirestore.DocumentSnapshot[], includeHeroDurations = false) {
+  const deadlines = await privateChatDeadlines(docs);
+  return docs.flatMap(doc => {
+    if (!isLiveAvatar(doc)) return [];
+    const profile = projectPublicAvatar(doc.id, doc.data(), includeHeroDurations);
+    const privateChatForMs = Math.max(0, (deadlines.get(doc.get('userId')) ?? 0) - Date.now());
+    return profile ? [{...profile, privateChatForMs}] : [];
   });
 }
 
@@ -137,13 +149,13 @@ export async function searchPublicNames(db: FirebaseFirestore.Firestore, term:st
 }
 
 export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
-  const {id, slug, after, playback, search} = data ?? {};
-  if (playback && !auth) throw new HttpsError('unauthenticated', 'Sign in for live playback.');
-  if (playback && (!validKey(id) || slug || after)) throw new HttpsError('invalid-argument', 'One avatar is required for playback.');
+  const {id, slug, after, playback, feedVideo, search} = data ?? {};
+  if (playback && (!auth || auth.token?.firebase?.sign_in_provider === 'anonymous')) throw new HttpsError('unauthenticated', 'Sign in for live playback.');
+  if ((playback || feedVideo) && (!validKey(id) || slug || after || (playback && feedVideo))) throw new HttpsError('invalid-argument', 'One avatar is required for playback.');
   if (id !== undefined && !validKey(id) || after !== undefined && !validKey(after) ||
       slug !== undefined && !validKey(slug)) throw new HttpsError('invalid-argument', 'Invalid avatar reference.');
   if (search !== undefined) {
-    if (typeof search !== 'string' || !search.trim() || id || slug || playback) {
+    if (typeof search !== 'string' || !search.trim() || id || slug || playback || feedVideo) {
       throw new HttpsError('invalid-argument','Invalid name search.');
     }
     return searchPublicNames(admin.firestore(), search.trim().toLowerCase(), after);
@@ -151,11 +163,15 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
   const avatars = admin.firestore().collection('avatars');
   let query: FirebaseFirestore.Query = avatars.where('isPublic', '==', true);
   if (id) {
-    const fields = playback ? [...displayFields, ...playbackFields] : displayFields;
+    const fields = playback ? [...new Set([...displayFields, ...playbackFields])] : displayFields;
     const [doc] = await admin.firestore().getAll(avatars.doc(id), {fieldMask: fields});
     const source = doc.data();
-    const [profile] = await visibleProfiles([doc]);
-    return {items: profile && source ? [playback ? {...profile, playback: projectChatPlayback(source)} : profile] : [], next: null};
+    if (feedVideo) {
+      const url = source?.training?.heroVideoUrl;
+      return {items: isLiveAvatar(doc) && typeof url === 'string' && url.trim() ? [{id, feedVideoUrl: url}] : [], next: null};
+    }
+    const [profile] = await visibleProfiles([doc], true);
+    return {items: profile && source && (!playback || profile.privateChatForMs > 0) ? [playback ? {...profile, playback: projectChatPlayback(source)} : profile] : [], next: null};
   }
   if (slug) query = query.where('slug', '==', slug);
   query = query.select(...displayFields).orderBy(admin.firestore.FieldPath.documentId());
@@ -170,12 +186,11 @@ export const notifyPublicAvatarChange = onDocumentWritten({
   document: 'avatars/{avatarId}', region, retry: true,
 }, async event => {
   const id = event.params.avatarId;
-  const before = projectPublicAvatar(id, event.data?.before.data());
-  const after = projectPublicAvatar(id, event.data?.after.data());
+  const before = projectPublicAvatar(id, event.data?.before.data(), true);
+  const after = projectPublicAvatar(id, event.data?.after.data(), true);
   const playbackChanged = before && after && JSON.stringify(projectChatPlayback(event.data!.before.data()!)) !==
     JSON.stringify(projectChatPlayback(event.data!.after.data()!));
-  if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged ||
-      event.data?.before.get('publicationEpoch') !== event.data?.after.get('publicationEpoch')) {
+  if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged) {
     const db = admin.firestore();
     const changes = db.doc('publicAvatarDirectory/changes');
     const revision = {revision:admin.firestore.FieldValue.serverTimestamp()};

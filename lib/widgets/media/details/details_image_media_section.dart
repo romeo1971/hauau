@@ -1,5 +1,8 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../../../models/profile_media.dart';
+import '../../../services/localization_service.dart';
 import '../../../theme/app_theme.dart';
 import '../../../web/web_helpers.dart' as web;
 
@@ -41,7 +44,7 @@ import '../../../web/web_helpers.dart' as web;
 ///   onReorder: (oldIdx, newIdx) async { ... },
 ///   onImageActiveTap: (url) { setState(() => _imageActive[url] = !_imageActive[url]); _saveTimelineData(); },
 ///   onExplorerVisibleTap: (url) async { await _showExplorerInfoDialog(); setState(() => _imageExplorerVisible[url] = !_imageExplorerVisible[url]); await _saveTimelineData(); },
-///   onDurationChanged: (url, minutes) { setState(() => _imageDurations[url] = minutes * 60); _saveTimelineData(); },
+///   onDurationChanged: (url, seconds) { setState(() => _imageDurations[url] = seconds); _saveTimelineData(); },
 ///   onDeleteModeCancel: () { setState(() { _isDeleteMode = false; _selectedRemoteImages.clear(); _selectedLocalImages.clear(); }); },
 ///   onDeleteConfirm: _confirmDeleteSelectedImages,
 ///   onGenerateAvatar: _handleGenerateAvatar,
@@ -86,7 +89,7 @@ class DetailsImageMediaSection extends StatelessWidget {
   final Future<void> Function(int oldIndex, int newIndex) onReorder;
   final ValueChanged<String> onImageActiveTap;
   final ValueChanged<String> onExplorerVisibleTap;
-  final void Function(String url, int minutes) onDurationChanged;
+  final void Function(String url, int seconds) onDurationChanged;
   final VoidCallback onDeleteModeCancel;
   final VoidCallback onDeleteConfirm;
   final Future<void> Function() onGenerateAvatar;
@@ -149,6 +152,9 @@ class DetailsImageMediaSection extends StatelessWidget {
 
   // Listen-View: Drag & Drop sortierbare Liste
   Widget _buildHeroImagesListView(BuildContext context) {
+    final secondsUnit = context.watch<LocalizationService>().t(
+      'playlists.secondsSuffix',
+    );
     return LayoutBuilder(
       builder: (ctx, cons) {
         const double listItemHeight = 80.0;
@@ -312,6 +318,14 @@ class DetailsImageMediaSection extends StatelessWidget {
                                   (profileImageUrl == null && index == 0);
                               final imageName = fileNameFromUrl(url);
                               final isActive = imageActive[url] ?? true;
+                              final duration =
+                                  ProfileMedia.imageDurationSeconds(
+                                    imageDurations[url],
+                                  );
+                              final options = ProfileMedia.imageDurationOptions;
+                              final choices = options.contains(duration)
+                                  ? options
+                                  : ([...options, duration]..sort());
 
                               return Stack(
                                 key: ValueKey(url),
@@ -448,7 +462,6 @@ class DetailsImageMediaSection extends StatelessWidget {
                                                 ],
                                               ),
                                               const SizedBox(height: 4),
-                                              // Reihe 2: Dropdown (nur Minuten 1-30)
                                               Container(
                                                 padding:
                                                     const EdgeInsets.symmetric(
@@ -462,11 +475,7 @@ class DetailsImageMediaSection extends StatelessWidget {
                                                       BorderRadius.circular(4),
                                                 ),
                                                 child: DropdownButton<int>(
-                                                  value:
-                                                      (((imageDurations[url] ??
-                                                                  60) ~/
-                                                              60))
-                                                          .clamp(1, 30),
+                                                  value: duration,
                                                   isDense: true,
                                                   underline:
                                                       const SizedBox.shrink(),
@@ -475,26 +484,24 @@ class DetailsImageMediaSection extends StatelessWidget {
                                                     color: Colors.white,
                                                     fontSize: 11,
                                                   ),
-                                                  items:
-                                                      List.generate(
-                                                            30,
-                                                            (i) => i + 1,
-                                                          )
-                                                          .map(
-                                                            (min) =>
-                                                                DropdownMenuItem(
-                                                                  value: min,
-                                                                  child: Text(
-                                                                    '$min Min.',
-                                                                  ),
-                                                                ),
-                                                          )
-                                                          .toList(),
-                                                  onChanged: (newMin) {
-                                                    if (newMin != null) {
+                                                  items: [
+                                                    for (final seconds
+                                                        in choices)
+                                                      DropdownMenuItem(
+                                                        value: seconds,
+                                                        child: Text(
+                                                          seconds % 60 == 0
+                                                              ? '${seconds ~/ 60} Min.'
+                                                              : '$seconds $secondsUnit',
+                                                        ),
+                                                      ),
+                                                  ],
+                                                  onChanged: (seconds) {
+                                                    if (seconds != null &&
+                                                        seconds != duration) {
                                                       onDurationChanged(
                                                         url,
-                                                        newMin,
+                                                        seconds,
                                                       );
                                                     }
                                                   },

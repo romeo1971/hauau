@@ -1,4 +1,4 @@
-import {publicationDeadline} from './avatarPublication';
+import {privateChatDeadline} from './avatarPublication';
 import * as admin from 'firebase-admin';
 import {onDocumentWritten} from 'firebase-functions/v2/firestore';
 import {onCall, HttpsError} from 'firebase-functions/v2/https';
@@ -38,7 +38,7 @@ export const preparedChatContext = onCall({region:'us-central1',secrets:['PINECO
     throw new HttpsError('invalid-argument','Invalid question.');
   const scope = parseScope(data.scope);
   const avatar = await admin.firestore().collection('avatars').doc(data.avatarId).get();
-  if (!avatar.exists || avatar.get('deleting') || (avatar.get('userId') !== auth.uid && !(await publicationDeadline(avatar)))) {
+  if (!avatar.exists || avatar.get('deleting') || (avatar.get('userId') !== auth.uid && (auth.token?.firebase?.sign_in_provider === 'anonymous' || !(await privateChatDeadline(avatar))))) {
     throw new HttpsError('permission-denied','Avatar unavailable.');
   }
   if ((await avatar.ref.collection('preparedAnswers').limit(1).select().get()).empty) return {texts:[]};

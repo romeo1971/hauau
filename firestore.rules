@@ -39,12 +39,35 @@ service cloud.firestore {
         && get(doc).data.get('paidUntil',0) > request.time.toMillis();
     }
     function publiclyAvailable(data) {
-      let owner = /databases/$(db)/documents/ownerStorage/$(data.userId);
-      return data.get('isPublic',false) == true && premiumOwner(data.userId)
-        && data.get('publicationEpoch',0) == get(owner).data.get('publicationEpoch',0);
+      return data.get('isPublic', false) == true && data.get('deleting', false) == false;
     }
-    function canPublish(data) {
-      return data.get('isPublic',false) != true || publiclyAvailable(data);
+
+    function liveFeed(id) {
+      return publiclyAvailable(get(/databases/$(db)/documents/avatars/$(id)).data);
+    }
+
+    function canWritePrivateChat(chatId) {
+      let id = request.resource.data.get('avatar_id', chatId.replace('^[^_]+_', ''));
+      let avatar = get(/databases/$(db)/documents/avatars/$(id)).data;
+      return chatId == request.auth.uid + '_' + id && avatar.get('deleting', false) == false &&
+        (avatar.userId == request.auth.uid || (publiclyAvailable(avatar) && premiumOwner(avatar.userId) &&
+         request.auth.token.get('firebase', {}).get('sign_in_provider', '') != 'anonymous'));
+    }
+
+    function readableDiscussion(id) {
+      let feed = /databases/$(db)/documents/avatars/$(id)/community/feed;
+      return liveFeed(id) && (!exists(feed) || get(feed).data.get('visible', true));
+    }
+
+    // The callable owns all writes, author identities, receipts and counters.
+    match /avatars/{id}/community/feed {
+      allow get: if liveFeed(id) || (signedIn() && ownsAvatar(id));
+      match /viewers/{viewer}/hearts/{target} {
+        allow read: if signedIn() && request.auth.uid == viewer && liveFeed(id);
+      }
+      match /threads/{thread} {
+        allow read: if readableDiscussion(id);
+      }
     }
 
     function createTypedMedia(avatarId) {
@@ -166,7 +189,7 @@ service cloud.firestore {
     // Avatar-Dokumente (Struppi-System)
     match /avatars/{avatarId} {
       // Create mit minimalen Pflichtfeldern + optionalen Medienfeldern
-      allow create: if signedIn() && canPublish(request.resource.data)
+      allow create: if signedIn()
         && request.resource.data.userId == request.auth.uid
         && request.resource.data.keys().hasOnly([
           'id','userId','firstName','nickname','lastName',
@@ -201,7 +224,7 @@ service cloud.firestore {
       // Allgemeines Update (ursprünglich): Owner + Konsistenz der IDs + updatedAt Pflicht
       allow update: if isOwner(resource.data)
           && !resource.data.get('deleting', false)
-          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPublic','publicationEpoch']) || canPublish(request.resource.data))
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPublic']) || request.resource.data.get('isPublic',false) is bool)
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['deleting','deletionReceipt'])
           && request.resource.data.userId == resource.data.userId
           && request.resource.data.id == resource.data.id
@@ -301,7 +324,7 @@ service cloud.firestore {
     // Social Media Accounts je Avatar
     match /avatars/{avatarId}/social_accounts/{docId} {
       // Lesen: erlaubt für Owner ODER wenn Avatar öffentlich ist
-      allow get, list: if ownsAvatar(avatarId) ||
+      allow get, list: if (signedIn() && ownsAvatar(avatarId)) ||
         (exists(/databases/$(db)/documents/avatars/$(avatarId)) &&
          publiclyAvailable(get(/databases/$(db)/documents/avatars/$(avatarId)).data));
       // Schreiben: nur Owner
@@ -336,7 +359,7 @@ service cloud.firestore {
 
     // Nutzergebundene Avatare (aktuelle App-Struktur: users/{uid}/avatars/{avatarId})
     match /users/{uid}/avatars/{avatarId} {
-      allow create: if signedIn() && canPublish(request.resource.data)
+      allow create: if signedIn()
         && uid == request.auth.uid
         && getAfter(/databases/$(db)/documents/avatars/$(avatarId)).data.userId == uid
         && request.resource.data.userId == request.auth.uid
@@ -371,7 +394,7 @@ service cloud.firestore {
       allow get, list: if signedIn() && uid == request.auth.uid;
 
       allow update: if signedIn()
-        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPublic','publicationEpoch']) || canPublish(request.resource.data))
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPublic']) || request.resource.data.get('isPublic',false) is bool)
         && uid == request.auth.uid
         && request.resource.data.userId == resource.data.userId
         && request.resource.data.id == resource.data.id
@@ -390,15 +413,15 @@ service cloud.firestore {
     match /avatarUserChats/{chatId}/messages/{messageId} {
       // chatId format: "{userId}_{avatarId}"
       allow get, list: if signedIn() && chatId.split('_')[0] == request.auth.uid;
-      allow create: if signedIn() 
-        && chatId.split('_')[0] == request.auth.uid
+      allow create: if signedIn() && canWritePrivateChat(chatId)
         && request.resource.data.keys().hasOnly(['message_id', 'sender', 'content', 'timestamp', 'avatar_id', 'user_id', 'isUser', 'highlightIcon'])
         && request.resource.data.sender in ['user', 'avatar']
         && request.resource.data.content is string
         && request.resource.data.timestamp is int
         && (!('isUser' in request.resource.data) || request.resource.data.isUser is bool)
         && (!('highlightIcon' in request.resource.data) || request.resource.data.highlightIcon is string);
-      allow update: if signedIn() && chatId.split('_')[0] == request.auth.uid;
+      allow update: if signedIn() && chatId.split('_')[0] == request.auth.uid
+        && (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['highlightIcon']) || canWritePrivateChat(chatId));
       allow delete: if signedIn() && chatId.split('_')[0] == request.auth.uid;
     }
 

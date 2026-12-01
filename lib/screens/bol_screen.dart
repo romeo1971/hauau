@@ -8,17 +8,13 @@ import '../models/media_models.dart';
 import '../services/localization_service.dart';
 import 'package:provider/provider.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
-import '../services/avatar_service.dart';
+import 'home_navigation_screen.dart';
 import '../web/web_helpers.dart' as web;
 
 class BolScreen extends StatefulWidget {
   final String avatarId;
   final String? fromScreen; // 'avatar-list' oder null
-  const BolScreen({
-    super.key,
-    required this.avatarId,
-    this.fromScreen,
-  });
+  const BolScreen({super.key, required this.avatarId, this.fromScreen});
 
   @override
   State<BolScreen> createState() => _BolScreenState();
@@ -31,7 +27,7 @@ class _BolScreenState extends State<BolScreen> {
   List<SharedMoment> _items = [];
   Map<String, AvatarMedia> _media = {};
   bool _loading = true;
-  
+
   String _effectiveAvatarId = '';
 
   @override
@@ -73,7 +69,9 @@ class _BolScreenState extends State<BolScreen> {
     }
 
     // Cache-Check: Nur laden wenn force=true oder Daten leer
-    final avatarIdChanged = _effectiveAvatarId.isNotEmpty && _effectiveAvatarId != effectiveAvatarId;
+    final avatarIdChanged =
+        _effectiveAvatarId.isNotEmpty &&
+        _effectiveAvatarId != effectiveAvatarId;
     if (!force && _items.isNotEmpty && !avatarIdChanged) {
       debugPrint('📦 BOL: Cache-Hit (${_items.length} items) – skip reload');
       if (_effectiveAvatarId.isEmpty) _effectiveAvatarId = effectiveAvatarId;
@@ -114,31 +112,6 @@ class _BolScreenState extends State<BolScreen> {
     }
   }
 
-  void _handleBackNavigation(BuildContext context) async {
-    if (ModalRoute.of(context)?.settings.arguments != null &&
-        Navigator.canPop(context)) {
-      Navigator.pop(context);
-      return;
-    }
-    if (widget.fromScreen == 'avatar-list') {
-      Navigator.pushNamedAndRemoveUntil(
-        context,
-        '/avatar-list',
-        (route) => false,
-      );
-    } else {
-      final nav = Navigator.of(context);
-      final avatarService = AvatarService();
-      final avatar = await avatarService.getAvatar(_effectiveAvatarId);
-      if (!mounted) return;
-      if (avatar != null) {
-        nav.pushReplacementNamed('/avatar-details', arguments: avatar);
-      } else {
-        nav.pop();
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -153,7 +126,7 @@ class _BolScreenState extends State<BolScreen> {
             overlayColor: Colors.white.withValues(alpha: 0.1),
           ),
           icon: const Icon(Icons.arrow_back, color: Colors.white),
-          onPressed: () => _handleBackNavigation(context),
+          onPressed: () => HomeNavigationScreenState.returnToAvatars(context),
         ),
       ),
       body: Column(
@@ -163,34 +136,33 @@ class _BolScreenState extends State<BolScreen> {
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
                 : _items.isEmpty
-                    ? const Center(
-                        child: Text(
-                          'Keine Einträge',
-                          style: TextStyle(color: Colors.white70),
+                ? const Center(
+                    child: Text(
+                      'Keine Einträge',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                  )
+                : ListView.separated(
+                    controller: _scrollController,
+                    itemCount: _items.length,
+                    separatorBuilder: (context, index) =>
+                        const Divider(height: 1),
+                    itemBuilder: (context, i) {
+                      final it = _items[i];
+                      final media = _media[it.mediaId];
+                      return ListTile(
+                        leading: Icon(
+                          (media?.type == AvatarMediaType.video)
+                              ? Icons.videocam
+                              : Icons.photo,
                         ),
-                      )
-                    : ListView.separated(
-                        controller: _scrollController,
-                        itemCount: _items.length,
-                        separatorBuilder: (context, index) => const Divider(height: 1),
-                        itemBuilder: (context, i) {
-                          final it = _items[i];
-                          final media = _media[it.mediaId];
-                          return ListTile(
-                            leading: Icon(
-                              (media?.type == AvatarMediaType.video)
-                                  ? Icons.videocam
-                                  : Icons.photo,
-                            ),
-                            title: Text(media?.url.split('/').last ?? it.mediaId),
-                            subtitle: Text(
-                              it.decision == 'rejected'
-                                  ? 'Abgelehnt'
-                                  : 'Gezeigt',
-                            ),
-                          );
-                        },
-                      ),
+                        title: Text(media?.url.split('/').last ?? it.mediaId),
+                        subtitle: Text(
+                          it.decision == 'rejected' ? 'Abgelehnt' : 'Gezeigt',
+                        ),
+                      );
+                    },
+                  ),
           ),
         ],
       ),

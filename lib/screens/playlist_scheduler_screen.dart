@@ -7,11 +7,13 @@ import 'dart:async';
 import '../models/playlist_models.dart';
 import '../services/playlist_service.dart';
 import '../services/media_service.dart';
+import '../services/avatar_section_session.dart';
 import '../models/media_models.dart';
 import '../theme/app_theme.dart';
 import '../widgets/custom_text_field.dart';
 import '../widgets/custom_dropdown.dart';
-import 'playlist_timeline_screen.dart';
+import '../widgets/playlist_route.dart';
+import '../widgets/playlist_cover_image.dart';
 import 'package:intl/intl.dart';
 // removed provider/language_service dependency from this screen
 
@@ -33,8 +35,6 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
   Map<String, AvatarMedia> _mediaMap = {};
   bool _saving = false; // verhindert doppelte Saves/Races beim Navigieren
 
-  // Cover Image State (nur Anzeige)
-  String? _coverImageUrl;
   late final Map<String, dynamic> _savedFields;
   Future<void> _pendingSave = Future.value();
 
@@ -325,7 +325,6 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
     _highlightTag = TextEditingController(
       text: widget.playlist.highlightTag ?? '',
     )..addListener(() => setState(() => _isDirty = true));
-    _coverImageUrl = widget.playlist.coverImageUrl;
 
     // Initialize weekly schedule from playlist
     for (final ws in widget.playlist.weeklySchedules) {
@@ -426,11 +425,15 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
   }
 
   Future<void> _load() async {
+    final visit = AvatarSectionSession.lookup(widget.playlist.avatarId);
     final items = await _svc.listItems(
       widget.playlist.avatarId,
       widget.playlist.id,
+      visit: visit,
     );
-    final medias = await _mediaSvc.list(widget.playlist.avatarId);
+    final medias = items.isEmpty
+        ? <AvatarMedia>[]
+        : await _mediaSvc.list(widget.playlist.avatarId, visit: visit);
 
     if (!mounted) return;
     setState(() {
@@ -814,20 +817,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
                           borderRadius: BorderRadius.circular(8),
                         ),
                         clipBehavior: Clip.hardEdge,
-                        child: _coverImageUrl != null
-                            ? Image.network(
-                                _coverImageUrl!,
-                                width: 100,
-                                height: 178,
-                                fit: BoxFit.cover,
-                              )
-                            : const Center(
-                                child: Icon(
-                                  Icons.playlist_play,
-                                  size: 60,
-                                  color: Colors.white54,
-                                ),
-                              ),
+                        child: PlaylistCoverImage(playlist: widget.playlist),
                       ),
                     ),
                     const SizedBox(width: 16),
@@ -855,13 +845,10 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
                           ElevatedButton.icon(
                             onPressed: () async {
                               if (_saving) return;
-                              await Navigator.push(
+                              await PlaylistPage.timeline.open(
                                 context,
-                                MaterialPageRoute(
-                                  builder: (_) => PlaylistTimelineScreen(
-                                    playlist: widget.playlist,
-                                  ),
-                                ),
+                                widget.playlist,
+                                fromScheduler: true,
                               );
                             },
                             icon: const Icon(Icons.view_timeline, size: 16),

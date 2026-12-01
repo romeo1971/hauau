@@ -1,7 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:intl/intl.dart' show NumberFormat;
+import '../models/media_money.dart';
 
 import '../services/localization_service.dart';
+
+String localizedMediaAmount(
+  num amount,
+  String? currency,
+  LocalizationService loc,
+) => NumberFormat.currency(
+  locale: NumberFormat.localeExists(loc.activeCode) ? loc.activeCode : 'en',
+  symbol: mediaCurrencySymbol(currency),
+  decimalDigits: 2,
+).format(amount);
 
 String mediaPriceAmountText(double amount, String symbol) =>
     '$symbol${amount.toStringAsFixed(2).replaceAll('.', ',')}';

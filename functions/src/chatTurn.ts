@@ -1,4 +1,4 @@
-import {publicationDeadline} from './avatarPublication';
+import {privateChatDeadline} from './avatarPublication';
 import {createHash, randomUUID} from 'node:crypto';
 import type {DocumentReference} from 'firebase-admin/firestore';
 
@@ -20,7 +20,7 @@ export async function beginChatTurn(chat: DocumentReference, userId: string, ava
   const digest = createHash('sha256').update(message, 'utf8').digest('hex');
   const claim = randomUUID();
   const requireAccess = async (doc: FirebaseFirestore.DocumentSnapshot, tx: FirebaseFirestore.Transaction) => {
-    if (!doc.exists || doc.get('deleting') || (doc.get('userId') !== userId && !(await publicationDeadline(doc,tx))))
+    if (!doc.exists || doc.get('deleting') || (doc.get('userId') !== userId && !(await privateChatDeadline(doc,tx))))
       throw new TurnError(403, 'Avatar unavailable');
   };
   const replay = await chat.firestore.runTransaction(async tx => {

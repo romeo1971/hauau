@@ -274,8 +274,8 @@ async function currentItems(tx, c, publicRelease = true, items = c.get('items'),
     const offers = (await Promise.all(items.map(i => (0, mediaPricing_1.readMediaOffer)(tx, i)))).map(mediaPricing_1.campaignPrice);
     if (offers.some((o, i) => (0, campaignSeats_1.sourceVersion)(o) !== items[i].version || o.avatar.get('deleting')))
         throw (0, exports.problem)('Selected media changed.');
-    if (publicRelease && (await Promise.all(offers.map(o => (0, avatarPublication_1.publicationDeadline)(o.avatar, tx)))).some(until => !until))
-        throw (0, exports.problem)('Premium ist für die Veröffentlichung erforderlich.');
+    if (publicRelease && offers.some(o => !(0, avatarPublication_1.isLiveAvatar)(o.avatar)))
+        throw (0, exports.problem)('Die ausgewählten Avatare müssen live sein.');
     if (checkSeller) {
         for (const offer of offers.filter(o => o.cents > 0)) {
             const profile = (await tx.get(c.ref.firestore.doc('users/' + offer.sellerId))).data();
@@ -319,7 +319,7 @@ async function campaignAccess(tx, campaignId, offer, previewUid, position) {
     if (!campaignId || offer.avatar.get('deleting'))
         return false;
     const c = await tx.get(campaignRef(campaignId));
-    if (!c.exists || !(mayPreview(c, previewUid) || (isLandingLive(c) && await (0, avatarPublication_1.publicationDeadline)(offer.avatar, tx))))
+    if (!c.exists || !(mayPreview(c, previewUid) || (isLandingLive(c) && (0, avatarPublication_1.isLiveAvatar)(offer.avatar))))
         return false;
     const lineup = (0, campaignSeats_1.isRound)(c) && c.get('status') === 'recruiting' ? (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === previewUid) : c.get('items');
     const version = (0, campaignSeats_1.sourceVersion)(offer);

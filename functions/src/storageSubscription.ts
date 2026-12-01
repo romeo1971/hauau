@@ -6,6 +6,7 @@ import {customerForUser} from './stripeAccountOwner';
 import {recoverShopCheckout} from './shopCheckoutRecovery';
 import {activeProjectId} from './config';
 import {galleryCapacity, storageUsage} from './ownerStorage';
+import {billingUntil} from './premiumGift';
 
 export const storagePlans = {
   month: {cents:199, bytes:5_000_000_000},
@@ -55,9 +56,9 @@ export function nextStorageYear(start:number) {
 }
 
 export function storagePeriodChanges(data:FirebaseFirestore.DocumentData|undefined,plan:Plan,start:number,until:number,binding:string){
-  if((data?.paidUntil??0)>=until)return null;
+  if(billingUntil(data)>=until)return null;
   const publicationEpoch=data && start<=Number(data.paidUntil??0) ? data.publicationEpoch??0 : start;
-  return {plan,paidUntil:until,publicationEpoch,subscriptionId:binding};
+  return {plan,paidUntil:Math.max(until,data?.giftUntil??0),billingUntil:until,publicationEpoch,subscriptionId:binding};
 }
 
 async function recordStoragePeriod(order:FirebaseFirestore.DocumentSnapshot,reference:string,plan:Plan,
@@ -84,8 +85,8 @@ async function endStoragePeriod(order:FirebaseFirestore.DocumentSnapshot,binding
     const [current,active]=await tx.getAll(order.ref,entitlement);
     const ended=Math.min(until,current.get('endedAtMs')??until);
     if(current.get('endedAtMs')!==ended)tx.update(order.ref,{endedAtMs:ended});
-    if(active.get('subscriptionId')===binding && active.get('paidUntil')>ended){
-      tx.update(entitlement,{paidUntil:ended});
+    if(active.get('subscriptionId')===binding && billingUntil(active.data())>ended){
+      tx.update(entitlement,{billingUntil:ended,paidUntil:Math.max(ended,active.get('giftUntil')??0)});
       tx.set(entitlement.firestore.doc('publicAvatarDirectory/changes'),{revision:stamp()},{merge:true});
     }
     return ended;
@@ -158,7 +159,9 @@ export const manageStorageSubscription=onCall({region:'us-central1',timeoutSecon
   const summary=async()=>{
     if(action==='accountDeletion')return {};
     const usage=await storageUsage(uid);
-    return {usedBytes:usage.get('bytes')??0,limitBytes:galleryCapacity(usage.data()),plans:storagePlans};
+    const giftUntil = usage.get('giftUntil');
+    return {usedBytes:usage.get('bytes')??0,limitBytes:galleryCapacity(usage.data()),plans:storagePlans,
+      ...(giftUntil > Date.now() && {giftUntil})};
   };
   let orderId=(await slot.get()).get('orderId');
   if(!orderId && action!=='start')return {status:'none',...await summary()};

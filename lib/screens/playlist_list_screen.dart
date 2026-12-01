@@ -2,14 +2,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../services/playlist_service.dart';
 import '../services/avatar_section_session.dart';
+import '../services/playlist_cover_draft.dart';
+import '../widgets/playlist_cover_image.dart';
 import '../models/playlist_models.dart';
 import '../services/localization_service.dart';
 import 'package:provider/provider.dart';
 // import 'package:intl/intl.dart'; // ungenutzt
 // import '../utils/playlist_time_utils.dart'; // ungenutzt, durch Widget ausgelagert
 import '../widgets/playlist_schedule_summary.dart';
+import '../widgets/playlist_route.dart';
+import 'home_navigation_screen.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
-import '../services/avatar_service.dart';
 import '../widgets/custom_text_field.dart';
 import '../theme/app_theme.dart';
 import '../web/web_helpers.dart' as web;
@@ -37,6 +40,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
   final _svc = PlaylistService();
   List<Playlist> _items = [];
   bool _loading = true;
+  int _loadVersion = 0;
   final _busyCovers = <(String, String)>{};
 
   /// Gibt die effektive avatarId zurück (Route-Argument oder SessionStorage-Fallback)
@@ -62,12 +66,26 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
         web.setSessionStorage('last_playlist_avatar', widget.avatarId);
       } catch (_) {}
     }
+    final visit = AvatarSectionSession.lookup(_getEffectiveAvatarId());
+    final cached = visit == null ? null : _svc.cachedList(visit);
+    if (cached != null) {
+      _items = cached;
+      _loading = false;
+    }
     _load();
   }
 
+  bool _originRecorded = false;
   @override
-  void dispose() {
-    super.dispose();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_originRecorded) return;
+    _originRecorded = true;
+    if (ModalRoute.of(context)?.settings.arguments is Map) {
+      AvatarSectionSession.lookup(
+        _getEffectiveAvatarId(),
+      )?.galleryCache.savePlaylistOrigin(widget.fromScreen ?? 'avatar-details');
+    }
   }
 
   Future<void> _confirmDeletePlaylist(Playlist p) async {
@@ -150,7 +168,8 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     }
   }
 
-  Future<void> _load({bool force = false}) async {
+  Future<void> _load({bool force = false, bool refresh = false}) async {
+    final version = ++_loadVersion;
     final effectiveAvatarId = _getEffectiveAvatarId();
     if (effectiveAvatarId.isEmpty) {
       if (mounted) {
@@ -163,19 +182,19 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     }
 
     if (!mounted) return;
-    if (_items.isEmpty) setState(() => _loading = true);
     try {
       final items = await _svc.list(
         effectiveAvatarId,
         visit: AvatarSectionSession.lookup(effectiveAvatarId),
         fresh: force,
+        refresh: refresh,
       );
-      if (!mounted) return;
+      if (!mounted || version != _loadVersion) return;
       setState(() {
         _items = items;
       });
     } catch (e) {
-      if (mounted) {
+      if (mounted && version == _loadVersion) {
         final loc = context.read<LocalizationService>();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -186,7 +205,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
         );
       }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && version == _loadVersion) setState(() => _loading = false);
     }
   }
 
@@ -271,18 +290,14 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
   }
 
   void _openEdit(Playlist p) async {
-    final result = await Navigator.pushNamed(
-      context,
-      '/playlist-edit',
-      arguments: p,
-    );
+    final result = await PlaylistPage.scheduler.open(context, p);
     if (result == true) {
       _load(force: true); // Reload list after edit
     }
   }
 
   void _openTimeline(Playlist p) async {
-    await Navigator.pushNamed(context, '/playlist-timeline', arguments: p);
+    await PlaylistPage.timeline.open(context, p);
     _load(); // Reload list after timeline
   }
 
@@ -325,6 +340,10 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                         baseColor: Colors.black,
                         maskColor: Colors.black38,
                         onCropped: (cropResult) {
+                          if (!ctx.mounted ||
+                              ModalRoute.isCurrentOf(ctx) != true) {
+                            return;
+                          }
                           if (cropResult is cyi.CropSuccess) {
                             result = cropResult.croppedImage;
                           }
@@ -499,6 +518,10 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                         baseColor: Colors.black,
                         maskColor: Colors.black38,
                         onCropped: (cropped) {
+                          if (!ctx.mounted ||
+                              ModalRoute.isCurrentOf(ctx) != true) {
+                            return;
+                          }
                           if (cropped is cyi.CropSuccess) {
                             result = cropped.croppedImage;
                           }
@@ -602,7 +625,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     }
   }
 
-  Future<({Uint8List bytes, String name})?> _pickCover() async {
+  Future<CoverCrop?> _pickCover() async {
     if (kIsWeb) {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.image,
@@ -641,36 +664,49 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     );
   }
 
-  Future<void> _editCover(Playlist playlist, {bool remove = false}) async {
+  Future<void> _editCover(
+    Playlist playlist, {
+    bool remove = false,
+    bool retry = false,
+  }) async {
     final key = (playlist.avatarId, playlist.id);
-    if (!_busyCovers.add(key)) return;
+    final visit = AvatarSectionSession.lookup(playlist.avatarId);
+    if (visit == null || !visit.hasLiveOwner) return;
+    final draft = visit.playlistCover(playlist.id);
+    if (draft.saving || !_busyCovers.add(key)) return;
     setState(() {});
-    DialogRoute<void>? progress;
     try {
+      final Playlist? confirmed;
       if (remove) {
         if (await _confirmCoverRemoval() != true || !mounted) return;
-        await _svc.removeCover(playlist);
+        confirmed = await draft.save(playlist, null, _svc.removeCover);
       } else {
-        final picked = await _pickCover();
+        final picked = retry ? draft.crop : await _pickCover();
         if (picked == null || !mounted) return;
-        progress = DialogRoute<void>(
-          context: context,
-          barrierDismissible: false,
-          builder: (_) => const PopScope(
-            canPop: false,
-            child: Center(child: CircularProgressIndicator()),
-          ),
-        );
-        unawaited(Navigator.of(context, rootNavigator: true).push(progress));
-        await _svc.replaceCover(playlist, picked.bytes, picked.name);
+        confirmed = await draft.save(playlist, picked, (base) async {
+          await WidgetsBinding.instance.endOfFrame;
+          if (!identical(visit, AvatarSectionSession.lookup(base.avatarId))) {
+            throw StateError('Account changed.');
+          }
+          return _svc.replaceCover(base, picked.bytes, picked.name);
+        });
       }
-      if (!mounted) return;
-      await _load(force: true);
-      if (!mounted) return;
+      if (confirmed == null || !mounted) return;
+      final index = _items.indexWhere(
+        (p) => p.id == playlist.id && p.avatarId == playlist.avatarId,
+      );
+      if (index >= 0) {
+        _loadVersion++;
+        setState(() => _items[index] = confirmed!);
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            remove ? 'Cover-Bild gelöscht' : 'Cover-Bild hochgeladen',
+            remove
+                ? 'Cover-Bild gelöscht'
+                : context.read<LocalizationService>().t(
+                    'avatars.details.savedTitle',
+                  ),
           ),
         ),
       );
@@ -683,11 +719,8 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
           ),
         ),
       );
-      await _load(force: true);
+      if (e is StateError && mounted) await _load(force: true);
     } finally {
-      if (progress != null && progress.isActive) {
-        progress.navigator?.removeRoute(progress);
-      }
       _busyCovers.remove(key);
       if (mounted) setState(() {});
     }
@@ -710,36 +743,32 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
     }
   }
 
-  void _handleBackNavigation(BuildContext context) async {
+  void _handleBackNavigation(BuildContext context) {
+    final id = _getEffectiveAvatarId();
+    final origin =
+        widget.fromScreen ??
+        AvatarSectionSession.lookup(id)?.galleryCache.playlistOrigin;
+    final target = switch (origin) {
+      'avatar-list' => '/avatar-list',
+      'media' => '/media-gallery',
+      'facts' => '/avatar-review-facts',
+      'bol' => '/bol',
+      _ => '/avatar-details',
+    };
+    if (target == '/avatar-list') {
+      HomeNavigationScreenState.returnToAvatars(context);
+      return;
+    }
     if (ModalRoute.of(context)?.settings.arguments != null &&
         Navigator.canPop(context)) {
       Navigator.pop(context);
       return;
     }
-    if (widget.fromScreen == 'avatar-list') {
-      // Von "Meine Avatare" → zurück zu "Meine Avatare" (ALLE Screens schließen)
-      Navigator.pushNamedAndRemoveUntil(
-        context,
-        '/avatar-list',
-        (route) => false,
-      );
-    } else {
-      // Von anderen Screens → zurück zu Avatar Details
-      final nav = Navigator.of(context);
-      final avatarService = AvatarService();
-      final avatarId = _getEffectiveAvatarId();
-      if (avatarId.isEmpty) {
-        nav.pop();
-        return;
-      }
-      final avatar = await avatarService.getAvatar(avatarId);
-      if (!mounted) return;
-      if (avatar != null) {
-        nav.pushReplacementNamed('/avatar-details', arguments: avatar);
-      } else {
-        nav.pop();
-      }
-    }
+    Navigator.pushReplacementNamed(
+      context,
+      target,
+      arguments: {'avatarId': id},
+    );
   }
 
   @override
@@ -998,7 +1027,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
           ),
           IconButton(
             tooltip: loc.t('avatars.refreshTooltip'),
-            onPressed: () => _load(force: true),
+            onPressed: () => _load(refresh: true),
             icon: Builder(
               builder: (context) {
                 final grad = Theme.of(
@@ -1058,7 +1087,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                 const SizedBox.shrink(),
                 Expanded(
                   child: RefreshIndicator(
-                    onRefresh: () => _load(force: true),
+                    onRefresh: () => _load(refresh: true),
                     child: _items.isEmpty
                         ? ListView(
                             physics: const AlwaysScrollableScrollPhysics(),
@@ -1148,22 +1177,14 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                                                       ),
                                                       clipBehavior:
                                                           Clip.hardEdge,
-                                                      child:
-                                                          p.coverImageUrl !=
-                                                              null
-                                                          ? Image.network(
-                                                              p.coverImageUrl!,
-                                                              width: 100,
-                                                              height: 178,
-                                                              fit: BoxFit.cover,
-                                                            )
-                                                          : const Icon(
-                                                              Icons
-                                                                  .playlist_play,
-                                                              size: 60,
-                                                              color: Colors
-                                                                  .white54,
+                                                      child: PlaylistCoverImage(
+                                                        playlist: p,
+                                                        onRetry: () =>
+                                                            _editCover(
+                                                              p,
+                                                              retry: true,
                                                             ),
+                                                      ),
                                                     ),
                                                     // Upload-Icon (unten rechts)
                                                     Positioned(

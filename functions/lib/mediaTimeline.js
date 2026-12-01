@@ -120,8 +120,8 @@ function requireReadySeller(profile) {
 /** Only exact, currently published playlist occurrences can expose an offer to a buyer. */
 async function publishedItems(tx, uid, avatar, input, wanted) {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t;
-    const owner = avatar.exists && avatar.get('userId') === uid;
-    if (!owner && !(await (0, avatarPublication_1.publicationDeadline)(avatar, tx)))
+    const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
+    if (avatar.get('deleting') || (!owner && !(0, avatarPublication_1.isLiveAvatar)(avatar)))
         throw new v1_1.https.HttpsError('permission-denied', 'Avatar is private');
     const named = owner ? avatar.data() : (0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, avatar.data());
     const avatarName = (named === null || named === void 0 ? void 0 : named.nickname) || (named === null || named === void 0 ? void 0 : named.firstName) || 'Avatar';
@@ -131,14 +131,15 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
     const specified = input.playlistId != null || input.itemId != null;
     if (specified && (!(0, mediaPricing_1.validMediaId)(input.playlistId) || !(0, mediaPricing_1.validMediaId)(input.itemId)))
         throw new v1_1.https.HttpsError('invalid-argument', 'Invalid publication reference');
-    const buyer = admin.firestore().collection('users').doc(uid);
-    const profile = (_b = (await tx.get(buyer)).data()) !== null && _b !== void 0 ? _b : {};
+    const users = avatar.ref.firestore.collection('users');
+    const buyer = uid ? users.doc(uid) : null;
+    const profile = buyer ? (_b = (await tx.get(buyer)).data()) !== null && _b !== void 0 ? _b : {} : {};
     let sellerReady = false;
     let sellerDisclosure = null;
     if (!wanted) {
         const sellerId = avatar.get('userId');
         if ((0, mediaPricing_1.validMediaId)(sellerId)) {
-            const seller = sellerId === uid ? profile : (_c = (await tx.get(buyer.parent.doc(sellerId))).data()) !== null && _c !== void 0 ? _c : {};
+            const seller = sellerId === uid ? profile : (_c = (await tx.get(users.doc(sellerId))).data()) !== null && _c !== void 0 ? _c : {};
             sellerDisclosure = (0, sellerDisclosure_1.publicSeller)(seller.sellerDisclosure);
             sellerReady = sellerReadyForSales(seller) && !!sellerDisclosure;
         }
@@ -154,7 +155,7 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
         records.push(row);
         historical.set(key, records);
     }
-    if (!wanted) {
+    if (!wanted && buyer) {
         for (const table of ['purchased_media', 'moments']) {
             const records = await tx.get(buyer.collection(table).where('avatarId', '==', avatar.id));
             records.docs.forEach(doc => remember({ ...doc.data(), recordedAt: doc.createTime }, table === 'purchased_media' ? doc.id : undefined));
@@ -177,7 +178,7 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
         }
         else if (!active(p, profile, offset))
             continue;
-        if (!wanted) {
+        if (!wanted && buyer) {
             const confirmed = await tx.get(playlist.ref.collection('confirmedItems').where('userId', '==', uid));
             confirmed.docs.forEach(doc => remember({ ...doc.data(), recordedAt: doc.createTime }));
         }
@@ -273,11 +274,10 @@ async function publishedItems(tx, uid, avatar, input, wanted) {
     return result.sort((a, b) => a.order - b.order);
 }
 exports.getMediaTimelineOffers = v1_1.https.onCall(async (data, context) => {
-    if (!context.auth)
-        throw new v1_1.https.HttpsError('unauthenticated', 'Sign in required');
+    var _a, _b, _c, _d, _e;
     if (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.avatarId))
         throw new v1_1.https.HttpsError('invalid-argument', 'Invalid avatar');
-    const uid = context.auth.uid;
+    const uid = ((_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.token) === null || _b === void 0 ? void 0 : _b.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) === 'anonymous' ? null : (_e = (_d = context.auth) === null || _d === void 0 ? void 0 : _d.uid) !== null && _e !== void 0 ? _e : null;
     const db = admin.firestore();
     return db.runTransaction(async (tx) => publishedItems(tx, uid, await tx.get(db.collection('avatars').doc(data.avatarId)), data), { readOnly: true });
 });

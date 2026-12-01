@@ -21,7 +21,8 @@ import '../services/localization_service.dart';
 import 'language_screen.dart';
 
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key});
+  const AuthScreen({super.key, this.fromFeed = false});
+  final bool fromFeed;
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
@@ -102,16 +103,24 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
       User? user,
     ) {
-      if (!mounted) return;
-      if (user != null) {
+      if (!mounted || (widget.fromFeed && _authService.pendingSignIn != null))
+        return;
+      if (user != null && (!widget.fromFeed || !user.isAnonymous)) {
         // Alle offenen Dialoge schließen und Auth-UI blockieren
-        while (Navigator.of(context).canPop()) {
-          Navigator.of(context).pop();
-        }
+        _closeAuthDialogs();
         setState(() => _isAuthenticating = true);
       }
     });
     _maybeShowPwaHint();
+  }
+
+  void _closeAuthDialogs() {
+    final route = ModalRoute.of(context);
+    if (route?.isActive != true) return;
+    Navigator.of(context).popUntil(
+      (candidate) =>
+          candidate.isFirst || (widget.fromFeed && candidate == route),
+    );
   }
 
   // Device-Locale als Startsprache setzen (falls noch keine gesetzt)
@@ -423,7 +432,9 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   // Auth-Dialog (Login/Registrierung in einem)
   void _showAuthDialog({bool isLogin = true}) {
     // NICHT öffnen wenn bereits eingeloggt!
-    if (FirebaseAuth.instance.currentUser != null || _isAuthenticating) {
+    final user = FirebaseAuth.instance.currentUser;
+    if (_isAuthenticating ||
+        (user != null && (!widget.fromFeed || !user.isAnonymous))) {
       return;
     }
 
@@ -846,9 +857,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       // Dialog schließen nach erfolgreichem Login
       if (mounted) {
         // Schließe ALLE offenen Dialoge
-        while (Navigator.of(context).canPop()) {
-          Navigator.of(context).pop();
-        }
+        _closeAuthDialogs();
         setState(() => _isAuthenticating = true);
       }
     } on FirebaseAuthException catch (error) {
@@ -917,9 +926,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       if (mounted) {
         final loc = Provider.of<LocalizationService>(context, listen: false);
         // Schließe ALLE offenen Dialoge
-        while (Navigator.of(context).canPop()) {
-          Navigator.of(context).pop();
-        }
+        _closeAuthDialogs();
         setState(() => _isAuthenticating = true); // Flag NACH Dialog schließen
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -1010,9 +1017,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       if (mounted) {
         final loc = Provider.of<LocalizationService>(context, listen: false);
         // Schließe ALLE offenen Dialoge
-        while (Navigator.of(context).canPop()) {
-          Navigator.of(context).pop();
-        }
+        _closeAuthDialogs();
         setState(() => _isAuthenticating = true); // Flag NACH Dialog schließen
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(

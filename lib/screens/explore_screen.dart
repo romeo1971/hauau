@@ -15,8 +15,14 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:http/http.dart' as http;
 import '../models/avatar_data.dart';
 import '../widgets/app_drawer.dart';
-import 'home_navigation_screen.dart';
+import '../widgets/avatar_community.dart';
+import '../widgets/chat_hero_video.dart';
+import '../widgets/home_tab_bar.dart';
+import '../services/hero_media_preference.dart';
+import '../services/chat_capabilities.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'deferred_avatar_chat.dart';
+import '../services/owner_start_session.dart' show currentOwnerLogin;
 // app_theme not needed here after extraction
 // removed unused service/model/purchase imports after extracting widget
 import '../widgets/timeline_items_sheet.dart';
@@ -35,12 +41,20 @@ class ExploreScreen extends StatefulWidget {
   /// - nur ein Avatar, kein vertikales Scrollen
   /// - Chat/Aktionen können zusätzlich gegated werden
   final bool publicEntry;
+  final bool inHomeNavigation;
+  final Widget? ownerTestView;
+  final PrivateChatVisit? resumePrivate;
+  final VoidCallback? onClose;
 
   const ExploreScreen({
     super.key,
     this.onCurrentAvatarChanged,
     this.initialAvatarId,
     this.publicEntry = false,
+    this.inHomeNavigation = false,
+    this.ownerTestView,
+    this.resumePrivate,
+    this.onClose,
   });
 
   @override
@@ -49,8 +63,12 @@ class ExploreScreen extends StatefulWidget {
 
 /// The Home copy is available while the directory checks for public profiles.
 class HomeDirectoryIntro extends StatelessWidget {
-  const HomeDirectoryIntro({super.key, this.confirmedEmpty = false});
-  final bool confirmedEmpty;
+  const HomeDirectoryIntro({
+    super.key,
+    this.confirmedEmpty = false,
+    this.showSignIn = false,
+  });
+  final bool confirmedEmpty, showSignIn;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -89,6 +107,14 @@ class HomeDirectoryIntro extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 24),
+          if (showSignIn)
+            IconButton(
+              icon: const Icon(Icons.login),
+              tooltip: context.watch<LocalizationService>().t(
+                'campaignShop.signIn',
+              ),
+              onPressed: () => Navigator.pushNamed(context, '/sign-in'),
+            ),
           Visibility(
             visible: confirmedEmpty,
             maintainState: true,
@@ -294,9 +320,18 @@ class _InstagramOverviewOverlayState extends State<_InstagramOverviewOverlay> {
 
 class ExploreScreenState extends State<ExploreScreen> {
   final _homeScaffold = GlobalKey<ScaffoldState>();
-  final _searchController = TextEditingController();
+  final _feedClips = Expando<Future<String?>>();
+  SharedPreferences? _guestModes;
+  Set<String> _heroPhotoIds = {};
+  final _heroWrites = <String, bool>{};
+  bool _openingTab = false;
+  bool _searchOpen = false;
   final Set<String> _favoriteIds = {};
   int _accountVersion = 0;
+  final _privateDrafts = <String, PrivateChatVisit>{};
+  bool _privateOpen = false;
+  final _chatExpiry = PrivateChatExpiry();
+  bool _resumedPrivate = false;
   String? _currentAvatarId;
   List<AvatarData> _cachedAvatars = [];
   late PublicAvatarPages _publicProfiles = PublicAvatarService.pages(
@@ -319,7 +354,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   final Map<String, String?> _currentImage =
       {}; // avatarId -> current image URL
   String? _socialOverlayUrl; // aktives iFrame
-  String? _expandedBioId;
+  String? _panelAvatarId;
 
   // LRU Cache: Behalte letzte 5 Avatare im Speicher
   static const int _maxCachedAvatars = 5;
@@ -541,9 +576,9 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   @override
   void dispose() {
+    _chatExpiry.cancel();
     _accounts?.cancel();
     _favoriteChanges?.cancel();
-    _searchController.dispose();
     _pageController.dispose();
     _explorerTimer?.cancel();
     _imageTick.dispose();
@@ -568,13 +603,24 @@ class ExploreScreenState extends State<ExploreScreen> {
   void _watchFavorites(User? user) {
     if (!mounted) return;
     final version = ++_accountVersion;
+    _privateDrafts.clear();
+    _panelAvatarId = null;
     _favoriteChanges?.cancel();
     _favoriteWrites.clear();
+    _heroPhotoIds.clear();
+    _heroWrites.clear();
+    _guestModes = null;
     setState(() {
       _favoritesReady = false;
       _favoriteIds.clear();
     });
-    if (user == null) return;
+    if (user == null) {
+      SharedPreferences.getInstance().then((prefs) {
+        if (mounted && version == _accountVersion)
+          setState(() => _guestModes = prefs);
+      });
+      return;
+    }
     bool current() =>
         mounted &&
         version == _accountVersion &&
@@ -590,9 +636,20 @@ class ExploreScreenState extends State<ExploreScreen> {
               ?.whereType<String>()
               .toSet() ??
           <String>{};
-      if (_favoritesReady && setEquals(_favoriteIds, ids)) return;
+      final modes = doc.data()?['chatHeroPhotos'];
+      final photoIds = modes is Map
+          ? modes.entries
+                .where((e) => e.value == true)
+                .map((e) => e.key.toString())
+                .toSet()
+          : <String>{};
+      if (_favoritesReady &&
+          setEquals(_favoriteIds, ids) &&
+          setEquals(_heroPhotoIds, photoIds))
+        return;
       setState(() {
         _favoritesReady = true;
+        _heroPhotoIds = photoIds;
         _favoriteIds
           ..clear()
           ..addAll(ids);
@@ -680,15 +737,67 @@ class ExploreScreenState extends State<ExploreScreen> {
     } else {}
   }
 
+  bool _showsPhotos(AvatarData avatar) {
+    if (!avatar.hasFeedVideo || liveVoiceChat) return true;
+    final pending = _heroWrites[avatar.id];
+    if (pending != null) return pending;
+    if (FirebaseAuth.instance.currentUser == null) {
+      return _guestModes?.getBool(HeroMediaPreference.guestKey(avatar.id)) ??
+          false;
+    }
+    return _heroPhotoIds.contains(avatar.id);
+  }
+
+  bool get _heroModeReady => FirebaseAuth.instance.currentUser == null
+      ? _guestModes != null
+      : _favoritesReady;
+
+  Future<void> _toggleFeedHero(AvatarData avatar) async {
+    if (_heroWrites.containsKey(avatar.id) || !_heroModeReady) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final version = _accountVersion;
+    final photos = !_showsPhotos(avatar);
+    setState(() => _heroWrites[avatar.id] = photos);
+    try {
+      await HeroMediaPreference.save(uid, avatar.id, photos);
+      if (!mounted || version != _accountVersion) return;
+      if (photos) {
+        _heroPhotoIds.add(avatar.id);
+      } else {
+        _heroPhotoIds.remove(avatar.id);
+      }
+    } catch (_) {
+      if (mounted && version == _accountVersion) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.read<LocalizationService>().t(
+                'avatars.details.saveFailed',
+              ),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted && version == _accountVersion)
+        setState(() => _heroWrites.remove(avatar.id));
+    }
+  }
+
   // Explorer Timeline: Starte 2-Sekunden-Loop
   void _startExplorerTimer(String avatarId) {
     _explorerTimer?.cancel();
 
     final images = _explorerImages[avatarId];
-    if (images == null || images.length <= 1) return;
+    final avatar = _cachedAvatars.where((a) => a.id == avatarId).firstOrNull;
+    if (avatar == null ||
+        !_showsPhotos(avatar) ||
+        images == null ||
+        images.length <= 1)
+      return;
 
     _explorerTimer = Timer.periodic(const Duration(seconds: 2), (timer) {
-      if (!mounted || _currentAvatarId != avatarId) {
+      if (!mounted || _currentAvatarId != avatarId || !_showsPhotos(avatar)) {
         timer.cancel();
         return;
       }
@@ -711,20 +820,68 @@ class ExploreScreenState extends State<ExploreScreen> {
     });
   }
 
-  void _showSearch() {
-    showSearch(
-      context: context,
-      delegate: AvatarSearchDelegate(_favoriteIds, _toggleFavorite),
-    );
+  Future<void> _selectPublicTab(int index) async {
+    if (_openingTab || (index == 0 && !widget.publicEntry)) return;
+    final nav = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    _openingTab = true;
+    try {
+      if (index != 0 &&
+          FirebaseAuth.instance.currentUser?.isAnonymous != false) {
+        await nav.pushNamed('/sign-in');
+        if (FirebaseAuth.instance.currentUser?.isAnonymous != false) return;
+      }
+      if (!nav.mounted || route?.isCurrent != true) return;
+      await nav.pushNamed(
+        index == 0 && FirebaseAuth.instance.currentUser == null
+            ? '/'
+            : HomeTabBar.routes[index],
+      );
+    } finally {
+      _openingTab = false;
+    }
   }
 
-  void _clearProfiles() {
+  Future<void> _showSearch() async {
+    if (_searchOpen) return;
+    setState(() => _searchOpen = true);
+    String? id;
+    try {
+      id = await showGeneralDialog<String>(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: MaterialLocalizations.of(
+          context,
+        ).modalBarrierDismissLabel,
+        barrierColor: Colors.transparent,
+        transitionDuration: Duration.zero,
+        pageBuilder: (ctx, _, _) => _AvatarSearch(
+          favoriteIds: _favoriteIds,
+          toggleFavorite: (id) async {
+            if (FirebaseAuth.instance.currentUser == null) {
+              await Navigator.of(ctx).pushNamed('/sign-in');
+            } else {
+              await _toggleFavorite(id);
+            }
+          },
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _searchOpen = false);
+    }
+    if (!mounted || id == null || id == _currentAvatarId) return;
+    await Navigator.of(context).pushNamed(publicFeedPath(id));
+  }
+
+  void _clearProfiles({bool keepImagePosition = false}) {
+    _chatExpiry.cancel();
+    _panelAvatarId = null;
     _restoreAvatarId ??= _currentAvatarId;
     _currentAvatarId = null;
     _cachedAvatars = [];
     _explorerTimer?.cancel();
     _explorerImages.clear();
-    _currentImage.clear();
+    if (!keepImagePosition) _currentImage.clear();
     _currentIndex.clear();
     _cachedAvatarIds.clear();
     _socialOverlayUrl = null;
@@ -732,7 +889,10 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final visible = TickerMode.valuesOf(context).enabled;
+    final visible =
+        TickerMode.valuesOf(context).enabled &&
+        !_privateOpen &&
+        ModalRoute.isCurrentOf(context) != false;
     if (visible) _hasBeenVisible = true;
     if (visible &&
         web.hasHomeStart &&
@@ -755,7 +915,7 @@ class ExploreScreenState extends State<ExploreScreen> {
           if (!_hasBeenVisible) return const SizedBox.shrink();
         }
         if (snapshot.hasError) {
-          _clearProfiles();
+          _clearProfiles(keepImagePosition: true);
           return Scaffold(
             backgroundColor: Colors.black,
             body: Center(
@@ -777,8 +937,11 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
 
         if (!snapshot.hasData) {
-          _clearProfiles();
-          if (!widget.publicEntry) return const HomeDirectoryIntro();
+          _clearProfiles(keepImagePosition: true);
+          if (!widget.publicEntry)
+            return HomeDirectoryIntro(
+              showSignIn: FirebaseAuth.instance.currentUser == null,
+            );
           return const Scaffold(
             backgroundColor: Colors.black,
             body: Center(child: CircularProgressIndicator()),
@@ -791,6 +954,7 @@ class ExploreScreenState extends State<ExploreScreen> {
           _cachedAvatars = avatars;
           _restoreAvatarId = null;
           final ids = avatars.map((a) => a.id).toSet();
+          _privateDrafts.removeWhere((id, _) => !ids.contains(id));
           _explorerImages.removeWhere((id, _) => !ids.contains(id));
           _currentImage.removeWhere((id, _) => !ids.contains(id));
           _currentIndex.removeWhere((id, _) => !ids.contains(id));
@@ -836,60 +1000,132 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
 
         if (avatars.isEmpty) {
-          return const HomeDirectoryIntro(confirmedEmpty: true);
+          if (widget.ownerTestView case final ownerTest?) return ownerTest;
+          return HomeDirectoryIntro(
+            confirmedEmpty: true,
+            showSignIn: FirebaseAuth.instance.currentUser == null,
+          );
         }
 
-        return PageView.builder(
-          controller: _pageController,
-          scrollDirection: Axis.vertical,
-          itemCount: _cachedAvatars.length,
-          physics: widget.publicEntry
-              ? const NeverScrollableScrollPhysics()
-              : const BouncingScrollPhysics(),
-          onPageChanged: (index) async {
-            if (index >= _cachedAvatars.length) return;
-            _currentPageIndex = index; // Position speichern
-            final avatarId = _cachedAvatars[index].id;
-            _currentAvatarId = avatarId;
-            if (!widget.publicEntry && index >= _cachedAvatars.length - 3) {
-              _publicProfiles.loadMore();
+        final current = avatars[_currentPageIndex];
+        _chatExpiry.watch(current.privateChatUntilMs, () {
+          if (mounted) setState(() {});
+        });
+        final resume = widget.resumePrivate;
+        if (visible &&
+            !_resumedPrivate &&
+            resume != null &&
+            resume.login == currentOwnerLogin()) {
+          _resumedPrivate = true;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted &&
+                _canOpenPrivate(current.id) &&
+                resume.login == currentOwnerLogin() &&
+                ModalRoute.isCurrentOf(context) == true) {
+              _privateDrafts[current.id] = resume;
+              unawaited(_openPrivate(current.id));
             }
-            widget.onCurrentAvatarChanged?.call(avatarId);
+          });
+        }
+        final pages = widget.publicEntry
+            ? _buildFullscreenAvatarPage(current)
+            : PageView.builder(
+                controller: _pageController,
+                scrollDirection: Axis.vertical,
+                itemCount: _cachedAvatars.length,
+                physics: const BouncingScrollPhysics(),
+                onPageChanged: (index) async {
+                  if (index >= _cachedAvatars.length) return;
+                  _currentPageIndex = index; // Position speichern
+                  final avatarId = _cachedAvatars[index].id;
+                  _panelAvatarId = null;
+                  _currentAvatarId = avatarId;
+                  if (!widget.publicEntry &&
+                      index >= _cachedAvatars.length - 3) {
+                    _publicProfiles.loadMore();
+                  }
+                  widget.onCurrentAvatarChanged?.call(avatarId);
 
-            // LRU Cache Management
-            _manageLRUCache(avatarId);
+                  // LRU Cache Management
+                  _manageLRUCache(avatarId);
 
-            // Timeline laden & starten (nur wenn noch nicht geladen)
-            _startExplorerTimer(avatarId);
+                  // Timeline laden & starten (nur wenn noch nicht geladen)
+                  _startExplorerTimer(avatarId);
 
-            // Nur setState für das Herz-Icon, nicht den ganzen PageView
-            if (mounted) setState(() {});
-          },
-          itemBuilder: (context, index) {
-            return _buildFullscreenAvatarPage(_cachedAvatars[index]);
-          },
+                  // Nur setState für das Herz-Icon, nicht den ganzen PageView
+                  if (mounted) setState(() {});
+                },
+                itemBuilder: (context, index) {
+                  return _buildFullscreenAvatarPage(_cachedAvatars[index]);
+                },
+              );
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            ExcludeSemantics(excluding: _panelAvatarId != null, child: pages),
+            if (_socialOverlayUrl == null)
+              CommunityActions(
+                key: ValueKey((current.id, _accountVersion)),
+                avatarId: current.id,
+                heading: current.displayName,
+                bio: current.shortBio?.trim() ?? '',
+                onPanel: (open) {
+                  if (mounted && _currentAvatarId == current.id) {
+                    setState(() => _panelAvatarId = open ? current.id : null);
+                  }
+                },
+              ),
+          ],
         );
       },
     );
-    if (widget.publicEntry) return directory;
+    if (widget.onClose case final close?) {
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) close();
+        },
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            directory,
+            if (_panelAvatarId == null && !_searchOpen)
+              PositionedDirectional(
+                start: 0,
+                top: 0,
+                child: SafeArea(
+                  child: BackButton(color: Colors.white, onPressed: close),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+    final nav = widget.inHomeNavigation || widget.ownerTestView != null
+        ? null
+        : HomeTabBar(selected: 0, onSelect: _selectPublicTab);
+    if (widget.publicEntry)
+      return Scaffold(body: directory, bottomNavigationBar: nav);
     return Scaffold(
       key: _homeScaffold,
+      bottomNavigationBar: nav,
       drawer: const AppDrawer(),
       body: Stack(
         fit: StackFit.expand,
         children: [
           directory,
-          PositionedDirectional(
-            top: 0,
-            start: 0,
-            child: SafeArea(
-              bottom: false,
-              child: SizedBox.square(
-                dimension: kToolbarHeight,
-                child: Center(child: DrawerButton(color: Colors.white)),
+          if (_panelAvatarId == null && !_searchOpen)
+            PositionedDirectional(
+              top: 0,
+              start: 0,
+              child: SafeArea(
+                bottom: false,
+                child: SizedBox.square(
+                  dimension: kToolbarHeight,
+                  child: Center(child: DrawerButton(color: Colors.white)),
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -902,51 +1138,112 @@ class ExploreScreenState extends State<ExploreScreen> {
       nameParts.add(avatar.firstName);
     }
     if (avatar.nicknamePublic == true && avatar.nickname != null) {
-      nameParts.add('"${avatar.nickname}"');
+      nameParts.add(avatar.nickname!);
     }
     if (avatar.lastNamePublic == true && avatar.lastName != null) {
       nameParts.add(avatar.lastName!);
     }
     final displayName = nameParts.isEmpty ? 'Avatar' : nameParts.join(' ');
-    final bio = avatar.shortBio ?? '';
-    final expandedBio = _expandedBioId == avatar.id;
+    final hasBio = avatar.shortBio?.trim().isNotEmpty == true;
+    final panelOpen = _panelAvatarId == avatar.id;
+    final photos = _showsPhotos(avatar);
+    final current = _currentAvatarId == avatar.id;
+    final showClip = !photos && _heroModeReady && current;
+    final visible =
+        TickerMode.valuesOf(context).enabled &&
+        ModalRoute.isCurrentOf(context) != false &&
+        !_privateOpen;
+    if (showClip && visible)
+      _feedClips[avatar] ??= PublicAvatarService.feedVideo(avatar.id);
+    final clip = _feedClips[avatar];
 
     return Scaffold(
       backgroundColor: Colors.black,
       extendBodyBehindAppBar: true,
-      drawer: widget.publicEntry ? const AppDrawer() : null,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        centerTitle: true,
-        toolbarHeight: 56,
-        titleSpacing: 0,
-        leading: widget.publicEntry
-            ? const DrawerButton(color: Colors.white)
-            : const SizedBox.shrink(),
-        title: Transform.translate(
-          offset: const Offset(0, 3),
-          child: Text(
-            displayName,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 20,
-              fontWeight: FontWeight.w300,
-              height: 1.0,
-              shadows: [Shadow(color: Colors.black87, blurRadius: 8)],
+      drawer: widget.publicEntry && widget.onClose == null
+          ? const AppDrawer()
+          : null,
+      appBar: panelOpen || _searchOpen
+          ? null
+          : AppBar(
+              backgroundColor: Colors.transparent,
+              elevation: 0,
+              centerTitle: true,
+              toolbarHeight: 56,
+              titleSpacing: 0,
+              leading: widget.publicEntry && widget.onClose == null
+                  ? const DrawerButton(color: Colors.white)
+                  : const SizedBox.shrink(),
+              title: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!liveVoiceChat &&
+                      avatar.hasFeedVideo &&
+                      avatar.setupPhotoUrl != null)
+                    HeroMediaToggle(
+                      photos: photos,
+                      saving: _heroWrites.containsKey(avatar.id),
+                      onPressed: _heroModeReady
+                          ? () => _toggleFeedHero(avatar)
+                          : null,
+                    ),
+                  Flexible(
+                    child: Transform.translate(
+                      offset: const Offset(0, 3),
+                      child: Text(
+                        displayName,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w300,
+                          height: 1.0,
+                          shadows: [
+                            Shadow(color: Colors.black87, blurRadius: 8),
+                          ],
+                        ),
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                if (avatar.offersPrivateChat)
+                  IconButton(
+                    icon: const Icon(
+                      Icons.chat_bubble_outline,
+                      color: Colors.white,
+                    ),
+                    tooltip: context.watch<LocalizationService>().t(
+                      'feed.private',
+                    ),
+                    onPressed: () => _openPrivate(avatar.id),
+                  ),
+                IconButton(
+                  color: Colors.white,
+                  icon: Icon(
+                    _favoriteIds.contains(avatar.id)
+                        ? Icons.bookmark
+                        : Icons.bookmark_border,
+                  ),
+                  tooltip: context.watch<LocalizationService>().t(
+                    'navigation.favorites',
+                  ),
+                  onPressed: FirebaseAuth.instance.currentUser == null
+                      ? () => Navigator.pushNamed(context, '/sign-in')
+                      : !_favoritesReady
+                      ? null
+                      : () => _toggleFavorite(avatar.id),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.search, color: Colors.white),
+                  tooltip: MaterialLocalizations.of(context).searchFieldLabel,
+                  onPressed: _showSearch,
+                ),
+              ],
             ),
-            textAlign: TextAlign.center,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.search, color: Colors.white),
-            onPressed: _showSearch,
-          ),
-        ],
-      ),
       body: Stack(
         children: [
           // Hero-Widget für nahtlosen Übergang zum Chat!
@@ -957,7 +1254,7 @@ class ExploreScreenState extends State<ExploreScreen> {
               builder: (context, _) {
                 final imageUrl =
                     _currentImage[avatar.id] ?? avatar.avatarImageUrl;
-                return Container(
+                final photo = Container(
                   decoration: BoxDecoration(
                     image: imageUrl != null
                         ? DecorationImage(
@@ -968,11 +1265,29 @@ class ExploreScreenState extends State<ExploreScreen> {
                     color: imageUrl == null ? Colors.grey.shade800 : null,
                   ),
                 );
+                if (clip == null) return photo;
+                return FutureBuilder<String?>(
+                  future: clip,
+                  builder: (context, data) {
+                    final url = data.data;
+                    if (url == null || url.isEmpty) return photo;
+                    return TickerMode(
+                      enabled: visible && current && !panelOpen,
+                      child: ChatHeroVideo(
+                        key: ValueKey((avatar.id, url)),
+                        url: url,
+                        active: showClip,
+                        fallback: photo,
+                      ),
+                    );
+                  },
+                );
               },
             ),
           ),
           Stack(
             children: [
+              const AvatarHeaderShade(),
               // Social iFrame Overlay (zwischen Header und Footer)
               if (_socialOverlayUrl != null)
                 Positioned(
@@ -1012,188 +1327,69 @@ class ExploreScreenState extends State<ExploreScreen> {
                     ),
                   ),
                 ),
-              // Rechts Mitte: Favoriten-Herz (TikTok-Style)
-              Positioned(
-                right: 16,
-                top: MediaQuery.of(context).size.height * 0.4,
-                child: GestureDetector(
-                  onTap: () => _toggleFavorite(avatar.id),
-                  child: _favoriteIds.contains(avatar.id)
-                      ? Stack(
-                          children: [
-                            Icon(
-                              Icons.favorite,
-                              color: Colors.white,
-                              size: 28,
-                              shadows: [
-                                Shadow(
-                                  offset: Offset(1, 0),
-                                  color: Colors.white,
-                                ),
-                                Shadow(
-                                  offset: Offset(-1, 0),
-                                  color: Colors.white,
-                                ),
-                                Shadow(
-                                  offset: Offset(0, 1),
-                                  color: Colors.white,
-                                ),
-                                Shadow(
-                                  offset: Offset(0, -1),
-                                  color: Colors.white,
-                                ),
-                              ],
-                            ),
-                            ShaderMask(
-                              shaderCallback: (bounds) => const LinearGradient(
-                                colors: [
-                                  Color(0xFFE91E63), // Magenta
-                                  Color(0xFF2196F3), // Blue
-                                  Color(0xFF00E5FF), // Cyan
-                                ],
-                              ).createShader(bounds),
-                              child: const Icon(
-                                Icons.favorite,
-                                color: Colors.white,
-                                size: 28,
-                              ),
-                            ),
-                          ],
-                        )
-                      : const Icon(
-                          Icons.favorite_border,
-                          color: Colors.white,
-                          size: 28,
-                        ),
-                ),
-              ),
-
-              // Unten: Conversation starten Button + Timeline + Social Dropup
-              if (bio.isNotEmpty && _socialOverlayUrl == null)
-                Positioned(
-                  left: 16,
-                  right: 16,
-                  bottom: 76,
-                  child: Material(
-                    color: Colors.black87,
-                    borderRadius: BorderRadius.circular(12),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          InkWell(
-                            onTap: () => setState(
-                              () => _expandedBioId = expandedBio
-                                  ? null
-                                  : avatar.id,
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 8),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      context.watch<LocalizationService>().t(
-                                        'avatar.shortBio',
-                                      ),
-                                    ),
-                                  ),
-                                  Icon(
-                                    expandedBio
-                                        ? Icons.expand_less
-                                        : Icons.expand_more,
-                                    color: Colors.white,
-                                  ),
-                                ],
-                              ),
-                            ),
+              if (hasBio && _socialOverlayUrl == null)
+                const Positioned.fill(
+                  child: IgnorePointer(
+                    child: FractionallySizedBox(
+                      alignment: Alignment.bottomCenter,
+                      heightFactor: .66,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.bottomCenter,
+                            end: Alignment.topCenter,
+                            stops: [0, .52, 1],
+                            colors: [
+                              Color(0xF0000000),
+                              Color(0x66000000),
+                              Colors.transparent,
+                            ],
                           ),
-                          if (expandedBio)
-                            ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxHeight:
-                                    MediaQuery.sizeOf(context).height * .4,
-                              ),
-                              child: SingleChildScrollView(child: Text(bio)),
-                            )
-                          else
-                            Text(
-                              bio,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
                 ),
-              Positioned(
-                bottom: 16,
-                left: 16,
-                right: 16,
-                child: Row(
-                  children: [
-                    // Einheitliche Höhe für alle drei Buttons (hier 56)
-                    // Chat starten (Button, weißer Text)
-                    Expanded(
-                      child: ElevatedButton.icon(
-                        onPressed: () async {
-                          // Öffentlicher Einstieg: Chat nur mit Login
-                          if (widget.publicEntry &&
-                              FirebaseAuth.instance.currentUser == null) {
-                            // Zur Auth-Route wechseln (zeigt Login/Register inkl. Google)
-                            if (context.mounted) {
-                              Navigator.of(context).pushNamed('/');
-                            }
-                            return;
-                          }
-                          final homeNav = context
-                              .findAncestorStateOfType<
-                                HomeNavigationScreenState
-                              >();
-                          if (homeNav != null) {
-                            homeNav.openChat(avatar.id);
-                          } else {
-                            pushAvatarChat(context, avatar.id);
-                          }
-                        },
-                        icon: const Icon(Icons.chat_bubble_outline),
-                        label: const Text('Chat starten'),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.black.withValues(alpha: 0.7),
-                          foregroundColor: Colors.white,
-                          minimumSize: const Size(double.infinity, 48),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
+              if (!panelOpen)
+                Positioned(
+                  bottom: hasBio && _socialOverlayUrl == null
+                      ? CommunityActions.captionHeight
+                      : 16,
+                  left: 16,
+                  right: 16,
+                  child: Row(
+                    children: [
+                      const Spacer(),
+                      // Timeline-Button
+                      SizedBox(
+                        width: 56,
+                        height: 40,
+                        child: ElevatedButton(
+                          onPressed: () =>
+                              _openTimelineOverlay(avatar, displayName),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.black.withValues(
+                              alpha: 0.7,
+                            ),
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            padding: EdgeInsets.zero,
+                          ),
+                          child: const Icon(
+                            Icons.timeline,
+                            size: 22,
+                            semanticLabel: 'Timeline',
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 10),
-                    // Timeline-Button
-                    SizedBox(
-                      width: 56,
-                      height: 40,
-                      child: ElevatedButton(
-                        onPressed: () => _openTimelineOverlay(avatar.id),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.black.withValues(alpha: 0.7),
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          padding: EdgeInsets.zero,
-                        ),
-                        child: const Icon(Icons.timeline, size: 22),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    // Social Dropup (öffnet Menü nach oben) – kompakter
-                    _buildSocialDropupButton(avatar.id, height: 36),
-                  ],
+                      const SizedBox(width: 10),
+                      // Social Dropup (öffnet Menü nach oben) – kompakter
+                      _buildSocialDropupButton(avatar.id, height: 36),
+                    ],
+                  ),
                 ),
-              ),
             ],
           ),
         ],
@@ -1201,7 +1397,49 @@ class ExploreScreenState extends State<ExploreScreen> {
     );
   }
 
-  Future<void> _openTimelineOverlay(String avatarId) async {
+  bool _canOpenPrivate(String id) =>
+      _currentAvatarId == id &&
+      _cachedAvatars.any(
+        (avatar) => avatar.id == id && avatar.offersPrivateChat,
+      );
+
+  Future<void> _openPrivate(String id) async {
+    if (_privateOpen || !_canOpenPrivate(id)) return;
+    setState(() => _privateOpen = true);
+    try {
+      if (FirebaseAuth.instance.currentUser == null ||
+          FirebaseAuth.instance.currentUser!.isAnonymous) {
+        final navigator = Navigator.of(context);
+        final source = ModalRoute.of(context);
+        await navigator.pushNamed('/sign-in');
+        final user = FirebaseAuth.instance.currentUser;
+        if (user == null || user.isAnonymous || source?.isCurrent != true)
+          return;
+        if (!mounted ||
+            _currentAvatarId != id ||
+            (source?.settings.name == '/' && !widget.publicEntry)) {
+          // Signing in on the guest landing replaces that feed with the account's home.
+          if (navigator.mounted)
+            navigator.pushNamed(
+              publicFeedPath(id),
+              arguments: PrivateChatVisit(),
+            );
+          return;
+        }
+      }
+      if (!mounted || !_canOpenPrivate(id)) return;
+      _explorerTimer?.cancel();
+      final draft = _privateDrafts.putIfAbsent(id, PrivateChatVisit.new);
+      await openPrivateAvatar(context, id, draft);
+    } finally {
+      if (mounted) setState(() => _privateOpen = false);
+    }
+  }
+
+  Future<void> _openTimelineOverlay(
+    AvatarData avatar,
+    String displayName,
+  ) async {
     if (!mounted) return;
     await showModalBottomSheet(
       context: context,
@@ -1210,7 +1448,11 @@ class ExploreScreenState extends State<ExploreScreen> {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
-      builder: (ctx) => TimelineItemsSheet(avatarId: avatarId),
+      builder: (ctx) => TimelineItemsSheet(
+        avatarId: avatar.id,
+        avatarName: displayName,
+        avatarPhoto: avatar.setupPhotoUrl,
+      ),
     );
   }
 
@@ -2745,183 +2987,160 @@ class _SocialMenuSourceState extends State<_SocialMenuSource> {
   );
 }
 
-class AvatarSearchDelegate extends SearchDelegate<String> {
+class _AvatarSearch extends StatefulWidget {
+  const _AvatarSearch({
+    required this.favoriteIds,
+    required this.toggleFavorite,
+  });
   final Set<String> favoriteIds;
-  final Function(String) toggleFavorite;
-
-  AvatarSearchDelegate(this.favoriteIds, this.toggleFavorite);
-
-  String? _activeTerm;
-  late PublicAvatarPages _profiles;
-
+  final Future<void> Function(String) toggleFavorite;
   @override
-  String get searchFieldLabel => 'Avatar suchen...';
+  State<_AvatarSearch> createState() => _AvatarSearchState();
+}
 
-  @override
-  ThemeData appBarTheme(BuildContext context) {
-    return ThemeData(
-      appBarTheme: const AppBarTheme(
-        backgroundColor: Colors.black,
-        elevation: 0,
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.5)),
-      ),
-      textTheme: const TextTheme(
-        titleLarge: TextStyle(color: Colors.white, fontSize: 18),
-      ),
-    );
+class _AvatarSearchState extends State<_AvatarSearch> {
+  final _query = TextEditingController();
+  String _term = '';
+  PublicAvatarPages? _pages;
+
+  void _search(String value) {
+    final term = value.trim().toLowerCase();
+    if (term == _term) return;
+    setState(() {
+      _term = term;
+      _pages = term.isEmpty ? null : PublicAvatarService.searchNames(term);
+    });
   }
 
   @override
-  List<Widget> buildActions(BuildContext context) {
-    return [
-      // Kreuz löscht nur den Text, schließt NICHT die Suche
-      if (query.isNotEmpty)
-        IconButton(
-          icon: const Icon(Icons.clear, color: Colors.white),
-          onPressed: () {
-            query = '';
-          },
-        ),
-    ];
+  void dispose() {
+    _query.dispose();
+    super.dispose();
   }
 
   @override
-  Widget buildLeading(BuildContext context) {
-    // Return-Arrow nur sichtbar wenn KEIN Text eingegeben
-    if (query.isEmpty) {
-      return IconButton(
-        icon: const Icon(Icons.arrow_back, color: Colors.white),
-        onPressed: () => close(context, ''),
-      );
-    }
-    // Sonst: Lupe-Icon
-    return const Padding(
-      padding: EdgeInsets.all(12.0),
-      child: Icon(Icons.search, color: Colors.white),
-    );
-  }
-
-  @override
-  Widget buildResults(BuildContext context) {
-    return _buildSearchResults();
-  }
-
-  @override
-  Widget buildSuggestions(BuildContext context) {
-    return _buildSearchResults();
-  }
-
-  Widget _buildSearchResults() {
-    final term = query.trim().toLowerCase();
-    if (term.isEmpty) {
-      _activeTerm = null;
-      return Container(
-        color: Colors.black,
-        child: Center(
-          child: Text(
-            'Avatar-Namen eingeben...',
-            style: TextStyle(color: Colors.white.withValues(alpha: 0.5)),
+  Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+    final pages = _pages;
+    return SafeArea(
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 430,
+            maxHeight: MediaQuery.sizeOf(context).height * .55,
+          ),
+          child: Material(
+            color: Colors.black.withValues(alpha: .78),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    BackButton(
+                      color: Colors.white,
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: _query,
+                        autofocus: true,
+                        onChanged: _search,
+                        textInputAction: TextInputAction.search,
+                        decoration: InputDecoration(
+                          hintText: loc.t('avatars.searchHint'),
+                          border: InputBorder.none,
+                        ),
+                      ),
+                    ),
+                    if (_term.isNotEmpty)
+                      IconButton(
+                        icon: const Icon(Icons.clear),
+                        tooltip: MaterialLocalizations.of(
+                          context,
+                        ).deleteButtonTooltip,
+                        onPressed: () {
+                          _query.clear();
+                          _search('');
+                        },
+                      ),
+                  ],
+                ),
+                if (pages != null)
+                  Flexible(
+                    child: StreamBuilder<List<AvatarData>?>(
+                      key: ValueKey(_term),
+                      stream: pages.results,
+                      builder: (context, snap) {
+                        if (snap.hasError)
+                          return IconButton(
+                            onPressed: pages.retry,
+                            tooltip: MaterialLocalizations.of(
+                              context,
+                            ).refreshIndicatorSemanticLabel,
+                            icon: const Icon(Icons.refresh),
+                          );
+                        if (!snap.hasData)
+                          return const LinearProgressIndicator();
+                        final avatars = snap.data!;
+                        if (avatars.isEmpty && !pages.hasMore)
+                          return Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Text(loc.t('campaignAdmin.artist.empty')),
+                          );
+                        return ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: avatars.length + (pages.hasMore ? 1 : 0),
+                          itemBuilder: (context, index) {
+                            if (index == avatars.length)
+                              return TextButton.icon(
+                                onPressed: pages.loadMore,
+                                icon: const Icon(Icons.expand_more),
+                                label: Text(
+                                  MaterialLocalizations.of(
+                                    context,
+                                  ).nextPageTooltip,
+                                ),
+                              );
+                            final avatar = avatars[index];
+                            final photo = avatar.setupPhotoUrl;
+                            return ListTile(
+                              leading: CircleAvatar(
+                                backgroundImage: photo == null
+                                    ? null
+                                    : NetworkImage(photo),
+                                child: photo == null
+                                    ? const Icon(Icons.person)
+                                    : null,
+                              ),
+                              title: Text(avatar.displayName),
+                              subtitle: avatar.role == null
+                                  ? null
+                                  : Text(avatar.role!),
+                              trailing: IconButton(
+                                icon: Icon(
+                                  widget.favoriteIds.contains(avatar.id)
+                                      ? Icons.bookmark
+                                      : Icons.bookmark_border,
+                                  color: Colors.white,
+                                ),
+                                tooltip: loc.t('navigation.favorites'),
+                                onPressed: () async {
+                                  await widget.toggleFavorite(avatar.id);
+                                  if (mounted) setState(() {});
+                                },
+                              ),
+                              onTap: () => Navigator.of(context).pop(avatar.id),
+                            );
+                          },
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
-      );
-    }
-
-    if (_activeTerm != term) {
-      _activeTerm = term;
-      _profiles = PublicAvatarService.searchNames(term);
-    }
-    final pages = _profiles;
-    return Container(
-      color: Colors.black,
-      child: StreamBuilder<List<AvatarData>?>(
-        key: ValueKey(term),
-        stream: pages.results,
-        builder: (context, snapshot) {
-          if (snapshot.hasError) {
-            return Center(
-              child: IconButton(
-                onPressed: pages.retry,
-                icon: const Icon(Icons.refresh),
-                tooltip: MaterialLocalizations.of(
-                  context,
-                ).refreshIndicatorSemanticLabel,
-              ),
-            );
-          }
-          if (!snapshot.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-
-          final avatars = snapshot.data!;
-
-          if (avatars.isEmpty && !pages.hasMore) {
-            return Center(
-              child: Text(
-                'Keine Avatare gefunden',
-                style: TextStyle(color: Colors.white.withValues(alpha: 0.6)),
-              ),
-            );
-          }
-
-          return ListView.builder(
-            itemCount: avatars.length + (pages.hasMore ? 1 : 0),
-            itemBuilder: (context, index) {
-              if (index == avatars.length) {
-                return TextButton.icon(
-                  onPressed: pages.loadMore,
-                  label: Text(
-                    MaterialLocalizations.of(context).nextPageTooltip,
-                  ),
-                  icon: const Icon(Icons.expand_more, color: Colors.white),
-                );
-              }
-              final avatar = avatars[index];
-              final isFavorite = favoriteIds.contains(avatar.id);
-
-              return ListTile(
-                leading: CircleAvatar(
-                  backgroundImage: avatar.avatarImageUrl != null
-                      ? NetworkImage(avatar.avatarImageUrl!)
-                      : null,
-                  child: avatar.avatarImageUrl == null
-                      ? Text(avatar.firstName[0].toUpperCase())
-                      : null,
-                ),
-                title: Text(
-                  '${avatar.firstName} ${avatar.lastName ?? ''}',
-                  style: const TextStyle(color: Colors.white),
-                ),
-                subtitle: avatar.role != null
-                    ? Text(
-                        avatar.role!,
-                        style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.6),
-                        ),
-                      )
-                    : null,
-                trailing: IconButton(
-                  icon: Icon(
-                    isFavorite ? Icons.favorite : Icons.favorite_border,
-                    color: isFavorite ? Colors.red : Colors.white,
-                  ),
-                  onPressed: () => toggleFavorite(avatar.id),
-                ),
-                onTap: () {
-                  close(context, '');
-                  final homeNav = context
-                      .findAncestorStateOfType<HomeNavigationScreenState>();
-                  if (homeNav != null) {
-                    homeNav.openChat(avatar.id);
-                  } else {
-                    pushAvatarChat(context, avatar.id);
-                  }
-                },
-              );
-            },
-          );
-        },
       ),
     );
   }

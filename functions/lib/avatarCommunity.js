@@ -1,0 +1,133 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.avatarCommunity = void 0;
+exports.changeCommunity = changeCommunity;
+const admin = __importStar(require("firebase-admin"));
+const https_1 = require("firebase-functions/v2/https");
+const avatarPublication_1 = require("./avatarPublication");
+const mediaPricing_1 = require("./mediaPricing");
+function commentKey(value) {
+    return typeof value === 'string' && /^[A-Za-z0-9]{20}$/.test(value);
+}
+async function changeCommunity(db, uid, input, accountName) {
+    const { avatarId, action, rootId } = input;
+    if (!(0, mediaPricing_1.validMediaId)(avatarId) || (rootId !== undefined && !commentKey(rootId))) {
+        throw new https_1.HttpsError('invalid-argument', 'Invalid feed target.');
+    }
+    const avatar = db.collection('avatars').doc(avatarId);
+    const feed = avatar.collection('community').doc('feed');
+    const threads = feed.collection('threads');
+    const root = rootId ? threads.doc(rootId) : undefined;
+    return db.runTransaction(async (tx) => {
+        var _a, _b;
+        const profile = await tx.get(avatar);
+        if (!profile.exists || profile.get('deleting'))
+            throw new https_1.HttpsError('not-found', 'Avatar unavailable.');
+        if (action === 'settings') {
+            if (profile.get('userId') !== uid)
+                throw new https_1.HttpsError('permission-denied', 'Owner required.');
+            if ((input.setting !== 'visible' && input.setting !== 'compose') || typeof input.value !== 'boolean') {
+                throw new https_1.HttpsError('invalid-argument', 'Invalid setting.');
+            }
+            tx.set(feed, { [input.setting]: input.value }, { merge: true });
+            return;
+        }
+        if (!(0, avatarPublication_1.isLiveAvatar)(profile)) {
+            throw new https_1.HttpsError('permission-denied', 'Avatar unavailable.');
+        }
+        const settings = await tx.get(feed);
+        if ((root || action === 'comment') && settings.get('visible') === false) {
+            throw new https_1.HttpsError('permission-denied', 'Comments are hidden.');
+        }
+        const target = root !== null && root !== void 0 ? root : feed;
+        if (root && !(await tx.get(target)).exists)
+            throw new https_1.HttpsError('not-found', 'Comment unavailable.');
+        if (action === 'heart' && typeof input.liked === 'boolean') {
+            const heart = feed.collection('viewers').doc(uid).collection('hearts').doc(rootId !== null && rootId !== void 0 ? rootId : 'entry');
+            if ((await tx.get(heart)).exists === input.liked)
+                return;
+            if (input.liked)
+                tx.create(heart, { liked: true });
+            else
+                tx.delete(heart);
+            tx.set(target, { hearts: admin.firestore.FieldValue.increment(input.liked ? 1 : -1) }, { merge: true });
+            return;
+        }
+        if (action !== 'comment' || !commentKey(input.requestId) ||
+            typeof input.text !== 'string' || (!root && !input.text.trim()) || input.text.trim().length > 1200 ||
+            (input.replyTo !== undefined && (!root || !commentKey(input.replyTo)))) {
+            throw new https_1.HttpsError('invalid-argument', 'Invalid comment.');
+        }
+        if (settings.get('compose') === false)
+            throw new https_1.HttpsError('permission-denied', 'Comments are closed.');
+        const text = input.text.trim();
+        const ref = threads.doc(input.requestId);
+        // Keep login IDs out of public documents. The receipt also binds retries to their original content.
+        const receipt = (0, mediaPricing_1.mediaKey)([uid, avatarId, input.requestId, text, rootId !== null && rootId !== void 0 ? rootId : '', (_a = input.replyTo) !== null && _a !== void 0 ? _a : '']);
+        const privateReceipt = feed.collection('receipts').doc(input.requestId);
+        const previous = await tx.get(privateReceipt);
+        if (previous.exists) {
+            if (previous.get('digest') === receipt)
+                return;
+            throw new https_1.HttpsError('already-exists', 'Comment ID already used.');
+        }
+        const person = await tx.get(db.collection('users').doc(uid));
+        const display = [person.get('displayName'), accountName].find(name => typeof name === 'string' && name.trim());
+        const author = display ? Array.from(display.trim()).slice(0, 80).join('') : '';
+        let replyToName;
+        if (root) {
+            const parent = input.replyTo ? threads.doc(input.replyTo) : root;
+            const parentRow = await tx.get(parent);
+            if (!parentRow.exists || (await tx.get(root)).get('parentCommentId') ||
+                (parent.id !== root.id && parentRow.get('parentCommentId') !== root.id)) {
+                throw new https_1.HttpsError('not-found', 'Reply target unavailable.');
+            }
+            replyToName = (_b = parentRow.get('displayName')) !== null && _b !== void 0 ? _b : '';
+        }
+        tx.create(privateReceipt, { digest: receipt });
+        tx.create(ref, { comment: text, displayName: author, createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            ...(root ? { parentCommentId: root.id, replyToName } : {}) });
+        tx.set(feed, { comments: admin.firestore.FieldValue.increment(1) }, { merge: true });
+    });
+}
+exports.avatarCommunity = (0, https_1.onCall)({ region: 'us-central1' }, async ({ auth, data }) => {
+    var _a;
+    if (!auth || ((_a = auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) === 'anonymous')
+        throw new https_1.HttpsError('unauthenticated', 'Sign in.');
+    await changeCommunity(admin.firestore(), auth.uid, data !== null && data !== void 0 ? data : {}, auth.token.name);
+    return { ok: true };
+});
+//# sourceMappingURL=avatarCommunity.js.map

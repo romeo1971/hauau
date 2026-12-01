@@ -90,7 +90,8 @@ def authorize_diagnostics(request: Request):
 
 
 async def authorize_avatar(request: Request):
-    uid = verified_firebase_token(request)["uid"]
+    token = verified_firebase_token(request)
+    uid = token["uid"]
     try:
         data = dict(request.query_params) if request.method == "GET" else await request.json()
     except ValueError:
@@ -102,7 +103,7 @@ async def authorize_avatar(request: Request):
         raise HTTPException(403, "Avatar access denied")
     avatar = db.collection("avatars").document(aid).get().to_dict() or {}
     public_chat = request.url.path in ("/avatar/chat", "/avatar/chat/history", "/avatar/info", "/livekit/token")
-    if not can_read_avatar(db, avatar, uid, allow_public=public_chat):
+    if not can_read_avatar(db, avatar, uid, allow_public=public_chat and token.get("firebase", {}).get("sign_in_provider") != "anonymous"):
         raise HTTPException(403, "Avatar access denied")
     request.state.avatar = avatar
 
@@ -160,9 +161,7 @@ GPT_SYSTEM_PROMPT = os.getenv(
         "2) Nutze die zur Frage passenden Profilangaben und Wissensquellen. "
         "3) Bei allgemeinen Sachfragen darfst du dein Weltwissen verwenden. "
         "4) Keine Meta-Sätze wie 'Ich habe keine spezifischen Informationen ...' oder Hinweise auf Datenbanken/Kontextquellen. "
-        "5) Antworte flüssig und natürlich in EINEM kurzen Satz (max. 1–2 Sätze). "
-        "6) Bei sehr allgemeinen Eingaben (nur Stichwort), stelle genau EINE kurze, smarte Rückfrage oder biete 1–2 naheliegende Optionen an. "
-        "7) Antworte in der Sprache der Nutzerfrage (Spiegeln). Wenn unklar, antworte auf Deutsch."
+        "5) Antworte in der Sprache der Nutzerfrage (Spiegeln). Wenn unklar, antworte auf Deutsch."
     ),
 )
 
@@ -2069,7 +2068,10 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
         try:
             prompt = (
                 "Ermittle Hauptsprache des folgenden Textes. Antworte NUR als kompaktes JSON:"
-                " {\"lang\":\"<iso-639-1>\",\"is_mixed\":true|false}.\n"
+                " {\"lang\":\"<iso-639-1>\",\"is_mixed\":true|false,\"depth\":1|2}.\n"
+                "Standard ist depth=1 für Auskunft, offene Empfehlung, Plauderei oder ausdrücklich kurze Antwort,"
+                " auch bei vielen möglichen Antworten. Beispiel: Welche Laufschuhe kaufen? → 1."
+                " depth=2 wenn die Aufgabe Begründung, Vergleich, mehrere Teilantworten, Schritte oder wichtige Nuancen erfordert.\n"
                 f"User-Sprache: {user_lang_hint or 'unbekannt'}.\n"
                 "Definition is_mixed: true NUR wenn >50% der Tokens in der User-Sprache sind,"
                 " aber es klar erkennbare Fremdsprach-Teile gibt. Andernfalls false."
@@ -2078,7 +2080,7 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
             comp = mistral_client.chat.complete(
                 model=MISTRAL_MODEL,
                 messages=[
-                    {"role": "system", "content": "Du bist ein präziser Sprachdetektor. Antworte nur mit JSON."},
+                    {"role": "system", "content": "Bestimme Sprache und erforderliche Antworttiefe. Antworte nur mit JSON."},
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0,
@@ -2088,7 +2090,7 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
             data = json.loads(raw)
             lang = str(data.get("lang", "")).lower()[:5]
             is_mixed = bool(data.get("is_mixed", False))
-            return {"lang": lang, "is_mixed": is_mixed}
+            return {"lang": lang, "is_mixed": is_mixed, "depth": data.get("depth")}
         except Exception:
             # Fallback: Heuristik für nicht-lateinische Schriften
             txt = (text or "")
@@ -2258,7 +2260,7 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
             elif r in ("freund",):
                 system += " Sprich locker und freundlich, wie ein guter Freund."
             elif r in ("lehrer_coach",):
-                system += " Erkläre verständlich in kleinen Schritten; max. 1-2 Punkte."
+                system += " Erkläre verständlich in kleinen Schritten."
             elif r in ("pfarrer",):
                 system += " Antworte seelsorgerlich, diskret und ohne Wertung."
             elif r in ("psychiater", "seelsorger"):
@@ -2275,17 +2277,27 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
         pass
 
     # 3) Mistral Chat (keine Content-Moderation)
+    system += (
+        " Beginne direkt mit der Antwort. Beziehe deine Biografie nur ein, wenn sie zur Frage beiträgt."
+        " Lass Floskeln, Wiederholungen und ungefragte Zusatztipps weg."
+        " Frage nur nach, wenn die fehlende Angabe die Antwort wesentlich ändern würde."
+    )
     try:
-        comp = mistral_client.chat.complete(
-            model=MISTRAL_MODEL,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_msg},
-            ],
-            temperature=0.2,
-            max_tokens=120,
+        brief = str(cls_result.get("depth")) != "2"
+        instruction = (
+            "Antworte in einem einzigen kurzen Satz mit möglichst höchstens 20 Wörtern."
+            " Bei Empfehlungen nenne direkt eine konkrete Wahl." if brief else
+            "Gib zuerst die Kernaussage. Bei einem Vergleich folgt pro gefragtem Kriterium ein kurzer Satz"
+            " mit dem entscheidenden Unterschied. Bei einer Anleitung erkläre die nötigen Schritte."
+            " Verzichte auf eine abschließende Wiederholung."
         )
-        answer = comp.choices[0].message.content.strip()
+        choice = mistral_client.chat.complete(
+            model=MISTRAL_MODEL,
+            messages=[{"role": "system", "content": system + " " + instruction},
+                      {"role": "user", "content": user_msg}],
+            temperature=0.2, max_tokens=80 if brief else 500,
+        ).choices[0]
+        answer = choice.message.content.strip()
         # Nachbearbeitung: konsequent Ich‑Form erzwingen (ersetzt Avatar‑Name → Ich)
         answer = _rewrite_avatar_pronouns(answer, visible_names)
 

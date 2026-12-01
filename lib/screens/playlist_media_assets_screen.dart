@@ -90,7 +90,11 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     );
     final rows = widget.playlistId == null
         ? <Map<String, dynamic>>[]
-        : await _playlistSvc.listAssets(widget.avatarId, widget.playlistId!);
+        : await _playlistSvc.listAssets(
+            widget.avatarId,
+            widget.playlistId!,
+            visit: AvatarSectionSession.lookup(widget.avatarId),
+          );
     if (!mounted) return;
     _links = PlaylistMediaLinks(list, rows);
     final visit = AvatarSectionSession.lookup(widget.avatarId);

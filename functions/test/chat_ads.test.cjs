@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {chatAdContext, reserveChatAd, reportDisplayedChatAd} = require('../lib/chatAdProvider');
+const {reserveChatAd, reportDisplayedChatAd} = require('../lib/chatAdProvider');
 
 test('the published profile contains the short bio and keeps targeting fields private', () => {
   const {projectPublicAvatar} = require('../lib/publicAvatarDirectory');
@@ -12,68 +12,49 @@ test('the published profile contains the short bio and keeps targeting fields pr
   assert.equal('shortBio' in projectPublicAvatar('fixture', {...data, shortBio:''}), false);
 });
 
-test('a reservation does not send an impression or disclose the entire conversation', async t => {
-  const calls = [];
-  const ad = {headline:'Walks', cta:'Open', description:'Outdoors', clickUrl:'https://example.invalid/ad', trackingId:'reserved'};
-  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
-    calls.push({url, body: JSON.parse(init.body), authorization:init.headers.Authorization});
-    return {ok:true, json:async () => ({filled:true, ad})};
+function mockKey(t, name, value = 'local-fixture') {
+  const prior = process.env[name];
+  process.env[name] = value;
+  t.after(() => {
+    if (prior === undefined) delete process.env[name];
+    else process.env[name] = prior;
   });
-  const pool = {sport:'Tennis', animal:'Fuchs', future:'Raumfahrt', charity:'Tierheim',
-    favorites:['DIY', 'Healthy Food', 'not an option']};
-  const reserve = (question, answer, topics) => reserveChatAd('fixture', chatAdContext(question, answer, topics), 'opaque');
-  const result = await reserve('Laufschuhe? fan@example.invalid ' + 'x'.repeat(600),
-    'Beim Joggen ist die Passform wichtig.', pool);
-  assert.equal(result.creative.headline, 'Walks');
-  assert.equal(result.trackingId, 'reserved');
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].body.query, 'laufschuhe, Tennis, Fuchs, Raumfahrt, Tierheim, Healthy Food, DIY');
-  assert.equal(calls[0].body.format, 'suffix');
-  assert.equal(calls[0].authorization, 'Bearer fixture');
-  assert.equal(calls[0].body.response, 'laufschuhe');
-  assert.match(calls[0].url, /\/v1\/bid$/);
-  await reportDisplayedChatAd('fixture', result.trackingId);
-  assert.match(calls[1].url, /\/v1\/events$/);
-  assert.deepEqual(calls[1].body, {type:'impression', trackingId:'reserved'});
-  await reserve('Hallo!', 'Hallo, wie geht es dir?', pool);
-  assert.equal(calls[2].body.query, 'Tennis, Fuchs, Raumfahrt, Tierheim, Healthy Food, DIY');
-  await reserve('Kennst du Sternkarten?', 'Sternkarten zeigen den Nachthimmel.');
-  assert.equal(calls[3].body.query, 'sternkarten');
-  fetch.mock.mockImplementation(async () => ({ok:true, json:async () => ({filled:true, ad:{...ad, trackingId:undefined}})}));
-  const untracked = await reserve('q','a');
-  assert.equal(untracked.creative.headline, ad.headline);
-  assert.equal(untracked.trackingId, null);
-  fetch.mock.mockImplementation(async () => Response.json({filled:false, requestId:'test-request'}));
-  assert.deepEqual(await reserve('q','a'), {delivered:false, providerRequestId:'test-request'});
-  fetch.mock.mockImplementation(async () => ({ok:true, json:async () => ({filled:true, ad:{...ad, clickUrl:'javascript:invalid'}})}));
-  assert.deepEqual(await reserve('q','a'), {delivered:true});
-  fetch.mock.mockImplementation(async () => ({ok:false}));
+}
+
+test('the bid preserves the exact question and reply, and only a displayed ad sends an impression', async t => {
+  const bids = [], displays = [];
+  const ad = {headline:'Golf', cta:'Open', description:'Equipment', clickUrl:'https://example.invalid/ad', trackingId:'reserved'};
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(init.headers.Authorization,'Bearer fixture');
+    if (url === 'https://api.tryagentads.com/v1/events') { displays.push(body); return new Response(); }
+    assert.equal(url,'https://api.tryagentads.com/v1/bid');
+    bids.push(body);
+    return Response.json({filled:true,ad});
+  });
+  const context = {query:'Welche Golfschläger kaufen?', response:'  **Driver** oder Eisen?\n' + 'Probier einen Schläger aus. '.repeat(24)};
+  const result = await reserveChatAd('fixture',context,'opaque');
+  assert.equal(result.creative.headline,'Golf');
+  assert.equal(result.trackingId,'reserved');
+  assert.equal(bids.length,1);
+  assert.equal(bids[0].query,context.query);
+  assert.equal(bids[0].response,context.response);
+  assert.equal(bids[0].format,'suffix');
+  assert.equal(bids[0].context.responseLength,bids[0].response.length);
+  assert.equal(displays.length,0);
+  await reportDisplayedChatAd('fixture',result.trackingId);
+  assert.deepEqual(displays,[{type:'impression',trackingId:'reserved'}]);
+  fetch.mock.mockImplementation(async () => Response.json({filled:true,ad:{...ad,trackingId:undefined}}));
+  assert.equal((await reserveChatAd('fixture',context,'opaque')).trackingId,null);
+  fetch.mock.mockImplementation(async () => Response.json({filled:true,ad:{...ad,clickUrl:'javascript:invalid'}}));
+  assert.equal((await reserveChatAd('fixture',context,'opaque')).creative,undefined);
+  fetch.mock.mockImplementation(async () => new Response('',{status:403}));
   await assert.rejects(reportDisplayedChatAd('fixture','reserved'));
 });
 
-test('generic turns use the whole avatar pool; a named sport supplements it', () => {
-  const pool = {sport:'Golf', animal:'Gorilla', future:'Roboter', charity:'Tierschutz'};
-  for (const question of ['sehr cool', 'Hast Du hobies was findest du gut?']) {
-    const context = chatAdContext(question, 'Cool, was findest du gut?', pool);
-    assert.equal(context.query, 'Golf, Gorilla, Roboter, Tierschutz');
-    assert.equal(context.response, context.query);
-    assert.equal(context.avatarTopicCount, 4);
-    assert.equal(context.chatTopicCount, 0);
-  }
-  const tennis = chatAdContext('Spielst du Tennis?', 'Das macht Spaß.', pool);
-  assert.equal(tennis.query, 'tennis, Golf, Gorilla, Roboter, Tierschutz');
-  assert.equal(tennis.response, 'tennis');
-  assert.equal(tennis.chatTopicCount, 1);
-  assert.equal(chatAdContext('Tennis?', 'Ja.', {sport:'Tennis'}).query, 'Tennis');
-  for (const word of ['Golf', 'Gorillas', 'Roboter']) {
-    const result = chatAdContext(word + '?', 'Ja!', {sport:'Tennis'});
-    assert.equal(result.query, word.toLowerCase() + ', Tennis');
-    assert.equal(result.chatTopicCount, 1);
-  }
-});
 
 test('timeouts, network, HTTP and malformed responses are distinguishable from explicit no-fill', async t => {
-  const context = chatAdContext('q', 'a');
+  const context = {query:'q',response:'a'};
   const reserve = () => reserveChatAd('fixture', context, 'opaque');
   const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', {status:403}));
   await assert.rejects(reserve, {kind:'http', httpStatus:403});
@@ -101,23 +82,28 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
   const db = app.firestore(), uid = randomUUID(), avatarId = randomUUID(), turnId = randomUUID();
   const auth = {uid}, data = {avatarId, turnId, action:'reserve', session:randomUUID()};
   const run = (extra = {}, user = auth) => chatAdPlacement.run({auth:user, data:{...data, ...extra}});
+  mockKey(t,'AGENTADS_PUBLISHER_KEY');
+  mockKey(t,'HAUAU_AGENTADS_ENABLED','true');
   const bids = [], displays = [];
-  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+  let nextBid;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
     const body = JSON.parse(init.body);
     if (url.endsWith('/v1/events')) { displays.push(body); return {ok:true}; }
     assert.equal(new URL(url).pathname, '/v1/bid');
     bids.push(body);
-    return {ok:true, json:async () => ({filled:true, ad:{headline:'Example', description:'', cta:'Open',
-      clickUrl:'https://example.invalid/', trackingId:turnId}})};
+    if (nextBid) return nextBid;
+    return Response.json({filled:true, ad:{headline:'Example', description:'', cta:'Open',
+      clickUrl:'https://example.invalid/', trackingId:turnId}});
   });
-  process.env.AGENTADS_PUBLISHER_KEY = 'local-fixture';
   const chat = db.collection('avatarUserChats').doc(uid + '_' + avatarId);
   await db.collection('avatars').doc(avatarId).set({userId:uid, chatAdTopics:{sport:'Tennis'}});
   await db.collection('avatars').doc(randomUUID()).set({userId:uid, chatAdTopics:{sport:'Volleyball'}});
   assert.deepEqual(await run(), {});
-  const turn = await beginChatTurn(chat, uid, avatarId, turnId, 'Actual fixture question');
+  const question = 'Welche Golfschläger kaufen?';
+  const answer = 'Für den Einstieg empfehle ich ein **Eisen-Set** und einen Putter.';
+  const turn = await beginChatTurn(chat, uid, avatarId, turnId, question);
   assert.deepEqual(await run(), {});
-  await turn.finish('Actual fixture answer', [], 1, false);
+  await turn.finish(answer, [], 1, false);
   assert.deepEqual(await run({}, {uid:'different-user'}), {});
   const period = new Date().toISOString().slice(0,7);
   const before = await chatAdReport(period);
@@ -125,8 +111,8 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
   const ticket = responses.find(r => r.ticket)?.ticket;
   assert.ok(ticket);
   assert.equal(bids.length, 1);
-  assert.match(bids[0].query, /Tennis/);
-  assert.doesNotMatch(bids[0].query, /Volleyball/);
+  assert.equal(bids[0].query, question);
+  assert.equal(bids[0].response, answer);
   assert.equal(displays.length, 0);
   await run({action:'displayed', ticket:'f'.repeat(36)});
   assert.equal(displays.length, 0);
@@ -136,14 +122,14 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
   for (const metric of ['requests','delivered','displayed']) assert.equal(after[metric]-before[metric], 1);
   assert.deepEqual(before.statement, after.statement);
   for (const [response, status, expected] of [
-    [Response.json({filled:false, requestId:'known-request'}), 'noFill', {providerRequestId:'known-request'}],
+    [Response.json({filled:false, requestId:'known-request'}), 'noFill', {providerRequestId:'known-request',providerHttpStatus:200,providerFilled:false}],
     [Response.json({}), 'unconfirmed', {bidError:'invalidResponse', providerHttpStatus:200}],
     [new Response('', {status:401}), 'unconfirmed', {bidError:'http', providerHttpStatus:401}],
   ]) {
     const nextId = randomUUID();
     const nextTurn = await beginChatTurn(chat, uid, avatarId, nextId, 'Hallo');
     await nextTurn.finish('Hallo', [], 1, false);
-    fetch.mock.mockImplementationOnce(async () => response);
+    nextBid = response;
     assert.deepEqual(await run({turnId:nextId}), {});
     const {mediaKey} = require('../lib/mediaPricing');
     const row = await db.collection('agentAdsMonths').doc(period).collection('turns')
@@ -151,10 +137,23 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
     assert.equal(row.get('bidStatus'), status);
     assert.equal(row.get('delivered'), false);
     assert.equal(row.get('displayed'), false);
-    assert.equal(row.get('avatarTopicCount'), 1);
-    assert.equal(row.get('chatTopicCount'), 0);
+    assert.equal(row.get('providerAttempted'), true);
     for (const [field, value] of Object.entries(expected)) assert.equal(row.get(field), value);
   }
+  const requestsBefore = (await chatAdReport(period)).requests;
+  const bidCount = bids.length;
+  for (const change of ['editReply','removeReply','revokeAvatar']) {
+    const id = randomUUID();
+    const turn = await beginChatTurn(chat,uid,avatarId,id,question);
+    await turn.finish(answer,[],1,false);
+    const reply = chat.collection('messages').doc('a-' + id);
+    if (change === 'editReply') await reply.update({content:'Manually edited answer'});
+    if (change === 'removeReply') await reply.delete();
+    if (change === 'revokeAvatar') await db.collection('avatars').doc(avatarId).update({deleting:true});
+    assert.deepEqual(await run({turnId:id}),{});
+  }
+  assert.equal(bids.length,bidCount);
+  assert.equal((await chatAdReport(period)).requests,requestsBefore);
   const statement = {period:'2000-01', micros:0, reference:'Local fixture', revision:0};
   await reconcileChatAdReport(uid, statement);
   await reconcileChatAdReport(uid, statement);

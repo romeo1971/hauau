@@ -1,0 +1,64 @@
+import {Gravity} from '@gravity-ai/api';
+import {createHash} from 'node:crypto';
+import * as admin from 'firebase-admin';
+import {onRequest} from 'firebase-functions/v2/https';
+import {authorizeAvatar} from './avatarHttpAccess';
+import {mediaKey} from './mediaPricing';
+
+const placement = 'hauau-web-chat-unter-eingabe';
+const gravity = new Gravity({production: false, alwaysReturn: true, supportsSpec: false, enableFrames: false});
+
+function trackingUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+  } catch { /* Missing tracking data makes this ad unusable. */ }
+  return undefined;
+}
+
+export const gravityChatAd = onRequest({region: 'us-central1', cors: true, invoker: 'public',
+  secrets: ['GRAVITY_API_KEY']}, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (req.method !== 'POST') { res.sendStatus(405); return; }
+  const {userId, avatarId, turnId, locale, timezone} = req.body ?? {};
+  if (typeof turnId !== 'string' || !/^[\w-]{16,80}$/.test(turnId)) { res.sendStatus(400); return; }
+  const access = await authorizeAvatar(req, res, userId, avatarId, true);
+  if (!access) return;
+  if (!process.env.GRAVITY_API_KEY) { res.status(503).json({status: 'unconfigured'}); return; }
+  const db = admin.firestore();
+  const chat = db.collection('avatarUserChats').doc(access.uid + '_' + avatarId);
+  const turn = chat.collection('turns').doc(turnId);
+  const reservation = turn.collection('ads').doc('gravity');
+  // Both Hauau chat backends claim the turn before starting their LLM call.
+  const input = await db.runTransaction(async tx => {
+    const [receipt, question, previous] = await tx.getAll(turn, chat.collection('messages').doc('u-' + turnId), reservation);
+    if (!receipt.exists) return {pending: true} as const;
+    if (!['processing','done'].includes(receipt.get('state')) || previous.exists ||
+        !receipt.createTime || Date.now() - receipt.createTime.toMillis() > 10 * 60_000) return null;
+    const content = question.get('content');
+    if (typeof content !== 'string' || createHash('sha256').update(content).digest('hex') !== receipt.get('digest')) return null;
+    tx.create(reservation, {requestedAt: admin.firestore.FieldValue.serverTimestamp()});
+    return {content} as const;
+  });
+  if (!input) { res.sendStatus(204); return; }
+  if ('pending' in input) { res.status(202).json({status: 'pending'}); return; }
+  const result = await gravity.getAds({
+    headers: req.headers, socket: req.socket,
+    body: {gravity_context: {
+      user: {id: mediaKey(['gravity-user', access.uid])},
+      sessionId: mediaKey(['gravity-chat', access.uid, avatarId]),
+      device: {ua: req.get('user-agent') || '', locale: typeof locale === 'string' ? locale.slice(0,40) : '',
+        timezone: typeof timezone === 'string' ? timezone.slice(0,80) : ''},
+    }},
+  }, [{role: 'user', content: input.content}], [{placement: 'below_response', placement_id: placement}]);
+  const ad = result.ads[0];
+  const clickUrl = trackingUrl(ad?.clickUrl), impressionUrl = trackingUrl(ad?.impUrl);
+  const headline = ad?.title?.trim() || ad?.brandName?.trim() || ad?.adText?.trim();
+  console.info('Gravity test ad', {providerStatus: result.status, ads: result.ads.length});
+  if (!headline || !clickUrl || !impressionUrl) {
+    res.status(200).json({providerStatus: result.status}); return;
+  }
+  res.json({providerStatus: result.status, creative: {headline, description: ad.adText ?? '', cta: ad.cta ?? '',
+    brand: ad.brandName ?? '', clickUrl}, impressionUrl});
+});

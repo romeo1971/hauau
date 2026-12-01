@@ -5,6 +5,7 @@ import 'package:firebase_storage/firebase_storage.dart';
 import '../models/media_models.dart';
 import '../models/profile_media.dart';
 import 'gallery_media_upload.dart';
+import 'avatar_section_session.dart';
 import 'media_service.dart';
 import 'profile_media_update.dart';
 
@@ -27,10 +28,12 @@ class GalleryUploadRecovery {
     }
   }
 
-  Future<QuerySnapshot<Map<String, dynamic>>> _pending() => _jobs
+  Query<Map<String, dynamic>> get _pendingQuery => _jobs
       .where('ownerUid', isEqualTo: ownerUid)
-      .where('state', whereIn: ['pending', 'ready'])
-      .get(const GetOptions(source: Source.server));
+      .where('state', whereIn: ['pending', 'ready']);
+
+  Future<QuerySnapshot<Map<String, dynamic>>> _pending() =>
+      _pendingQuery.get(const GetOptions(source: Source.server));
 
   /// A second selection of the same bytes can finish a pre-transfer profile
   /// reservation after a page reload. Distinct files keep distinct IDs.
@@ -266,12 +269,23 @@ class GalleryUploadRecovery {
   }
 
   Future<List<AvatarMedia>> resume({
+    AvatarSectionSession? visit,
     Future<bool> Function(GalleryMediaUpload upload)? discardMissing,
     bool profileOnly = false,
     void Function(ProfileMediaUpdate)? onProfileCommitted,
   }) async {
     _checkOwner();
-    final pending = await _pending();
+    final key = '${_jobs.path}/pending';
+    final pending =
+        visit == null ||
+            !visit.hasLiveOwner ||
+            visit.uid != ownerUid ||
+            visit.avatarId != avatarId
+        ? await _pending()
+        : await visit.rows(key, _pendingQuery, fresh: !visit.hasLiveRows(key));
+    if (pending.metadata.isFromCache || pending.metadata.hasPendingWrites) {
+      return [];
+    }
     final recovered = <AvatarMedia>[];
     for (final doc in pending.docs) {
       _checkOwner();

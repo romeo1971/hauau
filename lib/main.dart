@@ -15,10 +15,12 @@ import 'auth_gate.dart';
 import 'widgets/password_gate.dart';
 import 'widgets/account_session_view.dart';
 import 'widgets/deferred_route.dart';
+import 'widgets/playlist_route.dart';
 import 'widgets/responsive_content_wrapper.dart';
 import 'screens/auth_screen.dart';
 import 'services/video_stream_service.dart';
 import 'services/auth_service.dart';
+import 'services/avatar_section_session.dart';
 import 'services/language_service.dart';
 import 'services/localization_service.dart';
 import 'web/web_helpers.dart' as web;
@@ -41,6 +43,7 @@ import 'screens/user_profile_public_screen.dart';
 import 'screens/user_profile_screen.dart' deferred as seller_profile;
 import 'screens/public_avatar_entry_screen.dart';
 import 'models/playlist_models.dart';
+import 'models/avatar_data.dart';
 import 'widgets/legal/privacy.dart';
 import 'widgets/legal/terms.dart';
 import 'widgets/legal/imprint.dart';
@@ -74,6 +77,16 @@ Future<void> bootstrapHauauApp({
   required FirebaseOptions firebaseOptions,
 }) async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (kIsWeb) {
+    final uri = Uri.tryParse(Uri.base.fragment);
+    if (uri != null) {
+      final page =
+          PlaylistPage.match(uri.pathSegments) ??
+          (_legacyPlaylists.containsKey(uri.path) ? PlaylistPage.list : null);
+      (page == null ? _deferredRoutes[uri.path] : _playlistViews[page])
+          ?.preload();
+    }
+  }
   // Hinweis: Keyboard-Assertion ist ein Flutter-Desktop-Issue; kein App-Code-Fix nötig
 
   dotenv.loadFromString(mergeWith: publicClientSettings, isOptional: true);
@@ -105,6 +118,19 @@ Future<void> bootstrapHauauApp({
     // still starten – falls Settings bereits gesetzt wurden
   }
 
+  if (kIsWeb && FirebaseAuth.instance.currentUser != null) {
+    final initial = Uri.tryParse(Uri.base.fragment);
+    if (initial != null && _isOwnerSection(initial)) {
+      final id = PlaylistPage.match(initial.pathSegments) != null
+          ? initial.pathSegments[1]
+          : _legacyPlaylists.containsKey(initial.path)
+          ? web.getSessionStorage('last_playlist_avatar')
+          : initial.queryParameters['avatarId'];
+      if (id != null && id.isNotEmpty && !id.contains('/')) {
+        AvatarSectionSession.forCurrentOwner(id);
+      }
+    }
+  }
   // Web uses Firebase Auth's popup directly. Only native login uses this SDK.
   if (!kIsWeb) await GoogleSignIn.instance.initialize();
 
@@ -127,15 +153,16 @@ Future<void> main() async {
   );
 }
 
-final _deferredRoutes = <String, WidgetBuilder>{
+final _deferredRoutes = <String, DeferredRoute>{
+  '/avatar-chat': avatarChatRoute,
   '/avatar-details': DeferredRoute(
     details.loadLibrary,
     (_) => details.AvatarDetailsScreen(),
-  ).build,
+  ),
   '/credits-shop': DeferredRoute(
     credits.loadLibrary,
     (_) => credits.CreditsShopScreen(),
-  ).build,
+  ),
   '/seller-onboarding': DeferredRoute(
     seller_profile.loadLibrary,
     (_) => StreamBuilder<User?>(
@@ -149,38 +176,140 @@ final _deferredRoutes = <String, WidgetBuilder>{
           ? const AuthScreen()
           : seller_profile.UserProfileScreen(key: ValueKey(account.data!.uid)),
     ),
-  ).build,
+  ),
   '/seller-sales': DeferredRoute(
     sales.loadLibrary,
     (_) => sales.SellerSalesScreen(),
-  ).build,
+  ),
   '/payment-methods': DeferredRoute(
     payment_methods.loadLibrary,
     (_) => payment_methods.PaymentMethodsScreen(),
-  ).build,
+  ),
   '/media-gallery': DeferredRoute(gallery.loadLibrary, (context) {
     final args = ModalRoute.of(context)!.settings.arguments as Map?;
     return gallery.MediaGalleryScreen(
       avatarId: args?['avatarId'] as String? ?? '',
       fromScreen: args?['fromScreen'] as String?,
     );
-  }).build,
-  '/playlist-list': DeferredRoute(playlists.loadLibrary, (context) {
-    final args = ModalRoute.of(context)!.settings.arguments as Map?;
-    return playlists.PlaylistListScreen(
-      avatarId: args?['avatarId'] as String? ?? '',
-      fromScreen: args?['fromScreen'] as String?,
-    );
-  }).build,
-  '/playlist-edit': DeferredRoute(scheduler.loadLibrary, (context) {
-    final playlist = ModalRoute.of(context)!.settings.arguments as Playlist;
-    return scheduler.PlaylistSchedulerScreen(playlist: playlist);
-  }).build,
-  '/playlist-timeline': DeferredRoute(timeline.loadLibrary, (context) {
-    final playlist = ModalRoute.of(context)!.settings.arguments as Playlist;
-    return timeline.PlaylistTimelineScreen(playlist: playlist);
-  }).build,
+  }),
 };
+
+const _legacyPlaylists = {
+  '/playlist-list': PlaylistPage.list,
+  '/playlist-edit': PlaylistPage.scheduler,
+  '/playlist-timeline': PlaylistPage.timeline,
+};
+
+final _ownerSections = <String, WidgetBuilder>{
+  '/media-gallery': _deferredRoutes['/media-gallery']!.build,
+  '/avatar-details': _deferredRoutes['/avatar-details']!.build,
+  '/bol': (context) {
+    final args = ModalRoute.of(context)!.settings.arguments as Map?;
+    final id =
+        args?['avatarId'] as String? ??
+        web.getSessionStorage('last_bol_avatar') ??
+        '';
+    return AccountSessionView(
+      ownerAvatarId: id,
+      onBack: HomeNavigationScreenState.returnToAvatars,
+      child: BolScreen(avatarId: id),
+    );
+  },
+  '/avatar-review-facts': (context) {
+    final args = ModalRoute.of(context)!.settings.arguments as Map?;
+    final id = args?['avatarId'] as String? ?? '';
+    if (id.isEmpty) {
+      return const PasswordGate(child: HomeNavigationScreen(initialIndex: 1));
+    }
+    return AccountSessionView(
+      ownerAvatarId: id,
+      onBack: HomeNavigationScreenState.returnToAvatars,
+      child: AvatarReviewFactsScreen(avatarId: id),
+    );
+  },
+};
+
+bool _isOwnerSection(Uri location) =>
+    _ownerSections.containsKey(location.path) ||
+    _legacyPlaylists.containsKey(location.path) ||
+    PlaylistPage.match(location.pathSegments) != null;
+
+final _playlistViews = {
+  PlaylistPage.list: DeferredRoute(playlists.loadLibrary, (context) {
+    final settings = ModalRoute.of(context)!.settings;
+    final args = settings.arguments;
+    return playlists.PlaylistListScreen(
+      avatarId: _playlistAvatar(settings),
+      fromScreen: args is Map ? args['fromScreen'] as String? : null,
+    );
+  }),
+  PlaylistPage.scheduler: DeferredRoute(
+    scheduler.loadLibrary,
+    (context) => _selectedPlaylist(
+      context,
+      (p) => scheduler.PlaylistSchedulerScreen(playlist: p),
+    ),
+  ),
+  PlaylistPage.timeline: DeferredRoute(
+    timeline.loadLibrary,
+    (context) => _selectedPlaylist(
+      context,
+      (p) => timeline.PlaylistTimelineScreen(playlist: p),
+    ),
+  ),
+};
+
+String _playlistAvatar(RouteSettings settings) {
+  final path = Uri.parse(settings.name!).pathSegments;
+  if (PlaylistPage.match(path) != null) return path[1];
+  final args = settings.arguments;
+  return switch (args) {
+    Playlist p => p.avatarId,
+    {'avatarId': String id} when id.isNotEmpty => id,
+    _ => web.getSessionStorage('last_playlist_avatar') ?? '',
+  };
+}
+
+Widget _playlistPage(BuildContext context, PlaylistPage page) {
+  final settings = ModalRoute.of(context)!.settings;
+  final avatarId = _playlistAvatar(settings);
+  if (avatarId.isEmpty || avatarId.contains('/')) {
+    return const PasswordGate(child: HomeNavigationScreen(initialIndex: 1));
+  }
+  // Old URLs only identified the screen. Offer the avatar's playlists
+  // when the original in-memory selection is gone.
+  if (settings.arguments is! Playlist &&
+      PlaylistPage.match(Uri.parse(settings.name!).pathSegments) == null) {
+    page = PlaylistPage.list;
+  }
+  final args = settings.arguments;
+  final fromAvatars = args is! Map || args['fromScreen'] == 'avatar-list';
+  return PlaylistRouteBody(
+    avatarId: avatarId,
+    onBack: page == PlaylistPage.list && fromAvatars
+        ? HomeNavigationScreenState.returnToAvatars
+        : null,
+    child: _playlistViews[page]!.build(context),
+  );
+}
+
+Widget _selectedPlaylist(
+  BuildContext context,
+  Widget Function(Playlist) builder,
+) {
+  final settings = ModalRoute.of(context)!.settings;
+  final path = Uri.parse(settings.name!).pathSegments;
+  final args = settings.arguments;
+  if (args is Playlist &&
+      (path.length == 1 || (args.avatarId == path[1] && args.id == path[3]))) {
+    return builder(args);
+  }
+  return RestoredPlaylist(
+    avatarId: path[1],
+    playlistId: path[3],
+    builder: builder,
+  );
+}
 
 class HauauApp extends StatelessWidget {
   const HauauApp({super.key});
@@ -455,13 +584,63 @@ class HauauApp extends StatelessWidget {
                       ? const ColoredBox(color: Colors.black)
                       : AppDrawer(openPage: web.openOwnerMenuPage),
                 )
-              : const _ResumeRouter(child: PasswordGate(child: AuthGate())),
+              : const _ResumeRouter(),
           debugShowCheckedModeBanner: false,
           onGenerateRoute: (settings) {
             final name = settings.name ?? '';
             // Public Avatar Route: /avatar/<slug>
             try {
               final uri = Uri.parse(name);
+              final section = _ownerSections[uri.path];
+              if (section != null) {
+                final args = settings.arguments;
+                final id = switch (args) {
+                  AvatarData a => a.id,
+                  String id => id,
+                  {'avatarId': String id} => id,
+                  _ => uri.queryParameters['avatarId'],
+                };
+                final identified =
+                    id != null && id.isNotEmpty && !id.contains('/');
+                return MaterialPageRoute(
+                  settings: identified
+                      ? RouteSettings(
+                          name: uri
+                              .replace(
+                                queryParameters: {
+                                  ...uri.queryParameters,
+                                  'avatarId': id,
+                                },
+                              )
+                              .toString(),
+                          arguments: args ?? {'avatarId': id},
+                        )
+                      : settings,
+                  builder: section,
+                );
+              }
+              final playlistPage = PlaylistPage.match(uri.pathSegments);
+              if (playlistPage != null) {
+                return MaterialPageRoute(
+                  settings: settings,
+                  builder: (context) => _playlistPage(context, playlistPage),
+                );
+              }
+              if (uri.pathSegments case [
+                'feed',
+                final id,
+              ] when id.isNotEmpty && !id.contains('/')) {
+                return MaterialPageRoute(
+                  settings: settings,
+                  builder: (_) => ExploreScreen(
+                    initialAvatarId: id,
+                    publicEntry: true,
+                    resumePrivate: settings.arguments is PrivateChatVisit
+                        ? settings.arguments as PrivateChatVisit
+                        : null,
+                  ),
+                );
+              }
               if (uri.path == '/avatar-chat') {
                 return MaterialPageRoute(
                   settings: settings,
@@ -508,7 +687,12 @@ class HauauApp extends StatelessWidget {
             return null; // Standard-Routing benutzen
           },
           routes: {
-            ..._deferredRoutes,
+            for (final entry in _deferredRoutes.entries)
+              if (!_ownerSections.containsKey(entry.key))
+                entry.key: entry.value.build,
+            for (final entry in _legacyPlaylists.entries)
+              entry.key: (context) => _playlistPage(context, entry.value),
+            '/sign-in': (_) => const PasswordGate(child: FeedSignInScreen()),
             '/payment-overview': (_) => const PaymentOverviewScreen(),
             '/home': (context) =>
                 const PasswordGate(child: HomeNavigationScreen()),
@@ -522,41 +706,15 @@ class HauauApp extends StatelessWidget {
             ),
             '/profile': (context) => const UserProfilePublicScreen(),
             '/avatar-upload': (context) => const AvatarUploadMemoriesScreen(),
-            '/avatar-chat': avatarChatRoute.build,
             '/avatar-list': (context) => const PasswordGate(
               child: HomeNavigationScreen(initialIndex: 1),
             ),
-            // BOL – Book of Life
-            '/bol': (context) {
-              final args = ModalRoute.of(context)!.settings.arguments as Map?;
-              final avatarId = (args?['avatarId'] as String?) ?? '';
-              final fromScreen = args?['fromScreen'] as String?;
-              final target = avatarId.isEmpty && kIsWeb
-                  ? web.getSessionStorage('last_bol_avatar') ?? ''
-                  : avatarId;
-              return AccountSessionView(
-                ownerAvatarId: target,
-                child: BolScreen(avatarId: target, fromScreen: fromScreen),
-              );
-            },
             '/moments': (context) =>
                 const PasswordGate(child: HomeNavigationScreen.moments()),
             '/shared-moments': (context) =>
                 const PasswordGate(child: HomeNavigationScreen.moments()),
             // Stripe-Return-Ziel – wichtig, damit Uri (inkl. session_id) NICHT verloren geht
             '/media/checkout': (context) => const _MediaCheckoutPage(),
-            '/avatar-review-facts': (context) {
-              final args = ModalRoute.of(context)!.settings.arguments as Map?;
-              final avatarId = (args?['avatarId'] as String?) ?? '';
-              final fromScreen = args?['fromScreen'] as String?;
-              return AccountSessionView(
-                ownerAvatarId: avatarId,
-                child: AvatarReviewFactsScreen(
-                  avatarId: avatarId,
-                  fromScreen: fromScreen,
-                ),
-              );
-            },
             '/legal-terms': (context) => const TermsWidget(),
             '/legal-imprint': (context) => const ImprintWidget(),
             '/legal-privacy': (context) => const PrivacyWidget(),
@@ -609,8 +767,7 @@ class HauauApp extends StatelessWidget {
 
 /// Fängt App-Resume nach externen Flows (z.B. Stripe Checkout) ab
 class _ResumeRouter extends StatefulWidget {
-  final Widget child;
-  const _ResumeRouter({required this.child});
+  const _ResumeRouter();
 
   @override
   State<_ResumeRouter> createState() => _ResumeRouterState();
@@ -620,6 +777,9 @@ class _ResumeRouterState extends State<_ResumeRouter>
     with WidgetsBindingObserver {
   String? _lastHandledSessionId;
   bool _homeWasVisible = false;
+  // AuthGate restores the sign-in. The requested return tab is known already.
+  late final _avatarParent =
+      kIsWeb && _isOwnerSection(Uri.tryParse(Uri.base.fragment) ?? Uri());
 
   @override
   void initState() {
@@ -677,12 +837,16 @@ class _ResumeRouterState extends State<_ResumeRouter>
 
   @override
   Widget build(BuildContext context) {
-    // Navigator keeps '/' under a direct link. Start its home subscriptions
-    // on first display, while continuing to observe checkout returns above.
+    // On a direct avatar link the parent owns the guarded return destination.
+    // Its list subscribes only when visible. Role resolution can run meanwhile.
+    if (_avatarParent)
+      return const PasswordGate(child: AuthGate(initialTab: 1));
     if (!_homeWasVisible) {
       _homeWasVisible = ModalRoute.isCurrentOf(context) ?? true;
     }
-    return _homeWasVisible ? widget.child : const SizedBox.shrink();
+    return _homeWasVisible
+        ? const PasswordGate(child: AuthGate(publicLanding: true))
+        : const SizedBox.shrink();
   }
 }
 

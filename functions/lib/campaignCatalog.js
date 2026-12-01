@@ -95,8 +95,7 @@ async function catalogPage(input) {
     const rows = page.docs.filter(d => d.ref.path.split('/').length === 4 && d.ref.path.startsWith('avatars/'));
     const parents = [...new Set(rows.map(d => d.ref.parent.parent.id))];
     const avatars = parents.length ? await db.getAll(...parents.map(id => db.collection('avatars').doc(id))) : [];
-    const allowed = input.publicOnly === true ? await (0, avatarPublication_1.publicTerms)(avatars) : null;
-    const byId = new Map(avatars.filter(a => !allowed || allowed.has(a.id)).map(a => [a.id, a]));
+    const byId = new Map(avatars.filter(a => input.publicOnly !== true || (0, avatarPublication_1.isLiveAvatar)(a)).map(a => [a.id, a]));
     const search = (0, exports.clean)(input.query).toLocaleLowerCase().split(/\s+/).filter(Boolean);
     const tag = (0, exports.clean)(input.tag).toLocaleLowerCase();
     const items = rows.flatMap(d => {

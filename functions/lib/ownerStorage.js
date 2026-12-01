@@ -42,6 +42,7 @@ const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const storage_1 = require("firebase-functions/v2/storage");
 const node_crypto_1 = require("node:crypto");
+const premiumGift_1 = require("./premiumGift");
 const freeBytes = 250000000;
 function activeStorageSubscription(data, now = Date.now()) {
     return ((data === null || data === void 0 ? void 0 : data.plan) === 'month' || (data === null || data === void 0 ? void 0 : data.plan) === 'year') && Number.isSafeInteger(data === null || data === void 0 ? void 0 : data.paidUntil) && data.paidUntil > now;
@@ -52,7 +53,7 @@ async function ownerHasPremium(tx, uid) {
 function galleryCapacity(data, now = Date.now()) {
     if (!activeStorageSubscription(data, now))
         return freeBytes;
-    return data.plan === 'year' ? 10000000000 : 5000000000;
+    return data.plan === 'year' && (0, premiumGift_1.billingUntil)(data) > now ? 10000000000 : 5000000000;
 }
 const store = (uid) => admin.firestore().collection('ownerStorage').doc(uid);
 const hash = (path) => (0, node_crypto_1.createHash)('sha256').update(path).digest('hex');

@@ -10,6 +10,40 @@ import '../web/web_helpers.dart' as web_helpers;
 
 typedef PublicAvatarPage = ({List<AvatarData> items, String? next});
 
+class PrivateChatUnavailable implements Exception {
+  const PrivateChatUnavailable();
+}
+
+/// Rechecks long subscriptions in intervals that also fit browser timers.
+class PrivateChatExpiry {
+  Timer? _timer;
+  int? _until;
+
+  void watch(int until, void Function() onExpire) {
+    if (_until == until) return;
+    cancel();
+    _until = until;
+    void schedule() {
+      final remaining = until - DateTime.now().millisecondsSinceEpoch;
+      if (remaining <= 0) {
+        onExpire();
+      } else {
+        _timer = Timer(
+          Duration(milliseconds: remaining.clamp(1, 1728000000)),
+          schedule,
+        );
+      }
+    }
+
+    if (until > 0) _timer = Timer(Duration.zero, schedule);
+  }
+
+  void cancel() {
+    _timer?.cancel();
+    _until = null;
+  }
+}
+
 /// Only a timestamp is kept across reloads. Public profiles always come from the server.
 class PublicDirectoryEmptyHint {
   PublicDirectoryEmptyHint(this._read, this._write, {DateTime Function()? now})
@@ -256,19 +290,27 @@ class PublicAvatarService {
     String? after,
     String? search,
     bool playback = false,
+    bool feedVideo = false,
   }) async {
     final call = FirebaseFunctions.instance.httpsCallable('getPublicAvatars');
     final avatars = <Map<String, dynamic>>[];
+    final requestedAt = DateTime.now().millisecondsSinceEpoch;
     final result = await call.call({
       'id': ?id,
       'slug': ?slug,
       'after': ?after,
       'search': ?search,
       if (playback) 'playback': true,
+      if (feedVideo) 'feedVideo': true,
     });
     final page = Map<String, dynamic>.from(result.data as Map);
     for (final row in page['items'] as List) {
       final profile = Map<String, dynamic>.from(row as Map);
+      if (profile.remove('heroImageDurations') case final Map durations) {
+        profile['imageTimeline'] = {
+          'durations': Map<String, dynamic>.from(durations),
+        };
+      }
       if (profile.remove('playback') case final Map settings) {
         // Existing rendering takes these fields from AvatarData. The server
         // returns only the options for this authenticated chat.
@@ -285,8 +327,9 @@ class PublicAvatarService {
             'voice': {'elevenVoiceId': settings['voiceId']},
         };
       }
-      if (profile.remove('publicForMs') case final int duration) {
-        _scheduleExpiry(DateTime.now().millisecondsSinceEpoch + duration);
+      if (profile.remove('privateChatForMs') case final int duration
+          when duration > 0) {
+        profile['privateChatUntilMs'] = requestedAt + duration;
       }
       avatars.add(profile);
     }
@@ -299,40 +342,10 @@ class PublicAvatarService {
           .snapshots(includeMetadataChanges: true)
           .where((snapshot) => !snapshot.metadata.isFromCache);
 
-  static final _expirations = StreamController<void>.broadcast();
-  static Timer? _expiryTimer;
-  static int? _nextExpiry;
-
-  static void _scheduleExpiry(int until) {
-    if (_nextExpiry != null && _nextExpiry! <= until) return;
-    _expiryTimer?.cancel();
-    _nextExpiry = until;
-    void schedule() {
-      final remaining = until - DateTime.now().millisecondsSinceEpoch;
-      if (remaining <= 0) {
-        _nextExpiry = null;
-        _expirations.add(null);
-        return;
-      }
-      _expiryTimer = Timer(
-        Duration(milliseconds: remaining.clamp(1, 1728000000)),
-        schedule,
-      );
-    }
-
-    schedule();
-  }
-
-  static Stream<bool> _revisions() => Stream.multi((sink) {
-    final changes = _changes
-        .map((snapshot) => (snapshot.exists, snapshot.data()?['revision']))
-        .distinct()
-        .listen((revision) => sink.add(revision.$1), onError: sink.addError);
-    final expirations = _expirations.stream.listen((_) => sink.add(true));
-    sink.onCancel = () async {
-      await Future.wait([changes.cancel(), expirations.cancel()]);
-    };
-  });
+  static Stream<bool> _revisions() => _changes
+      .map((snapshot) => (snapshot.exists, snapshot.data()?['revision']))
+      .distinct()
+      .map((revision) => revision.$1);
 
   static final _directories = <String, PublicAvatarPages>{};
 
@@ -420,6 +433,11 @@ class PublicAvatarService {
   static bool _validId(String id) =>
       id.isNotEmpty && id.length <= 1500 && !id.contains('/');
 
+  static Future<String?> feedVideo(String id) async {
+    final row = (await _readPage(id: id, feedVideo: true)).items.firstOrNull;
+    return row?['feedVideoUrl'] as String?;
+  }
+
   static Future<String?> resolveSlug(String slug) async =>
       (await _readPage(slug: slug)).items.firstOrNull?['id'] as String?;
 
@@ -445,22 +463,25 @@ class PublicAvatarService {
   static Future<Map<String, dynamic>?> readable(
     String id, {
     bool playback = false,
-  }) async =>
-      await _owned(id) ??
-      (await _readPage(
-        id: id,
-        playback: playback && FirebaseAuth.instance.currentUser != null,
-      )).items.firstOrNull;
+  }) async {
+    final owned = await _owned(id);
+    if (owned != null) return owned;
+    if (playback && FirebaseAuth.instance.currentUser?.isAnonymous != false) {
+      return null;
+    }
+    return (await _readPage(id: id, playback: playback)).items.firstOrNull;
+  }
 
   static Stream<Map<String, dynamic>?> watchReadable(
     String id, {
     bool playback = false,
+    bool publicOnly = false,
   }) {
     final auth = FirebaseAuth.instance;
     return forViewer(
       auth.authStateChanges().map((user) => user?.uid),
       () => auth.currentUser?.uid,
-      (uid) => _watchForAccount(id, uid, playback),
+      (uid) => _watchForAccount(id, uid, playback, publicOnly),
     );
   }
 
@@ -505,8 +526,9 @@ class PublicAvatarService {
     String id,
     String? uid,
     bool playback,
+    bool publicOnly,
   ) async* {
-    if (uid != null) {
+    if (!publicOnly && uid != null) {
       var showedOwner = false;
       final ref = FirebaseFirestore.instance.collection('avatars').doc(id);
       try {
@@ -525,25 +547,32 @@ class PublicAvatarService {
       }
       if (showedOwner) yield null;
     }
+    if (playback &&
+        (uid == null ||
+            FirebaseAuth.instance.currentUser?.isAnonymous != false)) {
+      throw const PrivateChatUnavailable();
+    }
     yield* watchPublicProfile(
       _revisions(),
-      () async => (await _readPage(
-        id: id,
-        playback: playback && uid != null,
-      )).items.firstOrNull,
+      () async =>
+          (await _readPage(id: id, playback: playback)).items.firstOrNull,
+      playback: playback,
     );
   }
 
   @visibleForTesting
   static Stream<Map<String, dynamic>?> watchPublicProfile(
     Stream<bool> revisions,
-    Future<Map<String, dynamic>?> Function() read,
-  ) => Stream.multi((sink) {
+    Future<Map<String, dynamic>?> Function() read, {
+    bool playback = false,
+  }) => Stream.multi((sink) {
+    final expiry = PrivateChatExpiry();
     var version = 0;
     var reading = false;
     var needsRead = false;
     var visible = false;
     var ended = false;
+    late void Function() invalidate;
     Future<void> refresh() async {
       if (reading) return;
       reading = true;
@@ -553,6 +582,13 @@ class PublicAvatarService {
         try {
           final row = await read();
           if (requested != version) continue;
+          if (playback) {
+            final until = row?['privateChatUntilMs'] as int? ?? 0;
+            if (until <= DateTime.now().millisecondsSinceEpoch) {
+              throw const PrivateChatUnavailable();
+            }
+            if (!ended) expiry.watch(until, invalidate);
+          }
           visible = row != null;
           sink.addSync(row);
         } catch (error, stack) {
@@ -563,28 +599,33 @@ class PublicAvatarService {
       if (ended) sink.closeSync();
     }
 
+    invalidate = () {
+      expiry.cancel();
+      ++version;
+      needsRead = true;
+      if (visible) {
+        visible = false;
+        sink.addSync(null);
+      }
+      unawaited(refresh());
+    };
     final subscription = revisions.listen(
-      (_) {
-        ++version;
-        needsRead = true;
-        if (visible) {
-          visible = false;
-          sink.addSync(null);
-        }
-        unawaited(refresh());
-      },
+      (_) => invalidate(),
       onError: (Object error, StackTrace stack) {
+        expiry.cancel();
         ++version;
         needsRead = false;
         visible = false;
         sink.addErrorSync(error, stack);
       },
       onDone: () {
+        expiry.cancel();
         ended = true;
         if (!reading) sink.closeSync();
       },
     );
     sink.onCancel = () {
+      expiry.cancel();
       ++version;
       needsRead = false;
       return subscription.cancel();

@@ -165,6 +165,11 @@ class _ChatAdBannerState extends State<ChatAdBanner>
   Widget build(BuildContext context) {
     final ad = _creative, ticket = _ticket;
     if (ad == null || ticket == null) return const SizedBox.shrink();
+    final brand = ad['brand'] as String?;
+    final showCopy =
+        brand != null &&
+        ad['description'] != ad['headline'] &&
+        (ad['description'] as String).isNotEmpty;
     const surface = Color(0xff19191c);
     final label = Text(
       widget.adLabel,
@@ -177,7 +182,7 @@ class _ChatAdBannerState extends State<ChatAdBanner>
         TickerMode.valuesOf(context).enabled &&
         _life == AppLifecycleState.resumed;
     return SizedBox(
-      height: 28,
+      height: brand == null ? 28 : null,
       width: double.infinity,
       child: _BannerPaint(
         onPaint: active && !_observed ? () => _didPaint(ticket) : null,
@@ -195,20 +200,43 @@ class _ChatAdBannerState extends State<ChatAdBanner>
                 mode: LaunchMode.externalApplication,
               ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
+                padding: EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: brand == null ? 0 : 6,
+                ),
                 child: Row(
                   children: [
                     label,
                     const SizedBox(width: 8),
                     Expanded(
-                      child: Text(
-                        ad['headline'] as String,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          color: Colors.white,
-                        ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            [
+                              if (brand != null &&
+                                  brand.isNotEmpty &&
+                                  brand != ad['headline'])
+                                brand,
+                              ad['headline'],
+                            ].join(' · '),
+                            maxLines: brand == null ? 1 : 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: Colors.white,
+                            ),
+                          ),
+                          if (showCopy)
+                            Text(
+                              ad['description'] as String,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: Colors.white,
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     const Icon(

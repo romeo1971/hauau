@@ -113,8 +113,15 @@ test('a chat with empty retrieval sends no queries to a public search service', 
   const service = Object.create(RAGService.prototype);
   service.pineconeService = {searchChatContext:async () => [[],[]]};
   const requests = [];
-  t.mock.method(globalThis,'fetch',async url => {
+  t.mock.method(globalThis,'fetch',async (url, options) => {
     requests.push(String(url));
+    const body = JSON.parse(options.body);
+    if (requests.length === 1) {
+      assert.equal(body.max_tokens,4);
+      assert.equal(body.messages[1].content,'synthetische private Frage');
+      return Response.json({choices:[{message:{content:'1'}}]});
+    }
+    assert.equal(body.max_tokens,80);
     return {ok:true,json:async () => ({choices:[{message:{content:'Antwort'}}]})};
   });
   const original = process.env.MISTRAL_API_KEY;
@@ -122,7 +129,7 @@ test('a chat with empty retrieval sends no queries to a public search service', 
   try {
     const reply = await service.generateAvatarResponse({query:'synthetische private Frage',userId:'test'});
     assert.equal(reply.response,'Antwort');
-    assert.deepEqual(requests,['https://api.mistral.ai/v1/chat/completions']);
+    assert.deepEqual(requests,Array(2).fill('https://api.mistral.ai/v1/chat/completions'));
   } finally {
     if (original === undefined) delete process.env.MISTRAL_API_KEY;
     else process.env.MISTRAL_API_KEY = original;
@@ -140,7 +147,10 @@ test('a guest prompt follows the saved avatar across edits and clearing with del
   const prompts = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url, 'https://api.mistral.ai/v1/chat/completions');
-    prompts.push(JSON.parse(options.body).messages);
+    const body = JSON.parse(options.body);
+    if (body.max_tokens === 4) return Response.json({choices:[{message:{content:'2'}}]});
+    assert.equal(body.max_tokens,500);
+    prompts.push(body.messages);
     return {ok:true, json:async () => ({choices:[{message:{content:'Antwort'}}]})};
   });
   const previousKey = process.env.MISTRAL_API_KEY;

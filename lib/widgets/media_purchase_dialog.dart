@@ -461,44 +461,20 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
     if (uid == null) return;
     setState(() => _purchasing = true);
     try {
-      final checkout = await _purchaseService.purchaseMediaWithStripe(
-        immediateDelivery: _accepted,
+      final result = await completeMediaCardPayment(
+        context: context,
+        service: _purchaseService,
         userId: uid,
         media: widget.media,
         occurrence: widget.occurrence,
+        accepted: _accepted,
       );
-      if (checkout == null || !mounted) return;
-      final checkoutUrl = checkout.url;
-      Map<String, dynamic>? receipt;
-      if (checkoutUrl == null) {
-        receipt = await _purchaseService.stripeReceipt(uid, checkout.sessionId);
-      } else {
-        receipt = await showDialog<Map<String, dynamic>>(
-          context: context,
-          barrierDismissible: false,
-          builder: (_) => _StripeCheckoutDialog(
-            checkoutUrl: checkoutUrl,
-            userId: uid,
-            sessionId: checkout.sessionId,
-          ),
-        );
-      }
-      if (receipt == null && checkout.orderKey != null) {
-        final paid = await _purchaseService.cancelCheckout(
-          checkout.orderKey!,
-          checkout.sessionId,
-        );
-        if (paid) {
-          receipt = await _purchaseService.stripeReceipt(
-            uid,
-            checkout.sessionId,
-          );
-        }
-      }
-      if (receipt == null ||
+      if (result == null ||
           !mounted ||
-          FirebaseAuth.instance.currentUser?.uid != uid)
+          FirebaseAuth.instance.currentUser?.uid != uid) {
         return;
+      }
+      final receipt = result.receipt;
       widget.onPurchaseSuccess?.call();
       MomentsService.refreshTicker.value++;
       final host = Navigator.of(context).overlay!.context;
@@ -511,7 +487,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
           avatarName: widget.occurrence?['avatarName'] as String? ?? 'Avatar',
           source: 'dialog',
           variant: 'cash',
-          transactionId: checkout.sessionId,
+          transactionId: result.sessionId,
           downloadUrl: receipt['downloadUrl'] as String?,
         ),
       );
@@ -542,6 +518,50 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
         return Icons.description;
     }
   }
+}
+
+Future<({String sessionId, Map<String, dynamic> receipt})?>
+completeMediaCardPayment({
+  required BuildContext context,
+  required MediaPurchaseService service,
+  required String userId,
+  required AvatarMedia media,
+  required Map<String, dynamic>? occurrence,
+  required bool accepted,
+}) async {
+  final checkout = await service.purchaseMediaWithStripe(
+    immediateDelivery: accepted,
+    userId: userId,
+    media: media,
+    occurrence: occurrence,
+  );
+  if (checkout == null || FirebaseAuth.instance.currentUser?.uid != userId) {
+    return null;
+  }
+  final url = checkout.url;
+  Map<String, dynamic>? receipt;
+  if (url == null) {
+    receipt = await service.stripeReceipt(userId, checkout.sessionId);
+  } else if (context.mounted) {
+    receipt = await showDialog<Map<String, dynamic>>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _StripeCheckoutDialog(
+        checkoutUrl: url,
+        userId: userId,
+        sessionId: checkout.sessionId,
+      ),
+    );
+  }
+  if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
+  if (receipt == null &&
+      checkout.orderKey != null &&
+      await service.cancelCheckout(checkout.orderKey!, checkout.sessionId)) {
+    receipt = await service.stripeReceipt(userId, checkout.sessionId);
+  }
+  return receipt == null
+      ? null
+      : (sessionId: checkout.sessionId, receipt: receipt);
 }
 
 /// Stripe Checkout Dialog mit iframe

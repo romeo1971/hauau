@@ -46,7 +46,7 @@ test('anonymous withdrawal/cancellation accepted once with dated downloadable te
 
 test('separate storage Checkout: annual payment never creates a subscription, monthly paid invoice extends storage only', {skip:!local},async t=>{
   const db=admin.firestore();
-  for(const plan of ['year','month']){
+  for(const [plan,withGift] of [['year',false],['year',true],['month',false]]){
     const uid=db.collection('users').doc().id,customer='cus_'+uid;
     const root=db.doc('ownerStorage/'+uid);
     await root.set({initialized:true,bytes:249999000});
@@ -78,10 +78,19 @@ test('separate storage Checkout: annual payment never creates a subscription, mo
       assert.equal((await db.doc('users/'+uid).get()).get('credits'),1000);
       assert.equal((await call('accountDeletion')).status,'none');
       assert.equal((await db.doc('storageSubscriptions/'+uid).get()).get('accountDeletionReady'),true);
+      const {premiumGiftPeriod}=require('../lib/premiumGift');
+      const gift=withGift?premiumGiftPeriod((await root.get()).data(),2,Date.now()).entitlement:null;
+      if(gift)await root.set(gift,{merge:true});
       Object.assign(charge,{refunded:true,metadata:session.metadata,customer,object:'charge'});
       await reconcileStorageEnd(stripe,{type:'charge.refunded',created:charge.created,data:{object:charge}});
       assert.equal((await call('status')).status,'none');
-      assert.equal(galleryCapacity((await root.get()).data()),250e6);
+      assert.equal((await call('status')).giftUntil,gift?.giftUntil);
+      const afterRefund=(await root.get()).data();
+      assert.equal(galleryCapacity(afterRefund),withGift?5e9:250e6);
+      if(gift){
+        assert.equal(afterRefund.paidUntil,gift.giftUntil);
+        assert.equal(galleryCapacity(afterRefund,gift.giftUntil),250e6);
+      }
     }else{
       assert.deepEqual(params.line_items[0].price_data.recurring,{interval:'month'});
       session.subscription='sub_'+uid;

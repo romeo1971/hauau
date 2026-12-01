@@ -99,7 +99,7 @@ async function approvedRecording(tx, avatar, answerId, text) {
 async function readableScope(tx, avatar, uid, s, offset = 0, expectedFile) {
     const owner = avatar.get('userId') === uid;
     if (!s)
-        return owner || await (0, avatarPublication_1.publicationDeadline)(avatar, tx) ? { version: 'avatar', name: null } : null;
+        return owner || await (0, avatarPublication_1.privateChatDeadline)(avatar, tx) ? { version: 'avatar', name: null } : null;
     const offer = await (0, mediaPricing_1.readMediaOffer)(tx, { avatarId: avatar.id, ...s });
     if (expectedFile != null && (0, campaignSeats_1.sourceVersion)(offer) !== expectedFile)
         throw new https_1.HttpsError('aborted', 'File changed.');
@@ -147,11 +147,14 @@ exports.avatarPreparedContent = (0, https_1.onCall)({ region: 'us-central1' }, a
         throw new https_1.HttpsError('invalid-argument', 'Invalid avatar.');
     const db = admin.firestore(), uid = auth.uid, scope = parseScope(data.scope);
     const result = await db.runTransaction(async (tx) => {
-        var _a, _b, _c, _d, _e, _f, _g, _h;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
         const avatar = await tx.get(db.collection('avatars').doc(data.avatarId));
         if (!avatar.exists || avatar.get('deleting'))
             throw new https_1.HttpsError('not-found', 'Avatar unavailable.');
         const owner = avatar.get('userId') === uid;
+        if (!scope && !owner && ((_b = (_a = auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous') {
+            throw new https_1.HttpsError('unauthenticated', 'Sign in for private chat.');
+        }
         const audition = data.audition === true;
         if (audition && (!owner || data.answerId != null || scope || !['status', 'audio'].includes(data.action))) {
             throw new https_1.HttpsError('permission-denied', 'Private voice preview.');
@@ -203,10 +206,10 @@ exports.avatarPreparedContent = (0, https_1.onCall)({ region: 'us-central1' }, a
                 !data.question.trim() || (!data.answer.trim() && !attachment) || data.question.length + data.answer.length > 20000)
                 throw new https_1.HttpsError('invalid-argument', 'Enter a question and answer.');
             const question = data.question.trim(), answer = data.answer.trim();
-            const revision = (_a = row === null || row === void 0 ? void 0 : row.get('revision')) !== null && _a !== void 0 ? _a : 0;
+            const revision = (_c = row === null || row === void 0 ? void 0 : row.get('revision')) !== null && _c !== void 0 ? _c : 0;
             if ((row === null || row === void 0 ? void 0 : row.exists) && row.get('question') === question && row.get('answer') === answer &&
-                ((_c = (_b = row.get('attachment')) === null || _b === void 0 ? void 0 : _b.version) !== null && _c !== void 0 ? _c : null) === ((_d = attachment === null || attachment === void 0 ? void 0 : attachment.version) !== null && _d !== void 0 ? _d : null) &&
-                (0, exports.scopeKey)((_f = (_e = row.get('attachment')) === null || _e === void 0 ? void 0 : _e.source) !== null && _f !== void 0 ? _f : null) === (0, exports.scopeKey)(selected))
+                ((_e = (_d = row.get('attachment')) === null || _d === void 0 ? void 0 : _d.version) !== null && _e !== void 0 ? _e : null) === ((_f = attachment === null || attachment === void 0 ? void 0 : attachment.version) !== null && _f !== void 0 ? _f : null) &&
+                (0, exports.scopeKey)((_h = (_g = row.get('attachment')) === null || _g === void 0 ? void 0 : _g.source) !== null && _h !== void 0 ? _h : null) === (0, exports.scopeKey)(selected))
                 return { revision };
             if (revision !== data.revision)
                 throw new https_1.HttpsError('aborted', 'Answer changed.');
@@ -234,7 +237,7 @@ exports.avatarPreparedContent = (0, https_1.onCall)({ region: 'us-central1' }, a
                 throw new https_1.HttpsError('not-found', 'Attachment changed.');
             return { path: asset.path, type: asset.source.mediaType, name: asset.name };
         }
-        const text = audition ? String((_g = data.defaultGreeting) !== null && _g !== void 0 ? _g : '').trim() :
+        const text = audition ? String((_j = data.defaultGreeting) !== null && _j !== void 0 ? _j : '').trim() :
             id ? row.get('answer') : String(avatar.get('greetingText') || (owner ? data.defaultGreeting || '' : '')).trim();
         if (audition && (!text || text.length > 300))
             throw new https_1.HttpsError('invalid-argument', 'Invalid voice preview.');
@@ -267,7 +270,7 @@ exports.avatarPreparedContent = (0, https_1.onCall)({ region: 'us-central1' }, a
                 tx.set(recording, { path: old.get('previewPath') });
                 tx.set(approvedRecordingRef(avatar, null, text), { path: old.get('previewPath') });
                 tx.update(old.ref, { recordingKey: recording.id });
-                if (!((_h = avatar.get('greetingText')) === null || _h === void 0 ? void 0 : _h.trim()))
+                if (!((_k = avatar.get('greetingText')) === null || _k === void 0 ? void 0 : _k.trim()))
                     tx.update(avatar.ref, { greetingText: text });
             }
             return { available: true, version: (0, mediaPricing_1.mediaKey)([avatar.id, old.get('previewPath')]), requestId: old.id, text, voice,

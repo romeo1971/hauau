@@ -38,14 +38,21 @@ const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const marketWallet_1 = require("./marketWallet");
 const centWallet_1 = require("./centWallet");
+const premiumGift_1 = require("./premiumGift");
 // Called after principal authorization, or directly with project operator IAM.
 async function grantCreditGift(db, auth, issuer, input) {
     var _a;
     const { id, credits } = input;
     const action = (_a = input.action) !== null && _a !== void 0 ? _a : 'gift';
     const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
-    const actions = ['gift', 'debit', 'freeze', 'unfreeze', 'holdPayout', 'releasePayout'];
-    if (typeof action !== 'string' || !actions.includes(action) || reason.length > 500 || (action !== 'gift' && !reason))
+    const premium = action === 'premium';
+    const months = input.months;
+    if (premium && (typeof months !== 'number' || !Number.isSafeInteger(months) || months < 1) ||
+        !premium && months !== undefined) {
+        throw new https_1.HttpsError('invalid-argument', 'Ungültige Monatsanzahl.');
+    }
+    const actions = ['gift', 'premium', 'debit', 'freeze', 'unfreeze', 'holdPayout', 'releasePayout'];
+    if (typeof action !== 'string' || !actions.includes(action) || reason.length > 500 || (action !== 'gift' && !premium && !reason))
         throw new https_1.HttpsError('invalid-argument', 'Aktion und Begründung prüfen.');
     const monetary = action === 'gift' || action === 'debit';
     const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
@@ -56,10 +63,10 @@ async function grantCreditGift(db, auth, issuer, input) {
     const gift = db.collection('adminCreditGifts').doc(id);
     const replay = (doc) => {
         var _a, _b;
-        if (doc.get('issuer') !== issuer || doc.get('email') !== email || doc.get('credits') !== credits || ((_a = doc.get('action')) !== null && _a !== void 0 ? _a : 'gift') !== action || ((_b = doc.get('reason')) !== null && _b !== void 0 ? _b : '') !== reason) {
+        if (doc.get('issuer') !== issuer || doc.get('email') !== email || doc.get('credits') !== credits || ((_a = doc.get('action')) !== null && _a !== void 0 ? _a : 'gift') !== action || ((_b = doc.get('reason')) !== null && _b !== void 0 ? _b : '') !== reason || doc.get('months') !== months) {
             throw new https_1.HttpsError('already-exists', 'Diese Buchungsnummer ist bereits vergeben.');
         }
-        return { id, credits, balanceAfter: doc.get('balanceAfter') };
+        return premium ? { id, months, giftUntil: doc.get('giftUntil') } : { id, credits, balanceAfter: doc.get('balanceAfter') };
     };
     const existing = await gift.get();
     if (existing.exists)
@@ -70,7 +77,7 @@ async function grantCreditGift(db, auth, issuer, input) {
         }
         throw error;
     });
-    if (recipient.disabled && action === 'gift')
+    if (recipient.disabled && (action === 'gift' || premium))
         throw new https_1.HttpsError('failed-precondition', 'Das Empfängerkonto ist gesperrt.');
     const profile = db.collection('users').doc(recipient.uid);
     return db.runTransaction(async (tx) => {
@@ -79,6 +86,17 @@ async function grantCreditGift(db, auth, issuer, input) {
             return replay(prior);
         if (!account.exists)
             throw new https_1.HttpsError('failed-precondition', 'Das Hauau-Profil des Empfängers fehlt.');
+        const createdAt = admin.firestore.FieldValue.serverTimestamp();
+        if (premium && typeof months === 'number') {
+            const owner = db.collection('ownerStorage').doc(recipient.uid);
+            const current = await tx.get(owner);
+            const { start, entitlement } = (0, premiumGift_1.premiumGiftPeriod)(current.data(), months, Date.now());
+            const { giftUntil } = entitlement;
+            tx.set(owner, entitlement, { merge: true });
+            tx.set(db.doc('publicAvatarDirectory/changes'), { revision: createdAt }, { merge: true });
+            tx.create(gift, { issuer, userId: recipient.uid, email, action, reason, credits, months, start, giftUntil, createdAt });
+            return { id, months, giftUntil };
+        }
         const profileData = account.data();
         let change;
         if (action === 'gift')
@@ -88,7 +106,6 @@ async function grantCreditGift(db, auth, issuer, input) {
         else
             change = action === 'freeze' || action === 'unfreeze' ? { creditsFrozen: action === 'freeze' } : { payoutsFrozen: action === 'holdPayout' };
         const balanceAfter = (0, centWallet_1.walletAmount)({ ...profileData, ...change });
-        const createdAt = admin.firestore.FieldValue.serverTimestamp();
         tx.update(profile, change);
         tx.create(gift, { issuer, userId: recipient.uid, email, action, reason, credits, balanceAfter, createdAt });
         tx.create(profile.collection('transactions').doc((action === 'gift' ? 'gift_' : 'adj_') + id), {

@@ -267,7 +267,7 @@ class PineconeService {
         return db.runTransaction(async (tx) => {
             var _a, _b;
             const profile = await tx.get(ref);
-            if (!profile.exists || profile.get('deleting') || (profile.get('userId') !== uid && !(await (0, avatarPublication_1.publicationDeadline)(profile, tx))))
+            if (!profile.exists || profile.get('deleting') || (profile.get('userId') !== uid && !(await (0, avatarPublication_1.privateChatDeadline)(profile, tx))))
                 return [];
             const docs = await tx.getAll(...matches.map(r => ref.collection('preparedAnswers').doc(r.id)));
             const access = new Map();

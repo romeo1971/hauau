@@ -216,7 +216,7 @@ async function publishedOffer(uid, data) {
     const curator = uid && (data === null || data === void 0 ? void 0 : data.adminPreview) === true && await (0, campaignCatalog_1.campaignRole)(uid) !== 'none';
     if ((data === null || data === void 0 ? void 0 : data.adminMediaView) === true && !curator)
         throw new functions.https.HttpsError('permission-denied', 'Admin required.');
-    if (!uid && !(data === null || data === void 0 ? void 0 : data.campaignId))
+    if (!uid && (data === null || data === void 0 ? void 0 : data.creatorPreview) === true)
         throw new functions.https.HttpsError('unauthenticated', 'Anmeldung erforderlich');
     const creator = !!uid && (data === null || data === void 0 ? void 0 : data.creatorPreview) === true;
     if (!creator && !curator && !(data === null || data === void 0 ? void 0 : data.campaignId) && (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.playlistId) || !(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.itemId)))
@@ -232,7 +232,7 @@ async function publishedOffer(uid, data) {
         }
         const available = curator || (data.campaignId
             ? await (0, campaignOffers_1.campaignAccess)(tx, data.campaignId, offer, uid)
-            : uid && (await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer)).length > 0);
+            : (await (0, mediaTimeline_1.publishedItems)(tx, uid !== null && uid !== void 0 ? uid : null, offer.avatar, data, offer)).length > 0);
         if (!available) {
             throw new functions.https.HttpsError('permission-denied', 'Angebot nicht veröffentlicht');
         }
@@ -296,10 +296,11 @@ function preparedOfferPreview(offer, recheck) {
     return preparePreview(offer, recheck);
 }
 exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds: 240 }).https.onCall(async (data, context) => {
-    var _a, _b, _c, _d;
-    const recheck = () => { var _a; return publishedOffer((_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid, data); };
+    var _a, _b, _c, _d, _e, _f, _g;
+    const uid = ((_c = (_b = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.token) === null || _b === void 0 ? void 0 : _b.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) === 'anonymous' ? undefined : (_d = context.auth) === null || _d === void 0 ? void 0 : _d.uid;
+    const recheck = () => publishedOffer(uid, data);
     // publishedOffer verifies the seller and the exact source version for creator previews.
-    const ownerPhoto = !!((_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid) && data.creatorPreview === true && data.mediaType === 'image';
+    const ownerPhoto = !!uid && data.creatorPreview === true && data.mediaType === 'image';
     if (data.adminMediaView === true || ownerPhoto) {
         const offer = await recheck();
         const thumbnail = (0, mediaTimeline_1.separatePreviewUrl)(offer.thumbUrl, offer.mediaUrl);
@@ -332,7 +333,7 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
                 return start;
         }
         if (offer.mediaType === 'video' && data.continueVersion === version) {
-            const start = Number((_b = metadata.metadata) === null || _b === void 0 ? void 0 : _b.startBytes);
+            const start = Number((_e = metadata.metadata) === null || _e === void 0 ? void 0 : _e.startBytes);
             if (Number.isSafeInteger(start) && start > 0 && start <= Number(metadata.size)) {
                 const tail = start < Number(metadata.size) ? (await file.download({ start, validation: false }))[0] : Buffer.alloc(0);
                 return { version, tail: tail.toString('base64') };
@@ -342,7 +343,7 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
             const [url] = await cache.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + 10 * 60000, queryParams: { generation: String(metadata.generation) } });
             return { version, url };
         }
-        const bytes = (_c = sample.bytes) !== null && _c !== void 0 ? _c : (await file.download())[0];
+        const bytes = (_f = sample.bytes) !== null && _f !== void 0 ? _f : (await file.download())[0];
         return { version, url: 'data:' + metadata.contentType + ';base64,' + bytes.toString('base64') };
     }
     const offer = await recheck();
@@ -364,7 +365,7 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
     const emulator = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
     if (emulator && /^(localhost|127\.0\.0\.1):\d+$/.test(emulator)) {
         return { url: 'http://' + emulator + '/v0/b/' + cache.bucket.name + '/o/' + encodeURIComponent(cache.name) +
-                '?alt=media&token=' + ((_d = metadata.metadata) === null || _d === void 0 ? void 0 : _d.firebaseStorageDownloadTokens) };
+                '?alt=media&token=' + ((_g = metadata.metadata) === null || _g === void 0 ? void 0 : _g.firebaseStorageDownloadTokens) };
     }
     const [url] = await cache.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + 10 * 60000,
         queryParams: { generation: String(metadata.generation) } });

@@ -72,6 +72,7 @@ dependencies:
   audio_session: ^0.1.21
   audioplayers: ^6.1.0
   shared_preferences: ^2.3.2
+  share_plus: ^11.1.0
   
   # File Upload und Media
   file_picker: ^10.3.2
@@ -142,6 +143,7 @@ flutter:
     - assets/screenshots/
     - assets/scraped/data/
     - assets/lang/
+    - assets/community/panel.html
     - assets/legal/
   generate: true
 

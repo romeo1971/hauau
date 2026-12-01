@@ -2,7 +2,6 @@ import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import '../services/auth_service.dart';
 import '../services/avatar_service.dart';
-import '../services/avatar_guide_draft.dart';
 import '../services/owner_start_session.dart';
 import '../services/localization_service.dart';
 import '../services/language_service.dart';
@@ -25,6 +24,7 @@ import '../widgets/first_avatar_intro.dart';
 import '../widgets/prepared_answers.dart' deferred as file_faq;
 import '../widgets/campaign_entry.dart' show promotion;
 import '../widgets/app_drawer.dart';
+import '../widgets/home_tab_bar.dart';
 import 'user_profile_screen.dart';
 
 /// Home Navigation mit TikTok-Style Bottom Bar
@@ -70,22 +70,25 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (ModalRoute.isCurrentOf(context) == true) {
-      _homeNavigator = Navigator.of(context);
+    final navigator = Navigator.of(context);
+    if (ModalRoute.isCurrentOf(context) == true ||
+        _lastHome[navigator]?.mounted != true) {
+      _homeNavigator = navigator;
       _lastHome[_homeNavigator!] = this;
     }
   }
 
   static bool returnToHome(
     NavigatorState navigator,
-    ValueChanged<HomeNavigationScreenState> select,
-  ) {
+    ValueChanged<HomeNavigationScreenState> select, {
+    bool allowPendingRole = false,
+  }) {
     final home = _lastHome[navigator];
     if (home == null ||
         !home.mounted ||
         home._owner == null ||
         home._owner != home._currentOwner ||
-        home._checkingRole ||
+        (home._checkingRole && !allowPendingRole) ||
         home._roleCheckFailed ||
         home._adminEntry) {
       return false;
@@ -100,6 +103,21 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   }
 
   late int _currentIndex;
+  static void returnToAvatars(BuildContext context) {
+    final navigator = Navigator.of(context);
+    if (!returnToHome(
+      navigator,
+      (home) => home._selectTab(1),
+      allowPendingRole: true,
+    )) {
+      // A reloaded section can have only the bootstrap route underneath.
+      navigator.pushNamedAndRemoveUntil(
+        '/avatar-list',
+        (route) => route.isFirst,
+      );
+    }
+  }
+
   late final _auth = widget.auth ?? FirebaseAuth.instance;
   late final _avatarService = AvatarService();
   OwnerLogin? get _currentOwner => ownerLoginFor(_auth.currentUser, _auth);
@@ -135,7 +153,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     _currentIndex = widget.initialIndex;
 
     _screens = [
-      ExploreScreen(key: _exploreKey),
+      ExploreScreen(key: _exploreKey, inHomeNavigation: true),
       ScaffoldMessenger(
         child: AvatarListScreen(
           onOpenStartupCard: () => _openedDuringRoleCheck = _checkingRole,
@@ -184,7 +202,8 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       _toolLocations.clear();
       _onboarding = null;
       _profileReturn = 0;
-      _selectedTabInAddress = !firstAccount && owner != null;
+      _selectedTabInAddress =
+          owner != null && (!firstAccount || widget.initialIndex != 0);
       _routeWasCurrent = false;
       _currentIndex = firstAccount ? widget.initialIndex : 0;
       final page = firstAccount ? widget.initialOwnerPage : null;
@@ -256,25 +275,6 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     });
     if (admin) return;
     unawaited(_resumeCheckout(user));
-    if (widget.initialIndex == 0 &&
-        widget.initialOwnerPage == null &&
-        !_selectedTabInAddress) {
-      unawaited(_resumeOpenGuide(owner));
-    }
-  }
-
-  Future<void> _resumeOpenGuide(OwnerLogin owner) async {
-    final draft = await AvatarGuideDraft.read(owner);
-    if (!mounted ||
-        _currentOwner != owner ||
-        draft?.open != true ||
-        _currentIndex != 0 ||
-        _selectedTabInAddress ||
-        _activeChatAvatarId != null ||
-        ModalRoute.isCurrentOf(context) != true) {
-      return;
-    }
-    _selectTab(1);
   }
 
   void _finishProvisionalNavigation({required bool allow}) {
@@ -475,7 +475,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     setState(() => _activeChatAvatarId = null);
   }
 
-  static const _tabPaths = ['/home', '/avatar-list', '/favorites', '/moments'];
+  static const _tabPaths = HomeTabBar.routes;
 
   int _toolIndex(Uri page) =>
       page.path == '/creator-landing.html' ? _creator : _offers;
@@ -731,7 +731,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     final authenticated = owner != null && _currentOwner == owner;
     final showTabs =
         authenticated &&
-        onboarding.data == true &&
+        (_currentIndex == 0 || onboarding.data == true) &&
         (!_checkingRole ||
             (_openedDuringRoleCheck &&
                 (_currentIndex == 1 ||
@@ -862,7 +862,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                 ],
               ),
             ),
-          if (authenticated && onboarding.hasError)
+          if (!showTabs && authenticated && onboarding.hasError)
             Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
@@ -891,7 +891,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                 ),
               ),
             )
-          else if (!showOwner && authenticated && onboarding.data == false)
+          else if (!showTabs &&
+              !showOwner &&
+              authenticated &&
+              onboarding.data == false)
             FirstAvatarIntro(
               onCreate: _createFirstAvatar,
               onReady: web.hasHomeStart || web.hasAvatarListStart
@@ -901,7 +904,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                     }
                   : null,
             )
-          else if (preparingTab && _currentIndex == 0)
+          else if (!showTabs && preparingTab && _currentIndex == 0)
             const HomeDirectoryIntro()
           else if (!showTabs && !showOwner)
             const Center(
@@ -918,145 +921,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         ],
       ),
       bottomNavigationBar:
-          ((!showTabs && !showOwner) || _activeChatAvatarId != null)
-          ? null
-          : SafeArea(
-              top: false,
-              child: kIsWeb
-                  ? SizedBox(
-                      height: 64,
-                      child: web.BrowserNavigationBar(
-                        active: currentRoute,
-                        selected: _currentIndex,
-                        direction: Directionality.of(context),
-                        labels: {
-                          for (final key in [
-                            'navigation.home',
-                            'avatars.title',
-                            'navigation.favorites',
-                            'navigation.moments',
-                          ])
-                            key: context.watch<LocalizationService>().t(key),
-                        },
-                        onSelect: _selectTab,
-                      ),
-                    )
-                  : Container(
-                      height: 64,
-                      decoration: BoxDecoration(
-                        color: Colors.black,
-                        border: Border(
-                          top: BorderSide(
-                            color: Colors.white.withValues(alpha: 0.1),
-                            width: 1,
-                          ),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceAround,
-                        children: [
-                          // Home
-                          _buildNavItem(
-                            iconFilled: Icons.home,
-                            iconOutlined: Icons.home_outlined,
-                            label: context.watch<LocalizationService>().t(
-                              'navigation.home',
-                            ),
-                            index: 0,
-                          ),
-                          // Meine Avatare
-                          _buildNavItem(
-                            iconFilled: Icons.people,
-                            iconOutlined: Icons.people_outline,
-                            label: context.watch<LocalizationService>().t(
-                              'avatars.title',
-                            ),
-                            index: 1,
-                          ),
-                          // Favoriten
-                          _buildNavItem(
-                            iconFilled: Icons.favorite,
-                            iconOutlined: Icons.favorite_border,
-                            label: context.watch<LocalizationService>().t(
-                              'navigation.favorites',
-                            ),
-                            index: 2,
-                          ),
-                          // Momente (NEU)
-                          _buildNavItem(
-                            iconFilled: Icons.bookmarks,
-                            iconOutlined: Icons.bookmarks_outlined,
-                            label: context.watch<LocalizationService>().t(
-                              'navigation.moments',
-                            ),
-                            index: HomeNavigationScreen._momentsIndex,
-                          ),
-                        ],
-                      ),
-                    ),
-            ),
-    );
-  }
-
-  Widget _buildNavItem({
-    required IconData iconFilled,
-    required IconData iconOutlined,
-    required String label,
-    required int index,
-  }) {
-    final isSelected = _currentIndex == index;
-    final isChatActive =
-        _activeChatAvatarId != null && index == 0; // Chat = Home
-
-    return Expanded(
-      child: Semantics(
-        button: true,
-        selected: isSelected,
-        child: InkWell(
-          onTap: () => _selectTab(index),
-          child: Container(
-            color: Colors.transparent, // Touch-Target vergrößern
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (isChatActive)
-                      ShaderMask(
-                        shaderCallback: (bounds) => const LinearGradient(
-                          colors: [
-                            Color(0xFFE91E63), // Magenta
-                            AppColors.lightBlue, // Blue
-                            Color(0xFF00E5FF), // Cyan
-                          ],
-                        ).createShader(bounds),
-                        child: Icon(iconFilled, color: Colors.white, size: 20),
-                      )
-                    else
-                      Icon(
-                        isSelected ? iconFilled : iconOutlined,
-                        color: isSelected ? Colors.white : Colors.grey.shade400,
-                        size: 20,
-                      ),
-                    const SizedBox(height: 2),
-                    Text(
-                      label,
-                      style: TextStyle(
-                        color: (isSelected || isChatActive)
-                            ? Colors.white
-                            : Colors.white.withValues(alpha: 0.5),
-                        fontSize: 8,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
+          (showTabs || showOwner) && _activeChatAvatarId == null
+          ? HomeTabBar(selected: _currentIndex, onSelect: _selectTab)
+          : null,
     );
   }
 

@@ -35,6 +35,7 @@ import { onRequest } from 'firebase-functions/v2/https';
 export * from './avatarChat';
 export {artistIndex} from './campaignArtistIndex';
 export {getPublicAvatars, notifyPublicAvatarChange} from './publicAvatarDirectory';
+export {avatarCommunity} from './avatarCommunity';
 export {getMomentAvatarLabels} from './momentAvatarLabels';
 export * from './memoryApi';
 export * from './avatarMemoryFiles';
@@ -230,6 +231,7 @@ export const generateLiveVideo = functions
 export {avatarPreparedContent} from './preparedContent';
 export {promotionAction} from './promotions';
 export {chatAdPlacement} from './chatAds';
+export {gravityChatAd} from './gravityChatAd';
 export {notifyCampaignInvitationChange,notifyCampaignConsentChange} from './campaignInvitationChanges';
 export {suggestCampaignCandidates} from './campaignDiscovery';
 export {manageAdConnections} from './adConnections';

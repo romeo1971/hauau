@@ -5,10 +5,52 @@ library;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'screens/auth_screen.dart';
+import 'services/auth_service.dart';
+import 'screens/explore_screen.dart';
 import 'screens/home_navigation_screen.dart';
 
+class FeedSignInScreen extends StatefulWidget {
+  const FeedSignInScreen({super.key});
+  @override
+  State<FeedSignInScreen> createState() => _FeedSignInState();
+}
+
+class _FeedSignInState extends State<FeedSignInScreen> {
+  late final _auth = FirebaseAuth.instance.authStateChanges().asyncMap((
+    user,
+  ) async {
+    if (user == null || user.isAnonymous) return null;
+    try {
+      await AuthService().pendingSignIn;
+    } catch (_) {
+      return null;
+    }
+    return FirebaseAuth.instance.currentUser?.uid == user.uid ? user : null;
+  });
+  @override
+  Widget build(BuildContext context) => StreamBuilder<User?>(
+    stream: _auth,
+    builder: (context, state) {
+      if (state.data == null || state.data!.isAnonymous)
+        return const AuthScreen(fromFeed: true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+        final nav = Navigator.of(context);
+        if (nav.canPop()) {
+          nav.pop();
+        } else {
+          nav.pushReplacementNamed('/home');
+        }
+      });
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    },
+  );
+}
+
 class AuthGate extends StatefulWidget {
-  const AuthGate({super.key});
+  const AuthGate({super.key, this.initialTab = 0, this.publicLanding = false});
+  final bool publicLanding;
+  final int initialTab;
 
   @override
   State<AuthGate> createState() => _AuthGateState();
@@ -48,11 +90,13 @@ class _AuthGateState extends State<AuthGate> {
 
         final user = snapshot.data;
         if (user == null) {
-          return const AuthScreen();
+          return widget.publicLanding
+              ? const ExploreScreen()
+              : const AuthScreen();
         }
 
         // User ist eingeloggt → direkt zur App navigieren
-        return const HomeNavigationScreen();
+        return HomeNavigationScreen(initialIndex: widget.initialTab);
 
         /* if (user == null || !user.emailVerified) {
           // Wenn User eingeloggt, aber nicht verifiziert, sofort ausloggen

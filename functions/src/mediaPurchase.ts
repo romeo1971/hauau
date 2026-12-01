@@ -14,7 +14,9 @@ import { getMediaStripe, handleMediaPurchaseWebhook } from './mediaCheckout';
 
 export const purchaseMediaWithCredits = functions.https.onCall(async (data, context) => {
   const uid = context.auth?.uid;
-  if (!uid) throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  if (!uid || context.auth?.token?.firebase?.sign_in_provider === 'anonymous') {
+    throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
+  }
   return buyMediaWithCredits(uid, data);
 });
 

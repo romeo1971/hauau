@@ -44,10 +44,10 @@ export async function currentOrder(tx: FirebaseFirestore.Transaction, uid: strin
   return {...legacy.data(), ...fields} as CheckoutOrder;
 }
 
-export function reserveOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer, amount: number, publishedUntil: number, campaignId?:string, deliveryConsent?:ReturnType<typeof digitalConsent>, returnToLanding=false): CheckoutOrder {
+export function reserveOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer, amount: number, campaignEndsAt: number | undefined, campaignId?:string, deliveryConsent?:ReturnType<typeof digitalConsent>, returnToLanding=false): CheckoutOrder {
   const {avatar, ...snapshot} = offer;
   const started = Math.floor(Date.now() / 1000);
-  const expires = Math.min(started + 86400, Math.floor(publishedUntil / 1000));
+  const expires = campaignEndsAt === undefined ? started + 86400 : Math.min(started + 86400, Math.floor(campaignEndsAt / 1000));
   // Stripe requires at least 30 minutes for a new hosted card checkout. An
   // existing shorter-lived checkout can still be resumed until its deadline.
   if (expires <= started + 1800) throw new https.HttpsError('failed-precondition','The offer ends in less than 30 minutes. You can still pay with credits.', {reason:'card_window'});

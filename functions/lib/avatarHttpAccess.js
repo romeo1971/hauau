@@ -70,6 +70,7 @@ async function verifiedCaller(req, res, claimedUid) {
     return user;
 }
 async function authorizeAvatar(req, res, claimedUid, id, publicChat = false) {
+    var _a;
     const user = await verifiedCaller(req, res, claimedUid);
     if (!user)
         return null;
@@ -79,7 +80,7 @@ async function authorizeAvatar(req, res, claimedUid, id, publicChat = false) {
     }
     const avatar = await admin.firestore().collection('avatars').doc(id).get();
     if (!avatar.exists || avatar.get('deleting') === true ||
-        (avatar.get('userId') !== user.uid && !(publicChat && await (0, avatarPublication_1.publicationDeadline)(avatar)))) {
+        (avatar.get('userId') !== user.uid && !(publicChat && ((_a = user.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) !== 'anonymous' && await (0, avatarPublication_1.privateChatDeadline)(avatar)))) {
         res.sendStatus(403);
         return null;
     }

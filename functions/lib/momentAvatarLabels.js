@@ -62,11 +62,10 @@ exports.getMomentAvatarLabels = (0, https_1.onCall)({ region: 'us-central1' }, a
         return [];
     const db = admin.firestore();
     const docs = await db.getAll(...ids.map(id => db.collection('avatars').doc(id)), {
-        fieldMask: ['userId', 'deleting', 'isPublic', 'publicationEpoch', 'nickname', 'firstName', 'lastName', 'nicknamePublic',
+        fieldMask: ['userId', 'deleting', 'isPublic', 'nickname', 'firstName', 'lastName', 'nicknamePublic',
             'firstNamePublic', 'lastNamePublic', 'avatarImageUrl', 'imageUrls'],
     });
-    const terms = await (0, avatarPublication_1.publicTerms)(docs.filter(d => d.get('userId') !== auth.uid));
-    return docs.filter(d => d.get('userId') === auth.uid || terms.has(d.id))
+    return docs.filter(d => d.get('userId') === auth.uid || (0, avatarPublication_1.isLiveAvatar)(d))
         .map(doc => momentAvatarLabel(auth.uid, doc.id, doc.data())).filter(Boolean);
 });
 //# sourceMappingURL=momentAvatarLabels.js.map

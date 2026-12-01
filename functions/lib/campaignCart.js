@@ -42,7 +42,6 @@ const functions = __importStar(require("firebase-functions/v1"));
 const config_1 = require("./config");
 const campaignOffers_1 = require("./campaignOffers");
 const campaignSeats_1 = require("./campaignSeats");
-const avatarPublication_1 = require("./avatarPublication");
 const mediaPricing_1 = require("./mediaPricing");
 const marketWallet_1 = require("./marketWallet");
 const sellerDisclosure_1 = require("./sellerDisclosure");
@@ -112,7 +111,7 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
         if (count >= 30)
             throw new functions.https.HttpsError('resource-exhausted', 'Bitte später erneut versuchen.');
         const snap = await tx.get(campaign);
-        let deadline = Math.min(Date.now() + 86400000, ((_a = snap.data()) === null || _a === void 0 ? void 0 : _a.end) || 0);
+        const deadline = Math.min(Date.now() + 86400000, ((_a = snap.data()) === null || _a === void 0 ? void 0 : _a.end) || 0);
         const lines = [], keys = new Set();
         for (const input of inputs) {
             const offer = (0, mediaPricing_1.campaignPrice)(await (0, mediaPricing_1.readMediaOffer)(tx, input));
@@ -135,7 +134,6 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
             const existing = lines.find(l => l.key === offer.key);
             const generation = (_b = existing === null || existing === void 0 ? void 0 : existing.generation) !== null && _b !== void 0 ? _b : String((await (0, mediaMoment_1.creditSourceMetadata)(original)).generation);
             const { avatar, ...rest } = offer;
-            deadline = Math.min(deadline, await (0, avatarPublication_1.publicationDeadline)(avatar, tx));
             const line = { ...rest, ...(positioned && { position: input.position }),
                 ...(method === 'stripe' && unit > 0 && { issuer: profile.stripeConnectAccountId }),
                 stage: (0, mediaPricing_1.mediaKey)([ref.id, offer.key]), generation, unit, consent };

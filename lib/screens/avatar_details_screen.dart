@@ -57,6 +57,7 @@ import '../widgets/media/media_progress_dialog.dart';
 import '../widgets/media/profile_image_crop_dialog.dart';
 import '../theme/app_theme.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
+import 'home_navigation_screen.dart';
 // import '../widgets/video_player_widget.dart'; // Jetzt in VideoMediaSection Widget
 import '../widgets/custom_text_field.dart';
 import '../widgets/custom_date_field.dart';
@@ -356,7 +357,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ..clear()
           ..addAll({
             for (final e in media.durations.entries)
-              if (e.value is num) e.key: (e.value as num).round(),
+              e.key: ProfileMedia.imageDurationSeconds(e.value),
           });
       }
       _avatarData = _avatarData!.copyWith(
@@ -416,11 +417,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           if (durationsMap != null) {
             _imageDurations.clear();
             durationsMap.forEach((key, value) {
-              if (value is int) {
-                // WICHTIG: Mindestens 60 Sekunden (1 Minute)
-                final duration = value < 60 ? 60 : value;
-                _imageDurations[key] = duration;
-              }
+              _imageDurations[key] = ProfileMedia.imageDurationSeconds(value);
             });
           }
           // LoopMode laden
@@ -1215,10 +1212,15 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final args = ModalRoute.of(context)?.settings.arguments;
+      final selectedAvatar = switch (args) {
+        AvatarData avatar => avatar,
+        {'avatar': AvatarData avatar} => avatar,
+        _ => null,
+      };
       String? avatarIdFromArgs;
-      if (args is AvatarData) {
-        AvatarSectionSession.open(args);
-        avatarIdFromArgs = args.id;
+      if (selectedAvatar != null) {
+        AvatarSectionSession.open(selectedAvatar);
+        avatarIdFromArgs = selectedAvatar.id;
       } else if (args is Map && args['avatarId'] is String) {
         avatarIdFromArgs = (args['avatarId'] as String).trim();
         _openVoiceOnLoad = args['showVoice'] == true;
@@ -1233,10 +1235,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
 
       if (avatarIdFromArgs != null && avatarIdFromArgs.isNotEmpty) {
-        _fetchLatest(
-          avatarIdFromArgs,
-          fallback: args is AvatarData ? args : null,
-        );
+        _fetchLatest(avatarIdFromArgs, fallback: selectedAvatar);
         // Für spätere Reloads merken
         try {
           final prefs = await SharedPreferences.getInstance();
@@ -2072,10 +2071,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       },
                     );
                   }),
-                  onDurationChanged: (url, minutes) =>
+                  onDurationChanged: (url, seconds) =>
                       _changeImageSettings((media) {
-                        if (media.indexOf(url) >= 0) {
-                          media.durations[url] = minutes * 60;
+                        final index = media.indexOf(url);
+                        if (index >= 0) {
+                          media.durations[media.urls[index]] = seconds;
                         }
                       }),
                   onDeleteModeCancel: () {
@@ -7046,8 +7046,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () {
-            // Zurück zu "Meine Avatare" (mit Footer Navigation)
-            Navigator.pop(context);
+            final args = ModalRoute.of(context)?.settings.arguments;
+            if ((args is Map && (args['showVoice'] == true || isEmbed)) ||
+                (args is AvatarData && Navigator.canPop(context))) {
+              Navigator.pop(context);
+            } else {
+              HomeNavigationScreenState.returnToAvatars(context);
+            }
           },
         ),
         actions: [
@@ -7116,6 +7121,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ? AvatarBottomNavBar(
               avatarId: _avatarData!.id,
               currentScreen: 'details',
+              onOpeningPlaylists: () {
+                _inlineRequest++;
+                unawaited(_inlineVideoController?.pause());
+              },
             )
           : null,
     );

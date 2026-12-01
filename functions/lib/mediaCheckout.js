@@ -69,7 +69,8 @@ exports.getMediaStripe = getMediaStripe;
 exports.createMediaCheckoutSession = functions
     .region('us-central1')
     .https.onCall(async (data, context) => {
-    if (!context.auth) {
+    var _a, _b;
+    if (!context.auth || ((_b = (_a = context.auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous') {
         throw new functions.https.HttpsError('unauthenticated', 'Nutzer muss angemeldet sein');
     }
     return startMediaCheckout(context.auth.uid, data, exports.getMediaStripe);
@@ -103,18 +104,16 @@ async function startMediaCheckout(uid, data, client) {
             (0, mediaTimeline_1.requireReadySeller)(seller);
             const consent = (0, marketWallet_1.digitalConsent)(data, (0, sellerDisclosure_1.quotedSeller)(seller, data.sellerRevision));
             const amount = (0, mediaPricing_1.stripeUnitAmount)(offer, promoted && offer.currency === 'eur' ? 50 : 200);
-            let deadline = await (0, avatarPublication_1.publicationDeadline)(offer.avatar, tx);
-            if (promoted)
-                deadline = Math.min(deadline, (await tx.get((0, campaignOffers_1.campaignRef)(data.campaignId))).get('end'));
-            if (!deadline)
+            if (!(0, avatarPublication_1.isLiveAvatar)(offer.avatar))
                 throw new functions.https.HttpsError('permission-denied', 'Avatar is private');
+            const campaignEndsAt = promoted ? (await tx.get((0, campaignOffers_1.campaignRef)(data.campaignId))).get('end') : undefined;
             const active = await (0, mediaCheckoutReservation_1.currentOrder)(tx, uid, offer);
             if (!active) {
-                const order = (0, mediaCheckoutReservation_1.reserveOrder)(tx, uid, offer, amount, deadline, promoted ? data.campaignId : undefined, consent, data.returnToLanding === true);
+                const order = (0, mediaCheckoutReservation_1.reserveOrder)(tx, uid, offer, amount, campaignEndsAt, promoted ? data.campaignId : undefined, consent, data.returnToLanding === true);
                 return { open: order };
             }
             if (active.campaignId !== (promoted ? data.campaignId : undefined) || !!active.returnToLanding !== (promoted && data.returnToLanding === true) ||
-                active.expires > Math.floor(deadline / 1000) || ((_c = (_b = active.deliveryConsent) === null || _b === void 0 ? void 0 : _b.seller) === null || _c === void 0 ? void 0 : _c.revision) !== consent.seller.revision || active.closing || active.amount !== amount || active.currency !== offer.currency ||
+                (campaignEndsAt !== undefined && active.expires > Math.floor(campaignEndsAt / 1000)) || ((_c = (_b = active.deliveryConsent) === null || _b === void 0 ? void 0 : _b.seller) === null || _c === void 0 ? void 0 : _c.revision) !== consent.seller.revision || active.closing || active.amount !== amount || active.currency !== offer.currency ||
                 active.mediaUrl !== offer.mediaUrl || active.sourceCreated !== offer.sourceCreated ||
                 (active.sourceCreatedAt && !offer.sourceCreatedAt.isEqual(active.sourceCreatedAt)) ||
                 active.mediaId !== offer.mediaId || active.sellerId !== offer.sellerId) {
@@ -366,7 +365,8 @@ async function handleMediaPurchaseWebhook(session, firebase = admin, client = ex
 exports.copyMediaToMoments = functions
     .region('us-central1')
     .https.onCall(async (data, context) => {
-    if (!context.auth) {
+    var _a, _b;
+    if (!context.auth || ((_b = (_a = context.auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous') {
         throw new functions.https.HttpsError('unauthenticated', 'Nicht angemeldet');
     }
     const userId = context.auth.uid;

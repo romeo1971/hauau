@@ -46,6 +46,7 @@ const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const shopCheckoutRecovery_1 = require("./shopCheckoutRecovery");
 const config_1 = require("./config");
 const ownerStorage_1 = require("./ownerStorage");
+const premiumGift_1 = require("./premiumGift");
 exports.storagePlans = {
     month: { cents: 199, bytes: 5000000000 },
     year: { cents: 2388, bytes: 10000000000 },
@@ -97,10 +98,10 @@ function nextStorageYear(start) {
 }
 function storagePeriodChanges(data, plan, start, until, binding) {
     var _a, _b, _c;
-    if (((_a = data === null || data === void 0 ? void 0 : data.paidUntil) !== null && _a !== void 0 ? _a : 0) >= until)
+    if ((0, premiumGift_1.billingUntil)(data) >= until)
         return null;
-    const publicationEpoch = data && start <= Number((_b = data.paidUntil) !== null && _b !== void 0 ? _b : 0) ? (_c = data.publicationEpoch) !== null && _c !== void 0 ? _c : 0 : start;
-    return { plan, paidUntil: until, publicationEpoch, subscriptionId: binding };
+    const publicationEpoch = data && start <= Number((_a = data.paidUntil) !== null && _a !== void 0 ? _a : 0) ? (_b = data.publicationEpoch) !== null && _b !== void 0 ? _b : 0 : start;
+    return { plan, paidUntil: Math.max(until, (_c = data === null || data === void 0 ? void 0 : data.giftUntil) !== null && _c !== void 0 ? _c : 0), billingUntil: until, publicationEpoch, subscriptionId: binding };
 }
 async function recordStoragePeriod(order, reference, plan, amount, start, until, binding) {
     const entitlement = admin.firestore().collection('ownerStorage').doc(order.get('uid'));
@@ -124,13 +125,13 @@ async function recordStoragePeriod(order, reference, plan, amount, start, until,
 async function endStoragePeriod(order, binding, until) {
     const entitlement = admin.firestore().collection('ownerStorage').doc(order.get('uid'));
     return entitlement.firestore.runTransaction(async (tx) => {
-        var _a;
+        var _a, _b;
         const [current, active] = await tx.getAll(order.ref, entitlement);
         const ended = Math.min(until, (_a = current.get('endedAtMs')) !== null && _a !== void 0 ? _a : until);
         if (current.get('endedAtMs') !== ended)
             tx.update(order.ref, { endedAtMs: ended });
-        if (active.get('subscriptionId') === binding && active.get('paidUntil') > ended) {
-            tx.update(entitlement, { paidUntil: ended });
+        if (active.get('subscriptionId') === binding && (0, premiumGift_1.billingUntil)(active.data()) > ended) {
+            tx.update(entitlement, { billingUntil: ended, paidUntil: Math.max(ended, (_b = active.get('giftUntil')) !== null && _b !== void 0 ? _b : 0) });
             tx.set(entitlement.firestore.doc('publicAvatarDirectory/changes'), { revision: stamp() }, { merge: true });
         }
         return ended;
@@ -224,7 +225,9 @@ exports.manageStorageSubscription = (0, https_1.onCall)({ region: 'us-central1',
         if (action === 'accountDeletion')
             return {};
         const usage = await (0, ownerStorage_1.storageUsage)(uid);
-        return { usedBytes: (_a = usage.get('bytes')) !== null && _a !== void 0 ? _a : 0, limitBytes: (0, ownerStorage_1.galleryCapacity)(usage.data()), plans: exports.storagePlans };
+        const giftUntil = usage.get('giftUntil');
+        return { usedBytes: (_a = usage.get('bytes')) !== null && _a !== void 0 ? _a : 0, limitBytes: (0, ownerStorage_1.galleryCapacity)(usage.data()), plans: exports.storagePlans,
+            ...(giftUntil > Date.now() && { giftUntil }) };
     };
     let orderId = (await slot.get()).get('orderId');
     if (!orderId && action !== 'start')

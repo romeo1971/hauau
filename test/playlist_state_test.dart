@@ -1,11 +1,14 @@
 // The test doubles exercise the FlutterFire service boundary without network access.
 // ignore_for_file: subtype_of_sealed_class
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/models/playlist_media_links.dart';
+import 'package:sunriza26/models/playlist_models.dart';
+import 'package:sunriza26/services/playlist_cover_draft.dart';
 import 'package:sunriza26/services/playlist_service.dart';
 
 typedef Row = Map<String, dynamic>;
@@ -144,6 +147,43 @@ class _Files extends PlaylistCoverFiles {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+    'a slow or failed cover save keeps the crop available for one retry',
+    () async {
+      final draft = PlaylistCoverDraft();
+      final playlist = Playlist.fromMap({'avatarId': 'a', 'id': 'p'});
+      final newer = Playlist.fromMap({
+        ...playlist.toMap(),
+        'coverRevision': 'new',
+      });
+      final crop = (bytes: Uint8List.fromList([1]), name: 'cover.png');
+      final pending = Completer<Playlist>();
+      final save = draft.save(playlist, crop, (_) => pending.future);
+      expect(draft.saving, isTrue);
+      expect(draft.crop, same(crop));
+      expect(
+        await draft.save(playlist, crop, (_) => fail('duplicate write')),
+        isNull,
+      );
+      expect(draft.appliesTo(newer), isFalse);
+      pending.completeError(StateError('connection lost'));
+      await expectLater(save, throwsStateError);
+      expect(draft.saving, isFalse);
+      expect(draft.crop, same(crop));
+      expect(
+        await draft.save(playlist, draft.crop, (_) async => newer),
+        same(newer),
+      );
+      expect(draft.crop, isNull);
+      expect(draft.current(playlist), same(newer));
+      final outstanding = Completer<Playlist>();
+      final late = draft.save(newer, crop, (_) => outstanding.future);
+      draft.dispose();
+      outstanding.complete(newer);
+      expect(await late, isNull);
+      expect(draft.crop, isNull);
+    },
+  );
   test(
     'diagnosis, manual save, autosave and cover edits use the original document and preserve other fields',
     () async {
@@ -341,13 +381,10 @@ void main() {
       final initial = (await service.getOne('a', 'p'))!;
       final pixels = img.encodePng(img.Image(width: 9, height: 16));
       db.loseNextAcknowledgement = true;
-      await expectLater(
-        service.replaceCover(initial, pixels, 'new.png'),
-        throwsStateError,
-      );
+      final published = await service.replaceCover(initial, pixels, 'new.png');
+      expect(published.coverRevision, doc['coverRevision']);
       expect(files.objects[doc['coverImageUrl']], pixels);
       expect(img.decodeJpg(files.objects[doc['coverThumbUrl']]!)!.width, 360);
-      final published = (await service.getOne('a', 'p'))!;
       await service.removeCover(published);
       expect(files.objects.length, 2);
       await expectLater(

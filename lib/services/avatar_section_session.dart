@@ -9,6 +9,7 @@ import '../models/media_models.dart';
 import '../models/profile_media.dart';
 import 'gallery_session_cache.dart';
 import 'avatar_info_draft.dart';
+import 'playlist_cover_draft.dart';
 import 'owner_start_session.dart';
 import '../web/web_helpers.dart' as web;
 import '../web/gallery_preview_store_stub.dart'
@@ -22,6 +23,7 @@ typedef _Rows = QuerySnapshot<Map<String, dynamic>>;
 class AvatarSectionSession {
   static final _sessions = <String, AvatarSectionSession>{};
   static StreamSubscription<User?>? _authChanges;
+  static OwnerLogin? _observedLogin;
 
   static void open(AvatarData avatar) {
     _openOwned(avatar.id, avatar.userId);
@@ -45,14 +47,29 @@ class AvatarSectionSession {
   static void _openOwned(String id, String owner) {
     final auth = FirebaseAuth.instance;
     if (auth.currentUser?.uid != owner || id.isEmpty) return;
+    _observedLogin ??= currentOwnerLogin();
     _authChanges ??= auth.authStateChanges().listen((user) {
+      final next = ownerLoginFor(user);
+      final previous = _observedLogin;
+      if (previous != null && previous != next) {
+        unawaited(
+          preview_store.clearScope([
+            previous.project,
+            previous.uid,
+            'login:${previous.login}',
+          ]),
+        );
+      }
+      _observedLogin = next;
       for (final session in _sessions.values.toList()) {
         if (session._login != ownerLoginFor(user)) session._close();
       }
     });
     if (lookup(id) != null) return;
     _sessions[id]?._close();
-    if (_sessions.length >= 4) _sessions.values.first._close();
+    if (_sessions.length >= 4) {
+      _sessions.values.first._close(keepStoredPreviews: true);
+    }
     final session = AvatarSectionSession._(
       id,
       owner,
@@ -63,11 +80,7 @@ class AvatarSectionSession {
         .snapshots(includeMetadataChanges: true)
         .listen((doc) {
           if (doc.metadata.isFromCache || doc.metadata.hasPendingWrites) return;
-          if (doc.data()?['userId'] != session.uid) {
-            session._close();
-          } else {
-            session._acceptOwner(doc);
-          }
+          session._acceptOwner(doc);
         }, onError: (Object error) => session._close());
   }
 
@@ -107,6 +120,9 @@ class AvatarSectionSession {
   }
 
   final imageAspectRatios = <String, double>{};
+  final _playlistCovers = <String, PlaylistCoverDraft>{};
+  PlaylistCoverDraft playlistCover(String id) =>
+      _playlistCovers.putIfAbsent(id, PlaylistCoverDraft.new);
   final DocumentReference<Map<String, dynamic>> _ref;
   StreamSubscription<_Doc>? _owner;
   _Doc? _avatar;
@@ -135,6 +151,10 @@ class AvatarSectionSession {
   }
 
   void _acceptOwner(_Doc doc) {
+    if (doc.data()?['userId'] != uid || doc.data()?['deleting'] == true) {
+      _close();
+      return;
+    }
     _avatar = doc;
     if (!doc.metadata.isFromCache && !doc.metadata.hasPendingWrites) {
       final fields = doc.data()!;
@@ -193,6 +213,7 @@ class AvatarSectionSession {
   List<String> get _previewScope => [
     _ref.firestore.app.options.projectId,
     uid,
+    'login:${_login?.login}',
     avatarId,
   ];
   bool get _ownsPreviews =>
@@ -227,17 +248,21 @@ class AvatarSectionSession {
   QuerySnapshot<Map<String, dynamic>>? loadedRows(String path) =>
       _queries[path]?._latest;
 
-  void _close() {
+  void _close({bool keepStoredPreviews = false}) {
     if (_closed.isClosed) return;
     _confirmingOwner?.completeError(StateError('Gallery session closed'));
     _confirmingOwner = null;
-    galleryCache.clear();
+    if (!keepStoredPreviews) galleryCache.clear();
     _closed.add(null);
     avatarInfo.dispose();
+    for (final cover in _playlistCovers.values) {
+      cover.dispose();
+    }
+    _playlistCovers.clear();
     unawaited(_closed.close());
     unawaited(_galleryChanges.close());
     unawaited(_gallerySettingsChanges.close());
-    unawaited(preview_store.clearScope(_previewScope));
+    if (!keepStoredPreviews) unawaited(preview_store.clearScope(_previewScope));
     if (identical(_sessions[avatarId], this)) _sessions.remove(avatarId);
     _owner?.cancel();
     _avatar = null;
@@ -276,11 +301,7 @@ class AvatarSectionSession {
           identical(lookup(id), session) &&
           !snapshot.metadata.isFromCache &&
           !snapshot.metadata.hasPendingWrites) {
-        if (snapshot.data()?['userId'] == session.uid) {
-          session._acceptOwner(snapshot);
-        } else {
-          session._close();
-        }
+        session._acceptOwner(snapshot);
       }
       return snapshot;
     });

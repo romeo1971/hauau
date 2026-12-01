@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/localization_service.dart';
 import '../widgets/media/playlist_audio.dart';
+import '../widgets/playlist_cover_image.dart';
 import '../models/playlist_models.dart';
 import '../models/media_models.dart';
 import '../services/media_service.dart';
+import '../services/avatar_section_session.dart';
 import '../services/playlist_service.dart';
 import '../theme/app_theme.dart';
 import 'playlist_media_assets_screen.dart';
@@ -28,6 +31,8 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   String _tab = 'images'; // images|videos|documents|audio
   bool _portrait = true;
   bool _showAssets = true; // Toggle: Media Assets sichtbar
+  static const _dragHintDismissedKey = 'playlist_timeline_drag_hint_dismissed';
+  bool _showDragHint = false;
   final bool _showTimeline = true; // Toggle: Timeline sichtbar
   final _mediaSvc = MediaService();
   final _playlistSvc = PlaylistService();
@@ -162,6 +167,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
   final _audio = PlaylistAudio();
   bool _loading = false; // Ladezustand für sanfte UI
   bool _firstLoadDone = false; // verhindert flackernde Start-UI
+  bool _loadFailed = false;
 
   // Vertikaler Split (Assets oben, Timeline unten)
   double _verticalRatio = 0.55; // Anteil Assets-Höhe
@@ -210,9 +216,40 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
       end: 1.0,
     ).chain(CurveTween(curve: Curves.easeInOut)).animate(_pulseCtrl);
     _load();
+    unawaited(_loadDragHint());
     _assetsSearchCtl.addListener(() {
       setState(() => _assetsSearchTerm = _assetsSearchCtl.text.toLowerCase());
     });
+  }
+
+  Future<void> _loadDragHint() async {
+    bool dismissed = false;
+    try {
+      dismissed =
+          await SharedPreferencesAsync().getBool(_dragHintDismissedKey) ??
+          false;
+    } catch (_) {
+      // Keep the instruction available when local preferences cannot be read.
+    }
+    if (mounted && !dismissed) setState(() => _showDragHint = true);
+  }
+
+  Future<void> _dismissDragHint() async {
+    if (!_showDragHint) return;
+    setState(() => _showDragHint = false);
+    try {
+      await SharedPreferencesAsync().setBool(_dragHintDismissedKey, true);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _showDragHint = true);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            context.read<LocalizationService>().t('avatars.details.saveFailed'),
+          ),
+        ),
+      );
+    }
   }
 
   @override
@@ -365,35 +402,30 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     );
   }
 
-  Future<void> _load() async {
-    if (mounted) setState(() => _loading = true);
+  Future<void> _load({bool assetsChanged = false}) async {
+    if (!mounted) return;
+    setState(() {
+      _loading = true;
+      _loadFailed = false;
+    });
     try {
       final avatarId = widget.playlist.avatarId;
       final playlistId = widget.playlist.id;
 
-      // 1) Lade Medienliste sofort
-      final mediaFuture = _mediaSvc.list(avatarId);
-
-      // 2) Lade Assets, Timeline-Items und Playlist-Dokument parallel
-      final assetsFuture = _playlistSvc.listAssets(avatarId, playlistId);
-      final itemsFuture = _playlistSvc.listTimelineItems(avatarId, playlistId);
-      final docFuture = FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(avatarId)
-          .collection('playlists')
-          .doc(playlistId)
-          .get();
-
-      // Warte nur auf die Medienliste, um sofort rendern zu können
-      final mediaList = await mediaFuture;
+      final visit = AvatarSectionSession.lookup(avatarId);
+      final (mediaList, assets2, items2, data) = await (
+        _mediaSvc.list(avatarId, visit: visit),
+        _playlistSvc.listAssets(
+          avatarId,
+          playlistId,
+          visit: visit,
+          fresh: assetsChanged,
+        ),
+        _playlistSvc.listTimelineItems(avatarId, playlistId, visit: visit),
+        _playlistSvc.playlistFields(avatarId, playlistId, visit: visit),
+      ).wait;
+      if (!mounted) return;
       _allMedia = mediaList;
-      if (mounted) setState(() {}); // Erste Anzeige (ohne Covers)
-
-      // 3) Warte auf die restlichen Daten parallel und baue UI
-      final results = await Future.wait([assetsFuture, itemsFuture, docFuture]);
-      final assets2 = results[0] as List<Map<String, dynamic>>;
-      final items2 = results[1] as List<Map<String, dynamic>>;
-      final doc = results[2] as DocumentSnapshot<Map<String, dynamic>>;
 
       _links = PlaylistMediaLinks(mediaList, assets2);
       _assets
@@ -433,19 +465,20 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
         ..clear()
         ..addAll(List.generate(_timeline.length, (_) => UniqueKey()));
 
-      if (doc.exists) {
-        final data = doc.data();
-        _timelineLoop = data?['timelineLoop'] as bool? ?? true;
+      if (data != null) {
+        _timelineLoop = data['timelineLoop'] as bool? ?? true;
         _timelineShowAsDuration =
-            data?['timelineShowAsDuration'] as bool? ?? false;
-        _timelineEnabled = data?['timelineEnabled'] as bool? ?? true;
+            data['timelineShowAsDuration'] as bool? ?? false;
+        _timelineEnabled = data['timelineEnabled'] as bool? ?? true;
       }
 
       if (mounted) setState(() {});
 
       // 4) Cover-Images asynchron nachladen – zuerst für sichtbare Timeline-Audios, dann Assets/Rest
       unawaited(_preloadAudioCoversSequential());
-    } catch (_) {}
+    } catch (_) {
+      if (mounted) setState(() => _loadFailed = true);
+    }
     if (mounted) {
       setState(() {
         _loading = false;
@@ -562,13 +595,23 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     final coverW = 100.0; // gleich wie in playlist_list_screen
     final coverH = 178.0; // gleich wie in playlist_list_screen
 
-    if (!_firstLoadDone) {
+    if (!_firstLoadDone || _loadFailed) {
       return Scaffold(
         appBar: AppBar(
           title: const Text('Timeline'),
           iconTheme: const IconThemeData(color: Colors.white),
         ),
-        body: Center(child: _gradientSpinner(size: 44)),
+        body: Center(
+          child: _loadFailed
+              ? IconButton(
+                  tooltip: MaterialLocalizations.of(
+                    context,
+                  ).refreshIndicatorSemanticLabel,
+                  icon: const Icon(Icons.refresh),
+                  onPressed: _load,
+                )
+              : _gradientSpinner(size: 44),
+        ),
       );
     }
 
@@ -621,20 +664,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                             borderRadius: BorderRadius.circular(8),
                           ),
                           clipBehavior: Clip.hardEdge,
-                          child: widget.playlist.coverImageUrl != null
-                              ? Image.network(
-                                  widget.playlist.coverImageUrl!,
-                                  width: coverW,
-                                  height: coverH,
-                                  fit: BoxFit.cover,
-                                )
-                              : const Center(
-                                  child: Icon(
-                                    Icons.playlist_play,
-                                    size: 60,
-                                    color: Colors.white54,
-                                  ),
-                                ),
+                          child: PlaylistCoverImage(playlist: widget.playlist),
                         ),
                       ),
                       const SizedBox(width: 16),
@@ -1486,7 +1516,7 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
                       2,
                       10,
                     )); // Landscape breiter
-        return GridView.builder(
+        final grid = SliverGrid.builder(
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: crossAxis,
             mainAxisSpacing: 12,
@@ -1716,6 +1746,13 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
             );
           },
         );
+        return CustomScrollView(
+          slivers: [
+            if (_showDragHint && view.isNotEmpty)
+              SliverToBoxAdapter(child: _buildDragHint(context)),
+            grid,
+          ],
+        );
       },
     );
   }
@@ -1736,8 +1773,9 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
     if (result != null && mounted) {
       final before = _assets.map((m) => m.identity).toSet();
       final after = result.map((m) => m.identity).toSet();
-      if (before.length != after.length || !before.containsAll(after))
-        await _load();
+      if (before.length != after.length || !before.containsAll(after)) {
+        await _load(assetsChanged: true);
+      }
     }
   }
 
@@ -2254,29 +2292,26 @@ class _PlaylistTimelineScreenState extends State<PlaylistTimelineScreen>
       decoration: const BoxDecoration(
         borderRadius: BorderRadius.only(bottomRight: Radius.circular(12)),
       ),
+      padding: const EdgeInsets.all(16),
+      child: _buildAssetsGrid(),
+    );
+  }
+
+  Widget _buildDragHint(BuildContext context) {
+    final strings = context.watch<LocalizationService>();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // (Entfernt) Doppelte Navi im Assets-Pane – oben existiert die globale Navi
-          // Fixer Mini-Hinweis direkt unter der Icon-Navi (scrollt nicht mit dem Grid)
-          if (_assets.isNotEmpty)
-            const SizedBox(
-              height: 18,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 12),
-                  child: Text(
-                    'Klicke auf "Media Assets hinzufügen", um zu starten.',
-                    style: TextStyle(color: Colors.white70, fontSize: 10),
-                  ),
-                ),
-              ),
-            ),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: _buildAssetsGrid(),
-            ),
+          Text(
+            strings.t('playlist.timeline.dragHint'),
+            style: const TextStyle(color: Colors.white70, fontSize: 13),
+          ),
+          ActionChip(
+            label: Text(strings.t('playlist.timeline.gotIt')),
+            onPressed: _dismissDragHint,
+            visualDensity: VisualDensity.compact,
           ),
         ],
       ),

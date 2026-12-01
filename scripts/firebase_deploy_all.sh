@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploy: Flutter Web (Hosting) + Functions + Rules + Indexes + Storage + RTDB
+# Hauau uses Firestore. Neither Firebase project has a Realtime Database instance.
 # Usage:
 #   ./scripts/firebase_deploy_all.sh -p hauau-dev|hauau-prod
 
@@ -26,8 +26,8 @@ if [[ -z "${PROJECT}" ]]; then
 fi
 
 case "${PROJECT}" in
-  hauau-dev) FLUTTER_TARGET="lib/main.dart" ;;
-  hauau-prod) FLUTTER_TARGET="lib/main_prod.dart" ;;
+  hauau-dev) FLUTTER_TARGET="lib/main.dart"; GRAVITY_TEST_ADS=true ;;
+  hauau-prod) FLUTTER_TARGET="lib/main_prod.dart"; GRAVITY_TEST_ADS=false ;;
   *)
     echo "ERROR: unbekanntes Projekt '${PROJECT}'. Erlaubt: hauau-dev oder hauau-prod." >&2
     exit 2
@@ -40,12 +40,15 @@ if ! command -v firebase >/dev/null 2>&1; then
 fi
 
 echo "🔧 Baue Flutter Web..."
-sh scripts/build_web_release.sh build/web -t "${FLUTTER_TARGET}"
+sh scripts/build_web_release.sh build/web -t "${FLUTTER_TARGET}" \
+  "--dart-define=HAUAU_GRAVITY_TEST_ADS=${GRAVITY_TEST_ADS}"
 
 echo "📦 Functions: install + build..."
 (cd functions && npm ci && npm run build)
 
-DEPLOY_ARGS=(deploy --only hosting,functions,firestore:rules,firestore:indexes,storage,database)
+python3 scripts/provision_provider_secret.py "${PROJECT}" GRAVITY_API_KEY --if-missing
+
+DEPLOY_ARGS=(deploy --only hosting,functions,firestore:rules,firestore:indexes,storage)
 DEPLOY_ARGS+=(--project "${PROJECT}")
 
 echo "🚀 Firebase Deploy..."

@@ -13,6 +13,5 @@ def can_read_avatar(db, profile, uid, *, allow_public=True, transaction=None):
     term = db.collection("ownerStorage").document(owner).get(transaction=transaction).to_dict() or {}
     deadline = term.get("paidUntil")
     return (term.get("plan") in ("month", "year") and type(deadline) is int
-            and deadline > int(time.time() * 1000)
-            and profile.get("publicationEpoch", 0) == term.get("publicationEpoch", 0))
+            and deadline > int(time.time() * 1000))
 

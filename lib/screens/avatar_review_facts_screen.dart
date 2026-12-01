@@ -3,7 +3,7 @@ import 'package:sunriza26/services/fact_review_service.dart';
 import 'package:provider/provider.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import '../widgets/avatar_bottom_nav_bar.dart';
-import '../services/avatar_service.dart';
+import 'home_navigation_screen.dart';
 import '../services/avatar_section_session.dart';
 
 class AvatarReviewFactsScreen extends StatefulWidget {
@@ -161,33 +161,6 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
     await _fetchFacts(reset: true);
   }
 
-  void _handleBackNavigation(BuildContext context) async {
-    if (ModalRoute.of(context)?.settings.arguments != null &&
-        Navigator.canPop(context)) {
-      Navigator.pop(context);
-      return;
-    }
-    if (widget.fromScreen == 'avatar-list') {
-      // Von "Meine Avatare" → zurück zu "Meine Avatare" (ALLE Screens schließen)
-      Navigator.pushNamedAndRemoveUntil(
-        context,
-        '/avatar-list',
-        (route) => false,
-      );
-    } else {
-      // Von anderen Screens → zurück zu Avatar Details
-      final nav = Navigator.of(context);
-      final avatarService = AvatarService();
-      final avatar = await avatarService.getAvatar(widget.avatarId);
-      if (!mounted) return;
-      if (avatar != null) {
-        nav.pushReplacementNamed('/avatar-details', arguments: avatar);
-      } else {
-        nav.pop();
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -202,7 +175,7 @@ class _AvatarReviewFactsScreenState extends State<AvatarReviewFactsScreen> {
             overlayColor: Colors.white.withValues(alpha: 0.1),
           ),
           icon: const Icon(Icons.arrow_back, color: Colors.white),
-          onPressed: () => _handleBackNavigation(context),
+          onPressed: () => HomeNavigationScreenState.returnToAvatars(context),
         ),
       ),
       body: Column(

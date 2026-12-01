@@ -133,13 +133,17 @@ class MediaService {
     String avatarId, {
     AvatarSectionSession? visit,
   }) async {
-    final all = <AvatarMedia>[];
-    final pricing = await globalPrices(avatarId);
-    for (final type in AvatarMediaType.values) {
-      all.addAll(
-        await listByType(avatarId, type, visit: visit, globalPricing: pricing),
-      );
-    }
+    final settings = visit?.gallerySettings;
+    final pricing = settings == null
+        ? await globalPrices(avatarId)
+        : settings['globalPricing'] as Map? ?? const {};
+    final groups = await Future.wait(
+      AvatarMediaType.values.map(
+        (type) =>
+            listByType(avatarId, type, visit: visit, globalPricing: pricing),
+      ),
+    );
+    final all = groups.expand((rows) => rows).toList();
     // Nach createdAt sortieren
     all.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     return all;

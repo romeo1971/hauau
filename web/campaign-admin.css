@@ -106,6 +106,7 @@ main .primary, main button.primary, #invite button, #find button:first-child {
 #packs .row + .row { border-top:1px solid var(--line); margin-top:10px; padding-top:10px; }
 #packs .row button { justify-self:start; margin-bottom:10px; }
 #walletLookup { margin-top:12px; }
+#giftForm input[name=months] { max-width:9rem; }
 #target p { color:var(--blue); }
 #tabs a:focus-visible, main :is(a,button,summary,input,textarea,select):focus-visible, .admin-header :focus-visible { outline:2px solid var(--blue); outline-offset:3px; }
 main button:not(:disabled):hover, .next-step:hover, .admin-header summary:hover { border-color:var(--blue); }

@@ -194,9 +194,9 @@
       <section id="sponsoring" class="panel" hidden><div class="block"><h2>Sponsorplatz für 100 Einblendungen</h2><label>Avatar-ID des Fan-Chats<input id="avatar"></label><label>Name des Werbepartners<input id="partner"></label><div id="sponsorActions" class="actions"></div></div></section>
       <section id="declarations" class="panel" hidden><div class="block"><div class="section-head"><h2>Kündigungen und Widerrufe</h2><div id="declarationActions"></div></div><div id="requests"></div></div></section>
       <section id="gifts" class="panel" hidden>
-        <div class="block"><h2>Guthaben verwalten</h2><form id="giftForm">
-          <div class="row"><label>Aktion<select name="operation"><option value="gift">Credits schenken</option><option value="debit">Credits abziehen</option><option value="freeze">Guthaben sperren</option><option value="unfreeze">Guthaben freigeben</option><option value="holdPayout">Auszahlungen sperren</option><option value="releasePayout">Auszahlungen freigeben</option></select></label><label>E-Mail des registrierten Empfängers<input name="recipient" type="email" required></label></div>
-          <div class="row"><label>Anzahl Credits<input name="credits" type="number" min="1" step="1" required></label><label>Begründung<input name="reason" maxlength="500"></label></div>
+        <div class="block"><h2 data-label="adminGifts.title">Credits und Premium</h2><form id="giftForm">
+          <div class="row"><label>Aktion<select name="operation"><option value="gift">Credits schenken</option><option value="premium" data-label="adminGifts.grant">Premium-Monate vergeben</option><option value="debit">Credits abziehen</option><option value="freeze">Guthaben sperren</option><option value="unfreeze">Guthaben freigeben</option><option value="holdPayout">Auszahlungen sperren</option><option value="releasePayout">Auszahlungen freigeben</option></select></label><label>E-Mail des registrierten Empfängers<input name="recipient" type="email" required></label></div>
+          <div class="row"><label>Anzahl Credits<input name="credits" type="number" min="1" step="1" required></label><label hidden><span data-label="adminGifts.months">Anzahl Monate</span><input name="months" type="number" min="1" step="1" required disabled></label><label>Begründung<input name="reason" maxlength="500"></label></div>
           <button class="primary" type="submit">Buchung bestätigen</button>
         </form><div id="walletLookup"></div></div>
         <div class="block"><h2>Buchungsverlauf</h2><div id="walletLog"></div><div id="walletPages"></div></div>
@@ -226,6 +226,6 @@
 <script type="importmap">
     {"imports":{"./campaign-look.js":"./campaign-look.js?aurora=8","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=4","./campaign-storefront.js":"./campaign-storefront.js?aurora=3","./campaign-language.js":"./campaign-language.js?aurora=2","./campaign-cart.js":"./campaign-cart.js?scene=7","./campaign-downloads.js":"./campaign-downloads.js?scene=3","./campaign-templates.js":"./campaign-templates.js?aurora=22","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=1","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
 </script>
-    <script type="module" src="campaign-admin.js?aurora=8"></script>
+    <script type="module" src="campaign-admin.js?v=9"></script>
 </body>
 </html>
