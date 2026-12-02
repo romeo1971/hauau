@@ -50,6 +50,7 @@ const sellerDisclosure_1 = require("./sellerDisclosure");
 const mediaTimeline_1 = require("./mediaTimeline");
 const centWallet_1 = require("./centWallet");
 const creditGifts_1 = require("./creditGifts");
+const premiumGift_1 = require("./premiumGift");
 const campaignApplications_1 = require("./campaignApplications");
 const preparedContent_1 = require("./preparedContent");
 const campaignArtistIndex_1 = require("./campaignArtistIndex");
@@ -59,7 +60,7 @@ const config_1 = require("./config");
 const mediaCheckout_1 = require("./mediaCheckout");
 const campaignTestCheckout_1 = require("./campaignTestCheckout");
 exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: ['HAUAU_STRIPE_ADMIN_TEST_KEY', 'AGENTADS_PUBLISHER_KEY'] }, async ({ auth, data, rawRequest }) => {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
     const action = data === null || data === void 0 ? void 0 : data.action;
     if (action === 'prices')
         return (0, campaignPrices_1.prices)();
@@ -329,7 +330,29 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
         case 'walletHistory': {
             if (role !== 'principal')
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
-            let q = db.collection('adminCreditGifts').orderBy('createdAt', 'desc').limit(51);
+            const { from, until, operation } = data;
+            if (operation != null && !creditGifts_1.walletOperations.includes(operation))
+                throw new https_1.HttpsError('invalid-argument', 'Ungültige Buchungsaktion.');
+            const pageSize = (_j = data.pageSize) !== null && _j !== void 0 ? _j : 50;
+            if (![25, 50, 100].includes(pageSize))
+                throw new https_1.HttpsError('invalid-argument', 'Ungültige Seitengröße.');
+            for (const date of [from, until]) {
+                if (date != null && (!Number.isSafeInteger(date) || date < -62135596800000 || date > 253402300799999))
+                    throw new https_1.HttpsError('invalid-argument', 'Ungültiges Buchungsdatum.');
+            }
+            if (from != null && until != null && from >= until)
+                throw new https_1.HttpsError('invalid-argument', 'Ungültiger Buchungszeitraum.');
+            let q = db.collection('adminCreditGifts').orderBy('createdAt', 'desc').limit(pageSize + 1);
+            // Old credit gifts have a positive amount and no action field. An action
+            // equality query would omit them. Debits also store positive amounts.
+            if (operation === 'gift')
+                q = q.where('credits', '>', 0).orderBy('credits', 'desc');
+            else if (operation != null)
+                q = q.where('action', '==', operation);
+            if (from != null || operation === 'gift')
+                q = q.where('createdAt', '>=', admin.firestore.Timestamp.fromMillis(from !== null && from !== void 0 ? from : -62135596800000));
+            if (until != null)
+                q = q.where('createdAt', '<', admin.firestore.Timestamp.fromMillis(until));
             if (data.after) {
                 if (!(0, mediaPricing_1.validMediaId)(data.after))
                     throw (0, campaignOffers_1.problem)('Ungültige Buchungsnummer.');
@@ -338,19 +361,26 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                     throw (0, campaignOffers_1.problem)('Unbekannte Buchungsnummer.');
                 q = q.startAfter(cursor);
             }
-            const rows = (await q.get()).docs;
-            return { items: rows.slice(0, 50).map(d => {
-                    var _a, _b;
+            const rows = [];
+            while (rows.length <= pageSize) {
+                const batch = (await q.get()).docs;
+                rows.push(...(operation === 'gift' ? batch.filter(d => { var _a; return ((_a = d.get('action')) !== null && _a !== void 0 ? _a : 'gift') === 'gift'; }) : batch));
+                if (batch.length <= pageSize || rows.length > pageSize)
+                    break;
+                q = q.startAfter(batch[batch.length - 1]);
+            }
+            return { pageSize, operation: operation !== null && operation !== void 0 ? operation : null, items: rows.slice(0, pageSize).map(d => {
+                    var _a, _b, _c;
                     return ({ id: d.id, email: d.get('email'), action: (_a = d.get('action')) !== null && _a !== void 0 ? _a : 'gift', reason: (_b = d.get('reason')) !== null && _b !== void 0 ? _b : '',
                         issuer: d.get('issuer'), at: d.get('createdAt').toMillis(), ...(d.get('action') === 'premium'
-                            ? { months: d.get('months'), giftUntil: d.get('giftUntil') }
+                            ? { ...(0, premiumGift_1.premiumGiftFields)(d.data()), start: (_c = d.get('start')) !== null && _c !== void 0 ? _c : null, giftUntil: d.get('giftUntil') }
                             : { credits: d.get('credits'), balanceAfter: d.get('balanceAfter') }) });
-                }), more: rows.length > 50 };
+                }), more: rows.length > pageSize };
         }
         case 'giftCredits':
             if (role !== 'principal')
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
-            return (0, creditGifts_1.grantCreditGift)(db, admin.auth(), uid, { id: data.id, email: data.email, credits: data.credits, action: data.operation, reason: data.reason, months: data.months });
+            return (0, creditGifts_1.grantCreditGift)(db, admin.auth(), uid, { id: data.id, email: data.email, credits: data.credits, action: data.operation, reason: data.reason, ...(0, premiumGift_1.premiumGiftFields)(data) });
         case 'appoint': return (0, campaignCatalog_1.appointAdmin)(uid, data.email);
         case 'search': return (0, campaignCatalog_1.catalogPage)(data);
         case 'applications': {
@@ -377,7 +407,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 await ref.set({ page, by: uid, updatedAt: (0, campaignOffers_1.stamp)() });
                 return { ok: true };
             }
-            if (!((_j = page.look) === null || _j === void 0 ? void 0 : _j.lead) || !page.look.accentText || !page.description)
+            if (!((_k = page.look) === null || _k === void 0 ? void 0 : _k.lead) || !page.look.accentText || !page.description)
                 throw (0, campaignOffers_1.problem)('Alle drei Mastertexte werden benötigt.');
             return db.runTransaction(async (tx) => {
                 const doc = await tx.get(ref), revision = doc.get('revision') || 0;

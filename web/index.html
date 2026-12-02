@@ -37,7 +37,7 @@
     }
     function syncHomeIntro(host, project) {
       const content = host.querySelector('[data-directory-content]');
-      if (!content) return;
+      if (!content || host.hasAttribute('data-discovery')) return;
       if (homeDirectoryWasEmpty(project)) {
         if (!content.firstElementChild) content.append(document.getElementById('home-empty').content.cloneNode(true));
       } else if (content.firstElementChild) {
@@ -56,6 +56,8 @@
       document.documentElement.style.backgroundColor = '#000';
     }
   </script>
+  <script src="hero-media-start.js?v=2"></script>
+  <script src="guest-discovery-start.js?v=6"></script>
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="hauau - HOW•ARE•U - Your AI Assistant.">
 
@@ -87,9 +89,20 @@
       #home-start, .hauau-avatar-list { position:fixed; inset:0; z-index:10; overflow:auto; color:white; font:16px 'Plus Jakarta Sans',sans-serif; }
       #home-start main { position:relative; box-sizing:border-box; width:min(100%,430px); min-height:100%; margin:auto; padding:0 0 calc(64px + env(safe-area-inset-bottom,0px)); background:#000; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; }
       #home-start [data-directory-content] { display:contents; }
+      #home-start [data-directory-content]:empty::after { content:""; width:28px; height:28px; border:3px solid #444; border-top-color:#8ab4f8; border-radius:50%; animation:hauau-refresh .8s linear infinite; }
+      @media (prefers-reduced-motion:reduce) { #home-start [data-directory-content]:empty::after { animation:none; } }
       #home-start [data-home-menu] { position:absolute; top:4px; left:4px; display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; border-radius:50%; background:transparent; color:white; cursor:pointer; }
       #home-start [data-home-menu] svg { width:24px; height:24px; }
       #home-start img { width:240px; height:240px; object-fit:contain; }
+      #home-start [data-guest-preview] { position:absolute; inset:0; text-align:start; background:#151515; pointer-events:none; }
+      #home-start [data-guest-preview] img, #home-start [data-guest-preview] video { width:100%; height:100%; object-fit:cover; }
+      #home-start [data-guest-preview] img:not([src]) { visibility:hidden; }
+      #home-start [data-guest-preview] footer { position:absolute; inset:auto 0 0; padding:24px 60px 10px 12px; background:linear-gradient(transparent,#000b); }
+      #home-start [data-guest-preview] span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+      #home-start [data-home-menu] { z-index:1; }
+      #home-start[data-discovery] main { padding-bottom:0; }
+      #home-start[data-discovery] [data-directory-content]:empty::after { content:none; }
+      #home-start[data-discovery]:has([data-guest-preview][hidden]) { visibility:hidden; }
       #home-start h1 { color:rgba(255,255,255,.9); font-size:24px; line-height:1.4; letter-spacing:.25px; margin:32px 0 16px; }
       #home-start p { padding-inline:48px; letter-spacing:.25px; line-height:1.5; margin:0; color:#999; }
       #home-start small { margin-top:24px; font-size:14px; line-height:1.4; letter-spacing:.25px; font-style:italic; color:#666; }
@@ -97,6 +110,17 @@
       .hauau-start-nav { position:fixed; bottom:0; left:50%; transform:translateX(-50%); box-sizing:border-box; width:min(100%,430px); height:calc(64px + env(safe-area-inset-bottom,0px)); z-index:11; font:8px/1.4 'Plus Jakarta Sans',sans-serif; padding:6px 0 env(safe-area-inset-bottom,0px); display:flex; align-items:stretch; justify-content:space-around; background:#000; border-top:1px solid #1a1a1a; }
       .hauau-start-nav[hidden], body:has(> #avatar-list-start[hidden]) > .hauau-start-nav { display:none; }
       .hauau-start-nav[data-live] { position:relative; inset:auto; transform:none; width:100%; height:100%; padding-bottom:0; z-index:auto; }
+      #private-chat-start { position:fixed; z-index:10; inset:0 0 calc(64px + env(safe-area-inset-bottom,0px)); margin:auto; max-width:430px; background:#191919; pointer-events:none; }
+      #private-chat-start img, #private-chat-start video { width:100%; height:100%; object-fit:cover; }
+      #private-chat-start img:not([src]) { visibility:hidden; }
+      #private-start-messages { position:absolute; inset-inline:0; bottom:52px; height:min(200px,45%); overflow:auto; overflow-anchor:none; padding:0 24px; box-sizing:border-box; background:#0002; color:#2e2e2e; scrollbar-width:none; font:13px/1.35 'Plus Jakarta Sans',sans-serif; pointer-events:auto; }
+      #private-start-messages:empty { display:none; }
+      #private-start-messages p { position:relative; margin:4px 0 8px; padding:5px 48px 5px 8px; background:#f5f5f5; border-radius:8px 8px 8px 2px; width:fit-content; max-width:85%; box-sizing:border-box; white-space:pre-wrap; overflow-wrap:anywhere; }
+      #private-start-messages p[data-user] { margin-inline-start:auto; background:linear-gradient(120deg,#ffd5f4,#e8f0fe); border-radius:8px 8px 2px 8px; }
+      #private-start-messages time { position:absolute; right:8px; bottom:4px; font-size:10px; color:#777; }
+      #private-start-messages small { display:table; margin:8px auto; padding:4px 10px; border-radius:12px; background:#ffffff26; color:white; font-size:12px; }
+      #private-chat-start[data-composing="flutter"] { clip-path:inset(0 0 56px); }
+      #private-chat-start input { position:absolute; bottom:8px; inset-inline:52px 56px; box-sizing:border-box; width:calc(100% - 108px); height:36px; border:1px solid #ffffff80; border-radius:12px; background:#ffffff85; color:#222; padding:0 14px; font:14px 'Plus Jakarta Sans',sans-serif; pointer-events:auto; }
       .hauau-start-nav a { flex:1; display:flex; flex-direction:column; align-items:center; gap:2px; min-width:0; text-decoration:none; font-size:8px; color:#808080; }
       .hauau-start-nav a[aria-current] { color:white; }
       .hauau-start-nav a:not([aria-current]) svg { color:#bdbdbd; }
@@ -179,7 +203,7 @@
   <title>hauau - HOW•ARE•U</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
-  <link rel="preload" href="avatar-list-start.js?navigation=17" as="script">
+  <link rel="preload" href="avatar-list-start.js?navigation=19" as="script">
   <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="manifest" href="manifest.json">
@@ -208,6 +232,7 @@
   <template id="home-intro">
     <main><button data-home-menu type="button" aria-haspopup="menu" aria-label="Menü"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
       <div data-directory-content></div>
+      <div hidden data-guest-preview><img alt=""><footer><strong></strong><span></span></footer></div>
     </main>
   </template>
   <template id="home-empty">
@@ -219,7 +244,7 @@
   <nav class="hauau-start-nav" hidden>
     <a href="#/home"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M12 5.69l5 4.5V18h-2v-6H9v6H7v-7.81l5-4.5M12 3L2 12h3v8h6v-6h2v6h6v-8h3L12 3z"/><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg><span data-label="navigation.home">Startseite</span></a>
     <a href="#/avatar-list"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M16.5 13c1.3.9 2.2 2.1 2.2 3.5V19H23v-2.5c0-1.9-3.6-3.1-6.5-3.5zM8 13c-2.3 0-7 1.2-7 3.5V19h14v-2.5C15 14.2 10.3 13 8 13zm-5 4v-.5c0-.5 2.5-1.5 5-1.5s5 1 5 1.5v.5H3zm5-6a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0-4a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm8 4a3 3 0 1 0 0-6c-.36 0-.71.06-1.04.18a5 5 0 0 1 0 5.64c.33.12.68.18 1.04.18z"/><path d="M16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6m-8 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6m0 2c-2.3 0-7 1.2-7 3.5V19h14v-2.5c0-2.3-4.7-3.5-7-3.5m8 0c-.3 0-.6 0-1 .1 1.2.9 2 2 2 3.4V19h6v-2.5c0-2.3-4.7-3.5-7-3.5"/></svg><span data-label="avatars.title">Meine Avatare</span></a>
-    <a href="#/favorites"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M12 21 10.5 19.6C5 14.6 2 11.8 2 8.5 2 5.7 4.2 3.5 7 3.5c1.6 0 3.1.7 4.1 1.9l.9 1 .9-1c1-1.2 2.5-1.9 4.1-1.9 2.8 0 5 2.2 5 5 0 3.3-3 6.1-8.5 11.1zM7 5.5a3 3 0 0 0-3 3c0 2.3 2.6 4.9 8 9.8 5.4-4.9 8-7.5 8-9.8a3 3 0 0 0-3-3c-2 0-3.2 1.5-5 3.7-1.8-2.2-3-3.7-5-3.7"/><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.27 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.77-3.4 6.86-8.55 11.54z"/></svg><span data-label="navigation.favorites">Favoriten</span></a>
+    <a href="#/favorites"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m12 3 2.8 5.7 6.3.9-4.55 4.44 1.07 6.27L12 17.35l-5.62 2.96 1.07-6.27L2.9 9.6l6.3-.9z"/><path d="m12 3 2.8 5.7 6.3.9-4.55 4.44 1.07 6.27L12 17.35l-5.62 2.96 1.07-6.27L2.9 9.6l6.3-.9z"/></svg><span data-label="navigation.favorites">Favoriten</span></a>
     <a href="#/moments"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M19 2H7c-1.1 0-2 .9-2 2h14v12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-4 4H5c-1.1 0-2 .9-2 2v14l7-3 7 3V8c0-1.1-.9-2-2-2zm0 12.97l-5-2.14-5 2.14V8h10z"/><path d="M19 2H7c-1.1 0-2 .9-2 2h12c1.1 0 2 .9 2 2v12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-4 4H5c-1.1 0-2 .9-2 2v14l7-3 7 3V8c0-1.1-.9-2-2-2z"/></svg><span data-label="navigation.moments">Momente</span></a>
   </nav>
   <script>
@@ -252,14 +277,35 @@
       const nav = document.querySelector('.hauau-start-nav');
       const tab = [...nav.children].find(link => link.hash === initialRoute);
       const home = initialRoute === '#/home' || initialRoute === '#/explore';
-      if (!(tab || home || sectionLabels[initialRoute])) return;
+      const params = new URLSearchParams(location.hash.split('?')[1]);
+      const chat = initialRoute === '#/avatar-chat' && params.get('mode') === 'private' && params.get('avatarId');
+      if (!(tab || home || chat || sectionLabels[initialRoute])) return;
       if (['www.hauau.de', 'hauau.de'].includes(location.hostname)) {
         try { if (localStorage.getItem('flutter.web_password_verified') !== 'true') return; }
         catch { return; }
       }
       const host = document.createElement('div');
+      if (chat) {
+        host.id = 'private-chat-start';
+        host.dataset.avatar = chat;
+        host.innerHTML = '<img alt="" crossorigin="anonymous"><div id="private-start-messages"></div><input type="text" autocomplete="off" aria-label="Nachricht eingeben" placeholder="Nachricht eingeben...">';
+        document.body.append(host);
+        nav.hidden = false;
+        try {
+          const cached = JSON.parse(sessionStorage.getItem('hauau.start.labels.v2'));
+          if (cached?.code === sessionStorage.getItem('hauau.avatarListLocale')) {
+            host.dir = nav.dir = ['ar','he','fa'].includes(cached.code) ? 'rtl' : 'ltr';
+            for (const label of nav.querySelectorAll('[data-label]')) {
+              if (cached.labels?.[label.dataset.label]) label.textContent = cached.labels[label.dataset.label];
+            }
+          }
+        } catch (_) {}
+        nav.firstElementChild.setAttribute('aria-current','page');
+        return;
+      }
       host.id = home ? 'home-start' : initialRoute === '#/avatar-list' ? 'avatar-list-start' : 'section-start';
       if (home) {
+        if (initialRoute === '#/explore') host.dataset.discovery = '';
         host.append(document.querySelector('#home-intro').content.cloneNode(true));
         syncHomeIntro(host);
         host.onclick = event => {
@@ -289,7 +335,7 @@
         }
       } catch { /* A new tab uses the labels in the document. */ }
       if (tab) tab.setAttribute('aria-current', 'page');
-      nav.hidden = initialRoute === '#/explore' || ((home || initialRoute === '#/avatar-list') && !returningOwnerShell);
+      nav.hidden = initialRoute === '#/explore' || !returningOwnerShell;
       // Flutter checks the active account before opening the queued destination.
       nav.onclick = event => {
         const link = event.target.closest('a');
@@ -299,8 +345,10 @@
       };
     })();
   </script>
+  <script>window.hauauGuestShellReady?.();</script>
   <script src="owner-avatar-connection.js?v=2" defer></script>
-  <script src="avatar-list-start.js?navigation=17" defer></script>
+  <script src="private-chat-start.js?v=8" defer></script>
+  <script src="avatar-list-start.js?navigation=19" defer></script>
   <script>
     function loadOnDemand(url, configure) {
       let pending;

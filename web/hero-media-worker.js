@@ -1,0 +1,104 @@
+// Observe the normal streaming request for the active hero. Keep no media in
+// persistent storage. The owning tab's feed/chat worker retains complete clips.
+const watched = new Map();
+// Full media admitted by Hauau Storage fits in this per-visible-hero budget.
+const maxBytes = 50 * 1024 * 1024;
+const pendingPaint = new Map();
+const scriptScope = new URL(self.registration.scope);
+const paintPath = new URL('hero-first-paint.js', scriptScope).pathname;
+
+self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+self.addEventListener('message', ({source, data}) => {
+  if (!source?.id) return;
+  if (data?.type === 'hero-paint') {
+    pendingPaint.get(data.ticket)?.();
+    return;
+  }
+  if (data?.type !== 'hero-watch') return;
+  if (!data.url) { watched.delete(source.id); return; }
+  let url;
+  try { url = new URL(data.url); } catch (_) { return; }
+  if (url.protocol !== 'https:' || url.hostname !== 'firebasestorage.googleapis.com' ||
+      !url.pathname.startsWith('/v0/b/' + data.bucket + '/o/')) return;
+  const previous = watched.get(source.id);
+  if (previous?.url === url.href && previous.owner === data.owner) return;
+  watched.set(source.id, {url:url.href, owner:data.owner, parts:[]});
+  if (watched.size > 24) watched.delete(watched.keys().next().value);
+});
+
+async function saveBytes(event, hero, response, start, end, size) {
+  const bytes = await response.blob();
+  if (hero.done || bytes.size !== end - start + 1 || watched.get(event.clientId) !== hero) return;
+  if (hero.size !== size) hero.parts = [];
+  hero.size = size;
+  // Browsers can probe or seek before reading to the end. Store only missing
+  // intervals so overlapping requests cannot duplicate bytes in the clip.
+  let offset = start;
+  const pieces = [];
+  for (const part of hero.parts) {
+    if (part.end < offset) continue;
+    if (part.start > end) break;
+    if (offset < part.start) pieces.push({start:offset, end:part.start - 1});
+    offset = Math.max(offset, part.end + 1);
+  }
+  if (offset <= end) pieces.push({start:offset, end});
+  for (const part of pieces) part.bytes = bytes.slice(part.start - start, part.end + 1 - start);
+  hero.parts.push(...pieces);
+  hero.parts.sort((a,b) => a.start - b.start);
+  if (hero.parts.reduce((n,part) => n + part.bytes.size, 0) !== size) return;
+  const blob = new Blob(hero.parts.map(p => p.bytes), {type:bytes.type});
+  hero.parts = [];
+  hero.done = true;
+  const client = await self.clients.get(event.clientId);
+  if (watched.get(event.clientId) === hero) client?.postMessage({type:'hero-bytes', url:hero.url, owner:hero.owner, blob});
+}
+
+async function streamHero(event, hero) {
+  const request = event.request;
+  const fromStart = request.headers.get('range') === 'bytes=0-';
+  let response;
+  try {
+    const headers = new Headers(request.headers);
+    if (fromStart) headers.delete('range');
+    response = await fetch(new Request(request, {mode:'cors', credentials:'omit', headers}));
+  } catch (_) {
+    return fetch(request);
+  }
+  const length = Number(response.headers.get('content-length'));
+  const range = response.headers.get('content-range');
+  const match = response.status === 206 && range?.match(/^bytes (\d+)-(\d+)\/(\d+)$/i);
+  const start = match ? Number(match[1]) : 0;
+  const end = match ? Number(match[2]) : length - 1;
+  const size = match ? Number(match[3]) : length;
+  if ((response.status === 200 || match) && length > 0 && end - start + 1 === length &&
+      end < size && size <= maxBytes && !/no-store/i.test(response.headers.get('cache-control') || '')) {
+    event.waitUntil(saveBytes(event, hero, response.clone(), start, end, size).catch(() => {}));
+  }
+  return response;
+}
+
+self.addEventListener('fetch', event => {
+  const url = new URL(event.request.url);
+  if (url.origin === scriptScope.origin && url.pathname === paintPath) {
+    const ticket = url.searchParams.get('ticket');
+    // This asynchronous render blocker allows parsing, authentication and
+    // decoding to proceed. It never waits on Flutter to render a frame.
+    event.respondWith(new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        pendingPaint.delete(ticket);
+        resolve(new Response('', {headers:{'Content-Type':'text/javascript','Cache-Control':'no-store'}}));
+      };
+      const timer = setTimeout(finish, 1000);
+      pendingPaint.set(ticket, finish);
+    }));
+    return;
+  }
+  url.hash = '';
+  const hero = watched.get(event.clientId);
+  if (event.request.method === 'GET' && event.request.destination === 'video' &&
+      hero?.url === url.href && !hero.done) {
+    event.respondWith(streamHero(event, hero));
+  }
+});

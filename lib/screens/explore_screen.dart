@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
 import 'package:flutter/foundation.dart' show setEquals;
@@ -17,7 +18,12 @@ import '../models/avatar_data.dart';
 import '../widgets/app_drawer.dart';
 import '../widgets/avatar_community.dart';
 import '../widgets/avatar_bookmark.dart';
+import '../widgets/avatar_directory_search.dart';
+import '../widgets/avatar_fanclub.dart';
+import '../widgets/avatar_toolbar.dart';
+import '../theme/app_theme.dart' show BrandGradientIcon;
 import '../widgets/chat_hero_video.dart';
+import '../widgets/guest_avatar_discovery.dart';
 import '../widgets/home_tab_bar.dart';
 import '../services/hero_media_preference.dart';
 import '../services/chat_capabilities.dart';
@@ -45,9 +51,11 @@ class ExploreScreen extends StatefulWidget {
   final bool publicEntry;
   final bool inHomeNavigation;
   final HeroVideoCache? videos;
+  final GuestAvatarDiscovery? discovery;
   final Widget? ownerTestView;
   final OwnerCardVisit? ownerCard;
   final PrivateChatVisit? resumePrivate;
+  final bool startPrivate;
   final VoidCallback? onClose;
 
   const ExploreScreen({
@@ -57,9 +65,11 @@ class ExploreScreen extends StatefulWidget {
     this.publicEntry = false,
     this.inHomeNavigation = false,
     this.videos,
+    this.discovery,
     this.ownerTestView,
     this.ownerCard,
     this.resumePrivate,
+    this.startPrivate = false,
     this.onClose,
   });
 
@@ -364,34 +374,72 @@ class ExploreScreenState extends State<ExploreScreen> {
   final _homeScaffold = GlobalKey<ScaffoldState>();
   final _feedClips = Expando<Future<String?>>();
   final _resolvedClips = Expando<String>();
+  (String, String?, bool)? _currentHeroPlayback;
 
   Future<String?> _feedClip(AvatarData avatar) => _feedClips[avatar] ??=
-      PublicAvatarService.feedVideo(avatar.id).then((url) {
-        _resolvedClips[avatar] = url;
-        return url;
-      });
+      (_guestVisit?.clip(avatar) ?? PublicAvatarService.feedVideo(avatar.id))
+          .then(
+            (source) {
+              final url = heroVideoSourceUrl(source);
+              _resolvedClips[avatar] = url;
+              if (url == null) _heroPlaybackChanged(avatar, null, false);
+              return url;
+            },
+            onError: (Object _) {
+              _heroPlaybackChanged(avatar, null, false);
+              return null;
+            },
+          );
+
+  void _heroPlaybackChanged(AvatarData avatar, String? url, bool playable) {
+    if (!mounted ||
+        !identical(avatar, _cachedAvatars.elementAtOrNull(_currentPageIndex))) {
+      return;
+    }
+    setState(() => _currentHeroPlayback = (avatar.id, url, playable));
+  }
+
+  String? _heroUrl(AvatarData avatar) =>
+      heroVideoSourceUrl(avatar.training?['heroVideoUrl']) ??
+      _resolvedClips[avatar];
   final _timelines = Expando<AvatarTimelineView>();
   SharedPreferences? _guestModes;
   Set<String> _heroPhotoIds = {};
   final _heroWrites = <String, HeroMediaChoice>{};
   bool _openingTab = false;
-  bool _searchOpen = false;
+  final _searchOverlay = OverlayPortalController();
+  LocalHistoryEntry? _searchHistory;
+  bool get _searchOpen => _searchHistory != null;
   final _favorites = AvatarFavorites();
   int _accountVersion = 0;
   final _privateDrafts = <String, PrivateChatVisit>{};
-  bool _privateOpen = false;
+  bool _openingPrivate = false;
+  LocalHistoryEntry? _privateHistory;
+  String? _keptChatId;
+  bool get _privateOpen => _privateHistory != null;
+  void closePrivate() => _privateHistory?.remove();
   final _chatExpiry = PrivateChatExpiry();
   bool _resumedPrivate = false;
   String? _currentAvatarId;
   List<AvatarData> _cachedAvatars = [];
-  late PublicAvatarPages _publicProfiles = PublicAvatarService.pages(
-    id: widget.publicEntry ? widget.initialAvatarId ?? '' : null,
-  );
+  GuestAvatarDiscovery? _directVisit;
+  bool get _signedIn => FirebaseAuth.instance.currentUser?.isAnonymous == false;
+  GuestAvatarDiscovery? get _guestVisit =>
+      _signedIn || widget.inHomeNavigation || widget.publicEntry
+      ? null
+      : widget.discovery ?? (_directVisit ??= GuestAvatarDiscovery());
+  PublicAvatarPages _entryProfiles() => widget.startPrivate
+      ? PublicAvatarService.privateEntry(widget.initialAvatarId!)
+      : _guestVisit?.pages ??
+            PublicAvatarService.pages(
+              id: widget.publicEntry ? widget.initialAvatarId ?? '' : null,
+            );
+  late PublicAvatarPages _publicProfiles = _entryProfiles();
   String? _restoreAvatarId;
   StreamSubscription<User?>? _accounts;
   bool _hasBeenVisible = false;
   AvatarData? _preparedHomeAvatar;
-  (String?, DateTime?)? _observedAccount;
+  (String?, DateTime?, bool)? _observedAccount;
 
   // PageController für persistente Scroll-Position
   late PageController _pageController;
@@ -418,6 +466,13 @@ class ExploreScreenState extends State<ExploreScreen> {
   @override
   void initState() {
     super.initState();
+    if (widget.startPrivate) preparePrivateChat();
+    final visit = _guestVisit;
+    _restoreAvatarId = visit?.avatarId;
+    final restored = visit?.pages.initialData?.indexWhere(
+      (card) => card.id == _restoreAvatarId,
+    );
+    if (restored != null && restored >= 0) _currentPageIndex = restored;
     _pageController = PageController(initialPage: _currentPageIndex);
   }
 
@@ -429,9 +484,7 @@ class ExploreScreenState extends State<ExploreScreen> {
       return;
     }
     _watchFavorites(FirebaseAuth.instance.currentUser);
-    _accounts = FirebaseAuth.instance.authStateChanges().listen(
-      _watchFavorites,
-    );
+    _accounts = FirebaseAuth.instance.userChanges().listen(_watchFavorites);
   }
 
   @override
@@ -442,9 +495,7 @@ class ExploreScreenState extends State<ExploreScreen> {
       _clearProfiles();
       _restoreAvatarId = null;
       _currentPageIndex = 0;
-      _publicProfiles = PublicAvatarService.pages(
-        id: widget.publicEntry ? widget.initialAvatarId ?? '' : null,
-      );
+      _publicProfiles = _entryProfiles();
     }
   }
 
@@ -632,6 +683,16 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   @override
   void dispose() {
+    _directVisit?.dispose();
+    final mode = _privateHistory;
+    _privateHistory = null;
+    if (mode != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => mode.remove());
+    }
+    final search = _searchHistory;
+    if (search != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => search.remove());
+    }
     _chatExpiry.cancel();
     _accounts?.cancel();
     _favoriteChanges?.cancel();
@@ -648,10 +709,25 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   void _watchFavorites(User? user) {
     if (!mounted) return;
-    final account = (user?.uid, user?.metadata.lastSignInTime);
+    final account = (
+      user?.uid,
+      user?.metadata.lastSignInTime,
+      user?.isAnonymous == false,
+    );
     if (_observedAccount == account) return;
+    if (_observedAccount != null &&
+        _observedAccount!.$3 != account.$3 &&
+        !widget.inHomeNavigation &&
+        !widget.publicEntry) {
+      _directVisit?.dispose();
+      _directVisit = null;
+      _clearProfiles();
+      _publicProfiles = _entryProfiles();
+    }
     _observedAccount = account;
     final version = ++_accountVersion;
+    closePrivate();
+    _keptChatId = null;
     _privateDrafts.clear();
     _panelAvatarId = null;
     _favoriteChanges?.cancel();
@@ -677,11 +753,6 @@ class ExploreScreenState extends State<ExploreScreen> {
           doc.metadata.hasPendingWrites) {
         return;
       }
-      final ids =
-          (doc.data()?['favoriteAvatarIds'] as List?)
-              ?.whereType<String>()
-              .toSet() ??
-          <String>{};
       final modes = doc.data()?['chatHeroPhotos'];
       final photoIds = modes is Map
           ? modes.entries
@@ -690,7 +761,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                 .toSet()
           : <String>{};
       final firstProfile = !_favoritesReady;
-      _favorites.accept(ids);
+      _favorites.acceptProfile(doc);
       if (firstProfile || !setEquals(_heroPhotoIds, photoIds)) {
         setState(() => _heroPhotoIds = photoIds);
       }
@@ -711,43 +782,18 @@ class ExploreScreenState extends State<ExploreScreen> {
         );
   }
 
-  Future<void> _toggleFavorite(String avatarId) async {
-    final userId = FirebaseAuth.instance.currentUser?.uid;
-    final version = _accountVersion;
-    if (userId == null) return;
-    bool current() =>
-        mounted &&
-        version == _accountVersion &&
-        FirebaseAuth.instance.currentUser?.uid == userId;
-    try {
-      await _favorites.toggle(
-        avatarId,
-        (selected) =>
-            FirebaseFirestore.instance.collection('users').doc(userId).update({
-              'favoriteAvatarIds': selected
-                  ? FieldValue.arrayUnion([avatarId])
-                  : FieldValue.arrayRemove([avatarId]),
-            }),
-      );
-    } catch (_) {
-      if (current()) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              context.read<LocalizationService>().t(
-                'avatars.details.saveFailed',
-              ),
-            ),
-          ),
-        );
-      }
-    }
-  }
+  Future<void> _toggleFavorite(String avatarId) =>
+      _favorites.toggleForViewer(context, avatarId);
 
   void _syncExplorerImages(AvatarData avatar) {
     final images = avatar.imageUrls;
     final current =
-        _currentImage[avatar.id] ?? widget.ownerCard?.mediaPosition.photoUrl;
+        _currentImage[avatar.id] ??
+        widget.ownerCard?.mediaPosition.photoUrl ??
+        (_guestVisit?.avatarId == avatar.id
+            ? _guestVisit?.position.photoUrl
+            : null) ??
+        (widget.startPrivate ? web.privateReloadPhoto(avatar.id) : null);
     _explorerImages[avatar.id] = images;
     final index = current == null ? -1 : images.indexOf(current);
     _currentIndex[avatar.id] = index < 0 ? 0 : index;
@@ -784,7 +830,14 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   bool _showsPhotos(AvatarData avatar) {
-    if (!avatar.hasFeedVideo || liveVoiceChat) return true;
+    if (!avatar.hasFeedVideo ||
+        liveVoiceChat ||
+        _currentHeroPlayback == (avatar.id, _heroUrl(avatar), false))
+      return true;
+    return _prefersHeroPhotos(avatar);
+  }
+
+  bool _prefersHeroPhotos(AvatarData avatar) {
     final pending = _heroWrites[avatar.id];
     if (pending != null) return pending.photos;
     if (FirebaseAuth.instance.currentUser == null) {
@@ -886,6 +939,9 @@ class ExploreScreenState extends State<ExploreScreen> {
         _currentIndex[avatarId] = next;
         _currentImage[avatarId] = images[next];
         widget.ownerCard?.mediaPosition.photoUrl = images[next];
+        if (_guestVisit?.avatarId == avatarId) {
+          _guestVisit?.position.photoUrl = images[next];
+        }
         _imageTick.value++;
       }
       next = (next + 1) % images.length;
@@ -916,36 +972,51 @@ class ExploreScreenState extends State<ExploreScreen> {
     }
   }
 
-  Future<void> _showSearch() async {
+  void _showSearch() {
     if (_searchOpen) return;
-    setState(() => _searchOpen = true);
-    String? id;
-    try {
-      id = await showGeneralDialog<String>(
-        context: context,
-        barrierDismissible: true,
-        barrierLabel: MaterialLocalizations.of(
-          context,
-        ).modalBarrierDismissLabel,
-        barrierColor: Colors.transparent,
-        transitionDuration: Duration.zero,
-        pageBuilder: (ctx, _, _) => _AvatarSearch(
+    final route = ModalRoute.of(context);
+    if (route == null) return;
+    final entry = LocalHistoryEntry(
+      onRemove: () {
+        if (!mounted) return;
+        _searchOverlay.hide();
+        setState(() => _searchHistory = null);
+      },
+    );
+    setState(() => _searchHistory = entry);
+    route.addLocalHistoryEntry(entry);
+    _searchOverlay.show();
+  }
+
+  Widget _buildSearch(BuildContext context) => CallbackShortcuts(
+    bindings: {
+      const SingleActivator(LogicalKeyboardKey.escape): () =>
+          _searchHistory?.remove(),
+    },
+    child: Stack(
+      children: [
+        ModalBarrier(
+          color: Colors.transparent,
+          onDismiss: () => _searchHistory?.remove(),
+          semanticsLabel: MaterialLocalizations.of(
+            context,
+          ).modalBarrierDismissLabel,
+        ),
+        AvatarDirectorySearch(
           favorites: _favorites,
-          toggleFavorite: (id) async {
-            if (FirebaseAuth.instance.currentUser == null) {
-              await Navigator.of(ctx).pushNamed('/sign-in');
-            } else {
-              await _toggleFavorite(id);
+          onClose: () => _searchHistory?.remove(),
+          onSelect: (id) {
+            _searchHistory?.remove();
+            if (id == _currentAvatarId) closePrivate();
+            if (id != _currentAvatarId) {
+              Navigator.of(context).pushNamed(publicFeedPath(id));
             }
           },
+          toggleFavorite: _toggleFavorite,
         ),
-      );
-    } finally {
-      if (mounted) setState(() => _searchOpen = false);
-    }
-    if (!mounted || id == null || id == _currentAvatarId) return;
-    await Navigator.of(context).pushNamed(publicFeedPath(id));
-  }
+      ],
+    ),
+  );
 
   void _clearProfiles({bool keepImagePosition = false}) {
     _chatExpiry.cancel();
@@ -985,21 +1056,14 @@ class ExploreScreenState extends State<ExploreScreen> {
   Widget build(BuildContext context) {
     final visible =
         TickerMode.valuesOf(context).enabled &&
-        !_privateOpen &&
         ModalRoute.isCurrentOf(context) != false;
     if (visible) _hasBeenVisible = true;
-    if (visible &&
-        web.hasHomeStart &&
-        ModalRoute.isCurrentOf(context) == true) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted &&
-            TickerMode.valuesOf(context).enabled &&
-            ModalRoute.isCurrentOf(context) == true) {
-          if (web.finishHomeStart()) _homeScaffold.currentState?.openDrawer();
-        }
-      });
+    void finishStart() {
+      if (visible && web.hasHomeStart) _finishGuestStart();
     }
-    final directory = AvatarFeedProfiles(
+
+    if (_guestVisit == null) finishStart();
+    final profiles = AvatarFeedProfiles(
       pages: _publicProfiles,
       ownerCard: widget.ownerCard,
       builder: (context, snapshot) {
@@ -1013,6 +1077,9 @@ class ExploreScreenState extends State<ExploreScreen> {
           }
         }
         if (snapshot.hasError) {
+          finishStart();
+          _directVisit?.prepare(context, null);
+          if (widget.startPrivate) web.dismissPrivateStart();
           _clearProfiles(keepImagePosition: true);
           return Scaffold(
             backgroundColor: Colors.black,
@@ -1020,7 +1087,16 @@ class ExploreScreenState extends State<ExploreScreen> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text('Fehler: ${snapshot.error}'),
+                  Text(
+                    snapshot.error is PrivateChatOffline
+                        ? context.watch<LocalizationService>().t(
+                            'auth.errorNetworkFailed',
+                          )
+                        : context.watch<LocalizationService>().t(
+                            'avatars.errorLoad',
+                            params: {'msg': '${snapshot.error}'},
+                          ),
+                  ),
                   IconButton(
                     onPressed: _publicProfiles.retry,
                     icon: const Icon(Icons.refresh),
@@ -1035,15 +1111,23 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
 
         if (!snapshot.hasData) {
+          _directVisit?.prepare(context, null);
           _clearProfiles(keepImagePosition: true);
           if (!widget.publicEntry || widget.ownerCard != null) {
-            return const ColoredBox(color: Colors.black);
+            return Center(
+              child: Text(
+                context.watch<LocalizationService>().t('creatorAd.loading'),
+              ),
+            );
           }
           return SizedBox.expand(child: _openingPortrait(loading: true));
         }
         final avatars = snapshot.data!;
         if (!identical(avatars, _cachedAvatars)) {
-          final previousId = _currentAvatarId ?? _restoreAvatarId;
+          final previousId =
+              _currentAvatarId ??
+              _restoreAvatarId ??
+              (_guestVisit == null ? null : web.guestFeedSelected);
           final restoring = _restoreAvatarId != null;
           _cachedAvatars = avatars;
           _restoreAvatarId = null;
@@ -1054,6 +1138,9 @@ class ExploreScreenState extends State<ExploreScreen> {
           _currentIndex.removeWhere((id, _) => !ids.contains(id));
           _cachedAvatarIds.removeWhere((id) => !ids.contains(id));
           if (!ids.contains(previousId)) _socialOverlayUrl = null;
+          if (previousId != null && ids.contains(previousId)) {
+            _guestVisit?.select(previousId);
+          }
           for (final avatar in avatars) {
             _syncExplorerImages(avatar);
           }
@@ -1069,6 +1156,8 @@ class ExploreScreenState extends State<ExploreScreen> {
             final reposition = restoring || target != _currentPageIndex;
             _currentPageIndex = target;
             _currentAvatarId = avatars[target].id;
+            _guestVisit?.select(avatars[target].id);
+            _guestVisit?.prepare(context, avatars);
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted ||
                   !identical(_cachedAvatars, avatars) ||
@@ -1094,6 +1183,8 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
 
         if (avatars.isEmpty) {
+          finishStart();
+          if (widget.startPrivate) web.dismissPrivateStart();
           if (widget.ownerTestView case final ownerTest?) return ownerTest;
           return HomeDirectoryIntro(
             confirmedEmpty: true,
@@ -1102,21 +1193,35 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
 
         final current = avatars[_currentPageIndex];
+        if (widget.startPrivate && !current.offersPrivateChat)
+          web.dismissPrivateStart();
+        if (visible &&
+            current.offersPrivateChat &&
+            currentOwnerLogin() != null) {
+          preparePrivateChat();
+        }
+        if (_privateOpen &&
+            (_keptChatId != current.id || !current.offersPrivateChat)) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && !_canOpenPrivate(_keptChatId ?? '')) closePrivate();
+          });
+        }
         _chatExpiry.watch(current.privateChatUntilMs, () {
           if (mounted) setState(() {});
         });
         final resume = widget.resumePrivate;
         if (visible &&
+            current.offersPrivateChat &&
             !_resumedPrivate &&
-            resume != null &&
-            resume.login == currentOwnerLogin()) {
+            (widget.startPrivate ||
+                resume != null && resume.login == currentOwnerLogin())) {
           _resumedPrivate = true;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted &&
                 _canOpenPrivate(current.id) &&
-                resume.login == currentOwnerLogin() &&
+                (resume == null || resume.login == currentOwnerLogin()) &&
                 ModalRoute.isCurrentOf(context) == true) {
-              _privateDrafts[current.id] = resume;
+              if (resume != null) _privateDrafts[current.id] = resume;
               unawaited(_openPrivate(current.id));
             }
           });
@@ -1127,13 +1232,17 @@ class ExploreScreenState extends State<ExploreScreen> {
                 controller: _pageController,
                 scrollDirection: Axis.vertical,
                 itemCount: _cachedAvatars.length,
-                physics: const BouncingScrollPhysics(),
+                physics: _privateOpen
+                    ? const NeverScrollableScrollPhysics()
+                    : const BouncingScrollPhysics(),
                 onPageChanged: (index) async {
                   if (index >= _cachedAvatars.length) return;
                   _currentPageIndex = index; // Position speichern
                   final avatarId = _cachedAvatars[index].id;
                   _panelAvatarId = null;
                   _currentAvatarId = avatarId;
+                  _guestVisit?.select(avatarId);
+                  _guestVisit?.prepare(context, _cachedAvatars);
                   if (!widget.publicEntry &&
                       index >= _cachedAvatars.length - 3) {
                     _publicProfiles.loadMore();
@@ -1165,7 +1274,9 @@ class ExploreScreenState extends State<ExploreScreen> {
                 timeline: _timelineButton(current),
                 favorite: _favoriteButton(current.id),
                 socialButton: _buildSocialDropupButton(current.id, height: 40),
+                fanclubButton: _fanclubButton(current),
                 bio: current.shortBio?.trim() ?? '',
+                privateChat: _privateOpen,
                 onPanel: (open) {
                   if (mounted && _currentAvatarId == current.id) {
                     setState(() => _panelAvatarId = open ? current.id : null);
@@ -1175,6 +1286,11 @@ class ExploreScreenState extends State<ExploreScreen> {
           ],
         );
       },
+    );
+    final directory = OverlayPortal(
+      controller: _searchOverlay,
+      overlayChildBuilder: _buildSearch,
+      child: profiles,
     );
     if (widget.onClose case final close?) {
       return PopScope(
@@ -1186,7 +1302,7 @@ class ExploreScreenState extends State<ExploreScreen> {
           fit: StackFit.expand,
           children: [
             directory,
-            if (_panelAvatarId == null && !_searchOpen)
+            if (!_privateOpen && _panelAvatarId == null && !_searchOpen)
               PositionedDirectional(
                 start: 0,
                 top: 0,
@@ -1198,7 +1314,9 @@ class ExploreScreenState extends State<ExploreScreen> {
         ),
       );
     }
-    final nav = widget.inHomeNavigation
+    final nav =
+        widget.inHomeNavigation ||
+            FirebaseAuth.instance.currentUser?.isAnonymous != false
         ? null
         : HomeTabBar(
             selected: widget.ownerCard == null ? 0 : 1,
@@ -1246,16 +1364,20 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   Widget _buildFullscreenAvatarPage(AvatarData avatar) {
-    final displayName = _publicName(avatar);
     final hasBio = avatar.shortBio?.trim().isNotEmpty == true;
     final panelOpen = _panelAvatarId == avatar.id;
     final photos = _showsPhotos(avatar);
     final current = _currentAvatarId == avatar.id;
+    final visit =
+        current && _keptChatId == avatar.id && avatar.offersPrivateChat
+        ? _privateDrafts[avatar.id]
+        : null;
+    final private =
+        _privateOpen && visit != null && visit.login == currentOwnerLogin();
     final visible =
         TickerMode.valuesOf(context).enabled &&
-        ModalRoute.isCurrentOf(context) != false &&
-        !_privateOpen;
-    final ownerClip = avatar.training?['heroVideoUrl'] as String?;
+        ModalRoute.isCurrentOf(context) != false;
+    final ownerClip = heroVideoSourceUrl(avatar.training?['heroVideoUrl']);
     if (current &&
         visible &&
         !panelOpen &&
@@ -1265,64 +1387,76 @@ class ExploreScreenState extends State<ExploreScreen> {
       _feedClip(avatar);
     }
     final clip = _feedClips[avatar];
+    final guestStart =
+        current && visible && _guestVisit != null && web.hasHomeStart;
+    final photoStart =
+        current &&
+        visible &&
+        web.hasHomeStart &&
+        (!guestStart || (_heroModeReady && photos));
+    if (guestStart && _heroModeReady && !photos) {
+      final url = _heroUrl(avatar);
+      if (url != null && _currentHeroPlayback == (avatar.id, url, true)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted ||
+              !web.hasHomeStart ||
+              _currentAvatarId != avatar.id ||
+              _showsPhotos(avatar))
+            return;
+          web.onGuestVideoFrame(url, () {
+            if (mounted &&
+                _currentAvatarId == avatar.id &&
+                !_showsPhotos(avatar)) {
+              _finishGuestStart();
+              WidgetsBinding.instance.scheduleFrame();
+            }
+          });
+        });
+      }
+    }
 
     return Scaffold(
       backgroundColor: Colors.black,
       extendBodyBehindAppBar: true,
-      drawer: widget.publicEntry && widget.onClose == null
+      drawer: widget.publicEntry && (widget.onClose == null || private)
           ? const AppDrawer()
           : null,
       appBar: panelOpen || _searchOpen
           ? null
-          : AppBar(
-              backgroundColor: Colors.transparent,
-              elevation: 0,
-              centerTitle: true,
-              toolbarHeight: 56,
-              titleSpacing: 0,
-              leading: widget.publicEntry && widget.onClose == null
+          : avatarToolbar(
+              context: context,
+              leading: widget.publicEntry && (widget.onClose == null || private)
                   ? const DrawerButton(color: Colors.white)
                   : const SizedBox.shrink(),
-              title: Text(
-                displayName,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 20,
-                  fontWeight: FontWeight.w300,
-                  height: 1,
-                  shadows: [Shadow(color: Colors.black87, blurRadius: 8)],
-                ),
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              actions: [
-                if (avatar.offersPrivateChat)
-                  IconButton(
-                    icon: const Icon(
-                      Icons.chat_bubble_outline,
-                      color: Colors.white,
-                    ),
-                    tooltip: context.watch<LocalizationService>().t(
-                      'feed.private',
-                    ),
-                    onPressed: () => _openPrivate(avatar.id),
-                  ),
-                if (!liveVoiceChat &&
-                    avatar.hasFeedVideo &&
-                    avatar.setupPhotoUrl != null)
-                  HeroMediaToggle(
-                    photos: photos,
-                    onPressed: _heroModeReady
-                        ? () => _toggleFeedHero(avatar)
-                        : null,
-                  ),
-                IconButton(
-                  icon: const Icon(Icons.search, color: Colors.white),
-                  tooltip: MaterialLocalizations.of(context).searchFieldLabel,
-                  onPressed: _showSearch,
-                ),
-              ],
+              switchMode: _signedIn && avatar.offersPrivateChat
+                  ? IconButton(
+                      icon: private
+                          ? const BrandGradientIcon(Icons.public)
+                          : const Icon(
+                              Icons.chat_bubble_outline,
+                              color: Colors.white,
+                            ),
+                      tooltip: context.watch<LocalizationService>().t(
+                        private ? 'feed.public' : 'feed.private',
+                      ),
+                      onPressed: private
+                          ? closePrivate
+                          : () => _openPrivate(avatar.id),
+                    )
+                  : null,
+              switchMedia:
+                  !liveVoiceChat &&
+                      _currentHeroPlayback ==
+                          (avatar.id, _heroUrl(avatar), true) &&
+                      avatar.setupPhotoUrl != null
+                  ? HeroMediaToggle(
+                      photos: photos,
+                      onPressed: _heroModeReady
+                          ? () => _toggleFeedHero(avatar)
+                          : null,
+                    )
+                  : null,
+              onSearch: _showSearch,
             ),
       body: Stack(
         fit: StackFit.expand,
@@ -1335,40 +1469,95 @@ class ExploreScreenState extends State<ExploreScreen> {
               builder: (context, _) {
                 final imageUrl =
                     _currentImage[avatar.id] ?? avatar.avatarImageUrl;
+                if (current &&
+                    visible &&
+                    _guestVisit != null &&
+                    _heroModeReady) {
+                  final prefersPhotos = _prefersHeroPhotos(avatar);
+                  web.rememberGuestMedia(
+                    avatar.id,
+                    imageUrl,
+                    prefersPhotos ? null : _heroUrl(avatar),
+                    prefersPhotos,
+                  );
+                }
+                if (private && visible && _heroModeReady) {
+                  web.rememberPrivateHero(
+                    avatar.id,
+                    imageUrl,
+                    _prefersHeroPhotos(avatar)
+                        ? null
+                        : ownerClip ?? _resolvedClips[avatar],
+                  );
+                  if (imageUrl == null) web.privateHeroFrame(avatar.id);
+                }
+                if (photoStart && imageUrl == null) {
+                  _finishGuestStart();
+                }
                 final photo = imageUrl == null
                     ? ColoredBox(color: Colors.grey.shade800)
                     : Image.network(
-                        imageUrl,
+                        _guestVisit == null
+                            ? imageUrl
+                            : web.guestFeedPoster(imageUrl),
+                        key: _guestVisit == null ? null : ObjectKey(avatar),
+                        gaplessPlayback: _guestVisit != null,
                         width: double.infinity,
                         height: double.infinity,
                         fit: BoxFit.cover,
-                        frameBuilder: (context, child, frame, synchronous) =>
-                            frame != null || synchronous
-                            ? child
-                            : _openingPortrait(),
-                        errorBuilder: (_, _, _) => _openingPortrait(),
+                        frameBuilder: (context, child, frame, synchronous) {
+                          if (frame == null && !synchronous)
+                            return _openingPortrait();
+                          if (private && visible)
+                            web.privateHeroFrame(avatar.id);
+                          if (photoStart) {
+                            _finishGuestStart();
+                          }
+                          return child;
+                        },
+                        errorBuilder: (_, _, _) {
+                          if (private && visible)
+                            web.privateHeroFrame(avatar.id);
+                          if (photoStart) {
+                            _finishGuestStart();
+                          }
+                          return _openingPortrait();
+                        },
                       );
                 Widget video(String url) => TickerMode(
                   enabled: visible && current && !panelOpen,
-                  child: ChatHeroVideo(
-                    key: ValueKey((avatar.id, url)),
-                    url: url,
-                    active: !photos && current,
-                    modeReady: _heroModeReady,
-                    videos: widget.videos,
-                    avatarId: avatar.id,
-                    fallback: photo,
-                    resume: widget.ownerCard?.mediaPosition,
-                  ),
+                  child:
+                      (_guestVisit == null && !widget.startPrivate && !private
+                          ? null
+                          : web.reloadHeroVideo(
+                              avatar.id,
+                              url,
+                              privateChat: widget.startPrivate || private,
+                              active: !photos && current,
+                              modeReady: _heroModeReady,
+                              fallback: photo,
+                              onPlayableChanged: (playable) =>
+                                  _heroPlaybackChanged(avatar, url, playable),
+                            )) ??
+                      ChatHeroVideo(
+                        key: ValueKey((avatar.id, url)),
+                        url: url,
+                        onPlayableChanged: (playable) =>
+                            _heroPlaybackChanged(avatar, url, playable),
+                        active: !photos && current,
+                        modeReady: _heroModeReady,
+                        videos: widget.videos ?? _guestVisit?.videos,
+                        avatarId: avatar.id,
+                        fallback: photo,
+                        resume:
+                            widget.ownerCard?.mediaPosition ??
+                            (_guestVisit?.avatarId == avatar.id
+                                ? _guestVisit?.position
+                                : null),
+                      ),
                 );
                 if (ownerClip != null) return video(ownerClip);
-                final awaitingVideo =
-                    avatar.hasFeedVideo && (!_heroModeReady || !photos);
-                if (clip == null) {
-                  return awaitingVideo
-                      ? const ColoredBox(color: Colors.black)
-                      : photo;
-                }
+                if (clip == null) return photo;
                 return FutureBuilder<String?>(
                   key: ObjectKey(clip),
                   initialData: _resolvedClips[avatar],
@@ -1376,10 +1565,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                   builder: (context, data) {
                     final url = data.data;
                     if (url == null || url.isEmpty) {
-                      return awaitingVideo &&
-                              data.connectionState != ConnectionState.done
-                          ? const ColoredBox(color: Colors.black)
-                          : photo;
+                      return photo;
                     }
                     return video(url);
                   },
@@ -1429,7 +1615,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                     ),
                   ),
                 ),
-              if (hasBio && _socialOverlayUrl == null)
+              if (!private && hasBio && _socialOverlayUrl == null)
                 const Positioned.fill(
                   child: IgnorePointer(
                     child: FractionallySizedBox(
@@ -1455,21 +1641,39 @@ class ExploreScreenState extends State<ExploreScreen> {
               if (_socialOverlayUrl != null && !panelOpen)
                 PositionedDirectional(
                   end: 8,
-                  bottom: 12,
+                  bottom: private ? 12 : CommunityActions.captionHeight,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       _timelineButton(avatar),
-                      _favoriteButton(avatar.id),
+                      if (_signedIn) _favoriteButton(avatar.id),
                       _buildSocialDropupButton(avatar.id, height: 40),
+                      _fanclubButton(avatar),
                     ],
                   ),
                 ),
             ],
           ),
+          if (visit != null && visit.login == currentOwnerLogin())
+            Visibility(
+              key: ObjectKey(visit),
+              visible: private && !panelOpen && !_searchOpen,
+              maintainState: true,
+              child: privateChatForeground(context, avatar.id, visit),
+            ),
         ],
       ),
     );
+  }
+
+  void _finishGuestStart() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          ModalRoute.isCurrentOf(context) == true &&
+          web.finishHomeStart()) {
+        _homeScaffold.currentState?.openDrawer();
+      }
+    });
   }
 
   Widget _openingPortrait({bool loading = false}) {
@@ -1502,6 +1706,54 @@ class ExploreScreenState extends State<ExploreScreen> {
     );
   }
 
+  String? _feedPortrait(AvatarData avatar) {
+    final url = avatar.setupPhotoUrl;
+    return url != null && _guestVisit != null ? web.guestFeedPoster(url) : url;
+  }
+
+  Widget _fanclubButton(AvatarData avatar) {
+    final label = context.watch<LocalizationService>().t('feed.fanclub');
+    return IconButton(
+      tooltip: '$label · ${_publicName(avatar)}',
+      padding: const EdgeInsets.all(3),
+      constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+      icon: FanclubPortrait(photo: _feedPortrait(avatar), diameter: 28),
+      onPressed: () => showModalBottomSheet<void>(
+        context: context,
+        showDragHandle: true,
+        useSafeArea: true,
+        isScrollControlled: true,
+        builder: (sheet) => AvatarFeedProfiles(
+          pages: _publicProfiles,
+          ownerCard: widget.ownerCard,
+          builder: (_, snapshot) {
+            final profile = snapshot.data
+                ?.where((a) => a.id == avatar.id)
+                .firstOrNull;
+            if (profile == null) {
+              if (snapshot.hasData || snapshot.hasError) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) {
+                    Navigator.of(sheet).pop();
+                  }
+                });
+              }
+              return const SizedBox(height: 72);
+            }
+            return AvatarFanclubProfile(
+              name: _publicName(profile),
+              photo: _feedPortrait(profile),
+              bio: profile.shortBio?.trim() ?? '',
+              onRefresh: _privateOpen
+                  ? _privateDrafts[profile.id]?.refresh
+                  : null,
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   AvatarTimelineView _timelineFor(
     AvatarData avatar,
   ) => _timelines[avatar] ??= AvatarTimelineView(
@@ -1523,14 +1775,8 @@ class ExploreScreenState extends State<ExploreScreen> {
   AvatarFavoriteButton _favoriteButton(String id) => AvatarFavoriteButton(
     id: id,
     favorites: _favorites,
-    signedIn: FirebaseAuth.instance.currentUser != null,
-    onPressed: () async {
-      if (FirebaseAuth.instance.currentUser == null) {
-        await Navigator.pushNamed(context, '/sign-in');
-      } else {
-        await _toggleFavorite(id);
-      }
-    },
+    signedIn: FirebaseAuth.instance.currentUser?.isAnonymous == false,
+    onPressed: () => _toggleFavorite(id),
   );
 
   bool _canOpenPrivate(String id) =>
@@ -1540,8 +1786,8 @@ class ExploreScreenState extends State<ExploreScreen> {
       );
 
   Future<void> _openPrivate(String id) async {
-    if (_privateOpen || !_canOpenPrivate(id)) return;
-    setState(() => _privateOpen = true);
+    if (_openingPrivate || _privateOpen || !_canOpenPrivate(id)) return;
+    _openingPrivate = true;
     try {
       if (FirebaseAuth.instance.currentUser == null ||
           FirebaseAuth.instance.currentUser!.isAnonymous) {
@@ -1564,11 +1810,40 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
       }
       if (!mounted || !_canOpenPrivate(id)) return;
-      _explorerTimer?.cancel();
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isCurrent) return;
       final draft = _privateDrafts.putIfAbsent(id, PrivateChatVisit.new);
-      await openPrivateAvatar(context, id, draft);
+      if (widget.startPrivate &&
+          _cachedAvatars[_currentPageIndex].training != null) {
+        draft.confirmedProfiles = _publicProfiles;
+      } else {
+        draft.confirmedProfiles ??= PublicAvatarService.privateEntry(id);
+      }
+      final publicPath = widget.startPrivate
+          ? publicFeedPath(id)
+          : Uri.base.fragment.isEmpty
+          ? route.settings.name ?? '/'
+          : Uri.base.fragment;
+      final privatePath = privateChatPath(id);
+      late final LocalHistoryEntry entry;
+      entry = LocalHistoryEntry(
+        impliesAppBarDismissal: false,
+        onRemove: () {
+          if (!mounted || _privateHistory != entry) return;
+          setState(() => _privateHistory = null);
+          if (Uri.base.fragment == privatePath)
+            web.replaceAvatarModeRoute(publicPath);
+        },
+      );
+      draft.leave = closePrivate;
+      setState(() {
+        _keptChatId = id;
+        _privateHistory = entry;
+      });
+      route.addLocalHistoryEntry(entry);
+      web.replaceAvatarModeRoute(privatePath);
     } finally {
-      if (mounted) setState(() => _privateOpen = false);
+      _openingPrivate = false;
     }
   }
 
@@ -3122,155 +3397,4 @@ class _SocialMenuSourceState extends State<_SocialMenuSource> {
       listener.addSync(_links);
     }),
   );
-}
-
-class _AvatarSearch extends StatefulWidget {
-  const _AvatarSearch({required this.favorites, required this.toggleFavorite});
-  final AvatarFavorites favorites;
-  final Future<void> Function(String) toggleFavorite;
-  @override
-  State<_AvatarSearch> createState() => _AvatarSearchState();
-}
-
-class _AvatarSearchState extends State<_AvatarSearch> {
-  final _query = TextEditingController();
-  String _term = '';
-  PublicAvatarPages? _pages;
-
-  void _search(String value) {
-    final term = value.trim().toLowerCase();
-    if (term == _term) return;
-    setState(() {
-      _term = term;
-      _pages = term.isEmpty ? null : PublicAvatarService.searchNames(term);
-    });
-  }
-
-  @override
-  void dispose() {
-    _query.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final loc = context.watch<LocalizationService>();
-    final pages = _pages;
-    return SafeArea(
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: 430,
-            maxHeight: MediaQuery.sizeOf(context).height * .55,
-          ),
-          child: Material(
-            color: Colors.black.withValues(alpha: .78),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    BackButton(
-                      color: Colors.white,
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                    Expanded(
-                      child: TextField(
-                        controller: _query,
-                        autofocus: true,
-                        onChanged: _search,
-                        textInputAction: TextInputAction.search,
-                        decoration: InputDecoration(
-                          hintText: loc.t('avatars.searchHint'),
-                          border: InputBorder.none,
-                        ),
-                      ),
-                    ),
-                    if (_term.isNotEmpty)
-                      IconButton(
-                        icon: const Icon(Icons.clear),
-                        tooltip: MaterialLocalizations.of(
-                          context,
-                        ).deleteButtonTooltip,
-                        onPressed: () {
-                          _query.clear();
-                          _search('');
-                        },
-                      ),
-                  ],
-                ),
-                if (pages != null)
-                  Flexible(
-                    child: StreamBuilder<List<AvatarData>?>(
-                      key: ValueKey(_term),
-                      stream: pages.results,
-                      builder: (context, snap) {
-                        if (snap.hasError)
-                          return IconButton(
-                            onPressed: pages.retry,
-                            tooltip: MaterialLocalizations.of(
-                              context,
-                            ).refreshIndicatorSemanticLabel,
-                            icon: const Icon(Icons.refresh),
-                          );
-                        if (!snap.hasData)
-                          return const LinearProgressIndicator();
-                        final avatars = snap.data!;
-                        if (avatars.isEmpty && !pages.hasMore)
-                          return Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Text(loc.t('campaignAdmin.artist.empty')),
-                          );
-                        return ListView.builder(
-                          shrinkWrap: true,
-                          itemCount: avatars.length + (pages.hasMore ? 1 : 0),
-                          itemBuilder: (context, index) {
-                            if (index == avatars.length)
-                              return TextButton.icon(
-                                onPressed: pages.loadMore,
-                                icon: const Icon(Icons.expand_more),
-                                label: Text(
-                                  MaterialLocalizations.of(
-                                    context,
-                                  ).nextPageTooltip,
-                                ),
-                              );
-                            final avatar = avatars[index];
-                            final photo = avatar.setupPhotoUrl;
-                            return ListTile(
-                              leading: CircleAvatar(
-                                backgroundImage: photo == null
-                                    ? null
-                                    : NetworkImage(photo),
-                                child: photo == null
-                                    ? const Icon(Icons.person)
-                                    : null,
-                              ),
-                              title: Text(avatar.displayName),
-                              subtitle: avatar.role == null
-                                  ? null
-                                  : Text(avatar.role!),
-                              trailing: AvatarFavoriteButton(
-                                id: avatar.id,
-                                favorites: widget.favorites,
-                                signedIn:
-                                    FirebaseAuth.instance.currentUser != null,
-                                onPressed: () =>
-                                    widget.toggleFavorite(avatar.id),
-                              ),
-                              onTap: () => Navigator.of(context).pop(avatar.id),
-                            );
-                          },
-                        );
-                      },
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }

@@ -39,6 +39,7 @@ import 'screens/seller_sales_screen.dart' deferred as sales;
 import 'screens/payment_methods_screen.dart' deferred as payment_methods;
 import 'screens/home_navigation_screen.dart';
 import 'screens/explore_screen.dart';
+import 'widgets/guest_avatar_discovery.dart';
 import 'screens/user_profile_public_screen.dart';
 import 'screens/user_profile_screen.dart' deferred as seller_profile;
 import 'screens/public_avatar_entry_screen.dart';
@@ -80,6 +81,10 @@ Future<void> bootstrapHauauApp({
   if (kIsWeb) {
     final uri = Uri.tryParse(Uri.base.fragment);
     if (uri != null) {
+      if (uri.path == '/avatar-chat' &&
+          uri.queryParameters['mode'] == 'private') {
+        preparePrivateChat();
+      }
       final page =
           PlaylistPage.match(uri.pathSegments) ??
           (_legacyPlaylists.containsKey(uri.path) ? PlaylistPage.list : null);
@@ -590,6 +595,24 @@ class HauauApp extends StatelessWidget {
             // Public Avatar Route: /avatar/<slug>
             try {
               final uri = Uri.parse(name);
+              if (uri.path == '/explore') {
+                final visit = settings.arguments;
+                final screen = ExploreScreen(
+                  discovery: visit is GuestAvatarDiscovery ? visit : null,
+                );
+                if (kIsWeb && visit is GuestAvatarDiscovery) {
+                  return PageRouteBuilder<void>(
+                    settings: settings,
+                    transitionDuration: Duration.zero,
+                    reverseTransitionDuration: Duration.zero,
+                    pageBuilder: (_, _, _) => screen,
+                  );
+                }
+                return MaterialPageRoute(
+                  settings: settings,
+                  builder: (_) => screen,
+                );
+              }
               final section = _ownerSections[uri.path];
               if (section != null) {
                 final args = settings.arguments;
@@ -710,7 +733,6 @@ class HauauApp extends StatelessWidget {
                 const PasswordGate(child: HomeNavigationScreen.profile()),
             // Embed-Route: erwartet avatarId via Query (?avatarId=...) oder Route-Args
             '/embed': (context) => const _EmbedAvatarPage(),
-            '/explore': (context) => const ExploreScreen(),
             '/favorites': (context) => const PasswordGate(
               child: HomeNavigationScreen(initialIndex: 2),
             ),
@@ -850,6 +872,11 @@ class _ResumeRouterState extends State<_ResumeRouter>
     // Its list subscribes only when visible. Role resolution can run meanwhile.
     if (_entry != null && _isOwnerSection(_entry)) {
       return const PasswordGate(child: AuthGate(initialTab: 1));
+    }
+    if (_entry?.path == '/avatar-chat' &&
+        _entry?.queryParameters['mode'] == 'private' &&
+        ModalRoute.isCurrentOf(context) == false) {
+      return const SizedBox.shrink();
     }
     if (_entry?.path == '/avatar-chat' ||
         _entry?.pathSegments.firstOrNull == 'feed') {

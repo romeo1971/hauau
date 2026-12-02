@@ -89,4 +89,52 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets(
+    'audio controls return from a version-checked preview on a phone',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final media = AvatarMedia(
+        id: 'sample',
+        avatarId: 'a',
+        type: AvatarMediaType.audio,
+        url: '',
+        price: 3,
+        createdAt: 1,
+      );
+      backend.requests.clear();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MediaOfferPreviewButton(media: media, occurrence: occurrence),
+          ),
+        ),
+      );
+      for (final reopen in [false, true]) {
+        backend.result = Completer<dynamic>();
+        await tester.tap(find.byTooltip('Vorschau öffnen'));
+        await tester.pump();
+        expect(
+          backend.requests.last['knownVersion'],
+          reopen ? 'sample-v1' : null,
+        );
+        backend.result.complete(
+          reopen
+              ? {'version': 'sample-v1', 'unchanged': true}
+              : {'version': 'sample-v1', 'url': 'data:audio/mpeg;base64,SUQz'},
+        );
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.play_arrow), findsOneWidget);
+        expect(find.byIcon(Icons.music_note), findsOneWidget);
+        expect(find.text('Vorschau erneut laden'), findsNothing);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.byIcon(Icons.close));
+        await tester.pumpAndSettle();
+      }
+      expect(backend.requests.length, 2);
+    },
+  );
 }

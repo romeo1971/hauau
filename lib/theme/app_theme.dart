@@ -19,6 +19,23 @@ class AppColors {
   ); // dunkleres Grün Akzent
 }
 
+class BrandGradientIcon extends StatelessWidget {
+  const BrandGradientIcon(this.icon, {super.key});
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors =
+        Theme.of(context).extension<AppGradients>() ??
+        AppGradients.defaultDark();
+    return ShaderMask(
+      shaderCallback: colors.magentaBlue.createShader,
+      blendMode: BlendMode.srcIn,
+      child: Icon(icon, color: Colors.white),
+    );
+  }
+}
+
 /// ThemeExtension für wiederverwendbare Gradients
 class AppGradients extends ThemeExtension<AppGradients> {
   final Gradient background; // große Hintergründe

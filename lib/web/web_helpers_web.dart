@@ -20,6 +20,7 @@ import 'dart:ui_web' as ui;
 
 export 'profile_clip_surface_web.dart' show profileClipSurface;
 export 'profile_image_scroll_region_web.dart' show profileImageScrollRegion;
+export 'guest_reload_video_web.dart' show hasGuestReloadVideo, reloadHeroVideo;
 
 void openOwnerMenuPage(Uri destination) {
   html.window.parent?.postMessage({
@@ -404,6 +405,148 @@ Future<void> ensurePdfJs() async {
 
 bool get hasAvatarListStart =>
     html.document.getElementById('avatar-list-start') != null;
+
+@JS('hauauWatchPrivateChat')
+external JSFunction? _watchPrivateChat(
+  JSString project,
+  JSString uid,
+  JSNumber login,
+  JSString id,
+  JSFunction callback,
+);
+@JS('hauauRefreshPrivateChat')
+external void _refreshPrivateChat(JSString id);
+@JS('hauauReadPrivateHistory')
+external JSPromise<JSString> _readPrivateHistory(
+  JSString id,
+  JSString uid,
+  JSNumber login,
+);
+@JS('hauauFinishPrivateStart')
+external JSString _finishPrivateStart(
+  JSString id,
+  JSString uid,
+  JSNumber login,
+);
+
+@JS('hauauDismissPrivateStart')
+external void _dismissPrivateStart();
+@JS('hauauPrivateHeroFrame')
+external void _privateHeroFrame(JSString id);
+@JS('hauauPrivateHistoryFrame')
+external void _privateHistoryFrame(JSString id);
+void privateHistoryFrame(String id) {
+  if (globalContext.has('hauauPrivateHistoryFrame'))
+    _privateHistoryFrame(id.toJS);
+}
+
+@JS('hauauPrivateHero')
+external void _privateHero(JSString id, JSString? photo, JSString? video);
+@JS('hauauPrivateDraft')
+external void _privateDraft(JSString id, JSString value);
+@JS('hauauPrivatePhoto')
+external JSString _privatePhoto(JSString id);
+@JS('hauauPrivateVideoTime')
+external JSNumber _privateVideoTime(JSString id, JSString url);
+void privateHeroFrame(String id) {
+  if (globalContext.has('hauauPrivateHeroFrame')) _privateHeroFrame(id.toJS);
+}
+
+void rememberPrivateHero(String id, String? photo, String? video) {
+  if (globalContext.has('hauauPrivateHero'))
+    _privateHero(id.toJS, photo?.toJS, video?.toJS);
+}
+
+void rememberPrivateDraft(String id, String value) {
+  if (globalContext.has('hauauPrivateDraft'))
+    _privateDraft(id.toJS, value.toJS);
+}
+
+String? privateReloadPhoto(String id) {
+  if (!globalContext.has('hauauPrivatePhoto')) return null;
+  final url = _privatePhoto(id.toJS).toDart;
+  return url.isEmpty ? null : url;
+}
+
+Duration privateReloadVideoPosition(String id, String url) {
+  if (!globalContext.has('hauauPrivateVideoTime')) return Duration.zero;
+  return Duration(
+    milliseconds: (_privateVideoTime(id.toJS, url.toJS).toDartDouble * 1000)
+        .round(),
+  );
+}
+
+void dismissPrivateStart() {
+  if (globalContext.has('hauauDismissPrivateStart')) _dismissPrivateStart();
+}
+
+({String text, bool focused})? finishPrivateStart(
+  String id,
+  String uid,
+  int login,
+) {
+  if (!globalContext.has('hauauFinishPrivateStart')) return null;
+  final raw = _finishPrivateStart(id.toJS, uid.toJS, login.toJS).toDart;
+  if (raw.isEmpty) return null;
+  final draft = jsonDecode(raw) as Map;
+  return (text: draft['text'] as String, focused: draft['focused'] == true);
+}
+
+void refreshPrivateChat(String id) {
+  if (globalContext.has('hauauRefreshPrivateChat')) {
+    _refreshPrivateChat(id.toJS);
+  }
+}
+
+Future<List<Map<String, dynamic>>?> readPrivateHistory(
+  String id,
+  String uid,
+  int login,
+) async {
+  if (!globalContext.has('hauauReadPrivateHistory')) return null;
+  final raw = (await _readPrivateHistory(
+    id.toJS,
+    uid.toJS,
+    login.toJS,
+  ).toDart).toDart;
+  return raw.isEmpty
+      ? null
+      : (jsonDecode(raw, reviver: _avatarField) as List)
+            .cast<Map<String, dynamic>>();
+}
+
+Stream<Map<String, dynamic>?>? watchPrivateChat(
+  String project,
+  String uid,
+  int login,
+  String id,
+) {
+  if (!globalContext.has('hauauWatchPrivateChat')) return null;
+  final result = StreamController<Map<String, dynamic>?>();
+  void receive(JSString status, JSString json) {
+    if (result.isClosed) return;
+    switch (status.toDart) {
+      case 'profile':
+        result.add(jsonDecode(json.toDart) as Map<String, dynamic>);
+      case 'pending':
+        result.add(null);
+      default:
+        result.close(); // Runtime fallback uses the ordinary authorized reader.
+    }
+  }
+
+  final stop = _watchPrivateChat(
+    project.toJS,
+    uid.toJS,
+    login.toJS,
+    id.toJS,
+    receive.toJS,
+  );
+  if (stop == null) return null;
+  result.onCancel = () => stop.callAsFunction();
+  return result.stream;
+}
+
 bool get hasVisibleAvatarListStart =>
     html.document.getElementById('avatar-list-start')?.hidden == false;
 
@@ -635,7 +778,96 @@ String? get avatarListStartGuide =>
 String? get avatarListStartAction =>
     html.document.getElementById('avatar-list-start')?.dataset['listAction'];
 
+@JS('hauauGuestMedia')
+external void _guestMedia(
+  JSString id,
+  JSString? photo,
+  JSString? video,
+  JSBoolean photos,
+);
+@JS('hauauGuestResume')
+external JSString _guestResume(JSString id);
+
+void rememberGuestMedia(String id, String? photo, String? video, bool photos) {
+  if (globalContext.has('hauauGuestMedia')) {
+    _guestMedia(id.toJS, photo?.toJS, video?.toJS, photos.toJS);
+  }
+}
+
+Map<String, dynamic>? guestFeedResume(String id) {
+  if (!globalContext.has('hauauGuestResume')) return null;
+  final raw = _guestResume(id.toJS).toDart;
+  return raw.isEmpty ? null : jsonDecode(raw) as Map<String, dynamic>;
+}
+
+@JS('hauauGuestWatch')
+external JSFunction? _guestWatch(JSString project, JSFunction callback);
+@JS('hauauGuestRead')
+external JSPromise<JSString> _guestRead(JSString? after);
+@JS('hauauGuestInitial')
+external JSString _guestInitial();
+@JS('hauauGuestSelected')
+external JSString _guestSelected();
+@JS('hauauGuestPoster')
+external JSString _guestPoster(JSString url);
+@JS('hauauGuestSelect')
+external void _guestSelect(JSString id);
+@JS('hauauGuestClip')
+external void _guestClip(JSString id, JSString url);
+
+String? get guestFeedInitial =>
+    globalContext.has('hauauGuestInitial') ? _guestInitial().toDart : null;
+String? get guestFeedSelected =>
+    globalContext.has('hauauGuestSelected') ? _guestSelected().toDart : null;
+String guestFeedPoster(String url) =>
+    globalContext.has('hauauGuestPoster') ? _guestPoster(url.toJS).toDart : url;
+void selectGuestFeedAvatar(String id) {
+  if (globalContext.has('hauauGuestSelect')) _guestSelect(id.toJS);
+}
+
+void rememberGuestClip(String id, String url) {
+  if (globalContext.has('hauauGuestClip')) _guestClip(id.toJS, url.toJS);
+}
+
+Stream<bool>? watchGuestFeed(String project) {
+  if (!globalContext.has('hauauGuestWatch')) return null;
+  final events = StreamController<bool>();
+  var served = false;
+  final stop = _guestWatch(
+    project.toJS,
+    ((JSString event) {
+      if (event.toDart == 'fallback') {
+        if (served) events.addError(StateError('Guest directory disconnected'));
+        events.close();
+      } else {
+        served = true;
+        events.add(true);
+      }
+    }).toJS,
+  );
+  if (stop == null) {
+    events.close();
+    return null;
+  }
+  events.onCancel = () => stop.callAsFunction();
+  return events.stream;
+}
+
+Future<Map<String, dynamic>> readGuestFeed(String? after) async =>
+    jsonDecode((await _guestRead(after?.toJS).toDart).toDart)
+        as Map<String, dynamic>;
+
 bool get hasHomeStart => html.document.getElementById('home-start') != null;
+@JS('hauauGuestWaitForVideo')
+external void _waitForGuestVideo(JSString url, JSFunction callback);
+void onGuestVideoFrame(String url, void Function() callback) {
+  if (globalContext.has('hauauGuestWaitForVideo')) {
+    _waitForGuestVideo(url.toJS, callback.toJS);
+  } else {
+    callback();
+  }
+}
+
 bool get hasSectionStart =>
     html.document.getElementById('section-start') != null;
 void finishSectionStart() =>
@@ -658,6 +890,12 @@ void recordStartupFirebaseApp() {
 void recordStartupLocale(String locale) {
   setSessionStorage('hauau.avatarListLocale', locale);
   html.window.dispatchEvent(html.Event('hauau-start-locale-changed'));
+}
+
+void replaceAvatarModeRoute(String path) {
+  if (html.window.location.hash != '#$path') {
+    html.window.history.replaceState(html.window.history.state, '', '#$path');
+  }
 }
 
 void replaceHomeTabRoute(String path) {

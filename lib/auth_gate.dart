@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'screens/auth_screen.dart';
 import 'services/auth_service.dart';
 import 'services/owner_start_session.dart';
-import 'screens/explore_screen.dart';
 import 'screens/home_navigation_screen.dart';
 
 class FeedSignInScreen extends StatefulWidget {
@@ -106,10 +105,10 @@ class _AuthGateState extends State<AuthGate> {
                     true)) {
           return const SizedBox.shrink();
         }
-        if (user == null) {
-          return widget.publicLanding
-              ? const ExploreScreen()
-              : const AuthScreen();
+        if (user == null || user.isAnonymous) {
+          return AuthScreen(
+            fromFeed: widget.publicLanding || user?.isAnonymous == true,
+          );
         }
 
         // User ist eingeloggt → direkt zur App navigieren

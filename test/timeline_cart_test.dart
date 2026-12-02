@@ -340,6 +340,12 @@ void main() {
       await tap(find.text('Warenkorb (2)'));
       expect(find.text('Artist A'), findsWidgets);
       expect(find.text('Artist B'), findsWidgets);
+      expect(find.text('Mit Stripe bezahlen'), findsOneWidget);
+      expect(
+        find.textContaining('Du kannst als Gast bezahlen.'),
+        findsOneWidget,
+      );
+      await tap(find.byTooltip('Credits'));
       expect(find.text('98 Credits'), findsOneWidget);
       final checkAll = allBox.hitTestable();
       await tap(itemBox.hitTestable().first);

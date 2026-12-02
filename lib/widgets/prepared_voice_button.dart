@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../theme/app_theme.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
@@ -540,7 +541,7 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
                 state?.processingState == ProcessingState.ready) {
               return IconButton(
                 tooltip: loc.t('campaignShop.pauseOriginal'),
-                icon: const Icon(Icons.pause),
+                icon: const BrandGradientIcon(Icons.pause),
                 onPressed: _player.pause,
               );
             }
@@ -554,11 +555,9 @@ class _PreparedVoiceButtonState extends State<PreparedVoiceButton> {
                       dimension: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : Icon(
-                      playback
-                          ? Icons.volume_up_rounded
-                          : Icons.audio_file_outlined,
-                    ),
+                  : playback
+                  ? const BrandGradientIcon(Icons.volume_up_rounded)
+                  : const Icon(Icons.audio_file_outlined),
             );
           },
         ),

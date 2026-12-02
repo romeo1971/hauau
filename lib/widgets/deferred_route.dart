@@ -27,18 +27,33 @@ class DeferredRoute {
     if (!_loaded) _ensureLoaded().ignore();
   }
 
-  Widget build(BuildContext context, {WidgetBuilder? builder}) => _DeferredPage(
+  Widget build(
+    BuildContext context, {
+    WidgetBuilder? builder,
+    Widget? loading,
+    VoidCallback? onLoadError,
+  }) => _DeferredPage(
     key: ObjectKey(this),
     route: this,
     builder: builder ?? _builder,
+    loading: loading,
+    onLoadError: onLoadError,
   );
 }
 
 class _DeferredPage extends StatefulWidget {
-  const _DeferredPage({super.key, required this.route, required this.builder});
+  const _DeferredPage({
+    super.key,
+    required this.route,
+    required this.builder,
+    this.loading,
+    this.onLoadError,
+  });
 
   final DeferredRoute route;
   final WidgetBuilder builder;
+  final Widget? loading;
+  final VoidCallback? onLoadError;
 
   @override
   State<_DeferredPage> createState() => _DeferredPageState();
@@ -55,6 +70,9 @@ class _DeferredPageState extends State<_DeferredPage> {
       future: _loading,
       builder: (context, snapshot) {
         if (widget.route._loaded) return widget.builder(context);
+        if (snapshot.hasError) widget.onLoadError?.call();
+        if (!snapshot.hasError && widget.loading != null)
+          return widget.loading!;
         return Scaffold(
           body: Center(
             child:

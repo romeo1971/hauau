@@ -594,6 +594,59 @@ test('campaign interview shows up to five approved answers and plays the stored 
   await assert.rejects(act('campaignAnswerAudio',null,audio));
 });
 
+test('public avatar audio guest checkout and recovery with a verified checkout address',async t=>{
+  assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
+  const {startCampaignCart,settleCampaignCart,campaignMediaCheckout}=require('../lib/campaignCart');
+  const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
+  const stripe=localMediaStripe(),seller=localMediaSeller(),artist=randomUUID(),buyer=randomUUID();
+  const email=buyer+'@example.invalid',avatar=db.collection('avatars').doc();
+  const object=admin.storage().bucket().file('avatars/'+avatar.id+'/audios/song.mp3');
+  await object.save('local audio fixture',{resumable:false,contentType:'audio/mpeg'});
+  const playlist=avatar.collection('playlists').doc('public'),entry=playlist.collection('timelineItems').doc('song');
+  await Promise.all([
+    avatar.set({userId:artist,isPublic:true}),
+    db.doc('users/'+artist).set(seller),
+    db.doc('ownerStorage/'+artist).set({plan:'month',paidUntil:Date.now()+86400000}),
+    avatar.collection('audios').doc('song').set({url:'gs://'+object.bucket.name+'/'+object.name,originalFileName:'Song.mp3',price:2.99,currency:'EUR'}),
+    playlist.set({weeklySchedules:Array.from({length:7},(_,i)=>({weekday:i+1}))}),
+    playlist.collection('timelineAssets').doc('song').set({type:'audio',mediaDocumentId:'song'}),
+    entry.set({assetId:'song',order:0,activity:true}),
+  ]);
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  const line={avatarId:avatar.id,mediaId:'song',documentId:'song',mediaType:'audio',playlistId:'public',itemId:'song',
+    currency:'eur',amount:299,sellerRevision:seller.sellerDisclosure.revision,deliveryConsent:'digital-media-v1'};
+  const origin='http://127.0.0.1:19471',request={action:'startAvatarGuest',requestId:randomUUID(),
+    items:[line],method:'stripe',origin,expectedTotal:299};
+  const start=(overrides={})=>startCampaignCart(undefined,{...request,...overrides},stripe.client,'local',origin);
+  await assert.rejects(start({expectedTotal:298}),/Gesamtpreis/);
+  await assert.rejects(start({items:[{...line,itemId:'unpublished'}]}),/nicht mehr verfügbar/);
+  const first=await start();
+  assert.deepEqual(await start(),first);
+  assert.equal(first.quotedTotal,299);
+  assert.equal(stripe.sessions.size,1);
+  const session={...stripe.pay([...stripe.sessions.keys()][0]),customer_details:{email}};
+  t.mock.method(admin.auth(),'getUserByEmail',async()=>{throw Object.assign(Error('guest'),{code:'auth/user-not-found'});});
+  await settleCampaignCart(session,stripe.adapter);
+  await settleCampaignCart(session,stripe.adapter);
+  const order=db.doc('campaignMediaOrders/'+first.order);
+  assert.equal((await order.get()).get('claimedBy'),undefined);
+  assert.equal((await order.get()).get('returnBase'),origin);
+  const account={uid:buyer,email,emailVerified:false};
+  t.mock.method(admin.auth(),'getUser',async()=>account);
+  const recover=()=>campaignMediaCheckout.run({action:'recoverGuests'},{auth:{uid:buyer}});
+  const moments=db.collection('users/'+buyer+'/moments');
+  assert.equal((await recover()).verified,false);
+  account.emailVerified=true;
+  account.email='wrong@example.invalid';
+  assert.equal((await recover()).recovered,false);
+  assert.equal((await moments.get()).empty,true);
+  account.email=email;
+  assert.equal((await recover()).recovered,true);
+  assert.equal((await recover()).recovered,false);
+  assert.equal((await moments.get()).size,1);
+  assert.equal((await order.get()).get('claimedBy'),buyer);
+});
+
 test('campaign media charge 19 community credits or the cash price with a 50-cent cart minimum',async t=>{
   assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
   const {startCampaignCart,settleCampaignCart}=require('../lib/campaignCart');

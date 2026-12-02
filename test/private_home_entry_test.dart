@@ -111,6 +111,8 @@ class _HomeUser extends Fake
   @override
   String get uid => 'new-profile-owner';
   @override
+  bool get isAnonymous => false;
+  @override
   String get email => 'new@example.test';
   @override
   String? get displayName => null;

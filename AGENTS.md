@@ -30,6 +30,7 @@ Diese Datei gilt ausschließlich für das Repository `hauau`.
 
 ## Daten, Rechte und Zustandsabläufe
 
+- Für die lokale Hauau-Webvorschau muss die Anmeldung unter `localhost` und `127.0.0.1` am jeweiligen Vorschau-Port funktionieren. Bei einer Login-Reparatur E-Mail/Passwort und Google-Anmeldung auf der gemeldeten Adresse prüfen. Ein erfolgreicher Login auf dem anderen Host allein genügt für die Abnahme nicht.
 - Änderungen an Authentifizierung, Rollen, Freigaben oder Zugriffen end-to-end prüfen: Datenmodell und Schreibpfad, serverseitige Autorisierung, Regeln, Lese-/Anzeigewege und UI-Aktionsgates. Eine reine UI-Sperre ist keine Berechtigungsprüfung.
 - Lösch-, Trenn-, Archivierungs- oder Widerrufsaktionen dürfen keine Datenänderung auslösen, bevor der Nutzer die konkrete Aktion bestätigt hat. Historische Geschäftsvorgänge nicht still löschen oder überschreiben; Korrekturen müssen nachvollziehbar bleiben.
 - Bei Auth-, Zahlungs-, Einladungs-, Verbindungs- und Integrationsabläufen alle relevanten Schreiber und Zustandsübergänge berücksichtigen: Wiederholungen, doppelte/parallele oder verspätete Events, Retries, Abbruch vor/nach externen Effekten, terminale Zustände, Rechtewechsel und Accountwechsel.
@@ -37,6 +38,8 @@ Diese Datei gilt ausschließlich für das Repository `hauau`.
 - Bei Firestore-Änderungen Rules, Autorisierung, Query-Indizes, Datenkosten und Fehlerverhalten gemeinsam prüfen. Keine Datenbank- oder Source-of-Truth-Entscheidung aus einem anderen Projekt übernehmen.
 
 ## Verbindlicher Ladestandard für Feeds, Listen und Detailansichten
+
+- Hauau ist auf hohen Traffic ausgelegt. Der Feed stellt Avatare und ihre Inhalte in den Vordergrund. Angebote für Songs, Bilder, Software und weitere Inhalte gehören zum jeweiligen Inhalt. Bei Feed-Änderungen die Zahl der Lesezugriffe, die übertragenen Medien und die gleichzeitigen Anfragen pro Besuch berücksichtigen.
 
 - Maßstab für die wahrgenommene Reaktionszeit sind die Feeds von Facebook, TikTok und Instagram. Vor der Implementierung festlegen, was im ersten sichtbaren Frame gebraucht wird, wo diese Daten bereits vorliegen und welches Ereignis sie ungültig macht. Ein Tipp muss unmittelbar sichtbar reagieren. Bei gültigem Cache erscheint der Inhalt im ersten Frame, auch auf dem Rückweg und beim erneuten Öffnen. Ein Ansichtswechsel allein löst weder einen erneuten Abruf noch einen blockierenden Spinner aus.
 - Den vorhandenen Browser-, Medien- und Sitzungscache passend zur Datenart nutzen. Schlüssel an Umgebung, Konto bzw. Berechtigung, Inhalt und Version binden. Bei Änderungen gezielt aktualisieren, bei Entzug geschützte Inhalte sofort verwerfen. Bereits geladene Bilder, Auswahl, Scroll- und Wiedergabeposition im gültigen Nutzungskontext wiederverwenden. Speicher, Player und Listener begrenzen und beim Ende ihres Nutzungskontexts freigeben.

@@ -1,6 +1,11 @@
 import '../services/firebase_http_headers.dart';
+import '../web/web_helpers.dart' as web;
 import '../services/owner_start_session.dart';
 import '../widgets/account_session_view.dart';
+import '../widgets/app_drawer.dart';
+import '../widgets/avatar_bookmark.dart';
+import '../widgets/avatar_directory_search.dart';
+import '../widgets/avatar_toolbar.dart';
 import '../services/avatar_chat_turn.dart';
 import '../services/gravity_chat_ad.dart';
 import '../services/chat_capabilities.dart';
@@ -9,6 +14,7 @@ import '../services/hero_media_preference.dart';
 import '../widgets/prepared_voice_button.dart';
 import '../services/public_avatar_service.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import '../widgets/seller_disclosure.dart';
 import '../widgets/campaign_entry.dart';
 import '../widgets/chat_ad_banner.dart';
@@ -121,7 +127,10 @@ class _AccountChat extends StatefulWidget {
 
 class _AvatarChatScreenState extends State<_AccountChat>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
+  bool get _sharedBackdrop => widget.visit?.leave != null;
   final TextEditingController _messageController = TextEditingController();
+  final _messageFocus = FocusNode();
+  bool _adoptedStartupInput = false;
   bool _inputFocused = false;
   bool _firstValidSend = false; // vermeidet Kosten vor erstem echten Senden
   bool _routingCheckout = false;
@@ -129,6 +138,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   final List<ChatMessage> _messages = [];
   final Map<String, Timer> _deleteTimers = {}; // Hero Chat Lösch-Timer
   DocumentSnapshot? _lastMessageDoc; // Für Infinite Scroll Pagination
+  List<Object?>? _workerCursor;
   bool _isLoadingMore = false;
   bool _hasMoreMessages = true;
   Timer? _publisherIdleTimer; // Stoppt MuseTalk bei Inaktivität (Kostenbremse)
@@ -251,13 +261,21 @@ class _AvatarChatScreenState extends State<_AccountChat>
   bool _heroRouteVisible = false;
   bool _heroForeground = true;
   bool? _viewerPhotos;
+  final _favorites = AvatarFavorites();
+  StreamSubscription<AccountProfileDocument>? _favoriteChanges;
   HeroMediaChoice? _heroChoice;
 
+  (String, bool)? _heroPlayback;
+  String? get _heroUrl =>
+      heroVideoSourceUrl(_avatarData?.training?['heroVideoUrl']);
   bool get _hasHeroVideo =>
-      !liveVoiceChat &&
-      (_avatarData?.training?['heroVideoUrl'] as String?)?.isNotEmpty == true;
-  bool get _canSwitchHero => _hasHeroVideo && _activeImageUrls.isNotEmpty;
-  bool get _showHeroPhotos => _canSwitchHero && _viewerPhotos == true;
+      !liveVoiceChat && _heroUrl != null && _heroPlayback != (_heroUrl, false);
+  bool get _canSwitchHero =>
+      _hasHeroVideo &&
+      _activeImageUrls.isNotEmpty &&
+      _heroPlayback == (_heroUrl, true);
+  bool get _showHeroPhotos =>
+      _hasHeroVideo && _activeImageUrls.isNotEmpty && _viewerPhotos == true;
 
   // VoiceClone On/Off (wird pro Avatar gespeichert)
   bool _voiceCloneEnabled = true;
@@ -280,9 +298,37 @@ class _AvatarChatScreenState extends State<_AccountChat>
             ) ??
             false;
       } else {
+        final profiles = AccountProfileDocuments.instance;
+        if (!_sharedBackdrop &&
+            FirebaseAuth.instance.currentUser?.isAnonymous == false) {
+          final confirmed = profiles.confirmed(uid);
+          if (confirmed != null) _favorites.acceptProfile(confirmed);
+          _favoriteChanges = profiles
+              .watch(uid)
+              .listen(
+                (doc) {
+                  if (mounted &&
+                      FirebaseAuth.instance.currentUser?.uid == uid) {
+                    _favorites.acceptProfile(doc);
+                  }
+                },
+                onError: (Object _) {
+                  if (mounted) _favorites.reset();
+                },
+              );
+        }
         final snapshot =
-            AccountProfileDocuments.instance.confirmed(uid) ??
-            await FirebaseFirestore.instance.collection('users').doc(uid).get();
+            profiles.confirmed(uid) ??
+            (_favoriteChanges != null
+                ? await profiles
+                      .watch(uid)
+                      .firstWhere(
+                        (doc) => !doc.metadata.isFromCache || doc.exists,
+                      )
+                : await FirebaseFirestore.instance
+                      .collection('users')
+                      .doc(uid)
+                      .get());
         final data = snapshot.data();
         if (data != null) {
           credits = walletCredits(data);
@@ -357,6 +403,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     String avatarId, [
     Map<String, dynamic>? snapshot,
   ]) async {
+    if (_sharedBackdrop) return;
     try {
       final data = snapshot ?? await PublicAvatarService.readable(avatarId);
       if (data == null || !mounted || _avatarData?.id != avatarId) return;
@@ -423,11 +470,24 @@ class _AvatarChatScreenState extends State<_AccountChat>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final wasVisible = _heroRouteVisible;
     _heroRouteVisible =
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.isCurrentOf(context) ?? true);
     final state = WidgetsBinding.instance.lifecycleState;
     _heroForeground = state == null || state == AppLifecycleState.resumed;
+    if (_sharedBackdrop && wasVisible && !_heroRouteVisible) {
+      _chatStopwatch.stop();
+      _removeTimelineOverlay();
+      _teaserEntry?.remove();
+      _teaserEntry = null;
+      if (_player.playing) unawaited(_player.pause());
+    } else if (_sharedBackdrop &&
+        !wasVisible &&
+        _heroRouteVisible &&
+        _historyLoaded) {
+      _chatStopwatch.start();
+    }
     _startImageTimer();
   }
 
@@ -792,7 +852,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     }
   }
 
-  StreamSubscription<Map<String, dynamic>?>? _avatarSub;
+  StreamSubscription<(AvatarData, Map<String, dynamic>?)?>? _avatarSub;
 
   bool _loadingAvatar = true;
   bool _privateDenied = false;
@@ -842,45 +902,64 @@ class _AvatarChatScreenState extends State<_AccountChat>
       });
     }
 
-    _avatarSub =
-        PublicAvatarService.watchReadable(
-          avatarId,
-          playback: true,
-          publicOnly: widget.fromFeed,
-        ).listen(
-          (profile) {
-            if (!mounted || _avatarRead != revision) return;
-            if (profile == null) {
-              clearProfile(checking: widget.fromFeed);
-              return;
+    final visit = widget.visit;
+    final shared = visit?.confirmedProfiles;
+    final profiles = shared == null
+        ? PublicAvatarService.watchReadable(
+            avatarId,
+            playback: true,
+            publicOnly: widget.fromFeed,
+          ).map((row) => row == null ? null : (AvatarData.fromMap(row), row))
+        : shared.results.map((rows) {
+            if (visit!.login != currentOwnerLogin())
+              throw const PrivateChatUnavailable();
+            if (rows == null) return null;
+            final profile = rows.where((a) => a.id == avatarId).firstOrNull;
+            if (profile == null ||
+                !profile.offersPrivateChat ||
+                profile.training == null) {
+              throw const PrivateChatUnavailable();
             }
-            final data = AvatarData.fromMap(profile);
-            final initialize = _avatarData == null;
-            _heroProfile.add(data);
-            setState(() {
-              _loadingAvatar = false;
-              _avatarData = data;
-              _voiceCloneEnabled =
-                  (data.training?['voiceCloneChatEnabled'] as bool?) ?? true;
-            });
-            _loadAndStartImageTimeline(avatarId, profile);
-            if (initialize) {
-              unawaited(_initializeChat(++_chatGeneration));
-            }
-          },
-          onError: (Object error) {
-            if (!mounted || _avatarRead != revision) return;
-            if (widget.fromFeed && error is PrivateChatUnavailable) {
-              _privateDenied = true;
-              unawaited(_avatarSub?.cancel());
-            }
-            clearProfile();
-          },
-          onDone: () => clearProfile(),
-        );
+            return (profile, null);
+          });
+    _avatarSub = profiles.listen(
+      (profile) {
+        if (!mounted || _avatarRead != revision) return;
+        if (profile == null) {
+          clearProfile(checking: widget.fromFeed);
+          return;
+        }
+        final (data, source) = profile;
+        final initialize = _avatarData == null;
+        _heroProfile.add(data);
+        setState(() {
+          _loadingAvatar = false;
+          _avatarData = data;
+          _voiceCloneEnabled =
+              (data.training?['voiceCloneChatEnabled'] as bool?) ?? true;
+        });
+        if (!_sharedBackdrop) _loadAndStartImageTimeline(avatarId, source);
+        if (initialize) {
+          unawaited(_initializeChat(++_chatGeneration));
+        }
+      },
+      onError: (Object error) {
+        if (!mounted || _avatarRead != revision) return;
+        if (widget.fromFeed && error is PrivateChatUnavailable) {
+          _privateDenied = true;
+          unawaited(_avatarSub?.cancel());
+        }
+        clearProfile();
+      },
+      onDone: () => clearProfile(),
+    );
   }
 
   void _returnToPublic() {
+    if (widget.visit?.leave case final leave?) {
+      leave();
+      return;
+    }
     final navigator = Navigator.of(context);
     final route = ModalRoute.of(context);
     if (_leavingPrivate || route?.isCurrent != true) return;
@@ -892,15 +971,121 @@ class _AvatarChatScreenState extends State<_AccountChat>
     }
   }
 
+  Future<void> _showAvatarSearch() async {
+    final login = currentOwnerLogin();
+    final selected = await showDialog<String>(
+      context: context,
+      useSafeArea: false,
+      barrierColor: Colors.transparent,
+      builder: (dialog) => AvatarDirectorySearch(
+        favorites: _favorites,
+        toggleFavorite: (id) => _favorites.toggleForViewer(context, id),
+        onClose: () => Navigator.pop(dialog),
+        onSelect: (id) => Navigator.pop(dialog, id),
+      ),
+    );
+    if (!mounted ||
+        selected == null ||
+        login != currentOwnerLogin() ||
+        ModalRoute.isCurrentOf(context) != true) {
+      return;
+    }
+    if (widget.fromFeed && selected == widget.avatarId) {
+      _returnToPublic();
+    } else {
+      await Navigator.of(context).pushNamed(publicFeedPath(selected));
+    }
+  }
+
+  AppBar _chatToolbar() {
+    final avatar = _avatarData;
+    final name = [
+      if (avatar?.firstNamePublic == true) avatar!.firstName,
+      if (avatar?.nicknamePublic == true) avatar!.nickname,
+      if (avatar?.lastNamePublic == true) avatar!.lastName,
+    ].whereType<String>().join(' ');
+    return avatarToolbar(
+      context: context,
+      leading: widget.fromFeed
+          ? const DrawerButton(color: Colors.white)
+          : BackButton(
+              color: Colors.white,
+              onPressed: () {
+                if (widget.onClose case final close?) {
+                  close();
+                } else if (Navigator.canPop(context)) {
+                  Navigator.pop(context);
+                } else {
+                  Navigator.pushReplacementNamed(context, '/avatar-list');
+                }
+              },
+            ),
+      title: avatar == null
+          ? const SizedBox.shrink()
+          : AvatarRefreshName(
+              name: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w300,
+                ),
+              ),
+              onPressed: _loadingAvatar
+                  ? null
+                  : () => _startAvatarListener(avatar.id),
+            ),
+      switchMode: widget.fromFeed && widget.avatarId != null
+          ? IconButton(
+              icon: const BrandGradientIcon(Icons.public),
+              tooltip: context.watch<LocalizationService>().t('feed.public'),
+              onPressed: _returnToPublic,
+            )
+          : null,
+      switchMedia: _canSwitchHero
+          ? HeroMediaToggle(
+              photos: _showHeroPhotos,
+              onPressed: _viewerPhotos == null ? null : _toggleHeroMode,
+            )
+          : null,
+      onSearch: _showAvatarSearch,
+      chatActions: [
+        if (avatar != null &&
+            avatar.userId == FirebaseAuth.instance.currentUser?.uid)
+          IconButton(
+            icon: const Icon(Icons.forum_outlined, color: Colors.white),
+            tooltip: context.watch<LocalizationService>().t('feed.comments'),
+            onPressed: () => showModalBottomSheet(
+              context: context,
+              builder: (_) => CommunitySettings(avatarId: avatar.id),
+            ),
+          ),
+      ],
+    );
+  }
+
   @override
   void initState() {
     super.initState();
     final visit = widget.visit;
     if (visit != null && visit.login == currentOwnerLogin()) {
+      visit.refresh = () {
+        if (mounted && !_loadingAvatar && _avatarData != null) {
+          if (visit.confirmedProfiles case final profiles?) {
+            profiles.refreshProfile();
+          } else {
+            _startAvatarListener(widget.avatarId!);
+          }
+        }
+      };
       _messageController.value = visit.draft;
       _messageController.addListener(() {
         if (visit.login == currentOwnerLogin()) {
           visit.draft = _messageController.value;
+          if (widget.avatarId case final id?)
+            web.rememberPrivateDraft(id, visit.draft.text);
         }
       });
     }
@@ -1020,7 +1205,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     _scrollController.addListener(_onScroll);
     // UI-Ticker für Chatzeit: jede Sekunde neu zeichnen
     _chatTicker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted) return;
+      if (!mounted || !_heroRouteVisible) return;
       setState(() {});
     });
 
@@ -1036,6 +1221,11 @@ class _AvatarChatScreenState extends State<_AccountChat>
         mounted && _chatGeneration == generation && _avatarData != null;
     final resume = _historyLoaded || _messages.isNotEmpty;
     if (_avatarData != null) {
+      // The confirmed chat can restore its messages while voice and partner
+      // settings load. Neither setting is needed to display the conversation.
+      final history = widget.restoreHistory && !_historyLoaded
+          ? _loadMoreMessages()
+          : null;
       // VoiceId robust ermitteln (alle möglichen Felder)
       _cachedVoiceId =
           (_avatarData?.training?['voice']?['elevenVoiceId'] as String?) ??
@@ -1071,7 +1261,10 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
       // Precache Hero-Image für nahtlosen Übergang
       final heroUrl = _avatarData?.avatarImageUrl;
-      if (heroUrl != null && heroUrl.isNotEmpty && mounted) {
+      if (!_sharedBackdrop &&
+          heroUrl != null &&
+          heroUrl.isNotEmpty &&
+          mounted) {
         precacheImage(NetworkImage(heroUrl), context);
       }
 
@@ -1091,10 +1284,14 @@ class _AvatarChatScreenState extends State<_AccountChat>
                 ? _friendlyGreet(_partnerName ?? '')
                 : 'Hallo, schön, dass Du vorbeischaust. Magst Du mir Deinen Namen verraten?');
 
-      if (widget.restoreHistory && !_historyLoaded) {
-        await _loadMoreMessages();
+      if (history != null) {
+        final loaded = await history;
         if (!current()) return;
         setState(() => _historyLoaded = true);
+        if (!loaded) {
+          setState(() => _isGreetingInProgress = false);
+          return;
+        }
       } else {
         unawaited(_loadInitialMessages());
       }
@@ -1407,9 +1604,22 @@ class _AvatarChatScreenState extends State<_AccountChat>
           if (mounted) _returnToPublic();
         });
       }
+      if (_sharedBackdrop) {
+        if (_loadingAvatar || _privateDenied) return const SizedBox.shrink();
+        return Center(
+          child: IconButton(
+            tooltip: MaterialLocalizations.of(
+              context,
+            ).refreshIndicatorSemanticLabel,
+            icon: const Icon(Icons.refresh),
+            onPressed: () => _startAvatarListener(widget.avatarId!),
+          ),
+        );
+      }
       return Scaffold(
         backgroundColor: Colors.black,
-        appBar: AppBar(leading: BackButton(onPressed: _returnToPublic)),
+        drawer: const AppDrawer(),
+        appBar: _chatToolbar(),
         body: Center(
           child: _loadingAvatar || _privateDenied
               ? const CircularProgressIndicator()
@@ -1445,107 +1655,11 @@ class _AvatarChatScreenState extends State<_AccountChat>
         if (!didPop) widget.onClose?.call();
       },
       child: Scaffold(
-        backgroundColor: Colors.black,
+        backgroundColor: _sharedBackdrop ? Colors.transparent : Colors.black,
         extendBodyBehindAppBar: true,
-        appBar: AppBar(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          centerTitle: true,
-          toolbarHeight: 56,
-          titleSpacing: 0,
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back, color: Colors.white),
-            onPressed: () {
-              final close = widget.onClose;
-              if (close != null) {
-                close();
-              } else if (Navigator.canPop(context)) {
-                Navigator.pop(context);
-              } else {
-                Navigator.pushReplacementNamed(context, '/avatar-list');
-              }
-            },
-          ),
-          title: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (_canSwitchHero)
-                HeroMediaToggle(
-                  photos: _showHeroPhotos,
-                  onPressed: _viewerPhotos == null ? null : _toggleHeroMode,
-                ),
-              Flexible(
-                child: Transform.translate(
-                  offset: const Offset(0, 3),
-                  child: Text(
-                    (() {
-                      final parts = <String>[];
-                      if (_avatarData?.firstNamePublic == true) {
-                        parts.add(_avatarData!.firstName);
-                      }
-                      if (_avatarData?.nicknamePublic == true &&
-                          _avatarData?.nickname != null) {
-                        parts.add(_avatarData!.nickname!);
-                      }
-                      if (_avatarData?.lastNamePublic == true &&
-                          _avatarData?.lastName != null) {
-                        parts.add(_avatarData!.lastName!);
-                      }
-                      return parts.isEmpty ? '' : parts.join(' ');
-                    })(),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 20,
-                      fontWeight: FontWeight.w300,
-                      height: 1.0,
-                      shadows: [Shadow(color: Colors.black87, blurRadius: 8)],
-                    ),
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            if (widget.fromFeed && widget.avatarId != null)
-              IconButton(
-                icon: const Icon(Icons.public),
-                tooltip: context.watch<LocalizationService>().t('feed.public'),
-                onPressed: _returnToPublic,
-              ),
-            if (_avatarData != null &&
-                _avatarData!.userId == FirebaseAuth.instance.currentUser?.uid)
-              IconButton(
-                icon: const Icon(Icons.forum_outlined),
-                tooltip: context.watch<LocalizationService>().t(
-                  'feed.comments',
-                ),
-                onPressed: () => showModalBottomSheet(
-                  context: context,
-                  builder: (_) => CommunitySettings(avatarId: _avatarData!.id),
-                ),
-              ),
-            IconButton(
-              tooltip: MaterialLocalizations.of(
-                context,
-              ).refreshIndicatorSemanticLabel,
-              icon: const Icon(Icons.refresh, color: Colors.white, size: 24),
-              onPressed: widget.avatarId == null || _loadingAvatar
-                  ? null
-                  : () => _startAvatarListener(widget.avatarId!),
-            ),
-            const SizedBox(width: 4),
-            IconButton(
-              tooltip: 'Hero Chat',
-              icon: const Icon(Icons.bookmark, color: Colors.white, size: 24),
-              onPressed: _openHeroChat,
-            ),
-            const SizedBox(width: 8),
-          ],
-        ),
-        resizeToAvoidBottomInset: true,
+        drawer: widget.fromFeed && !_sharedBackdrop ? const AppDrawer() : null,
+        appBar: _sharedBackdrop ? null : _chatToolbar(),
+        resizeToAvoidBottomInset: !_sharedBackdrop,
         body: _avatarData == null
             ? Center(
                 child: widget.avatarId != null && _loadingAvatar
@@ -1570,18 +1684,19 @@ class _AvatarChatScreenState extends State<_AccountChat>
                   children: [
                     // Hero-Animation für nahtlosen Übergang vom Explorer!
                     // Positioned MUSS außen sein, Hero innen!
-                    Positioned.fill(
-                      child: Hero(
-                        tag: 'avatar-chat-${_avatarData?.id}',
-                        child: ValueListenableBuilder<bool>(
-                          valueListenable: LiveKitService().connected,
-                          builder: (context, isConnected, _) {
-                            return _buildVideoOrFallback(backgroundImage);
-                          },
+                    if (!_sharedBackdrop || liveVoiceChat && _liveAvatarEnabled)
+                      Positioned.fill(
+                        child: Hero(
+                          tag: 'avatar-chat-${_avatarData?.id}',
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: LiveKitService().connected,
+                            builder: (context, isConnected, _) {
+                              return _buildVideoOrFallback(backgroundImage);
+                            },
+                          ),
                         ),
                       ),
-                    ),
-                    const AvatarHeaderShade(),
+                    if (!_sharedBackdrop) const AvatarHeaderShade(),
 
                     if (_avatarData?.id case final String avatarId)
                       Positioned(
@@ -1601,6 +1716,31 @@ class _AvatarChatScreenState extends State<_AccountChat>
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            if (!_sharedBackdrop &&
+                                (widget.fromFeed ||
+                                    _avatarData?.isPublic == true))
+                              Align(
+                                alignment: AlignmentDirectional.centerEnd,
+                                child: Padding(
+                                  padding: const EdgeInsetsDirectional.only(
+                                    end: 8,
+                                  ),
+                                  child: AvatarFavoriteButton(
+                                    id: _avatarData!.id,
+                                    favorites: _favorites,
+                                    signedIn:
+                                        FirebaseAuth
+                                            .instance
+                                            .currentUser
+                                            ?.isAnonymous ==
+                                        false,
+                                    onPressed: () => _favorites.toggleForViewer(
+                                      context,
+                                      _avatarData!.id,
+                                    ),
+                                  ),
+                                ),
+                              ),
                             // Resize-Handle
                             MouseRegion(
                               cursor: SystemMouseCursors.resizeUpDown,
@@ -1731,7 +1871,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   }
 
   void _showTeaserOverlay() {
-    if (!mounted || _pendingTeaserMedia == null) return;
+    if (!mounted || !_heroRouteVisible || _pendingTeaserMedia == null) return;
     _teaserEntry?.remove();
     _teaserEntry = OverlayEntry(
       builder: (ctx) {
@@ -2073,7 +2213,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
   /// Video-Display mit direktem Room-Zugriff (bithumanProd Pattern)
   Widget _buildVideoOrFallback(String? backgroundImage) {
     if (!liveVoiceChat) {
-      final url = _avatarData?.training?['heroVideoUrl'] as String?;
+      final url = _heroUrl;
       final image = backgroundImage == null
           ? const SizedBox.expand()
           : Image.network(
@@ -2083,11 +2223,17 @@ class _AvatarChatScreenState extends State<_AccountChat>
               fit: BoxFit.cover,
               gaplessPlayback: true,
             );
-      return url == null || url.isEmpty
+      return url == null
           ? image
           : ChatHeroVideo(
               key: ValueKey((_avatarData?.id, url)),
               url: url,
+              onPlayableChanged: (playable) {
+                if (mounted && _heroUrl == url) {
+                  setState(() => _heroPlayback = (url, playable));
+                  _startImageTimer();
+                }
+              },
               avatarId: _avatarData!.id,
               resume: widget.mediaPosition,
               modeReady: _viewerPhotos != null,
@@ -3958,9 +4104,18 @@ class _AvatarChatScreenState extends State<_AccountChat>
     }
   }
 
-  // Scroll Listener für Infinite Scroll (DEAKTIVIERT - nur noch per Button "Ältere Nachrichten")
   void _onScroll() {
-    return; // Auto-Load deaktiviert
+    if (!widget.restoreHistory ||
+        !_historyLoaded ||
+        !_hasMoreMessages ||
+        _isLoadingMore ||
+        !_scrollController.hasClients)
+      return;
+    final position = _scrollController.position;
+    if (position.userScrollDirection == ScrollDirection.forward &&
+        position.extentBefore < 48) {
+      unawaited(_loadMoreMessages());
+    }
   }
 
   // Initial Messages prüfen (nur Count, keine Daten laden)
@@ -4005,13 +4160,16 @@ class _AvatarChatScreenState extends State<_AccountChat>
   }
 
   // Messages laden (Infinite Scroll - OHNE startAfter beim 1. Mal)
-  Future<void> _loadMoreMessages() async {
-    if (_avatarData == null || _isLoadingMore) return;
+  Future<bool> _loadMoreMessages() async {
+    if (_avatarData == null || _isLoadingMore) return false;
     final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    if (uid == null) return false;
 
     final login = currentOwnerLogin();
     final avatarId = _avatarData!.id;
+    final firstPage = _lastMessageDoc == null && _workerCursor == null;
+    // Load the most recent bubbles for the 200px panel before older history.
+    final pageSize = firstPage && widget.restoreHistory ? 4 : 20;
     bool current() =>
         mounted && currentOwnerLogin() == login && _avatarData?.id == avatarId;
     setState(() => _isLoadingMore = true);
@@ -4019,33 +4177,52 @@ class _AvatarChatScreenState extends State<_AccountChat>
     try {
       final chatId = '${uid}_$avatarId';
 
-      // Query: Wenn _lastMessageDoc null → Start vom Anfang, sonst nach letztem Doc
-      var query = FirebaseFirestore.instance
-          .collection('avatarUserChats')
-          .doc(chatId)
-          .collection('messages')
-          .orderBy('timestamp', descending: true);
-
-      if (_lastMessageDoc != null) {
-        query = query.startAfterDocument(_lastMessageDoc!);
+      final restored =
+          _sharedBackdrop &&
+              _lastMessageDoc == null &&
+              _workerCursor == null &&
+              login?.login != null
+          ? await web.readPrivateHistory(avatarId, uid, login!.login!)
+          : null;
+      if (!current()) return false;
+      List<Map<String, dynamic>> rows;
+      DocumentSnapshot? lastDoc;
+      if (restored != null) {
+        rows = restored;
       } else {
-        debugPrint('📥 Query: Start vom Anfang (1. Load)');
+        var query = FirebaseFirestore.instance
+            .collection('avatarUserChats')
+            .doc(chatId)
+            .collection('messages')
+            .orderBy('timestamp', descending: true)
+            .orderBy(FieldPath.documentId, descending: true);
+
+        if (_lastMessageDoc != null) {
+          query = query.startAfterDocument(_lastMessageDoc!);
+        } else if (_workerCursor != null) {
+          query = query.startAfter(_workerCursor!);
+        } else {
+          debugPrint('📥 Query: Start vom Anfang (1. Load)');
+        }
+
+        final snapshot = await query
+            .limit(pageSize)
+            .get()
+            .timeout(const Duration(seconds: 10));
+
+        if (!current()) return false;
+        rows = [
+          for (final doc in snapshot.docs) {...doc.data(), 'id': doc.id},
+        ];
+        lastDoc = snapshot.docs.lastOrNull;
       }
 
-      final snapshot = await query
-          .limit(20)
-          .get()
-          .timeout(const Duration(seconds: 10));
-
-      debugPrint('📥 Gefunden: ${snapshot.docs.length} Messages');
-
-      if (!current()) return;
-
       final messages = <ChatMessage>[];
-      for (var doc in snapshot.docs) {
-        final data = doc.data();
-        final ts = data['timestamp'] as int?;
-        final timestamp = ts != null
+      for (final data in rows) {
+        final ts = data['timestamp'];
+        final timestamp = ts is Timestamp
+            ? ts.toDate()
+            : ts is int
             ? DateTime.fromMillisecondsSinceEpoch(ts)
             : DateTime.now();
 
@@ -4054,7 +4231,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
         final content = data['content'] as String?;
         final isUser = sender == 'user' || (data['isUser'] as bool?) == true;
         final text = content ?? data['text'] as String? ?? '';
-        final messageId = doc.id; // Firestore doc ID als messageId
+        final messageId = data['id'] as String;
         final highlightIcon = data['highlightIcon'] as String?;
 
         messages.add(
@@ -4068,25 +4245,53 @@ class _AvatarChatScreenState extends State<_AccountChat>
         );
       }
 
+      final oldExtent = _scrollController.hasClients
+          ? _scrollController.position.maxScrollExtent
+          : 0.0;
       setState(() {
         final visible = _messages.map((message) => message.messageId).toSet();
         _messages.insertAll(
           0,
           messages.reversed.where((message) => visible.add(message.messageId)),
         );
-        _lastMessageDoc = snapshot.docs.isNotEmpty ? snapshot.docs.last : null;
-        _hasMoreMessages = snapshot.docs.length == 20;
+        _lastMessageDoc = lastDoc;
+        _workerCursor = restored != null && rows.isNotEmpty
+            ? [rows.last['timestamp'], rows.last['id']]
+            : null;
+        _hasMoreMessages = rows.length == pageSize;
         _isLoadingMore = false;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!current()) return;
+        web.privateHistoryFrame(avatarId);
+        if (!_scrollController.hasClients || !widget.restoreHistory) return;
+        final position = _scrollController.position;
+        if (firstPage) {
+          if (position.maxScrollExtent > 0) {
+            _scrollController.jumpTo(position.maxScrollExtent);
+          } else if (_hasMoreMessages) {
+            unawaited(_loadMoreMessages());
+          }
+        } else if (position.maxScrollExtent > oldExtent) {
+          _scrollController.jumpTo(
+            (position.pixels + position.maxScrollExtent - oldExtent).clamp(
+              0,
+              position.maxScrollExtent,
+            ),
+          );
+        }
       });
 
       debugPrint(
         '✅ ${messages.length} Messages geladen. Total: ${_messages.length}',
       );
+      return true;
     } catch (e) {
       debugPrint('❌ Messages laden fehlgeschlagen: ${e.runtimeType}');
       if (current()) {
         setState(() => _isLoadingMore = false);
       }
+      return false;
     }
   }
 
@@ -4630,6 +4835,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
   @override
   void dispose() {
+    widget.visit?.refresh = null;
+    _favoriteChanges?.cancel();
+    _favorites.dispose();
     _heroProfile.add(null);
     unawaited(_heroProfile.close());
     ++_avatarRead;
@@ -4660,6 +4868,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     } catch (_) {}
     _player.dispose();
     _messageController.dispose();
+    _messageFocus.dispose();
     _scrollController.dispose();
     _ampSub?.cancel();
     _recorder.dispose();
@@ -4730,7 +4939,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     if (uid == null) return;
 
     // Starte Chat-Timer (00:00)
-    _chatStopwatch.start();
+    if (!_sharedBackdrop || _heroRouteVisible) _chatStopwatch.start();
 
     // Lade Timeline Items aus aktiver Playlist
     await _loadPlaylistTimelineItems();
@@ -4810,7 +5019,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
         _timelineScheduleTicker = Timer.periodic(const Duration(seconds: 1), (
           _,
         ) {
-          if (!mounted) return;
+          if (!mounted || !_heroRouteVisible) return;
           final t = _chatStopwatch.elapsed.inSeconds;
           for (int i = 0; i < _timelineItems.length; i++) {
             if (_timelineShown[i]) continue;
@@ -5145,6 +5354,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
 
   void _showTimelineOverlay(AvatarMedia media, Duration displayDuration) {
     _removeTimelineOverlay();
+    if (!_heroRouteVisible) return;
     final entry = OverlayEntry(
       builder: (ctx) => Positioned.fill(
         child: Stack(
@@ -5914,6 +6124,23 @@ class _ChatInputField extends StatelessWidget {
   Widget build(BuildContext context) {
     final state = context.findAncestorStateOfType<_AvatarChatScreenState>();
     final controller = state!._messageController;
+    if (!state._adoptedStartupInput && state._sharedBackdrop) {
+      state._adoptedStartupInput = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!state.mounted) return;
+        final account = currentOwnerLogin();
+        final id = state.widget.avatarId;
+        if (account?.login == null || id == null) return;
+        final draft = web.finishPrivateStart(id, account!.uid, account.login!);
+        if (draft == null) return;
+        if (draft.text.isNotEmpty)
+          controller.value = TextEditingValue(
+            text: draft.text,
+            selection: TextSelection.collapsed(offset: draft.text.length),
+          );
+        if (draft.focused) state._messageFocus.requestFocus();
+      });
+    }
     return Theme(
       data: Theme.of(context).copyWith(
         textSelectionTheme: const TextSelectionThemeData(
@@ -5928,8 +6155,9 @@ class _ChatInputField extends StatelessWidget {
         },
         child: TextField(
           controller: controller,
+          focusNode: state._messageFocus,
           enabled:
-              !(state._isGreetingInProgress ||
+              !((state._isGreetingInProgress && !state._sharedBackdrop) ||
                   state._isProcessingResponse ||
                   state._sendingTurn),
           cursorColor: AppColors.magenta,

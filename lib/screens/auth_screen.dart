@@ -13,6 +13,8 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 import '../widgets/custom_text_field.dart';
+import '../models/avatar_data.dart';
+import '../widgets/guest_avatar_discovery.dart';
 import '../theme/app_theme.dart';
 import '../theme/app_layout.dart';
 import '../services/auth_service.dart';
@@ -49,6 +51,72 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   // GoogleSignIn wird über AuthService genutzt
   final AuthService _authService = AuthService();
   StreamSubscription<User?>? _authSubscription;
+  GuestAvatarDiscovery? _discovery;
+  StreamSubscription<List<AvatarData>?>? _discoveryUpdates;
+  bool _inDiscovery = false;
+
+  Future<void> _openDiscovery() async {
+    if (_inDiscovery) return;
+    _inDiscovery = true;
+    final intro = _introVideoController;
+    final resume =
+        intro != null && (!intro.value.isInitialized || intro.value.isPlaying);
+    try {
+      final visit = _discovery;
+      if (visit != null) {
+        try {
+          await visit.readyForEntry(context);
+        } catch (_) {
+          // The feed exposes its normal retry action if the directory failed.
+        }
+      }
+      if (!mounted ||
+          visit != _discovery ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
+      if (intro?.value.isPlaying == true) unawaited(intro!.pause());
+      await Navigator.pushNamed(context, '/explore', arguments: visit);
+    } finally {
+      _inDiscovery = false;
+      if (mounted &&
+          resume &&
+          intro.value.isInitialized &&
+          ModalRoute.isCurrentOf(context) == true) {
+        unawaited(intro.play());
+      }
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (ModalRoute.isCurrentOf(context) != true ||
+        FirebaseAuth.instance.currentUser?.isAnonymous == false ||
+        _discovery != null) {
+      return;
+    }
+    final visit = _discovery = GuestAvatarDiscovery();
+    _discoveryUpdates = visit.pages.results.listen(
+      (cards) {
+        if (mounted && identical(visit, _discovery)) {
+          visit.prepare(context, cards);
+        }
+      },
+      onError: (Object _) {
+        if (mounted && identical(visit, _discovery)) {
+          visit.prepare(context, null);
+        }
+      },
+    );
+  }
+
+  void _releaseDiscovery() {
+    _discoveryUpdates?.cancel();
+    _discoveryUpdates = null;
+    _discovery?.dispose();
+    _discovery = null;
+  }
 
   @override
   void initState() {
@@ -103,9 +171,11 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
       User? user,
     ) {
+      if (user != null && !user.isAnonymous) _releaseDiscovery();
       if (!mounted || (widget.fromFeed && _authService.pendingSignIn != null))
         return;
       if (user != null && (!widget.fromFeed || !user.isAnonymous)) {
+        if (!_isLoading && ModalRoute.isCurrentOf(context) != true) return;
         // Alle offenen Dialoge schließen und Auth-UI blockieren
         _closeAuthDialogs();
         setState(() => _isAuthenticating = true);
@@ -324,7 +394,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       debugPrint('[INTRO] Volume auf 0.0 (muted) gesetzt für Autoplay');
       // Manueller Loop-Fallback: wenn Video am Ende ist, wieder von vorne starten
       controller.addListener(() {
-        if (!mounted) return;
+        if (!mounted || _inDiscovery) return;
         final val = controller.value;
         if (val.isInitialized &&
             !val.isPlaying &&
@@ -337,13 +407,14 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       });
       // Play starten (iOS/Safari kann Autoplay blocken → dann als "Screenshot" stehen lassen)
       try {
+        if (!mounted || _inDiscovery) return;
         await controller.play();
         debugPrint(
           '[INTRO] play() aufgerufen, isPlaying=${controller.value.isPlaying}',
         );
         // Fallback: wenn nach 500ms immer noch nicht playing, nochmal triggern
         await Future.delayed(const Duration(milliseconds: 500));
-        if (!controller.value.isPlaying) {
+        if (mounted && !_inDiscovery && !controller.value.isPlaying) {
           debugPrint(
             '[INTRO] Autoplay vermutlich blockiert → lasse Video als Standbild (seekTo(0), pause)',
           );
@@ -378,6 +449,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _releaseDiscovery();
     _contentFadeController.dispose();
     _logoAnimController.dispose();
     _introVideoController?.dispose();
@@ -1225,7 +1297,22 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                             fit: BoxFit.contain,
                           ),
                   ),
-                  const SizedBox(height: 32),
+                  const SizedBox(height: 20),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(52),
+                      backgroundColor: AppColors.lightBlue,
+                      foregroundColor: Colors.black,
+                    ),
+                    onPressed: _openDiscovery,
+                    icon: const Icon(Icons.explore_outlined),
+                    label: Text(
+                      context.watch<LocalizationService>().t(
+                        'navigation.discoverAvatars',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
 
                   // Claim 1 - Hauptslogan (70vw, auto-resize)
                   Center(

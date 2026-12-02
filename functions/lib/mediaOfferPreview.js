@@ -358,10 +358,21 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
         const [url] = await file.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + 600000, queryParams: { generation: String(meta.generation) } });
         return { url };
     }
-    const sample = await preparePreview(offer, recheck, false, undefined, (!!data.campaignId || data.creatorPreview === true) && offer.mediaType === 'audio');
+    const timeline = !data.campaignId && !data.creatorPreview && !data.adminPreview;
+    const sample = await preparePreview(offer, recheck, false, timeline ? data.knownVersion : undefined, (!!data.campaignId || data.creatorPreview === true) && offer.mediaType === 'audio');
     if ('unchanged' in sample)
-        throw previewError();
+        return sample;
     const { cache, metadata } = sample;
+    if (timeline) {
+        // Return only our bounded derivative. The callable already checked the
+        // published occurrence; its runtime needs no service-account signing role.
+        const size = Number(metadata.size);
+        if (!metadata.generation || !Number.isSafeInteger(size) || size <= 0 || size > 6 * 1024 * 1024)
+            throw previewError();
+        const file = cache.bucket.file(cache.name, { generation: metadata.generation });
+        const [bytes] = await file.download();
+        return { version: sample.version, url: 'data:' + metadata.contentType + ';base64,' + bytes.toString('base64') };
+    }
     const emulator = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
     if (emulator && /^(localhost|127\.0\.0\.1):\d+$/.test(emulator)) {
         return { url: 'http://' + emulator + '/v0/b/' + cache.bucket.name + '/o/' + encodeURIComponent(cache.name) +

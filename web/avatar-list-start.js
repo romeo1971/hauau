@@ -221,7 +221,14 @@
     const app = core.getApps().find(a => a.name === '[DEFAULT]') || core.initializeApp(saved.options);
     if (app.options.projectId !== saved.options.projectId || app.options.appId !== saved.options.appId) return;
     if (host?.isConnected || isRoot()) observeAuth(app, sdk, saved);
-    else initializeAuth(app, sdk);
+    else {
+      const auth = initializeAuth(app, sdk);
+      if (document.getElementById('private-chat-start')) {
+        window.hauauBindChatStartAuth?.(listener => sdk.onAuthStateChanged(auth, account =>
+          listener(account && !account.isAnonymous && account === auth.currentUser
+            ? accountScope(account,app.options.projectId) : null), () => listener(null)));
+      }
+    }
   }
   window.addEventListener('hauau-firebase-ready', () => { rememberApp().catch(() => {}); }, {once:true});
   window.addEventListener('flutter-first-frame', () => { firstFrame = true; }, {once:true});
@@ -318,6 +325,10 @@
     event.preventDefault();
     if (nav.inert || nav.hidden) return;
     pendingOpen = null;
+    if (document.getElementById('private-chat-start') && !navOwner) {
+      location.hash = link.hash;
+      return;
+    }
     if (navOwner) navOwner(links.indexOf(link));
     else document.documentElement.dataset.hauauNextTab = link.hash.slice(1);
   };

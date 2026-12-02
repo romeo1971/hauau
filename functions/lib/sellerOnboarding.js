@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.onboardingDetails = onboardingDetails;
+exports.appOrigin = appOrigin;
 exports.startSellerOnboarding = startSellerOnboarding;
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");

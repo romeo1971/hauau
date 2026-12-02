@@ -7,7 +7,7 @@
   <title>Hauau</title>
   <link rel="stylesheet" href="promotion.css">
   <link rel="stylesheet" href="campaign-editions.css?layout=scene-8">
-  <link rel="stylesheet" href="campaign-admin.css?scene=4">
+  <link rel="stylesheet" href="campaign-admin.css?scene=10">
 <link rel="stylesheet" href="campaign-scene.css?v=aurora-22">
 </head>
 <body>
@@ -195,11 +195,44 @@
       <section id="declarations" class="panel" hidden><div class="block"><div class="section-head"><h2>Kündigungen und Widerrufe</h2><div id="declarationActions"></div></div><div id="requests"></div></div></section>
       <section id="gifts" class="panel" hidden>
         <div class="block"><h2 data-label="adminGifts.title">Credits und Premium</h2><form id="giftForm">
-          <div class="row"><label>Aktion<select name="operation"><option value="gift">Credits schenken</option><option value="premium" data-label="adminGifts.grant">Premium-Monate vergeben</option><option value="debit">Credits abziehen</option><option value="freeze">Guthaben sperren</option><option value="unfreeze">Guthaben freigeben</option><option value="holdPayout">Auszahlungen sperren</option><option value="releasePayout">Auszahlungen freigeben</option></select></label><label>E-Mail des registrierten Empfängers<input name="recipient" type="email" required></label></div>
-          <div class="row"><label>Anzahl Credits<input name="credits" type="number" min="1" step="1" required></label><label hidden><span data-label="adminGifts.months">Anzahl Monate</span><input name="months" type="number" min="1" step="1" required disabled></label><label>Begründung<input name="reason" maxlength="500"></label></div>
+          <div class="row"><label>Aktion<select name="operation"><option value="gift">Credits schenken</option><option value="premium" data-label="adminGifts.grantPremium">Premium verschenken</option><option value="debit">Credits abziehen</option><option value="freeze">Guthaben sperren</option><option value="unfreeze">Guthaben freigeben</option><option value="holdPayout">Auszahlungen sperren</option><option value="releasePayout">Auszahlungen freigeben</option></select></label><label>E-Mail des registrierten Empfängers<input name="recipient" type="email" required></label></div>
+          <div class="row">
+            <label>Anzahl Credits<input name="credits" type="number" min="1" step="1" required></label>
+            <div class="gift-duration" hidden>
+              <label><span data-label="adminGifts.unit">Einheit</span><select name="giftUnit" disabled>
+                <option value="days" data-max="31" data-label="adminGifts.days">Tage</option>
+                <option value="weeks" data-max="24" data-label="adminGifts.weeks">Wochen</option>
+                <option value="months" data-max="12" data-label="adminGifts.monthsUnit" selected>Monate</option>
+              </select></label>
+              <label><span data-label="adminGifts.count">Anzahl</span><select name="giftCount" required disabled></select></label>
+            </div>
+            <label>Begründung<input name="reason" maxlength="500"></label>
+          </div>
           <button class="primary" type="submit">Buchung bestätigen</button>
         </form><div id="walletLookup"></div></div>
-        <div class="block"><h2>Buchungsverlauf</h2><div id="walletLog"></div><div id="walletPages"></div></div>
+        <div class="block wallet-history">
+          <h2 id="walletHeading" data-label="adminGifts.history">Buchungsverlauf</h2>
+          <form id="historyFilters">
+            <label><span data-label="adminGifts.action">Aktion</span><select name="operation" id="historyOperation"></select></label>
+            <label><span data-label="adminGifts.from">Von</span><input name="from" type="date"></label>
+            <label><span data-label="adminGifts.through">Bis</span><input name="through" type="date"></label>
+            <label><span data-label="adminGifts.perPage">Pro Seite</span><select name="pageSize"><option>25</option><option>50</option><option>100</option></select></label>
+          </form>
+          <div class="wallet-scroll"><table aria-labelledby="walletHeading">
+            <thead><tr>
+              <th scope="col" data-label="adminGifts.count" id="historyAmount">Anzahl</th>
+              <th scope="col" data-label="adminGifts.booked">Gebucht am</th>
+              <th scope="col" data-label="adminGifts.period" id="historyPeriod">Von – bis</th>
+              <th scope="col" data-label="campaignShop.email">E-Mail</th>
+            </tr></thead>
+            <tbody id="walletLog"></tbody>
+          </table></div>
+          <div id="walletPages">
+            <button type="button" id="walletPrev" data-label="avatars.setup.back" disabled>Zurück</button>
+            <span aria-live="polite"><span data-label="campaignAdmin.artist.page">Seite</span> <span id="walletPage">1</span></span>
+            <button type="button" id="walletNext" data-label="avatars.setup.next" disabled>Weiter</button>
+          </div>
+        </div>
         <details class="block"><summary>Stripe-Auszahlungsgebühr</summary><p id="feePolicy"></p>
           <label>Wer zahlt laut Stripe-Vertrag?<select id="feePayer"><option value="">Auswählen</option><option value="platform">Hauau gibt die Gebühr weiter</option><option value="direct">Stripe belastet das Verkäuferkonto</option></select></label>
           <div class="row"><label>Festbetrag je Auszahlung (Cent)<input type="number" id="payoutFixed" min="0" step="1"></label><label>Prozent je Auszahlung<input type="number" id="payoutPercent" min="0" max="99.99" step="0.01"></label></div><div class="actions" id="savePayoutFee"></div></details>
@@ -224,8 +257,8 @@
   <video controls playsinline hidden aria-label="Fertige Videoanzeige"></video>
 </dialog>
 <script type="importmap">
-    {"imports":{"./campaign-look.js":"./campaign-look.js?aurora=8","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=4","./campaign-storefront.js":"./campaign-storefront.js?aurora=3","./campaign-language.js":"./campaign-language.js?aurora=2","./campaign-cart.js":"./campaign-cart.js?scene=7","./campaign-downloads.js":"./campaign-downloads.js?scene=3","./campaign-templates.js":"./campaign-templates.js?aurora=22","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=1","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
+    {"imports":{"./promotion-client.js":"./promotion-client.js?admin=2","./campaign-look.js":"./campaign-look.js?aurora=8","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=4","./campaign-storefront.js":"./campaign-storefront.js?aurora=3","./campaign-language.js":"./campaign-language.js?aurora=2","./campaign-cart.js":"./campaign-cart.js?scene=7","./campaign-downloads.js":"./campaign-downloads.js?scene=3","./campaign-templates.js":"./campaign-templates.js?aurora=22","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=1","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
 </script>
-    <script type="module" src="campaign-admin.js?v=9"></script>
+    <script type="module" src="campaign-admin.js?v=14"></script>
 </body>
 </html>

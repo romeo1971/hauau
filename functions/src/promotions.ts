@@ -13,7 +13,8 @@ import {projectPublicAvatar,releasedAvatarName} from './publicAvatarDirectory';
 import {publicSeller} from './sellerDisclosure';
 import {sellerReadyForSales,separatePreviewUrl} from './mediaTimeline';
 import {normalizeWallet} from './centWallet';
-import {grantCreditGift} from './creditGifts';
+import {grantCreditGift,walletOperations} from './creditGifts';
+import {premiumGiftFields} from './premiumGift';
 import {applyForCampaign,listApplications,withdrawApplication,participation} from './campaignApplications';
 import {productQuestions,readableScope,approvedRecording} from './preparedContent';
 import {artistPage,startCampaignArtistIndex} from './campaignArtistIndex';
@@ -236,22 +237,43 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
     }
     case 'walletHistory':{
       if(role!=='principal')throw new HttpsError('permission-denied','Hauptadmin erforderlich.');
-      let q=db.collection('adminCreditGifts').orderBy('createdAt','desc').limit(51);
+      const {from,until,operation}=data;
+      if(operation!=null&&!walletOperations.includes(operation))throw new HttpsError('invalid-argument','Ungültige Buchungsaktion.');
+      const pageSize=data.pageSize??50;
+      if(![25,50,100].includes(pageSize))throw new HttpsError('invalid-argument','Ungültige Seitengröße.');
+      for(const date of [from,until]){
+        if(date!=null&&(!Number.isSafeInteger(date)||date< -62135596800000||date>253402300799999))
+          throw new HttpsError('invalid-argument','Ungültiges Buchungsdatum.');
+      }
+      if(from!=null&&until!=null&&from>=until)throw new HttpsError('invalid-argument','Ungültiger Buchungszeitraum.');
+      let q=db.collection('adminCreditGifts').orderBy('createdAt','desc').limit(pageSize+1);
+      // Old credit gifts have a positive amount and no action field. An action
+      // equality query would omit them. Debits also store positive amounts.
+      if(operation==='gift')q=q.where('credits','>',0).orderBy('credits','desc');
+      else if(operation!=null)q=q.where('action','==',operation);
+      if(from!=null||operation==='gift')q=q.where('createdAt','>=',admin.firestore.Timestamp.fromMillis(from??-62135596800000));
+      if(until!=null)q=q.where('createdAt','<',admin.firestore.Timestamp.fromMillis(until));
       if(data.after){
         if(!validMediaId(data.after))throw problem('Ungültige Buchungsnummer.');
         const cursor=await db.collection('adminCreditGifts').doc(data.after).get();
         if(!cursor.exists)throw problem('Unbekannte Buchungsnummer.');
         q=q.startAfter(cursor);
       }
-      const rows=(await q.get()).docs;
-      return {items:rows.slice(0,50).map(d=>({id:d.id,email:d.get('email'),action:d.get('action')??'gift',reason:d.get('reason')??'',
+      const rows:FirebaseFirestore.QueryDocumentSnapshot[]=[];
+      while(rows.length<=pageSize){
+        const batch=(await q.get()).docs;
+        rows.push(...(operation==='gift'?batch.filter(d=>(d.get('action')??'gift')==='gift'):batch));
+        if(batch.length<=pageSize||rows.length>pageSize)break;
+        q=q.startAfter(batch[batch.length-1]);
+      }
+      return {pageSize,operation:operation??null,items:rows.slice(0,pageSize).map(d=>({id:d.id,email:d.get('email'),action:d.get('action')??'gift',reason:d.get('reason')??'',
         issuer:d.get('issuer'),at:d.get('createdAt').toMillis(),...(d.get('action')==='premium'
-          ? {months:d.get('months'),giftUntil:d.get('giftUntil')}
-          : {credits:d.get('credits'),balanceAfter:d.get('balanceAfter')})})),more:rows.length>50};
+          ? {...premiumGiftFields(d.data()),start:d.get('start')??null,giftUntil:d.get('giftUntil')}
+          : {credits:d.get('credits'),balanceAfter:d.get('balanceAfter')})})),more:rows.length>pageSize};
     }
     case 'giftCredits':
       if(role!=='principal')throw new HttpsError('permission-denied','Hauptadmin erforderlich.');
-      return grantCreditGift(db,admin.auth(),uid,{id:data.id,email:data.email,credits:data.credits,action:data.operation,reason:data.reason,months:data.months});
+      return grantCreditGift(db,admin.auth(),uid,{id:data.id,email:data.email,credits:data.credits,action:data.operation,reason:data.reason,...premiumGiftFields(data)});
     case 'appoint':return appointAdmin(uid,data.email);
     case 'search':return catalogPage(data);
     case 'applications':{const p=await listApplications(undefined,data.after);return {...p,items:await participation(p.items)};}

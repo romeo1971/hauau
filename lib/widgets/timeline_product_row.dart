@@ -184,156 +184,140 @@ class TimelineProductRow extends StatelessWidget {
         ),
         const SizedBox(width: 8),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          child: Table(
+            defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+            columnWidths: const {
+              0: FlexColumnWidth(),
+              1: FixedColumnWidth(36),
+              2: MinColumnWidth(
+                FractionColumnWidth(.36),
+                FixedColumnWidth(120),
+              ),
+            },
             children: [
-              SizedBox(
-                height: lineHeight,
-                child: Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: Tooltip(
+              TableRow(
+                children: [
+                  Tooltip(
                     message: media.fileName,
                     child: Text(
                       media.fileName,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                ),
-              ),
-              SizedBox(
-                height: lineHeight,
-                child: Row(
-                  children: [
-                    ClipOval(
-                      child: SizedBox.square(
-                        dimension: 20,
-                        child: photo == null || photo.isEmpty
-                            ? const Icon(Icons.person, size: 18)
-                            : Image.network(
-                                photo,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, _, _) =>
-                                    const Icon(Icons.person, size: 18),
-                              ),
-                      ),
-                    ),
-                    const SizedBox(width: 5),
-                    Expanded(
-                      child: Row(
-                        children: [
-                          Flexible(
-                            child: Tooltip(
-                              message: item.avatarName,
-                              child: Text(
-                                item.avatarName,
-                                style: small,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
+                  SizedBox(
+                    height: lineHeight,
+                    child: selected == null
+                        ? null
+                        : Checkbox(
+                            value: selected,
+                            activeColor: AppColors.lightBlue,
+                            onChanged: onSelect == null
+                                ? null
+                                : (v) => onSelect!(v == true),
                           ),
-                          if (!available) ...[
-                            const SizedBox(width: 5),
+                  ),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: Text(price, maxLines: 1),
+                  ),
+                ],
+              ),
+              TableRow(
+                children: [
+                  Row(
+                    children: [
+                      ClipOval(
+                        child: SizedBox.square(
+                          dimension: 20,
+                          child: photo == null || photo.isEmpty
+                              ? const Icon(Icons.person, size: 18)
+                              : Image.network(
+                                  photo,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, _, _) =>
+                                      const Icon(Icons.person, size: 18),
+                                ),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Row(
+                          children: [
                             Flexible(
                               child: Tooltip(
-                                message: loc.t(
-                                  item.sellerReady
-                                      ? 'campaignShop.noMethod'
-                                      : 'seller.identityUnavailable',
-                                ),
+                                message: item.avatarName,
                                 child: Text(
-                                  loc.t('timeline.unavailable'),
-                                  style: small?.copyWith(color: Colors.white60),
+                                  item.avatarName,
+                                  style: small,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
                             ),
+                            if (!available) ...[
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Tooltip(
+                                  message: loc.t(
+                                    item.sellerReady
+                                        ? 'campaignShop.noMethod'
+                                        : 'seller.identityUnavailable',
+                                  ),
+                                  child: Text(
+                                    loc.t('timeline.unavailable'),
+                                    style: small?.copyWith(
+                                      color: Colors.white60,
+                                    ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ],
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        if (selected != null || onRemove != null || processing)
-          SizedBox(
-            width: 36,
-            child: Column(
-              children: [
-                SizedBox(
-                  height: lineHeight,
-                  child: selected == null
-                      ? null
-                      : Checkbox(
-                          value: selected,
-                          activeColor: AppColors.lightBlue,
-                          onChanged: onSelect == null
-                              ? null
-                              : (v) => onSelect!(v == true),
                         ),
-                ),
-                SizedBox(
-                  height: lineHeight,
-                  child: processing
-                      ? const Center(
-                          child: SizedBox.square(
-                            dimension: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ],
+                  ),
+                  SizedBox(
+                    height: lineHeight,
+                    child: processing
+                        ? const Center(
+                            child: SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                          )
+                        : onRemove == null
+                        ? null
+                        : IconButton(
+                            tooltip: loc.t('campaignShop.remove'),
+                            padding: EdgeInsets.zero,
+                            icon: const Icon(Icons.delete_outline, size: 20),
+                            onPressed: onRemove,
+                          ),
+                  ),
+                  showCreditLine
+                      ? FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.diamond_outlined,
+                                color: AppColors.lightBlue,
+                                size: 14,
+                              ),
+                              const SizedBox(width: 2),
+                              Text('$credits'),
+                            ],
                           ),
                         )
-                      : onRemove == null
-                      ? null
-                      : IconButton(
-                          tooltip: loc.t('campaignShop.remove'),
-                          padding: EdgeInsets.zero,
-                          icon: const Icon(Icons.delete_outline, size: 20),
-                          onPressed: onRemove,
-                        ),
-                ),
-              ],
-            ),
-          ),
-        const SizedBox(width: 4),
-        ConstrainedBox(
-          constraints: BoxConstraints(
-            maxWidth: MediaQuery.sizeOf(context).width * .34,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              SizedBox(
-                height: lineHeight,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: AlignmentDirectional.centerEnd,
-                  child: Text(price, textAlign: TextAlign.end),
-                ),
-              ),
-              SizedBox(
-                height: lineHeight,
-                child: showCreditLine
-                    ? FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Icons.diamond_outlined,
-                              color: AppColors.lightBlue,
-                              size: 14,
-                            ),
-                            const SizedBox(width: 2),
-                            Text('$credits'),
-                          ],
-                        ),
-                      )
-                    : null,
+                      : const SizedBox.shrink(),
+                ],
               ),
             ],
           ),

@@ -116,6 +116,30 @@ Future<FilePickerResult?> pickGuideFile(
 );
 
 String? getSessionStorage(String key) => null;
+Stream<Map<String, dynamic>?>? watchPrivateChat(
+  String project,
+  String uid,
+  int login,
+  String id,
+) => null;
+void refreshPrivateChat(String id) {}
+void dismissPrivateStart() {}
+void privateHeroFrame(String id) {}
+void privateHistoryFrame(String id) {}
+void rememberPrivateHero(String id, String? photo, String? video) {}
+void rememberPrivateDraft(String id, String value) {}
+String? privateReloadPhoto(String id) => null;
+Duration privateReloadVideoPosition(String id, String url) => Duration.zero;
+({String text, bool focused})? finishPrivateStart(
+  String id,
+  String uid,
+  int login,
+) => null;
+Future<List<Map<String, dynamic>>?> readPrivateHistory(
+  String id,
+  String uid,
+  int login,
+) async => null;
 bool get hasAvatarListStart => false;
 bool get hasVisibleAvatarListStart => false;
 bool get hasSectionStart => false;
@@ -144,11 +168,34 @@ class BrowserAvatarList extends StatelessWidget {
 
 String? get avatarListStartGuide => null;
 String? get avatarListStartAction => null;
+void rememberGuestMedia(String id, String? photo, String? video, bool photos) {}
+Map<String, dynamic>? guestFeedResume(String id) => null;
+String? get guestFeedInitial => null;
+String? get guestFeedSelected => null;
+String guestFeedPoster(String url) => url;
+void selectGuestFeedAvatar(String id) {}
+void rememberGuestClip(String id, String url) {}
+Stream<bool>? watchGuestFeed(String project) => null;
+Future<Map<String, dynamic>> readGuestFeed(String? after) =>
+    throw UnsupportedError('Browser feed');
+
 bool get hasHomeStart => false;
 bool finishHomeStart() => false;
+void onGuestVideoFrame(String url, void Function() callback) => callback();
+bool hasGuestReloadVideo(String id, String url) => false;
+Widget? reloadHeroVideo(
+  String id,
+  String url, {
+  required bool privateChat,
+  required bool active,
+  required bool modeReady,
+  required Widget fallback,
+  required ValueChanged<bool> onPlayableChanged,
+}) => null;
 void recordStartupFirebaseApp() {}
 void recordStartupLocale(String locale) {}
 void replaceHomeTabRoute(String path) {}
+void replaceAvatarModeRoute(String path) {}
 (String, bool) finishAvatarListStart({
   String? locale,
   bool keepForReturn = false,

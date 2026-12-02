@@ -149,11 +149,33 @@ export async function searchPublicNames(db: FirebaseFirestore.Firestore, term:st
 }
 
 export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
-  const {id, slug, after, playback, feedVideo, search} = data ?? {};
+  const {id, slug, after, playback, feedVideo, search, discoverFrom} = data ?? {};
   if (playback && (!auth || auth.token?.firebase?.sign_in_provider === 'anonymous')) throw new HttpsError('unauthenticated', 'Sign in for live playback.');
   if ((playback || feedVideo) && (!validKey(id) || slug || after || (playback && feedVideo))) throw new HttpsError('invalid-argument', 'One avatar is required for playback.');
   if (id !== undefined && !validKey(id) || after !== undefined && !validKey(after) ||
       slug !== undefined && !validKey(slug)) throw new HttpsError('invalid-argument', 'Invalid avatar reference.');
+  if (discoverFrom !== undefined) {
+    if (!validKey(discoverFrom) || id || slug || playback || feedVideo || search !== undefined) {
+      throw new HttpsError('invalid-argument', 'Invalid discovery cursor.');
+    }
+    const directory = admin.firestore().collection('avatars').where('isPublic', '==', true)
+      .select(...displayFields).orderBy(admin.firestore.FieldPath.documentId());
+    const size = 5;
+    const wrapped = after !== undefined && Buffer.compare(Buffer.from(after), Buffer.from(discoverFrom)) <= 0;
+    const range = wrapped ? directory.endAt(discoverFrom) : directory;
+    const docs = (await range.startAfter(after ?? discoverFrom).limit(size).get()).docs;
+    // Visit each side of the random starting point once, including on a short first page.
+    if (!wrapped && docs.length < size) {
+      docs.push(...(await directory.endAt(discoverFrom).limit(size - docs.length).get()).docs);
+    }
+    const items = docs.filter(isLiveAvatar).map(doc => {
+      const profile = projectPublicAvatar(doc.id, doc.data(), true)!;
+      return profile.hasFeedVideo
+        ? {...profile, feedVideoUrl: doc.get('training.heroVideoUrl')}
+        : profile;
+    });
+    return {items, next: docs.length === size ? docs[size - 1].id : null};
+  }
   if (search !== undefined) {
     if (typeof search !== 'string' || !search.trim() || id || slug || playback || feedVideo) {
       throw new HttpsError('invalid-argument','Invalid name search.');

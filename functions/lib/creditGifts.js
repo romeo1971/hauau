@@ -33,12 +33,14 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.walletOperations = void 0;
 exports.grantCreditGift = grantCreditGift;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const marketWallet_1 = require("./marketWallet");
 const centWallet_1 = require("./centWallet");
 const premiumGift_1 = require("./premiumGift");
+exports.walletOperations = ['gift', 'premium', 'debit', 'freeze', 'unfreeze', 'holdPayout', 'releasePayout'];
 // Called after principal authorization, or directly with project operator IAM.
 async function grantCreditGift(db, auth, issuer, input) {
     var _a;
@@ -46,13 +48,14 @@ async function grantCreditGift(db, auth, issuer, input) {
     const action = (_a = input.action) !== null && _a !== void 0 ? _a : 'gift';
     const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
     const premium = action === 'premium';
-    const months = input.months;
-    if (premium && (typeof months !== 'number' || !Number.isSafeInteger(months) || months < 1) ||
-        !premium && months !== undefined) {
-        throw new https_1.HttpsError('invalid-argument', 'Ungültige Monatsanzahl.');
+    const duration = (0, premiumGift_1.premiumGiftFields)(input);
+    const units = premiumGift_1.premiumGiftUnits.filter(unit => unit in duration);
+    const unit = units[0];
+    const count = duration[unit];
+    if (premium ? units.length !== 1 || typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 : units.length !== 0) {
+        throw new https_1.HttpsError('invalid-argument', 'Ungültige Laufzeit für das Premium-Geschenk.');
     }
-    const actions = ['gift', 'premium', 'debit', 'freeze', 'unfreeze', 'holdPayout', 'releasePayout'];
-    if (typeof action !== 'string' || !actions.includes(action) || reason.length > 500 || (action !== 'gift' && !premium && !reason))
+    if (typeof action !== 'string' || !exports.walletOperations.includes(action) || reason.length > 500 || (action !== 'gift' && !premium && !reason))
         throw new https_1.HttpsError('invalid-argument', 'Aktion und Begründung prüfen.');
     const monetary = action === 'gift' || action === 'debit';
     const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
@@ -63,10 +66,10 @@ async function grantCreditGift(db, auth, issuer, input) {
     const gift = db.collection('adminCreditGifts').doc(id);
     const replay = (doc) => {
         var _a, _b;
-        if (doc.get('issuer') !== issuer || doc.get('email') !== email || doc.get('credits') !== credits || ((_a = doc.get('action')) !== null && _a !== void 0 ? _a : 'gift') !== action || ((_b = doc.get('reason')) !== null && _b !== void 0 ? _b : '') !== reason || doc.get('months') !== months) {
+        if (doc.get('issuer') !== issuer || doc.get('email') !== email || doc.get('credits') !== credits || ((_a = doc.get('action')) !== null && _a !== void 0 ? _a : 'gift') !== action || ((_b = doc.get('reason')) !== null && _b !== void 0 ? _b : '') !== reason || premiumGift_1.premiumGiftUnits.some(key => doc.get(key) !== input[key])) {
             throw new https_1.HttpsError('already-exists', 'Diese Buchungsnummer ist bereits vergeben.');
         }
-        return premium ? { id, months, giftUntil: doc.get('giftUntil') } : { id, credits, balanceAfter: doc.get('balanceAfter') };
+        return premium ? { id, ...duration, giftUntil: doc.get('giftUntil') } : { id, credits, balanceAfter: doc.get('balanceAfter') };
     };
     const existing = await gift.get();
     if (existing.exists)
@@ -87,15 +90,15 @@ async function grantCreditGift(db, auth, issuer, input) {
         if (!account.exists)
             throw new https_1.HttpsError('failed-precondition', 'Das Hauau-Profil des Empfängers fehlt.');
         const createdAt = admin.firestore.FieldValue.serverTimestamp();
-        if (premium && typeof months === 'number') {
+        if (premium && typeof count === 'number') {
             const owner = db.collection('ownerStorage').doc(recipient.uid);
             const current = await tx.get(owner);
-            const { start, entitlement } = (0, premiumGift_1.premiumGiftPeriod)(current.data(), months, Date.now());
+            const { start, entitlement } = (0, premiumGift_1.premiumGiftPeriod)(current.data(), count, Date.now(), unit);
             const { giftUntil } = entitlement;
             tx.set(owner, entitlement, { merge: true });
             tx.set(db.doc('publicAvatarDirectory/changes'), { revision: createdAt }, { merge: true });
-            tx.create(gift, { issuer, userId: recipient.uid, email, action, reason, credits, months, start, giftUntil, createdAt });
-            return { id, months, giftUntil };
+            tx.create(gift, { issuer, userId: recipient.uid, email, action, reason, credits, ...duration, start, giftUntil, createdAt });
+            return { id, ...duration, giftUntil };
         }
         const profileData = account.data();
         let change;

@@ -7,7 +7,8 @@ import {sourceVersion} from './campaignSeats';
 import {mediaKey,readMediaOffer,campaignPrice,MediaOffer,checkMediaQuote,checkedCreditPrice,stripeUnitAmount,scopedReceipt,legacyOwnership} from './mediaPricing';
 import {digitalConsent,bookMediaSale,debitWallet,mediaMinimumFeeCents} from './marketWallet';
 import {quotedSeller} from './sellerDisclosure';
-import {requireReadySeller} from './mediaTimeline';
+import {publishedItems,requireReadySeller} from './mediaTimeline';
+import {appOrigin} from './sellerOnboarding';
 import {getMediaStripe} from './mediaCheckout';
 import {currentOrder} from './mediaCheckoutReservation';
 import {creditSourcePath,creditSourceMetadata,stageCheckoutOriginal,releaseCheckoutFiles} from './mediaMoment';
@@ -23,7 +24,7 @@ const mailHash=(email:string)=>mediaKey(['checkout-email',email.trim().toLowerCa
 const validKey=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
 type Method='stripe'|'credits';
 type Line=Omit<MediaOffer,'avatar'>&{position?:number;issuer?:string;stage:string;generation:string;unit:number;consent:ReturnType<typeof digitalConsent>|null};
-type Cart={lines:Line[];minimumFeeCents?:number;uid:string|null;campaign:string;method:Method;signature:string;base:string;expires:number;total:number;currency:string;
+type Cart={lines:Line[];minimumFeeCents?:number;uid:string|null;campaign:string|null;returnBase?:string;method:Method;signature:string;base:string;expires:number;total:number;currency:string;
   state:'open'|'paid'|'expired'|'review';session?:string;intent?:string;emailKey?:string;paidAt?:number;claimedBy?:string;
   processingCents?:number;sellerInvoices?:{id:string;seller:string}[]};
 
@@ -40,25 +41,28 @@ async function checkRecent(tx:FirebaseFirestore.Transaction,uid:string,line:Line
 function checkoutBase(){
   return (process.env.APP_URL||'https://'+activeProjectId()+'.web.app').replace(/\/$/,'');
 }
-export async function startCampaignCart(uid:string|undefined,data:any,client:()=>Stripe=getMediaStripe,ip='local'){
+export async function startCampaignCart(uid:string|undefined,data:any,client:()=>Stripe=getMediaStripe,ip='local',origin?:string){
+  const avatarCheckout=data?.action==='startAvatarGuest';
+  if(avatarCheckout&&(uid||data.method!=='stripe'||data.campaignId))throw fail('Gastzahlung nur für öffentliche Avatar-Angebote möglich.');
   if(!/^[\da-f-]{36}$/.test(data?.requestId)||!Array.isArray(data.items)||!data.items.length||data.items.length>4||
       !['stripe','credits'].includes(data.method))throw fail('Ungültiger Warenkorb.');
   const method:Method=data.method;
   if(method==='credits'&&!uid)throw new functions.https.HttpsError('unauthenticated','Für Credits bitte anmelden.');
-  const campaign=campaignRef(data.campaignId);
+  const campaign=avatarCheckout?null:campaignRef(data.campaignId);
   const ref=cartRef(mediaKey(['cart',uid||'guest',data.requestId]));
   const positioned=data.items.some((i:any)=>i?.position!==undefined);
+  if(avatarCheckout&&(positioned||data.items.some((i:any)=>!i?.playlistId||!i.itemId||i.campaignId)))throw fail('Veröffentlichter Titel fehlt.');
   if(data.items.some((i:any)=>!i||typeof i!=='object'||(positioned&&
     (!Number.isInteger(i.position)||i.position<1||i.position>4||!validKey(i.version)))))throw fail('Ungültige Platzzuordnung.');
   if(positioned&&new Set(data.items.map((i:any)=>i.position)).size!==data.items.length)throw fail('Platz mehrfach ausgewählt.');
   const inputs=[...data.items].sort((a,b)=>positioned?a.position-b.position:String(a.documentId).localeCompare(String(b.documentId)));
   // Keep the original signature for clients resuming an existing checkout without positions.
-  const signature=mediaKey([campaign.id,method,...inputs.map(i=>JSON.stringify([i.avatarId,i.documentId,i.mediaType,i.mediaId,
-    i.amount,i.currency,i.expectedCredits,i.sellerRevision,i.deliveryConsent,...(positioned?[i.position,i.version]:[])]))]);
+  const signature=mediaKey([campaign?.id??'avatar-guest',method,...inputs.map(i=>JSON.stringify([i.avatarId,i.documentId,i.mediaType,i.mediaId,
+    i.amount,i.currency,i.expectedCredits,i.sellerRevision,i.deliveryConsent,...(positioned?[i.position,i.version]:[]),...(avatarCheckout?[i.playlistId,i.itemId]:[])]))]);
   const cart=await db().runTransaction(async tx=>{
     const old=(await tx.get(ref)).data() as Cart|undefined;
     if(old){
-      if(old.signature!==signature||old.uid!==(uid||null)||
+      if(old.signature!==signature||old.campaign!==(campaign?.id??null)||old.uid!==(uid||null)||
         (method==='stripe'&&old.currency==='eur'&&(data.expectedTotal!==undefined||old.processingCents)&&data.expectedTotal!==old.total))
         throw fail('Warenkorb wurde geändert.');
       if(['expired','review'].includes(old.state)||(old.state==='open'&&Date.now()/1000>=old.expires))throw fail('Checkout abgelaufen. Warenkorb erneut öffnen.');
@@ -68,20 +72,25 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     const limit=await tx.get(limitRef);
     const hour=Math.floor(Date.now()/3600000),count=limit.get('hour')===hour?limit.get('count'):0;
     if(count>=30)throw new functions.https.HttpsError('resource-exhausted','Bitte später erneut versuchen.');
-    const snap=await tx.get(campaign);
-    const deadline=Math.min(Date.now()+86400000,snap.data()?.end||0);
+    const expiresTomorrow=Date.now()+86400000;
+    const deadline=campaign?Math.min(expiresTomorrow,(await tx.get(campaign)).data()?.end||0):expiresTomorrow;
     const lines:Line[]=[],keys=new Set<string>();
     for(const input of inputs){
-      const offer=campaignPrice(await readMediaOffer(tx,input));
+      const current=await readMediaOffer(tx,input);
+      const offer=campaign?campaignPrice(current):current;
       if(positioned?input.version!==sourceVersion(offer):keys.has(offer.key))throw fail('Medium geändert oder mehrfach ausgewählt.');
-      if(!await campaignAccess(tx,campaign.id,offer,undefined,input.position))throw fail('Angebot an diesem Platz nicht verfügbar.');
+      if(campaign){
+        if(!await campaignAccess(tx,campaign.id,offer,undefined,input.position))throw fail('Angebot an diesem Platz nicht verfügbar.');
+      }else if(!(await publishedItems(tx,null,offer.avatar,input,offer)).length){
+        throw fail('Dieses Angebot ist im öffentlichen Avatar-Profil nicht mehr verfügbar.');
+      }
       keys.add(offer.key);
       checkMediaQuote(offer,input.amount,input.currency);
       if(uid&&offer.sellerId===uid&&offer.cents)throw fail('Keine Eigenkäufe.');
       const profile=(await tx.get(userRef(offer.sellerId))).data();
       if(offer.cents)requireReadySeller(profile);
       const consent=offer.cents?digitalConsent(input,quotedSeller(profile,input.sellerRevision)):null;
-      const unit=method==='credits'?checkedCreditPrice(offer,input.expectedCredits):offer.cents?stripeUnitAmount(offer,offer.currency==='eur'?1:200):0;
+      const unit=method==='credits'?checkedCreditPrice(offer,input.expectedCredits):offer.cents?stripeUnitAmount(offer,campaign&&offer.currency==='eur'?1:200):0;
       const original=creditSourcePath(offer);
       if(!original)throw fail('Die Datei steht für einen geschützten Download nicht bereit.');
       const existing=lines.find(l=>l.key===offer.key);
@@ -102,11 +111,12 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     if(method==='stripe'&&lines.some(l=>l.unit&&l.currency!==currency))throw fail('Für eine Kartenzahlung müssen die Medien dieselbe Währung haben.');
     const subtotal=lines.reduce((sum,l)=>sum+l.unit,0),expires=Math.floor(deadline/1000);
     if(method==='stripe'&&currency==='eur'&&subtotal<50)throw fail('Kartenzahlung ist ab 0,50 € Warenwert möglich.');
-    const processingCents=method==='stripe'?euroProcessingCents(subtotal,currency):0;
+    const processingCents=campaign&&method==='stripe'?euroProcessingCents(subtotal,currency):0;
     const total=subtotal+processingCents;
-    if(processingCents&&data.expectedTotal!==total)throw fail('Der Gesamtpreis hat sich geändert. Bitte die Kasse neu laden.');
+    if((processingCents||avatarCheckout)&&data.expectedTotal!==total)throw fail('Der Gesamtpreis hat sich geändert. Bitte die Kasse neu laden.');
     if(!Number.isSafeInteger(total)||method==='stripe'&&(!total||expires<=Date.now()/1000+1810))throw fail('Kartenzahlung für diese Auswahl nicht verfügbar.');
-    const result:Cart={minimumFeeCents:mediaMinimumFeeCents,uid:uid||null,method,campaign:campaign.id,signature,lines,total,currency,base:checkoutBase(),expires,state:'open'};
+    const result:Cart={minimumFeeCents:mediaMinimumFeeCents,uid:uid||null,method,campaign:campaign?.id??null,signature,lines,total,currency,base:checkoutBase(),
+      ...(avatarCheckout&&{returnBase:appOrigin(data.origin,origin)}),expires,state:'open'};
     if(processingCents)result.processingCents=processingCents;
     tx.create(ref,{...result,createdAt:now()});
     if(uid&&method==='stripe')for(const key of keys){
@@ -115,7 +125,8 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     tx.set(limitRef,{count:count+1,hour},{merge:true});
     return result;
   });
-  if(cart.state==='paid')return {ok:true,order:ref.id,...(cart.method==='stripe'&&{quotedTotal:cart.total})};
+  const purchasePage=(cart.returnBase||cart.base)+'/promotion.html?order='+ref.id;
+  if(cart.state==='paid')return {ok:true,order:ref.id,...(avatarCheckout&&{purchasePage}),...(cart.method==='stripe'&&{quotedTotal:cart.total})};
   for(const line of new Map(cart.lines.map(l=>[l.stage,l])).values()){
     const original=creditSourcePath(line)!;
     await stageCheckoutOriginal(line,line.stage,await creditSourceMetadata(original,line.generation));
@@ -149,23 +160,26 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     });
     return {ok:true,order:ref.id};
   }
-  const stripe=client(),landing=cart.base+'/promotion.html?campaign='+encodeURIComponent(cart.campaign);
+  const stripe=client(),base=cart.returnBase||cart.base;
+  const landing=base+'/promotion.html?'+(cart.campaign?'campaign='+encodeURIComponent(cart.campaign)+'&':'');
   const session=cart.session?await stripe.checkout.sessions.retrieve(cart.session):await stripe.checkout.sessions.create({
     ...invoiceOptions(cart.lines),
     mode:'payment',payment_method_types:['card'],expires_at:cart.expires,
     line_items:[...cart.lines.map(l=>({quantity:1,price_data:{currency:cart.currency,unit_amount:l.unit,product_data:{name:l.position?'Platz '+l.position+' · '+l.mediaName:l.mediaName}}})),
       ...(cart.processingCents?[{quantity:1,price_data:{currency:cart.currency,unit_amount:cart.processingCents,product_data:{name:processingDescription}}}]:[])],
     metadata:{type:'campaign_cart',orderKey:ref.id},
-    success_url:landing+'&order='+ref.id+'&checkout={CHECKOUT_SESSION_ID}',cancel_url:landing+'&cancelled=true'
+    success_url:landing+'order='+ref.id+'&checkout={CHECKOUT_SESSION_ID}',
+    cancel_url:cart.campaign?landing+'cancelled=true':base+'/#/feed/'+encodeURIComponent(cart.lines[0].avatarId)
   },{idempotencyKey:ref.id});
   if(session.currency!==cart.currency||session.amount_total!==cart.total||session.metadata?.orderKey!==ref.id)
     throw fail('Der Zahlungsbetrag stimmt nicht mit der Bestellung überein.');
   await ref.update({session:session.id});
-  if(session.payment_status==='paid'){await settleCampaignCart(session,stripe);return {ok:true,order:ref.id,quotedTotal:cart.total};}
+  if(session.payment_status==='paid'){await settleCampaignCart(session,stripe);return {ok:true,order:ref.id,quotedTotal:cart.total,...(avatarCheckout&&{purchasePage})};}
   if(!session.url||session.status!=='open')throw fail('Der Checkout ist abgelaufen.');
   return {url:session.url,order:ref.id,quotedTotal:cart.total};
 }
 function recordSale(tx:FirebaseFirestore.Transaction,cart:Cart,line:Line,id:string,cents:number,currency:string){
+  if(!cart.campaign)return;
   tx.create(campaignRef(cart.campaign).collection('sales').doc(id),{item:line.key,...(line.position&&{position:line.position}),ownerId:line.sellerId,cents,currency,at:now()});
 }
 function grant(tx:FirebaseFirestore.Transaction,ref:FirebaseFirestore.DocumentReference,cart:Cart,uid:string,i:number,
@@ -299,6 +313,26 @@ export const campaignMediaCheckout=functions.runWith({timeoutSeconds:240}).https
     const doc=sessionDocument(session);
     return {...billed,documents:doc?[doc]:[],pending:!doc&&Boolean(session.invoice||session.invoice_creation?.enabled)};
   }
+  if(data?.action==='recoverGuests'){
+    if(!ctx.auth)throw new functions.https.HttpsError('unauthenticated','Bitte anmelden.');
+    const user=await admin.auth().getUser(ctx.auth.uid);
+    if(user.disabled||!user.emailVerified||!user.email)return {verified:false};
+    let query=db().collection('campaignMediaOrders').where('emailKey','==',mailHash(user.email))
+      .orderBy(admin.firestore.FieldPath.documentId()).limit(25);
+    if(data.after!=null){
+      if(!validKey(data.after))throw fail('Ungültige Seite.');
+      query=query.startAfter(data.after);
+    }
+    const page=await query.get();
+    let recovered=false;
+    for(const doc of page.docs){
+      if(doc.get('state')==='paid'&&!doc.get('claimedBy')&&!doc.get('uid')){
+        await claimCart(user.uid,doc.id,user.email);
+        recovered=true;
+      }
+    }
+    return {verified:true,recovered,after:page.size===25?page.docs[24].id:null};
+  }
   if(data?.action==='library'){
     if(!ctx.auth)throw new functions.https.HttpsError('unauthenticated','Bitte anmelden.');
     const user=await admin.auth().getUser(ctx.auth.uid),orders=db().collection('campaignMediaOrders');
@@ -326,6 +360,8 @@ export const campaignMediaCheckout=functions.runWith({timeoutSeconds:240}).https
     const status=(await cartRef(data.order).get()).get('state');
     return {paid:status==='paid',review:status==='review'};
   }
-  if(data?.action!=='start')throw fail('Unbekannte Aktion.');
-  return startCampaignCart(ctx.auth?.uid,data,getMediaStripe,ctx.rawRequest.ip);
+  if(data?.action!=='start'&&data?.action!=='startAvatarGuest')throw fail('Unbekannte Aktion.');
+  const anonymous=ctx.auth?.token?.firebase?.sign_in_provider==='anonymous';
+  const uid=data.action==='startAvatarGuest'&&anonymous?undefined:ctx.auth?.uid;
+  return startCampaignCart(uid,data,getMediaStripe,ctx.rawRequest.ip,ctx.rawRequest.get('origin'));
 });

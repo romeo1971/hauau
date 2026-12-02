@@ -2,27 +2,42 @@ import '../../models/media_money.dart';
 import 'package:flutter/material.dart';
 import 'dart:async';
 import 'dart:math';
+import 'dart:typed_data';
 import 'package:video_player/video_player.dart';
 import 'package:audioplayers/audioplayers.dart';
 import '../../models/media_models.dart';
 import '../../theme/app_theme.dart';
 import 'blur_pixelation_filter.dart';
 import '../../services/audio_cover_service.dart';
+import '../../services/doc_thumb_service.dart';
 import '../../services/media_purchase_service.dart';
+import 'timeline_preview_source.dart';
 
 class MediaOfferPreviewButton extends StatelessWidget {
-  const MediaOfferPreviewButton({super.key, required this.media, required this.occurrence});
+  const MediaOfferPreviewButton({
+    super.key,
+    required this.media,
+    required this.occurrence,
+  });
   final AvatarMedia media;
   final Map<String, dynamic> occurrence;
 
   @override
   Widget build(BuildContext context) => IconButton(
     tooltip: 'Vorschau öffnen',
-    icon: Icon(media.type == AvatarMediaType.audio || media.type == AvatarMediaType.video
-        ? Icons.play_circle_outline : Icons.visibility_outlined),
-    onPressed: () => showDialog<void>(context: context, builder: (_) => TimelineMediaOverlay(
-      media: media, occurrence: occurrence, isPurchased: false,
-    )),
+    icon: Icon(
+      media.type == AvatarMediaType.audio || media.type == AvatarMediaType.video
+          ? Icons.play_circle_outline
+          : Icons.visibility_outlined,
+    ),
+    onPressed: () => showDialog<void>(
+      context: context,
+      builder: (_) => TimelineMediaOverlay(
+        media: media,
+        occurrence: occurrence,
+        isPurchased: false,
+      ),
+    ),
   );
 }
 
@@ -62,18 +77,38 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   int _coverIndex = 0;
   bool _hasCompleted = false;
   bool _audioBusy = false;
-  String? _previewUrl;
+  TimelinePreviewSource? _preview;
   bool _previewLoading = false;
   bool _previewFailed = false;
-  String get _playUrl => _previewUrl ?? widget.media.url;
+  late final _original = TimelinePreviewSource.network(widget.media.url);
+  TimelinePreviewSource get _source => _preview ?? _original;
+  late final Future<Uint8List?>? _documentPage =
+      widget.media.url.isNotEmpty &&
+          (widget.isPurchased || (widget.media.price ?? 0) <= 0)
+      ? DocumentPreviewFormat.forFile(
+          widget.media.fileName,
+        )?.read(widget.media.url)
+      : null;
 
   Future<void> _loadOfferPreview() async {
     final occurrence = widget.occurrence;
     if (occurrence == null || _previewLoading) return;
-    setState(() { _previewLoading = true; _previewFailed = false; });
+    setState(() {
+      _previewLoading = true;
+      _previewFailed = false;
+    });
     try {
-      final url = await MediaPurchaseService().preview(widget.media, occurrence);
-      if (mounted) setState(() => _previewUrl = url);
+      final url = await MediaPurchaseService().preview(
+        widget.media,
+        occurrence,
+      );
+      if (!mounted) return;
+      final preview = await TimelinePreviewSource.open(url);
+      if (mounted) {
+        setState(() => _preview = preview);
+      } else {
+        await preview.dispose();
+      }
     } catch (_) {
       if (mounted) setState(() => _previewFailed = true);
     } finally {
@@ -84,19 +119,25 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   @override
   void initState() {
     super.initState();
-    if (widget.media.url.isEmpty && (widget.media.price ?? 0) > 0 &&
-        widget.media.type != AvatarMediaType.document) _loadOfferPreview();
+    if (widget.media.url.isEmpty &&
+        (widget.media.price ?? 0) > 0 &&
+        widget.media.type != AvatarMediaType.document) {
+      _loadOfferPreview();
+    }
     // Lazy Cover Load für Audio, falls nötig
     if (widget.media.type == AvatarMediaType.audio) {
       final existing = widget.media.coverImages;
-      if (existing == null && widget.avatarId != null && widget.media.url.isNotEmpty) {
+      if (existing == null &&
+          widget.avatarId != null &&
+          widget.media.url.isNotEmpty) {
         AudioCoverService()
             .getCoverImages(widget.media, avatarId: widget.avatarId)
             .then((list) {
-          if (!mounted) return;
-          setState(() => _covers = list);
-          _maybeStartCoverSlideshow();
-        }).catchError((_) {});
+              if (!mounted) return;
+              setState(() => _covers = list);
+              _maybeStartCoverSlideshow();
+            })
+            .catchError((_) {});
       } else {
         _covers = existing;
         _maybeStartCoverSlideshow();
@@ -109,6 +150,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     _audioPlayer?.stop();
     _audioPlayer?.dispose();
     _audioPlayer = null;
+    _preview?.dispose();
     _coverTimer?.cancel();
     _coverController.dispose();
     super.dispose();
@@ -118,7 +160,9 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   @override
   void reassemble() {
     // Stoppe laufenden Audio‑Player und Slideshow‑Timer, um Crashes zu vermeiden
-    try { _audioPlayer?.stop(); } catch (_) {}
+    try {
+      _audioPlayer?.stop();
+    } catch (_) {}
     _coverTimer?.cancel();
     // Slideshow danach neu anstoßen
     _maybeStartCoverSlideshow();
@@ -140,6 +184,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       });
     }
   }
+
   @override
   Widget build(BuildContext context) {
     return Dialog(
@@ -159,12 +204,10 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
           children: [
             // Header mit Close Button
             _buildHeader(),
-            
+
             // Media Content
-            Expanded(
-              child: _buildMediaContent(),
-            ),
-            
+            Expanded(child: _buildMediaContent()),
+
             // Footer mit Preis und Buttons
             _buildFooter(),
           ],
@@ -177,9 +220,11 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     // Titel + Künstler aus originalFileName extrahieren
     final fileName = widget.media.originalFileName ?? _getMediaTypeLabel();
     final parts = fileName.split(' - ');
-    final title = parts.length > 1 ? parts[1].replaceAll('.mp3', '').replaceAll('.wav', '') : fileName;
+    final title = parts.length > 1
+        ? parts[1].replaceAll('.mp3', '').replaceAll('.wav', '')
+        : fileName;
     final artist = parts.isNotEmpty ? parts[0] : '';
-    
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -218,17 +263,45 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   }
 
   Widget _buildMediaContent() {
-    if (_playUrl.isEmpty) {
-      if (widget.media.type == AvatarMediaType.document) return _buildDocumentContent();
-      if (_previewLoading) return const Center(child: CircularProgressIndicator());
+    if (_source.url.isEmpty) {
+      if (widget.media.type == AvatarMediaType.document) {
+        return _buildDocumentContent();
+      }
       final cover = widget.media.coverImages?.firstOrNull;
       final thumb = widget.media.thumbUrl ?? cover?.thumbUrl ?? cover?.url;
-      if (_previewFailed) return Center(child: TextButton.icon(onPressed: _loadOfferPreview,
-        icon: const Icon(Icons.replay), label: const Text('Vorschau erneut laden')));
-      if (thumb != null && thumb.isNotEmpty) {
-        return Center(child: Image.network(thumb, fit: BoxFit.contain, errorBuilder: (_, __, ___) => _buildErrorWidget()));
+      if (_previewLoading || _previewFailed) {
+        return Stack(
+          alignment: Alignment.center,
+          children: [
+            if (thumb != null && thumb.isNotEmpty)
+              Image.network(
+                thumb,
+                fit: BoxFit.contain,
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              ),
+            if (_previewLoading)
+              const CircularProgressIndicator()
+            else
+              TextButton.icon(
+                onPressed: _loadOfferPreview,
+                icon: const Icon(Icons.replay),
+                label: const Text('Vorschau erneut laden'),
+              ),
+          ],
+        );
       }
-      return const Center(child: Icon(Icons.lock_outline, color: Colors.white70));
+      if (thumb != null && thumb.isNotEmpty) {
+        return Center(
+          child: Image.network(
+            thumb,
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => _buildErrorWidget(),
+          ),
+        );
+      }
+      return const Center(
+        child: Icon(Icons.lock_outline, color: Colors.white70),
+      );
     }
     Widget content;
 
@@ -253,8 +326,9 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     final isPreview = !widget.isPurchased && !isFree;
 
     if (isPreview) {
-      if (_previewUrl == null && (widget.media.type == AvatarMediaType.image ||
-          widget.media.type == AvatarMediaType.document)) {
+      if (_preview == null &&
+          (widget.media.type == AvatarMediaType.image ||
+              widget.media.type == AvatarMediaType.document)) {
         // Bilder/Dokumente stark blurren, kein Schloss
         content = BlurPixelationFilter(
           isBlurred: true,
@@ -269,16 +343,13 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       }
     }
 
-    return Container(
-      padding: const EdgeInsets.all(16),
-      child: content,
-    );
+    return Container(padding: const EdgeInsets.all(16), child: content);
   }
 
   Widget _buildImageContent() {
     return Center(
-      child: Image.network(
-        _playUrl,
+      child: Image(
+        image: _source.image,
         fit: BoxFit.contain,
         errorBuilder: (context, error, stack) => _buildErrorWidget(),
         loadingBuilder: (context, child, progress) {
@@ -286,7 +357,8 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
           return Center(
             child: CircularProgressIndicator(
               value: progress.expectedTotalBytes != null
-                  ? progress.cumulativeBytesLoaded / progress.expectedTotalBytes!
+                  ? progress.cumulativeBytesLoaded /
+                        progress.expectedTotalBytes!
                   : null,
               color: AppColors.lightBlue,
             ),
@@ -297,73 +369,97 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   }
 
   Widget _buildVideoContent() => _VideoPlayerWidget(
-    url: _playUrl, clipped: _previewUrl != null,
+    source: _source,
+    clipped: _preview != null,
     preview: !widget.isPurchased && (widget.media.price ?? 0) > 0,
   );
 
   Widget _buildAudioContent() {
     // Audio-Ansicht: große Cover-Slideshow + kompakte Waveform + Controls
+    final covers = _covers ?? widget.media.coverImages ?? const [];
+    final thumbnail = widget.media.thumbUrl;
     return Column(
       children: [
         // Große Cover‑Slideshow
-        SizedBox(
-          height: 200,
-          child: Stack(
-            children: [
-              PageView.builder(
-                controller: _coverController,
-                itemCount: (_covers ?? widget.media.coverImages)?.length ?? 0,
-                itemBuilder: (context, index) {
-                  final covers = _covers ?? widget.media.coverImages;
-                  final img = covers![index];
-                  final ar = (img.aspectRatio == 0) ? (9 / 16) : img.aspectRatio;
-                  return Center(
-                    child: AspectRatio(
-                      aspectRatio: ar,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: Image.network(
-                          img.url,
-                          fit: BoxFit.cover,
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 200),
+            child: Stack(
+              children: [
+                if (covers.isEmpty)
+                  Center(
+                    child: thumbnail == null || thumbnail.isEmpty
+                        ? _buildMusicIcon()
+                        : Image.network(
+                            thumbnail,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, _, _) => _buildMusicIcon(),
+                          ),
+                  )
+                else
+                  PageView.builder(
+                    controller: _coverController,
+                    itemCount: covers.length,
+                    itemBuilder: (context, index) {
+                      final img = covers[index];
+                      final ar = (img.aspectRatio == 0)
+                          ? (9 / 16)
+                          : img.aspectRatio;
+                      return Center(
+                        child: AspectRatio(
+                          aspectRatio: ar,
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Image.network(img.url, fit: BoxFit.cover),
+                          ),
                         ),
+                      );
+                    },
+                  ),
+                if (covers.length > 1) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: IconButton(
+                      icon: const Icon(
+                        Icons.chevron_left,
+                        size: 32,
+                        color: Colors.white,
                       ),
+                      onPressed: () {
+                        final total =
+                            (_covers ?? widget.media.coverImages)!.length;
+                        _coverIndex = (_coverIndex - 1 + total) % total;
+                        _coverController.animateToPage(
+                          _coverIndex,
+                          duration: const Duration(milliseconds: 300),
+                          curve: Curves.easeInOut,
+                        );
+                      },
                     ),
-                  );
-                },
-              ),
-              if (((_covers ?? widget.media.coverImages)?.length ?? 0) > 1) ...[
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: IconButton(
-                    icon: const Icon(Icons.chevron_left, size: 32, color: Colors.white),
-                    onPressed: () {
-                      final total = (_covers ?? widget.media.coverImages)!.length;
-                      _coverIndex = (_coverIndex - 1 + total) % total;
-                      _coverController.animateToPage(
-                        _coverIndex,
-                        duration: const Duration(milliseconds: 300),
-                        curve: Curves.easeInOut,
-                      );
-                    },
                   ),
-                ),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: IconButton(
-                    icon: const Icon(Icons.chevron_right, size: 32, color: Colors.white),
-                    onPressed: () {
-                      final total = (_covers ?? widget.media.coverImages)!.length;
-                      _coverIndex = (_coverIndex + 1) % total;
-                      _coverController.animateToPage(
-                        _coverIndex,
-                        duration: const Duration(milliseconds: 300),
-                        curve: Curves.easeInOut,
-                      );
-                    },
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: IconButton(
+                      icon: const Icon(
+                        Icons.chevron_right,
+                        size: 32,
+                        color: Colors.white,
+                      ),
+                      onPressed: () {
+                        final total =
+                            (_covers ?? widget.media.coverImages)!.length;
+                        _coverIndex = (_coverIndex + 1) % total;
+                        _coverController.animateToPage(
+                          _coverIndex,
+                          duration: const Duration(milliseconds: 300),
+                          curve: Curves.easeInOut,
+                        );
+                      },
+                    ),
                   ),
-                ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
 
@@ -391,7 +487,9 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                       // Waveform Hintergrund mit Progress
                       CustomPaint(
                         size: Size(totalW, totalH),
-                        painter: _StaticWaveformPainter(progress: progress.clamp(0.0, 1.0)),
+                        painter: _StaticWaveformPainter(
+                          progress: progress.clamp(0.0, 1.0),
+                        ),
                       ),
                       // Controls über Waveform
                       Row(
@@ -414,7 +512,9 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                                 if (_audioPreviewCap != null) {
                                   final cap = _audioPreviewCap!;
                                   final safeCap = Duration(
-                                    milliseconds: cap.inMilliseconds > 300 ? cap.inMilliseconds - 300 : cap.inMilliseconds,
+                                    milliseconds: cap.inMilliseconds > 300
+                                        ? cap.inMilliseconds - 300
+                                        : cap.inMilliseconds,
                                   );
                                   atLimit = _position >= safeCap;
                                 }
@@ -428,7 +528,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                                     _position = Duration.zero;
                                   });
                                   // Frisch starten ohne release/Neuinstanz
-                                  await player.play(UrlSource(_playUrl));
+                                  await player.play(_source.audio);
                                   return;
                                 }
 
@@ -489,9 +589,11 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                                   setState(() => _hasCompleted = false);
                                   // Seek to zero, then start cleanly
                                   try {
-                                    await player.seek(Duration.zero).timeout(const Duration(seconds: 5));
+                                    await player
+                                        .seek(Duration.zero)
+                                        .timeout(const Duration(seconds: 5));
                                   } catch (_) {}
-                                  await player.play(UrlSource(_playUrl));
+                                  await player.play(_source.audio);
                                 } finally {
                                   _audioBusy = false;
                                 }
@@ -506,7 +608,11 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                                     width: 2,
                                   ),
                                 ),
-                                child: const Icon(Icons.replay, size: 20, color: Colors.white),
+                                child: const Icon(
+                                  Icons.replay,
+                                  size: 20,
+                                  color: Colors.white,
+                                ),
                               ),
                             ),
                           ],
@@ -544,14 +650,18 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                 if (durMs <= 0) return;
                 final player = _audioPlayer;
                 if (player == null) return;
-                
+
                 setState(() => _hasCompleted = false);
-                Duration newPos = Duration(milliseconds: (value * durMs).toInt());
+                Duration newPos = Duration(
+                  milliseconds: (value * durMs).toInt(),
+                );
                 // Sicher: nicht direkt auf das harte Ende springen
                 if (_audioPreviewCap != null) {
                   final cap = _audioPreviewCap!;
                   final safeCap = Duration(
-                    milliseconds: cap.inMilliseconds > 300 ? cap.inMilliseconds - 300 : cap.inMilliseconds,
+                    milliseconds: cap.inMilliseconds > 300
+                        ? cap.inMilliseconds - 300
+                        : cap.inMilliseconds,
                   );
                   if (newPos >= safeCap) newPos = safeCap;
                 }
@@ -570,7 +680,9 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                     if (_audioPreviewCap == null) return true;
                     final cap = _audioPreviewCap!;
                     final safeCap = Duration(
-                      milliseconds: cap.inMilliseconds > 300 ? cap.inMilliseconds - 300 : cap.inMilliseconds,
+                      milliseconds: cap.inMilliseconds > 300
+                          ? cap.inMilliseconds - 300
+                          : cap.inMilliseconds,
                     );
                     return newPos < safeCap;
                   }();
@@ -614,11 +726,14 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       if (!mounted) return;
       setState(() => _duration = d);
       // The server already clipped a paid visitor sample to the exact length.
-      final isPreview = !widget.isPurchased && (widget.media.price ?? 0.0) > 0.0;
+      final isPreview =
+          !widget.isPurchased && (widget.media.price ?? 0.0) > 0.0;
       if (isPreview && d.inMilliseconds > 0) {
         final secs = d.inSeconds;
         final cap = (secs * 0.15).clamp(5, 25);
-        _audioPreviewCap = _previewUrl != null ? d : Duration(seconds: cap.toInt());
+        _audioPreviewCap = _preview != null
+            ? d
+            : Duration(seconds: cap.toInt());
       } else {
         _audioPreviewCap = null;
       }
@@ -643,7 +758,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       // Natürliches Ende → ebenfalls loopen
       _loopAudioToStart();
     });
-    await p.play(UrlSource(_playUrl));
+    await p.play(_source.audio);
   }
 
   void _loopAudioToStart() {
@@ -652,9 +767,17 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     _isLoopingAudio = true;
     () async {
       try {
-        try { await p.pause(); } catch (_) {}
-        try { await p.seek(Duration.zero).timeout(const Duration(milliseconds: 500)); } catch (_) {}
-        try { await p.resume(); } catch (_) {}
+        try {
+          await p.pause();
+        } catch (_) {}
+        try {
+          await p
+              .seek(Duration.zero)
+              .timeout(const Duration(milliseconds: 500));
+        } catch (_) {}
+        try {
+          await p.resume();
+        } catch (_) {}
         if (mounted) {
           setState(() {
             _hasCompleted = false;
@@ -668,67 +791,47 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     }();
   }
 
-  // 1:1 Waveform wie Galerie
-  Widget _buildCompactWaveformOverlay({
-    required double availableWidth,
-    double progress = 0.0,
-  }) {
-    final barCount = (availableWidth / 1.4).floor().clamp(50, 300);
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: List.generate(barCount, (index) {
-        final heights = [
-          0.3, 0.5, 0.7, 0.9, 0.6, 0.4, 0.8, 0.5, 0.7, 0.3, 0.6, 0.8, 0.4,
-          0.9, 0.5, 0.7, 0.3, 0.6, 0.4, 0.8, 0.5, 0.7, 0.6, 0.9, 0.4, 0.8,
-          0.5, 0.6, 0.3, 0.7, 0.4, 0.6, 0.8, 0.5, 0.9, 0.3, 0.7, 0.6, 0.4,
-          0.8, 0.5, 0.7, 0.4, 0.6, 0.9, 0.3, 0.8, 0.5, 0.7, 0.4,
-        ];
-        final height = heights[index % heights.length];
-        final barPosition = index / barCount;
-        final isPlayed = barPosition <= progress;
-        return Container(
-          width: 1.2,
-          height: 54.43 * height,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(0.6),
-            gradient: LinearGradient(
-              begin: Alignment.bottomCenter,
-              end: Alignment.topCenter,
-              colors: isPlayed
-                  ? [
-                      const Color(0xFF00E5FF).withValues(alpha: 0.4),
-                      const Color(0xFF00E5FF).withValues(alpha: 0.7),
-                      const Color(0xFF00E5FF).withValues(alpha: 0.9),
-                    ]
-                  : [
-                      Colors.transparent,
-                      Colors.transparent,
-                      Colors.transparent,
-                    ],
-              stops: const [0.0, 0.5, 1.0],
-            ),
-          ),
-        );
-      }),
-    );
-  }
-
   Widget _buildDocumentContent() {
     final thumb = widget.media.thumbUrl;
+    Widget documentPage() {
+      if (_documentPage == null) return _buildDocumentIcon();
+      return FutureBuilder<Uint8List?>(
+        future: _documentPage,
+        builder: (_, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const CircularProgressIndicator();
+          }
+          final bytes = snapshot.data;
+          return bytes == null
+              ? _buildDocumentIcon()
+              : Image.memory(bytes, fit: BoxFit.contain);
+        },
+      );
+    }
+
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
         Flexible(
           child: thumb != null && thumb.isNotEmpty
-              ? Image.network(thumb, fit: BoxFit.contain,
-                  errorBuilder: (_, __, ___) => _buildDocumentIcon())
-              : _buildDocumentIcon(),
+              ? Image.network(
+                  thumb,
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, _, _) => documentPage(),
+                )
+              : documentPage(),
         ),
         const SizedBox(height: 12),
-        Text(widget.media.originalFileName ?? 'Dokument',
-          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
-          maxLines: 2, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center),
+        Text(
+          widget.media.originalFileName ?? 'Dokument',
+          style: const TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.w600,
+          ),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+        ),
       ],
     );
   }
@@ -746,11 +849,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
           ],
         ),
       ),
-      child: const Icon(
-        Icons.music_note,
-        size: 100,
-        color: Colors.white54,
-      ),
+      child: const Icon(Icons.music_note, size: 100, color: Colors.white54),
     );
   }
 
@@ -767,11 +866,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
           ],
         ),
       ),
-      child: const Icon(
-        Icons.description,
-        size: 100,
-        color: Colors.white54,
-      ),
+      child: const Icon(Icons.description, size: 100, color: Colors.white54),
     );
   }
 
@@ -812,13 +907,13 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
         children: [
           // Preis: Cash + Credits
           if (isFree)
-          Text(
+            Text(
               'KOSTENLOS',
-            style: TextStyle(
-              color: Colors.white.withValues(alpha: 0.7),
-              fontSize: 14,
-              fontWeight: FontWeight.w500,
-            ),
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.7),
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+              ),
             )
           else
             Row(
@@ -863,10 +958,10 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                   ],
                 ),
               ],
-          ),
-          
+            ),
+
           const SizedBox(height: 12),
-          
+
           // Buttons
           Row(
             children: [
@@ -875,16 +970,19 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
                 icon: const Icon(Icons.close, color: Colors.white, size: 28),
                 onPressed: () => Navigator.pop(context),
               ),
-              
+
               const Spacer(),
-              
+
               // Annehmen mit GMBC Gradient Text
               if (!widget.isPurchased && widget.onPurchase != null)
                 ElevatedButton(
                   onPressed: widget.onPurchase,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 32),
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 14,
+                      horizontal: 32,
+                    ),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(8),
                     ),
@@ -922,22 +1020,19 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
         return 'Dokument';
     }
   }
-
-  String _formatDuration(int milliseconds) {
-    final duration = Duration(milliseconds: milliseconds);
-    final minutes = duration.inMinutes;
-    final seconds = duration.inSeconds.remainder(60);
-    return '$minutes:${seconds.toString().padLeft(2, '0')}';
-  }
 }
 
 // Video Player Widget
 class _VideoPlayerWidget extends StatefulWidget {
-  final String url;
+  final TimelinePreviewSource source;
   final bool preview; // true = auf Vorschaudauer begrenzen
   final bool clipped;
 
-  const _VideoPlayerWidget({required this.url, this.preview = false, this.clipped = false});
+  const _VideoPlayerWidget({
+    required this.source,
+    this.preview = false,
+    this.clipped = false,
+  });
 
   @override
   State<_VideoPlayerWidget> createState() => _VideoPlayerWidgetState();
@@ -952,24 +1047,28 @@ class _VideoPlayerWidgetState extends State<_VideoPlayerWidget> {
   @override
   void initState() {
     super.initState();
-    _controller = VideoPlayerController.networkUrl(Uri.parse(widget.url))
-      ..initialize().then((_) {
-        if (mounted) {
-          setState(() => _isInitialized = true);
-          if (widget.clipped) _controller.setLooping(true);
-          // Browsers may require a fresh play gesture after the preview was generated.
-          _controller.play().catchError((_) {});
-          if (widget.preview && !widget.clipped) {
-            final d = _controller.value.duration;
-            if (d.inMilliseconds > 0) {
-              final secs = d.inSeconds;
-              final cap = (secs * 0.15).clamp(5, 25);
-              _previewCap = Duration(seconds: cap.toInt());
-              _controller.addListener(_enforcePreview);
+    _controller = widget.source.video()
+      ..initialize()
+          .then((_) {
+            if (mounted) {
+              setState(() => _isInitialized = true);
+              if (widget.clipped) _controller.setLooping(true);
+              // Browsers may require a fresh play gesture after the preview was generated.
+              _controller.play().catchError((_) {});
+              if (widget.preview && !widget.clipped) {
+                final d = _controller.value.duration;
+                if (d.inMilliseconds > 0) {
+                  final secs = d.inSeconds;
+                  final cap = (secs * 0.15).clamp(5, 25);
+                  _previewCap = Duration(seconds: cap.toInt());
+                  _controller.addListener(_enforcePreview);
+                }
+              }
             }
-          }
-        }
-      }).catchError((_) { if (mounted) setState(() => _failed = true); });
+          })
+          .catchError((_) {
+            if (mounted) setState(() => _failed = true);
+          });
   }
 
   @override
@@ -988,7 +1087,11 @@ class _VideoPlayerWidgetState extends State<_VideoPlayerWidget> {
     // Sicherheitsabstand 200ms und nie über tatsächliche Dauer
     final rawCap = _previewCap!;
     final capBase = (dur.inMilliseconds > 0 && rawCap > dur) ? dur : rawCap;
-    final cap = Duration(milliseconds: capBase.inMilliseconds > 200 ? capBase.inMilliseconds - 200 : capBase.inMilliseconds);
+    final cap = Duration(
+      milliseconds: capBase.inMilliseconds > 200
+          ? capBase.inMilliseconds - 200
+          : capBase.inMilliseconds,
+    );
     if (pos >= cap) {
       try {
         // LOOP: auf 0 setzen und weiter abspielen
@@ -1000,25 +1103,50 @@ class _VideoPlayerWidgetState extends State<_VideoPlayerWidget> {
 
   @override
   Widget build(BuildContext context) {
-    if (_failed) return const Center(child: Text('Video konnte nicht geladen werden'));
+    if (_failed) {
+      return const Center(child: Text('Video konnte nicht geladen werden'));
+    }
     if (!_isInitialized) {
       return const Center(
         child: CircularProgressIndicator(color: AppColors.lightBlue),
       );
     }
 
-    return Column(children: [
-      Expanded(child: Center(child: AspectRatio(
-        aspectRatio: _controller.value.aspectRatio,
-        child: VideoPlayer(_controller),
-      ))),
-      Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-        IconButton(tooltip: 'Von Anfang an', icon: const Icon(Icons.replay),
-          onPressed: () async { await _controller.seekTo(Duration.zero); if (mounted) await _controller.play(); }),
-        IconButton(tooltip: 'Pause', icon: const Icon(Icons.pause), onPressed: _controller.pause),
-        IconButton(tooltip: 'Abspielen', icon: const Icon(Icons.play_arrow), onPressed: _controller.play),
-      ]),
-    ]);
+    return Column(
+      children: [
+        Expanded(
+          child: Center(
+            child: AspectRatio(
+              aspectRatio: _controller.value.aspectRatio,
+              child: VideoPlayer(_controller),
+            ),
+          ),
+        ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            IconButton(
+              tooltip: 'Von Anfang an',
+              icon: const Icon(Icons.replay),
+              onPressed: () async {
+                await _controller.seekTo(Duration.zero);
+                if (mounted) await _controller.play();
+              },
+            ),
+            IconButton(
+              tooltip: 'Pause',
+              icon: const Icon(Icons.pause),
+              onPressed: _controller.pause,
+            ),
+            IconButton(
+              tooltip: 'Abspielen',
+              icon: const Icon(Icons.play_arrow),
+              onPressed: _controller.play,
+            ),
+          ],
+        ),
+      ],
+    );
   }
 }
 
@@ -1082,6 +1210,6 @@ class _StaticWaveformPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_StaticWaveformPainter oldDelegate) => oldDelegate.progress != progress;
+  bool shouldRepaint(_StaticWaveformPainter oldDelegate) =>
+      oldDelegate.progress != progress;
 }
-

@@ -30,7 +30,7 @@ export function onboardingDetails(profile:Profile, input:{country:string; email:
   return details;
 }
 
-function appOrigin(requested:unknown, host?:string) {
+export function appOrigin(requested:unknown, host?:string) {
   const project = activeProjectId();
   const configured = new URL(process.env.APP_URL || 'https://'+project+'.web.app').origin;
   if (typeof requested !== 'string') return configured;

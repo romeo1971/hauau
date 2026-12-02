@@ -619,24 +619,122 @@ function refreshOverview(){
 el('refresh').append(button('Aktualisieren',refreshOverview));el('appoint').append(button('Admin ernennen',async()=>{await call('appoint',{email:el('adminEmail').value});el('adminEmail').value='';status('Admin ernannt.');}));
 let historyGeneration=0;
 const walletActions={gift:'Credits schenken',premium:el('giftForm').operation.querySelector('[value=premium]').textContent,debit:'Credits abziehen',freeze:'Guthaben sperren',unfreeze:'Guthaben freigeben',holdPayout:'Auszahlungen sperren',releasePayout:'Auszahlungen freigeben'};
-const monthCount=months=>new Intl.NumberFormat(document.documentElement.lang,{style:'unit',unit:'month',unitDisplay:'long'}).format(months);
+const giftUnits={days:'day',weeks:'week',months:'month'};
+const giftUnitOf=gift=>Object.keys(giftUnits).find(unit=>gift[unit]!=null);
+const giftCountLabel=(unit,count)=>new Intl.NumberFormat(document.documentElement.lang,{style:'unit',unit:giftUnits[unit],unitDisplay:'long'}).format(count);
 const giftDeadline=ms=>(shopLabels['storage.giftUntil']??'Premium · {date}').replace('{date}',new Date(ms).toLocaleDateString(document.documentElement.lang));
-async function walletHistory(after){
-  const generation=++historyGeneration;
-  const {items,more}=await call('walletHistory',{after:after??null});
-  if(generation!==historyGeneration)return;
-  if(!after)el('walletLog').replaceChildren();
-  for(const row of items){
-    const detail=node('article');
-    detail.append(node('strong',walletActions[row.action]+' · '+row.email),
-      node('p',new Date(row.at).toLocaleString('de-DE')+' · '+(row.action==='premium'
-        ? monthCount(row.months)+' · '+giftDeadline(row.giftUntil)
-        : row.credits+' Credits · Guthaben danach '+row.balanceAfter)),
-      node('small',row.issuer+' · '+row.id+(row.reason?' · '+row.reason:'')));
-    el('walletLog').append(detail);
-  }
-  el('walletPages').replaceChildren(...(more?[button('Weitere Buchungen',()=>walletHistory(items.at(-1).id))]:[]));
+const historyLocale=document.documentElement.lang;
+const bookingTime=new Intl.DateTimeFormat(historyLocale,{dateStyle:'short',timeStyle:'medium'});
+const periodDate=new Intl.DateTimeFormat(historyLocale,{dateStyle:'short'});
+const periodTime=new Intl.DateTimeFormat(historyLocale,{dateStyle:'short',timeStyle:'short'});
+const creditCount=new Intl.NumberFormat(historyLocale);
+function historyTime(ms,format){
+  if(!Number.isFinite(ms))return document.createTextNode('—');
+  const time=node('time',format.format(ms));
+  time.dateTime=new Date(ms).toISOString();
+  return time;
 }
+function renderHistory(items,operation){
+  const body=el('walletLog');
+  body.replaceChildren();
+  if(!items.length){
+    const empty=body.insertRow().insertCell();
+    empty.colSpan=2+Number(!el('historyAmount').hidden)+Number(!el('historyPeriod').hidden);
+    empty.textContent=shopLabels['adminGifts.empty']??'Keine Buchungen';
+  }
+  for(const row of items){
+    const tr=node('tr'), booked=node('td');
+    let period;
+    if(operation==='premium'){
+      const unit=giftUnitOf(row);
+      const amount=node('td','+'+giftCountLabel(unit,row[unit]));
+      amount.className='history-gift';
+      tr.append(amount);
+      period=node('td');
+      // Older API responses omit start. Days and weeks have a fixed UTC length.
+      const days=row.days??(row.weeks==null?undefined:7*row.weeks);
+      const start=row.start??(days==null?undefined:row.giftUntil-days*86400000);
+      period.append(historyTime(start,periodDate),' – ',historyTime(row.giftUntil,periodTime));
+    }else if(operation==='gift'||operation==='debit'){
+      const debit=operation==='debit';
+      const amount=node('td',(debit?'−':'+')+creditCount.format(row.credits));
+      amount.className=debit?'history-debit':'history-gift';
+      tr.append(amount);
+    }
+    booked.append(historyTime(row.at,bookingTime));
+    tr.append(booked);
+    if(period)tr.append(period);
+    tr.append(node('td',row.email));
+    body.append(tr);
+  }
+}
+const historyFilters=el('historyFilters'), historyPages=[];
+for(const option of el('giftForm').operation.options){
+  const choice=option.cloneNode(true);
+  choice.defaultSelected=choice.value==='premium';
+  el('historyOperation').append(choice);
+}
+let historyIndex=0,historyKey='';
+function resetHistory(){
+  ++historyGeneration;
+  historyKey='';
+  historyPages.length=0;
+  historyIndex=0;
+  el('walletLog').replaceChildren();
+  el('walletPrev').disabled=el('walletNext').disabled=true;
+  el('walletPage').textContent='1';
+}
+async function fetchHistoryPage(query,generation){
+  let page=await call('walletHistory',query);
+  if(page.operation===query.operation&&page.pageSize===query.pageSize)return page;
+  // Previously deployed versions may apply only the date or page-size filters.
+  const items=[];
+  while(generation===historyGeneration){
+    items.push(...page.items.filter(row=>(row.action??'gift')===query.operation&&
+      (query.from==null||row.at>=query.from)&&(query.until==null||row.at<query.until)));
+    if(items.length>query.pageSize||!page.more||!page.items.length)break;
+    const last=page.items.at(-1);
+    if(query.from!=null&&last.at<query.from)break;
+    page=await call('walletHistory',{...query,after:last.id});
+  }
+  return {items:items.slice(0,query.pageSize),more:items.length>query.pageSize};
+}
+async function walletHistory(index=historyIndex){
+  const {operation,from,through,pageSize}=historyFilters.elements;
+  const key=[operation.value,from.value,through.value,pageSize.value].join('|');
+  if(historyKey!==key){resetHistory();historyKey=key;index=0;}
+  el('historyAmount').hidden=!['premium','gift','debit'].includes(operation.value);
+  el('historyPeriod').hidden=operation.value!=='premium';
+  through.min=from.value;
+  if(!historyFilters.reportValidity())return;
+  const generation=++historyGeneration;
+  el('walletPrev').disabled=el('walletNext').disabled=true;
+  try{
+    if(!historyPages[index]){
+      const end=through.value?new Date(through.value+'T00:00:00'):null;
+      if(end)end.setDate(end.getDate()+1);
+      const query={operation:operation.value,from:from.value?new Date(from.value+'T00:00:00').getTime():null,
+        until:end?.getTime()??null,pageSize:Number(pageSize.value),after:index?historyPages[index-1].items.at(-1).id:null};
+      const page=await fetchHistoryPage(query,generation);
+      if(generation!==historyGeneration)return;
+      historyPages[index]=page;
+    }
+    historyIndex=index;
+    renderHistory(historyPages[index].items,operation.value);
+    el('walletPage').textContent=String(index+1);
+  }catch(error){
+    if(generation===historyGeneration)status(error.message);
+  }finally{
+    if(generation===historyGeneration){
+      el('walletPrev').disabled=historyIndex===0;
+      el('walletNext').disabled=!historyPages[historyIndex]?.more;
+    }
+  }
+}
+historyFilters.onchange=()=>walletHistory(0);
+historyFilters.onsubmit=event=>{event.preventDefault();walletHistory(0);};
+el('walletPrev').onclick=()=>walletHistory(historyIndex-1);
+el('walletNext').onclick=()=>walletHistory(historyIndex+1);
 async function loadPayoutPolicy(){
   const {tariff}=await call('payoutTariff');
   el('feePolicy').textContent=tariff?'Hinterlegter Stripe-Vertragstarif':'Der Auszahlungstarif ist noch offen.';
@@ -654,15 +752,30 @@ function enableCreditGifts(user) {
   const form=el('giftForm'), submit=form.querySelector('button');
   const storageKey='hauau.creditGift.'+user.auth.app.options.projectId+'.'+user.uid;
   let pending=JSON.parse(sessionStorage.getItem(storageKey));
+  function showCounts() {
+    const unit=form.giftUnit.value;
+    const max=Number(form.giftUnit.selectedOptions[0].dataset.max);
+    const count=pending?.[unit]??Number(form.giftCount.value);
+    const options=Array.from({length:max},(_,i)=>new Option(String(i+1),String(i+1)));
+    // A retry can refer to an older month grant above today's selection limit.
+    if(pending&&count>max)options.push(new Option(String(count),String(count)));
+    form.giftCount.replaceChildren(...options);
+    form.giftCount.value=String(count>=1&&(count<=max||pending)?count:1);
+  }
   function showPending() {
-    form.recipient.readOnly=form.credits.readOnly=form.months.readOnly=!!pending;
+    form.recipient.readOnly=form.credits.readOnly=!!pending;
     form.operation.disabled=form.reason.readOnly=!!pending;
     submit.textContent=pending?'Buchung prüfen und abschließen':'Buchung bestätigen';
-    if(pending){form.recipient.value=pending.email;form.credits.value=pending.credits;form.months.value=pending.months??'';form.operation.value=pending.operation??'gift';form.reason.value=pending.reason??'';}
+    if(pending){form.recipient.value=pending.email;form.credits.value=pending.credits;form.operation.value=pending.operation??'gift';form.reason.value=pending.reason??'';}
     const premium=form.operation.value==='premium';
     form.credits.disabled=!['gift','debit'].includes(form.operation.value);
     form.credits.closest('label').hidden=premium;
-    form.months.disabled=form.months.closest('label').hidden=!premium;
+    form.giftUnit.closest('.gift-duration').hidden=!premium;
+    form.giftUnit.disabled=form.giftCount.disabled=!premium||!!pending;
+    if(premium){
+      if(pending)form.giftUnit.value=giftUnitOf(pending);
+      showCounts();
+    }
     form.reason.required=form.operation.value!=='gift'&&!premium;
   }
   el('walletLookup').replaceChildren(button('Guthaben der eingegebenen E-Mail prüfen',async()=>{
@@ -673,6 +786,7 @@ function enableCreditGifts(user) {
       ' auszahlbar.'+(row.frozen?' Guthaben gesperrt.':'')+(row.payoutHold?' Auszahlung gesperrt.':''));
   }));
   form.operation.onchange=showPending;
+  form.giftUnit.onchange=showCounts;
   showPending();
   form.onsubmit=async event=>{
     event.preventDefault();
@@ -680,13 +794,12 @@ function enableCreditGifts(user) {
     const email=form.recipient.value.trim().toLowerCase(), credits=form.credits.disabled?0:form.credits.valueAsNumber;
     const operation=form.operation.value,reason=form.reason.value.trim();
     if(!Number.isSafeInteger(credits)||(!form.credits.disabled&&credits<1)){status('Bitte eine positive ganze Creditanzahl eingeben.');return;}
-    const premium=operation==='premium',months=form.months.valueAsNumber;
-    if(premium&&(!form.months.reportValidity()||!Number.isSafeInteger(months)))return;
-    const amount=premium?monthCount(months):credits?credits+' Credits':'';
+    const premium=operation==='premium',unit=form.giftUnit.value,count=Number(form.giftCount.value);
+    const amount=premium?giftCountLabel(unit,count):credits?credits+' Credits':'';
     if(!pending&&!window.confirm([walletActions[operation],email,amount].filter(Boolean).join(' · ')+'?'))return;
     submit.disabled=true;
     try {
-      pending??={id:crypto.randomUUID(),email,credits,operation,reason,...(premium&&{months})};
+      pending??={id:crypto.randomUUID(),email,credits,operation,reason,...(premium&&{[unit]:count})};
       sessionStorage.setItem(storageKey,JSON.stringify(pending));
       showPending();
       const receipt=await call('giftCredits',pending);
@@ -695,6 +808,8 @@ function enableCreditGifts(user) {
       if(currentUser!==user.uid)return;
       form.reset();
       status(premium?email+' · '+giftDeadline(receipt.giftUntil):'Buchung bestätigt. Guthaben danach: '+receipt.balanceAfter.toLocaleString('de-DE')+' Credits.');
+      el('historyOperation').value=operation;
+      resetHistory();
       await walletHistory();
     } catch(error) {
       if(['functions/not-found','functions/failed-precondition','functions/invalid-argument','functions/permission-denied'].includes(error.code)){
@@ -755,8 +870,8 @@ adminSession(async (user,current)=>{
   }
 },shopLabels,()=>{
   currentUser=undefined;
-  ++historyGeneration;
-  el('walletLog').replaceChildren();el('walletPages').replaceChildren();
+  historyFilters.reset();
+  resetHistory();
   el('giftForm').reset();el('giftForm').querySelector('button').disabled=false;
   chatAdStats.reset();
   curator.resetPreview();clips.reset();connections.reset();

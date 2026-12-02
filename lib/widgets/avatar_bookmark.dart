@@ -1,8 +1,11 @@
 import 'package:flutter/foundation.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../services/localization_service.dart';
+import '../services/owner_start_session.dart';
 import '../theme/app_theme.dart';
 
 class AvatarFavorites extends ChangeNotifier {
@@ -13,6 +16,46 @@ class AvatarFavorites extends ChangeNotifier {
   bool saving(String id) => _pending.containsKey(id);
   bool selected(String id) =>
       _pending[id]?.selected ?? (_confirmed?.contains(id) == true);
+
+  void acceptProfile(DocumentSnapshot<Map<String, dynamic>> doc) {
+    if (doc.metadata.isFromCache || doc.metadata.hasPendingWrites) return;
+    final ids = doc.data()?['favoriteAvatarIds'] as List?;
+    accept(ids?.whereType<String>().toSet() ?? {});
+  }
+
+  Future<void> toggleForViewer(BuildContext context, String id) async {
+    final login = currentOwnerLogin();
+    if (login == null ||
+        FirebaseAuth.instance.currentUser?.isAnonymous != false) {
+      await Navigator.of(context).pushNamed('/sign-in');
+      return;
+    }
+    try {
+      await toggle(
+        id,
+        (selected) => FirebaseFirestore.instance
+            .collection('users')
+            .doc(login.uid)
+            .update({
+              'favoriteAvatarIds': selected
+                  ? FieldValue.arrayUnion([id])
+                  : FieldValue.arrayRemove([id]),
+            }),
+      );
+    } catch (_) {
+      if (context.mounted && currentOwnerLogin() == login) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.read<LocalizationService>().t(
+                'avatars.details.saveFailed',
+              ),
+            ),
+          ),
+        );
+      }
+    }
+  }
 
   void accept(Set<String> ids) {
     for (final entry in _pending.entries) {

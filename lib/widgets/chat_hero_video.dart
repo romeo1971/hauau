@@ -4,6 +4,19 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:video_player/video_player.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
+import '../web/web_helpers.dart' as web;
+
+String? heroVideoSourceUrl(Object? source) {
+  if (source is! String) return null;
+  final url = source.trim();
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      !uri.hasAuthority ||
+      uri.host.isEmpty ||
+      !(uri.isScheme('https') || uri.isScheme('http')))
+    return null;
+  return url;
+}
 
 class HeroMediaToggle extends StatelessWidget {
   const HeroMediaToggle({
@@ -142,6 +155,7 @@ class HeroMediaPosition {
 /// Plays the selected profile clip silently, without opening a live session.
 class ChatHeroVideo extends StatefulWidget {
   final String url;
+  final ValueChanged<bool>? onPlayableChanged;
   final bool active;
   final Widget fallback;
   final HeroMediaPosition? resume;
@@ -153,6 +167,7 @@ class ChatHeroVideo extends StatefulWidget {
     required this.url,
     required this.active,
     required this.fallback,
+    this.onPlayableChanged,
     this.resume,
     this.avatarId = '',
     this.videos,
@@ -171,6 +186,7 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
   bool _visible = false;
   bool _foreground = true;
   bool _reportedPlaying = false;
+  bool? _reportedPlayable;
   bool _retriedAttachment = false;
 
   bool get _wantsPlayback =>
@@ -181,9 +197,28 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
       state == AppLifecycleState.resumed ||
       (kIsWeb && state == AppLifecycleState.inactive);
 
+  void _reportPlayable(_HeroClip clip) {
+    if (!clip.initialized && !clip.failed) return;
+    final playable = clip.initialized && !clip.controller.value.hasError;
+    if (_reportedPlayable == playable) return;
+    _reportedPlayable = playable;
+    // A cached player can already be ready during the parent's build.
+    scheduleMicrotask(() {
+      if (!mounted ||
+          _clip != clip ||
+          clip.viewer != this ||
+          _reportedPlayable != playable) {
+        return;
+      }
+      widget.onPlayableChanged?.call(playable);
+      if (!playable) setState(() {});
+    });
+  }
+
   void _onPlaybackChanged() {
     final clip = _clip;
     if (clip == null || clip.viewer != this) return;
+    _reportPlayable(clip);
     final value = clip.controller.value;
     final interrupted = _reportedPlaying && !value.isPlaying;
     _reportedPlaying = value.isPlaying;
@@ -219,6 +254,7 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
   void _release(ChatHeroVideo previous) {
     final clip = _clip;
     _clip = null;
+    _reportedPlayable = null;
     if (clip == null) return;
     clip.controller.removeListener(_onPlaybackChanged);
     if (clip.viewer != this) return;
@@ -237,7 +273,9 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
     await clip.ready;
     if (!mounted || clip.viewer != this || _clip != clip) return;
     if (clip.initialized && clip.controller.value.position == Duration.zero) {
-      final position = widget.resume?.forUrl(widget.url) ?? Duration.zero;
+      final position =
+          widget.resume?.forUrl(widget.url) ??
+          web.privateReloadVideoPosition(widget.avatarId, widget.url);
       if (position > Duration.zero &&
           position < clip.controller.value.duration) {
         try {
@@ -293,12 +331,18 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
       _retriedAttachment = false;
       _reportedPlaying = clip.controller.value.isPlaying;
       clip.controller.addListener(_onPlaybackChanged);
-      if (!clip.initialized) {
+      final restorePrepared =
+          clip.initialized &&
+          clip.controller.value.position == Duration.zero &&
+          (widget.resume?.forUrl(widget.url) ?? Duration.zero) > Duration.zero;
+      if (!clip.initialized || restorePrepared) {
         unawaited(_whenReady(clip));
         return;
       }
     }
-    if (clip.viewer != this || !clip.initialized) return;
+    if (clip.viewer != this) return;
+    _reportPlayable(clip);
+    if (!clip.initialized || clip.controller.value.hasError) return;
     final video = clip.controller;
     final play = _foreground && widget.active && widget.modeReady;
     if (play != video.value.isPlaying) {
@@ -341,11 +385,7 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
           ),
         Offstage(
           key: const ValueKey('hero-photo'),
-          offstage:
-              !widget.modeReady ||
-              (widget.active &&
-                  clip?.failed != true &&
-                  video?.value.hasError != true),
+          offstage: playable && widget.modeReady && widget.active,
           child: SizedBox.expand(child: widget.fallback),
         ),
       ],

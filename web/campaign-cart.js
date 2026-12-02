@@ -161,5 +161,9 @@ export function completeCartOrder(order,returnCampaign){
   const rows=recentPurchases(),at=Date.now();
   for(const id of new Set(pending.media||pending.ids))rows.push({id,guest:pending.guest,at});
   try{localStorage.setItem(recentKey,JSON.stringify(rows));}catch{}
+  if(pending.avatarAttempt){
+    const active=sessionStorage.getItem(pending.avatarAttempt)?.split(':').pop();
+    if(active && active===sessionStorage.getItem(pending.attempt))sessionStorage.removeItem(pending.avatarAttempt);
+  }
   sessionStorage.removeItem(pending.attempt);sessionStorage.removeItem(entry);
 }

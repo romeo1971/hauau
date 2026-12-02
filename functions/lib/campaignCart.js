@@ -46,6 +46,7 @@ const mediaPricing_1 = require("./mediaPricing");
 const marketWallet_1 = require("./marketWallet");
 const sellerDisclosure_1 = require("./sellerDisclosure");
 const mediaTimeline_1 = require("./mediaTimeline");
+const sellerOnboarding_1 = require("./sellerOnboarding");
 const mediaCheckout_1 = require("./mediaCheckout");
 const mediaCheckoutReservation_1 = require("./mediaCheckoutReservation");
 const mediaMoment_1 = require("./mediaMoment");
@@ -74,17 +75,22 @@ async function checkRecent(tx, uid, line, receipt, confirmed) {
 function checkoutBase() {
     return (process.env.APP_URL || 'https://' + (0, config_1.activeProjectId)() + '.web.app').replace(/\/$/, '');
 }
-async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStripe, ip = 'local') {
-    var _a;
+async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStripe, ip = 'local', origin) {
+    var _a, _b;
+    const avatarCheckout = (data === null || data === void 0 ? void 0 : data.action) === 'startAvatarGuest';
+    if (avatarCheckout && (uid || data.method !== 'stripe' || data.campaignId))
+        throw fail('Gastzahlung nur für öffentliche Avatar-Angebote möglich.');
     if (!/^[\da-f-]{36}$/.test(data === null || data === void 0 ? void 0 : data.requestId) || !Array.isArray(data.items) || !data.items.length || data.items.length > 4 ||
         !['stripe', 'credits'].includes(data.method))
         throw fail('Ungültiger Warenkorb.');
     const method = data.method;
     if (method === 'credits' && !uid)
         throw new functions.https.HttpsError('unauthenticated', 'Für Credits bitte anmelden.');
-    const campaign = (0, campaignOffers_1.campaignRef)(data.campaignId);
+    const campaign = avatarCheckout ? null : (0, campaignOffers_1.campaignRef)(data.campaignId);
     const ref = cartRef((0, mediaPricing_1.mediaKey)(['cart', uid || 'guest', data.requestId]));
     const positioned = data.items.some((i) => (i === null || i === void 0 ? void 0 : i.position) !== undefined);
+    if (avatarCheckout && (positioned || data.items.some((i) => !(i === null || i === void 0 ? void 0 : i.playlistId) || !i.itemId || i.campaignId)))
+        throw fail('Veröffentlichter Titel fehlt.');
     if (data.items.some((i) => !i || typeof i !== 'object' || (positioned &&
         (!Number.isInteger(i.position) || i.position < 1 || i.position > 4 || !validKey(i.version)))))
         throw fail('Ungültige Platzzuordnung.');
@@ -92,13 +98,13 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
         throw fail('Platz mehrfach ausgewählt.');
     const inputs = [...data.items].sort((a, b) => positioned ? a.position - b.position : String(a.documentId).localeCompare(String(b.documentId)));
     // Keep the original signature for clients resuming an existing checkout without positions.
-    const signature = (0, mediaPricing_1.mediaKey)([campaign.id, method, ...inputs.map(i => JSON.stringify([i.avatarId, i.documentId, i.mediaType, i.mediaId,
-            i.amount, i.currency, i.expectedCredits, i.sellerRevision, i.deliveryConsent, ...(positioned ? [i.position, i.version] : [])]))]);
+    const signature = (0, mediaPricing_1.mediaKey)([(_a = campaign === null || campaign === void 0 ? void 0 : campaign.id) !== null && _a !== void 0 ? _a : 'avatar-guest', method, ...inputs.map(i => JSON.stringify([i.avatarId, i.documentId, i.mediaType, i.mediaId,
+            i.amount, i.currency, i.expectedCredits, i.sellerRevision, i.deliveryConsent, ...(positioned ? [i.position, i.version] : []), ...(avatarCheckout ? [i.playlistId, i.itemId] : [])]))]);
     const cart = await db().runTransaction(async (tx) => {
-        var _a, _b, _c;
+        var _a, _b, _c, _d, _e;
         const old = (await tx.get(ref)).data();
         if (old) {
-            if (old.signature !== signature || old.uid !== (uid || null) ||
+            if (old.signature !== signature || old.campaign !== ((_a = campaign === null || campaign === void 0 ? void 0 : campaign.id) !== null && _a !== void 0 ? _a : null) || old.uid !== (uid || null) ||
                 (method === 'stripe' && old.currency === 'eur' && (data.expectedTotal !== undefined || old.processingCents) && data.expectedTotal !== old.total))
                 throw fail('Warenkorb wurde geändert.');
             if (['expired', 'review'].includes(old.state) || (old.state === 'open' && Date.now() / 1000 >= old.expires))
@@ -110,15 +116,21 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
         const hour = Math.floor(Date.now() / 3600000), count = limit.get('hour') === hour ? limit.get('count') : 0;
         if (count >= 30)
             throw new functions.https.HttpsError('resource-exhausted', 'Bitte später erneut versuchen.');
-        const snap = await tx.get(campaign);
-        const deadline = Math.min(Date.now() + 86400000, ((_a = snap.data()) === null || _a === void 0 ? void 0 : _a.end) || 0);
+        const expiresTomorrow = Date.now() + 86400000;
+        const deadline = campaign ? Math.min(expiresTomorrow, ((_b = (await tx.get(campaign)).data()) === null || _b === void 0 ? void 0 : _b.end) || 0) : expiresTomorrow;
         const lines = [], keys = new Set();
         for (const input of inputs) {
-            const offer = (0, mediaPricing_1.campaignPrice)(await (0, mediaPricing_1.readMediaOffer)(tx, input));
+            const current = await (0, mediaPricing_1.readMediaOffer)(tx, input);
+            const offer = campaign ? (0, mediaPricing_1.campaignPrice)(current) : current;
             if (positioned ? input.version !== (0, campaignSeats_1.sourceVersion)(offer) : keys.has(offer.key))
                 throw fail('Medium geändert oder mehrfach ausgewählt.');
-            if (!await (0, campaignOffers_1.campaignAccess)(tx, campaign.id, offer, undefined, input.position))
-                throw fail('Angebot an diesem Platz nicht verfügbar.');
+            if (campaign) {
+                if (!await (0, campaignOffers_1.campaignAccess)(tx, campaign.id, offer, undefined, input.position))
+                    throw fail('Angebot an diesem Platz nicht verfügbar.');
+            }
+            else if (!(await (0, mediaTimeline_1.publishedItems)(tx, null, offer.avatar, input, offer)).length) {
+                throw fail('Dieses Angebot ist im öffentlichen Avatar-Profil nicht mehr verfügbar.');
+            }
             keys.add(offer.key);
             (0, mediaPricing_1.checkMediaQuote)(offer, input.amount, input.currency);
             if (uid && offer.sellerId === uid && offer.cents)
@@ -127,12 +139,12 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
             if (offer.cents)
                 (0, mediaTimeline_1.requireReadySeller)(profile);
             const consent = offer.cents ? (0, marketWallet_1.digitalConsent)(input, (0, sellerDisclosure_1.quotedSeller)(profile, input.sellerRevision)) : null;
-            const unit = method === 'credits' ? (0, mediaPricing_1.checkedCreditPrice)(offer, input.expectedCredits) : offer.cents ? (0, mediaPricing_1.stripeUnitAmount)(offer, offer.currency === 'eur' ? 1 : 200) : 0;
+            const unit = method === 'credits' ? (0, mediaPricing_1.checkedCreditPrice)(offer, input.expectedCredits) : offer.cents ? (0, mediaPricing_1.stripeUnitAmount)(offer, campaign && offer.currency === 'eur' ? 1 : 200) : 0;
             const original = (0, mediaMoment_1.creditSourcePath)(offer);
             if (!original)
                 throw fail('Die Datei steht für einen geschützten Download nicht bereit.');
             const existing = lines.find(l => l.key === offer.key);
-            const generation = (_b = existing === null || existing === void 0 ? void 0 : existing.generation) !== null && _b !== void 0 ? _b : String((await (0, mediaMoment_1.creditSourceMetadata)(original)).generation);
+            const generation = (_c = existing === null || existing === void 0 ? void 0 : existing.generation) !== null && _c !== void 0 ? _c : String((await (0, mediaMoment_1.creditSourceMetadata)(original)).generation);
             const { avatar, ...rest } = offer;
             const line = { ...rest, ...(positioned && { position: input.position }),
                 ...(method === 'stripe' && unit > 0 && { issuer: profile.stripeConnectAccountId }),
@@ -146,19 +158,20 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
             }
             lines.push(line);
         }
-        const currency = method === 'credits' ? 'eur' : (((_c = lines.find(l => l.unit)) === null || _c === void 0 ? void 0 : _c.currency) || lines[0].currency);
+        const currency = method === 'credits' ? 'eur' : (((_d = lines.find(l => l.unit)) === null || _d === void 0 ? void 0 : _d.currency) || lines[0].currency);
         if (method === 'stripe' && lines.some(l => l.unit && l.currency !== currency))
             throw fail('Für eine Kartenzahlung müssen die Medien dieselbe Währung haben.');
         const subtotal = lines.reduce((sum, l) => sum + l.unit, 0), expires = Math.floor(deadline / 1000);
         if (method === 'stripe' && currency === 'eur' && subtotal < 50)
             throw fail('Kartenzahlung ist ab 0,50 € Warenwert möglich.');
-        const processingCents = method === 'stripe' ? (0, campaignCartAmounts_1.euroProcessingCents)(subtotal, currency) : 0;
+        const processingCents = campaign && method === 'stripe' ? (0, campaignCartAmounts_1.euroProcessingCents)(subtotal, currency) : 0;
         const total = subtotal + processingCents;
-        if (processingCents && data.expectedTotal !== total)
+        if ((processingCents || avatarCheckout) && data.expectedTotal !== total)
             throw fail('Der Gesamtpreis hat sich geändert. Bitte die Kasse neu laden.');
         if (!Number.isSafeInteger(total) || method === 'stripe' && (!total || expires <= Date.now() / 1000 + 1810))
             throw fail('Kartenzahlung für diese Auswahl nicht verfügbar.');
-        const result = { minimumFeeCents: marketWallet_1.mediaMinimumFeeCents, uid: uid || null, method, campaign: campaign.id, signature, lines, total, currency, base: checkoutBase(), expires, state: 'open' };
+        const result = { minimumFeeCents: marketWallet_1.mediaMinimumFeeCents, uid: uid || null, method, campaign: (_e = campaign === null || campaign === void 0 ? void 0 : campaign.id) !== null && _e !== void 0 ? _e : null, signature, lines, total, currency, base: checkoutBase(),
+            ...(avatarCheckout && { returnBase: (0, sellerOnboarding_1.appOrigin)(data.origin, origin) }), expires, state: 'open' };
         if (processingCents)
             result.processingCents = processingCents;
         tx.create(ref, { ...result, createdAt: now() });
@@ -169,8 +182,9 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
         tx.set(limitRef, { count: count + 1, hour }, { merge: true });
         return result;
     });
+    const purchasePage = (cart.returnBase || cart.base) + '/promotion.html?order=' + ref.id;
     if (cart.state === 'paid')
-        return { ok: true, order: ref.id, ...(cart.method === 'stripe' && { quotedTotal: cart.total }) };
+        return { ok: true, order: ref.id, ...(avatarCheckout && { purchasePage }), ...(cart.method === 'stripe' && { quotedTotal: cart.total }) };
     for (const line of new Map(cart.lines.map(l => [l.stage, l])).values()) {
         const original = (0, mediaMoment_1.creditSourcePath)(line);
         await (0, mediaMoment_1.stageCheckoutOriginal)(line, line.stage, await (0, mediaMoment_1.creditSourceMetadata)(original, line.generation));
@@ -217,27 +231,31 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
         });
         return { ok: true, order: ref.id };
     }
-    const stripe = client(), landing = cart.base + '/promotion.html?campaign=' + encodeURIComponent(cart.campaign);
+    const stripe = client(), base = cart.returnBase || cart.base;
+    const landing = base + '/promotion.html?' + (cart.campaign ? 'campaign=' + encodeURIComponent(cart.campaign) + '&' : '');
     const session = cart.session ? await stripe.checkout.sessions.retrieve(cart.session) : await stripe.checkout.sessions.create({
         ...(0, campaignInvoices_1.invoiceOptions)(cart.lines),
         mode: 'payment', payment_method_types: ['card'], expires_at: cart.expires,
         line_items: [...cart.lines.map(l => ({ quantity: 1, price_data: { currency: cart.currency, unit_amount: l.unit, product_data: { name: l.position ? 'Platz ' + l.position + ' · ' + l.mediaName : l.mediaName } } })),
             ...(cart.processingCents ? [{ quantity: 1, price_data: { currency: cart.currency, unit_amount: cart.processingCents, product_data: { name: campaignCartAmounts_1.processingDescription } } }] : [])],
         metadata: { type: 'campaign_cart', orderKey: ref.id },
-        success_url: landing + '&order=' + ref.id + '&checkout={CHECKOUT_SESSION_ID}', cancel_url: landing + '&cancelled=true'
+        success_url: landing + 'order=' + ref.id + '&checkout={CHECKOUT_SESSION_ID}',
+        cancel_url: cart.campaign ? landing + 'cancelled=true' : base + '/#/feed/' + encodeURIComponent(cart.lines[0].avatarId)
     }, { idempotencyKey: ref.id });
-    if (session.currency !== cart.currency || session.amount_total !== cart.total || ((_a = session.metadata) === null || _a === void 0 ? void 0 : _a.orderKey) !== ref.id)
+    if (session.currency !== cart.currency || session.amount_total !== cart.total || ((_b = session.metadata) === null || _b === void 0 ? void 0 : _b.orderKey) !== ref.id)
         throw fail('Der Zahlungsbetrag stimmt nicht mit der Bestellung überein.');
     await ref.update({ session: session.id });
     if (session.payment_status === 'paid') {
         await settleCampaignCart(session, stripe);
-        return { ok: true, order: ref.id, quotedTotal: cart.total };
+        return { ok: true, order: ref.id, quotedTotal: cart.total, ...(avatarCheckout && { purchasePage }) };
     }
     if (!session.url || session.status !== 'open')
         throw fail('Der Checkout ist abgelaufen.');
     return { url: session.url, order: ref.id, quotedTotal: cart.total };
 }
 function recordSale(tx, cart, line, id, cents, currency) {
+    if (!cart.campaign)
+        return;
     tx.create((0, campaignOffers_1.campaignRef)(cart.campaign).collection('sales').doc(id), { item: line.key, ...(line.position && { position: line.position }), ownerId: line.sellerId, cents, currency, at: now() });
 }
 function grant(tx, ref, cart, uid, i, receipt, buyer) {
@@ -375,7 +393,7 @@ async function claimCart(uid, key, email) {
     });
 }
 exports.campaignMediaCheckout = functions.runWith({ timeoutSeconds: 240 }).https.onCall(async (data, ctx) => {
-    var _a, _b, _c, _d, _e, _f, _g, _h;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
     if ((data === null || data === void 0 ? void 0 : data.action) === 'documents') {
         if (!validKey(data.order))
             throw fail('Ungültige Bestellung.');
@@ -405,6 +423,29 @@ exports.campaignMediaCheckout = functions.runWith({ timeoutSeconds: 240 }).https
             return { ...billed, pending: true };
         const doc = (0, campaignInvoices_1.sessionDocument)(session);
         return { ...billed, documents: doc ? [doc] : [], pending: !doc && Boolean(session.invoice || ((_e = session.invoice_creation) === null || _e === void 0 ? void 0 : _e.enabled)) };
+    }
+    if ((data === null || data === void 0 ? void 0 : data.action) === 'recoverGuests') {
+        if (!ctx.auth)
+            throw new functions.https.HttpsError('unauthenticated', 'Bitte anmelden.');
+        const user = await admin.auth().getUser(ctx.auth.uid);
+        if (user.disabled || !user.emailVerified || !user.email)
+            return { verified: false };
+        let query = db().collection('campaignMediaOrders').where('emailKey', '==', mailHash(user.email))
+            .orderBy(admin.firestore.FieldPath.documentId()).limit(25);
+        if (data.after != null) {
+            if (!validKey(data.after))
+                throw fail('Ungültige Seite.');
+            query = query.startAfter(data.after);
+        }
+        const page = await query.get();
+        let recovered = false;
+        for (const doc of page.docs) {
+            if (doc.get('state') === 'paid' && !doc.get('claimedBy') && !doc.get('uid')) {
+                await claimCart(user.uid, doc.id, user.email);
+                recovered = true;
+            }
+        }
+        return { verified: true, recovered, after: page.size === 25 ? page.docs[24].id : null };
     }
     if ((data === null || data === void 0 ? void 0 : data.action) === 'library') {
         if (!ctx.auth)
@@ -438,8 +479,10 @@ exports.campaignMediaCheckout = functions.runWith({ timeoutSeconds: 240 }).https
         const status = (await cartRef(data.order).get()).get('state');
         return { paid: status === 'paid', review: status === 'review' };
     }
-    if ((data === null || data === void 0 ? void 0 : data.action) !== 'start')
+    if ((data === null || data === void 0 ? void 0 : data.action) !== 'start' && (data === null || data === void 0 ? void 0 : data.action) !== 'startAvatarGuest')
         throw fail('Unbekannte Aktion.');
-    return startCampaignCart((_h = ctx.auth) === null || _h === void 0 ? void 0 : _h.uid, data, mediaCheckout_1.getMediaStripe, ctx.rawRequest.ip);
+    const anonymous = ((_k = (_j = (_h = ctx.auth) === null || _h === void 0 ? void 0 : _h.token) === null || _j === void 0 ? void 0 : _j.firebase) === null || _k === void 0 ? void 0 : _k.sign_in_provider) === 'anonymous';
+    const uid = data.action === 'startAvatarGuest' && anonymous ? undefined : (_l = ctx.auth) === null || _l === void 0 ? void 0 : _l.uid;
+    return startCampaignCart(uid, data, mediaCheckout_1.getMediaStripe, ctx.rawRequest.ip, ctx.rawRequest.get('origin'));
 });
 //# sourceMappingURL=campaignCart.js.map

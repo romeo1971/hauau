@@ -605,6 +605,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   }
 
   void _selectTab(int index) {
+    _exploreKey.currentState?.closePrivate();
     _selectedTabInAddress = true;
     setState(() {
       _activeChatAvatarId = null;
@@ -659,7 +660,14 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         _initialOnboarding == true &&
         _owner == _currentOwner &&
         (ModalRoute.isCurrentOf(context) == true || _openedDuringRoleCheck);
-    if (_checkingRole && !prepareAvatarList) {
+    // Load the public feed and its first portrait while the role check runs.
+    // _buildHome keeps the tab hidden until the destination is confirmed.
+    final prepareHome =
+        _currentIndex == 0 &&
+        _owner != null &&
+        _owner == _currentOwner &&
+        ModalRoute.isCurrentOf(context) == true;
+    if (_checkingRole && !prepareAvatarList && !prepareHome) {
       if (_currentIndex == 1 && _owner != null && _owner == _currentOwner) {
         return Scaffold(
           appBar: AppBar(
@@ -757,7 +765,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     final authenticated = owner != null && _currentOwner == owner;
     final showTabs =
         authenticated &&
-        (_currentIndex == 0 || onboarding.data == true) &&
+        (_currentIndex == 0 ||
+            _currentIndex == 2 ||
+            _currentIndex == HomeNavigationScreen._momentsIndex ||
+            onboarding.data == true) &&
         (!_checkingRole ||
             (_openedDuringRoleCheck &&
                 (_currentIndex == 1 ||
@@ -846,8 +857,15 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         }
       });
     }
+    final showFirstAvatarIntro =
+        authenticated &&
+        !showTabs &&
+        !showOwner &&
+        !onboarding.hasError &&
+        onboarding.data == false;
     return Scaffold(
       backgroundColor: Colors.black,
+      drawer: showFirstAvatarIntro ? const AppDrawer() : null,
       body: Stack(
         children: [
           // Haupt-Content: IndexedStack verhindert Neuaufbau beim Tab-Wechsel
@@ -935,10 +953,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                 ),
               ),
             )
-          else if (!showTabs &&
-              !showOwner &&
-              authenticated &&
-              onboarding.data == false)
+          else if (showFirstAvatarIntro)
             FirstAvatarIntro(
               onCreate: _createFirstAvatar,
               onReady: web.hasHomeStart || web.hasAvatarListStart
@@ -953,6 +968,19 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
               child: CircularProgressIndicator(color: AppColors.lightBlue),
             ),
 
+          if (showFirstAvatarIntro)
+            const PositionedDirectional(
+              top: 0,
+              start: 0,
+              child: SafeArea(
+                child: SizedBox(
+                  width: 56,
+                  height: 56,
+                  child: Center(child: DrawerButton(color: Colors.white)),
+                ),
+              ),
+            ),
+
           // Chat-Overlay (wenn aktiv)
           if (authenticated && _activeChatAvatarId != null)
             buildAvatarChatOverlay(
@@ -962,7 +990,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
             ),
         ],
       ),
-      bottomNavigationBar: showTabs || showOwner || listPreview
+      bottomNavigationBar: authenticated
           ? HomeTabBar(selected: _currentIndex, onSelect: _selectTab)
           : null,
     );

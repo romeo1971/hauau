@@ -99,6 +99,7 @@ main .primary, main button.primary, #invite button, #find button:first-child {
 .workspace .toggle-label { display:flex; align-items:center; gap:8px; }
 .workspace .row { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr)); gap:8px 16px; align-items:end; }
 .workspace .row label { min-width:0; }
+.gift-duration:not([hidden]) { display:grid; grid-template-columns:minmax(0,8rem) minmax(0,5rem); gap:.75rem; }
 .workspace .actions { gap:8px; margin-top:14px; }
 .workspace article { background:#171719; margin:12px 0; border:1px solid var(--line); overflow-wrap:anywhere; }
 .workspace article button { margin:3px; }
@@ -106,6 +107,28 @@ main .primary, main button.primary, #invite button, #find button:first-child {
 #packs .row + .row { border-top:1px solid var(--line); margin-top:10px; padding-top:10px; }
 #packs .row button { justify-self:start; margin-bottom:10px; }
 #walletLookup { margin-top:12px; }
+.wallet-history.block { padding:12px 14px; }
+.wallet-history.block h2 { margin:0 0 6px; font-size:.875rem; }
+#historyFilters, #walletPages { display:flex; flex-wrap:wrap; align-items:end; gap:4px 8px; }
+#historyFilters { margin-bottom:6px; column-gap:6px; }
+#historyFilters label { margin:0; gap:2px; font-size:.7rem; }
+#historyFilters :is(input,select) { width:auto; min-width:0; padding:3px 5px; font-size:.75rem; border-radius:4px; }
+#historyFilters input[type=date] { width:6.7rem; }
+#historyOperation { field-sizing:content; }
+#walletPages { margin-top:5px; align-items:center; font-size:.7rem; }
+#walletPages button { padding:3px 7px; font-size:.7rem; border-radius:4px; }
+.wallet-scroll { overflow-x:auto; }
+.wallet-history table { width:100%; border-collapse:collapse; text-align:start; font-size:.75rem; line-height:1.25; font-variant-numeric:tabular-nums; }
+.wallet-history :is(th,td) { text-align:start; vertical-align:top; padding:4px; border-bottom:1px solid var(--line); }
+.wallet-history th { color:var(--muted); font-weight:600; }
+.wallet-history :is(th,td):first-child { padding-inline-start:0; }
+.wallet-history :is(th,td):last-child { padding-inline-end:0; overflow-wrap:anywhere; }
+.wallet-history tr:last-child td { border-bottom:0; }
+.wallet-history .history-gift, .wallet-history .history-debit { white-space:nowrap; }
+.wallet-history .history-gift { color:#a0e5b4; }
+.wallet-history .history-debit { color:#ffa6aa; }
+.wallet-history td:has(time) { font-size:.625rem; }
+.wallet-history time { display:inline-block; }
 #giftForm input[name=months] { max-width:9rem; }
 #target p { color:var(--blue); }
 #tabs a:focus-visible, main :is(a,button,summary,input,textarea,select):focus-visible, .admin-header :focus-visible { outline:2px solid var(--blue); outline-offset:3px; }

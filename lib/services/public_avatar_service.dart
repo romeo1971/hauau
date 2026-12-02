@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
@@ -12,6 +13,10 @@ typedef PublicAvatarPage = ({List<AvatarData> items, String? next});
 
 class PrivateChatUnavailable implements Exception {
   const PrivateChatUnavailable();
+}
+
+class PrivateChatOffline implements Exception {
+  const PrivateChatOffline();
 }
 
 /// Rechecks long subscriptions in intervals that also fit browser timers.
@@ -77,6 +82,9 @@ class PublicAvatarPages {
     this.complete = false,
     this.oneRequestPerPage = false,
     this.emptyHint,
+    this.startupPage,
+    this.liveProfile,
+    this.refreshLiveProfile,
   });
 
   // True when the revision document exists. Each later event invalidates all pages.
@@ -85,6 +93,10 @@ class PublicAvatarPages {
   final bool complete;
   final bool oneRequestPerPage;
   final PublicDirectoryEmptyHint? emptyHint;
+  final List<AvatarData>? Function()? startupPage;
+  final Stream<AvatarData?>? Function()? liveProfile;
+  final void Function()? refreshLiveProfile;
+  StreamSubscription<AvatarData?>? _live;
   late final _results = StreamController<List<AvatarData>?>.broadcast(
     onListen: _listen,
     onCancel: _stop,
@@ -107,11 +119,10 @@ class PublicAvatarPages {
       }
     }
   }, isBroadcast: true);
-  List<AvatarData>? get initialData => _subscription != null
+  List<AvatarData>? get initialData => _subscription != null || _live != null
       ? _latest
-      : emptyHint?.hasConfirmedEmpty == true
-      ? const []
-      : null;
+      : startupPage?.call() ??
+            (emptyHint?.hasConfirmedEmpty == true ? const [] : null);
   StreamSubscription<bool>? _subscription;
   final _items = <String, AvatarData>{};
   final _cursors = <String>{};
@@ -123,6 +134,30 @@ class PublicAvatarPages {
 
   void _listen() {
     final version = ++_subscriptionVersion;
+    final stream = liveProfile?.call();
+    if (stream != null) {
+      _live = stream.listen(
+        (profile) {
+          if (version == _subscriptionVersion) {
+            _results.add(_latest = profile == null ? null : [profile]);
+          }
+        },
+        onError: (Object error, StackTrace stack) {
+          if (version == _subscriptionVersion) _fail(error, stack);
+        },
+        onDone: () {
+          if (version != _subscriptionVersion) return;
+          _live = null;
+          _results.add(_latest = null);
+          _listenDirectory(version);
+        },
+      );
+      return;
+    }
+    _listenDirectory(version);
+  }
+
+  void _listenDirectory(int version) {
     var firstRevision = true;
     final restored = initialData;
     if (restored != null) _results.add(_latest = restored);
@@ -131,7 +166,10 @@ class PublicAvatarPages {
         if (version != _subscriptionVersion) return;
         _reset();
         if (!firstRevision) emptyHint?.clear();
-        if (!firstRevision || restored == null) {
+        if (!firstRevision ||
+            restored == null ||
+            (startupPage != null && startupPage!() == null)) {
+          _latest = null;
           _results.add(null);
         } else {
           _latest = restored;
@@ -176,6 +214,8 @@ class PublicAvatarPages {
 
   void _stop() {
     ++_subscriptionVersion;
+    unawaited(_live?.cancel());
+    _live = null;
     unawaited(_subscription?.cancel());
     _subscription = null;
     _wantedPages = 1;
@@ -196,6 +236,17 @@ class PublicAvatarPages {
   }
 
   bool get hasMore => _next != null;
+
+  /// Refresh a single open profile while keeping its confirmed view on screen.
+  void refreshProfile() {
+    if (_busy || !_results.hasListener) return;
+    if (_live != null) {
+      refreshLiveProfile?.call();
+      return;
+    }
+    _reset();
+    unawaited(_load());
+  }
 
   Future<void> _load() async {
     final version = _revision;
@@ -245,11 +296,65 @@ class PublicAvatarPages {
 }
 
 class PublicAvatarService {
+  /// On a private deep link the authorized playback response also contains the
+  /// public card and hero. Keep it within this visit and sign-in session.
+  static PublicAvatarPages privateEntry(String id) {
+    final auth = FirebaseAuth.instance;
+    final user = auth.currentUser;
+    final login = user?.metadata.lastSignInTime;
+    bool sameLogin() =>
+        user != null &&
+        auth.currentUser?.uid == user.uid &&
+        auth.currentUser?.metadata.lastSignInTime == login;
+    return PublicAvatarPages(
+      _privateRevisions,
+      (_) async {
+        if (!_validId(id) || !sameLogin()) {
+          return (items: <AvatarData>[], next: null);
+        }
+        var page = await _readPage(id: id, playback: true);
+        if (page.items.isEmpty && sameLogin()) {
+          // A public avatar can still be visited after its chat offer expires.
+          page = await _readPage(id: id);
+        }
+        return (
+          items: sameLogin()
+              ? page.items.map(AvatarData.fromMap).toList()
+              : <AvatarData>[],
+          next: null,
+        );
+      },
+      liveProfile: () {
+        if (!_validId(id) ||
+            user == null ||
+            user.isAnonymous ||
+            login == null ||
+            !sameLogin()) {
+          return null;
+        }
+        return web_helpers
+            .watchPrivateChat(
+              auth.app.options.projectId,
+              user.uid,
+              login.millisecondsSinceEpoch,
+              id,
+            )
+            ?.map(
+              (raw) => raw == null || !sameLogin()
+                  ? null
+                  : AvatarData.fromMap(_normalizeProfile(raw)),
+            );
+      },
+      refreshLiveProfile: () => web_helpers.refreshPrivateChat(id),
+    );
+  }
+
   static Future<({List<Map<String, dynamic>> items, String? next})> _readPage({
     String? id,
     String? slug,
     String? after,
     String? search,
+    String? discoverFrom,
     bool playback = false,
     bool feedVideo = false,
   }) async {
@@ -261,33 +366,13 @@ class PublicAvatarService {
       'slug': ?slug,
       'after': ?after,
       'search': ?search,
+      'discoverFrom': ?discoverFrom,
       if (playback) 'playback': true,
       if (feedVideo) 'feedVideo': true,
     });
     final page = Map<String, dynamic>.from(result.data as Map);
     for (final row in page['items'] as List) {
-      final profile = Map<String, dynamic>.from(row as Map);
-      if (profile.remove('heroImageDurations') case final Map durations) {
-        profile['imageTimeline'] = {
-          'durations': Map<String, dynamic>.from(durations),
-        };
-      }
-      if (profile.remove('playback') case final Map settings) {
-        // Existing rendering takes these fields from AvatarData. The server
-        // returns only the options for this authenticated chat.
-        profile['dynamics'] = {
-          'basic': Map<String, dynamic>.from(settings['video'] as Map),
-        };
-        profile['liveAvatar'] = {'agentId': settings['agentId']};
-        profile['training'] = {
-          'heroVideoUrl': settings['heroVideoUrl'],
-          'dynamicsEnabled': settings['dynamicsEnabled'],
-          'lipsyncEnabled': settings['lipsyncEnabled'],
-          'voiceCloneChatEnabled': settings['voiceEnabled'],
-          if (settings['voiceId'] != null)
-            'voice': {'elevenVoiceId': settings['voiceId']},
-        };
-      }
+      final profile = _normalizeProfile(Map<String, dynamic>.from(row as Map));
       if (profile.remove('privateChatForMs') case final int duration
           when duration > 0) {
         profile['privateChatUntilMs'] = requestedAt + duration;
@@ -295,6 +380,31 @@ class PublicAvatarService {
       avatars.add(profile);
     }
     return (items: avatars, next: page['next'] as String?);
+  }
+
+  static Map<String, dynamic> _normalizeProfile(Map<String, dynamic> profile) {
+    if (profile.remove('heroImageDurations') case final Map durations) {
+      profile['imageTimeline'] = {
+        'durations': Map<String, dynamic>.from(durations),
+      };
+    }
+    if (profile.remove('playback') case final Map settings) {
+      // Existing rendering takes these fields from AvatarData. The server
+      // returns only the options for this authenticated chat.
+      profile['dynamics'] = {
+        'basic': Map<String, dynamic>.from(settings['video'] as Map),
+      };
+      profile['liveAvatar'] = {'agentId': settings['agentId']};
+      profile['training'] = {
+        'heroVideoUrl': settings['heroVideoUrl'],
+        'dynamicsEnabled': settings['dynamicsEnabled'],
+        'lipsyncEnabled': settings['lipsyncEnabled'],
+        'voiceCloneChatEnabled': settings['voiceEnabled'],
+        if (settings['voiceId'] != null)
+          'voice': {'elevenVoiceId': settings['voiceId']},
+      };
+    }
+    return profile;
   }
 
   static Stream<DocumentSnapshot<Map<String, dynamic>>> get _changes =>
@@ -308,7 +418,78 @@ class PublicAvatarService {
       .distinct()
       .map((revision) => revision.$1);
 
+  static Stream<bool> _privateRevisions() => Stream.multi((sink) {
+    StreamSubscription<bool>? revisions;
+    var generation = 0;
+    final connectivity = web_helpers.browserConnectivity.distinct().listen((
+      online,
+    ) {
+      final current = ++generation;
+      unawaited(revisions?.cancel());
+      if (!online) {
+        sink.addError(const PrivateChatOffline());
+        return;
+      }
+      revisions = _revisions().listen(
+        (value) {
+          if (generation == current) sink.add(value);
+        },
+        onError: (Object error, StackTrace stack) {
+          if (generation == current) sink.addError(error, stack);
+        },
+      );
+    });
+    sink.onCancel = () async {
+      generation++;
+      await connectivity.cancel();
+      await revisions?.cancel();
+    };
+  });
+
   static final _directories = <String, PublicAvatarPages>{};
+
+  static PublicAvatarPages discovery() {
+    final db = FirebaseFirestore.instance;
+    final start = db.collection('avatars').doc().id;
+    var browser = false;
+    Stream<bool> changes() async* {
+      final stream = web_helpers.watchGuestFeed(db.app.options.projectId);
+      browser = stream != null;
+      if (stream != null) yield* stream;
+      browser = false;
+      yield* _revisions();
+    }
+
+    AvatarData card(Map<String, dynamic> row) {
+      if (row.remove('feedVideoUrl') case final String url) {
+        row['training'] = {'heroVideoUrl': url};
+      }
+      return AvatarData.fromMap(row);
+    }
+
+    List<AvatarData> browserCards(Map<String, dynamic> page) => [
+      for (final row in page['items'] as List)
+        card(_normalizeProfile(Map<String, dynamic>.from(row as Map))),
+    ];
+    return PublicAvatarPages(
+      changes,
+      (after) async {
+        if (browser) {
+          final page = await web_helpers.readGuestFeed(after);
+          return (items: browserCards(page), next: page['next'] as String?);
+        }
+        final page = await _readPage(discoverFrom: start, after: after);
+        final cards = page.items.map(card).toList()..shuffle();
+        return (items: cards, next: page.next);
+      },
+      startupPage: () {
+        final raw = web_helpers.guestFeedInitial;
+        return raw == null || raw.isEmpty
+            ? null
+            : browserCards(jsonDecode(raw) as Map<String, dynamic>);
+      },
+    );
+  }
 
   static PublicAvatarPages pages({String? id, bool complete = false}) {
     if (id == null && !complete) {

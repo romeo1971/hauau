@@ -18,8 +18,23 @@ class AppDrawer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final user = FirebaseAuth.instance.currentUser;
+    final signedIn = user != null && !user.isAnonymous;
     final authService = Provider.of<AuthService>(context, listen: false);
     final navigator = Navigator.of(context);
+    void openHomepage() {
+      if (openPage != null) {
+        openPage!(Uri.base.resolve('/'));
+        return;
+      }
+      navigator.pop();
+      var foundHomepage = false;
+      navigator.popUntil((route) {
+        foundHomepage = route.settings.name == '/';
+        return foundHomepage || route.isFirst;
+      });
+      if (!foundHomepage) navigator.pushReplacementNamed('/');
+    }
+
     void openInHome(
       String route,
       ValueChanged<HomeNavigationScreenState> select,
@@ -62,86 +77,108 @@ class AppDrawer extends StatelessWidget {
       backgroundColor: Colors.black,
       child: Column(
         children: [
-          // Header mit Benutzerinfo
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  Color(0xFFE91E63), // Magenta
-                  AppColors.lightBlue, // Blue
-                  Color(0xFF00E5FF), // Cyan
+          if (!signedIn)
+            SizedBox(
+              height: 156,
+              width: double.infinity,
+              child: Semantics(
+                link: true,
+                label:
+                    'hauau – ${context.watch<LocalizationService>().t('navigation.home')}',
+                child: InkWell(
+                  onTap: openHomepage,
+                  child: Center(
+                    child: Image.asset(
+                      'assets/logo/logo_hauau.png',
+                      width: 204,
+                      excludeFromSemantics: true,
+                    ),
+                  ),
+                ),
+              ),
+            )
+          else
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    Color(0xFFE91E63), // Magenta
+                    AppColors.lightBlue, // Blue
+                    Color(0xFF00E5FF), // Cyan
+                  ],
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  CircleAvatar(
+                    radius: 30,
+                    backgroundColor: Colors.white,
+                    foregroundImage: user.photoURL != null
+                        ? NetworkImage(user.photoURL!)
+                        : null,
+                    onForegroundImageError: user.photoURL != null
+                        ? (_, _) {}
+                        : null,
+                    child: const Icon(
+                      Icons.person,
+                      size: 30,
+                      color: AppColors.accentGreenDark,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    user.displayName ?? 'Benutzer',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    user.email ?? '',
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.8),
+                      fontSize: 14,
+                    ),
+                  ),
                 ],
               ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                CircleAvatar(
-                  radius: 30,
-                  backgroundColor: Colors.white,
-                  foregroundImage: user?.photoURL != null
-                      ? NetworkImage(user!.photoURL!)
-                      : null,
-                  onForegroundImageError: user?.photoURL != null
-                      ? (_, _) {}
-                      : null,
-                  child: const Icon(
-                    Icons.person,
-                    size: 30,
-                    color: AppColors.accentGreenDark,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  user?.displayName ?? 'Benutzer',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                Text(
-                  user?.email ?? '',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.8),
-                    fontSize: 14,
-                  ),
-                ),
-              ],
-            ),
-          ),
 
           // Menü-Einträge
           Expanded(
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.bolt,
-                  title: 'Firebase Test',
-                  onTap: () => navigate('/firebase-test'),
-                ),
-                const Divider(color: Colors.grey),
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.person,
-                  title: context.read<LocalizationService>().t('profile'),
-                  onTap: () {
-                    if (openPage != null) {
-                      navigate('/my-profile');
-                    } else {
-                      openInHome(
-                        kIsWeb ? '/my-profile' : '/seller-onboarding',
-                        (home) => home.openProfile(),
-                      );
-                    }
-                  },
-                ),
+                if (signedIn) ...[
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.bolt,
+                    title: 'Firebase Test',
+                    onTap: () => navigate('/firebase-test'),
+                  ),
+                  const Divider(color: Colors.grey),
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.person,
+                    title: context.read<LocalizationService>().t('profile'),
+                    onTap: () {
+                      if (openPage != null) {
+                        navigate('/my-profile');
+                      } else {
+                        openInHome(
+                          kIsWeb ? '/my-profile' : '/seller-onboarding',
+                          (home) => home.openProfile(),
+                        );
+                      }
+                    },
+                  ),
+                ],
 
                 _buildDrawerItem(
                   context,
@@ -166,18 +203,19 @@ class AppDrawer extends StatelessWidget {
 
                 const Divider(color: Colors.grey),
 
-                if (user != null) CreatorPagesButton(openPage: openTool),
-                if (user != null)
+                if (signedIn) ...[
+                  CreatorPagesButton(openPage: openTool),
                   OwnerOffersButton(
                     key: ValueKey(user.uid),
                     openPage: openTool,
                   ),
-                _buildDrawerItem(
-                  context,
-                  icon: Icons.account_balance_wallet,
-                  title: 'Zahlungen & Credits',
-                  onTap: () => navigate('/payment-overview'),
-                ),
+                  _buildDrawerItem(
+                    context,
+                    icon: Icons.account_balance_wallet,
+                    title: 'Zahlungen & Credits',
+                    onTap: () => navigate('/payment-overview'),
+                  ),
+                ],
 
                 _buildDrawerItem(
                   context,
@@ -197,10 +235,7 @@ class AppDrawer extends StatelessWidget {
           ),
 
           // Footer mit Logout
-          Container(
-            decoration: BoxDecoration(
-              border: Border(top: BorderSide(color: Colors.grey.shade800)),
-            ),
+          _DrawerAuthFooter(
             child: ListTile(
               leading: ShaderMask(
                 shaderCallback: (bounds) => const LinearGradient(
@@ -210,7 +245,10 @@ class AppDrawer extends StatelessWidget {
                     Color(0xFF00E5FF),
                   ],
                 ).createShader(bounds),
-                child: const Icon(Icons.logout, color: Colors.white),
+                child: Icon(
+                  signedIn ? Icons.logout : Icons.login,
+                  color: Colors.white,
+                ),
               ),
               title: ShaderMask(
                 shaderCallback: (bounds) => const LinearGradient(
@@ -221,7 +259,9 @@ class AppDrawer extends StatelessWidget {
                   ],
                 ).createShader(bounds),
                 child: Text(
-                  context.read<LocalizationService>().t('logout'),
+                  context.read<LocalizationService>().t(
+                    signedIn ? 'logout' : 'auth.login',
+                  ),
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 16,
@@ -230,8 +270,30 @@ class AppDrawer extends StatelessWidget {
                 ),
               ),
               onTap: () async {
-                if (openPage == null) Navigator.pop(context);
-                await authService.signOut();
+                if (!signedIn) {
+                  navigate('/sign-in');
+                  return;
+                }
+                final messenger = ScaffoldMessenger.of(context);
+                final errorMessage = context.read<LocalizationService>().t(
+                  'auth.errorNetworkFailed',
+                );
+                if (openPage == null) navigator.pop();
+                try {
+                  await authService.signOut();
+                } catch (_) {
+                  if (messenger.mounted) {
+                    messenger.showSnackBar(
+                      SnackBar(content: Text(errorMessage)),
+                    );
+                  }
+                  return;
+                }
+                if (openPage != null) {
+                  openPage!(Uri.base.resolve('/#/sign-in'));
+                } else if (navigator.mounted) {
+                  navigator.pushNamedAndRemoveUntil('/sign-in', (_) => false);
+                }
               },
               hoverColor: Colors.white.withValues(alpha: 0.1),
             ),
@@ -258,4 +320,31 @@ class AppDrawer extends StatelessWidget {
       hoverColor: AppColors.accentGreenDark.withValues(alpha: 0.1),
     );
   }
+}
+
+class _DrawerAuthFooter extends StatelessWidget {
+  const _DrawerAuthFooter({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    decoration: BoxDecoration(
+      border: Border(top: BorderSide(color: Colors.grey.shade800)),
+    ),
+    child: kIsWeb
+        ? Stack(
+            children: [
+              // Keep clicks on this tile from reaching the feed iframe below.
+              Positioned.fill(
+                child: HtmlElementView.fromTagName(
+                  tagName: 'div',
+                  isVisible: false,
+                ),
+              ),
+              child,
+            ],
+          )
+        : child,
+  );
 }

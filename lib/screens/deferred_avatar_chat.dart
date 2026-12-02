@@ -3,8 +3,10 @@ import 'package:firebase_auth/firebase_auth.dart';
 
 import '../models/avatar_data.dart';
 import '../widgets/deferred_route.dart';
+import '../web/web_helpers.dart' as web;
 import '../widgets/chat_hero_video.dart';
 import '../services/owner_start_session.dart';
+import '../services/public_avatar_service.dart';
 import '../widgets/account_session_view.dart';
 import 'explore_screen.dart';
 import 'avatar_chat_screen.dart' deferred as chat;
@@ -14,20 +16,16 @@ String publicFeedPath(String id) =>
 
 class PrivateChatVisit {
   final login = currentOwnerLogin();
+  PublicAvatarPages? confirmedProfiles;
   TextEditingValue draft = TextEditingValue.empty;
+  VoidCallback? refresh;
+  VoidCallback? leave;
 }
 
-Future<void> openPrivateAvatar(
-  BuildContext context,
-  String id,
-  PrivateChatVisit visit,
-) => Navigator.of(context).pushNamed<void>(
-  Uri(
-    path: '/avatar-chat',
-    queryParameters: {'avatarId': id, 'mode': 'private'},
-  ).toString(),
-  arguments: visit,
-);
+String privateChatPath(String id) => Uri(
+  path: '/avatar-chat',
+  queryParameters: {'avatarId': id, 'mode': 'private'},
+).toString();
 
 typedef OwnerCardVisit = ({
   OwnerLogin owner,
@@ -56,6 +54,24 @@ void pushAvatarChat(
 final _privateChat = DeferredRoute(
   chat.loadLibrary,
   (_) => chat.AvatarChatScreen(),
+);
+
+void preparePrivateChat() => _privateChat.preload();
+
+Widget privateChatForeground(
+  BuildContext context,
+  String id,
+  PrivateChatVisit visit,
+) => _privateChat.build(
+  context,
+  loading: const SizedBox.shrink(),
+  onLoadError: web.dismissPrivateStart,
+  builder: (_) => chat.AvatarChatScreen(
+    avatarId: id,
+    restoreHistory: true,
+    visit: visit,
+    fromFeed: true,
+  ),
 );
 
 Widget buildAvatarChatRoute(BuildContext context) {
@@ -96,10 +112,21 @@ Widget buildAvatarChatRoute(BuildContext context) {
     return StreamBuilder<User?>(
       stream: FirebaseAuth.instance.authStateChanges(),
       initialData: FirebaseAuth.instance.currentUser,
-      builder: (ctx, account) =>
-          account.data != null && !account.data!.isAnonymous
-          ? privateChat
-          : ExploreScreen(initialAvatarId: avatarId, publicEntry: true),
+      builder: (ctx, account) {
+        if (account.data == null &&
+            account.connectionState == ConnectionState.waiting)
+          return const SizedBox.shrink();
+        if (account.data == null || account.data!.isAnonymous)
+          web.dismissPrivateStart();
+        return account.data != null && !account.data!.isAnonymous
+            ? ExploreScreen(
+                key: ValueKey((avatarId, ownerLoginFor(account.data))),
+                initialAvatarId: avatarId,
+                publicEntry: true,
+                startPrivate: true,
+              )
+            : ExploreScreen(initialAvatarId: avatarId, publicEntry: true);
+      },
     );
   return ExploreScreen(
     initialAvatarId: avatarId,

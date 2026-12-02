@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:provider/provider.dart';
 import 'timeline_product_row.dart';
 import 'media_price_amount.dart';
@@ -11,10 +12,45 @@ import '../services/localization_service.dart';
 import '../services/media_purchase_service.dart';
 import '../services/moments_service.dart';
 import '../services/timeline_cart.dart';
+import '../web/web_helpers.dart' as web;
 import 'immediate_delivery_consent.dart';
 import 'media_purchase_dialog.dart';
 import 'purchase_receipt_button.dart';
 import 'seller_disclosure.dart';
+
+class TimelineCartButton extends StatelessWidget {
+  const TimelineCartButton({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final cart = TimelineCart.forAuth(FirebaseAuth.instance);
+    final label = context.watch<LocalizationService>().t('campaignShop.cart');
+    return ListenableBuilder(
+      listenable: cart,
+      builder: (context, _) => IconButton(
+        tooltip: '$label (${cart.count})',
+        icon: ExcludeSemantics(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.shopping_cart_outlined, color: Colors.white),
+              Text(
+                '(${cart.count})',
+                maxLines: 1,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
+        onPressed: () => showTimelineCart(context, cart: cart),
+      ),
+    );
+  }
+}
 
 /// Back dismisses this route alone. Cancel lets each entry point close its shopping flow.
 Future<bool> showTimelineCart(
@@ -145,7 +181,7 @@ class _CartSheetState extends State<_CartSheet> {
         await _refresh(widget.cart.items);
         return;
       }
-      if (_buyer == null) {
+      if (_buyer == null && (!cash || order.every((item) => item.free))) {
         await Navigator.of(context).pushNamed('/sign-in');
         return;
       }
@@ -156,6 +192,27 @@ class _CartSheetState extends State<_CartSheet> {
           .where((item) => keys.contains(item.key))
           .toList();
       if (confirmed.length != order.length) return;
+      if (_buyer == null) {
+        if (confirmed.any(
+          (item) =>
+              !item.free &&
+              (!item.cardAvailable ||
+                  !item.sellerReady ||
+                  !_acceptedKinds.contains(item.seller?['kind'])),
+        )) {
+          return;
+        }
+        final url = await _service.startAvatarGuestCheckout([
+          for (final item in confirmed) item.offer,
+        ]);
+        if (!_sameBuyer) return;
+        if (kIsWeb) {
+          await web.navigateTo(url.toString());
+        } else {
+          await web.openEditorCheckout(() async => url);
+        }
+        return;
+      }
       for (final item in confirmed) {
         if (!mounted || !_sameBuyer) return;
         setState(() => _runningKey = item.key);
@@ -267,9 +324,13 @@ class _CartSheetState extends State<_CartSheet> {
         : '${creditAllowed ? creditTotal : '—'} ${loc.t('campaignShop.creditUnit')}';
     final enough =
         cash || paid.isEmpty || (credits != null && credits >= creditTotal);
+    final guestStripe = _buyer == null && cash && paid.isNotEmpty;
+    final guestSignIn = _buyer == null && !guestStripe;
+    final guestSelectionAllowed = selected.length <= 4 && sums.length == 1;
     final canPay =
         selected.isNotEmpty &&
-        (_buyer == null ||
+        (!guestStripe || guestSelectionAllowed) &&
+        (guestSignIn ||
             sellerReady &&
                 methodAllowed &&
                 enough &&
@@ -391,6 +452,13 @@ class _CartSheetState extends State<_CartSheet> {
                           ),
                         SellerOfferDetails(item.seller),
                       ],
+                      if (guestStripe)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Text(loc.t('campaignShop.guestDownload')),
+                        ),
+                      if (guestStripe && !guestSelectionAllowed)
+                        Text(loc.t('timeline.guestSelection')),
                       if (!methodAllowed) Text(loc.t('campaignShop.noMethod')),
                       if (sellerReady && methodAllowed)
                         for (final kind in kinds)
@@ -480,7 +548,9 @@ class _CartSheetState extends State<_CartSheet> {
                                   )
                                 : Text(
                                     loc.t(
-                                      _buyer == null
+                                      guestStripe
+                                          ? 'campaignShop.payStripe'
+                                          : guestSignIn
                                           ? 'campaignShop.signIn'
                                           : paid.isEmpty &&
                                                 (selected.isNotEmpty ||

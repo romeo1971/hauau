@@ -112,7 +112,7 @@ export function adminSession(callback,labels,endSession){
     document.title='Hauau';verify.hidden=true;account.hidden=true;status('');
     if(sessionUser&&sessionUser!==user?.uid)endSession();
     if(!user){
-      location.replace('/');
+      location.replace('/#/sign-in');
       return;
     }
     if(sessionUser && sessionUser!==user.uid){location.reload();return;}

@@ -11,7 +11,7 @@ class HomeTabBar extends StatelessWidget {
   static const _items = [
     ('navigation.home', Icons.home, Icons.home_outlined),
     ('avatars.title', Icons.people, Icons.people_outline),
-    ('navigation.favorites', Icons.favorite, Icons.favorite_border),
+    ('navigation.favorites', Icons.star, Icons.star_border),
     ('navigation.moments', Icons.bookmarks, Icons.bookmarks_outlined),
   ];
   final int selected;

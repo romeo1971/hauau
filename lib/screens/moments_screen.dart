@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:provider/provider.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -93,6 +94,10 @@ class _MomentsScreenState extends State<MomentsScreen> {
   int _request = 0;
   bool _paging = false;
   bool _failed = false;
+  bool _purchasesOnly = false;
+  String? _checkedBuyer;
+  String? _checkingBuyer;
+  String? _purchaseNotice;
   Timer? _debounce;
   final _recoveredUrls = <(String, bool, String), String>{};
   final TextEditingController _searchCtrl = TextEditingController();
@@ -110,6 +115,8 @@ class _MomentsScreenState extends State<MomentsScreen> {
   void initState() {
     super.initState();
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) {
+      _checkingBuyer = _checkedBuyer = _purchaseNotice = null;
+      _purchasesOnly = false;
       _searchCtrl.clear();
       _reset(user?.uid);
     });
@@ -143,6 +150,12 @@ class _MomentsScreenState extends State<MomentsScreen> {
           uri.host.isEmpty) {
         return;
       }
+      final gateway = _orderPage(moment);
+      if (gateway != null) {
+        await web.openNewTab(gateway.toString());
+        message = '';
+        return;
+      }
       late int left;
       final opened = await web.openAfterApproval(uri, () async {
         if (!mounted) return false;
@@ -162,10 +175,81 @@ class _MomentsScreenState extends State<MomentsScreen> {
       _downloading.remove(key);
       if (mounted) {
         setState(() {});
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(message)));
+        if (message.isNotEmpty) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(message)));
+        }
       }
+    }
+  }
+
+  Uri? _orderPage(Moment moment) {
+    final link = Uri.tryParse(moment.storedUrl);
+    if (link == null ||
+        link.path != '/promotion.html' ||
+        !RegExp(
+          r'^[a-f0-9]{64}$',
+        ).hasMatch(link.queryParameters['order'] ?? '') ||
+        !RegExp(r'^[0-3]$').hasMatch(link.queryParameters['file'] ?? '')) {
+      return null;
+    }
+    final base = kIsWeb
+        ? Uri.base
+        : Uri.https(
+            '${FirebaseFirestore.instance.app.options.projectId}.web.app',
+          );
+    return base
+        .resolve('/promotion.html')
+        .replace(
+          queryParameters: {
+            'order': link.queryParameters['order']!,
+            'file': link.queryParameters['file']!,
+          },
+        );
+  }
+
+  Future<void> _recoverGuestPurchases({bool refresh = false}) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null ||
+        user.isAnonymous ||
+        _checkingBuyer == user.uid ||
+        (!refresh && _checkedBuyer == user.uid)) {
+      return;
+    }
+    bool current() =>
+        mounted &&
+        _checkingBuyer == user.uid &&
+        FirebaseAuth.instance.currentUser?.uid == user.uid;
+    setState(() {
+      _checkingBuyer = user.uid;
+      _purchaseNotice = null;
+    });
+    try {
+      final recover = FirebaseFunctions.instance.httpsCallable(
+        'campaignMediaCheckout',
+      );
+      String? after;
+      var recovered = false;
+      do {
+        final result = await recover.call({
+          'action': 'recoverGuests',
+          'after': ?after,
+        });
+        if (!current()) return;
+        if (result.data['verified'] != true) {
+          _purchaseNotice = 'campaignShop.claimInstructions';
+          return;
+        }
+        recovered = recovered || result.data['recovered'] == true;
+        after = result.data['after'] as String?;
+      } while (after != null);
+      _checkedBuyer = user.uid;
+      if (recovered || refresh) _reset(user.uid);
+    } catch (_) {
+      if (current()) _purchaseNotice = 'auth.errorNetworkFailed';
+    } finally {
+      if (current()) setState(() => _checkingBuyer = null);
     }
   }
 
@@ -348,6 +432,12 @@ class _MomentsScreenState extends State<MomentsScreen> {
   List<Moment> get _filteredItems {
     final q = _searchCtrl.text.trim().toLowerCase();
     return _items.where((m) {
+      if (_purchasesOnly &&
+          m.paymentMethod != 'stripe' &&
+          m.paymentMethod != 'credits' &&
+          (m.price ?? 0) <= 0) {
+        return false;
+      }
       if (_selectedAvatarId != null && m.avatarId != _selectedAvatarId) {
         return false;
       }
@@ -404,8 +494,53 @@ class _MomentsScreenState extends State<MomentsScreen> {
             );
           },
         ),
-        title: const Text('Momente', style: TextStyle(color: Colors.white)),
+        title: Text(
+          context.watch<LocalizationService>().t('navigation.moments'),
+        ),
+        actions: [
+          FilterChip(
+            label: Text(
+              context.watch<LocalizationService>().t('moments.myPurchases'),
+            ),
+            selected: _purchasesOnly,
+            onSelected: (selected) {
+              setState(() => _purchasesOnly = selected);
+              _filterChanged();
+              if (selected) unawaited(_recoverGuestPurchases());
+            },
+          ),
+          if (_purchasesOnly &&
+              _checkingBuyer == null &&
+              _purchaseNotice == null)
+            IconButton(
+              tooltip: context.watch<LocalizationService>().t(
+                'campaignShop.retryClaim',
+              ),
+              onPressed: () => _recoverGuestPurchases(refresh: true),
+              icon: const Icon(Icons.refresh),
+            ),
+          const SizedBox(width: 8),
+        ],
+        bottom: _purchasesOnly && _checkingBuyer != null
+            ? const PreferredSize(
+                preferredSize: Size.fromHeight(3),
+                child: LinearProgressIndicator(),
+              )
+            : null,
       ),
+      persistentFooterButtons: _purchasesOnly && _purchaseNotice != null
+          ? [
+              Text(context.watch<LocalizationService>().t(_purchaseNotice!)),
+              TextButton(
+                onPressed: () => _recoverGuestPurchases(refresh: true),
+                child: Text(
+                  context.watch<LocalizationService>().t(
+                    'campaignShop.retryClaim',
+                  ),
+                ),
+              ),
+            ]
+          : null,
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _failed
@@ -416,10 +551,14 @@ class _MomentsScreenState extends State<MomentsScreen> {
               ),
             )
           : _items.isEmpty && _archive?.hasMore != true
-          ? const Center(
+          ? Center(
               child: Text(
-                'Noch keine Momente gespeichert',
-                style: TextStyle(color: Colors.white70),
+                _purchasesOnly
+                    ? context.watch<LocalizationService>().t(
+                        'campaignShop.noPurchases',
+                      )
+                    : 'Noch keine Momente gespeichert',
+                style: const TextStyle(color: Colors.white70),
               ),
             )
           : Column(
@@ -667,6 +806,10 @@ class _MomentsScreenState extends State<MomentsScreen> {
                                     ],
                                   ),
                                   onTap: () {
+                                    if (_orderPage(m) != null) {
+                                      unawaited(_download(m));
+                                      return;
+                                    }
                                     // Fullscreen Viewer über aktuell gefilterte Liste
                                     final all = filtered
                                         .map(_withDelivery)

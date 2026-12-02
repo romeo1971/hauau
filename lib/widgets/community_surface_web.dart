@@ -17,6 +17,22 @@ class CommunitySurface extends StatefulWidget {
 
 class _SurfaceState extends State<CommunitySurface> {
   web.HTMLIFrameElement? _frame;
+  bool _interactive = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _interactive = ModalRoute.isCurrentOf(context) != false;
+    _syncInput();
+  }
+
+  void _syncInput() {
+    final frame = _frame;
+    if (frame == null) return;
+    frame.inert = !_interactive;
+    frame.style.pointerEvents = _interactive ? 'auto' : 'none';
+  }
+
   late final _messages = ((web.MessageEvent event) {
     final frame = _frame;
     final value = event.data;
@@ -61,6 +77,7 @@ class _SurfaceState extends State<CommunitySurface> {
       frame.setAttribute('sandbox', 'allow-scripts allow-forms');
       frame.style.cssText =
           'width:100%;height:100%;border:0;background:transparent';
+      _syncInput();
       frame.title = 'Hauau';
       web.window.addEventListener('message', _messages);
       frame.srcdoc = widget.htmlSource.toJS;

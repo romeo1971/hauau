@@ -73,6 +73,11 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     const request = row => getMediaOfferPreview.run(row.args, auth);
     const [left,right,videoPreview,imagePreview] = await Promise.all([request(audio), getMediaOfferPreview.run(audio.args, {}), request(video), request(picture)]);
     assert.equal(left.url,right.url);
+    for (const [result,mime] of [[left,'audio/mpeg'],[videoPreview,'video/mp4'],[imagePreview,'image/jpeg']]) {
+      assert.ok(result.url.startsWith('data:' + mime + ';base64,'));
+    }
+    const warmAudio = {...audio.args, knownVersion:left.version};
+    assert.deepEqual(await getMediaOfferPreview.run(warmAudio, auth), {version:left.version,unchanged:true});
     async function fetchTo(url, output) {
       const r = await fetch(url);
       assert.equal(r.status,200);
@@ -115,12 +120,14 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     assert.equal((await audio.cache.getMetadata())[0].generation,old);
     await sine(12);
     await bucket.upload(file('input.wav'),{destination:audio.input.name});
-    const replacement = await request(audio);
+    const replacement = await getMediaOfferPreview.run(warmAudio, auth);
+    assert.notEqual(replacement.version, left.version);
     assert.notEqual((await audio.cache.getMetadata())[0].generation,old);
     await fetchTo(replacement.url,file('new.mp3'));
     assert.ok(Math.abs((await seconds(file('new.mp3')))-5) < .15);
     await list.update({timelineEnabled:false});
     await assert.rejects(request(video), /veröffentlicht/);
+    await assert.rejects(getMediaOfferPreview.run({...video.args,knownVersion:videoPreview.version}, auth), /veröffentlicht/);
     await list.update({timelineEnabled:true});
     await list.collection('timelineAssets').doc(video.doc.id).delete();
     await assert.rejects(request(video), /veröffentlicht/);

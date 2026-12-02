@@ -40,7 +40,7 @@ class TimelineCart extends ChangeNotifier {
   final Map<String, TimelineCartItem> _items = {};
   final Set<String> _unchecked = {};
   String? _buyer;
-  bool cash = false;
+  bool cash = true;
   int _scope = 0;
   int get scope => _scope;
   String? get buyer => _buyer;
@@ -69,9 +69,9 @@ class TimelineCart extends ChangeNotifier {
     if (_buyer != null) {
       _items.clear();
       _unchecked.clear();
-      cash = false;
     }
     _buyer = uid;
+    cash = uid == null;
     _scope++;
     notifyListeners();
   }

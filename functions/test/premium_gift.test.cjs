@@ -22,6 +22,23 @@ test('Premium gift months clamp to the last calendar day and retain the annual q
   assert.throws(()=>premiumGiftPeriod(undefined,Number.MAX_SAFE_INTEGER,start));
 });
 
+test('admin gifts support 31 days, 24 weeks and 12 calendar months',()=>{
+  const start=Date.UTC(2028,0,31,17),now=start-1000;
+  for(const [unit,max,end] of [
+    ['days',31,Date.UTC(2028,2,2,17)],
+    ['weeks',24,Date.UTC(2028,6,17,17)],
+    ['months',12,Date.UTC(2029,0,31,17)],
+  ]){
+    const gift=premiumGiftPeriod({paidUntil:start},max,now,unit);
+    assert.equal(gift.start,start);
+    assert.equal(gift.entitlement.paidUntil,end);
+    assert.equal(premiumGiftPeriod({paidUntil:now-1},1,now,unit).start,now);
+    for(const invalid of [0,1.5,max+1]){
+      assert.throws(()=>premiumGiftPeriod(undefined,invalid,now,unit),{code:'invalid-argument'});
+    }
+  }
+});
+
 const local=/^127\.0\.0\.1:\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST||'');
 if(local)admin.initializeApp({projectId:'demo-premium-'+Date.now().toString(36)});
 after(async()=>{if(local)await admin.app().delete();});
@@ -58,6 +75,7 @@ test('only the verified bound principal can grant registered members Premium, at
   assert.equal(items.length,3);
   const first=(await db.doc('adminCreditGifts/'+input.id).get()).data();
   assert.equal(first.userId,member.id);
+  assert.equal(items.find(row=>row.id===input.id).start,first.start);
   assert.equal(first.giftUntil,premiumGiftPeriod(undefined,2,first.start).entitlement.paidUntil);
   const {giftUntil}=await manageStorageSubscription.run({auth:{uid:member.id},data:{action:'status'}});
   const next=premiumGiftPeriod(undefined,1,first.giftUntil).entitlement.paidUntil;
@@ -69,4 +87,72 @@ test('only the verified bound principal can grant registered members Premium, at
   const avatar=db.collection('avatars').doc();
   await avatar.set({userId:member.id,isPublic:true});
   assert.equal(await privateChatDeadline(await avatar.get()),giftUntil);
+
+  const {months,...base}=input;
+  let deadline=giftUntil;
+  for(const [unit,count,days] of [['days',31,31],['weeks',24,168]]){
+    const request={...base,id:randomUUID(),[unit]:count};
+    const [receipt,retry]=await Promise.all([call('principal',request),call('principal',request)]);
+    deadline+=days*86400000;
+    assert.deepEqual(receipt,{id:request.id,[unit]:count,giftUntil:deadline});
+    assert.deepEqual(retry,receipt);
+    await assert.rejects(call('principal',{...request,months:1}),{code:'invalid-argument'});
+    await assert.rejects(call('principal',{...base,id:request.id,months:1}),{code:'already-exists'});
+    const history=await call('principal',{action:'walletHistory'});
+    const row=history.items.find(row=>row.id===request.id);
+    assert.equal(row[unit],count);
+    assert.equal(row.start,deadline-days*86400000);
+    assert.equal(row.months,undefined);
+  }
+  assert.equal((await owner.get()).get('paidUntil'),deadline);
+
+  const from=Date.parse('2026-03-29T00:00:00+01:00'),until=Date.parse('2026-03-30T00:00:00+02:00');
+  const batch=db.batch(),log=db.collection('adminCreditGifts');
+  for(const time of [from-1,...Array(101).fill(from),until-1,until]){
+    batch.create(log.doc(),{email,issuer:'principal',action:'gift',credits:1,balanceAfter:1,
+      createdAt:admin.firestore.Timestamp.fromMillis(time)});
+  }
+  await batch.commit();
+  for(const pageSize of [25,50,100]){
+    const query={action:'walletHistory',from,until,pageSize};
+    let page=await call('principal',query);
+    assert.equal(page.items.length,pageSize);
+    assert.equal(page.items[0].at,until-1);
+    const seen=new Set();
+    for(;;){
+      for(const row of page.items){
+        assert.ok(row.at>=from&&row.at<until&&!seen.has(row.id));
+        seen.add(row.id);
+      }
+      if(!page.more)break;
+      page=await call('principal',{...query,after:page.items.at(-1).id});
+    }
+    assert.equal(seen.size,102);
+  }
+  assert.equal((await call('principal',{action:'walletHistory',until:from})).items.length,1);
+  await assert.rejects(call('principal',{action:'walletHistory',from:until,until:from}),{code:'invalid-argument'});
+  await assert.rejects(call('principal',{action:'walletHistory',pageSize:26}),{code:'invalid-argument'});
+  const kindsBatch=db.batch(),start=Date.UTC(2001,3,1),legacy=log.doc();
+  const seed=(ref,offset,fields)=>kindsBatch.create(ref,{email,issuer:'principal',credits:0,balanceAfter:0,
+    createdAt:admin.firestore.Timestamp.fromMillis(start+offset),...fields});
+  seed(legacy,0,{credits:250});
+  for(let i=1;i<=26;i++)seed(log.doc(),i,{action:'gift',credits:100});
+  for(let i=27;i<60;i++)seed(log.doc(),i,{action:'debit',credits:15});
+  const states=['freeze','unfreeze','holdPayout','releasePayout'];
+  states.forEach(action=>seed(log.doc(),60,{action}));
+  seed(log.doc(),61,{action:'premium',days:2,start,giftUntil:start+2*86400000});
+  await kindsBatch.commit();
+  const historyFor=(operation,after=null)=>call('principal',{action:'walletHistory',operation,pageSize:25,
+    from:start,until:start+62,after});
+  for(const [operation,total] of [['gift',27],['debit',33],['premium',1],...states.map(s=>[s,1])]){
+    let page=await historyFor(operation);
+    const records=[...page.items];
+    if(page.more){page=await historyFor(operation,records.at(-1).id);records.push(...page.items);}
+    assert.equal(page.more,false);
+    assert.equal(records.length,total);
+    assert.equal(new Set(records.map(r=>r.id)).size,total);
+    assert.ok(records.every(row=>row.action===operation));
+    if(operation==='gift')assert.equal(records.at(-1).id,legacy.id);
+  }
+  await assert.rejects(historyFor('other'),{code:'invalid-argument'});
 });

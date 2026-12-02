@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 import 'community_surface_native.dart'
     if (dart.library.html) 'community_surface_web.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -77,10 +76,13 @@ class CommunityActions extends StatefulWidget {
     required this.timeline,
     required this.favorite,
     required this.socialButton,
+    required this.fanclubButton,
+    required this.privateChat,
   });
   static const double captionHeight = 78;
   final String avatarId, heading, bio;
-  final Widget timeline, socialButton;
+  final bool privateChat;
+  final Widget timeline, socialButton, fanclubButton;
   final AvatarFavoriteButton favorite;
   final ValueChanged<bool> onPanel;
   @override
@@ -89,7 +91,7 @@ class CommunityActions extends StatefulWidget {
 
 class _CommunityActionsState extends State<CommunityActions> {
   static final _source = rootBundle.loadString(
-    'assets/community/avatar_panel_v2.html',
+    'assets/community/avatar_panel_v3.html',
   );
   late final _ref = _feed(widget.avatarId);
   final _viewer = FirebaseAuth.instance.currentUser;
@@ -121,6 +123,7 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   void _subscribe() {
+    if (!_signed) return;
     _summary?.cancel();
     _heart?.cancel();
     _summary = _ref
@@ -220,7 +223,8 @@ class _CommunityActionsState extends State<CommunityActions> {
 
   void _showPanel(String panel) {
     if (_expanded ||
-        (panel == 'caption' ? widget.bio.isEmpty : _data == null) ||
+        widget.privateChat ||
+        (panel == 'caption' ? widget.bio.isEmpty : _signed && _data == null) ||
         (panel == 'comments' && !_visible)) {
       return;
     }
@@ -307,6 +311,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         case 'login':
           _login(context);
         case 'open':
+          if (widget.privateChat) break;
           if (_signed) {
             _showPanel('comments');
           } else {
@@ -315,7 +320,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         case 'close':
           _history?.remove();
         case 'share':
-          if (_data != null) _showPanel('share');
+          if (!_signed || _data != null) _showPanel('share');
         case 'systemShare':
           if (_panel == 'share') await _share(context);
         case 'copyLink':
@@ -497,11 +502,12 @@ class _CommunityActionsState extends State<CommunityActions> {
     String cssColor(Color color) =>
         '#${color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
     final state = {
-      'ready': _data != null,
+      'ready': !_signed || _data != null,
       'panel': _panel,
       'bio': widget.bio,
       'compactType': MediaQuery.sizeOf(context).width > 600,
       'open': _open,
+      'privateChat': widget.privateChat,
       'visible': _visible,
       'signedIn': _signed,
       'compose': _data?['compose'] != false,
@@ -524,15 +530,12 @@ class _CommunityActionsState extends State<CommunityActions> {
       future: _source,
       builder: (context, snap) {
         final html = snap.data;
-        final railBottom =
-            (widget.bio.isEmpty ? 8.0 : CommunityActions.captionHeight) - 20;
-
         return Stack(
           children: [
-            if (html != null && widget.bio.isNotEmpty)
-              Positioned(
-                left: 0,
-                right: 0,
+            if (html != null && widget.bio.isNotEmpty && !widget.privateChat)
+              PositionedDirectional(
+                start: 0,
+                end: 60,
                 bottom: 0,
                 height: CommunityActions.captionHeight,
                 child: Offstage(
@@ -553,24 +556,33 @@ class _CommunityActionsState extends State<CommunityActions> {
                 ),
               ),
             PositionedDirectional(
+              key: const ValueKey('avatar-action-rail'),
               top: _expanded ? 0 : null,
               start: _expanded ? 0 : null,
               end: _expanded ? 0 : 8,
-              bottom: _expanded ? 0 : math.max(0.0, railBottom),
+              bottom: _expanded
+                  ? 0
+                  : widget.privateChat
+                  ? 60
+                  : CommunityActions.captionHeight,
               width: _expanded ? null : 48,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   if (!_expanded) widget.timeline,
+                  if (!_expanded && !widget.privateChat) widget.socialButton,
                   Flexible(
                     key: const ValueKey('community-panel'),
                     fit: _expanded ? FlexFit.tight : FlexFit.loose,
                     child: SizedBox(
                       width: double.infinity,
-                      // Use the surface's spare bottom space when there is no caption.
                       height: _expanded
                           ? null
-                          : 178 + math.min(0.0, railBottom),
+                          : !_signed
+                          ? 52
+                          : widget.privateChat
+                          ? 86
+                          : 178,
                       child: (_statsFailed || html == null) && !_expanded
                           ? Column(
                               children: [
@@ -580,7 +592,7 @@ class _CommunityActionsState extends State<CommunityActions> {
                                     tooltip: mat.refreshIndicatorSemanticLabel,
                                     onPressed: _subscribe,
                                   ),
-                                widget.favorite,
+                                if (_signed) widget.favorite,
                               ],
                             )
                           : html == null
@@ -602,7 +614,10 @@ class _CommunityActionsState extends State<CommunityActions> {
                             ),
                     ),
                   ),
-                  if (!_expanded) widget.socialButton,
+                  if (!_expanded && widget.privateChat) widget.socialButton,
+                  if (!_expanded && !widget.privateChat)
+                    const SizedBox(height: 10),
+                  if (!_expanded) widget.fanclubButton,
                 ],
               ),
             ),
