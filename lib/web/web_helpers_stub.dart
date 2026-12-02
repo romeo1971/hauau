@@ -173,6 +173,7 @@ Map<String, dynamic>? guestFeedResume(String id) => null;
 String? get guestFeedInitial => null;
 String? get guestFeedSelected => null;
 bool openGuestShare(String id, Uri url, VoidCallback returned) => false;
+void reattachComposerVideo(String avatarId, String? url) {}
 String guestFeedPoster(String url) => url;
 void selectGuestFeedAvatar(String id) {}
 void rememberGuestClip(String id, String url) {}

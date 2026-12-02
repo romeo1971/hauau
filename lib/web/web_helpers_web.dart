@@ -817,6 +817,24 @@ external JSBoolean _openGuestShare(
 bool openGuestShare(String id, Uri url, VoidCallback returned) =>
     globalContext.has('hauauGuestOpenShare') &&
     _openGuestShare(id.toJS, url.toString().toJS, returned.toJS).toDart;
+
+void reattachComposerVideo(String avatarId, String? url) {
+  if (url == null) return;
+  for (final video
+      in html.document
+          .querySelectorAll('video')
+          .whereType<html.VideoElement>()) {
+    final owner = video.dataset['avatar'];
+    if (owner != null && owner != avatarId) continue;
+    if ((video.dataset['source'] ?? video.currentSrc) != url) continue;
+    if (video.getBoundingClientRect().height <= 0) continue;
+    // Reattach the buffered player while the share panel still holds it paused.
+    // Closing the panel then resumes it through the normal playback owner.
+    video.parent?.append(video);
+    return;
+  }
+}
+
 @JS('hauauGuestPoster')
 external JSString _guestPoster(JSString url);
 @JS('hauauGuestSelect')

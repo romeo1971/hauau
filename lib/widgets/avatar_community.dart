@@ -74,6 +74,7 @@ class CommunityActions extends StatefulWidget {
     required this.heading,
     required this.bio,
     required this.onPanel,
+    required this.onComposerReturn,
     required this.timeline,
     required this.favorite,
     required this.socialButton,
@@ -86,6 +87,7 @@ class CommunityActions extends StatefulWidget {
   final Widget timeline, socialButton, fanclubButton;
   final AvatarFavoriteButton favorite;
   final ValueChanged<bool> onPanel;
+  final VoidCallback onComposerReturn;
   @override
   State<CommunityActions> createState() => _CommunityActionsState();
 }
@@ -109,6 +111,7 @@ class _CommunityActionsState extends State<CommunityActions> {
       _open = false,
       _sharing = false;
   LocalHistoryEntry? _history;
+  AppLifecycleListener? _composerReturn;
   String? _panel;
   bool get _expanded => _panel != null;
   final _writing = <String>{};
@@ -232,7 +235,11 @@ class _CommunityActionsState extends State<CommunityActions> {
     _history = LocalHistoryEntry(
       onRemove: () {
         _history = null;
+        final returningFromComposer = _composerReturn != null;
+        _composerReturn?.dispose();
+        _composerReturn = null;
         if (!mounted) return;
+        if (returningFromComposer && _current) widget.onComposerReturn();
         widget.onPanel(false);
         if (!_visible) _stopDiscussion();
         setState(() {
@@ -286,6 +293,8 @@ class _CommunityActionsState extends State<CommunityActions> {
 
   @override
   void dispose() {
+    _composerReturn?.dispose();
+    _composerReturn = null;
     _summary?.cancel();
     _heart?.cancel();
     _stopDiscussion();
@@ -351,6 +360,10 @@ class _CommunityActionsState extends State<CommunityActions> {
             if (link != null && !_sharing) {
               _sharing = true;
               final panel = _history;
+              final composer =
+                  kIsWeb && (link.scheme == 'sms' || link.scheme == 'mailto');
+              _composerReturn?.dispose();
+              _composerReturn = null;
               try {
                 if (!_signed &&
                     m['target'] == 'whatsapp' &&
@@ -364,17 +377,33 @@ class _CommunityActionsState extends State<CommunityActions> {
                   }
                   break;
                 }
+                if (composer) {
+                  _composerReturn = AppLifecycleListener(
+                    onResume: () {
+                      if (_current && _history == panel) panel?.remove();
+                    },
+                  );
+                }
                 final opened = await launchUrl(
                   link,
                   mode: LaunchMode.externalApplication,
+                  webOnlyWindowName: composer ? '_self' : null,
                 );
                 if (_current && _history == panel) {
                   if (opened) {
-                    panel?.remove();
+                    // A protocol launch returns while the composer is still
+                    // open. The existing panel holds the playback position.
+                    if (!composer) panel?.remove();
                   } else {
+                    _composerReturn?.dispose();
+                    _composerReturn = null;
                     await _copyLink(_shareUrl);
                   }
                 }
+              } catch (_) {
+                _composerReturn?.dispose();
+                _composerReturn = null;
+                rethrow;
               } finally {
                 _sharing = false;
               }

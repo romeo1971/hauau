@@ -1286,6 +1286,12 @@ class ExploreScreenState extends State<ExploreScreen> {
                 fanclubButton: _fanclubButton(current),
                 bio: current.shortBio?.trim() ?? '',
                 privateChat: _privateOpen,
+                onComposerReturn: () {
+                  if (_currentAvatarId == current.id &&
+                      !_showsPhotos(current)) {
+                    web.reattachComposerVideo(current.id, _heroUrl(current));
+                  }
+                },
                 onPanel: (open) {
                   if (mounted && _currentAvatarId == current.id) {
                     setState(() => _panelAvatarId = open ? current.id : null);
