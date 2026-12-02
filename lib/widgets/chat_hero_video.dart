@@ -157,6 +157,7 @@ class ChatHeroVideo extends StatefulWidget {
   final String url;
   final ValueChanged<bool>? onPlayableChanged;
   final bool active;
+  final bool paused;
   final Widget fallback;
   final HeroMediaPosition? resume;
   final String avatarId;
@@ -166,6 +167,7 @@ class ChatHeroVideo extends StatefulWidget {
     super.key,
     required this.url,
     required this.active,
+    this.paused = false,
     required this.fallback,
     this.onPlayableChanged,
     this.resume,
@@ -190,7 +192,11 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
   bool _retriedAttachment = false;
 
   bool get _wantsPlayback =>
-      _visible && _foreground && widget.active && widget.modeReady;
+      _visible &&
+      _foreground &&
+      widget.active &&
+      widget.modeReady &&
+      !widget.paused;
 
   bool _canPlayIn(AppLifecycleState? state) =>
       state == null ||
@@ -293,7 +299,10 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
   @override
   void didUpdateWidget(ChatHeroVideo oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active != oldWidget.active) _retriedAttachment = false;
+    if (widget.active != oldWidget.active ||
+        widget.paused != oldWidget.paused) {
+      _retriedAttachment = false;
+    }
     if (oldWidget.url != widget.url ||
         oldWidget.avatarId != widget.avatarId ||
         _cacheFor(oldWidget) != _cacheFor(widget)) {
@@ -313,6 +322,7 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_foreground && _canPlayIn(state)) _retriedAttachment = false;
     _foreground = _canPlayIn(state);
     // Keep an attached browser video on a backgrounded tab and resume on focus.
     setState(_sync);
@@ -344,7 +354,7 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
     _reportPlayable(clip);
     if (!clip.initialized || clip.controller.value.hasError) return;
     final video = clip.controller;
-    final play = _foreground && widget.active && widget.modeReady;
+    final play = _wantsPlayback;
     if (play != video.value.isPlaying) {
       unawaited(
         (play ? video.play() : video.pause()).catchError((Object _) {}),

@@ -402,7 +402,9 @@ class ExploreScreenState extends State<ExploreScreen> {
   String? _heroUrl(AvatarData avatar) =>
       heroVideoSourceUrl(avatar.training?['heroVideoUrl']) ??
       _resolvedClips[avatar];
-  final _timelines = Expando<AvatarTimelineView>();
+  final _timelines = <String, AvatarTimelineView>{};
+  AvatarTimelineView? _preparedTimeline;
+  Timer? _timelineTimer;
   SharedPreferences? _guestModes;
   Set<String> _heroPhotoIds = {};
   final _heroWrites = <String, HeroMediaChoice>{};
@@ -683,6 +685,7 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   @override
   void dispose() {
+    _timelineTimer?.cancel();
     _directVisit?.dispose();
     final mode = _privateHistory;
     _privateHistory = null;
@@ -715,6 +718,8 @@ class ExploreScreenState extends State<ExploreScreen> {
       user?.isAnonymous == false,
     );
     if (_observedAccount == account) return;
+    _prepareTimeline(null);
+    _timelines.clear();
     if (_observedAccount != null &&
         _observedAccount!.$3 != account.$3 &&
         !widget.inHomeNavigation &&
@@ -1019,6 +1024,8 @@ class ExploreScreenState extends State<ExploreScreen> {
   );
 
   void _clearProfiles({bool keepImagePosition = false}) {
+    _prepareTimeline(null);
+    _timelines.clear();
     _chatExpiry.cancel();
     _panelAvatarId = null;
     _restoreAvatarId ??= _currentAvatarId;
@@ -1132,6 +1139,7 @@ class ExploreScreenState extends State<ExploreScreen> {
           _cachedAvatars = avatars;
           _restoreAvatarId = null;
           final ids = avatars.map((a) => a.id).toSet();
+          _timelines.removeWhere((id, _) => !ids.contains(id));
           _privateDrafts.removeWhere((id, _) => !ids.contains(id));
           _explorerImages.removeWhere((id, _) => !ids.contains(id));
           _currentImage.removeWhere((id, _) => !ids.contains(id));
@@ -1193,6 +1201,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
 
         final current = avatars[_currentPageIndex];
+        _prepareTimeline(visible ? _timelineFor(current) : null);
         if (widget.startPrivate && !current.offersPrivateChat)
           web.dismissPrivateStart();
         if (visible &&
@@ -1525,7 +1534,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                         },
                       );
                 Widget video(String url) => TickerMode(
-                  enabled: visible && current && !panelOpen,
+                  enabled: visible && current,
                   child:
                       (_guestVisit == null && !widget.startPrivate && !private
                           ? null
@@ -1534,6 +1543,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                               url,
                               privateChat: widget.startPrivate || private,
                               active: !photos && current,
+                              paused: panelOpen,
                               modeReady: _heroModeReady,
                               fallback: photo,
                               onPlayableChanged: (playable) =>
@@ -1545,6 +1555,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                         onPlayableChanged: (playable) =>
                             _heroPlaybackChanged(avatar, url, playable),
                         active: !photos && current,
+                        paused: panelOpen,
                         modeReady: _heroModeReady,
                         videos: widget.videos ?? _guestVisit?.videos,
                         avatarId: avatar.id,
@@ -1754,13 +1765,29 @@ class ExploreScreenState extends State<ExploreScreen> {
     );
   }
 
-  AvatarTimelineView _timelineFor(
-    AvatarData avatar,
-  ) => _timelines[avatar] ??= AvatarTimelineView(
-    avatar.id,
-    version:
-        '${avatar.publicationEpoch}.${avatar.updatedAt.millisecondsSinceEpoch}.${avatar.isPublic}',
-  );
+  AvatarTimelineView _timelineFor(AvatarData avatar) {
+    final version =
+        '${avatar.publicationEpoch}.${avatar.updatedAt.millisecondsSinceEpoch}.${avatar.isPublic}';
+    final existing = _timelines.remove(avatar.id);
+    if (_timelines.length >= _maxCachedAvatars) {
+      _timelines.remove(_timelines.keys.first);
+    }
+    return _timelines[avatar.id] =
+        existing != null && existing.version == version
+        ? existing
+        : AvatarTimelineView(avatar.id, version: version);
+  }
+
+  void _prepareTimeline(AvatarTimelineView? view) {
+    if (identical(view, _preparedTimeline)) return;
+    _timelineTimer?.cancel();
+    _preparedTimeline = view;
+    if (view == null) return;
+    // Skip cards the viewer scrolls past. A tap or hover shares this request.
+    _timelineTimer = Timer(const Duration(milliseconds: 180), () {
+      view.load().ignore();
+    });
+  }
 
   Widget _timelineButton(AvatarData avatar) => MouseRegion(
     onEnter: (_) => _timelineFor(avatar).load().ignore(),

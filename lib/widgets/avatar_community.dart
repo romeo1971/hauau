@@ -13,6 +13,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/localization_service.dart';
+import '../web/web_helpers.dart' as web;
 import 'avatar_bookmark.dart';
 
 typedef _Doc = DocumentReference<Map<String, dynamic>>;
@@ -222,7 +223,7 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   void _showPanel(String panel) {
-    if (_expanded ||
+    if (_history != null ||
         widget.privateChat ||
         (panel == 'caption' ? widget.bio.isEmpty : _signed && _data == null) ||
         (panel == 'comments' && !_visible)) {
@@ -347,10 +348,36 @@ class _CommunityActionsState extends State<CommunityActions> {
               ),
               _ => null,
             };
-            if (link != null &&
-                !await launchUrl(link, mode: LaunchMode.externalApplication) &&
-                mounted) {
-              await _copyLink(_shareUrl);
+            if (link != null && !_sharing) {
+              _sharing = true;
+              final panel = _history;
+              try {
+                if (!_signed &&
+                    m['target'] == 'whatsapp' &&
+                    web.openGuestShare(widget.avatarId, link, () {
+                      if (_current && _history == panel) panel?.remove();
+                    })) {
+                  // Leave the paused hero visible behind WhatsApp. The history
+                  // entry releases playback when this avatar becomes active again.
+                  if (_current && _history == panel) {
+                    setState(() => _panel = null);
+                  }
+                  break;
+                }
+                final opened = await launchUrl(
+                  link,
+                  mode: LaunchMode.externalApplication,
+                );
+                if (_current && _history == panel) {
+                  if (opened) {
+                    panel?.remove();
+                  } else {
+                    await _copyLink(_shareUrl);
+                  }
+                }
+              } finally {
+                _sharing = false;
+              }
             }
           }
         case 'caption':

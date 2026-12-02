@@ -22,6 +22,7 @@ Widget? reloadHeroVideo(
   String url, {
   required bool privateChat,
   required bool active,
+  required bool paused,
   required bool modeReady,
   required Widget fallback,
   required ValueChanged<bool> onPlayableChanged,
@@ -37,6 +38,7 @@ Widget? reloadHeroVideo(
           key: ObjectKey(video),
           video: video,
           active: active,
+          paused: paused,
           modeReady: modeReady,
           fallback: fallback,
           onPlayableChanged: onPlayableChanged,
@@ -48,12 +50,13 @@ class _GuestReloadVideo extends StatefulWidget {
     super.key,
     required this.video,
     required this.active,
+    required this.paused,
     required this.modeReady,
     required this.fallback,
     required this.onPlayableChanged,
   });
   final web.HTMLVideoElement video;
-  final bool active, modeReady;
+  final bool active, paused, modeReady;
   final Widget fallback;
   final ValueChanged<bool> onPlayableChanged;
 
@@ -65,12 +68,14 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     with WidgetsBindingObserver {
   web.HTMLElement? _slot;
   web.ResizeObserver? _layout;
-  late final StreamSubscription<web.Event> _loaded, _error;
+  late final StreamSubscription<web.Event> _loaded, _error, _pause, _visibility;
   bool? _playable;
   bool _visible = false;
   bool _slotReady = false;
+  bool get _feedReload => widget.video.dataset['feedReload'] == 'true';
   bool get _owns => _slot?.isSameNode(widget.video.parentNode) == true;
-  bool get _play => _visible && widget.active && !web.document.hidden;
+  bool get _play =>
+      _visible && widget.active && !widget.paused && !web.document.hidden;
 
   @override
   void initState() {
@@ -79,6 +84,13 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     final video = widget.video;
     _loaded = video.onLoadedData.listen((_) => _report(true));
     _error = video.onError.listen((_) => _report(false));
+    _visibility = web.document.onVisibilityChange.listen((_) => _sync());
+    _pause = video.onPause.listen((_) {
+      // Reattaching a platform view can pause its element after play() resolves.
+      if (_owns && _play) {
+        web.window.requestAnimationFrame(((num _) => _sync()).toJS);
+      }
+    });
     if (video.error != null || video.readyState >= 2) {
       scheduleMicrotask(() => _report(video.error == null));
     }
@@ -131,9 +143,13 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     // Keep the live picture in its original layer until Flutter has painted
     // the selected media mode and its destination has a real layout.
     if (shell != null && (!widget.modeReady || _playable == null)) return;
-    if (slot.has('moveBefore') && video.isConnected) {
+    if ((_feedReload || shell?.id == 'private-chat-start') &&
+        slot.has('moveBefore') &&
+        video.isConnected) {
       slot.callMethodVarArgs<JSAny?>('moveBefore'.toJS, [video, null]);
     } else {
+      // Re-register the public player's video layer in Flutter's slotted view.
+      // Keep the loaded element, its buffered media and its playback position.
       slot.appendChild(video);
       web.window.requestAnimationFrame(((num _) => _sync()).toJS);
     }
@@ -142,10 +158,13 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     if (shell?.id == 'private-chat-start') {
       shell!.style.backgroundColor = 'transparent';
       shell.dispatchEvent(web.Event('hauau-video-adopted'));
-    } else if (_play && _playable == true) {
+    } else if (_play &&
+        _playable == true &&
+        shell?.querySelector('img[data-video-frame]:not([hidden])') == null) {
       shell?.style.visibility = 'hidden';
     }
     _sync();
+    setState(() {});
   }
 
   @override
@@ -172,6 +191,8 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     _layout?.disconnect();
     _loaded.cancel();
     _error.cancel();
+    _pause.cancel();
+    _visibility.cancel();
     if (_owns) widget.video.pause();
     super.dispose();
   }
@@ -191,7 +212,11 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
           ),
         ),
         Offstage(
-          offstage: _playable == true && widget.modeReady && widget.active,
+          offstage:
+              (_feedReload || _owns) &&
+              _playable == true &&
+              widget.modeReady &&
+              widget.active,
           child: widget.fallback,
         ),
       ],

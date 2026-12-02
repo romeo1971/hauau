@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hauau</title>
+  <script>
+    // The avatar tab keeps its player. This entry lets the browser's own
+    // Back action return there, including after this document was discarded.
+    function share() {
+      const visit = location.hash.slice(1);
+      const explore = new URL('./#/explore', location.href);
+      if (!/^[\da-f-]{36}$/i.test(visit) || typeof BroadcastChannel !== 'function') {
+        location.replace(explore.href);
+        return;
+      }
+      const previous = history.state?.avatar;
+      const channel = new BroadcastChannel('hauau.share.' + visit);
+      function exit() {
+        clearTimeout(timeout);
+        channel.close();
+        window.close();
+        // Some embedded browsers keep script-opened tabs after close().
+        setTimeout(() => {
+          if (previous) explore.hash = '/feed/' + encodeURIComponent(previous);
+          location.replace(explore.href);
+        }, 0);
+      }
+      let timeout;
+      if (previous) {
+        channel.postMessage('back');
+        exit();
+        return;
+      }
+      timeout = setTimeout(exit, 2500);
+      addEventListener('pagehide', () => {
+        clearTimeout(timeout);
+        channel.close();
+      }, {once:true});
+      channel.onmessage = ({data}) => {
+        if (typeof data?.text === 'string' && typeof data.avatar === 'string' && data.avatar) {
+          clearTimeout(timeout);
+          history.replaceState({avatar:data.avatar}, '');
+          const whatsapp = new URL('https://wa.me/');
+          whatsapp.searchParams.set('text', data.text);
+          location.assign(whatsapp.href);
+        }
+      };
+      channel.postMessage('ready');
+    }
+    if (history.state?.avatar) share();
+    addEventListener('pageshow', event => {
+      if (event.persisted || !history.state?.avatar) share();
+    });
+  </script>
+</head>
+<body></body>
+</html>

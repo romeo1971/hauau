@@ -172,6 +172,7 @@ void rememberGuestMedia(String id, String? photo, String? video, bool photos) {}
 Map<String, dynamic>? guestFeedResume(String id) => null;
 String? get guestFeedInitial => null;
 String? get guestFeedSelected => null;
+bool openGuestShare(String id, Uri url, VoidCallback returned) => false;
 String guestFeedPoster(String url) => url;
 void selectGuestFeedAvatar(String id) {}
 void rememberGuestClip(String id, String url) {}
@@ -188,6 +189,7 @@ Widget? reloadHeroVideo(
   String url, {
   required bool privateChat,
   required bool active,
+  required bool paused,
   required bool modeReady,
   required Widget fallback,
   required ValueChanged<bool> onPlayableChanged,

@@ -56,8 +56,8 @@
       document.documentElement.style.backgroundColor = '#000';
     }
   </script>
-  <script src="hero-media-start.js?v=2"></script>
-  <script src="guest-discovery-start.js?v=6"></script>
+  <script src="hero-media-start.js?v=4"></script>
+  <script src="guest-discovery-start.js?v=13"></script>
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="hauau - HOW•ARE•U - Your AI Assistant.">
 
@@ -96,6 +96,9 @@
       #home-start img { width:240px; height:240px; object-fit:contain; }
       #home-start [data-guest-preview] { position:absolute; inset:0; text-align:start; background:#151515; pointer-events:none; }
       #home-start [data-guest-preview] img, #home-start [data-guest-preview] video { width:100%; height:100%; object-fit:cover; }
+      #home-start img[data-video-frame] { position:absolute; inset:0; }
+      #home-start [data-share-back] video { position:relative; z-index:1; display:block; }
+      #home-start [data-share-back] footer { z-index:2; }
       #home-start [data-guest-preview] img:not([src]) { visibility:hidden; }
       #home-start [data-guest-preview] footer { position:absolute; inset:auto 0 0; padding:24px 60px 10px 12px; background:linear-gradient(transparent,#000b); }
       #home-start [data-guest-preview] span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }

@@ -5,15 +5,15 @@
   const script = new URL('hero-media-worker.js', document.baseURI);
   const control = () => workers.controller?.scriptURL === script.href ? workers.controller : null;
   let current, ticket;
-  function watch(owner, url, receive) {
+  function watch(owner, url, receive, resuming = false) {
     if (!url && current?.owner !== owner) return;
-    const changed = current?.url !== url || current?.owner !== owner;
-    current = url ? {owner, url, receive} : null;
+    const changed = current?.url !== url || current?.owner !== owner || current?.resuming !== resuming;
+    current = url ? {owner, url, receive, resuming} : null;
     if (changed) tellWorker();
   }
   function tellWorker() {
     control()?.postMessage({type:'hero-watch', url:current?.url, owner:current?.owner,
-      bucket:config.options.storageBucket});
+      bucket:config.options.storageBucket, resuming:current?.resuming});
   }
   function reveal() {
     if (!ticket) return;
@@ -42,7 +42,8 @@
         saved.id === params.get('avatarId') && Date.now() - saved.at < 5000;
     } catch (_) { return false; }
   }
-  if (control() && performance.getEntriesByType('navigation')[0]?.type === 'reload' && returningToMedia()) {
+  const navType = performance.getEntriesByType('navigation')[0]?.type;
+  if (control() && (navType === 'reload' || (route === '#/explore' && navType === 'back_forward')) && returningToMedia()) {
     ticket = crypto.randomUUID();
     const fence = document.createElement('script');
     fence.id = ticket;

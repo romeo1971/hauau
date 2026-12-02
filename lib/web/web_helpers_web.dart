@@ -808,6 +808,15 @@ external JSPromise<JSString> _guestRead(JSString? after);
 external JSString _guestInitial();
 @JS('hauauGuestSelected')
 external JSString _guestSelected();
+@JS('hauauGuestOpenShare')
+external JSBoolean _openGuestShare(
+  JSString id,
+  JSString url,
+  JSFunction returned,
+);
+bool openGuestShare(String id, Uri url, VoidCallback returned) =>
+    globalContext.has('hauauGuestOpenShare') &&
+    _openGuestShare(id.toJS, url.toString().toJS, returned.toJS).toDart;
 @JS('hauauGuestPoster')
 external JSString _guestPoster(JSString url);
 @JS('hauauGuestSelect')

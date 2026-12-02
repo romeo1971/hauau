@@ -153,7 +153,10 @@ function connect(port) {
     if (data.type === 'close') {
       ports.delete(port);
       port.close();
-      if (!ports.size) closeTimer = setTimeout(() => { stopWatch?.(); self.close(); }, 12000);
+      // An external share can outlast a reload. Keep this tab's validated
+      // page and clip briefly available while the user is choosing a contact.
+      if (!ports.size) closeTimer = setTimeout(() => { stopWatch?.(); self.close(); },
+        data.returningFromShare === true ? 60000 : 12000);
       return;
     }
     try {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:video_player/video_player.dart' show VideoPlayer;
 import 'package:sunriza26/services/hero_media_preference.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/widgets/chat_hero_video.dart';
@@ -165,11 +166,12 @@ void main() {
       await tester.pump();
       expect(platform.creates, 1);
       expect(platform.playing, isFalse);
-      Widget screen(bool video) => MaterialApp(
+      Widget screen(bool video, {bool paused = false}) => MaterialApp(
         home: ChatHeroVideo(
           avatarId: 'dog',
           url: url,
           active: video,
+          paused: paused,
           videos: cache,
           fallback: const SizedBox(key: portrait),
         ),
@@ -195,6 +197,15 @@ void main() {
           final before = platform.position;
           await tester.pump(const Duration(milliseconds: 500));
           expect(platform.position, greaterThan(before));
+          // A share overlay keeps the current frame and player while covered.
+          final position = platform.position;
+          await tester.pumpWidget(screen(true, paused: true));
+          expect(platform.playing, isFalse);
+          expect(find.byType(VideoPlayer, skipOffstage: false), findsOneWidget);
+          expect(find.byKey(portrait), findsNothing);
+          await tester.pumpWidget(screen(true));
+          expect(platform.playing, isTrue);
+          expect(platform.position, position);
           await tester.pumpWidget(screen(false));
           expect(platform.playing, isFalse);
           expect(find.byKey(portrait), findsOneWidget);

@@ -24,6 +24,7 @@ class AvatarTimelineView {
   final _service = MediaPurchaseService();
   (OwnerLogin?, int, int)? _scope;
   Future<TimelineOfferPage>? _request;
+  TimelineOfferPage? _firstPage;
   final _pages = <String, Future<TimelineOfferPage>>{};
   DateTime? _expires;
   bool paid = false;
@@ -54,6 +55,7 @@ class AvatarTimelineView {
       if (_scope != null && kIsWeb) web.removeSessionStorage(_browserKey);
       _scope = scope;
       _request = null;
+      _firstPage = null;
       _pages.clear();
       _expires = null;
       paid = false;
@@ -85,6 +87,7 @@ class AvatarTimelineView {
           final page = TimelineOfferPage.decode(saved['page']);
           if (page.items.every((offer) => offer.media.avatarId == avatarId)) {
             _expires = expiry;
+            _firstPage = page;
             return _request = Future.value(page);
           }
         }
@@ -94,10 +97,12 @@ class AvatarTimelineView {
     }
     _pages.clear();
     _expires = null;
+    _firstPage = null;
     final next = _request = _service.timelinePage(avatarId);
     next.then<void>(
       (page) {
         if (identical(next, _request) && currentOwnerLogin() == login) {
+          _firstPage = page;
           final nextMinute = now
               .copyWith(second: 0, millisecond: 0, microsecond: 0)
               .add(const Duration(minutes: 1));
@@ -129,6 +134,7 @@ class AvatarTimelineView {
 
   void invalidate() {
     _request = null;
+    _firstPage = null;
     _pages.clear();
     _expires = null;
     if (kIsWeb) web.removeSessionStorage(_browserKey);
@@ -215,13 +221,19 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
       _items = [];
     });
     try {
-      final page = await _view.load();
+      final request = _view.load();
+      final ready = _view._firstPage;
+      // Fill the sheet during its first build when the authorized page is ready.
+      // Notify the shared cart after the build, just like a network response.
+      if (ready != null) _append(ready);
+      final page = await request;
       if (!mounted ||
           version != _loadVersion ||
           session != currentOwnerLogin()) {
         return;
       }
-      _append(page);
+      if (ready == null) _append(page);
+      _cart.reconcile(widget.avatarId, _items, complete: _next == null);
     } catch (_) {
       if (mounted &&
           version == _loadVersion &&
@@ -247,7 +259,6 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
         ),
       );
     }
-    _cart.reconcile(widget.avatarId, rows.values, complete: page.next == null);
     setState(() {
       _items = rows.values.toList();
       _next = page.next;
@@ -274,6 +285,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
           session == currentOwnerLogin()) {
         _pageError = false;
         _append(page);
+        _cart.reconcile(widget.avatarId, _items, complete: _next == null);
       }
     } catch (_) {
       if (mounted &&

@@ -22,8 +22,11 @@ self.addEventListener('message', ({source, data}) => {
   if (url.protocol !== 'https:' || url.hostname !== 'firebasestorage.googleapis.com' ||
       !url.pathname.startsWith('/v0/b/' + data.bucket + '/o/')) return;
   const previous = watched.get(source.id);
-  if (previous?.url === url.href && previous.owner === data.owner) return;
-  watched.set(source.id, {url:url.href, owner:data.owner, parts:[]});
+  if (previous?.url === url.href && previous.owner === data.owner) {
+    previous.resuming = data.resuming === true;
+    return;
+  }
+  watched.set(source.id, {url:url.href, owner:data.owner, parts:[], resuming:data.resuming === true});
   if (watched.size > 24) watched.delete(watched.keys().next().value);
 });
 
@@ -97,8 +100,11 @@ self.addEventListener('fetch', event => {
   }
   url.hash = '';
   const hero = watched.get(event.clientId);
+  // For a resume, let the native player negotiate every range with Storage,
+  // including later seeks outside its initial buffer. A rewritten first
+  // response can be playable while exposing a seekable interval of [0, 0].
   if (event.request.method === 'GET' && event.request.destination === 'video' &&
-      hero?.url === url.href && !hero.done) {
+      hero?.url === url.href && !hero.done && !hero.resuming) {
     event.respondWith(streamHero(event, hero));
   }
 });

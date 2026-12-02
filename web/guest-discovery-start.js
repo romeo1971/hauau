@@ -6,7 +6,7 @@
   const key = 'hauau.guest.discovery.v1.' + project;
   const listeners = new Map(), requests = new Map();
   let port, worker, state, media, resume, failed = false, number = 0, poster, localPoster, startupTimer;
-  let thumb, earlyImage, reloadPlayer, mediaOwner;
+  let thumb, earlyImage, reloadPlayer, mediaOwner, shareReturn;
   const isFrame = value => typeof value === 'string' && /^data:image\/(?:webp|jpeg);base64,/.test(value);
   const allowed = () => !['hauau.de', 'www.hauau.de'].includes(location.hostname) ||
     localStorage.getItem('flutter.web_password_verified') === 'true';
@@ -24,7 +24,9 @@
       resume.revision === state.revision &&
       (state.revision || (resume.video && resume.video === row.feedVideoUrl)) ? resume : null;
   }
-  const reloading = performance.getEntriesByType('navigation')[0]?.type === 'reload';
+  const navType = performance.getEntriesByType('navigation')[0]?.type;
+  const backToFeed = navType === 'back_forward' && location.hash.split('?')[0] === '#/explore';
+  const restoring = navType === 'reload' || backToFeed;
   function resumeVideo(row) {
     if (!row?.hasFeedVideo) return false;
     const saved = restoredMedia(row);
@@ -57,7 +59,7 @@
     if (!reloadPlayer) return;
     const video = reloadPlayer;
     reloadPlayer = null;
-    video.onplaying = video.onloadeddata = video.onerror = null;
+    video.onplaying = video.onloadeddata = video.onloadedmetadata = video.onerror = null;
     video.pause();
     video.removeAttribute('src');
     video.load();
@@ -76,29 +78,44 @@
       video = reloadPlayer = document.createElement('video');
       video.dataset.avatar = row.id;
       video.dataset.source = row.feedVideoUrl;
+      if (navType === 'reload') video.dataset.feedReload = 'true';
       video.defaultMuted = video.muted = true;
       video.loop = video.playsInline = true;
       video.preload = 'auto';
+      // Keep using anonymous Storage requests for the public streaming source.
+      if (new URL(row.feedVideoUrl).hostname === 'firebasestorage.googleapis.com') {
+        video.crossOrigin = 'anonymous';
+      }
       if (state.clipBytes) video.dataset.objectUrl = URL.createObjectURL(state.clipBytes);
       const source = new URL(video.dataset.objectUrl || row.feedVideoUrl);
       const saved = restoredMedia(row);
-      if (saved?.video === row.feedVideoUrl && Number.isFinite(saved.seconds) && saved.seconds > 0) {
-        source.hash = 't=' + saved.seconds;
-      }
+      const seconds = saved?.video === row.feedVideoUrl && Number.isFinite(saved.seconds) ? saved.seconds : 0;
+      // Some HTTP media responses ignore a time fragment. Seek the actual
+      // decoder as soon as its metadata is available, also on a URL retry.
+      if (seconds > 0 && !backToFeed) source.hash = 't=' + seconds;
+      if (backToFeed && seconds > 0) video.onloadedmetadata = () => {
+        if (reloadPlayer === video && seconds < video.duration &&
+            Math.abs(video.currentTime - seconds) > .035) video.currentTime = seconds;
+      };
       video.onloadeddata = video.onplaying = () => {
         if (reloadPlayer !== video) return;
         const preview = video.closest('[data-guest-preview]');
         if (preview) { preview.hidden = false; window.hauauHeroMedia?.reveal(); }
       };
       video.onerror = () => {
-        if (!video.dataset.objectUrl) { window.hauauHeroMedia?.reveal(); return; }
-        URL.revokeObjectURL(video.dataset.objectUrl);
-        delete video.dataset.objectUrl;
+        if (video.dataset.objectUrl) {
+          URL.revokeObjectURL(video.dataset.objectUrl);
+          delete video.dataset.objectUrl;
+        } else if (video.crossOrigin === 'anonymous') {
+          video.removeAttribute('crossorigin');
+        } else { window.hauauHeroMedia?.reveal(); return; }
         const retry = new URL(row.feedVideoUrl);
         retry.hash = source.hash;
         video.src = retry.href;
+        if (backToFeed && seconds > 0) video.currentTime = seconds;
       };
       video.src = source.href;
+      if (backToFeed && seconds > 0) video.currentTime = seconds;
     }
     if (panel && !video.isConnected) {
       video.autoplay = true;
@@ -164,16 +181,18 @@
   }
   function watchClip(id, url, version) {
     mediaOwner = 'guest/' + version + '/' + id;
+    const row = state.active?.page.items.find(item => item.id === id);
+    const saved = restoredMedia(row);
     window.hauauHeroMedia?.watch(mediaOwner, url, blob => {
       port?.postMessage({type:'clipBytes', version, id, url, blob});
-    });
+    }, backToFeed && saved?.video === url && saved.seconds > 0);
   }
-  function disconnect() {
+  function disconnect(returningFromShare = false) {
     if (mediaOwner) window.hauauHeroMedia?.watch(mediaOwner, null);
     mediaOwner = null;
     releasePlayer();
     clearTimeout(startupTimer);
-    if (port) { port.postMessage({type:'close'}); port.close(); }
+    if (port) { port.postMessage({type:'close', returningFromShare}); port.close(); }
     port = worker = null;
     clearPoster();
     for (const wait of requests.values()) wait.reject(Error('Guest visit ended'));
@@ -270,7 +289,7 @@
         }
       };
       port.start();
-      const reloadClip = reloading && resume?.video ? {id:resume.id, url:resume.video} : null;
+      const reloadClip = restoring && resume?.video ? {id:resume.id, url:resume.video} : null;
       port.postMessage({type:'open', binding, saved, reloadClip, explore:location.hash.split('?')[0] === '#/explore'});
       startupTimer = setTimeout(fallback, 9000);
       return true;
@@ -360,18 +379,28 @@
       port.postMessage({type:'read', cursor, request:number});
     });
   };
-  // Only a reload of this tab reuses the saved public page after its version check.
+  // Both return paths require confirmation of the public directory revision.
   try {
-    if (performance.getEntriesByType('navigation')[0]?.type !== 'reload') {
+    if (!restoring) {
       store(null);
       sessionStorage.removeItem(key + '.tab');
     }
     const route = location.hash.split('?')[0];
     if (route === '#/explore' || (['', '#', '#/'].includes(route) && !returningOwnerShell)) open();
   } catch (_) {}
-  window.addEventListener('pagehide', () => {
-    const activeMedia = media || !reloadPlayer || !shell() ? media :
-      {id:reloadPlayer.dataset.avatar, video:reloadPlayer.dataset.source};
+  window.hauauGuestOpenShare = (id, url, returned) => {
+    if (location.hash.split('?')[0] !== '#/explore' || !listeners.size ||
+        !state?.active || state.selected !== id) return false;
+    if (shareReturn) return true;
+    shareReturn = returned;
+    saveVisibleMedia();
+    try { location.assign(url); }
+    catch (error) { shareReturn = null; throw error; }
+    return true;
+  };
+  function saveVisibleMedia() {
+    const activeMedia = media || (reloadPlayer && shell() ?
+      {id:reloadPlayer.dataset.avatar, video:reloadPlayer.dataset.source} : null);
     if (state?.active && activeMedia && activeMedia.id === state.selected && location.hash.split('?')[0] === '#/explore') {
       const row = state.active.page.items.find(item => item.id === activeMedia.id);
       if (row) {
@@ -384,15 +413,27 @@
           if (element?.readyState >= 2) saved.seconds = element.currentTime;
           else if (previous?.video === saved.video) saved.seconds = previous.seconds;
         }
+        resume = saved;
         remember(saved);
       }
     }
-    disconnect();
-  });
+  }
+  window.addEventListener('pagehide', event => {
+    saveVisibleMedia();
+    if (!(event.persisted && shareReturn)) disconnect(!!shareReturn);
+  }, {capture:true});
   window.addEventListener('offline', fallback);
   window.addEventListener('storage', event => { if (!allowed()) fallback(); });
   // Release speculative work when the landing route resolves to a member area.
   setTimeout(() => { if (!listeners.size && port && !shell()) { disconnect(); store(null); } }, 30000);
   window.addEventListener('online', () => { failed = false; });
-  window.addEventListener('pageshow', event => { if (event.persisted && listeners.size) fallback(); });
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    const returned = shareReturn;
+    shareReturn = null;
+    if (returned) {
+      if (!allowed() || !navigator.onLine) fallback();
+      returned();
+    } else if (listeners.size) fallback();
+  });
 })();

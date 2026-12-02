@@ -230,6 +230,49 @@ void main() {
   );
 
   testWidgets(
+    'a prepared paid-only timeline paints its offer and selected tab in the first frame',
+    (tester) async {
+      backend.reads.clear();
+      final view = AvatarTimelineView('B');
+      await view.load();
+      Widget sheet() => ChangeNotifierProvider.value(
+        value: loc,
+        child: MaterialApp(
+          home: Scaffold(
+            body: TimelineItemsSheet(
+              avatarId: 'B',
+              avatarName: 'Artist B',
+              view: view,
+            ),
+          ),
+        ),
+      );
+      for (var visit = 0; visit < 2; visit++) {
+        await tester.pumpWidget(sheet());
+        expect(find.text('Track B'), findsOneWidget);
+        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(
+          tester
+              .widget<ChoiceChip>(
+                find.widgetWithText(ChoiceChip, 'Kostenpflichtig'),
+              )
+              .selected,
+          isTrue,
+        );
+        await tester.pumpWidget(const SizedBox());
+      }
+      expect(backend.reads, ['B']);
+      view.invalidate();
+      await tester.pumpWidget(sheet());
+      expect(find.text('Track B'), findsNothing);
+      await tester.pumpAndSettle();
+      expect(find.text('Track B'), findsOneWidget);
+      expect(backend.reads, ['B', 'B']);
+      backend.reads.clear();
+    },
+  );
+
+  testWidgets(
     'timeline → mixed-artist cart → back preserves the media filter and selection',
     (tester) async {
       tester.view.physicalSize = const Size(360, 800);
