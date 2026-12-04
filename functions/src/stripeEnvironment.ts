@@ -10,7 +10,7 @@ export function stripeKey(adminTest = false) {
     throw new functions.https.HttpsError('failed-precondition', 'Stripe Secret Key nicht konfiguriert');
   }
   if (/^(sk|rk)_live_/.test(key) && (adminTest || activeProjectId() !== 'hauau-prod')) {
-    throw new functions.https.HttpsError('failed-precondition', 'Für diese Zahlung braucht Hauau einen Stripe-Testschlüssel.');
+    throw new functions.https.HttpsError('failed-precondition', 'Für diese Zahlung braucht hauau einen Stripe-Testschlüssel.');
   }
   return key;
 }
@@ -45,10 +45,21 @@ export function checkoutBelongsHere(successUrl: string | null, project = activeP
   return projectStripeOrigin(origin, project);
 }
 
-export async function ownsStripeSession(session: Stripe.Checkout.Session, stripe: Stripe) {
+export async function ownsStripeSession(session: Stripe.Checkout.Session, stripe: Stripe, account?: string) {
   const md = session.metadata;
   if (!md || !['credits_purchase','storage_subscription','media_purchase','campaign_cart','hauau_promotion'].includes(md.type)) {
     return false;
+  }
+  if (account) {
+    const table = md.type === 'media_purchase' ? 'mediaCheckoutOrders' : md.type === 'campaign_cart' ? 'campaignMediaOrders' : null;
+    if (!table || !/^[a-f0-9]{64}$/.test(md.orderKey || '')) return false;
+    // A connected business can create its own Checkout metadata and return URLs.
+    // Fulfill only the session Hauau actually created on this seller account.
+    const order = await firestore().collection(table).doc(md.orderKey).get();
+    if (!order.exists || order.get('stripeAccount') !== account) return false;
+    const expected = order.get(table === 'campaignMediaOrders' ? 'session' : 'sessionId');
+    if (!expected) throw Error('Checkout session has not yet been recorded');
+    return expected === session.id;
   }
   const url = session.success_url || (await stripe.checkout.sessions.retrieve(session.id)).success_url;
   if (checkoutBelongsHere(url)) return true;

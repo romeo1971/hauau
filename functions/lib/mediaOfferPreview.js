@@ -222,7 +222,7 @@ async function publishedOffer(uid, data) {
     if (!creator && !curator && !(data === null || data === void 0 ? void 0 : data.campaignId) && (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.playlistId) || !(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.itemId)))
         throw previewError();
     return admin.firestore().runTransaction(async (tx) => {
-        const offer = await (0, mediaPricing_1.readMediaOffer)(tx, data);
+        const offer = await (0, mediaPricing_1.readMediaOffer)(tx, data, creator || curator ? 'historical' : 'offer');
         if (data.adminMediaView === true && (offer.avatar.get('deleting') || (data.version && data.version !== (0, campaignSeats_1.sourceVersion)(offer))))
             throw previewError();
         if (creator) {
@@ -236,6 +236,8 @@ async function publishedOffer(uid, data) {
         if (!available) {
             throw new functions.https.HttpsError('permission-denied', 'Angebot nicht veröffentlicht');
         }
+        if (!curator && offer.sellerId !== uid && !await (0, mediaMusicLicense_1.permitsMusicSample)(offer))
+            throw new functions.https.HttpsError('failed-precondition', 'Für diesen Inhalt steht keine öffentliche Vorschau zur Verfügung.');
         return offer;
     }, { readOnly: true });
 }
@@ -382,4 +384,5 @@ exports.getMediaOfferPreview = functions.runWith({ memory: '1GB', timeoutSeconds
         queryParams: { generation: String(metadata.generation) } });
     return { url };
 });
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 //# sourceMappingURL=mediaOfferPreview.js.map

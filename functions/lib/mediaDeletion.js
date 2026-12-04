@@ -7,11 +7,14 @@ exports.cleanupDeletedAsset = cleanupDeletedAsset;
 exports.cleanupDeletedObject = cleanupDeletedObject;
 exports.cleanupRevisionJob = cleanupRevisionJob;
 exports.cleanupCancelledGalleryUpload = cleanupCancelledGalleryUpload;
+exports.verifyPendingTrack = verifyPendingTrack;
 exports.resolveAbandonedGalleryUpload = resolveAbandonedGalleryUpload;
 exports.reconcileGalleryUploads = reconcileGalleryUploads;
 const firestore_1 = require("firebase-admin/firestore");
 const mediaFileRelease_1 = require("./mediaFileRelease");
 const mediaPricing_1 = require("./mediaPricing");
+const trackDuration_1 = require("./trackDuration");
+const https_1 = require("firebase-functions/v2/https");
 const types = {
     images: 'image', videos: 'video', documents: 'document', audios: 'audio',
 };
@@ -480,6 +483,55 @@ async function cleanupCancelledGalleryUpload(job, bucket) {
     await (0, mediaFileRelease_1.releaseMediaFiles)(bucket, [job.ref.path, String(job.createTime.toMillis()), 'cancelled-upload'], versions, available);
 }
 const uploadWindow = 10 * 24 * 3600 * 1000;
+/** A gallery original is immutable under Storage rules. Bind consent, bytes and display URL
+ * before Firestore lets the client publish. Repeating an acknowledged call reuses the result. */
+async function verifyPendingTrack(db, bucket, uid, avatarId, id, url) {
+    const avatar = db.doc('avatars/' + avatarId);
+    const job = avatar.collection('galleryUploads').doc(id);
+    const target = avatar.collection('audios').doc(id);
+    const path = storageObjectPath(url, bucket.name);
+    const conflict = () => new https_1.HttpsError('aborted', 'Upload changed.');
+    let inspected;
+    const rejected = await db.runTransaction(async (tx) => {
+        const [owner, pending, medium] = await tx.getAll(avatar, job, target);
+        const primary = owner.exists ? owner : await tx.get(db.doc('users/' + uid + '/avatars/' + avatarId));
+        if (primary.get('userId') !== uid || primary.get('deleting') === true || (!owner.exists && primary.get('id') !== avatarId)) {
+            throw new https_1.HttpsError('permission-denied', 'Avatar owner required.');
+        }
+        if (!pending.exists && medium.exists && medium.get('url') === url && medium.get('storagePath') === path)
+            return;
+        if (pending.get('state') === 'cancelled' && pending.get('trackRejection')) {
+            throw new https_1.HttpsError('failed-precondition', 'Track rejected.', { reason: pending.get('trackRejection') });
+        }
+        const source = uploadSource(pending, bucket);
+        if (!source || source.data.ownerUid !== uid || source.data.type !== 'audio' || source.name !== path ||
+            !['pending', 'ready'].includes(source.data.state) || medium.exists)
+            throw conflict();
+        const version = await uploadedGeneration(pending, bucket, source);
+        if (!version || version === 'different')
+            throw conflict();
+        const generation = String(version.metadata.generation);
+        const prior = source.data.verifiedTrack;
+        if ((prior === null || prior === void 0 ? void 0 : prior.generation) === generation && prior.url === url && prior.durationMs > 0 && prior.durationMs <= trackDuration_1.maxSingleMs)
+            return;
+        if ((inspected === null || inspected === void 0 ? void 0 : inspected.generation) !== generation) {
+            try {
+                inspected = { generation, durationMs: await (0, trackDuration_1.inspectStoredTrack)(bucket, path, generation, source.data.byteLength) };
+            }
+            catch (error) {
+                if (!(error instanceof https_1.HttpsError) || error.code !== 'failed-precondition')
+                    throw error;
+                tx.update(job, { state: 'cancelled', trackRejection: error.details.reason,
+                    expiresAt: firestore_1.Timestamp.fromMillis(Date.now() + uploadWindow) });
+                return error;
+            }
+        }
+        tx.update(job, { verifiedTrack: { ...inspected, url } });
+        return;
+    });
+    if (rejected)
+        throw rejected;
+}
 // A missing upload gets a second window for an already-authorized transfer.
 // The expired marker retains the expected digest and never releases bytes.
 async function resolveAbandonedGalleryUpload(job, bucket, now, expiredDeletion = false) {
@@ -510,6 +562,9 @@ async function resolveAbandonedGalleryUpload(job, bucket, now, expiredDeletion =
             else
                 tx.update(job.ref, { state: 'conflict', expiresAt: firestore_1.Timestamp.fromMillis(now + uploadWindow) });
         }
+        if (data.rightsReceipt !== job.id || data.rightsUid !== data.ownerUid ||
+            !['free', 'paid'].includes(data.rightsMode) || !data.rightsAt)
+            return retireConflict();
         if (!version || version === 'different') {
             if (!expiredDeletion && current.get('state') === 'pending') {
                 tx.update(job.ref, { state: 'expired', expiresAt: firestore_1.Timestamp.fromMillis(now + uploadWindow) });
@@ -530,6 +585,25 @@ async function resolveAbandonedGalleryUpload(job, bucket, now, expiredDeletion =
         const references = await fileReferences(avatar, bucket.name, tx);
         if (references.paths.has(name))
             return retireConflict();
+        let durationMs;
+        if (data.type === 'audio') {
+            try {
+                durationMs = await (0, trackDuration_1.inspectStoredTrack)(bucket, name, String(version.metadata.generation), Number(version.metadata.size));
+            }
+            catch (error) {
+                if (!(error instanceof https_1.HttpsError) || error.code !== 'failed-precondition')
+                    throw error;
+                // Keep the rejection durable so TTL cannot later publish the same file.
+                if (expiredDeletion) {
+                    tx.create(job.ref, { ...data, state: 'cancelled', expiresAt: firestore_1.Timestamp.fromMillis(now + uploadWindow) });
+                    tx.create(expiryReceipt, { handledAt: firestore_1.FieldValue.serverTimestamp() });
+                }
+                else {
+                    tx.update(job.ref, { state: 'cancelled', expiresAt: firestore_1.Timestamp.fromMillis(now + uploadWindow) });
+                }
+                return;
+            }
+        }
         const token = String(((_b = version.metadata.metadata) === null || _b === void 0 ? void 0 : _b.firebaseStorageDownloadTokens) || '').split(',')[0];
         if (data.profile === true || !token) {
             if (expiredDeletion) {
@@ -550,10 +624,13 @@ async function resolveAbandonedGalleryUpload(job, bucket, now, expiredDeletion =
         const url = host + '/v0/b/' + bucket.name + '/o/' + encodeURIComponent(name) + '?alt=media&token=' + encodeURIComponent(token);
         const fields = {};
         for (const key of ['id', 'avatarId', 'type', 'createdAt', 'originalFileName', 'durationMs', 'aspectRatio',
-            'tags', 'coverImages', 'price', 'isFree', 'useGlobalPrice', 'currency', 'platformFeePercent', 'voiceClone']) {
+            'tags', 'coverImages', 'price', 'isFree', 'useGlobalPrice', 'currency', 'platformFeePercent', 'voiceClone',
+            'rightsReceipt', 'rightsUid', 'rightsMode', 'rightsAt']) {
             if (key in data)
                 fields[key] = data[key];
         }
+        if (durationMs !== undefined)
+            fields.durationMs = durationMs;
         tx.create(target, { ...fields, url, storagePath: name, mediaCreatedAt: firestore_1.FieldValue.serverTimestamp() });
         if (expiredDeletion)
             tx.create(expiryReceipt, { handledAt: firestore_1.FieldValue.serverTimestamp() });

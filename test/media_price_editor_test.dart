@@ -120,6 +120,38 @@ Finder get switchPrice => find.descendant(
 );
 
 void main() {
+  for (final type in AvatarMediaType.values) {
+    testWidgets(
+      'release metadata can be revised independently of the $type price',
+      (tester) async {
+        final fixture = Fixture(type, {...own, 'releaseDate': '2020-04-03'});
+        await fixture.mount(tester);
+        final actions = find.byIcon(Icons.more_horiz);
+        await tap(tester, actions);
+        await tap(tester, find.byType(CheckedPopupMenuItem<String>));
+        expect(fixture.writes.single, {'explicitContent': true});
+        await tap(tester, actions);
+        expect(
+          tester
+              .widget<CheckedPopupMenuItem<String>>(
+                find.byType(CheckedPopupMenuItem<String>),
+              )
+              .checked,
+          isTrue,
+        );
+        await tap(tester, find.text('date · 2020-04-03'));
+        await tap(tester, find.text('4').last);
+        await tap(tester, find.text('OK'));
+        expect(fixture.writes.last, {'releaseDate': '2020-04-04'});
+        await tap(tester, actions);
+        await tap(tester, find.text('Delete · date'));
+        expect(fixture.writes.last, {'releaseDate': null});
+        expect(fixture.data['price'], own['price']);
+        expect(fixture.data['currency'], own['currency']);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
   testWidgets(
     'audio compares the inactive global price and keeps the individual draft',
     (tester) async {
@@ -146,7 +178,32 @@ void main() {
     },
   );
 
-  for (final (currency, cash, credits) in [('€', 0.29, 19), ('¥', 3.0, 4)]) {
+  testWidgets(
+    'a legacy price stays in yen until its owner chooses a supported currency',
+    (tester) async {
+      final fixture = Fixture(AvatarMediaType.audio, {
+        'price': 3.0,
+        'currency': 'JPY',
+      });
+      await fixture.mount(tester);
+      await edit(tester);
+      final save = find.widgetWithIcon(IconButton, Icons.check);
+      final selector = find.byType(DropdownButton<String>);
+      final old = tester.widget<DropdownButton<String>>(selector);
+      expect(old.value, isNull);
+      expect((old.hint as Text).data, '¥');
+      expect(old.items!.map((i) => i.value), ['€', r'$']);
+      expect(tester.widget<IconButton>(save).onPressed, isNull);
+      expect(fixture.writes, isEmpty);
+      await tap(tester, selector);
+      await tap(tester, find.text(r'$').last);
+      await tap(tester, save);
+      expect(fixture.data['currency'], r'$');
+      expect(fixture.data['price'], 3.0);
+    },
+  );
+
+  for (final (currency, cash, credits) in [('€', 0.29, 19), (r'$', 3.0, 4)]) {
     testWidgets(
       'owner sets, reopens and removes the credit price of a $currency offer',
       (tester) async {

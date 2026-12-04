@@ -1,3 +1,4 @@
+import {musicLicensing} from './campaign-music-licensing.js';
 import {landingLanguage} from './campaign-language.js';
 import {chatAdReporting} from './campaign-chat-ads.js';
 import {lookEditor} from './campaign-look-editor.js';
@@ -6,6 +7,7 @@ import {curationLabels} from './campaign-media-view.js';
 import {call,invoke,el,node,status,button,adminSession,money,actionLink,copyLink,campaignReport} from './promotion-client.js';
 
 import {campaignCart} from './campaign-cart.js';
+import {productPriceCents} from './campaign-euro-price.js';
 import {openPreviewCheckout,previewReturn,forgetPreviewReturn} from './campaign-checkout-preview.js';
 import {adConnectionPanel} from './campaign-ad-connections.js';
 import {campaignAdPreview} from './campaign-ad-preview.js';
@@ -61,6 +63,7 @@ function effectiveCopy(design){
 }
 const draftMedia=new DraftSelection();
 let draft=crypto.randomUUID(),sponsorId=crypto.randomUUID(),templates=[],tariff,revision,currentUser;
+const musicPolicy=musicLicensing(()=>currentUser);
 const connections=adConnectionPanel();
 const clips=campaignAdPreview(el('adClipDialog'),input=>invoke('paidPromotion',{action:'adPreview',...input}));
 const tabNames={connections:'Werbekonten',discover:'Avatare finden',catalog:'Kampagne erstellen',applications:'Owner-Anfragen',overview:'Kampagnen',sponsoring:'Sponsoring',pricing:'Preise',gifts:el('gifts').querySelector('h2').textContent,declarations:'Vertragserklärungen',roles:'Admins'};
@@ -302,16 +305,8 @@ function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
     scope:draftKey,items:chosen,locale:labels.locale||'de',signedIn:!!currentUser,edition:page,basket,
     view:{draft,...(back.theme&&{theme:true,design}),campaignId:back.campaignId}
   })});
-  function previewPrice(row){
-    if(!Number.isSafeInteger(row.cents)||!row.currency)return {cents:29,currency:'eur',creditPriceEurCents:29};
-    if(row.currency.toLowerCase()==='eur'||row.cents===0){
-      const cents=Math.max(29,row.cents);
-      const credits=row.configuredCredits??(row.cents===cents?row.creditPriceEurCents:null);
-      return {cents,currency:'eur',creditPriceEurCents:Number.isSafeInteger(credits)&&credits>0?credits:cents};
-    }
-    return {cents:row.cents,currency:row.currency,creditPriceEurCents:row.creditPriceEurCents};
-  }
-  const media=items.map(i=>i?{...i,...previewPrice(i)}:null), prices=new Map();
+  // An editor draft can outlive a product price change.
+  const media=items.map(i=>i?{...i,cents:null,creditPriceEurCents:null}:null), prices=new Map();
   const key=i=>JSON.stringify([i.avatarId,i.mediaType,i.documentId]);
   const page=renderEdition(design,media,{labels,language,preview:true,sampleInterview:true,places,answerAudio:(item,entry)=>invoke('avatarPreparedContent',{avatarId:item.avatarId,action:'audio',scope:entry.avatarScope?null:mediaRef(item),answerId:entry.id}),
     actions:({card,sleeve,body,item,index,price,priceDetail,credit,questions,listen,paintArtwork,updateAttribution,tab})=>{
@@ -336,7 +331,6 @@ function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
       if(Object.hasOwn(row,'publicName'))target.updateAttribution();
       if(row.questions)renderQuestions(target.questions,row.questions,target.listen,labels);
       if(Number.isSafeInteger(row.cents)){
-        Object.assign(target.item,previewPrice(row));
         showMediaPrice(target.price,target.item,labels,target.priceDetail);
       }
     }
@@ -364,7 +358,7 @@ function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
     const priceJobs=avatarIds.map(async avatarId=>{
       const offers=await invoke('getMediaTimelineOffers',{avatarId});
       const rows=offers.map(x=>({avatarId:x.media.avatarId,mediaType:x.media.type,documentId:x.documentId,
-        cents:Math.round(x.media.price*100),currency:x.media.currency,creditPriceEurCents:x.media.creditPriceEurCents}));
+        cents:productPriceCents(x.media.price),currency:x.media.currency,creditPriceEurCents:x.media.creditPriceEurCents,bundleOnly:x.media.bundleOnly===true})).filter(row=>row.cents!==null);
       paint(rows);
       return rows;
     });
@@ -449,11 +443,11 @@ function chooseGenre(g){
     el('roundGenre').value=activeGenre.id;status(curator.label('lockedStyle'));return;
   }
   if(g===activeGenre)return;
-  const defaultTitle=!el('title').value||el('title').value===activeGenre.name+' · Hauau-Auswahl'||el('title').value===activePreset?.name;
+  const defaultTitle=!el('title').value||[activeGenre.name+' · hauau-Auswahl',activeGenre.name+' · Hauau-Auswahl'].includes(el('title').value)||el('title').value===activePreset?.name;
   activeGenre=g;
   if(activePreset?.tags){drawGallery();selection();saveDraft();return;}
   activePreset=presets.find(p=>p.genre===g);el('templates').value='';
-  if(defaultTitle)el('title').value=g.name+' · Hauau-Auswahl';
+  if(defaultTitle)el('title').value=g.name+' · hauau-Auswahl';
   el('color').value=activePreset.page.color;drawGallery();selection();saveDraft();
 }
 el('roundGenre').replaceChildren(...genres.map(g=>new Option(g.name,g.id)));
@@ -844,7 +838,7 @@ adminSession(async (user,current)=>{
   if(role!=='principal' && role!=='admin')throw Error(shopLabels['auth.errorNetworkFailed']);
   currentUser=user.uid;
   el('adminLabel').hidden=false;el('account').hidden=false;
-  document.title=el('adminLabel').textContent+' · Hauau';
+  document.title=el('adminLabel').textContent+' · hauau';
   connections.session(user.uid,user.auth.app.options.projectId);
   if(role==='principal')enableCreditGifts(user);
   el('tabs').replaceChildren();
@@ -870,6 +864,7 @@ adminSession(async (user,current)=>{
   }
 },shopLabels,()=>{
   currentUser=undefined;
+  musicPolicy.reset();
   historyFilters.reset();
   resetHistory();
   el('giftForm').reset();el('giftForm').querySelector('button').disabled=false;

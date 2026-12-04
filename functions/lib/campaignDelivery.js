@@ -55,7 +55,7 @@ exports.paidPromotion = (0, https_1.onCall)({ region: 'us-central1', timeoutSeco
         if (!c.exists || !c.get('seatLimit') || !c.get('paid') || !['recruiting', 'funded'].includes(c.get('status')))
             throw (0, campaignOffers_1.problem)('Keine offene Anzeigenplanung.');
         if (c.get('adMode') === 'automatic')
-            throw (0, campaignOffers_1.problem)('Für diese Kampagne bucht Hauau die Anzeigen automatisch.');
+            throw (0, campaignOffers_1.problem)('Für diese Kampagne bucht hauau die Anzeigen automatisch.');
         if (c.get('creativeVersions')) {
             if (c.get('meta') === data.meta && c.get('tiktok') === data.tiktok)
                 return { ok: true };

@@ -769,6 +769,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
       case 'pending':
         return Icons.pending;
       case 'restricted':
+      case 'reconnect_required':
         return Icons.warning;
       case 'disabled':
         return Icons.block;
@@ -782,6 +783,7 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
       case 'active':
         return Colors.green;
       case 'pending':
+      case 'reconnect_required':
         return Colors.orange;
       case 'restricted':
         return Colors.red;
@@ -800,6 +802,8 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
         return 'In Prüfung';
       case 'restricted':
         return 'Eingeschränkt';
+      case 'reconnect_required':
+        return context.read<LocalizationService>().t('seller.reconnectNotice');
       case 'disabled':
         return 'Deaktiviert';
       default:

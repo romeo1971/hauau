@@ -7,6 +7,25 @@ const project = path.join(__dirname, '../..');
 const source = file => readFile(path.join(project, file), 'utf8').then(JSON.parse);
 const placeholders = text => (text.match(/\{[\w]+\}/g) || []).sort();
 
+test('a free file carries no extra currency into the cart total', async () => {
+  const {cartPrices} = await import('../../web/campaign-cart.js');
+  const free = {cents:0, currency:'usd'};
+  const paid = {cents:1, currency:'eur'};
+  const labels = {locale:'fr', 'campaignShop.free':'Gratuit'};
+
+  assert.equal(cartPrices([free, {...free, currency:'jpy'}], labels), 'Gratuit');
+  assert.equal(cartPrices([free, paid], labels), cartPrices([paid], labels));
+  assert.equal(cartPrices([free, {currency:'eur'}], labels), '');
+});
+
+test('fallback previews accept a real zero or one cent and reject missing and invalid product amounts', async () => {
+  const {productPriceCents} = await import('../../web/campaign-euro-price.js');
+  assert.equal(productPriceCents(0), 0);
+  assert.equal(productPriceCents(0.01), 1);
+  for(const amount of [null, undefined, '0', 0.001, -1, Infinity])
+    assert.equal(productPriceCents(amount), null);
+});
+
 test('every language offered by the landing page serves complete local shop copy with matching placeholders', async t => {
   const {fillLandingLanguages, landingCatalog} = await import('../../web/campaign-language.js');
   const locales = [];

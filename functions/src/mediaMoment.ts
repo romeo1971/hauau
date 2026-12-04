@@ -3,11 +3,14 @@ import { FileMetadata } from '@google-cloud/storage';
 import { https } from 'firebase-functions/v1';
 import { createHmac, randomUUID } from 'crypto';
 import { storageObjectPath } from './mediaDeletion';
+import {libraryPage,registerLibraryOriginal,savedLibraryOriginal} from './libraryDelivery';
 
 export interface PurchasedAsset {
   avatarId: string; mediaId: string; mediaType: string; mediaUrl: string; mediaName: string;
   price: number; currency: string; documentId?: string; thumbUrl?: string | null; tags?: string[]; sellerId?: string;
   sourceGeneration?: string; sourceCreatedAt?: FirebaseFirestore.Timestamp;
+  musicRights?:{sourceGeneration?:string};
+  musicLicense?:{schema:string}|null;
 }
 
 export function purchasedMoment(uid: string, id: string, asset: PurchasedAsset, method: 'credits' | 'stripe' | 'free') {
@@ -36,8 +39,9 @@ export function creditSourcePath(asset: PurchasedAsset) {
 }
 
 export const managedOriginal = (asset: PurchasedAsset) => sourcePath(asset, asset.mediaUrl) != null;
+export const missingPaidOriginal='Die Originaldatei fehlt. Der Verkäufer kann sie in der Mediengalerie des Avatars hochladen und danach zum Verkauf anbieten.';
 
-async function copyOnce(source: string, destination: string, filename: string, sourceMetadata?: FileMetadata) {
+async function copyOnce(source: string, destination: string, filename: string, sourceMetadata?: FileMetadata, reserveTdm=false) {
   const bucket = admin.storage().bucket();
   const file = bucket.file(destination);
   if (!(await file.exists())[0]) {
@@ -48,10 +52,16 @@ async function copyOnce(source: string, destination: string, filename: string, s
       const stagingToken = source.startsWith('protectedMediaCheckout/') && meta.metadata?.firebaseStorageDownloadTokens;
       const token = typeof stagingToken === 'string' && stagingToken
         ? createHmac('sha256', stagingToken).update(destination).digest('hex') : randomUUID();
+      const metadata:NonNullable<FileMetadata['metadata']>={...meta.metadata};
+      if(reserveTdm){
+        delete metadata.firebaseStorageDownloadTokens;
+        metadata['TDM-Reservation']='1';
+        metadata['TDM-Policy']='https://www.gema.de/de/w/text-and-data-mining-vorbehalt-ki';
+      }else metadata.firebaseStorageDownloadTokens=token;
       await bucket.file(source, {generation: meta.generation}).copy(file, {
         preconditionOpts: {ifGenerationMatch: 0}, contentType: meta.contentType,
         contentDisposition: `attachment; filename="${filename}"`,
-        metadata: {...meta.metadata, firebaseStorageDownloadTokens: token},
+        metadata,
       });
     } catch (error) {
       const code = Number((error as {code?: number}).code);
@@ -68,7 +78,18 @@ const stagedPath = (orderKey: string, slot: string) => `protectedMediaCheckout/$
 export async function stageCheckoutOriginal(asset: PurchasedAsset, orderKey: string, metadata?: FileMetadata) {
   const source = sourcePath(asset, asset.mediaUrl);
   if (!source) return false;
-  await copyOnce(source, stagedPath(orderKey, 'original'), 'original', metadata);
+  const expected=asset.musicRights?.sourceGeneration;
+  if(expected){
+    metadata=metadata??await creditSourceMetadata(source,expected);
+    if(String(metadata.generation)!==expected)throw new https.HttpsError('failed-precondition','Originaldatei seit der Rechteerklärung geändert.');
+  }else if(!asset.musicRights && asset.mediaType==='image'){
+    metadata=metadata??await creditSourceMetadata(source);
+    const {isVerifiedStillImage}=await import('./verifiedStillImage');
+    const image={...asset,mediaType:'image' as const,sellerId:asset.sellerId??'',musicRights:undefined};
+    if(!await isVerifiedStillImage(image,String(metadata.generation)))
+      throw new https.HttpsError('failed-precondition','Rechte dieser Bilddatei müssen bestätigt werden.');
+  }
+  await copyOnce(source, stagedPath(orderKey, 'original'), 'original', metadata,asset.musicLicense?.schema==='gema-single-v1');
   const thumb = asset.thumbUrl && sourcePath(asset, asset.thumbUrl);
   if (thumb) await copyOnce(thumb, stagedPath(orderKey, 'thumbnail'), 'thumbnail').catch(() => undefined);
   return true;
@@ -103,6 +124,7 @@ export function invoicePreviewPath(uid: string, momentId: string, asset: Purchas
 }
 
 export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReference, uid: string, asset: PurchasedAsset, stagedOrder?: string) {
+  let downloadPage:string|undefined;
   async function copy(url: string, filename: string, slot: 'original' | 'thumbnail') {
     const path = sourcePath(asset, url);
     if (!path) return url;
@@ -115,11 +137,27 @@ export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReferenc
     } catch (error) {
       // After successful delivery the staging copy is released. A later repair
       // may use the seller's object only if it is the exact purchased generation.
-      if (!stagedOrder || slot !== 'original' || !asset.sourceGeneration ||
-          Number((error as {code?: number}).code) !== 404) throw error;
-      file = await copyOnce(path, destinationPath, safeName, await creditSourceMetadata(path, asset.sourceGeneration));
+      if (!stagedOrder || slot !== 'original' || Number((error as {code?: number}).code) !== 404) throw error;
+      const current=await creditSourceMetadata(path,asset.sourceGeneration);
+      if(!asset.sourceGeneration){
+        const saved=await savedLibraryOriginal(uid,ref.id);
+        if(!saved?.md5Hash||saved.md5Hash!==current.md5Hash||saved.size!==Number(current.size))throw error;
+      }
+      file = await copyOnce(path, destinationPath, safeName, current);
     }
     const [destination] = await file.getMetadata();
+    if(slot==='original'&&stagedOrder&&asset.price>0){
+      const original=await file.bucket.file(source).getMetadata().then(([m])=>m).catch(async error=>{
+        if(Number((error as {code?:number}).code)!==404)throw error;
+        const saved=await savedLibraryOriginal(uid,ref.id);
+        if(saved?.basis==='checkout_original'&&saved.path===file.name)return saved;
+        if(!asset.sourceGeneration)throw error;
+        return creditSourceMetadata(path,asset.sourceGeneration);
+      });
+      if(!original.md5Hash||original.md5Hash!==destination.md5Hash||Number(original.size)!==Number(destination.size))
+        throw Error('Kaufkopie weicht vom bestätigten Original ab.');
+      downloadPage=libraryPage(await registerLibraryOriginal(uid,ref.id,file.name,destination,filename,'checkout_original'));
+    }
     const token = String(destination.metadata?.firebaseStorageDownloadTokens ?? '').split(',')[0];
     if (!token) throw new Error('Missing download token on purchased copy');
     const host = process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
@@ -130,7 +168,7 @@ export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReferenc
   // Leave the moment pending until CREDIT staging cleanup also succeeds.
   // A retry can resume from the already durable buyer copy after this point.
   if (stagedOrder && asset.sourceGeneration) await releaseCheckoutFiles(stagedOrder);
-  await ref.update({storedUrl, thumbUrl, copyPending: false});
+  await ref.update({storedUrl,thumbUrl,copyPending:false,...(downloadPage&&{downloadPage})});
   return storedUrl;
 }
 

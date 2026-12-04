@@ -1,7 +1,7 @@
 (() => {
   const query = new URLSearchParams(location.search);
   if (location.pathname === '/promotion.html' &&
-      ['campaign', 'order', 'purchases', 'template'].some(key => query.has(key))) return;
+      ['campaign', 'basket', 'order', 'purchases', 'template'].some(key => query.has(key))) return;
   const ownerFrame = window.frameElement;
   if (!ownerFrame?.hasAttribute('data-hauau-owner-tool')) {
     const route = location.origin + '/#' + location.pathname + location.search + location.hash;
@@ -37,7 +37,7 @@
         const url = new URL(link.href);
         if (url.origin === location.origin &&
             ['/creator-landing.html', '/promotion.html'].includes(url.pathname) &&
-            !['campaign', 'order', 'purchases', 'template'].some(key => url.searchParams.has(key))) {
+            !['campaign', 'basket', 'order', 'purchases', 'template'].some(key => url.searchParams.has(key))) {
           event.preventDefault(); notify('open', url);
         } else {
           link.target = '_top';

@@ -87,7 +87,7 @@ function titleCard(owner, title, accent) {
         '<rect width="720" height="1280" fill="#141219"/><rect x="0" y="102" width="720" height="668" fill="' + color + '"/>' +
         '<text x="52" y="72" font-size="40" font-weight="bold" fill="white">hauau</text>' +
         '<text x="52" y="852" font-size="34" fill="' + color + '">' + escapeText(shorten(owner, 31)) + '</text>' + lines +
-        '<text x="52" y="1160" font-size="32" fill="white">Auf Hauau entdecken</text></svg>');
+        '<text x="52" y="1160" font-size="32" fill="white">Auf hauau entdecken</text></svg>');
 }
 // Both advertising platforms receive the same short vertical edition of the approved preview.
 // The signed download link to a purchased original never leaves Hauau.
@@ -123,7 +123,7 @@ async function renderAdVideo(dir, card, preview, type) {
 }
 async function adAsset(campaignId, item, offer, color, recheck) {
     var _a, _b, _c;
-    const preview = offer.mediaType === 'document' ? null : await (0, mediaOfferPreview_1.preparedOfferPreview)(offer, recheck);
+    const preview = offer.mediaType === 'document' || !await (0, mediaMusicLicense_1.permitsMusicSample)(offer) ? null : await (0, mediaOfferPreview_1.preparedOfferPreview)(offer, recheck);
     const poster = offer.mediaType === 'video' || offer.mediaType === 'image' ? undefined : await ownedCover(offer, item);
     const key = (0, mediaPricing_1.mediaKey)(['ad-v1', item.version, (_a = preview === null || preview === void 0 ? void 0 : preview.version) !== null && _a !== void 0 ? _a : '', (_b = poster === null || poster === void 0 ? void 0 : poster.name) !== null && _b !== void 0 ? _b : '', String((_c = poster === null || poster === void 0 ? void 0 : poster.generation) !== null && _c !== void 0 ? _c : ''), color, item.owner, item.name]);
     const bucket = admin.storage().bucket(), cache = bucket.file('campaignAdRenditions/' + campaignId + '/' + key + '/clip.mp4');
@@ -139,7 +139,7 @@ async function adAsset(campaignId, item, offer, color, recheck) {
         if (preview)
             await bucket.file(preview.cache.name, { generation: preview.metadata.generation }).download({ destination: input });
         const base = (0, sharp_1.default)(titleCard(item.owner, item.name, color));
-        const photo = offer.mediaType === 'image' ? input : poster ? (await poster.download())[0] : undefined;
+        const photo = offer.mediaType === 'image' && preview ? input : poster ? (await poster.download())[0] : undefined;
         if (photo) {
             const resized = await (0, sharp_1.default)(photo, { limitInputPixels: 50000000, pages: 1 }).rotate().resize(width, 668, { fit: 'contain', background: '#141219' }).jpeg().toBuffer();
             base.composite([{ input: resized, top: 102, left: 0 }]);
@@ -161,4 +161,5 @@ async function releaseAdAssets(campaignId) {
     await Promise.all(files.filter(file => /^[0-9a-f]{64}\/(clip\.mp4|cover\.jpg)$/.test(file.name.slice(prefix.length)))
         .map(file => file.delete({ ignoreNotFound: true })));
 }
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 //# sourceMappingURL=campaignAdMedia.js.map

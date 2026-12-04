@@ -76,7 +76,12 @@ test('paid invoice, independent file recovery and scoped library counters', {
     const mediaTx = user.collection('transactions').doc('media-with-image');
     const consent={version:'digital-media-v1',text:'Ich stimme der sofortigen Bereitstellung zu.',acceptedAt:admin.firestore.Timestamp.fromMillis(1735689600000)};
     const mediaBasis = invoiceBasis({amount:300,mediaName:'Picture',previewStoragePath:preview,deliveryConsent:consent}, 'media-invoice', Date.now(), user.id);
-    await mediaTx.set({type:'media_purchase',status:'completed',invoiceBasis:mediaBasis,deliveryConsent:consent});
+    const {queueSingleConfirmation,confirmationId,purchaseContract}=require('../lib/purchaseConfirmation');
+    mediaBasis.confirmationId=confirmationId(mediaTx);
+    await app.firestore().runTransaction(async tx=>{
+      tx.create(mediaTx,{type:'media_purchase',status:'completed',invoiceBasis:mediaBasis,deliveryConsent:consent});
+      queueSingleConfirmation(tx,mediaTx,user.id,mediaBasis,'stripe','Picture',purchaseContract());
+    });
     await prepareMediaPurchaseConfirmation.run(await mediaTx.get(), {params:{uid:user.id,transactionId:mediaTx.id}});
     const receiptFiles=await ensureInvoiceFiles.run({transactionId:mediaTx.id,format:'private'},{auth:{uid:user.id}});
     assert.equal(receiptFiles.invoicePdfPath,`invoices/${user.id}/media-invoice.pdf`);
@@ -90,14 +95,19 @@ test('paid invoice, independent file recovery and scoped library counters', {
     assert.ok([401,403].includes((await readAs('other')).status));
     assert.ok([401,403].includes((await fetch(privatePdfUrl)).status));
     const illustrated = (await bucket.file('invoices/' + user.id + '/media-invoice.pdf').download())[0];
+    if(process.env.HAUAU_RECEIPT_PREVIEW)require('node:fs').writeFileSync(process.env.HAUAU_RECEIPT_PREVIEW,illustrated);
     assert.match(illustrated.toString('latin1'), /\/Subtype \/Image/);
     const confirmationText=execFileSync('pdftotext',['-','-'],{input:illustrated,encoding:'utf8'});
     assert.match(confirmationText,/2025-01-01T00:00:00.000Z/);
     assert.match(confirmationText,/sofortigen Bereitstellung/);
     assert.match(confirmationText,/Kaufbestätigung/);
+    assert.match(confirmationText,/Widerruf bei Fernabsatzverträgen/);
+    assert.match(confirmationText,/Muster für eine freiwillige Widerrufserklärung/);
+    assert.match(confirmationText,/Verantwortung und Streitfälle/);
     const confirmationXml=(await bucket.file(receiptFiles.invoiceXmlPath).download())[0].toString();
     assert.ok(confirmationXml.endsWith('</PurchaseConfirmation>'));
     assert.ok(!confirmationXml.includes('<Tax'));
+    assert.match(confirmationXml,/<ContractTerms>Nutzungsbedingungen für hauau/);
     assert.match(confirmationXml, /DeliveryConsent acceptedAt="2025-01-01/);
 
     const moment = user.collection('moments').doc('same'), receipt = user.collection('purchased_media').doc('same');

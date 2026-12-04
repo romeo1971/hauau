@@ -7,7 +7,8 @@ const {isLandingLive}=require('../lib/campaignOffers');
 const {readMediaOffer,mediaKey}=require('../lib/mediaPricing');
 const {sourceVersion}=require('../lib/campaignSeats');
 const payments=require('../lib/campaignPayments');
-const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
+const {localMediaSeller,localMediaStripe,localSaleRights}=require('./localMediaStripe.cjs');
+const {declareFixtureMusicRights}=require('./music_rights_fixture.cjs');
 
 assert.match(process.env.FIRESTORE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
 const app=admin.initializeApp({projectId:'demo-hauau-campaigns'}),db=app.firestore();
@@ -20,7 +21,8 @@ test('owner advertising pins the public page, charges once per placement, keeps 
   await avatar.set({userId:uid,isPublic:true,name:'Creator'});
   await db.doc('ownerStorage/'+uid).set({plan:'month',paidUntil:now+20*day});
   const medium={avatarId:aid,mediaId:'track',documentId:'track',mediaType:'audio'};
-  await avatar.collection('audios').doc('track').set({price:2,currency:'eur',url:'https://example.invalid/track',originalFileName:'Track'});
+  await avatar.collection('audios').doc('track').set({...localSaleRights(uid),price:2,currency:'eur',url:'https://example.invalid/track',originalFileName:'Track'});
+  await declareFixtureMusicRights({...medium,sellerId:uid,expectedUrl:'https://example.invalid/track'},{kind:'direct',territories:['WORLD']});
   const item=await db.runTransaction(async tx=>({...medium,owner:'Creator',ownerId:uid,name:'Track',version:sourceVersion(await readMediaOffer(tx,medium))}));
   await source.set({pageKind:'creator',published:true,status:'creatorPublished',creator:uid,avatarId:aid,publishedRevision:7,
     items:[item,item],owners:[],confirmed:[],page:{title:'Meine Aufnahmen',description:'Meine Auswahl',color:'#bb4466',layout:'grid'}});

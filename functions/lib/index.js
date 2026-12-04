@@ -39,8 +39,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.gravityChatAd = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = exports.queueVideoPreview = exports.getMediaOfferPreview = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.sellerWithdrawal = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.avatarCommunity = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = void 0;
-exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.generateAvatarTraining = exports.spendServiceCredits = exports.normalizeCreditWallet = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = void 0;
+exports.scheduledStorageClean = exports.cleanStorageAndFixDocThumbs = exports.tts = exports.testTTS = exports.healthCheck = exports.preparedChatContext = exports.syncPreparedAnswer = exports.retryCampaignAdBookings = exports.startCampaignAdBooking = exports.paidPromotion = exports.processPromotionCampaigns = exports.manageAdConnections = exports.suggestCampaignCandidates = exports.notifyCampaignConsentChange = exports.notifyCampaignInvitationChange = exports.gravityChatAd = exports.chatAdPlacement = exports.promotionAction = exports.avatarPreparedContent = exports.generateLiveVideo = exports.backfillVideoPreviews = exports.generateVideoPreview = exports.queueReplacedVideoObject = exports.queueVideoPreview = exports.getMediaOfferPreview = exports.getMediaTimelineOffers = exports.onCreditMediaStageExpired = exports.retryPurchaseConfirmations = exports.sendPurchaseConfirmation = exports.campaignMediaDownload = exports.campaignMediaCheckout = exports.reconcileMediaSellerTaxRefund = exports.retryMediaConnectSales = exports.settleMediaConnectSale = exports.sellerWithdrawal = exports.mediaCheckoutWebhook = exports.handleMediaPurchaseWebhook = exports.createMediaCheckoutSession = exports.copyMediaToMoments = exports.cancelMediaCheckout = exports.ownerObjectDeleted = exports.ownerObjectFinalized = exports.reserveOwnerStorage = exports.manageStorageSubscription = exports.syncAvatarProfileKnowledge = exports.getMomentAvatarLabels = exports.avatarCommunity = exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.artistIndex = void 0;
+exports.generateMissingVideoThumbs = exports.manageLegalDeclarations = exports.submitLegalDeclaration = exports.trimVideo = exports.extractVideoFrameAtPosition = exports.backfillVideoDocuments = exports.backfillOriginalFileNames = exports.onTimelineAssetDelete = exports.onMediaRevisionJobWrite = exports.onGalleryUploadCancelled = exports.reconcileAbandonedGalleryUploads = exports.onMediaDeleteCleanup = exports.validateRAGSystem = exports.generateAvatarResponse = exports.processDocument = exports.talkingHeadCallback = exports.talkingHeadStatus = exports.createTalkingHeadJob = exports.llm = exports.restoreAvatarCovers = exports.deleteOwnedAvatar = exports.releaseStalledLiveAvatarPayments = exports.getPaidLiveAvatarStatus = exports.createPaidLiveAvatar = exports.generateAvatarTraining = exports.spendServiceCredits = exports.normalizeCreditWallet = exports.verifyGalleryTrack = exports.manageMediaMusicRights = exports.setAvatarBundle = exports.getAvatarBundleEditor = exports.setSellerDisclosure = exports.fixVideoAspectRatios = exports.onMediaCreateSetDocumentThumb = exports.onProfileVideoSourceChanged = exports.onMediaCreateSetVideoThumb = exports.onMediaCreateSetImageThumb = exports.onMediaCreateSetAudioThumb = exports.onMediaCreateSetAvatarImage = exports.onMediaObjectDelete = exports.backfillAudioWaveforms = exports.backfillAudioThumbsAllAvatars = exports.backfillThumbsAllAvatars = exports.cleanAllAvatarsNow = exports.retryWeeklyMediaMaintenance = exports.advanceWeeklyMediaMaintenance = void 0;
 const chatCapabilities_1 = require("./chatCapabilities");
 /**
  * Haupt-Cloud Function für Live AI-Assistenten
@@ -105,12 +105,20 @@ Object.defineProperty(exports, "mediaCheckoutWebhook", { enumerable: true, get: 
 __exportStar(require("./stripeConnect"), exports);
 var sellerWithdrawal_1 = require("./sellerWithdrawal");
 Object.defineProperty(exports, "sellerWithdrawal", { enumerable: true, get: function () { return sellerWithdrawal_1.sellerWithdrawal; } });
+var mediaConnectSettlement_1 = require("./mediaConnectSettlement");
+Object.defineProperty(exports, "settleMediaConnectSale", { enumerable: true, get: function () { return mediaConnectSettlement_1.settleMediaConnectSale; } });
+Object.defineProperty(exports, "retryMediaConnectSales", { enumerable: true, get: function () { return mediaConnectSettlement_1.retryMediaConnectSales; } });
+var mediaSellerTax_1 = require("./mediaSellerTax");
+Object.defineProperty(exports, "reconcileMediaSellerTaxRefund", { enumerable: true, get: function () { return mediaSellerTax_1.reconcileMediaSellerTaxRefund; } });
 __exportStar(require("./paymentMethods"), exports);
 __exportStar(require("./mediaPurchase"), exports);
 var campaignCart_1 = require("./campaignCart");
 Object.defineProperty(exports, "campaignMediaCheckout", { enumerable: true, get: function () { return campaignCart_1.campaignMediaCheckout; } });
 var campaignDownloads_1 = require("./campaignDownloads");
 Object.defineProperty(exports, "campaignMediaDownload", { enumerable: true, get: function () { return campaignDownloads_1.campaignMediaDownload; } });
+var purchaseConfirmation_1 = require("./purchaseConfirmation");
+Object.defineProperty(exports, "sendPurchaseConfirmation", { enumerable: true, get: function () { return purchaseConfirmation_1.sendPurchaseConfirmation; } });
+Object.defineProperty(exports, "retryPurchaseConfirmations", { enumerable: true, get: function () { return purchaseConfirmation_1.retryPurchaseConfirmations; } });
 var mediaCreditStaging_1 = require("./mediaCreditStaging");
 Object.defineProperty(exports, "onCreditMediaStageExpired", { enumerable: true, get: function () { return mediaCreditStaging_1.onCreditMediaStageExpired; } });
 var mediaTimeline_1 = require("./mediaTimeline");
@@ -944,6 +952,12 @@ exports.fixVideoAspectRatios = functions
 // 🧮 Credits für Services (Dynamics, LiveAvatar, VoiceClone) abbuchen
 var sellerDisclosure_1 = require("./sellerDisclosure");
 Object.defineProperty(exports, "setSellerDisclosure", { enumerable: true, get: function () { return sellerDisclosure_1.setSellerDisclosure; } });
+var avatarBundleEditor_1 = require("./avatarBundleEditor");
+Object.defineProperty(exports, "getAvatarBundleEditor", { enumerable: true, get: function () { return avatarBundleEditor_1.getAvatarBundleEditor; } });
+Object.defineProperty(exports, "setAvatarBundle", { enumerable: true, get: function () { return avatarBundleEditor_1.setAvatarBundle; } });
+var mediaMusicRights_1 = require("./mediaMusicRights");
+Object.defineProperty(exports, "manageMediaMusicRights", { enumerable: true, get: function () { return mediaMusicRights_1.manageMediaMusicRights; } });
+Object.defineProperty(exports, "verifyGalleryTrack", { enumerable: true, get: function () { return mediaMusicRights_1.verifyGalleryTrack; } });
 var serviceCredits_1 = require("./serviceCredits");
 Object.defineProperty(exports, "normalizeCreditWallet", { enumerable: true, get: function () { return serviceCredits_1.normalizeCreditWallet; } });
 Object.defineProperty(exports, "spendServiceCredits", { enumerable: true, get: function () { return serviceCredits_1.spendServiceCredits; } });
@@ -1287,7 +1301,7 @@ exports.onGalleryUploadCancelled = functions.region('us-central1')
     .runWith({ failurePolicy: true, timeoutSeconds: 540 })
     .firestore.document('avatars/{avatarId}/galleryUploads/{uploadId}')
     .onUpdate(async (change) => {
-    if (change.before.get('state') === 'pending' && change.after.get('state') === 'cancelled') {
+    if (change.before.get('state') !== 'cancelled' && change.after.get('state') === 'cancelled') {
         await (0, mediaDeletion_1.cleanupCancelledGalleryUpload)(change.after, admin.storage().bucket());
     }
 });

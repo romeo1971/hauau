@@ -36,7 +36,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.recordMomentDownload = exports.purchaseMediaWithCredits = void 0;
 exports.buyMediaWithCredits = buyMediaWithCredits;
 const marketWallet_1 = require("./marketWallet");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const invoiceBasis_1 = require("./invoiceBasis");
+const purchaseConfirmation_1 = require("./purchaseConfirmation");
 const centWallet_1 = require("./centWallet");
 const sellerDisclosure_1 = require("./sellerDisclosure");
 const campaignOffers_1 = require("./campaignOffers");
@@ -49,12 +51,12 @@ const mediaTimeline_1 = require("./mediaTimeline");
 const mediaCheckoutReservation_1 = require("./mediaCheckoutReservation");
 const mediaCheckout_1 = require("./mediaCheckout");
 exports.purchaseMediaWithCredits = functions.https.onCall(async (data, context) => {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     const uid = (_a = context.auth) === null || _a === void 0 ? void 0 : _a.uid;
     if (!uid || ((_d = (_c = (_b = context.auth) === null || _b === void 0 ? void 0 : _b.token) === null || _c === void 0 ? void 0 : _c.firebase) === null || _d === void 0 ? void 0 : _d.sign_in_provider) === 'anonymous') {
         throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
     }
-    return buyMediaWithCredits(uid, data);
+    return buyMediaWithCredits(uid, data, mediaCheckout_1.getMediaStripe, (0, purchaseConfirmation_1.confirmedOrderAddress)((_e = context.auth) === null || _e === void 0 ? void 0 : _e.token));
 });
 exports.recordMomentDownload = functions.https.onCall(async (data, context) => {
     var _a;
@@ -142,7 +144,7 @@ async function historicalDelivery(tx, buyer, receipt, mediaId) {
         throw new functions.https.HttpsError('failed-precondition', 'Historical media delivery unavailable');
     return { action: 'historical', downloadUrl: url, transactionId: row.transactionId };
 }
-async function purchaseAction(uid, data, snapshot) {
+async function purchaseAction(uid, data, snapshot, orderEmail) {
     const db = admin.firestore();
     const buyer = db.collection('users').doc(uid);
     return (0, mediaPricing_1.runMediaTransaction)(db, async (tx) => {
@@ -155,7 +157,7 @@ async function purchaseAction(uid, data, snapshot) {
         try {
             if ((data === null || data === void 0 ? void 0 : data.deliveryOnly) === true)
                 throw new functions.https.HttpsError('not-found', 'No existing delivery');
-            offer = await (0, mediaPricing_1.readMediaOffer)(tx, data !== null && data !== void 0 ? data : {});
+            offer = await (0, mediaPricing_1.readMediaOffer)(tx, data !== null && data !== void 0 ? data : {}, 'historical');
         }
         catch (error) {
             // Older clients can retry with a logical ID alone, even after the offer
@@ -209,11 +211,10 @@ async function purchaseAction(uid, data, snapshot) {
         if (await (0, mediaPricing_1.legacyOwnership)(tx, legacy, offer, true)) {
             return historicalDelivery(tx, buyer, legacy, offer.mediaId);
         }
+        (0, mediaPricing_1.requireSingleOffer)(offer);
         const promoted = await (0, campaignOffers_1.campaignAccess)(tx, data.campaignId, offer);
         if (data.campaignId && !promoted)
             throw new functions.https.HttpsError('failed-precondition', 'Kampagnenangebot nicht verfügbar.');
-        if (promoted)
-            offer = (0, mediaPricing_1.campaignPrice)(offer);
         if (offer.sellerId !== uid && !promoted && !(await (0, mediaTimeline_1.publishedItems)(tx, uid, offer.avatar, data, offer)).length) {
             throw new functions.https.HttpsError('permission-denied', 'Media is not published');
         }
@@ -225,7 +226,7 @@ async function purchaseAction(uid, data, snapshot) {
             throw new functions.https.HttpsError('failed-precondition', 'Keine Eigenkäufe.');
         const sellerProfile = offer.sellerId === uid ? account : await tx.get(db.collection('users').doc(offer.sellerId));
         if (credits)
-            (0, mediaTimeline_1.requireReadySeller)(sellerProfile.data());
+            (0, mediaTimeline_1.requireReadySeller)(sellerProfile.data(), offer);
         const consent = credits ? (0, marketWallet_1.digitalConsent)(data, (0, sellerDisclosure_1.quotedSeller)(sellerProfile.data(), data.sellerRevision)) : null;
         const balance = (0, centWallet_1.walletAmount)(account.data());
         if (!Number.isSafeInteger(balance) || balance < credits) {
@@ -237,6 +238,8 @@ async function purchaseAction(uid, data, snapshot) {
             return { action: 'close', orderKey: active.orderKey };
         }
         const path = (0, mediaMoment_1.creditSourcePath)(offer);
+        if (credits && !path)
+            throw new functions.https.HttpsError('failed-precondition', mediaMoment_1.missingPaidOriginal);
         if (snapshot) {
             const prior = snapshot.offer;
             if (!path || prior.key !== offer.key || prior.mediaId !== offer.mediaId || prior.sellerId !== offer.sellerId ||
@@ -244,10 +247,11 @@ async function purchaseAction(uid, data, snapshot) {
                 throw new functions.https.HttpsError('failed-precondition', 'Media offer changed');
             }
             await (0, mediaCreditStaging_1.requireCreditStage)(tx, receipt, snapshot.key);
-            await (0, mediaMoment_1.creditSourceMetadata)(path, snapshot.generation);
         }
-        else if (path) {
-            const metadata = await (0, mediaMoment_1.creditSourceMetadata)(path);
+        const metadata = path ? await (0, mediaMoment_1.creditSourceMetadata)(path, snapshot === null || snapshot === void 0 ? void 0 : snapshot.generation) : undefined;
+        await (0, mediaMusicLicense_1.quoteMusicLicense)(tx, [offer], { buyerId: uid, grossCents: credits, currency: 'eur', method: credits ? 'credits' : 'free',
+            bundle: false, generation: metadata ? String(metadata.generation) : undefined });
+        if (!snapshot && metadata) {
             return { action: 'prepare', offer, metadata, key: (0, mediaCreditStaging_1.reserveCreditStage)(tx, receipt) };
         }
         const method = credits > 0 ? 'credits' : 'free';
@@ -255,15 +259,17 @@ async function purchaseAction(uid, data, snapshot) {
         const fields = { mediaId: offer.mediaId, documentId: offer.documentId, avatarId: offer.avatarId,
             mediaUrl: offer.mediaUrl, mediaName: offer.mediaName, currency: offer.currency };
         const paidAmounts = { price: credits / 100, currency: 'eur', credits, offerCents: offer.cents, offerCurrency: offer.currency };
-        const { avatar, ...fieldsForDelivery } = offer;
+        const { avatar, musicRights: privateDeclaration, ...fieldsForDelivery } = offer;
         const deliverySnapshot = snapshot ? { ...fieldsForDelivery, sourceGeneration: snapshot.generation } : fieldsForDelivery;
         const buyerTx = buyer.collection('transactions').doc();
         const moment = buyer.collection('moments').doc(receipt.id);
         const invoice = (0, invoiceBasis_1.invoiceBasis)({ ...fields, ...(consent && { deliveryConsent: consent }), currency: 'eur', amount: credits, credits,
             previewStoragePath: (0, mediaMoment_1.invoicePreviewPath)(uid, moment.id, deliverySnapshot, snapshot === null || snapshot === void 0 ? void 0 : snapshot.key) }, `D-${buyerTx.id}`, Date.now(), uid, account.data(), sellerProfile.data());
+        if (credits > 0)
+            invoice.confirmationId = (0, purchaseConfirmation_1.confirmationId)(buyerTx);
         tx.create(receipt, { ...fields, ...paidAmounts, type: offer.mediaType, purchasedAt: timestamp,
             paymentMethod: method, transactionId: buyerTx.id, momentId: moment.id, delivery: deliverySnapshot,
-            ...(snapshot && { stagedOrderKey: snapshot.key }) });
+            ...(snapshot && { stagedOrderKey: snapshot.key, ...(credits > 0 && { deliveryEvidenceVersion: 1 }) }) });
         tx.create(moment, { ...(0, mediaMoment_1.purchasedMoment)(uid, moment.id, offer, method), ...paidAmounts, receiptId: receipt.id });
         const ledger = { ...fields, ...paidAmounts, receiptId: receipt.id, amount: credits, priceIncludesVat: true, status: 'completed', mediaType: offer.mediaType, createdAt: timestamp };
         if (promoted && credits > 0)
@@ -273,6 +279,7 @@ async function purchaseAction(uid, data, snapshot) {
             ...(consent && { creditPayoutVersion: 2, creditUnit: 'cent', deliveryConsent: consent }),
             invoiceNumber: invoice.invoiceNumber, invoiceBasis: invoice });
         if (credits > 0) {
+            (0, purchaseConfirmation_1.queueSingleConfirmation)(tx, buyerTx, uid, invoice, 'credits', offer.mediaName, (0, purchaseConfirmation_1.purchaseContract)(orderEmail));
             tx.update(buyer, (0, marketWallet_1.debitWallet)(account.data(), credits));
             (0, marketWallet_1.bookMediaSale)(tx, sellerProfile, { id: buyerTx.id, buyerId: uid, avatarId: offer.avatarId, mediaId: offer.mediaId,
                 mediaName: offer.mediaName, gross: credits, stripeFee: 0, method: 'credits' });
@@ -280,13 +287,13 @@ async function purchaseAction(uid, data, snapshot) {
         return { action: 'deliver', offer: deliverySnapshot, moment, transactionId: buyerTx.id, created: true, copy: true, downloadUrl: offer.mediaUrl, staged: snapshot === null || snapshot === void 0 ? void 0 : snapshot.key };
     });
 }
-async function buyMediaWithCredits(uid, data, client = mediaCheckout_1.getMediaStripe) {
+async function buyMediaWithCredits(uid, data, client = mediaCheckout_1.getMediaStripe, orderEmail) {
     var _a, _b;
     let snapshot;
     for (let attempt = 0; attempt < 5; attempt++) {
         let result;
         try {
-            result = await purchaseAction(uid, data, snapshot);
+            result = await purchaseAction(uid, data, snapshot, orderEmail);
         }
         catch (error) {
             // Application-level validation precedes any debit. A transport failure,
@@ -309,7 +316,7 @@ async function buyMediaWithCredits(uid, data, client = mediaCheckout_1.getMediaS
         }
         if (result.action === 'close') {
             try {
-                await (0, mediaCheckoutReservation_1.closeOrder)(result.orderKey, client, session => (0, mediaCheckout_1.handleMediaPurchaseWebhook)(session, admin, client));
+                await (0, mediaCheckoutReservation_1.closeOrder)(result.orderKey, client, (session, account) => (0, mediaCheckout_1.handleMediaPurchaseWebhook)(session, admin, client, account));
             }
             catch (error) {
                 if (snapshot)
@@ -327,7 +334,8 @@ async function buyMediaWithCredits(uid, data, client = mediaCheckout_1.getMediaS
             await (0, mediaMoment_1.releaseCheckoutFiles)(snapshot.key);
         const downloadUrl = result.copy
             ? await (0, mediaMoment_1.copyPurchasedAsset)(result.moment, uid, result.offer, result.staged) : result.downloadUrl;
-        return { ok: true, momentCreated: result.created, downloadUrl, transactionId: (_b = result.transactionId) !== null && _b !== void 0 ? _b : null };
+        const saved = result.transactionId && result.offer.price > 0 ? (await result.moment.get()).get('downloadPage') : undefined;
+        return { ok: true, momentCreated: result.created, downloadUrl, ...(saved && { downloadPage: saved }), transactionId: (_b = result.transactionId) !== null && _b !== void 0 ? _b : null };
     }
     if (snapshot)
         await (0, mediaMoment_1.releaseCheckoutFiles)(snapshot.key);

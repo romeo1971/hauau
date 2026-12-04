@@ -57,12 +57,19 @@ class _AdminApp extends Fake implements FirebaseApp {
 }
 
 class _LoginMetadata extends Fake implements UserMetadata {
+  _LoginMetadata([this.lastSignInTime]);
   @override
-  DateTime? get lastSignInTime => null;
+  final DateTime? lastSignInTime;
 }
 
 class _NewAdmin extends Fake implements User {
-  _NewAdmin(this.email, {this.emailVerified = true, this.uid = 'test-admin'});
+  _NewAdmin(
+    this.email, {
+    this.emailVerified = true,
+    this.uid = 'test-admin',
+    this.login,
+  });
+  final DateTime? login;
   @override
   final bool emailVerified;
   @override
@@ -70,7 +77,7 @@ class _NewAdmin extends Fake implements User {
   @override
   final String email;
   @override
-  UserMetadata get metadata => _LoginMetadata();
+  UserMetadata get metadata => _LoginMetadata(login);
 }
 
 class _AdminAuth extends _SignedOutAuth {
@@ -138,6 +145,9 @@ class _HomeAuth extends auth_platform.FirebaseAuthPlatform {
   @override
   Stream<auth_platform.UserPlatform?> authStateChanges() =>
       Stream.value(currentUser);
+  @override
+  Stream<auth_platform.UserPlatform?> userChanges() =>
+      Stream.value(currentUser);
 }
 
 class _HomeData extends store.FirebaseFirestorePlatform {
@@ -148,7 +158,6 @@ class _HomeData extends store.FirebaseFirestorePlatform {
     'isOnboarded': false,
     'displayName': 'Ada',
     'firstName': 'Ada',
-    'street': 'Alt',
   };
   final updates = StreamController<void>.broadcast();
   final writes = <Map<String, dynamic>>[];
@@ -540,8 +549,11 @@ void main() {
   );
 
   testWidgets(
-    'direct profile shows its sections on the first frame and fills the open section on confirmation',
+    'direct profile paints static sections and switches confirmed personal details to editing on demand',
     (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 760);
+      addTearDown(tester.view.reset);
       final auth = _AdminAuth(_NewAdmin('test@example.test'));
       final updates = StreamController<AccountProfileDocument>.broadcast();
       var reads = 0;
@@ -562,7 +574,8 @@ void main() {
           ),
         ),
       );
-      expect(find.byType(ExpansionTile), findsNWidgets(4));
+      expect(find.byType(ExpansionTile), findsNothing);
+      expect(find.text('test@example.test'), findsNothing);
       expect(find.byType(CircularProgressIndicator), findsNothing);
       final portrait = find
           .ancestor(
@@ -573,9 +586,6 @@ void main() {
       expect(tester.widget<GestureDetector>(portrait).onTap, isNull);
       final personal = find.text('profile.personalData');
       final headerBounds = tester.getRect(personal);
-      await tester.tap(personal);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
       updates.add(
         _LanguageSnapshot(
@@ -595,9 +605,42 @@ void main() {
       await tester.pump();
       expect(find.byType(EditableText), findsNothing);
       expect(find.byIcon(Icons.save_outlined), findsNothing);
-      updates.add(_LanguageSnapshot('de', fields: {'displayName': 'Ada'}));
+      updates.add(
+        _LanguageSnapshot(
+          'de',
+          fields: {
+            'displayName': 'Ada',
+            'street': 'Studio 7',
+            'city': 'Berlin',
+            'postalCode': '10115',
+            'phoneNumber': '+493012345',
+            'phoneVerified': true,
+          },
+        ),
+      );
       await tester.pump();
       await tester.pump();
+      expect(find.text('Ada'), findsOneWidget);
+      expect(find.textContaining('Studio 7'), findsNothing);
+      expect(find.text('profile.address'), findsNothing);
+      expect(find.text('profile.phoneNumber'), findsNothing);
+      expect(find.text('profile.verify'), findsNothing);
+      expect(find.text('test@example.test'), findsNothing);
+      final paymentBounds = tester.getRect(find.text('menu.paymentMethods'));
+      expect(paymentBounds.left, headerBounds.left);
+      expect(
+        paymentBounds.top - tester.getRect(portrait).bottom,
+        greaterThanOrEqualTo(24),
+      );
+      expect(tester.getRect(portrait).right, 320 - headerBounds.left);
+      expect(
+        tester.getRect(find.text('Stripe')).right,
+        lessThan(tester.getRect(find.text('seller.connect')).left),
+      );
+      expect(find.byType(CustomTextField), findsNothing);
+      expect(tester.getRect(personal), headerBounds);
+      await tester.tap(find.byKey(const ValueKey('editPersonal')));
+      await tester.pumpAndSettle();
       expect(
         tester
             .widgetList<EditableText>(find.byType(EditableText))
@@ -606,12 +649,157 @@ void main() {
             .text,
         'Ada',
       );
-      expect(tester.getRect(personal), headerBounds);
       expect(find.byType(LinearProgressIndicator), findsNothing);
       expect(tester.widget<GestureDetector>(portrait).onTap, isNotNull);
       expect(reads, 1);
       await tester.pumpWidget(const SizedBox());
       docs.dispose();
+      await updates.close();
+      await auth.changes.close();
+    },
+  );
+
+  testWidgets(
+    'reload restores only personal fields in the first frame and waits for confirmation before offering payments',
+    (tester) async {
+      final auth = _AdminAuth(
+        _NewAdmin('test@example.test', login: DateTime.utc(2026)),
+      );
+      OwnerLogin current() => ownerLoginFor(auth.currentUser, auth)!;
+      final storage = <String, String>{};
+      OwnerStartSession bind() => OwnerStartSession.bound(
+        current(),
+        current: current,
+        read: (key) => storage[key],
+        write: (key, value) => storage[key] = value,
+        remove: storage.remove,
+      );
+      final updates = StreamController<AccountProfileDocument>.broadcast(
+        sync: true,
+      );
+      var reads = 0;
+      AccountProfileDocuments documents() => AccountProfileDocuments.bound(
+        current: current,
+        accounts: const Stream.empty(),
+        session: (_) => bind(),
+        documents: (_) {
+          reads++;
+          return updates.stream;
+        },
+      );
+      final uid = auth.currentUser.uid;
+      final first = documents();
+      final reader = first.watch(uid).listen((_) {});
+      await tester.pump();
+      updates.add(
+        _LanguageSnapshot(
+          'de',
+          fields: {
+            'displayName': 'Ada',
+            'firstName': 'Ada',
+            'lastName': 'Lovelace',
+            'dob': DateTime.utc(1990).millisecondsSinceEpoch,
+            'stripeConnectAccountId': 'payment-account-private',
+            'businessEmail': 'private-business@example.test',
+          },
+        ),
+      );
+      await tester.pump();
+      expect(
+        bind().personal?.keys,
+        unorderedEquals([
+          'displayName',
+          'firstName',
+          'lastName',
+          'dob',
+          'sellerStatus',
+          'sellerAction',
+          'sellerLinked',
+          'showSales',
+        ]),
+      );
+      expect(storage.values.join(), isNot(contains('payment-account-private')));
+      expect(
+        storage.values.join(),
+        isNot(contains('private-business@example.test')),
+      );
+      unawaited(reader.cancel());
+      first.dispose();
+      await tester.pump();
+
+      final reloaded = documents();
+      Widget screen() => ChangeNotifierProvider(
+        create: (_) => LocalizationService(),
+        child: MaterialApp(
+          theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+          home: UserProfileScreen(auth: auth, documents: reloaded),
+        ),
+      );
+      await tester.pumpWidget(screen());
+      expect(find.text('Ada'), findsOneWidget);
+      expect(find.text('Ada Lovelace'), findsOneWidget);
+      expect(
+        find.textContaining('avatars.details.birthDateLabel'),
+        findsOneWidget,
+      );
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(find.text('seller.connect'), findsNothing);
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.widgetWithText(FilledButton, 'seller.continue'),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<IconButton>(find.byKey(const ValueKey('editPersonal')))
+            .onPressed,
+        isNull,
+      );
+      expect(reloaded.confirmed(uid), isNull);
+      expect(reads, 2);
+
+      updates.add(
+        _LanguageSnapshot(
+          'de',
+          isFromCache: true,
+          fields: {'displayName': 'Old'},
+        ),
+      );
+      updates.add(
+        _LanguageSnapshot(
+          'de',
+          hasPendingWrites: true,
+          fields: {'displayName': 'Pending'},
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Ada'), findsOneWidget);
+      expect(find.text('seller.connect'), findsNothing);
+
+      updates.add(_LanguageSnapshot('de', fields: {'displayName': 'New name'}));
+      await tester.pump();
+      expect(find.text('Ada'), findsNothing);
+      expect(find.text('New name'), findsOneWidget);
+      expect(find.text('seller.connect'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(screen());
+      expect(find.text('New name'), findsOneWidget);
+      expect(find.text('seller.connect'), findsOneWidget);
+      expect(reads, 2);
+
+      updates.addError(
+        FirebaseException(plugin: 'cloud_firestore', code: 'permission-denied'),
+      );
+      await tester.pump();
+      expect(bind().personal, isNull);
+      expect(find.text('New name'), findsNothing);
+      expect(find.text('seller.connect'), findsNothing);
+      expect(find.byIcon(Icons.refresh), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      reloaded.dispose();
       await updates.close();
       await auth.changes.close();
     },
@@ -674,7 +862,7 @@ void main() {
       expect(find.text('Aus Galerie wählen'), findsNothing);
       expect(tester.widget<GestureDetector>(photoButton).onTap, isNotNull);
 
-      await tester.tap(find.text('profile.personalData'));
+      await tester.tap(find.byKey(const ValueKey('editPersonal')));
       await tester.pumpAndSettle();
       final field = find.byType(EditableText).first;
       expect(tester.widget<EditableText>(field).controller.text, 'Ada');
@@ -713,8 +901,10 @@ void main() {
           _LanguageSnapshot('de', fields: {'displayName': 'Aktuell'}),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.text('profile.personalData'));
-        await tester.pumpAndSettle();
+        if (code != 'unavailable') {
+          await tester.tap(find.byKey(const ValueKey('editPersonal')));
+          await tester.pumpAndSettle();
+        }
       }
 
       await retryAfter('unavailable');
@@ -780,7 +970,10 @@ void main() {
       );
       await tester.pumpAndSettle();
       final profile = tester.state(find.byType(UserProfileScreen));
-      await tester.tap(find.text('profile.personalData'));
+      expect(find.byKey(const ValueKey('editAddress')), findsNothing);
+      expect(find.byKey(const ValueKey('country')), findsNothing);
+      expect(find.byKey(const ValueKey('phoneNational')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('editPersonal')));
       await tester.pumpAndSettle();
       Finder input(String label) => find.descendant(
         of: find.byWidgetPredicate(
@@ -841,17 +1034,8 @@ void main() {
       expect(find.byIcon(Icons.save_outlined), findsOneWidget);
       backend.document['street'] = 'Externe Straße';
       backend.updates.add(null);
-      await tester.pump();
-      await tester.ensureVisible(find.text('profile.address'));
-      await tester.tap(find.text('profile.address'));
       await tester.pumpAndSettle();
-      expect(
-        tester
-            .widget<EditableText>(input('profile.streetAndNumber'))
-            .controller
-            .text,
-        'Externe Straße',
-      );
+      expect(find.textContaining('Externe Straße'), findsNothing);
       backend.rejectWrite = true;
       await tester.tap(find.byIcon(Icons.save_outlined));
       await tester.pumpAndSettle();
@@ -884,6 +1068,11 @@ void main() {
       expect(backend.document['firstName'], 'Offener Entwurf');
       expect(backend.document['street'], 'Externe Straße');
       expect(find.byIcon(Icons.save_outlined), findsNothing);
+      expect(field, findsNothing);
+      final editPersonal = find.byKey(const ValueKey('editPersonal'));
+      await tester.ensureVisible(editPersonal);
+      await tester.tap(editPersonal);
+      await tester.pumpAndSettle();
       backend.writeAcknowledgement = Completer<void>();
       await tester.enterText(field, 'Zweiter Name');
       await tester.pump();
@@ -894,10 +1083,10 @@ void main() {
       await tester.pump();
       backend.writeAcknowledgement!.complete();
       await tester.pumpAndSettle();
-      expect(
-        tester.widget<EditableText>(field).controller.text,
-        'Offener Entwurf',
-      );
+      expect(field, findsNothing);
+      expect(find.textContaining('Offener Entwurf'), findsOneWidget);
+      backend.writeAcknowledgement = null;
+      expect(find.text('profile.verify'), findsNothing);
       expect(backend.profileWatches, 1);
       await tester.pumpWidget(const SizedBox());
       strings.dispose();

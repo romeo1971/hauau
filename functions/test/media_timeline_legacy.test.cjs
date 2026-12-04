@@ -2,6 +2,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 const {getMediaTimelineOffers, publishedItems} = require('../lib/mediaTimeline');
+const {declareFixtureMusicRights} = require('./music_rights_fixture.cjs');
 
 test('historical timeline types disambiguate occurrences and exact purchase references',
   {skip:!process.env.FIRESTORE_EMULATOR_HOST}, async () => {
@@ -14,10 +15,18 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     await avatar.set({isPublic:true, userId:'owner'});
     const playlist = avatar.collection('playlists').doc('list');
     await playlist.set({weeklySchedules: Array.from({length:7}, (_, i) => ({weekday:i + 1}))});
+    const url = key => 'https://media.example.invalid/' + avatar.id + '/' + key;
+    const declare = (mediaType,documentId,key) => declareFixtureMusicRights({
+      avatarId:avatar.id,mediaType,documentId,expectedUrl:url(key),sellerId:'owner',
+    },{kind:'noMusic'});
     for (const type of ['image','video']) {
-      await avatar.collection(type + 's').doc('same').set({id:'shared', isFree:true, url:type});
+      await avatar.collection(type + 's').doc('same').set({id:'shared', isFree:true, url:url(type)});
+      await declare(type,'same',type);
     }
-    await avatar.collection('images').doc('unique').set({url:'unique', isFree:true});
+    await avatar.collection('images').doc('unique').set({url:url('unique'), isFree:true});
+    await declare('image','unique','unique');
+    await avatar.collection('videos').doc('same').update({releaseDate:'2024-02-29', explicitContent:true});
+    await avatar.collection('images').doc('unique').update({releaseDate:'2023-02-29'});
     async function occurrence(id, itemFields, assetFields) {
       await playlist.collection('timelineAssets').doc(id).set(assetFields);
       await playlist.collection('timelineItems').doc(id).set({assetId:id, order:0, ...itemFields});
@@ -32,6 +41,11 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     await occurrence('gone', {}, {mediaType:'audio', mediaDocumentId:'same'});
     const input = {avatarId:avatar.id};
     const rows = await getMediaTimelineOffers.run(input, {auth:{uid:'buyer'}});
+    const marked = rows.find(row=>row.itemId === 'historicalVideo').media;
+    assert.equal(marked.releaseDate, '2024-02-29');
+    assert.equal(marked.explicitContent, true);
+    assert.equal(rows.find(row=>row.itemId === 'legacyUnique').media.releaseDate, undefined);
+    assert.equal(rows.find(row=>row.itemId === 'historicalImage').media.explicitContent, undefined);
     assert.deepEqual(Object.fromEntries(rows.map(row => [row.itemId,row.media.type])), {
       historicalImage:'image', historicalVideo:'video', ordinary:'video', legacyUnique:'image',
     });
@@ -52,7 +66,7 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     }
     await batch.commit();
     const buyer = db.doc('users/buyer');
-    await buyer.collection('purchased_media').doc('shared').set({avatarId:avatar.id,type:'image',mediaUrl:'image'});
+    await buyer.collection('purchased_media').doc('shared').set({avatarId:avatar.id,type:'image',mediaUrl:url('image')});
     const full = await getMediaTimelineOffers.run(input, {auth:{uid:'buyer'}});
     const paged = [];
     let after, pages = 0;
@@ -65,7 +79,7 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     } while (after);
     assert.ok(pages > 1);
     assert.deepEqual(paged,full);
-    await playlist.collection('confirmedItems').doc('previous').set({userId:'buyer',type:'image',mediaId:'unique',mediaUrl:'unique'});
+    await playlist.collection('confirmedItems').doc('previous').set({userId:'buyer',type:'image',mediaId:'unique',mediaUrl:url('unique')});
     const later = await getMediaTimelineOffers.run({...input,paged:true,after:{order:0,playlistId:'second',itemId:'06'}}, {auth:{uid:'buyer'}});
     assert.deepEqual(later.items,[]);
     await playlist.update({timelineEnabled:false});

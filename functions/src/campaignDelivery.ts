@@ -46,7 +46,7 @@ export const paidPromotion=onCall({region:'us-central1',timeoutSeconds:120},asyn
   if(role==='none'||(!attaching&&(!['create','createWithPlacements','createWithPlatformBudgets'].includes(data.action)||data.paid!==true)))throw new HttpsError('permission-denied','Admin required.');
   if(attaching){
     if(!c.exists||!c.get('seatLimit')||!c.get('paid')||!['recruiting','funded'].includes(c.get('status')))throw problem('Keine offene Anzeigenplanung.');
-    if(c.get('adMode')==='automatic')throw problem('Für diese Kampagne bucht Hauau die Anzeigen automatisch.');
+    if(c.get('adMode')==='automatic')throw problem('Für diese Kampagne bucht hauau die Anzeigen automatisch.');
     if(c.get('creativeVersions')){
       if(c.get('meta')===data.meta&&c.get('tiktok')===data.tiktok)return {ok:true};
       throw problem('Die Anzeigen sind bereits verbunden.');

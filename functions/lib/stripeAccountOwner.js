@@ -33,7 +33,11 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.sellerAccountBinding = void 0;
 exports.customerForUser = customerForUser;
+exports.isHistoricalSellerAccount = isHistoricalSellerAccount;
+exports.stripeAccountBelongsTo = stripeAccountBelongsTo;
+exports.sellerUidForStripeAccount = sellerUidForStripeAccount;
 exports.ownedStripeAccount = ownedStripeAccount;
 exports.requireCard = requireCard;
 const admin = __importStar(require("firebase-admin"));
@@ -69,11 +73,43 @@ async function customerForUser(stripe, uid, create = false) {
     });
     return customer;
 }
-/** Legacy profile fields alone are not proof of provider-side account ownership. */
+const sellerAccountBinding = (accountId) => admin.firestore().collection('stripeSellerBindings').doc(accountId);
+exports.sellerAccountBinding = sellerAccountBinding;
+async function isHistoricalSellerAccount(tx, uid, accountId) {
+    const binding = await tx.get((0, exports.sellerAccountBinding)(accountId));
+    return binding.get('uid') === uid && binding.get('status') === 'superseded';
+}
+/** Stripe metadata can be edited. The authoritative association is written by Hauau. */
+async function stripeAccountBelongsTo(account, uid) {
+    var _a, _b;
+    const binding = await (0, exports.sellerAccountBinding)(account.id).get();
+    if (binding.exists)
+        return binding.get('uid') === uid &&
+            ['active', 'superseded'].includes(binding.get('status'));
+    const profile = admin.firestore().collection('users').doc(uid);
+    if ((await profile.get()).get('stripeConnectAccountId') !== account.id)
+        return false;
+    if ((_a = account.metadata) === null || _a === void 0 ? void 0 : _a.userId)
+        return account.metadata.userId === uid;
+    const operation = (_b = account.metadata) === null || _b === void 0 ? void 0 : _b.onboardingId;
+    if (!operation)
+        return false;
+    const order = await profile.collection('sellerOnboarding').doc('current').get();
+    return order.get('state') === 'linked' && order.get('accountId') === account.id && order.get('id') === operation;
+}
+async function sellerUidForStripeAccount(account) {
+    const binding = await (0, exports.sellerAccountBinding)(account.id).get();
+    if (binding.exists)
+        return binding.get('status') === 'active' ? binding.get('uid') : null;
+    const matches = await admin.firestore().collection('users').where('stripeConnectAccountId', '==', account.id).limit(2).get();
+    if (matches.size !== 1)
+        return null;
+    const uid = matches.docs[0].id;
+    return await stripeAccountBelongsTo(account, uid) ? uid : null;
+}
 async function ownedStripeAccount(stripe, accountId, uid) {
-    var _a;
     const account = await stripe.accounts.retrieve(accountId);
-    if (((_a = account.metadata) === null || _a === void 0 ? void 0 : _a.userId) !== uid) {
+    if (!await stripeAccountBelongsTo(account, uid)) {
         throw new v1_1.https.HttpsError('permission-denied', 'Stripe-Kontozuordnung nicht bestätigt');
     }
     return account;

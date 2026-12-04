@@ -348,7 +348,7 @@
       } catch (_) {}
     }
     e.close('fallback');
-  });
+  }, {capture:true}); // Snapshot the shared hero before the public visit releases it.
   window.addEventListener('offline', () => entry?.close('fallback'));
   window.addEventListener('storage', event => {
     if (!event.key || event.key.startsWith('firebase:authUser:') || !gate()) {

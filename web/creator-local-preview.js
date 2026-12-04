@@ -24,10 +24,8 @@ export function creatorLocalPreview(uid,prefix){
       const quote=quotes.find(q=>q.mediaType===mediaType&&q.documentId===documentId);
       const row={avatarId,documentId,mediaId,mediaType,version,name,publicName};
       if(!quote)return row;
-      const cents=quote.cents===0||quote.currency==='eur'?Math.max(29,quote.cents):quote.cents;
-      const currency=quote.cents===0?'eur':quote.currency;
-      const configured=quote.configuredCredits,credits=Number.isSafeInteger(configured)&&configured>0?configured:currency==='eur'?cents:null;
-      return {...row,cents,currency,creditPriceEurCents:credits,thumbnail:quote.thumbnail,privatePreviewUrl:quote.privatePreviewUrl};
+      return {...row,cents:quote.cents,currency:quote.currency,creditPriceEurCents:quote.creditPriceEurCents,bundleOnly:quote.bundleOnly,
+        thumbnail:quote.thumbnail,privatePreviewUrl:quote.privatePreviewUrl};
     });
     return {items,next:result.next};
   }

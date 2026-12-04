@@ -11,9 +11,12 @@ import 'package:firebase_auth_platform_interface/firebase_auth_platform_interfac
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_core_platform_interface/test.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/services/media_purchase_service.dart';
 import 'package:sunriza26/services/timeline_cart.dart';
@@ -54,6 +57,7 @@ class _Auth extends FirebaseAuthPlatform {
 
 class _WalletStore extends FirebaseFirestorePlatform {
   final updates = StreamController<Map<String, dynamic>>.broadcast();
+  final checkoutEvents = <String, List<Map<String, dynamic>>>{};
   @override
   FirebaseFirestorePlatform delegateFor({
     required FirebaseApp app,
@@ -73,12 +77,20 @@ class _Wallets extends CollectionReferencePlatform {
 class _Wallet extends DocumentReferencePlatform {
   _Wallet(super.firestore, super.path);
   @override
+  CollectionReferencePlatform collection(String child) =>
+      _Wallets(firestore, '$path/$child');
+  @override
   Stream<DocumentSnapshotPlatform> snapshots({
     bool includeMetadataChanges = false,
     required ListenSource listenSource,
   }) {
-    expect(path, 'users/checkout-buyer');
-    return (firestore as _WalletStore).updates.stream.map(
+    final store = firestore as _WalletStore;
+    final events = store.checkoutEvents[path];
+    if (events == null) expect(path, 'users/checkout-buyer');
+    final updates = events == null
+        ? store.updates.stream
+        : Stream.fromIterable(events);
+    return updates.map(
       (data) => DocumentSnapshotPlatform(
         firestore,
         path,
@@ -92,7 +104,10 @@ class _Wallet extends DocumentReferencePlatform {
 class _Offers extends FirebaseFunctionsPlatform {
   _Offers() : super(null, 'us-central1');
   final reads = <String>[];
+  final bundleReads = <String>[];
   final purchases = <String>[];
+  final orders = <Map<String, dynamic>>[];
+  bool declineNextBasket = false;
   @override
   FirebaseFunctionsPlatform delegateFor({
     FirebaseApp? app,
@@ -115,6 +130,119 @@ class _TimelineCall extends HttpsCallablePlatform {
   @override
   Future<dynamic> call([dynamic parameters]) async {
     final artist = parameters['avatarId'];
+    if (name == 'campaignMediaCheckout') {
+      switch (parameters['action']) {
+        case 'listAvatarBundles':
+          backend.bundleReads.add(artist);
+          return {
+            'items': [
+              if (artist == 'Packages')
+                {
+                  'avatarId': artist,
+                  'bundleId': 'album',
+                  'title': 'Album Nord',
+                  'revision': 2,
+                  'releaseDate': '2020-03-08',
+                  'cents': 300,
+                  'currency': 'eur',
+                  'creditPriceEurCents': 49,
+                  'sellerReady': true,
+                  'sellerDisclosure': {
+                    'kind': 'trader',
+                    'name': 'Studio Nord',
+                    'revision': 'r1',
+                  },
+                  'items': [
+                    {
+                      'mediaType': 'audio',
+                      'documentId': 'same-id',
+                      'mediaId': 'same-id',
+                      'name': 'Paket-Ton',
+                      'durationMs': 123000,
+                      'bundleOnly': true,
+                      'explicitContent': true,
+                    },
+                    {
+                      'mediaType': 'image',
+                      'documentId': 'cover',
+                      'mediaId': 'cover',
+                      'name': 'Paket-Bild',
+                      'bundleOnly': false,
+                    },
+                    {
+                      'mediaType': 'document',
+                      'documentId': 'guide',
+                      'mediaId': 'guide',
+                      'name': 'Heft',
+                      'bundleOnly': false,
+                    },
+                  ],
+                },
+            ],
+          };
+        case 'basketQuote':
+          final lines = (parameters['items'] as List);
+          expect(
+            lines.every((line) => !line.containsKey('deliveryConsent')),
+            isTrue,
+          );
+          final converted = [
+            for (final (index, line) in lines.indexed)
+              {
+                'index': index,
+                'currency': line['currency'],
+                'amountMinor': line['amount'],
+                'chargeMinor': line['currency'] == 'usd'
+                    ? (line['amount'] as int) ~/ 2
+                    : line['amount'],
+              },
+          ];
+          return {
+            'quoteId': 'cart-quote',
+            'chargeCurrency': 'eur',
+            'items': converted,
+            'expiresAt': DateTime.now()
+                .add(const Duration(minutes: 10))
+                .millisecondsSinceEpoch,
+            'chargeTotalMinor': converted.fold<int>(
+              0,
+              (n, i) => n + (i['chargeMinor'] as int),
+            ),
+          };
+        case 'basketStart':
+          backend.orders.add(Map<String, dynamic>.from(parameters as Map));
+          final id = 'a' * 64;
+          final declined = backend.declineNextBasket;
+          backend.declineNextBasket = false;
+          return {
+            'basket': id,
+            'state': declined ? 'expired' : 'paid',
+            if (declined) 'reason': 'card_authorization_declined',
+            'totalGroups': 1,
+            'paidItemIndexes': declined
+                ? <int>[]
+                : List<int>.generate(
+                    (parameters['items'] as List).length,
+                    (i) => i,
+                  ),
+            'resumePage':
+                'https://example.invalid/promotion.html?basket=$id#resume=${parameters['resumeToken']}',
+          };
+        case 'startAvatarBundle':
+        case 'startAvatarCart':
+        case 'startAvatarGuest':
+          backend.orders.add(Map<String, dynamic>.from(parameters as Map));
+          return {
+            'ok': true,
+            'purchasePage':
+                'https://example.invalid/promotion.html?order=fixture',
+            'order': 'fixture',
+            'quotedTotal': parameters['expectedTotal'],
+          };
+        default:
+          throw StateError('Unexpected cart action');
+      }
+    }
     if (name == 'purchaseMediaWithCredits') {
       backend.purchases.add(artist);
       return {'ok': true, 'downloadUrl': 'fixture'};
@@ -149,18 +277,62 @@ class _TimelineCall extends HttpsCallablePlatform {
         'documentId': 'same-id',
         'playlistId': 'pl',
         'itemId': 'one',
+        if (artist.toString().startsWith('Label')) ...{
+          'sellerKey': artist == 'LabelB' ? 'b' : 'a',
+          'musicTdmReserved': artist != 'LabelB',
+          'sellerDisclosure': {
+            'kind': artist == 'LabelB' ? 'private' : 'trader',
+            'name': artist == 'LabelB' ? 'Label B' : 'Label A',
+            'revision': 'v1',
+          },
+        },
+        if (artist == 'Packages') 'bundleOnly': true,
         'media': {
           'avatarId': artist,
           'id': 'same-id',
           'type': 'audio',
           'url': '',
-          'originalFileName': 'Track $artist',
-          'currency': 'EUR',
+          'originalFileName': artist == 'Packages'
+              ? 'Paket-Ton'
+              : 'Track $artist',
+          if (artist == 'Packages') ...{
+            'durationMs': 123000,
+            'explicitContent': true,
+          },
+          if (artist == 'B') ...{
+            'releaseDate': '2023-08-16',
+            'explicitContent': true,
+            'durationMs': 185000,
+          },
+          'currency': artist == 'LabelB' ? 'USD' : 'EUR',
           'price': artist == 'C' ? 0 : 20,
           'creditPriceEurCents': 49,
         },
-        'sellerReady': false,
+        'sellerReady': artist.toString().startsWith('Label'),
+        if (artist == 'B')
+          'sellerDisclosure': {'kind': 'trader', 'name': 'Label B'},
       },
+      if (artist == 'Packages')
+        {
+          'documentId': 'cover',
+          'playlistId': 'pl',
+          'itemId': 'cover-item',
+          'media': {
+            'avatarId': artist,
+            'id': 'cover',
+            'type': 'image',
+            'url': '',
+            'originalFileName': 'Paket-Bild',
+            'currency': 'EUR',
+            'price': 2.5,
+          },
+          'sellerReady': true,
+          'sellerDisclosure': {
+            'kind': 'trader',
+            'name': 'Studio Nord',
+            'revision': 'r1',
+          },
+        },
       if (artist == 'A')
         {
           'documentId': 'video-id',
@@ -191,10 +363,538 @@ void main() {
   FirebaseFirestorePlatform.instance = wallets;
   final loc = LocalizationService();
   setUpAll(() async {
+    SharedPreferences.setMockInitialValues({});
     await Firebase.initializeApp();
     await loc.useLanguageCode('de');
+    await (FontLoader(
+      'Plus Jakarta Sans',
+    )..addFont(rootBundle.load('assets/fonts/PlusJakartaSans.ttf'))).load();
+    await (FontLoader(
+      'MaterialIcons',
+    )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   });
 
+  test(
+    'a signed card checkout resolves the verified decline without waiting for a purchased file',
+    () async {
+      const uid = 'checkout-buyer', session = 'cs_declined';
+      const decline = {
+        'stripeSessionId': session,
+        'userId': uid,
+        'type': 'media_payment_declined',
+        'status': 'card_authorization_declined',
+      };
+      final path = 'users/$uid/transactions/$session';
+      wallets.checkoutEvents[path] = [
+        {...decline, 'userId': 'other'},
+        {...decline, 'stripeSessionId': 'other'},
+        {...decline, 'status': 'pending'},
+        decline,
+      ];
+      addTearDown(() => wallets.checkoutEvents.remove(path));
+      final service = MediaPurchaseService();
+      expect(await service.stripeReceipts(uid, session).single, decline);
+      await expectLater(
+        service.stripeReceipt(uid, session),
+        throwsA(
+          isA<MediaCardPaymentIssue>().having(
+            (error) => error.label,
+            'localized decline',
+            'campaignShop.cardAuthorizationDeclined',
+          ),
+        ),
+      );
+    },
+  );
+
+  for (final width in [320, 430, 768]) {
+    testWidgets('opened album lays out its mixed media at width $width', (
+      tester,
+    ) async {
+      tester.view.physicalSize = Size(
+        width.toDouble(),
+        width >= 700 ? 1024 : 800,
+      );
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      const capture = ValueKey('album-sheet');
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: MaterialApp(
+            locale: const Locale('de'),
+            supportedLocales: const [Locale('de')],
+            localizationsDelegates: GlobalMaterialLocalizations.delegates,
+            theme: ThemeData(
+              brightness: Brightness.dark,
+              fontFamily: 'Plus Jakarta Sans',
+            ),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showModalBottomSheet(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (_) => const RepaintBoundary(
+                      key: capture,
+                      child: Material(
+                        color: Color(0xFF1A1A1A),
+                        child: TimelineItemsSheet(
+                          avatarId: 'Packages',
+                          avatarName: 'Studio Nord',
+                        ),
+                      ),
+                    ),
+                  ),
+                  child: const Text('Angebote'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Angebote'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip(loc.t('release.list')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Album Nord'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final sheet = tester.getRect(find.byKey(capture));
+      final firstTitle = find.descendant(
+        of: find.byType(ExpansionTile),
+        matching: find.text('Paket-Ton'),
+      );
+      final rect = tester.getRect(firstTitle);
+      expect(rect.left, greaterThanOrEqualTo(sheet.left));
+      expect(rect.right, lessThanOrEqualTo(sheet.right));
+      const previews = String.fromEnvironment('HAUAU_BUNDLE_PREVIEW_DIR');
+      if (previews.isNotEmpty) {
+        await expectLater(
+          find.byKey(capture),
+          matchesGoldenFile(Uri.file('$previews/album-$width.png')),
+        );
+      }
+    });
+  }
+
+  testWidgets(
+    'a mixed bundle and its exclusive track share one selection across both views',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 820);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final service = MediaPurchaseService();
+      final offers = await service.shopOffers('Packages');
+      final bundle = offers.whereType<TimelineBundleOffer>().single;
+      final exclusive = offers.whereType<TimelineMediaOffer>().singleWhere(
+        (o) => o.media.type == AvatarMediaType.audio,
+      );
+      expect(bundle.includesType(AvatarMediaType.image), isTrue);
+      expect(bundle.includesType(AvatarMediaType.audio), isTrue);
+      expect(bundle.includesType(AvatarMediaType.video), isFalse);
+      final cart = TimelineCart.forAuth(app_auth.FirebaseAuth.instance);
+      cart.select(cart.items, false);
+      cart.select([
+        TimelineCartItem(exclusive, avatarName: 'Studio Nord'),
+      ], true);
+      expect(cart.count, 0);
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: TimelineItemsSheet(
+                avatarId: 'Packages',
+                avatarName: 'Studio Nord',
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Album Nord'));
+      await tester.pumpAndSettle();
+      final cover = find.byWidgetPredicate(
+        (w) =>
+            w is TimelineProductRow &&
+            w.item.offer.title == 'Paket-Bild' &&
+            w.listPosition == 2,
+      );
+      final track = find.byWidgetPredicate(
+        (w) =>
+            w is TimelineProductRow &&
+            w.item.offer.title == 'Paket-Ton' &&
+            w.listPosition == 1,
+      );
+      expect(
+        find.descendant(of: track, matching: find.text('2:03')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: track,
+          matching: find.textContaining(loc.t('release.explicit')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: cover, matching: find.text('2,50 €')),
+        findsOneWidget,
+      );
+      final singleCheckbox = find.descendant(
+        of: cover,
+        matching: find.byType(Checkbox),
+      );
+      await tester.dragUntilVisible(
+        singleCheckbox.hitTestable(),
+        find.byType(ListView),
+        const Offset(0, -90),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(singleCheckbox);
+      await tester.pumpAndSettle();
+      expect(cart.items.single.offer.title, 'Paket-Bild');
+      expect(
+        tester
+            .widget<Checkbox>(
+              find.descendant(of: track, matching: find.byType(Checkbox)),
+            )
+            .onChanged,
+        isNull,
+      );
+      final booklet = find.ancestor(
+        of: find.text('Heft'),
+        matching: find.byType(ListTile),
+      );
+      expect(
+        find.descendant(of: booklet, matching: find.byType(Checkbox)),
+        findsNothing,
+      );
+      await tester.dragUntilVisible(
+        find.text('Album Nord').hitTestable(),
+        find.byType(ListView),
+        const Offset(0, 90),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Album Nord'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Alle'));
+      await tester.pumpAndSettle();
+      expect(cart.items.single.key, bundle.key);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byTooltip(loc.t('release.list')));
+      await tester.pumpAndSettle();
+      expect(find.text('Album Nord'), findsOneWidget);
+      expect(cart.items.single.key, bundle.key);
+      final selected = [bundle, ...await service.timeline('B')];
+      final guest = await service.startAvatarBasket(
+        selected,
+        null,
+        await service.quoteAvatarBasket(selected),
+      );
+      expect(guest.page.queryParameters['basket'], 'a' * 64);
+      expect(backend.orders.last['expectedTotals'], {'eur': 2300});
+      final lines = backend.orders.last['items'] as List;
+      expect(lines.where((i) => i['bundleId'] == 'album'), hasLength(1));
+      expect(
+        lines.where(
+          (i) => i['avatarId'] == 'B' && i['documentId'] == 'same-id',
+        ),
+        hasLength(1),
+      );
+      cart.select(cart.items, false);
+    },
+  );
+
+  test(
+    'a signed-in buyer submits the central bundle quote and reuses the checkout attempt on retry',
+    () async {
+      auth.currentUser = _Buyer();
+      addTearDown(() => auth.currentUser = null);
+      final service = MediaPurchaseService();
+      final bundle = (await service.shopOffers(
+        'Packages',
+      )).whereType<TimelineBundleOffer>().single;
+      final first = await service.startBundle(
+        bundle,
+        'checkout-buyer',
+        cash: false,
+      );
+      expect(first.checkout, isNull);
+      expect(first.purchasePage.queryParameters['order'], first.order);
+      final order = backend.orders.last;
+      expect(order['amount'], 300);
+      expect(order['expectedTotal'], 49);
+      expect(order['revision'], 2);
+      expect(order['sellerRevision'], 'r1');
+      expect(order['deliveryConsent'], 'digital-media-v1');
+      await service.startBundle(bundle, 'checkout-buyer', cash: false);
+      expect(backend.orders.last['requestId'], order['requestId']);
+    },
+  );
+
+  testWidgets(
+    'one checkout includes the licensed titles and every selected seller',
+    (tester) async {
+      auth.currentUser = _Buyer();
+      addTearDown(() => auth.currentUser = null);
+      tester.view.physicalSize = const Size(430, 960);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final cart = TimelineCart()
+        ..identify(app_auth.FirebaseAuth.instance.currentUser)
+        ..cash = true;
+      final service = MediaPurchaseService();
+      for (final artist in ['LabelA1', 'LabelB', 'LabelA2']) {
+        final offer = (await service.timeline(artist)).single;
+        cart.select([TimelineCartItem(offer, avatarName: artist)], true);
+      }
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => TextButton(
+                  onPressed: () => showTimelineCart(ctx, cart: cart),
+                  child: const Text('Korb'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Korb'));
+      await tester.pumpAndSettle();
+      final consent = find.byType(CheckboxListTile);
+      expect(find.textContaining('separate Zahlungen'), findsNothing);
+      expect(find.textContaining('50,00'), findsOneWidget);
+      await tester.dragUntilVisible(
+        consent.hitTestable(),
+        find.byType(ListView),
+        const Offset(0, -100),
+      );
+      expect(consent, findsOneWidget);
+      expect(tester.widget<CheckboxListTile>(consent).value, isFalse);
+      await tester.tap(consent);
+      await tester.pumpAndSettle();
+      final pay = find.byType(FilledButton).hitTestable();
+      expect(pay, findsOneWidget);
+      final previous = backend.orders.length;
+      backend.declineNextBasket = true;
+      await tester.tap(pay);
+      await tester.pumpAndSettle();
+      expect(backend.orders.length, previous + 1);
+      final declined = backend.orders.last;
+      expect(find.textContaining('3-D Secure'), findsOneWidget);
+      expect(cart.count, 3);
+      expect(tester.widget<CheckboxListTile>(consent).value, isFalse);
+      expect(tester.widget<FilledButton>(pay).onPressed, isNull);
+      await tester.ensureVisible(consent);
+      await tester.tap(consent);
+      await tester.pumpAndSettle();
+      await tester.tap(pay);
+      await tester.pumpAndSettle();
+      expect(backend.orders.length, previous + 2);
+      final order = backend.orders.last;
+      expect(order['requestId'], isNot(declined['requestId']));
+      expect(order['action'], 'basketStart');
+      expect(order['expectedTotals'], {'eur': 4000, 'usd': 2000});
+      expect(order['quoteId'], 'cart-quote');
+      expect((order['items'] as List).map((i) => i['deliveryConsent']), [
+        'digital-media-v1',
+        'digital-private-v1',
+        'digital-media-v1',
+      ]);
+      expect(
+        (order['items'] as List).map((i) => i['avatarId']),
+        unorderedEquals(['LabelA1', 'LabelA2', 'LabelB']),
+      );
+      expect(cart.count, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  test('one credit payment covers the full multi-seller cart', () async {
+    auth.currentUser = _Buyer();
+    addTearDown(() => auth.currentUser = null);
+    final service = MediaPurchaseService();
+    final single = (await service.timeline('LabelB')).single;
+    final bundle = (await service.shopOffers(
+      'Packages',
+    )).whereType<TimelineBundleOffer>().single;
+    final previous = backend.orders.length;
+    final page = await service.purchaseAvatarCartWithCredits([
+      single,
+      bundle,
+    ], 'checkout-buyer');
+    expect(page.queryParameters['order'], 'fixture');
+    expect(backend.orders.length, previous + 1);
+    final request = backend.orders.last;
+    expect(request['action'], 'startAvatarCart');
+    expect(request['method'], 'credits');
+    expect(request['expectedTotal'], 98);
+    expect((request['items'] as List).map((i) => i['avatarId']), [
+      'LabelB',
+      'Packages',
+    ]);
+  });
+
+  testWidgets(
+    'a confirmed bundle credit purchase removes the package and shows its download link',
+    (tester) async {
+      auth.currentUser = _Buyer();
+      addTearDown(() => auth.currentUser = null);
+      final service = MediaPurchaseService();
+      final bundle = (await service.shopOffers(
+        'Packages',
+      )).whereType<TimelineBundleOffer>().single;
+      final cart = TimelineCart()
+        ..identify(app_auth.FirebaseAuth.instance.currentUser)
+        ..select([TimelineCartItem(bundle, avatarName: 'Studio Nord')], true);
+      final received = <String>[];
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => TextButton(
+                  onPressed: () => showTimelineCart(
+                    ctx,
+                    cart: cart,
+                    onReceived: (row) => received.add(row.key),
+                  ),
+                  child: const Text('Korb'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Korb'));
+      await tester.pumpAndSettle();
+      wallets.updates.add({'walletVersion': 2, 'credits': 49});
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull,
+      );
+      final consent = find.byType(CheckboxListTile);
+      await tester.dragUntilVisible(
+        consent.hitTestable(),
+        find.byType(ListView),
+        const Offset(0, -100),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(consent);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(FilledButton));
+      await tester.pumpAndSettle();
+      expect(received, [bundle.key]);
+      expect(cart.count, 0);
+      expect(
+        find.byTooltip(loc.t('campaignShop.purchasedFiles')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  test(
+    'the chat timeline reads only scheduled files even when the seller offers a bundle',
+    () async {
+      backend.reads.clear();
+      backend.bundleReads.clear();
+      final List<TimelineMediaOffer> timeline = await MediaPurchaseService()
+          .timeline('Packages');
+      expect(timeline.map((row) => row.media.fileName), [
+        'Paket-Ton',
+        'Paket-Bild',
+      ]);
+      expect(timeline.map((row) => row.occurrence['itemId']), [
+        'one',
+        'cover-item',
+      ]);
+      expect(backend.reads, ['Packages']);
+      expect(backend.bundleReads, isEmpty);
+    },
+  );
+
+  test(
+    'the €1.44 licensed single enters the guest card checkout without a credit price',
+    () async {
+      final page = TimelineOfferPage.decode([
+        {
+          'documentId': 'licensed-song',
+          'playlistId': 'public',
+          'itemId': 'song',
+          'musicTdmReserved': true,
+          'sellerReady': true,
+          'sellerDisclosure': {'revision': 's1', 'kind': 'trader'},
+          'media': {
+            'avatarId': 'Artist',
+            'id': 'licensed-song',
+            'type': 'audio',
+            'url': '',
+            'price': 1.44,
+            'currency': 'EUR',
+            'creditPriceEurCents': 144,
+          },
+        },
+      ]);
+      final row = TimelineCartItem(page.items.single, avatarName: 'Artist');
+      expect(row.sellerReady, isTrue);
+      expect(row.cardAvailable, isTrue);
+      expect(row.offer.credits, isNull);
+      final cart = TimelineCart()..select([row], true);
+      final service = MediaPurchaseService(),
+          offers = [cart.checkedItems.single.offer];
+      await service.startAvatarBasket(
+        offers,
+        null,
+        await service.quoteAvatarBasket(offers),
+      );
+      expect(backend.orders.last['expectedTotals'], {'eur': 144});
+      expect(backend.orders.last['quoteId'], 'cart-quote');
+    },
+  );
+
+  test(
+    'an obsolete currency cannot enter the basket as a free, credit or card sale',
+    () {
+      TimelineCartItem row(double price, String currency) => TimelineCartItem(
+        TimelineMediaOffer(
+          AvatarMedia(
+            id: 'old',
+            avatarId: 'artist',
+            type: AvatarMediaType.audio,
+            url: '',
+            createdAt: 0,
+            price: price,
+            currency: currency,
+            creditPriceEurCents: 20,
+          ),
+          {},
+        ),
+        avatarName: 'artist',
+      );
+      for (final amount in [0.0, 3.0]) {
+        final old = row(amount, 'JPY'), supported = row(amount, 'USD');
+        final cart = TimelineCart()..select([old], true);
+        expect(old.cardAvailable, isFalse);
+        expect(old.offer.credits, isNull);
+        expect(cart.items, isEmpty);
+        cart.select([supported], true);
+        expect(cart.items, hasLength(1));
+        expect(cart.reconcile('artist', [old]), isTrue);
+        expect(cart.items, isEmpty);
+      }
+    },
+  );
   test(
     'revalidating one artist retains the other artist with the same media ID',
     () {
@@ -262,6 +962,23 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       }
       expect(backend.reads, ['B']);
+      await tester.pumpWidget(sheet());
+      await tester.tap(find.byTooltip('Listenansicht'));
+      await tester.pumpAndSettle();
+      expect(find.text('1'), findsOneWidget);
+      expect(find.text('3:05'), findsOneWidget);
+      expect(find.textContaining('Veröffentlicht am'), findsOneWidget);
+      expect(find.textContaining('Explizite Inhalte'), findsOneWidget);
+      expect(find.textContaining('Label B'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(sheet());
+      expect(find.byTooltip('Detailansicht'), findsOneWidget);
+      await tester.tap(find.byTooltip('Detailansicht'));
+      await tester.pumpAndSettle();
+      expect(find.text('3:05'), findsNothing);
+      expect(find.textContaining('Explizite Inhalte'), findsOneWidget);
+      expect(backend.reads, ['B']);
+      await tester.pumpWidget(const SizedBox());
       view.invalidate();
       await tester.pumpWidget(sheet());
       expect(find.text('Track B'), findsNothing);

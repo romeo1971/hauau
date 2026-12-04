@@ -46,6 +46,10 @@ const mediaPricing_1 = require("./mediaPricing");
 const config_1 = require("./config");
 const mediaMoment_1 = require("./mediaMoment");
 const marketWallet_1 = require("./marketWallet");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
+const mediaDirectFees_1 = require("./mediaDirectFees");
+const mediaCheckoutScope_1 = require("./mediaCheckoutScope");
+const mediaCardAuthentication_1 = require("./mediaCardAuthentication");
 const db = () => admin.firestore();
 const orderRef = (key) => db().collection('mediaCheckoutOrders').doc(key);
 exports.orderRef = orderRef;
@@ -77,7 +81,7 @@ async function currentOrder(tx, uid, offer) {
     tx.update(legacy.ref, fields);
     return { ...legacy.data(), ...fields };
 }
-function reserveOrder(tx, uid, offer, amount, campaignEndsAt, campaignId, deliveryConsent, returnToLanding = false) {
+async function reserveOrder(tx, uid, offer, amount, campaignEndsAt, campaignId, deliveryConsent, returnToLanding, connect) {
     const { avatar, ...snapshot } = offer;
     const started = Math.floor(Date.now() / 1000);
     const expires = campaignEndsAt === undefined ? started + 86400 : Math.min(started + 86400, Math.floor(campaignEndsAt / 1000));
@@ -86,8 +90,10 @@ function reserveOrder(tx, uid, offer, amount, campaignEndsAt, campaignId, delive
     if (expires <= started + 1800)
         throw new v1_1.https.HttpsError('failed-precondition', 'The offer ends in less than 30 minutes. You can still pay with credits.', { reason: 'card_window' });
     const orderKey = (0, mediaPricing_1.mediaKey)([uid, offer.key, db().collection('mediaCheckoutOrders').doc().id]);
-    const order = { ...snapshot, minimumFeeCents: marketWallet_1.mediaMinimumFeeCents, userId: uid, orderKey, amount, managed: (0, mediaMoment_1.managedOriginal)(offer),
-        started, expires, returnBase: process.env.APP_URL || 'https://' + (0, config_1.activeProjectId)() + '.web.app',
+    const directFees = await (0, mediaDirectFees_1.reserveDirectFees)(tx, { orderKey, sellerId: offer.sellerId, account: connect.stripeAccount, currency: offer.currency,
+        lines: [{ id: 'single', amountMinor: amount, ...(connect.musicLicense && { musicLicense: connect.musicLicense }) }] });
+    const order = { ...snapshot, minimumFeeCents: marketWallet_1.mediaMinimumFeeCents, ...connect, directFees, commissionBps: marketWallet_1.mediaCommissionBps, userId: uid, orderKey, amount, managed: (0, mediaMoment_1.managedOriginal)(offer),
+        started, expires, requireCardChallenge: true, returnBase: process.env.APP_URL || 'https://' + (0, config_1.activeProjectId)() + '.web.app',
         ...(campaignId && { campaignId }), ...(campaignId && returnToLanding && { returnToLanding: true }), ...(deliveryConsent && { deliveryConsent }) };
     tx.create((0, exports.orderRef)(orderKey), { ...order, createdAt: admin.firestore.FieldValue.serverTimestamp() });
     tx.set(slotRef(uid, offer.key), { orderKey });
@@ -117,13 +123,16 @@ async function prepareOrder(order) {
 function params(order) {
     const { avatarId, mediaId, mediaName, mediaType, mediaUrl, documentId, orderKey } = order;
     const landing = order.returnToLanding && order.campaignId ? order.returnBase + '/promotion.html?campaign=' + encodeURIComponent(order.campaignId) : null;
-    return { mode: 'payment', payment_method_types: ['card'], expires_at: order.expires,
-        line_items: [{ quantity: 1, price_data: { currency: order.currency, unit_amount: order.amount,
-                    product_data: { name: mediaName, description: 'Type: ' + mediaType } } }],
-        success_url: landing ? landing + '&media_session={CHECKOUT_SESSION_ID}' : `${order.returnBase}/stripe_success.html?avatarId=${encodeURIComponent(avatarId)}&mediaId=${encodeURIComponent(mediaId)}&mediaName=${encodeURIComponent(mediaName)}&session_id={CHECKOUT_SESSION_ID}`,
+    const ref = order.stripeAccount ? '&order=' + orderKey : '';
+    return { ...(0, mediaMusicLicense_1.musicCheckoutOptions)(order.musicLicense, order.stripeAccount), mode: 'payment', payment_method_types: ['card'], expires_at: order.expires,
+        ...(order.requireCardChallenge && mediaCardAuthentication_1.mediaCardOptions),
+        ...(order.directFees && { payment_intent_data: { ...(order.requireCardChallenge && mediaCardAuthentication_1.mediaCardOptions.payment_intent_data), application_fee_amount: order.directFees.applicationFeeAmount }, invoice_creation: { enabled: true }, adaptive_pricing: { enabled: false } }),
+        line_items: [{ quantity: 1, price_data: { ...(0, mediaMusicLicense_1.musicPriceOptions)(order.musicLicense), currency: order.currency, unit_amount: order.amount,
+                    product_data: { ...(0, mediaMusicLicense_1.musicProductOptions)(order.musicLicense), name: mediaName, description: 'Type: ' + mediaType } } }],
+        success_url: landing ? landing + '&media_session={CHECKOUT_SESSION_ID}' + ref : `${order.returnBase}/stripe_success.html?avatarId=${encodeURIComponent(avatarId)}&mediaId=${encodeURIComponent(mediaId)}&mediaName=${encodeURIComponent(mediaName)}&session_id={CHECKOUT_SESSION_ID}${ref}`,
         cancel_url: landing ? landing + '&cancelled=true' : order.returnBase + '/stripe_success.html?cancelled=true',
         metadata: { type: 'media_purchase', userId: order.userId, avatarId, mediaId, documentId, mediaType,
-            mediaName: mediaName.slice(0, 500), mediaUrl: mediaUrl.length <= 500 ? mediaUrl : '', orderKey } };
+            mediaName: mediaName.slice(0, 500), mediaUrl: !order.musicLicense && mediaUrl.length <= 500 ? mediaUrl : '', orderKey } };
 }
 // If the creating process died before recording Stripe's response, retry the
 // immutable request. Past its creation window, look up that single attempt,
@@ -131,17 +140,22 @@ function params(order) {
 async function stripeSession(order, stripe) {
     var _a;
     const sessions = stripe.checkout.sessions;
+    const scope = (0, mediaCheckoutScope_1.checkoutScope)(order.stripeAccount);
+    if (!!order.directFees !== !!order.stripeAccount)
+        throw Error('Incomplete direct charge reservation');
     if (order.sessionId)
-        return sessions.retrieve(order.sessionId);
+        return sessions.retrieve(order.sessionId, {}, scope);
     let session;
-    if (order.legacySession || Math.floor(Date.now() / 1000) + 1800 >= order.expires) {
-        for await (const s of sessions.list({ created: { gte: order.started - 5, lte: order.expires }, limit: 100 })) {
+    const platformOrder = !order.directFees && !order.stripeAccount;
+    const retiredCurrency = !(0, mediaPricing_1.currentMediaCurrency)(order.currency);
+    if (platformOrder || order.legacySession || retiredCurrency || Math.floor(Date.now() / 1000) + 1800 >= order.expires) {
+        for await (const s of sessions.list({ created: { gte: order.started - 5, lte: order.expires }, limit: 100 }, scope)) {
             if (((_a = s.metadata) === null || _a === void 0 ? void 0 : _a.orderKey) === order.orderKey) {
                 session = s;
                 break;
             }
         }
-        const safeAfter = order.legacySession ? order.started + 300 : order.expires;
+        const safeAfter = order.legacySession || platformOrder || retiredCurrency ? order.started + 300 : order.expires;
         if (!session && Date.now() / 1000 < safeAfter) {
             throw new v1_1.https.HttpsError('unavailable', 'Verifying checkout expiration');
         }
@@ -149,18 +163,36 @@ async function stripeSession(order, stripe) {
             return null;
     }
     else {
-        session = await sessions.create(params(order), { idempotencyKey: order.orderKey });
+        if (order.stripeAccount)
+            await (0, mediaCheckoutScope_1.assertSellerCanCharge)(stripe, order.stripeAccount, order.sellerId);
+        session = await sessions.create(params(order), { ...scope, idempotencyKey: order.orderKey });
     }
     await (0, exports.orderRef)(order.orderKey).update({ sessionId: session.id });
     return session;
 }
-async function markExpired(key, expectedSession) {
+async function markExpired(key, expectedSession, reason) {
     const release = await (0, mediaPricing_1.runMediaTransaction)(db(), async (tx) => {
         const ref = (0, exports.orderRef)(key);
         const order = (await tx.get(ref)).data();
         if (!order || order.fulfilled || (expectedSession && order.sessionId && expectedSession !== order.sessionId))
             return false;
-        tx.update(ref, { expired: true, ...(expectedSession ? { sessionId: expectedSession } : {}) });
+        const outcome = reason && expectedSession
+            ? await tx.get(db().collection('users').doc(order.userId).collection('transactions').doc(expectedSession))
+            : null;
+        if ((outcome === null || outcome === void 0 ? void 0 : outcome.exists) && (outcome.get('type') !== 'media_payment_declined' || outcome.get('orderKey') !== key)) {
+            throw Error('Checkout already has a different buyer outcome');
+        }
+        if (order.directFees)
+            await (0, mediaDirectFees_1.releaseDirectFees)(tx, key);
+        if (outcome && !outcome.exists) {
+            // The buyer's checkout listener also receives declines. Only completed
+            // ledger entries have an amount, invoice data and a booking timestamp.
+            tx.create(outcome.ref, {
+                type: 'media_payment_declined', status: reason, orderKey: key, stripeSessionId: expectedSession,
+                userId: order.userId, resolvedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+        }
+        tx.update(ref, { expired: true, ...(reason && { reason }), ...(expectedSession ? { sessionId: expectedSession } : {}) });
         return order.managed === true;
     });
     if (release)
@@ -175,6 +207,8 @@ async function closeOrder(key, client, fulfill) {
         if (current.expired || current.fulfilled)
             return null;
         if (!current.prepared) {
+            if (current.directFees)
+                await (0, mediaDirectFees_1.releaseDirectFees)(tx, key);
             tx.update(ref, { closing: true, expired: true });
             return null;
         }
@@ -189,18 +223,26 @@ async function closeOrder(key, client, fulfill) {
     }
     const stripe = client();
     let session = await stripeSession(order, stripe);
+    if ((session === null || session === void 0 ? void 0 : session.status) === 'complete' && order.requireCardChallenge) {
+        await fulfill(session, order.stripeAccount);
+        return;
+    }
     if (session && session.status !== 'expired' && session.payment_status !== 'paid') {
         try {
-            session = await stripe.checkout.sessions.expire(session.id);
+            session = await stripe.checkout.sessions.expire(session.id, {}, (0, mediaCheckoutScope_1.checkoutScope)(order.stripeAccount));
         }
         catch (error) {
-            session = await stripe.checkout.sessions.retrieve(session.id);
+            session = await stripe.checkout.sessions.retrieve(session.id, {}, (0, mediaCheckoutScope_1.checkoutScope)(order.stripeAccount));
+            if (session.status === 'complete' && order.requireCardChallenge) {
+                await fulfill(session, order.stripeAccount);
+                return;
+            }
             if (session.status !== 'expired' && session.payment_status !== 'paid')
                 throw error;
         }
     }
     if ((session === null || session === void 0 ? void 0 : session.payment_status) === 'paid') {
-        await fulfill(session);
+        await fulfill(session, order.stripeAccount);
         return;
     }
     if (session && session.status !== 'expired')

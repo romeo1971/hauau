@@ -105,26 +105,49 @@ test('Live stays public while private playback and visitor chat follow the owner
   await assert.rejects(chat(fan),{status:403});
 });
 
-test('explicit seller identity stays independent of Stripe legal form and is snapshotted at checkout',async () => {
+test('seller contact uses the verified account email and is snapshotted at checkout',async t => {
   const {publicSeller,setSellerDisclosure,quotedSeller}=require('../lib/sellerDisclosure');
   const {invoiceBasis,invoiceXml}=require('../lib/invoiceBasis');
   const {digitalConsent}=require('../lib/marketWallet');
   const profile=admin.firestore().collection('users').doc();
+  const account={uid:profile.id,email:'shop@example.invalid',emailVerified:true,disabled:false};
+  t.mock.method(admin.auth(),'getUser',async uid=>{
+    assert.equal(uid,profile.id);
+    return account;
+  });
   await profile.set({businessType:'individual',email:'private@example.invalid',address:{street:'Private Address'}});
-  const save=(party,previousRevision=null)=>setSellerDisclosure.run({auth:{uid:profile.id},data:{party,publish:true,previousRevision}});
+  const declaration={accepted:true,version:'seller-professional-v1',locale:'de',
+    text:require('../../assets/lang/de.json')['seller.professionalDeclaration']};
+  const save=(party,previousRevision=null,confirm=false)=>setSellerDisclosure.run({auth:{uid:profile.id},
+    data:{party,publish:true,previousRevision,...(confirm&&{declaration,fees:{accepted:true,
+      version:'seller-fees-v4',locale:'de',text:['seller.feeConsent','seller.gemaRate','seller.feeExample'].map(key=>require('../../assets/lang/de.json')[key]).join('\n')}})}});
   const privateParty={kind:'private',name:'Privat',phone:'+49000',street:'Private Address',email:'private@example.invalid'};
-  const previous=await save(privateParty);
-  assert.equal((await profile.get()).get('sellerDisclosure.street'),undefined);
+  await assert.rejects(save(privateParty,null,true),{code:'invalid-argument'});
+  assert.equal(publicSeller(privateParty).street,undefined);
   const trader={kind:'trader',name:'Einzelunternehmen',street:'Business 1',city:'Bonn',country:'DE',postalCode:'53111',
     email:'shop@example.invalid',phone:'+4922812345',register:'Reg 123'};
-  const published=await save(trader,previous.revision);
-  await assert.rejects(save({...trader,name:'Obsolete'},previous.revision),{code:'aborted'});
+  await assert.rejects(save(trader),{code:'failed-precondition'});
+  const published=await save(trader,null,true);
+  await assert.rejects(save({...trader,email:'other@example.invalid'},published.revision),
+    error=>error.details?.reason==='email_changed');
+  await assert.rejects(save({...trader,city:'Berlin'},null),{code:'aborted'});
   const user=(await profile.get()).data();
   assert.equal(user.businessType,'individual');
   const seller=quotedSeller(user,published.revision);
   assert.throws(()=>digitalConsent({deliveryConsent:'digital-private-v1'},seller));
   const deliveryConsent=digitalConsent({deliveryConsent:'digital-media-v1'},seller);
-  await save({kind:'private',name:'Updated'},published.revision);
+  await assert.rejects(save({...trader,name:'Updated'},published.revision,true),{code:'failed-precondition'});
+  await assert.rejects(save({...trader,register:'Updated'},published.revision,true),{code:'failed-precondition'});
+  account.email='updated@example.invalid';
+  account.emailVerified=false;
+  await assert.rejects(save({...trader,email:account.email},published.revision),
+    error=>error.details?.reason==='unverified_email');
+  account.emailVerified=true;
+  await assert.rejects(save(trader,published.revision),error=>error.details?.reason==='email_changed');
+  await save({...trader,email:account.email,street:'New Business 5'},published.revision);
+  assert.equal((await profile.get()).get('sellerDisclosure.email'),account.email);
+  assert.equal((await profile.collection('sellerDeclarations').get()).size,1);
+  assert.equal((await profile.get()).get('sellerDeclaration.receipt'),user.sellerDeclaration.receipt);
   const basis=invoiceBasis({amount:150,deliveryConsent},'demo',Date.now(),'buyer',{},(await profile.get()).data());
   assert.equal(basis.seller.street,'Business 1');
   assert.equal(basis.seller.email,trader.email);
@@ -132,6 +155,11 @@ test('explicit seller identity stays independent of Stripe legal form and is sna
   assert.ok(invoiceXml(basis).includes('Reg 123'));
   assert.ok(!invoiceXml(basis).includes('Private Address'));
   assert.equal(publicSeller({...trader,email:''}),null);
+  await profile.set({businessType:'individual'});
+  await assert.rejects(save({...trader,email:account.email,name:'Other Seller'},null,true),{code:'failed-precondition'});
+  await save({...trader,email:account.email});
+  assert.equal((await profile.get()).get('sellerDeclaration.receipt'),user.sellerDeclaration.receipt);
+  assert.equal((await profile.collection('sellerDeclarations').get()).size,1);
 });
 
 test('audio product sales and public offers on a live avatar are independent of owner premium', async t => {
@@ -141,16 +169,17 @@ test('audio product sales and public offers on a live avatar are independent of 
   const db=admin.firestore(), seller=db.collection('users').doc(), buyer=db.collection('users').doc();
   const avatar=db.collection('avatars').doc(), song=avatar.collection('audios').doc('song');
   const term=db.doc('ownerStorage/'+seller.id), list=avatar.collection('playlists').doc('songs');
-  const party=require('../lib/sellerDisclosure').publicSeller({kind:'private',name:'Singer', email:'never-publish@example.invalid'});
+  const {localMediaSeller,localSaleRights}=require('./localMediaStripe.cjs');
+  const sellerProfile=localMediaSeller(),party=sellerProfile.sellerDisclosure;
   const deadline=Date.now()+7200000, input={avatarId:avatar.id,mediaType:'audio',documentId:song.id,
-    mediaId:song.id,price:3,currency:'eur',amount:300,sellerRevision:party.revision,deliveryConsent:'digital-private-v1'};
-  await Promise.all([seller.set({sellerDisclosure:party,payoutsEnabled:true,stripeConnectAccountId:'acct_demo', displayName:'Demo',
-    address:{street:'Ring',city:'Bonn',postalCode:'53111',country:'DE'}}),buyer.set({walletVersion:2,credits:500}),
+    mediaId:song.id,price:3,currency:'eur',amount:300,sellerRevision:party.revision,deliveryConsent:'digital-media-v1'};
+  await Promise.all([seller.set(sellerProfile),buyer.set({walletVersion:2,credits:500}),
     avatar.set({userId:seller.id,isPublic:true,publicationEpoch:1}),
-    song.set({id:song.id,url:'https://media.invalid/test-song',price:3,currency:'eur'}),
+    song.set({id:song.id,url:'https://media.invalid/test-song',price:3,currency:'eur',...localSaleRights(seller.id)}),
     list.set({weeklySchedules:[{weekday:new Date().getUTCDay()||7}]}),
     list.collection('timelineAssets').doc(song.id).set({type:'audio',mediaId:song.id,mediaDocumentId:song.id}),
     list.collection('timelineItems').doc(song.id).set({type:'audio',assetId:song.id,mediaId:song.id,mediaDocumentId:song.id,order:0})]);
+  await require('./music_rights_fixture.cjs').declareFixtureMusicRights({sellerId:seller.id,avatarId:avatar.id,documentId:song.id,mediaType:'audio',expectedUrl:'https://media.invalid/test-song'},{kind:'direct',territories:['WORLD']});
   const {startMediaCheckout,createMediaCheckoutSession,copyMediaToMoments}=require('../lib/mediaCheckout');
   const {buyMediaWithCredits,purchaseMediaWithCredits}=require('../lib/mediaPurchase');
   const local=require('./localMediaStripe.cjs').localMediaStripe();
@@ -158,7 +187,7 @@ test('audio product sales and public offers on a live avatar are independent of 
   const buy=(uid)=>buyMediaWithCredits(uid,input,local.client);
   const offers=(context={})=>require('../lib/mediaTimeline').getMediaTimelineOffers.run({avatarId:avatar.id},context);
   const timeline=await offers();
-  assert.deepEqual(timeline[0].sellerDisclosure,{kind:'private',name:'Singer',revision:party.revision});
+  assert.deepEqual(timeline[0].sellerDisclosure,party);
   assert.equal(timeline[0].media.url,'');
   const signedIn={auth:{uid:buyer.id}};
   assert.deepEqual(await offers(signedIn),timeline);
@@ -189,10 +218,10 @@ test('audio product sales and public offers on a live avatar are independent of 
   await term.update({paidUntil:Date.now()-100});
   await buy(buyer.id);
   const [receipt]=(await buyer.collection('transactions').get()).docs;
-  assert.equal(receipt.get('invoiceBasis.seller.name'),'Singer');
-  assert.equal(receipt.get('invoiceBasis.seller.street'),undefined);
-  assert.equal(receipt.get('invoiceBasis.seller.email'),undefined);
-  assert.equal(receipt.get('deliveryConsent.version'),'digital-private-v1');
+  assert.equal(receipt.get('invoiceBasis.seller.name'),party.name);
+  assert.equal(receipt.get('invoiceBasis.seller.street'),party.street);
+  assert.equal(receipt.get('invoiceBasis.seller.email'),party.email);
+  assert.equal(receipt.get('deliveryConsent.version'),'digital-media-v1');
   assert.equal((await buyer.get()).get('credits'),200);
   await avatar.update({isPublic:false});
   assert.equal((await buy(buyer.id)).ok,true,'previously purchased song remains available');

@@ -49,6 +49,7 @@ Diese Datei gilt ausschließlich für das Repository `hauau`.
 
 ## UI, Gestaltung und Internationalisierung
 
+- Der Markenname wird in sichtbaren Texten immer `hauau` geschrieben, auch am Satzanfang.
 - Formularfelder nach Inhalt und Aufgabe dimensionieren. Kurze Auswahlen, Datums- und Uhrzeitfelder, Beträge, Prozente und Farbwähler kompakt halten. Zusammengehörige Felder nebeneinander anordnen und bei Platzmangel umbrechen. Lange Texte erhalten ausreichend Schreibfläche. Bei schmaler Ansicht den vollständigen Wert, die Beschriftung und die Bedienbarkeit prüfen.
 
 - Technische Änderungen an Kosten, Sicherheit, Performance, Daten oder Infrastruktur dürfen das sichtbare Layout, Texte, Farben, Navigation, Abstände, Breakpoints oder UI-Zustände nicht beiläufig verändern.

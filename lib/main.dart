@@ -1,6 +1,7 @@
 import 'services/media_checkout_return.dart';
 
 import 'package:flutter/material.dart';
+import 'package:country_picker/country_picker.dart' show CountryLocalizations;
 import 'widgets/campaign_entry.dart';
 import 'widgets/app_drawer.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -41,7 +42,7 @@ import 'screens/home_navigation_screen.dart';
 import 'screens/explore_screen.dart';
 import 'widgets/guest_avatar_discovery.dart';
 import 'screens/user_profile_public_screen.dart';
-import 'screens/user_profile_screen.dart' deferred as seller_profile;
+import 'screens/user_profile_screen.dart';
 import 'screens/public_avatar_entry_screen.dart';
 import 'models/playlist_models.dart';
 import 'models/avatar_data.dart';
@@ -166,20 +167,6 @@ final _deferredRoutes = <String, DeferredRoute>{
   '/credits-shop': DeferredRoute(
     credits.loadLibrary,
     (_) => credits.CreditsShopScreen(),
-  ),
-  '/seller-onboarding': DeferredRoute(
-    seller_profile.loadLibrary,
-    (_) => StreamBuilder<User?>(
-      stream: FirebaseAuth.instance.authStateChanges(),
-      initialData: FirebaseAuth.instance.currentUser,
-      builder: (_, account) =>
-          account.connectionState == ConnectionState.waiting &&
-              account.data == null
-          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
-          : account.data == null
-          ? const AuthScreen()
-          : seller_profile.UserProfileScreen(key: ValueKey(account.data!.uid)),
-    ),
   ),
   '/seller-sales': DeferredRoute(
     sales.loadLibrary,
@@ -394,6 +381,7 @@ class HauauApp extends StatelessWidget {
         return MaterialApp(
           title: 'hauau - HOW•ARE•U',
           localizationsDelegates: const [
+            CountryLocalizations.delegate,
             GlobalMaterialLocalizations.delegate,
             GlobalWidgetsLocalizations.delegate,
             GlobalCupertinoLocalizations.delegate,
@@ -731,6 +719,36 @@ class HauauApp extends StatelessWidget {
                 const PasswordGate(child: HomeNavigationScreen()),
             '/my-profile': (context) =>
                 const PasswordGate(child: HomeNavigationScreen.profile()),
+            '/seller-onboarding': (_) => StreamBuilder<User?>(
+              stream: FirebaseAuth.instance.authStateChanges(),
+              initialData: FirebaseAuth.instance.currentUser,
+              builder: (context, account) {
+                final user = account.data;
+                if (user == null &&
+                    account.connectionState == ConnectionState.waiting) {
+                  return const Scaffold(
+                    body: Center(child: CircularProgressIndicator()),
+                  );
+                }
+                if (web.hasSectionStart &&
+                    ModalRoute.isCurrentOf(context) == true) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!context.mounted ||
+                        ModalRoute.isCurrentOf(context) != true ||
+                        !web.hasSectionStart) {
+                      return;
+                    }
+                    web.finishSectionStart();
+                    if (web.takeStartupTab() == '/home') {
+                      Navigator.of(context).maybePop();
+                    }
+                  });
+                }
+                return user == null
+                    ? const AuthScreen()
+                    : UserProfileScreen(key: ValueKey(user.uid));
+              },
+            ),
             // Embed-Route: erwartet avatarId via Query (?avatarId=...) oder Route-Args
             '/embed': (context) => const _EmbedAvatarPage(),
             '/favorites': (context) => const PasswordGate(

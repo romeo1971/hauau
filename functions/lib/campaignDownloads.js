@@ -37,28 +37,78 @@ exports.campaignMediaDownload = void 0;
 exports.campaignFile = campaignFile;
 const admin = __importStar(require("firebase-admin"));
 const functions = __importStar(require("firebase-functions/v1"));
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const crypto_1 = require("crypto");
+const libraryDelivery_1 = require("./libraryDelivery");
 const chunkSize = 1024 * 1024;
 const invalid = () => new functions.https.HttpsError('permission-denied', 'Download für dieses Konto nicht verfügbar.');
-async function campaignFile(uid, data) {
-    var _a;
-    if (!/^[a-f0-9]{64}$/.test(data.order) || !Number.isInteger(data.index) || data.index < 0 || data.index > 3)
+async function campaignFile(uid, data, reserveTdm) {
+    var _a, _b, _c;
+    if (data.action === 'resolve')
+        return { page: await (0, libraryDelivery_1.resolveLibraryFile)(uid, data) };
+    if (!/^[a-f0-9]{64}$/.test(data.order) || !Number.isSafeInteger(data.index) || data.index < 0)
         throw invalid();
-    const db = admin.firestore(), order = db.collection('campaignMediaOrders').doc(data.order);
+    const db = admin.firestore();
+    let order = db.collection('campaignMediaOrders').doc(data.order);
+    const stored = await order.get();
+    const checkClaim = (cart) => {
+        var _a;
+        if (cart.get('state') !== 'paid' || cart.get('claimedBy') !== uid || ((_a = cart.get('revokedFileIndexes')) === null || _a === void 0 ? void 0 : _a.includes(data.index)))
+            throw invalid();
+    };
+    let saleId = order.id + '_' + data.index, momentId = saleId;
+    let line = (_b = (_a = stored.data()) === null || _a === void 0 ? void 0 : _a.lines) === null || _b === void 0 ? void 0 : _b[data.index], source;
+    if (stored.exists) {
+        checkClaim(stored);
+        if (!line)
+            throw invalid();
+    }
+    else {
+        order = db.collection('mediaCheckoutOrders').doc(data.order);
+        const single = (await order.get()).data();
+        if (!single) {
+            order = db.collection('mediaLibraryDeliveries').doc(data.order);
+            source = (await order.get()).data();
+            if (!source || source.uid !== uid || data.index !== 0)
+                throw invalid();
+            momentId = source.momentId;
+            saleId = order.id;
+            line = { mediaName: source.name };
+        }
+        else {
+            if (data.index !== 0 || single.userId !== uid || single.fulfilled !== true || single.staged !== true ||
+                single.managed !== true || !single.musicLicense || single.duplicate || single.settlementReview || single.musicRefundState ||
+                typeof single.sessionId !== 'string' || !single.sessionId.startsWith('cs_'))
+                throw invalid();
+            const payment = await db.doc('users/' + uid + '/transactions/' + single.sessionId).get();
+            if (payment.get('type') !== 'media_purchase' || payment.get('status') !== 'completed' ||
+                payment.get('stripeSessionId') !== single.sessionId)
+                throw invalid();
+            saleId = single.sessionId;
+            momentId = single.sessionId;
+            line = { stage: order.id, mediaName: single.mediaName, musicLicense: single.musicLicense };
+        }
+    }
+    if (line.musicLicense)
+        reserveTdm === null || reserveTdm === void 0 ? void 0 : reserveTdm();
     const delivery = order.collection('downloads').doc(String(data.index));
-    const stored = await order.get(), line = (_a = stored.data()) === null || _a === void 0 ? void 0 : _a.lines[data.index];
-    if (stored.get('state') !== 'paid' || stored.get('claimedBy') !== uid || !line)
-        throw invalid();
-    const file = admin.storage().bucket().file('protectedMediaCheckout/' + line.stage + '/original');
+    const file = admin.storage().bucket().file((_c = source === null || source === void 0 ? void 0 : source.path) !== null && _c !== void 0 ? _c : 'protectedMediaCheckout/' + line.stage + '/original');
     if (data.action === 'begin') {
         const [meta] = await file.getMetadata();
         const size = Number(meta.size), generation = String(meta.generation);
         if (!Number.isSafeInteger(size) || size < 0 || !meta.generation)
             throw invalid();
+        if (source && (generation !== source.generation || meta.crc32c !== source.crc32c || source.md5Hash && meta.md5Hash !== source.md5Hash || size !== source.size))
+            throw invalid();
         return db.runTransaction(async (tx) => {
+            var _a, _b, _c;
+            if (stored.exists)
+                checkClaim(await tx.get(order));
             const previous = (await tx.get(delivery)).data();
-            const count = (previous === null || previous === void 0 ? void 0 : previous.count) || 0;
-            if (count >= 5)
+            const count = (_b = (_a = previous === null || previous === void 0 ? void 0 : previous.count) !== null && _a !== void 0 ? _a : source === null || source === void 0 ? void 0 : source.priorCount) !== null && _b !== void 0 ? _b : 0;
+            if (previous && previous.generation !== generation && !source)
+                throw invalid();
+            if (count >= ((_c = source === null || source === void 0 ? void 0 : source.maxDownloads) !== null && _c !== void 0 ? _c : 5))
                 throw new functions.https.HttpsError('resource-exhausted', 'Downloadlimit erreicht.');
             const attempt = (0, crypto_1.randomUUID)();
             tx.set(delivery, { uid, count, attempt, generation, size, next: 0, expires: Date.now() + 3600000, completed: false });
@@ -70,26 +120,51 @@ async function campaignFile(uid, data) {
             throw invalid();
         return d;
     };
-    const d = assertActive((await delivery.get()).data());
     if (data.action === 'finish') {
+        if (typeof data.attempt !== 'string' || !/^[a-f0-9-]{36}$/.test(data.attempt))
+            throw invalid();
+        const completed = delivery.collection('receipts').doc(data.attempt);
+        const existing = await completed.get();
+        if (existing.exists) {
+            if (existing.get('uid') !== uid || existing.get('crc32c') !== data.crc32c)
+                throw invalid();
+            return { ok: true };
+        }
+        const d = assertActive((await delivery.get()).data());
         const [meta] = await file.getMetadata();
         if (String(meta.generation) !== d.generation || !meta.crc32c || meta.crc32c !== data.crc32c)
             throw invalid();
         return db.runTransaction(async (tx) => {
+            var _a, _b;
+            if (stored.exists)
+                checkClaim(await tx.get(order));
+            const receipt = await tx.get(completed);
+            if (receipt.exists) {
+                if (receipt.get('uid') !== uid || receipt.get('crc32c') !== data.crc32c)
+                    throw invalid();
+                return { ok: true };
+            }
             const state = assertActive((await tx.get(delivery)).data());
             if (state.next !== state.size)
                 throw invalid();
             if (!state.completed) {
-                const moment = db.doc('users/' + uid + '/moments/' + data.order + '_' + data.index), exists = await tx.get(moment);
+                const moment = db.doc('users/' + uid + '/moments/' + momentId), exists = await tx.get(moment);
+                const receipt = (source === null || source === void 0 ? void 0 : source.receiptId) ? await tx.get(db.doc('users/' + uid + '/purchased_media/' + source.receiptId)) : null;
+                if (line.musicLicense)
+                    (0, mediaMusicLicense_1.recordMusicDownload)(tx, line.musicLicense, saleId, state.attempt, state.size, (_a = state.issuedAt) !== null && _a !== void 0 ? _a : Date.now(), true);
                 tx.update(delivery, { completed: true, count: state.count + 1 });
-                tx.create(delivery.collection('receipts').doc(state.attempt), { uid, bytes: state.size, generation: state.generation,
-                    crc32c: meta.crc32c, receivedAt: admin.firestore.FieldValue.serverTimestamp() });
+                tx.create(completed, { uid, order: order.id, index: data.index, saleId, momentId, name: line.mediaName,
+                    path: file.name, bytes: state.size, generation: state.generation, basis: (_b = source === null || source === void 0 ? void 0 : source.basis) !== null && _b !== void 0 ? _b : 'checkout_original',
+                    crc32c: meta.crc32c, ...(meta.md5Hash && { md5Hash: meta.md5Hash }), receivedAt: admin.firestore.FieldValue.serverTimestamp() });
                 if (exists.exists)
                     tx.update(moment, { downloadCount: state.count + 1 });
+                if (receipt === null || receipt === void 0 ? void 0 : receipt.exists)
+                    tx.update(receipt.ref, { downloadCount: state.count + 1 });
             }
             return { ok: true };
         });
     }
+    const d = assertActive((await delivery.get()).data());
     const offset = data.offset;
     if (data.action !== 'chunk' || d.completed || !Number.isSafeInteger(offset) || offset < 0 || offset >= d.size || offset % chunkSize ||
         (offset !== d.next && Math.min(offset + chunkSize, d.size) !== d.next))
@@ -99,17 +174,28 @@ async function campaignFile(uid, data) {
     if (bytes.length !== end - offset)
         throw Error('Unvollständiger Download.');
     await db.runTransaction(async (tx) => {
+        if (stored.exists)
+            checkClaim(await tx.get(order));
         const state = assertActive((await tx.get(delivery)).data());
         if (state.completed || state.next !== offset && state.next !== end)
             throw invalid();
-        if (state.next === offset)
-            tx.update(delivery, { next: end, expires: Date.now() + 3600000 });
+        if (state.next === offset) {
+            const now = Date.now();
+            const issued = !!line.musicLicense && end === state.size;
+            if (issued)
+                (0, mediaMusicLicense_1.recordMusicDownload)(tx, line.musicLicense, saleId, state.attempt, state.size, now, false);
+            tx.update(delivery, { next: end, expires: now + 3600000, ...(issued && { issuedAt: now }) });
+        }
     });
     return { bytes: bytes.toString('base64') };
 }
 exports.campaignMediaDownload = functions.https.onCall((data, ctx) => {
     if (!ctx.auth)
         throw invalid();
-    return campaignFile(ctx.auth.uid, data);
+    return campaignFile(ctx.auth.uid, data, () => {
+        var _a, _b;
+        (_a = ctx.rawRequest.res) === null || _a === void 0 ? void 0 : _a.setHeader('TDM-Reservation', '1');
+        (_b = ctx.rawRequest.res) === null || _b === void 0 ? void 0 : _b.setHeader('TDM-Policy', 'https://www.gema.de/de/w/text-and-data-mining-vorbehalt-ki');
+    });
 });
 //# sourceMappingURL=campaignDownloads.js.map

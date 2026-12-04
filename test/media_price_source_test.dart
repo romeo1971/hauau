@@ -3,6 +3,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/media_models.dart';
 
 void main() {
+  test('sale rights follow the current seller and persisted file receipt', () {
+    final stored = {
+      'rightsMode': 'paid',
+      'rightsUid': 'seller',
+      'rightsAt': Timestamp(1, 0),
+      'rightsReceipt': 'receipt',
+    };
+    final media = AvatarMedia.fromMap(stored);
+    expect(media.hasSaleRightsFor('seller'), isTrue);
+    expect(media.hasSaleRightsFor('new-seller'), isFalse);
+    expect(media.hasSaleRightsFor(null), isFalse);
+    final reopened = AvatarMedia.fromMap(media.withCovers([]).toMap());
+    expect(reopened.hasSaleRightsFor('seller'), isTrue);
+    final suspended = AvatarMedia.fromMap({...stored, 'saleSuspended': true});
+    expect(
+      AvatarMedia.fromMap(suspended.toMap()).hasSaleRightsFor('seller'),
+      isFalse,
+    );
+    expect(
+      AvatarMedia.fromMap({
+        ...stored,
+        'rightsReceipt': null,
+      }).hasSaleRightsFor('seller'),
+      isFalse,
+    );
+  });
+
   test('one physical ID can represent different server-stamped media', () {
     final legacy = {
       'id': 'logical',

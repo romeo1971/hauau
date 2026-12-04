@@ -39,11 +39,14 @@ exports.sellerReadyForSales = sellerReadyForSales;
 exports.requireReadySeller = requireReadySeller;
 exports.publishedItems = publishedItems;
 const sellerDisclosure_1 = require("./sellerDisclosure");
+const directChargeAccount_1 = require("./directChargeAccount");
+const sellerFees_1 = require("./sellerFees");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 const avatarPublication_1 = require("./avatarPublication");
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
 const mediaPricing_1 = require("./mediaPricing");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const mediaDeletion_1 = require("./mediaDeletion");
 function separatePreviewUrl(value, original) {
     if (typeof value !== 'string' || !value || value === original)
@@ -124,16 +127,16 @@ function mediaLink(item, asset) {
     return { type, id, exact, key: JSON.stringify([type, id, exact]) };
 }
 function sellerReadyForSales(profile) {
-    var _a;
-    if (!(profile === null || profile === void 0 ? void 0 : profile.payoutsEnabled) || profile.sellerDisconnecting || !profile.stripeConnectAccountId)
+    var _a, _b;
+    if (!(0, sellerFees_1.hasSellerFeeConsent)(profile))
         return false;
-    const address = (_a = profile.address) !== null && _a !== void 0 ? _a : {};
-    const fullName = [profile.firstName, profile.lastName].filter(Boolean).join(' ');
-    const fields = [(profile.businessType === 'company' && (profile.businessName || profile.companyName)) || fullName || profile.displayName || profile.name,
-        ...['street', 'postalCode', 'city', 'country'].map(key => (profile.businessType === 'company' && profile['business' + key[0].toUpperCase() + key.slice(1)]) || address[key] || profile[key])];
-    return fields.every(value => typeof value === 'string' && value.trim().length > 0);
+    if (((_a = profile === null || profile === void 0 ? void 0 : profile.sellerDeclaration) === null || _a === void 0 ? void 0 : _a.version) !== 'seller-professional-v1' || !profile.payoutsEnabled || profile.sellerDisconnecting || !profile.stripeConnectAccountId)
+        return false;
+    return ((_b = (0, sellerDisclosure_1.publicSeller)(profile.sellerDisclosure)) === null || _b === void 0 ? void 0 : _b.kind) === 'trader';
 }
-function requireReadySeller(profile) {
+function requireReadySeller(profile, offer) {
+    if (!offer.saleRights)
+        throw new v1_1.https.HttpsError('failed-precondition', 'Die Verkaufsrechte für diese Datei müssen bestätigt werden.');
     if (!sellerReadyForSales(profile)) {
         throw new v1_1.https.HttpsError('failed-precondition', 'Der Anbieter muss zuerst sein Auszahlungskonto und seine Verkäuferdaten vervollständigen.');
     }
@@ -227,7 +230,8 @@ async function publishedItems(tx, uid, avatar, input, wanted, page) {
     const sellerTerms = Promise.resolve(seller).then(doc => {
         const data = !wanted && (0, mediaPricing_1.validMediaId)(sellerId) ? doc === null || doc === void 0 ? void 0 : doc.data() : undefined;
         const sellerDisclosure = (0, sellerDisclosure_1.publicSeller)(data === null || data === void 0 ? void 0 : data.sellerDisclosure);
-        return { sellerDisclosure, sellerReady: !!sellerDisclosure && sellerReadyForSales(data) };
+        return { sellerDisclosure, sellerReady: !!sellerDisclosure && sellerReadyForSales(data),
+            directReady: (0, directChargeAccount_1.isDirectChargeProfile)(data) && (data === null || data === void 0 ? void 0 : data.stripeConnectStatus) === 'active' };
     });
     const details = Promise.all([sellerTerms, ...history]);
     const result = [];
@@ -242,7 +246,7 @@ async function publishedItems(tx, uid, avatar, input, wanted, page) {
             continue;
         const p = playlist.data();
         const occurrences = playlist.ref.collection('timelineItems');
-        const [[{ sellerDisclosure, sellerReady }], confirmed, items] = await Promise.all([details,
+        const [[{ sellerDisclosure, sellerReady, directReady }], confirmed, items] = await Promise.all([details,
             Promise.all(confirmationLists.splice(0).map(ref => tx.get(ref.collection('confirmedItems').where('userId', '==', uid)))), pageItems !== null && pageItems !== void 0 ? pageItems : (specified ? tx.get(occurrences.doc(input.itemId)).then(doc => [doc]) : tx.get(occurrences.orderBy('order')).then(q => q.docs)),
         ]);
         for (const snapshot of confirmed) {
@@ -355,7 +359,11 @@ async function publishedItems(tx, uid, avatar, input, wanted, page) {
                     continue;
                 throw error;
             }
-            const restricted = !owner && price.cents > 0;
+            const bundleOnly = (0, mediaPricing_1.isBundleOnly)(m);
+            const rights = owner ? { musicTdmReserved: false } : await (0, mediaMusicLicense_1.publicMusicOffer)(tx, (0, mediaPricing_1.storedMediaOffer)(avatar, found.doc, found.type, price), bundleOnly);
+            if (!rights)
+                continue;
+            const restricted = !owner && (price.cents > 0 || bundleOnly);
             const thumb = restricted ? separatePreviewUrl(m.thumbUrl, m.url) : (_j = m.thumbUrl) !== null && _j !== void 0 ? _j : null;
             const covers = (Array.isArray(m.coverImages) ? m.coverImages : []).flatMap(c => {
                 var _a, _b;
@@ -366,14 +374,16 @@ async function publishedItems(tx, uid, avatar, input, wanted, page) {
                 const url = separatePreviewUrl(c.url, m.url), thumbUrl = separatePreviewUrl(c.thumbUrl, m.url);
                 return url || thumbUrl ? [{ url: url !== null && url !== void 0 ? url : thumbUrl, thumbUrl: thumbUrl !== null && thumbUrl !== void 0 ? thumbUrl : url, aspectRatio: (_a = c.aspectRatio) !== null && _a !== void 0 ? _a : 1, index: (_b = c.index) !== null && _b !== void 0 ? _b : 0 }] : [];
             });
-            const url = owner || !price.cents ? m.url : found.type === 'image' ? thumb : '';
+            const url = !restricted ? m.url : found.type === 'image' ? thumb : '';
             result.push({ playlistId: playlist.id, itemId: snap.id, order: (_k = item.order) !== null && _k !== void 0 ? _k : 0,
-                avatarName,
-                sellerReady, ...(price.cents > 0 && sellerDisclosure && { sellerDisclosure }),
+                avatarName, sellerKey: (0, mediaPricing_1.mediaKey)(['storefront', sellerId]), ...(rights.musicTdmReserved && { musicTdmReserved: true }),
+                ...(bundleOnly && { bundleOnly }), sellerReady: !bundleOnly && (!price.cents || (sellerReady && (0, mediaPricing_1.hasSaleRights)(m, sellerId))),
+                cardSellerReady: !bundleOnly && sellerReady && directReady && (0, mediaPricing_1.hasSaleRights)(m, sellerId), ...(price.cents > 0 && sellerDisclosure && { sellerDisclosure }),
                 minDropdown: (typeof item.delaySec === 'number' && item.delaySec > 0
                     ? Math.max(1, Math.round(item.delaySec / 60)) : (_m = (_l = item.minDropdown) !== null && _l !== void 0 ? _l : item.minutes) !== null && _m !== void 0 ? _m : 1), timelineLoop: p.timelineLoop === true,
                 timelineShowAsDuration: p.timelineShowAsDuration === true, documentId: found.doc.id,
                 media: { id: m.id || found.doc.id, avatarId: avatar.id, type: found.type,
+                    ...(0, mediaPricing_1.releaseDetails)(m), ...(bundleOnly && { bundleOnly }), ...(rights.musicTdmReserved && { musicTdmReserved: true }),
                     url: url || '', thumbUrl: thumb, originalFileName: (_o = m.originalFileName) !== null && _o !== void 0 ? _o : null,
                     aspectRatio: (_p = m.aspectRatio) !== null && _p !== void 0 ? _p : null, durationMs: (_q = m.durationMs) !== null && _q !== void 0 ? _q : null,
                     coverImages: covers, price: price.price, currency: price.currency, creditPriceEurCents: price.credits,

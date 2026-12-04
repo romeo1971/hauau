@@ -5,6 +5,7 @@ import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:crypto/crypto.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -16,6 +17,7 @@ import 'package:sunriza26/models/profile_media.dart';
 import 'package:sunriza26/services/gallery_media_upload.dart';
 import 'package:sunriza26/services/gallery_upload_recovery.dart';
 import 'package:sunriza26/services/media_service.dart';
+import 'package:sunriza26/services/media_rights.dart';
 
 void check(bool value, String description) {
   if (!value) throw StateError(description);
@@ -35,6 +37,7 @@ Future<void> main() async {
           'auth': '$host:19513',
           'firestore': '$host:19512',
           'storage': '$host:19514',
+          'functions': '$host:19515',
         },
       }.jsify(),
     );
@@ -51,6 +54,9 @@ Future<void> main() async {
     final db = FirebaseFirestore.instance;
     final storage = FirebaseStorage.instance;
     db.useFirestoreEmulator(host, 19512);
+    FirebaseFunctions.instanceFor(
+      region: 'us-central1',
+    ).useFunctionsEmulator(host, 19515);
     await storage.useStorageEmulator(host, 19514);
     await auth.useAuthEmulator(host, 19513);
     await auth.setPersistence(Persistence.NONE);
@@ -72,6 +78,12 @@ Future<void> main() async {
       );
     }
     final uid = auth.currentUser!.uid;
+    final rights = MediaRights.confirmed(
+      uid,
+      'de',
+      MediaRights.statement,
+      false,
+    );
     final browser = globalContext.getProperty<JSObject>('sessionStorage'.toJS);
     final runKey = 'gallery-test-$uid'.toJS;
     final previousId = browser.callMethod<JSString?>('getItem'.toJS, runKey);
@@ -85,6 +97,12 @@ Future<void> main() async {
     const server = GetOptions(source: Source.server);
     const stamp = 1700000000000;
     final bytes = Uint8List.fromList([5, 2, 17, 4]);
+    // Eight samples of valid PCM audio for the duration verifier.
+    final wav = base64Decode(
+      'UklGRiwAAABXQVZFZm10IBAAAAABAAEA6AMAAOgDAAABAAgAZGF0YQgAAACAgICAgICAgA==',
+    );
+    Uint8List original(GalleryMediaUpload u) =>
+        u.type == AvatarMediaType.audio ? wav : bytes;
     final mime = SettableMetadata(contentType: 'application/octet-stream');
     GalleryMediaUpload draft(AvatarMediaType type, [String suffix = 'file']) =>
         GalleryMediaUpload(
@@ -108,8 +126,9 @@ Future<void> main() async {
     Future<void> reserve(GalleryMediaUpload u) => service.reserve(
       u,
       media(u),
-      bytes.length,
-      base64Encode(md5.convert(bytes).bytes),
+      original(u).length,
+      base64Encode(md5.convert(original(u)).bytes),
+      rights: rights,
     );
     Future<void> stage(GalleryMediaUpload u, Uint8List value) async {
       final ref = storage.ref(u.storagePath);
@@ -148,6 +167,7 @@ Future<void> main() async {
           media(photo),
           bytes.length,
           base64Encode(md5.convert(bytes).bytes),
+          rights: rights,
           profile: true,
           guidePhotoBefore: originalPhoto,
         );
@@ -156,7 +176,7 @@ Future<void> main() async {
       for (final type in AvatarMediaType.values) {
         final u = draft(type);
         await reserve(u);
-        await stage(u, bytes);
+        await stage(u, original(u));
       }
       // An older unmarked file can already occupy the intended path.
       await storage
@@ -215,6 +235,7 @@ Future<void> main() async {
       media(delayed),
       bytes.length,
       base64Encode(md5.convert(bytes).bytes),
+      rights: rights,
       profile: true,
       guidePhotoBefore: ProfileMedia.key(selectedUrl),
     );
@@ -266,7 +287,7 @@ Future<void> main() async {
       );
       check(
         (await ref.getMetadata()).generation == expected[u.id] &&
-            listEquals(await ref.getData(), bytes),
+            listEquals(await ref.getData(), original(u)),
         'preserved bytes and generation',
       );
       check(!(await jobs.doc(u.id).get(server)).exists, 'consumed intent');

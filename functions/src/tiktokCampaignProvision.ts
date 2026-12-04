@@ -120,7 +120,7 @@ function caption(plan: AdPlan, assetTitle: string): string {
       (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\uFF01-\uFF60]/u.test(char) ? 2 : 1), 0);
     if (units <= 100) return value;
   }
-  return 'Auf Hauau entdecken';
+  return 'Auf hauau entdecken';
 }
 
 interface ExpectedAd {id: string; key: string; name: string; text: string; video: string; cover: string}

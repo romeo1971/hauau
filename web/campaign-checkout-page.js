@@ -1,4 +1,4 @@
-import {placementKey,restoreCartSelection} from './campaign-cart.js';
+import {hasCartPrice,pendingBasket,placementKey,restoreCartSelection} from './campaign-cart.js';
 import {showCheckout} from './campaign-checkout.js';
 import {showPaymentDocuments} from './campaign-payment-documents.js';
 import {euroOrder} from './campaign-euro-price.js';
@@ -23,7 +23,7 @@ function goBack(){
 function setNavigation(labels){
   document.documentElement.lang=labels.locale;
   document.documentElement.dir=landingDirection(labels.locale);
-  document.title=labels['campaignShop.checkoutTitle']+' · Hauau';
+  document.title=labels['campaignShop.checkoutTitle']+' · hauau';
   back.href=returnUrl;back.textContent=labels['campaignShop.backToPage'];
   back.onclick=event=>{if(!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey&&event.button===0){event.preventDefault();goBack();}};
   for(const link of document.querySelectorAll('#checkoutFooter [data-text]'))link.textContent=labels['campaignShop.'+link.dataset.text];
@@ -57,6 +57,7 @@ async function previewPage(){
   const labels=await messages(supportedLandingLocale(data?.locale)||preferredLandingLanguage());
   setNavigation(labels);
   if(!Array.isArray(data?.items)||!data.items.length){inform(labels['campaignShop.emptyCart']);return;}
+  if(!data.items.every(hasCartPrice)){inform(labels['campaignShop.unavailable']);return;}
   const items=data.items.map(item=>({...item,thumbnail:previewThumbnail(item.thumbnail)}));
   const adminPreview=new URL(returnUrl,location.href).pathname==='/kampagnen-admin.html';
   async function readTestCard(session){
@@ -91,7 +92,7 @@ async function livePage(){
   const labels=await messages(preferredLandingLanguage(sessionStorage.getItem('hauau.lastShopLocale')));
   setNavigation(labels);
   if(!campaign){inform(labels['campaignShop.emptyCart']);return;}
-  const [{call,login},{cartPayment}]=await Promise.all([import('./promotion-client.js'),import('./campaign-storefront.js')]);
+  const [{call,login},{cartPayment,quoteCart}]=await Promise.all([import('./promotion-client.js'),import('./campaign-storefront.js')]);
   const panel=el('checkoutAccount'),form=el('signin'),accountBack=el('checkoutAccountBack');
   const cartKey='hauau.cart.'+campaign;
   let turn=0,currentUser,shownCart;
@@ -99,7 +100,7 @@ async function livePage(){
     panel.hidden=true;host.hidden=false;
   }
   accountBack.onclick=()=>{showCart();host.querySelector('input:checked,input,button')?.focus();};
-  async function render(user){
+  async function render(user,updated=false){
     const version=++turn;
     currentUser=user;
     showCart();host.replaceChildren();
@@ -114,6 +115,8 @@ async function livePage(){
     shownCart=sessionStorage.getItem(cartKey);
     let stored;
     try{stored=JSON.parse(shownCart||'[]');}catch{stored=[];}
+    const basket=Array.isArray(stored)&&pendingBasket(campaign,user?.uid||null,stored);
+    if(basket){location.replace('/promotion.html?basket='+encodeURIComponent(basket)+'&cancelled=true');return;}
     const keys=restoreCartSelection(stored,page.items);
     const available=new Map();
     page.items.forEach((item,index)=>{
@@ -122,19 +125,21 @@ async function livePage(){
     const items=keys.map(key=>available.get(key));
     if(!items.length){inform(labels['campaignShop.emptyCart']);return;}
     if(keys.length!==stored.length){inform(labels['campaignShop.unavailable']);return;}
-    const pay=cartPayment(items,campaign,user?.uid||null,labels);
     showCheckout(host,items,labels,{
-      signedIn:!!user,onBack:goBack,initialMethod:history.state?.checkoutMethod,
+      signedIn:!!user,onBack:goBack,updated,initialMethod:history.state?.checkoutMethod,
       onSignIn:()=>{
         history.replaceState({...history.state,checkoutMethod:'credits'},'');
         host.hidden=true;panel.hidden=false;form.email.focus();
       },
-      onPay:method=>version===turn&&pay(method)
+      onQuote:force=>quoteCart(items,campaign,user?.uid||null,labels,force),
+      onPay:(method,group,quote)=>version===turn&&cartPayment(group,campaign,user?.uid||null,labels)(method,quote),
+      onOffersChanged:()=>render(currentUser,true)
     });
   }
   login(render,{registration:true,labels,allowSignOut:false});
   window.addEventListener('pageshow',event=>{
-    if(event.persisted&&shownCart!==sessionStorage.getItem(cartKey))render(currentUser).catch(error=>inform(error.message));
+    if(event.persisted&&(shownCart!==sessionStorage.getItem(cartKey)||sessionStorage.getItem('hauau.cart.activeBasket.'+campaign)))
+      render(currentUser).catch(error=>inform(error.message));
   });
 }
 host.addEventListener('change',event=>{

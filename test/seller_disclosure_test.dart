@@ -10,7 +10,7 @@ void main() {
     'private and commercial offers show the corresponding identity and delivery agreement',
     (tester) async {
       final loc = LocalizationService();
-      await loc.useLanguageCode('de');
+      await tester.runAsync(() => loc.useLanguageCode('de'));
       Future<void> show(Map<String, dynamic> party) => tester.pumpWidget(
         ChangeNotifierProvider.value(
           value: loc,

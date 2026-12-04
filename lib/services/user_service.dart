@@ -80,9 +80,18 @@ class UserService {
   }
 
   Future<String?> uploadProfileImage(File file) async {
-    final uploaded = await _newProfileImage().putFile(file);
+    final uploaded = await _newProfileImage().putFile(
+      file,
+      _profilePhotoMetadata,
+    );
     return uploaded.ref.getDownloadURL();
   }
+
+  // Every replacement receives a new object path.
+  static SettableMetadata get _profilePhotoMetadata => SettableMetadata(
+    contentType: 'image/jpeg',
+    cacheControl: 'private, max-age=31536000, immutable',
+  );
 
   Future<void> saveCroppedProfilePhoto({
     File? file,
@@ -96,9 +105,9 @@ class UserService {
     if (owner == null || !isCurrent()) return;
     final image = _newProfileImage();
     if (file != null) {
-      await image.putFile(file);
+      await image.putFile(file, _profilePhotoMetadata);
     } else {
-      await image.putData(bytes!, SettableMetadata(contentType: 'image/jpeg'));
+      await image.putData(bytes!, _profilePhotoMetadata);
     }
     bool sameAccount() => ownerLoginFor(_auth.currentUser, _auth) == owner;
     var mayBeReferenced = false;
@@ -196,6 +205,7 @@ class UserService {
       'postalCode',
       'country',
       'phoneNumber',
+      'phoneCountryCode',
       'dob',
     };
     if (_auth.currentUser?.uid != uid ||
@@ -205,6 +215,7 @@ class UserService {
     if (changes.isEmpty) return;
     await _col.doc(uid).update({
       ...changes,
+      if (changes.containsKey('phoneNumber')) 'phoneVerified': false,
       'updatedAt': DateTime.now().millisecondsSinceEpoch,
     });
   }

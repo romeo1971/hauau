@@ -1,17 +1,33 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 
 import '../models/media_models.dart';
 import '../models/profile_media.dart';
 import 'gallery_media_upload.dart';
 import 'avatar_section_session.dart';
 import 'media_service.dart';
+import 'media_rights.dart';
 import 'profile_media_update.dart';
 
 /// Only explicitly reserved uploads can be recovered. An empty media slot alone
 /// is never evidence that the owner wants to recreate a deleted document.
 class GalleryUploadRecovery {
+  static bool rejectedTrack(Object error) =>
+      error is FirebaseFunctionsException &&
+      error.details is Map &&
+      const {
+        'track-duration',
+        'track-format',
+      }.contains((error.details as Map)['reason']);
+
+  static String trackErrorKey(Object error) =>
+      error is FirebaseFunctionsException &&
+          error.details is Map &&
+          (error.details as Map)['reason'] == 'track-duration'
+      ? 'music.trackLimit'
+      : 'errorUploadFailed';
   GalleryUploadRecovery({required this.avatarId, required this.ownerUid});
 
   final String avatarId;
@@ -49,6 +65,7 @@ class GalleryUploadRecovery {
       final row = doc.data();
       if (row['profile'] == true &&
           row['guidePhotoBefore'] == guidePhotoBefore &&
+          row['rightsReceipt'] == doc.id &&
           row['type'] == type.name &&
           row['originalFileName'] == name &&
           row['byteLength'] == size &&
@@ -82,6 +99,7 @@ class GalleryUploadRecovery {
     AvatarMedia draft,
     int size,
     String checksum, {
+    required MediaRights rights,
     bool profile = false,
     String? guidePhotoBefore,
   }) async {
@@ -96,6 +114,7 @@ class GalleryUploadRecovery {
       if (current != null) {
         return (current['state'] == 'pending' || current['state'] == 'ready') &&
             current['ownerUid'] == ownerUid &&
+            current['rightsReceipt'] == upload.id &&
             (current['profile'] == true) == profile &&
             current['guidePhotoBefore'] == guidePhotoBefore &&
             current['storagePath'] == upload.storagePath &&
@@ -120,6 +139,14 @@ class GalleryUploadRecovery {
       }
       tx.set(job, {
         ...upload.creationFields(draft),
+        if (!rights.paid) 'isFree': true,
+        ...rights.record(
+          tx,
+          target,
+          upload.id,
+          upload.storagePath,
+          checksum: checksum,
+        ),
         'state': 'pending',
         if (profile) 'profile': true,
         'guidePhotoBefore': ?guidePhotoBefore,
@@ -143,6 +170,28 @@ class GalleryUploadRecovery {
     final target = MediaService()
         .collection(avatarId, upload.type)
         .doc(upload.id);
+    if (upload.type == AvatarMediaType.audio) {
+      try {
+        await FirebaseFunctions.instanceFor(region: 'us-central1')
+            .httpsCallable(
+              'verifyGalleryTrack',
+              options: HttpsCallableOptions(
+                timeout: const Duration(minutes: 2),
+              ),
+            )
+            .call({
+              'avatarId': avatarId,
+              'documentId': upload.id,
+              'url': media.url,
+            });
+      } on FirebaseFunctionsException catch (error) {
+        if (error.code == 'aborted') {
+          throw StateError('Media upload changed or cancelled');
+        }
+        rethrow;
+      }
+      _checkOwner();
+    }
     ProfileMediaUpdate? profileUpdate;
     final result = await _db.runTransaction<AvatarMedia?>((tx) async {
       profileUpdate = null;
@@ -169,7 +218,7 @@ class GalleryUploadRecovery {
         if (pending != null) tx.delete(job);
         return upload.existingMedia(existing, media);
       }
-      if (pending == null) return null;
+      if (pending == null || pending['rightsReceipt'] != upload.id) return null;
       if (pending['profile'] == true) {
         final avatar = target.parent.parent!;
         final fields = (await tx.get(avatar)).data();
@@ -208,6 +257,16 @@ class GalleryUploadRecovery {
       }
       tx.set(target, {
         ...upload.creationFields(media),
+        if (upload.type == AvatarMediaType.audio)
+          'durationMs': pending['verifiedTrack']['durationMs'],
+        if (pending['rightsMode'] == 'free') 'isFree': true,
+        for (final key in [
+          'rightsReceipt',
+          'rightsUid',
+          'rightsMode',
+          'rightsAt',
+        ])
+          key: pending[key],
         'mediaCreatedAt': FieldValue.serverTimestamp(),
       });
       tx.delete(job);
@@ -291,7 +350,10 @@ class GalleryUploadRecovery {
       _checkOwner();
       final row = doc.data();
       // A profile upload may only be published together with its profile slot.
-      if ((row['profile'] == true) != profileOnly) continue;
+      if ((row['profile'] == true) != profileOnly ||
+          row['rightsReceipt'] != doc.id) {
+        continue;
+      }
       final type = AvatarMediaType.values
           .where((t) => t.name == row['type'])
           .firstOrNull;
@@ -342,6 +404,10 @@ class GalleryUploadRecovery {
           await publish(upload, media, onProfileCommitted: onProfileCommitted),
         );
       } on FirebaseException catch (error) {
+        if (rejectedTrack(error)) {
+          await cancel(upload);
+          continue;
+        }
         // An active transfer and an interrupted pre-transfer intent both have no object yet.
         if (error.code != 'object-not-found') rethrow;
         if (discardMissing != null && await discardMissing(upload)) {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'media_rights.dart';
 import 'media_revision.dart';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -7,6 +8,7 @@ import 'dart:math' as math;
 import '../widgets/media/media_progress_dialog.dart';
 import '../models/profile_media.dart';
 import 'package:flutter/material.dart';
+import '../models/media_models.dart';
 import 'package:http/http.dart' as http;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:video_player/video_player.dart';
@@ -141,6 +143,18 @@ class VideoTrimService {
     final progress = ValueNotifier<int?>(preparedClip == null ? null : 0);
     final loc = context.read<LocalizationService>();
     try {
+      final target = FirebaseFirestore.instance
+          .collection('avatars')
+          .doc(avatarId)
+          .collection('videos')
+          .doc(documentId);
+      final rights = await MediaRights.askForStored(
+        context,
+        target,
+        AvatarMediaType.video,
+        loc.t('gallery.price.videoTitle'),
+      );
+      if (rights == null || !context.mounted) return null;
       return await withMediaDialog<String?>(
         context,
         (ctx) => AlertDialog(
@@ -246,6 +260,7 @@ class VideoTrimService {
             collection: 'videos',
             documentId: documentId,
             paths: [storagePath],
+            rights: rights,
           );
           try {
             progress.value = 0;

@@ -448,12 +448,12 @@ class PublicAvatarService {
 
   static final _directories = <String, PublicAvatarPages>{};
 
-  static PublicAvatarPages discovery() {
+  static PublicAvatarPages discovery({String? id}) {
     final db = FirebaseFirestore.instance;
     final start = db.collection('avatars').doc().id;
     var browser = false;
     Stream<bool> changes() async* {
-      final stream = web_helpers.watchGuestFeed(db.app.options.projectId);
+      final stream = web_helpers.watchGuestFeed(db.app.options.projectId, id);
       browser = stream != null;
       if (stream != null) yield* stream;
       browser = false;
@@ -475,15 +475,20 @@ class PublicAvatarService {
       changes,
       (after) async {
         if (browser) {
-          final page = await web_helpers.readGuestFeed(after);
+          final page = await web_helpers.readGuestFeed(after, id);
           return (items: browserCards(page), next: page['next'] as String?);
         }
-        final page = await _readPage(discoverFrom: start, after: after);
-        final cards = page.items.map(card).toList()..shuffle();
+        final page = await _readPage(
+          id: id,
+          discoverFrom: id == null ? start : null,
+          after: after,
+        );
+        final cards = page.items.map(card).toList();
+        if (id == null) cards.shuffle();
         return (items: cards, next: page.next);
       },
       startupPage: () {
-        final raw = web_helpers.guestFeedInitial;
+        final raw = web_helpers.guestFeedInitial(id);
         return raw == null || raw.isEmpty
             ? null
             : browserCards(jsonDecode(raw) as Map<String, dynamic>);

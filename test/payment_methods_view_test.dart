@@ -8,13 +8,20 @@ import 'package:cloud_functions_platform_interface/cloud_functions_platform_inte
 import 'package:firebase_auth_platform_interface/firebase_auth_platform_interface.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_core_platform_interface/test.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kDoubleTapTimeout;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:provider/provider.dart';
 import 'package:sunriza26/screens/payment_methods_screen.dart';
 import 'package:sunriza26/screens/payment_overview_screen.dart';
+import 'package:sunriza26/screens/user_profile_screen.dart';
 import 'package:sunriza26/services/localization_service.dart';
+import 'package:sunriza26/theme/app_theme.dart';
 import 'package:sunriza26/widgets/account_session_view.dart';
 import 'package:url_launcher_platform_interface/link.dart' show LinkDelegate;
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
@@ -30,6 +37,10 @@ class _User extends Fake
   _User(this.uid);
   @override
   final String uid;
+  @override
+  String get email => '$uid@example.invalid';
+  @override
+  bool get isEmailVerified => true;
   @override
   UserMetadata get metadata => _LoginMetadata();
 }
@@ -55,6 +66,7 @@ class _Auth extends FirebaseAuthPlatform {
 }
 
 class _Profiles extends FirebaseFirestorePlatform {
+  final documents = <String, Map<String, dynamic>>{};
   int requests = 0;
   int documentReads = 0;
   int documentWatches = 0;
@@ -112,7 +124,7 @@ class _Profile extends DocumentReferencePlatform {
   DocumentSnapshotPlatform _value() => DocumentSnapshotPlatform(
     firestore,
     path,
-    {'isSeller': id == 'seller'},
+    (firestore as _Profiles).documents[id] ?? {'isSeller': id == 'seller'},
     InternalSnapshotMetadata(hasPendingWrites: false, isFromCache: false),
   );
 }
@@ -125,6 +137,8 @@ class _Backend extends FirebaseFunctionsPlatform {
   String? denial;
   Completer<dynamic>? delayedCards;
   final setups = <String>[];
+  final disclosures = <Map<String, dynamic>>[];
+  final onboarding = <Map<String, dynamic>>[];
   @override
   FirebaseFunctionsPlatform delegateFor({
     FirebaseApp? app,
@@ -138,6 +152,12 @@ class _Backend extends FirebaseFunctionsPlatform {
   ) => _Call(this, name, options);
   Future<dynamic> dispatch(String name, dynamic data) async {
     switch (name) {
+      case 'createConnectedAccount':
+        onboarding.add(Map<String, dynamic>.from(data as Map));
+        return {'url': 'https://connect.example/onboarding'};
+      case 'setSellerDisclosure':
+        disclosures.add(Map<String, dynamic>.from(data as Map));
+        return {'ok': true};
       case 'manageStorageSubscription':
         expect(data['action'], 'status');
         return {
@@ -199,9 +219,14 @@ class _Launcher extends UrlLauncherPlatform {
   LinkDelegate? get linkDelegate => null;
   final opened = <String>[];
   @override
+  Future<bool> canLaunch(String url) async => true;
+  @override
   Future<bool> launchUrl(String url, LaunchOptions options) async {
     expect(options.mode, PreferredLaunchMode.externalApplication);
-    expect(options.webOnlyWindowName, '_self');
+    expect(
+      options.webOnlyWindowName,
+      url == 'https://connect.example/onboarding' ? '_blank' : '_self',
+    );
     opened.add(url);
     return true;
   }
@@ -228,6 +253,9 @@ void main() {
     backend.delayedCards = null;
     backend.reads = 0;
     backend.setups.clear();
+    backend.disclosures.clear();
+    backend.onboarding.clear();
+    profiles.documents.clear();
     launcher.opened.clear();
     auth.currentUser = _User('seller');
   });
@@ -263,6 +291,501 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
   }
+
+  Future<void> openSellerProfile(WidgetTester tester, String uid) async {
+    auth.signIn(uid);
+    final loc = LocalizationService();
+    addTearDown(loc.dispose);
+    await tester.runAsync(() => loc.useLanguageCode('de'));
+    await tester.binding.setSurfaceSize(const Size(430, 780));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: loc,
+        child: MaterialApp(
+          theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+          home: const UserProfileScreen(),
+          routes: {
+            '/seller-sales': (_) => Scaffold(
+              appBar: AppBar(),
+              body: const Text('seller-sales route'),
+            ),
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final section = find.text('Zahlungsmethoden');
+    await tester.ensureVisible(section);
+    expect(find.text('Stripe'), findsOneWidget);
+    expect(find.byType(ExpansionTile), findsNothing);
+  }
+
+  Future<void> beginSellerSetup(WidgetTester tester) async {
+    final start = find.text('Als Verkäufer verbinden');
+    expect(start, findsOneWidget);
+    await tester.ensureVisible(start);
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    'a disconnected seller can open the sales ledger from the payment section and return to the profile',
+    (tester) async {
+      profiles.documents['previous-artist'] = {
+        'displayName': 'Artist',
+        'stripeConnectStatus': 'disabled',
+      };
+      await openSellerProfile(tester, 'previous-artist');
+      final link = find.text('Meine Verkäufe');
+      await tester.ensureVisible(link);
+      await tester.tap(link);
+      await tester.pumpAndSettle();
+      expect(find.text('seller-sales route'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Meine Verkäufe'), findsOneWidget);
+      expect(backend.onboarding, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'mouse drag and keyboard select editable seller field contents',
+    (tester) async {
+      profiles.documents['field-selection'] = {
+        'companyName': 'Studio Nord',
+        'street': 'Musterstrasse',
+        'postalCode': '1000001',
+        'city': 'Bergheim',
+        'businessRegister': 'Register Nord',
+        'phoneNumber': '+493012345678',
+      };
+      await openSellerProfile(tester, 'field-selection');
+      await beginSellerSetup(tester);
+      for (final key in [
+        'name',
+        'street',
+        'postalCode',
+        'city',
+        'register',
+        'phoneNational',
+      ]) {
+        final field = find.byKey(ValueKey(key));
+        final input = find.descendant(
+          of: field,
+          matching: find.byType(EditableText),
+        );
+        await Scrollable.ensureVisible(tester.element(input), alignment: 0.4);
+        await tester.pumpAndSettle();
+        final editable = tester.state<EditableTextState>(input);
+        final render = editable.renderEditable;
+        final controller = editable.widget.controller;
+        final value = controller.text;
+        expect(value.length, greaterThan(6));
+        Offset point(int index) => render.localToGlobal(
+          render.getLocalRectForCaret(TextPosition(offset: index)).center,
+        );
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        final word = point(2);
+        await mouse.addPointer(location: word);
+        await mouse.down(word, timeStamp: const Duration(seconds: 1));
+        await mouse.up(timeStamp: const Duration(milliseconds: 1010));
+        await tester.pump(const Duration(milliseconds: 75));
+        expect(
+          editable.widget.focusNode.hasFocus,
+          isTrue,
+          reason: 'Mouse focus in $key',
+        );
+        await mouse.down(word, timeStamp: const Duration(milliseconds: 1085));
+        await mouse.up(timeStamp: const Duration(milliseconds: 1095));
+        await tester.pump();
+        expect(
+          controller.selection.textInside(value),
+          value.split(' ').first,
+          reason:
+              'Double click in $key at $word (caret now ${point(2)}, selection ${controller.selection})',
+        );
+        await tester.pump(kDoubleTapTimeout);
+        await mouse.down(point(1));
+        await mouse.moveTo(point(4));
+        await mouse.moveTo(point(6));
+        await mouse.up();
+        await mouse.removePointer();
+        await tester.pump();
+        expect(
+          controller.selection.textInside(value),
+          value.substring(1, 6),
+          reason: 'Mouse selection in $key',
+        );
+        expect(editable.widget.focusNode.hasFocus, isTrue);
+        final modifier = defaultTargetPlatform == TargetPlatform.macOS
+            ? LogicalKeyboardKey.metaLeft
+            : LogicalKeyboardKey.controlLeft;
+        await tester.sendKeyDownEvent(modifier);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+        await tester.sendKeyUpEvent(modifier);
+        await tester.pump();
+        expect(
+          controller.selection.textInside(value),
+          value,
+          reason: 'Keyboard selection in $key',
+        );
+      }
+      expect(
+        tester
+            .widgetList<Checkbox>(find.byType(Checkbox))
+            .every((box) => box.value == false),
+        isTrue,
+      );
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.linux,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  testWidgets(
+    'a new seller enters through one button, can cancel and confirms before Stripe setup',
+    (tester) async {
+      profiles.documents['new-artist'] = {
+        'displayName': 'Privater Profilname',
+        'businessEmail': 'legacy@example.invalid',
+        'street': 'Weg 1',
+        'city': 'Berlin',
+        'postalCode': '10115',
+      };
+      await openSellerProfile(tester, 'new-artist');
+      expect(find.text('Privater Profilname'), findsOneWidget);
+      expect(find.text('Weg 1'), findsNothing);
+      expect(find.text('new-artist@example.invalid'), findsNothing);
+      expect(find.text('Verkäuferangaben im Angebot'), findsNothing);
+      await beginSellerSetup(tester);
+      final boxes = find.byType(Checkbox);
+      final next = find.widgetWithText(FilledButton, 'Weiter');
+      expect(tester.widgetList<Checkbox>(boxes).map((w) => w.value), [
+        false,
+        false,
+        false,
+      ]);
+      expect(tester.widget<FilledButton>(next).onPressed, isNull);
+      expect(
+        find.textContaining('10 % der Bruttosumme der Artikel'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('im Verhältnis der Bruttosummen ihrer Artikel'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('7,7 US-Cent, aufgerundet 8 US-Cent'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('10,25 % vom Nettopreis'), findsOneWidget);
+      expect(find.textContaining('getrennt auf volle Cent'), findsOneWidget);
+      expect(find.textContaining('Plane 0,25 € mehr'), findsOneWidget);
+      final feeConsent = find.text(
+        'Ich akzeptiere die folgenden Abzüge vom Verkaufserlös.',
+      );
+      await Scrollable.ensureVisible(
+        tester.element(feeConsent),
+        alignment: 0.3,
+      );
+      await tester.pumpAndSettle();
+      final start = tester.getTopLeft(feeConsent) + const Offset(2, 5);
+      final gema = find.textContaining('10,25 % vom Nettopreis');
+      final mouse = await tester.startGesture(
+        start,
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.moveTo(start + const Offset(30, 0));
+      await mouse.moveTo(tester.getTopLeft(gema) + const Offset(54, 5));
+      await mouse.up();
+      await tester.pumpAndSettle();
+      final commission = tester.renderObject<RenderParagraph>(
+        find.descendant(
+          of: find.textContaining('10 % der Bruttosumme der Artikel'),
+          matching: find.byType(RichText),
+        ),
+      );
+      final commissionText = commission.text.toPlainText();
+      expect(
+        commission.selections.single.textInside(commissionText),
+        commissionText,
+      );
+      expect(
+        tester.widgetList<Checkbox>(boxes).every((box) => box.value == false),
+        isTrue,
+      );
+      final details = find.text('Gebührendetails');
+      final internationalRates = find.textContaining(
+        'für britische Karten 2,5 %',
+      );
+      expect(internationalRates, findsOneWidget);
+      final rateText = tester.widget<Text>(internationalRates).data!;
+      expect(
+        rateText,
+        contains('USA und den übrigen Ländern außerhalb des EWR 3,15 %'),
+      );
+      expect(
+        rateText,
+        contains('weitere 2 %, falls Stripe die Währung umrechnet'),
+      );
+      expect(find.textContaining('2 × 1,19 € = 2,38 €'), findsNothing);
+      await tester.ensureVisible(details);
+      await tester.tap(details);
+      await tester.pumpAndSettle();
+      expect(internationalRates, findsOneWidget);
+      expect(find.textContaining('2 × 1,19 € = 2,38 €'), findsOneWidget);
+      expect(find.textContaining('0,238 € → 0,24 €'), findsOneWidget);
+      expect(
+        find.textContaining('0,205 € GEMA + 0,005 € hauau = 0,21 €'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('1,64'), findsOneWidget);
+      expect(
+        find.textContaining('Gutschrift auf dem Stripe-Konto des Verkäufers'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Abbrechen'));
+      await tester.pumpAndSettle();
+      expect(find.text('Verkäuferangaben im Angebot'), findsNothing);
+      expect(backend.disclosures, isEmpty);
+      await beginSellerSetup(tester);
+      final company = find.byKey(const ValueKey('name'));
+      expect(find.text('Firma'), findsOneWidget);
+      expect(tester.widget<TextFormField>(company).controller!.text, isEmpty);
+      expect(find.text('Weg 1'), findsOneWidget);
+      expect(find.text('new-artist@example.invalid'), findsOneWidget);
+      expect(find.text('legacy@example.invalid'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('email')),
+          matching: find.byWidgetPredicate(
+            (w) => w is EditableText && !w.readOnly,
+          ),
+        ),
+        findsNothing,
+      );
+      await tester.enterText(company, 'Studio Nord');
+      Future<void> select(String key, String name) async {
+        final selector = find.byKey(ValueKey(key));
+        await tester.ensureVisible(selector);
+        await tester.tap(selector);
+        await tester.pumpAndSettle();
+        final search = find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.byType(TextField),
+        );
+        await tester.enterText(search, name);
+        await tester.pumpAndSettle();
+        await tester.tap(find.textContaining(name).last);
+        await tester.pumpAndSettle();
+      }
+
+      expect(find.text('+49'), findsOneWidget);
+      await select('country', 'Austria');
+      expect(find.text('+43'), findsOneWidget);
+      await select('phoneCountry', 'United Kingdom');
+      expect(find.text('+44'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('phoneNational')),
+        '020 7946 0018',
+      );
+      Future<void> checkFeeFormBox(int index) async {
+        final box = boxes.at(index);
+        await Scrollable.ensureVisible(tester.element(box), alignment: 0.5);
+        await tester.pumpAndSettle();
+        await tester.tap(box);
+        await tester.pumpAndSettle();
+      }
+
+      await checkFeeFormBox(0);
+      final confirmations = find.byType(CheckboxListTile);
+      CheckboxListTile firstRow() =>
+          tester.widget<CheckboxListTile>(confirmations.first);
+      expect(firstRow().selected, isTrue);
+      expect(firstRow().selectedTileColor, const Color(0xFFD8EDE0));
+      final selectedBackground = find.descendant(
+        of: confirmations.first,
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is Ink &&
+              w.decoration is ShapeDecoration &&
+              (w.decoration as ShapeDecoration).color ==
+                  const Color(0xFFD8EDE0),
+        ),
+      );
+      final formWidth = tester
+          .getSize(
+            find.ancestor(of: confirmations.first, matching: find.byType(Form)),
+          )
+          .width;
+      expect(tester.getSize(selectedBackground).width, formWidth);
+      expect(
+        tester.widget<CheckboxListTile>(confirmations.at(1)).selected,
+        isFalse,
+      );
+      await checkFeeFormBox(0);
+      expect(firstRow().selected, isFalse);
+      expect(selectedBackground, findsNothing);
+      await checkFeeFormBox(0);
+      expect(tester.widget<FilledButton>(next).onPressed, isNull);
+      await checkFeeFormBox(1);
+      expect(tester.widget<FilledButton>(next).onPressed, isNull);
+      await checkFeeFormBox(2);
+      await tester.tap(next);
+      await tester.pumpAndSettle();
+      expect(backend.disclosures, hasLength(1));
+      final saved = backend.disclosures.single;
+      expect(saved['publish'], true);
+      expect(saved['fees']['version'], 'seller-fees-v4');
+      expect(saved['fees']['accepted'], true);
+      expect(saved['declaration']['accepted'], true);
+      expect(saved['party']['name'], 'Studio Nord');
+      expect(saved['party']['phone'], '+442079460018');
+      expect(saved['party']['country'], 'AT');
+      expect(saved['party']['email'], 'new-artist@example.invalid');
+      expect(find.text('Austria'), findsNothing);
+      expect(find.text('Stripe Connect einrichten'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text('new-artist@example.invalid'),
+        ),
+        findsOneWidget,
+      );
+      expect(launcher.opened, isEmpty);
+      await tester.tap(find.text('Weiter zu Stripe'));
+      await tester.pumpAndSettle();
+      expect(backend.onboarding.single, {
+        'email': 'new-artist@example.invalid',
+        'consent': 'stripe-email-v1',
+      });
+      expect(launcher.opened, ['https://connect.example/onboarding']);
+    },
+  );
+
+  testWidgets(
+    'editing a confirmed seller displays the verified account email and retains company and phone',
+    (tester) async {
+      profiles.documents['studio'] = {
+        'displayName': 'Privater Name',
+        'sellerDeclaration': {
+          'version': 'seller-professional-v1',
+          'feeVersion': 'seller-fees-v4',
+          'at': Timestamp.fromMillisecondsSinceEpoch(1000),
+        },
+        'sellerDisclosure': {
+          'kind': 'trader',
+          'revision': 'r1',
+          'name': 'Studio Nord',
+          'email': 'kontakt@studio.example',
+          'phone': '+44 20 7946 0018',
+          'street': 'Weg 1',
+          'postalCode': '10115',
+          'city': 'Berlin',
+          'country': 'Germany',
+        },
+      };
+      await openSellerProfile(tester, 'studio');
+      final edit = find.byTooltip('Geschäftlicher Kontakt');
+      await tester.ensureVisible(edit);
+      await tester.tap(edit);
+      await tester.pumpAndSettle();
+      final companyInput = find.descendant(
+        of: find.byKey(const ValueKey('name')),
+        matching: find.byType(TextField),
+      );
+      expect(tester.widget<TextField>(companyInput).readOnly, isTrue);
+      expect(find.textContaining('10,25 % vom Nettopreis'), findsOneWidget);
+      expect(find.textContaining('Plane 0,25 € mehr'), findsOneWidget);
+      expect(find.text('Studio Nord'), findsOneWidget);
+      expect(find.text('kontakt@studio.example'), findsNothing);
+      expect(find.text('studio@example.invalid'), findsOneWidget);
+      expect(
+        find.byTooltip('Nur der Support kann diese E-Mail-Adresse ändern.'),
+        findsOneWidget,
+      );
+      expect(find.text('+44'), findsOneWidget);
+      await tester.enterText(find.byKey(const ValueKey('city')), 'Hamburg');
+      await tester.ensureVisible(find.byType(Checkbox));
+      await tester.tap(find.byType(Checkbox));
+      await tester.pump();
+      await tester.tap(find.widgetWithText(FilledButton, 'Speichern'));
+      await tester.pumpAndSettle();
+      final saved = backend.disclosures.single;
+      expect(saved['previousRevision'], 'r1');
+      expect(saved.containsKey('declaration'), isFalse);
+      expect(saved['party']['name'], 'Studio Nord');
+      expect(saved['party']['city'], 'Hamburg');
+      expect(saved['party']['country'], 'DE');
+      expect(saved['party']['email'], 'studio@example.invalid');
+      expect(saved['party']['phone'], '+44 20 7946 0018');
+    },
+  );
+
+  testWidgets(
+    'a legacy seller explicitly confirms the replacement before a new account is created',
+    (tester) async {
+      profiles.documents['legacy-artist'] = {
+        'stripeConnectAccountId': 'acct_previous',
+        'stripeConnectStatus': 'reconnect_required',
+        'payoutsEnabled': true,
+        'sellerDeclaration': {
+          'version': 'seller-professional-v1',
+          'feeVersion': 'seller-fees-v4',
+        },
+      };
+      await openSellerProfile(tester, 'legacy-artist');
+      await beginSellerSetup(tester);
+      final notice = find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.textContaining('Frühere Verkäufe'),
+      );
+      expect(notice, findsOneWidget);
+      await tester.tap(find.text('Abbrechen'));
+      await tester.pumpAndSettle();
+      expect(backend.onboarding, isEmpty);
+      await beginSellerSetup(tester);
+      await tester.tap(find.text('Weiter zu Stripe'));
+      await tester.pumpAndSettle();
+      expect(backend.onboarding.single, {
+        'email': 'legacy-artist@example.invalid',
+        'consent': 'stripe-email-v1',
+        'replaceAccount': 'acct_previous',
+      });
+    },
+  );
+
+  testWidgets(
+    'a confirmed seller opens Stripe setup without a second declaration',
+    (tester) async {
+      profiles.documents['confirmed-artist'] = {
+        'sellerDeclaration': {
+          'version': 'seller-professional-v1',
+          'feeVersion': 'seller-fees-v4',
+          'at': Timestamp.fromMillisecondsSinceEpoch(1000),
+        },
+      };
+      await openSellerProfile(tester, 'confirmed-artist');
+      await beginSellerSetup(tester);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Stripe Connect einrichten'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text('confirmed-artist@example.invalid'),
+        ),
+        findsOneWidget,
+      );
+      expect(backend.disclosures, isEmpty);
+      expect(launcher.opened, isEmpty);
+      expect(find.textContaining('auf meinen Rechnungen'), findsOneWidget);
+      await tester.tap(find.text('Abbrechen'));
+      await tester.pumpAndSettle();
+      expect(backend.onboarding, isEmpty);
+    },
+  );
 
   testWidgets(
     'the active chat view discards its local text when the account changes',

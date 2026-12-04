@@ -3,7 +3,7 @@ import 'dart:math' as math;
 
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import '../services/media_purchase_service.dart' show mediaOrderDownloadPage;
 import 'package:provider/provider.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -145,25 +145,28 @@ class _MomentsScreenState extends State<MomentsScreen> {
       final uri = Uri.tryParse(
         moment.storedUrl.isNotEmpty ? moment.storedUrl : moment.originalUrl,
       );
-      if (uri == null ||
-          (uri.scheme != 'https' && uri.scheme != 'http') ||
-          uri.host.isEmpty) {
-        return;
-      }
-      final gateway = _orderPage(moment);
-      if (gateway != null) {
-        await web.openNewTab(gateway.toString());
-        message = '';
-        return;
-      }
-      late int left;
-      final opened = await web.openAfterApproval(uri, () async {
-        if (!mounted) return false;
-        left = await _svc.reserveDownload(moment);
-        _confirmedRemaining[key] = left;
-        return mounted;
+      int? left;
+      final opened = await web.openEditorCheckout(() async {
+        final gateway =
+            mediaOrderDownloadPage(uri?.toString() ?? '') ??
+            mediaOrderDownloadPage(
+              await _svc.originalDownloadPage(moment) ?? '',
+            );
+        if (!mounted) return null;
+        if (gateway != null) return gateway;
+        if (uri == null ||
+            (uri.scheme != 'https' && uri.scheme != 'http') ||
+            uri.host.isEmpty) {
+          return null;
+        }
+        final remaining = await _svc.reserveDownload(moment);
+        left = remaining;
+        _confirmedRemaining[key] = remaining;
+        return mounted ? uri : null;
       });
-      if (opened) message = 'Download gestartet • verbleibend: $left';
+      if (opened) {
+        message = left == null ? '' : 'Download gestartet • verbleibend: $left';
+      }
     } on FirebaseFunctionsException catch (e) {
       if (e.code == 'failed-precondition') {
         _confirmedRemaining[key] = 0;
@@ -182,31 +185,6 @@ class _MomentsScreenState extends State<MomentsScreen> {
         }
       }
     }
-  }
-
-  Uri? _orderPage(Moment moment) {
-    final link = Uri.tryParse(moment.storedUrl);
-    if (link == null ||
-        link.path != '/promotion.html' ||
-        !RegExp(
-          r'^[a-f0-9]{64}$',
-        ).hasMatch(link.queryParameters['order'] ?? '') ||
-        !RegExp(r'^[0-3]$').hasMatch(link.queryParameters['file'] ?? '')) {
-      return null;
-    }
-    final base = kIsWeb
-        ? Uri.base
-        : Uri.https(
-            '${FirebaseFirestore.instance.app.options.projectId}.web.app',
-          );
-    return base
-        .resolve('/promotion.html')
-        .replace(
-          queryParameters: {
-            'order': link.queryParameters['order']!,
-            'file': link.queryParameters['file']!,
-          },
-        );
   }
 
   Future<void> _recoverGuestPurchases({bool refresh = false}) async {
@@ -806,7 +784,8 @@ class _MomentsScreenState extends State<MomentsScreen> {
                                     ],
                                   ),
                                   onTap: () {
-                                    if (_orderPage(m) != null) {
+                                    if (mediaOrderDownloadPage(m.storedUrl) !=
+                                        null) {
                                       unawaited(_download(m));
                                       return;
                                     }

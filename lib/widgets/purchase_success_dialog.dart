@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'purchase_receipt_button.dart';
+import '../services/media_purchase_service.dart' show mediaOrderDownloadPage;
 
 class PurchaseSuccessData {
   final String mediaName;
@@ -86,7 +87,9 @@ Future<void> showPurchaseSuccessDialog({
             ),
             onPressed: () async {
               try {
-                final uri = Uri.parse(data.downloadUrl!);
+                final uri =
+                    mediaOrderDownloadPage(data.downloadUrl!) ??
+                    Uri.parse(data.downloadUrl!);
                 if (await canLaunchUrl(uri)) {
                   await launchUrl(
                     uri,

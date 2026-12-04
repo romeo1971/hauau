@@ -21,19 +21,27 @@ HOOKS = {
         "checkout.session.completed", "checkout.session.expired",
         "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed",
         "invoice.payment_succeeded", "customer.subscription.deleted", "charge.refunded",
+        "application_fee.refunded", "application_fee.refund.updated",
         "refund.created", "refund.updated", "refund.failed", "charge.refund.updated",
         "charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed",
         "charge.dispute.funds_withdrawn", "charge.dispute.funds_reinstated",
     ]),
     "stripeConnectWebhook": ("HAUAU_STRIPE_CONNECT_SIGNING_SECRET", [
         "account.updated", "account.application.deauthorized",
+        "checkout.session.completed", "checkout.session.expired", "checkout.session.async_payment_succeeded",
+        "charge.refunded", "refund.created", "refund.updated", "refund.failed", "charge.refund.updated",
+        "charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed",
+        "charge.dispute.funds_withdrawn", "charge.dispute.funds_reinstated",
     ]),
 }
 FUNCTIONS = [
     *HOOKS, "promotionAction", "paidPromotion", "campaignMediaCheckout", "campaignMediaDownload",
+    "sendPurchaseConfirmation", "retryPurchaseConfirmations", "prepareMediaPurchaseConfirmation", "ensureInvoiceFiles", "generateInvoice",
     "createCreditsCheckoutSession", "getCreditsCheckoutDetails", "manageCreditSubscription",
     "manageStorageSubscription", "createMediaCheckoutSession", "mediaCheckoutWebhook",
-    "cancelMediaCheckout", "purchaseMediaWithCredits", "processCreditsPayment", "sellerWithdrawal",
+    "cancelMediaCheckout", "purchaseMediaWithCredits", "copyMediaToMoments", "avatarPreparedContent",
+    "processCreditsPayment", "sellerWithdrawal", "reconcileMediaSellerTaxRefund",
+    "setSellerDisclosure", "setAvatarBundle", "getMediaTimelineOffers", "getMediaOfferPreview", "settleMediaConnectSale", "retryMediaConnectSales",
     "createConnectedAccount", "refreshSellerStatus", "disconnectSellerAccount", "requestSellerDisconnect",
     "createSellerDashboardLink", "createCardSetupCheckout", "createSetupIntent", "getPaymentMethods",
     "deletePaymentMethod", "setDefaultPaymentMethod", "createPaymentIntentWithCard",
@@ -198,7 +206,9 @@ def main():
     if args.deploy:
         target = "lib/main.dart" if project == "hauau-dev" else "lib/main_prod.dart"
         subprocess.run(["npm", "--prefix", "functions", "run", "build"], cwd=ROOT, check=True)
-        subprocess.run(["flutter", "build", "web", "--release", "-t", target], cwd=ROOT, check=True)
+        test_ads = "true" if project == "hauau-dev" else "false"
+        subprocess.run(["sh", "scripts/build_web_release.sh", "build/web", "-t", target,
+                        "--dart-define=HAUAU_GRAVITY_TEST_ADS=" + test_ads], cwd=ROOT, check=True)
     probes = []
     for handler in HOOKS:
         _, uri = function_config(project, handler)
@@ -219,6 +229,7 @@ def main():
             targets = ",".join("functions:" + f for f in FUNCTIONS[start:start+8])
             subprocess.run(["firebase", "deploy", "--project", project, "--only", targets], cwd=ROOT, check=True)
     for handler in ["createCreditsCheckoutSession", "createMediaCheckoutSession", "campaignMediaCheckout",
+                    "settleMediaConnectSale", "retryMediaConnectSales", "reconcileMediaSellerTaxRefund",
                     "manageStorageSubscription", "getPaymentMethods", "createConnectedAccount", *HOOKS]:
         deployed, _ = function_config(project, handler)
         if deployed != key:
@@ -228,7 +239,8 @@ def main():
     for url, secret in probes:
         verify_signature(url, secret, args.mode == "live")
     if args.deploy:
-        subprocess.run(["firebase", "deploy", "--project", project, "--only", "hosting"], cwd=ROOT, check=True)
+        # Publish the seller fee version accepted by the pricing rules with the matching checkout.
+        subprocess.run(["firebase", "deploy", "--project", project, "--only", "firestore:rules,hosting"], cwd=ROOT, check=True)
     print(f"{project}: Stripe-{args.mode}, Checkout- und Connect-Webhooks haben die Signaturprobe bestätigt.")
 
 

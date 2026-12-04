@@ -1,8 +1,11 @@
 import {element,priceLabel} from './campaign-templates.js';
-import {euroOrder} from './campaign-euro-price.js';
+import {isMediaSaleCurrency} from './campaign-euro-price.js';
 
 const mediaIdentity=item=>[item.avatarId,item.mediaType,item.documentId||item.mediaId];
 const mediaKey=item=>JSON.stringify(mediaIdentity(item));
+export function hasCartPrice(item){
+  return Number.isSafeInteger(item?.cents)&&item.cents>=0&&!item.bundleOnly&&isMediaSaleCurrency(item.currency);
+}
 export function placementKey(item,position=item.position){
   if(!Number.isInteger(position))return mediaKey(item);
   return JSON.stringify([...mediaIdentity(item),position,...(item.version?[item.version]:[])]);
@@ -14,7 +17,7 @@ export function restoreCartSelection(keys,items){
   if(!Array.isArray(keys))return [];
   const available=new Set(),firstPlacement=new Map();
   items.forEach((item,index)=>{
-    if(!item||!(item.cents===0||item.sellerReady))return;
+    if(!hasCartPrice(item)||!(item.cents===0||item.sellerReady))return;
     const id=placementKey(item,item.position??index+1),medium=mediaKey(item);
     available.add(id);
     if(!firstPlacement.has(medium))firstPlacement.set(medium,id);
@@ -31,7 +34,7 @@ function cartIcon(kind){
   svg.append(path);return svg;
 }
 
-export function campaignCart({checkout,labels={},selected=new Set(),onChange=()=>{}}){
+export function campaignCart({checkout,quote,labels={},selected=new Set(),onChange=()=>{}}){
   const t=(k,f)=>labels['campaignShop.'+k]||f;
   const controls=[],items=new Map(),art=new Map();
   const bar=element('div','shop-basket'),box=element('div','shop-cart-box');
@@ -43,15 +46,14 @@ export function campaignCart({checkout,labels={},selected=new Set(),onChange=()=
   const clear=element('button','shop-clear');clear.append(cartIcon('trash'));clear.type='button';clear.setAttribute('aria-label',t('clear','Warenkorb leeren'));clear.title=clear.getAttribute('aria-label');
   const list=element('ul'),sum=element('div','shop-total'),total=element('strong');
   sum.append(element('span','',t('total','Gesamt')),total);
-  const subtotal=element('small','shop-processing-fee'),fee=element('small','shop-processing-fee');
-  heading.append(title,clear);box.append(heading,list,subtotal,fee,sum);
+  heading.append(title,clear);box.append(heading,list,sum);
   const go=element('button','basket-checkout',t('checkout','Zur Kasse')+' →'),feedback=element('span','basket-feedback');
   go.type='button';feedback.setAttribute('role','status');bar.append(box,go,feedback);
   const dialog=element('dialog','shop-remove-dialog'),message=element('p'),actions=element('div','shop-confirm-actions');
   message.id=bar.id+'-confirm';dialog.setAttribute('aria-labelledby',message.id);
   const cancel=element('button','',t('cancelRemoval','Abbrechen')),confirm=element('button','',t('remove','Entfernen'));
   cancel.type='button';cancel.autofocus=true;confirm.type='button';actions.append(cancel,confirm);dialog.append(message,actions);bar.append(dialog);
-  let busy=false,pending;
+  let busy=false,pending,quoteKey,displayQuote,quoteTimer;
   function askRemove(id='all',name){
     if(dialog.open||busy)return;
     pending=id;
@@ -90,11 +92,22 @@ export function campaignCart({checkout,labels={},selected=new Set(),onChange=()=
     cartName.textContent=title.textContent+' ';
     if(count.textContent!==String(chosen.length))count.textContent=String(chosen.length);
     heading.hidden=list.hidden=!chosen.length;box.classList.toggle('is-empty',!chosen.length);
-    clear.hidden=!chosen.length;go.hidden=!chosen.length;go.disabled=!chosen.length||busy;
-    const euro=euroOrder(chosen);
-    subtotal.textContent=euro?t('subtotal','Medienpreis gesamt')+' · '+priceLabel({cents:euro.subtotal,currency:'eur'},labels):'';subtotal.hidden=!euro;
-    total.textContent=(euro?priceLabel({cents:euro.total,currency:'eur'},labels):cartPrices(chosen,labels))||(chosen.length?'—':new Intl.NumberFormat(labels.locale||'de',{style:'currency',currency:'EUR'}).format(0));list.replaceChildren();
-    fee.textContent=euro?processingLabel(euro,labels):'';fee.hidden=!euro;
+    clear.hidden=!chosen.length;go.hidden=!chosen.length;go.disabled=!chosen.length||!chosen.every(hasCartPrice)||busy;
+    const mixed=new Set(chosen.filter(i=>i.cents>0).map(i=>i.currency)).size>1;
+    const key=mixed?JSON.stringify(entries.map(({id,item})=>[id,item.cents,item.currency,item.sellerDisclosure?.revision])):null;
+    if(key!==quoteKey){
+      clearTimeout(quoteTimer);quoteKey=key;displayQuote=null;
+      if(key&&quote)quoteTimer=setTimeout(async()=>{
+        try{
+          const value=await quote(chosenItems());
+          if(quoteKey!==key||!bar.isConnected)return;
+          displayQuote=value;draw();
+        }catch{/* The checkout offers a retry if the server cannot quote this basket. */}
+      },180);
+    }
+    if(mixed)total.textContent=displayQuote?.expiresAt>Date.now()?priceLabel({cents:displayQuote.chargeTotalMinor,currency:displayQuote.chargeCurrency},labels):'—';
+    else total.textContent=cartPrices(chosen,labels)||(chosen.length?'—':new Intl.NumberFormat(labels.locale||'de',{style:'currency',currency:'EUR'}).format(0));
+    list.replaceChildren();
     for(const {id,item,position} of entries){
       const name=cartItemLabel({...item,position},labels),row=element('li'),mini=element('span','cart-mini');
       const cover=art.get(id)?.querySelector('img,canvas');
@@ -109,7 +122,7 @@ export function campaignCart({checkout,labels={},selected=new Set(),onChange=()=
       if(unavailable)unavailable.textContent=t('unavailable','Derzeit nicht kaufbar');
       const added=selected.has(id);
       b.textContent=added?t('inBasket','Im Warenkorb ✓'):t('addToCart','In den Warenkorb');
-      b.disabled=added;b.setAttribute('aria-pressed',String(added));b.setAttribute('aria-label',b.textContent+' · '+item.name);
+      b.disabled=added||!hasCartPrice(item);b.setAttribute('aria-pressed',String(added));b.setAttribute('aria-label',b.textContent+' · '+item.name);
     }
   }
   function action({body,item,tab,index},available=true){
@@ -128,13 +141,12 @@ export function campaignCart({checkout,labels={},selected=new Set(),onChange=()=
 }
 export function cartPrices(items,labels={}){
   const sums=new Map();
-  if(!items.length||items.some(i=>!Number.isSafeInteger(i.cents)||!i.currency))return '';
-  for(const i of items)sums.set(i.currency,(sums.get(i.currency)||0)+i.cents);
+  if(!items.length||!items.every(hasCartPrice))return '';
+  for(const i of items){
+    if(i.cents>0)sums.set(i.currency,(sums.get(i.currency)||0)+i.cents);
+  }
+  if(!sums.size)return priceLabel(items[0],labels);
   return [...sums].map(([currency,cents])=>priceLabel({currency,cents},labels)).join(' + ');
-}
-
-export function processingLabel(quote,labels={}){
-  return (labels['campaignShop.processingFee']||'Stripe-Abwicklungskosten')+' · '+priceLabel({cents:quote.processing,currency:'eur'},labels);
 }
 
 // Only the successful return removes an attempt. This keeps retries idempotent.
@@ -146,7 +158,54 @@ export function recentGuestItem(items){
   const rows=recentPurchases();return items.find(item=>rows.some(r=>r.id===mediaKey(item)&&r.guest));
 }
 export function rememberCartOrder(order,attempt,items,guest,campaignId){
-  sessionStorage.setItem('hauau.cart.return.'+order,JSON.stringify({attempt,ids:items.map(i=>placementKey(i)),media:items.map(mediaKey),guest,campaignId}));
+  const key='hauau.cart.return.'+order;
+  if(sessionStorage.getItem(key))return;
+  sessionStorage.setItem(key,JSON.stringify({attempt,requestId:sessionStorage.getItem(attempt),ids:items.map(i=>placementKey(i)),media:items.map(mediaKey),guest,campaignId}));
+}
+export function updateBasketSelection(basket,indexes,state){
+  const key='hauau.cart.return.'+basket;
+  const entry=JSON.parse(sessionStorage.getItem(key)||'null');
+  if(!entry)return;
+  const recorded=new Set(entry.paidIndexes||[]),fresh=indexes.filter(i=>Number.isInteger(i)&&i>=0&&i<entry.ids.length&&!recorded.has(i));
+  if(fresh.length){
+    const remove=new Set(fresh.map(i=>entry.ids[i])),cart='hauau.cart.'+entry.campaignId;
+    const selected=JSON.parse(sessionStorage.getItem(cart)||'[]');
+    if(Array.isArray(selected))sessionStorage.setItem(cart,JSON.stringify(selected.filter(id=>!remove.has(id))));
+    const recent=recentPurchases();
+    for(const i of fresh)recent.push({id:entry.media[i],guest:entry.guest,at:Date.now()});
+    try{localStorage.setItem(recentKey,JSON.stringify(recent));}catch{}
+    entry.paidIndexes=[...recorded,...fresh];
+    sessionStorage.setItem(key,JSON.stringify(entry));
+  }
+  if(state==='paid'||state==='expired'){
+    if(sessionStorage.getItem(entry.attempt)===entry.requestId){
+      sessionStorage.removeItem(entry.attempt);
+      sessionStorage.removeItem(entry.attempt+'.resume');
+    }
+    sessionStorage.removeItem(key);
+    const active='hauau.cart.activeBasket.'+entry.campaignId;
+    if(JSON.parse(sessionStorage.getItem(active)||'null')?.basket===basket)sessionStorage.removeItem(active);
+  }
+  return entry.campaignId;
+}
+export function pendingBasket(campaign,uid,selection){
+  const active=JSON.parse(sessionStorage.getItem('hauau.cart.activeBasket.'+campaign)||'null');
+  if(!active||active.uid!==uid)return;
+  const entry=JSON.parse(sessionStorage.getItem('hauau.cart.return.'+active.basket)||'null');
+  if(!entry)return;
+  const pending=entry.ids.filter((id,i)=>!entry.paidIndexes?.includes(i));
+  if(pending.length===selection.length&&pending.every(id=>selection.includes(id)))return active.basket;
+}
+export function releaseCartAttempt(order){
+  const key='hauau.cart.return.'+order;
+  const entry=JSON.parse(sessionStorage.getItem(key)||'null');
+  if(!entry)return;
+  if(entry.requestId && sessionStorage.getItem(entry.attempt)===entry.requestId){
+    if(entry.avatarAttempt && sessionStorage.getItem(entry.avatarAttempt)?.split(':').pop()===entry.requestId)
+      sessionStorage.removeItem(entry.avatarAttempt);
+    sessionStorage.removeItem(entry.attempt);
+  }
+  sessionStorage.removeItem(key);
 }
 export function completeCartOrder(order,returnCampaign){
   const entry='hauau.cart.return.'+order;

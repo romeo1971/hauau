@@ -8,6 +8,8 @@ const {join} = require('node:path');
 const {tmpdir} = require('node:os');
 const admin = require('firebase-admin');
 const sharp = require('sharp');
+const PDFDocument = require('pdfkit');
+const {declareFixtureMusicRights} = require('./music_rights_fixture.cjs');
 const {getMediaOfferPreview, previewSeconds} = require('../lib/mediaOfferPreview');
 const {getMediaTimelineOffers} = require('../lib/mediaTimeline');
 const {offerPreviewPath} = require('../lib/mediaPricing');
@@ -53,15 +55,6 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     const picture = await publish('image','images/original.png');
     const doc = await publish('document','documents/private.pdf',
       'https://storage.googleapis.com/' + bucket.name + '/avatars/' + avatar.id + '/documents/private.pdf?token=another');
-    const media = (await getMediaTimelineOffers.run({avatarId:avatar.id}, auth)).map(row=>row.media);
-    assert.equal(media.length,4);
-    assert.ok(media.every(row => !row.url && !row.thumbUrl));
-    assert.ok((await Promise.all(ready.map(row => row.cache.exists()))).every(([exists]) => !exists));
-    await assert.rejects(getMediaOfferPreview.run({...audio.args,creatorPreview:true}, {}), /Anmeldung/);
-    await assert.rejects(getMediaOfferPreview.run({...audio.args,itemId:video.doc.id}, {}), /veröffentlicht/);
-    await assert.rejects(getMediaOfferPreview.run({...audio.args,itemId:video.doc.id}, auth), /veröffentlicht/);
-    await assert.rejects(getMediaOfferPreview.run(doc.args, auth), /nicht verfügbar/);
-
     const generate = (...args) => run(ffmpeg, ['-hide_banner','-loglevel','error','-y',...args]);
     const sine = length => generate('-f','lavfi','-i','sine=frequency=440:sample_rate=16000','-t',String(length),file('input.wav'));
     await sine(80);
@@ -70,6 +63,24 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     await sharp({create:{width:600,height:400,channels:3,background:'orange'}}).png().toFile(file('input.png'));
     await Promise.all([['input.wav',audio], ['input.mp4',video], ['input.png',picture]].map(([name,row]) =>
       bucket.upload(file(name),{destination:row.input.name})));
+    const pdf = new PDFDocument();
+    pdf.text('Private document');
+    pdf.end();
+    await doc.input.save(Buffer.concat(await pdf.toArray()),{contentType:'application/pdf'});
+    const declare = (row,claim) => declareFixtureMusicRights({
+      ...row.args, expectedUrl:stored(row.input), sellerId:owner.id,
+    },claim);
+    const originalMusic = {kind:'direct', territories:['WORLD']};
+    await Promise.all([declare(audio,originalMusic),declare(video,originalMusic),declare(doc,{kind:'noMusic'})]);
+    // The old standalone PNG remains eligible based on its real bytes.
+    const media = (await getMediaTimelineOffers.run({avatarId:avatar.id}, auth)).map(row=>row.media);
+    assert.equal(media.length,4);
+    assert.ok(media.every(row => !row.url && !row.thumbUrl));
+    assert.ok((await Promise.all(ready.map(row => row.cache.exists()))).every(([exists]) => !exists));
+    await assert.rejects(getMediaOfferPreview.run({...audio.args,creatorPreview:true}, {}), /Anmeldung/);
+    await assert.rejects(getMediaOfferPreview.run({...audio.args,itemId:video.doc.id}, {}), /veröffentlicht/);
+    await assert.rejects(getMediaOfferPreview.run({...audio.args,itemId:video.doc.id}, auth), /veröffentlicht/);
+    await assert.rejects(getMediaOfferPreview.run(doc.args, auth), /nicht verfügbar/);
     const request = row => getMediaOfferPreview.run(row.args, auth);
     const [left,right,videoPreview,imagePreview] = await Promise.all([request(audio), getMediaOfferPreview.run(audio.args, {}), request(video), request(picture)]);
     assert.equal(left.url,right.url);
@@ -107,6 +118,7 @@ test('real paid samples are playable, clipped, source-versioned and only made on
       await run('/usr/bin/sips',['-s','format','heic',file('input.png'),'--out',file('photo.heic')]);
       const heic=await publish('image','images/photo.heic');
       await bucket.upload(file('photo.heic'),{destination:heic.input.name});
+      await declare(heic,{kind:'noMusic'});
       const {items}=await creatorMedia(owner.id,{avatarId:avatar.id});
       const item=items.find(entry=>entry.documentId===heic.doc.id);
       for(const displayImage of [false,true]){
@@ -120,6 +132,8 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     assert.equal((await audio.cache.getMetadata())[0].generation,old);
     await sine(12);
     await bucket.upload(file('input.wav'),{destination:audio.input.name});
+    await assert.rejects(getMediaOfferPreview.run(warmAudio, auth));
+    await declare(audio,originalMusic);
     const replacement = await getMediaOfferPreview.run(warmAudio, auth);
     assert.notEqual(replacement.version, left.version);
     assert.notEqual((await audio.cache.getMetadata())[0].generation,old);

@@ -25,6 +25,9 @@ String article(String source) {
 }
 
 Future<void> main() async {
+  await File(
+    'functions/purchase-terms.txt',
+  ).writeAsString(HauauLegalText.terms);
   const footer =
       '<nav><a href="/terms.html">AGB</a> · <a href="/privacy.html">Datenschutz</a> · <a href="/imprint.html">Impressum</a> · <a href="/vertrag.html?aktion=kuendigen">Verträge hier kündigen</a> · <a href="/vertrag.html?aktion=widerrufen">Vertrag widerrufen</a></nav>';
   for (final entry in pages.entries) {

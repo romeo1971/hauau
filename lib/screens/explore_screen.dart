@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
-import 'package:flutter/foundation.dart' show setEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, setEquals;
 import '../services/account_profile_documents.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../services/env_service.dart';
@@ -426,10 +426,21 @@ class ExploreScreenState extends State<ExploreScreen> {
   List<AvatarData> _cachedAvatars = [];
   GuestAvatarDiscovery? _directVisit;
   bool get _signedIn => FirebaseAuth.instance.currentUser?.isAnonymous == false;
-  GuestAvatarDiscovery? get _guestVisit =>
-      _signedIn || widget.inHomeNavigation || widget.publicEntry
-      ? null
-      : widget.discovery ?? (_directVisit ??= GuestAvatarDiscovery());
+  GuestAvatarDiscovery? get _guestVisit {
+    final id = widget.initialAvatarId;
+    if (kIsWeb &&
+        widget.publicEntry &&
+        !widget.startPrivate &&
+        widget.ownerCard == null &&
+        id != null &&
+        id.isNotEmpty &&
+        !id.contains('/')) {
+      return _directVisit ??= GuestAvatarDiscovery(directAvatar: id);
+    }
+    if (_signedIn || widget.inHomeNavigation || widget.publicEntry) return null;
+    return widget.discovery ?? (_directVisit ??= GuestAvatarDiscovery());
+  }
+
   PublicAvatarPages _entryProfiles() => widget.startPrivate
       ? PublicAvatarService.privateEntry(widget.initialAvatarId!)
       : _guestVisit?.pages ??
@@ -495,6 +506,8 @@ class ExploreScreenState extends State<ExploreScreen> {
     if (oldWidget.publicEntry != widget.publicEntry ||
         oldWidget.initialAvatarId != widget.initialAvatarId) {
       _clearProfiles();
+      _directVisit?.dispose();
+      _directVisit = null;
       _restoreAvatarId = null;
       _currentPageIndex = 0;
       _publicProfiles = _entryProfiles();
@@ -845,6 +858,11 @@ class ExploreScreenState extends State<ExploreScreen> {
   bool _prefersHeroPhotos(AvatarData avatar) {
     final pending = _heroWrites[avatar.id];
     if (pending != null) return pending.photos;
+    final restored = _directVisit?.restoredPhotos;
+    if (!_heroModeReady &&
+        _directVisit?.directAvatar == avatar.id &&
+        restored != null)
+      return restored;
     if (FirebaseAuth.instance.currentUser == null) {
       return _guestModes?.getBool(HeroMediaPreference.guestKey(avatar.id)) ??
           false;
@@ -1134,7 +1152,9 @@ class ExploreScreenState extends State<ExploreScreen> {
           final previousId =
               _currentAvatarId ??
               _restoreAvatarId ??
-              (_guestVisit == null ? null : web.guestFeedSelected);
+              (_guestVisit == null
+                  ? null
+                  : web.guestFeedSelected(_guestVisit!.directAvatar));
           final restoring = _restoreAvatarId != null;
           _cachedAvatars = avatars;
           _restoreAvatarId = null;
@@ -1284,6 +1304,9 @@ class ExploreScreenState extends State<ExploreScreen> {
                 favorite: _favoriteButton(current.id),
                 socialButton: _buildSocialDropupButton(current.id, height: 40),
                 fanclubButton: _fanclubButton(current),
+                openFanclub: () => _openFanclub(current),
+                openTimeline: () =>
+                    _openTimelineOverlay(current, _publicName(current)),
                 bio: current.shortBio?.trim() ?? '',
                 privateChat: _privateOpen,
                 onComposerReturn: () {
@@ -1393,6 +1416,10 @@ class ExploreScreenState extends State<ExploreScreen> {
         TickerMode.valuesOf(context).enabled &&
         ModalRoute.isCurrentOf(context) != false;
     final ownerClip = heroVideoSourceUrl(avatar.training?['heroVideoUrl']);
+    final mediaReady =
+        _heroModeReady ||
+        (_directVisit?.directAvatar == avatar.id &&
+            _directVisit?.restoredPhotos != null);
     if (current &&
         visible &&
         !panelOpen &&
@@ -1408,8 +1435,8 @@ class ExploreScreenState extends State<ExploreScreen> {
         current &&
         visible &&
         web.hasHomeStart &&
-        (!guestStart || (_heroModeReady && photos));
-    if (guestStart && _heroModeReady && !photos) {
+        (!guestStart || (mediaReady && photos));
+    if (guestStart && mediaReady && !photos) {
       final url = _heroUrl(avatar);
       if (url != null && _currentHeroPlayback == (avatar.id, url, true)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1547,10 +1574,10 @@ class ExploreScreenState extends State<ExploreScreen> {
                           : web.reloadHeroVideo(
                               avatar.id,
                               url,
-                              privateChat: widget.startPrivate || private,
+                              privateChat: widget.startPrivate,
                               active: !photos && current,
                               paused: panelOpen,
-                              modeReady: _heroModeReady,
+                              modeReady: mediaReady,
                               fallback: photo,
                               onPlayableChanged: (playable) =>
                                   _heroPlaybackChanged(avatar, url, playable),
@@ -1562,7 +1589,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                             _heroPlaybackChanged(avatar, url, playable),
                         active: !photos && current,
                         paused: panelOpen,
-                        modeReady: _heroModeReady,
+                        modeReady: mediaReady,
                         videos: widget.videos ?? _guestVisit?.videos,
                         avatarId: avatar.id,
                         fallback: photo,
@@ -1734,42 +1761,47 @@ class ExploreScreenState extends State<ExploreScreen> {
       tooltip: '$label · ${_publicName(avatar)}',
       padding: const EdgeInsets.all(3),
       constraints: const BoxConstraints.tightFor(width: 48, height: 48),
-      icon: FanclubPortrait(photo: _feedPortrait(avatar), diameter: 28),
-      onPressed: () => showModalBottomSheet<void>(
-        context: context,
-        showDragHandle: true,
-        useSafeArea: true,
-        isScrollControlled: true,
-        builder: (sheet) => AvatarFeedProfiles(
-          pages: _publicProfiles,
-          ownerCard: widget.ownerCard,
-          builder: (_, snapshot) {
-            final profile = snapshot.data
-                ?.where((a) => a.id == avatar.id)
-                .firstOrNull;
-            if (profile == null) {
-              if (snapshot.hasData || snapshot.hasError) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) {
-                    Navigator.of(sheet).pop();
-                  }
-                });
-              }
-              return const SizedBox(height: 72);
-            }
-            return AvatarFanclubProfile(
-              name: _publicName(profile),
-              photo: _feedPortrait(profile),
-              bio: profile.shortBio?.trim() ?? '',
-              onRefresh: _privateOpen
-                  ? _privateDrafts[profile.id]?.refresh
-                  : null,
-            );
-          },
-        ),
+      icon: FanclubPortrait(
+        avatarId: avatar.id,
+        sourcePhoto: avatar.setupPhotoUrl,
+        photo: _feedPortrait(avatar),
+        diameter: 28,
       ),
+      onPressed: () => _openFanclub(avatar),
     );
   }
+
+  Future<void> _openFanclub(AvatarData avatar) => showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    useSafeArea: true,
+    isScrollControlled: true,
+    builder: (sheet) => AvatarFeedProfiles(
+      pages: _publicProfiles,
+      ownerCard: widget.ownerCard,
+      builder: (_, snapshot) {
+        final profile = snapshot.data
+            ?.where((a) => a.id == avatar.id)
+            .firstOrNull;
+        if (profile == null) {
+          if (snapshot.hasData || snapshot.hasError) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) {
+                Navigator.of(sheet).pop();
+              }
+            });
+          }
+          return const SizedBox(height: 72);
+        }
+        return AvatarFanclubProfile(
+          name: _publicName(profile),
+          photo: _feedPortrait(profile),
+          bio: profile.shortBio?.trim() ?? '',
+          onRefresh: _privateOpen ? _privateDrafts[profile.id]?.refresh : null,
+        );
+      },
+    ),
+  );
 
   AvatarTimelineView _timelineFor(AvatarData avatar) {
     final version =

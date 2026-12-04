@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.consentText = exports.consentVersion = exports.mediaMinimumFeeCents = void 0;
+exports.consentText = exports.consentVersion = exports.mediaCommissionBps = exports.mediaMinimumFeeCents = void 0;
 exports.earnedBalance = earnedBalance;
 exports.debitWallet = debitWallet;
 exports.postSellerFunds = postSellerFunds;
@@ -43,6 +43,9 @@ exports.digitalConsent = digitalConsent;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const centWallet_1 = require("./centWallet");
+const mediaConnectSettlement_1 = require("./mediaConnectSettlement");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
+const mediaDirectFees_1 = require("./mediaDirectFees");
 function earnedBalance(profile) {
     var _a;
     const value = (_a = profile.redeemableCredits) !== null && _a !== void 0 ? _a : 0;
@@ -83,32 +86,65 @@ function postSellerFunds(profile, cents, earned = 0) {
 }
 exports.mediaMinimumFeeCents = 7;
 // Amounts are EUR cents, including credit sales. A fully reversed sale has no commission.
-function mediaCommission(grossCents, minimumCents) {
-    return grossCents === 0 ? 0 : Math.max(minimumCents, Math.round(grossCents / 10));
+exports.mediaCommissionBps = 1000;
+function mediaCommission(grossCents, minimumCents, basisPoints = exports.mediaCommissionBps) {
+    return grossCents === 0 ? 0 : Math.max(minimumCents, Math.round(grossCents * basisPoints / 10000));
 }
 function bookMediaSale(tx, seller, input, balances, route) {
-    var _a, _b;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
     const { id, buyerId, avatarId, mediaId, mediaName, gross, stripeFee, method } = input;
-    if (!seller.exists || seller.id === buyerId || !Number.isSafeInteger(gross) || gross <= 0 ||
+    if (!seller.exists || seller.id === buyerId || !Number.isSafeInteger(gross) || gross < 0 || !gross && !input.sellerCartFee ||
         !Number.isSafeInteger(stripeFee) || stripeFee < 0)
         throw Error('Invalid sale');
     const minimumFeeCents = (_a = input.minimumFeeCents) !== null && _a !== void 0 ? _a : exports.mediaMinimumFeeCents;
-    const fee = mediaCommission(gross, minimumFeeCents);
-    const net = gross - fee - stripeFee;
-    const profile = (_b = balances === null || balances === void 0 ? void 0 : balances.get(seller.id)) !== null && _b !== void 0 ? _b : seller.data();
-    const funds = postSellerFunds(profile, net, net);
-    balances === null || balances === void 0 ? void 0 : balances.set(seller.id, { ...profile, ...funds.changes });
+    const commissionBps = (_b = input.commissionBps) !== null && _b !== void 0 ? _b : exports.mediaCommissionBps;
+    const direct = input.directFee, rounded = direct !== undefined || method === 'credits';
+    const profile = (_c = balances === null || balances === void 0 ? void 0 : balances.get(seller.id)) !== null && _c !== void 0 ? _c : seller.data();
+    const feePolicy = input.sellerCartFee ? 'seller-basket-ceil-v1' : (_d = direct === null || direct === void 0 ? void 0 : direct.feePolicy) !== null && _d !== void 0 ? _d : (method === 'credits' ? 'basket-ceil-v2' : 'ceil-v1');
+    const license = input.musicLicense ? (input.sellerCartFee ?
+        { ...input.musicLicense, allocationPolicy: 'seller-basket-ceil-v1', reserveCents: input.sellerCartFee.licenseCents, surplusMicros: input.sellerCartFee.licenseRoundingMicros, previousSurplusMicros: 0 } : (direct === null || direct === void 0 ? void 0 : direct.feePolicy) === 'basket-ceil-v2' ?
+        { ...input.musicLicense, allocationPolicy: direct.feePolicy, reserveCents: direct.licenseCents, surplusMicros: direct.licenseRoundingMicros, previousSurplusMicros: 0 } :
+        rounded ? (0, mediaMusicLicense_1.roundMusicSale)(input.musicLicense) : (0, mediaMusicLicense_1.allocateMusicReserve)(input.musicLicense, profile.musicReserveSurplusMicros)) : null;
+    const breakdown = (_f = (_e = direct !== null && direct !== void 0 ? direct : input.sellerCartFee) !== null && _e !== void 0 ? _e : input.creditFee) !== null && _f !== void 0 ? _f : (rounded ? (0, mediaDirectFees_1.roundedSaleFees)(gross, (_g = license === null || license === void 0 ? void 0 : license.royaltyMicros) !== null && _g !== void 0 ? _g : 0, minimumFeeCents, commissionBps) : undefined);
+    const fee = (_h = breakdown === null || breakdown === void 0 ? void 0 : breakdown.commissionCents) !== null && _h !== void 0 ? _h : mediaCommission(gross, minimumFeeCents, commissionBps);
+    const reserve = (_j = license === null || license === void 0 ? void 0 : license.reserveCents) !== null && _j !== void 0 ? _j : 0;
+    if (!Number.isSafeInteger(reserve) || reserve < 0)
+        throw Error('Invalid music license reserve');
+    if (direct && (method !== 'stripe' || !input.chargeId || direct.grossCents !== gross || direct.stripeFeeCents !== stripeFee ||
+        direct.commissionCents !== fee || direct.licenseCents !== reserve))
+        throw Error('Invalid direct sale');
+    const applicationFeeCents = (_k = direct === null || direct === void 0 ? void 0 : direct.applicationFeeCents) !== null && _k !== void 0 ? _k : fee + reserve;
+    const net = gross - applicationFeeCents - stripeFee;
+    const connect = !direct && input.destination !== undefined;
+    if (connect && (method !== 'stripe' || !input.chargeId || !input.chargeCurrency))
+        throw Error('Invalid transfer basis');
+    const funds = connect || direct ? null : postSellerFunds(profile, net, net);
+    if (funds)
+        balances === null || balances === void 0 ? void 0 : balances.set(seller.id, { ...profile, ...funds.changes });
     const createdAt = admin.firestore.FieldValue.serverTimestamp();
     const fields = { sellerId: seller.id, buyerId, avatarId, mediaId, mediaName, transactionId: id, method, ...(input.position && { position: input.position }),
-        grossCents: gross, minimumFeeCents, platformFeeCents: fee, stripeFeeCents: stripeFee, netCents: net, creditUnit: 'cent',
+        grossCents: gross, minimumFeeCents, commissionBps, platformFeeCents: fee, stripeFeeCents: stripeFee, licenseReserveCents: reserve, originalNetCents: net, netCents: net, creditUnit: 'cent',
+        ...(breakdown && { ...breakdown, feePolicy, applicationFeeCents }), ...(input.payout && { payout: input.payout }),
+        ...(direct && { payoutMethod: 'stripe_direct', stripeAccount: direct.account, applicationFeeId: direct.applicationFeeId,
+            directFeeOrder: direct.orderKey, feeCurrencyAdjustmentCents: direct.feeCurrencyAdjustmentCents,
+            feeCurrencyAdjustmentMicros: direct.feeCurrencyAdjustmentMicros }),
         currency: 'eur', createdAt, status: 'completed', ...(input.balanceTransaction && { balanceTransaction: input.balanceTransaction, chargeId: input.chargeId }) };
     tx.create(seller.ref.collection('sales').doc(id), { ...fields, amount: gross / 100, platformFee: fee / 100,
-        sellerEarnings: net / 100, credits: net });
+        sellerEarnings: net / 100, credits: connect || direct ? 0 : net, ...(connect && { payoutMethod: 'stripe_connect', transferStatus: net > 0 ? 'pending' : net === 0 ? 'no_transfer' : 'uncovered',
+            transferredCents: 0, uncoveredCents: Math.max(0, -net), destination: input.destination, chargeCurrency: input.chargeCurrency,
+            ...(input.chargeAmountMinor != null && { chargeAmountMinor: input.chargeAmountMinor }), exchangeRate: (_l = input.exchangeRate) !== null && _l !== void 0 ? _l : null }) });
     tx.create(seller.ref.collection('transactions').doc('sale_' + id), { ...fields, userId: seller.id,
-        type: 'credit_earned', credits: funds.walletDelta });
-    tx.update(seller.ref, { ...funds.changes, totalEarnings: admin.firestore.FieldValue.increment(net / 100) });
+        type: direct ? 'media_direct_sale' : connect ? 'media_connect_sale' : 'credit_earned', credits: (_m = funds === null || funds === void 0 ? void 0 : funds.walletDelta) !== null && _m !== void 0 ? _m : 0 });
+    tx.update(seller.ref, { ...funds === null || funds === void 0 ? void 0 : funds.changes, totalEarnings: admin.firestore.FieldValue.increment(net / 100) });
+    if (license)
+        (0, mediaMusicLicense_1.bookMusicLicense)(tx, id, seller.id, license);
+    if (connect && !input.payout)
+        (0, mediaConnectSettlement_1.queueConnectSale)(tx, seller.id, id, input.destination, input.chargeId, input.chargeCurrency, { grossCents: gross, platformFeeCents: fee, stripeFeeCents: stripeFee, licenseReserveCents: reserve, originalNetCents: net }, input.liveMode === true);
     if (input.chargeId) {
-        tx.create(route !== null && route !== void 0 ? route : seller.ref.firestore.collection('mediaChargeSettlements').doc(input.chargeId), { sellerId: seller.id, saleId: id, gross, minimumFeeCents, saleFee: stripeFee, grossChange: 0, refundFee: 0, net });
+        tx.create(route !== null && route !== void 0 ? route : seller.ref.firestore.collection('mediaChargeSettlements').doc(input.chargeId), { sellerId: seller.id, saleId: id, gross, minimumFeeCents, commissionBps, saleFee: stripeFee, grossChange: 0, refundFee: 0, net,
+            licenseReserveCents: reserve, ...(input.payout && { payout: input.payout }), ...(input.sellerCartFee && { feePolicy, originalCommissionCents: fee }), ...(connect && { payoutMethod: 'stripe_connect' }), ...(direct && { payoutMethod: 'stripe_direct',
+                stripeAccount: direct.account, feePolicy, directFeeOrder: direct.orderKey, applicationFeeId: direct.applicationFeeId,
+                directLine: direct.id, applicationFeeCents, liabilityMicros: direct.licenseLiabilityMicros }) });
     }
 }
 exports.consentVersion = 'digital-media-v1';

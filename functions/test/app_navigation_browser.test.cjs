@@ -10,7 +10,7 @@ const {promisify} = require('node:util');
 
 function captureInlineStart() {
   const nav = document.querySelector('nav');
-  const logo = document.querySelector('#home-start img');
+  const logo = document.querySelector('#home-start [data-directory-content] img');
   const header = document.querySelector('#section-start header, #avatar-list-start header');
   const search = document.querySelector('#avatar-list-start input');
   const refresh = document.querySelector('#avatar-list-start [data-list-action=refresh]');
@@ -107,17 +107,77 @@ async function checkHandoff() {
     await Promise.resolve();
     check(previewRows().length === 0, 'Deleted card retained');
   }
+  if (location.hash === '#/my-profile') {
+    const app = {name:'[DEFAULT]', options:{projectId:'fixture'}};
+    const auth = {currentUser:null, app};
+    const user = {uid:'owner', metadata:{lastSignInTime:new Date(1000).toUTCString()}};
+    let changeAccount;
+    window.firebase_core = {SDK_VERSION:'1.0.0', getApps:()=>[app]};
+    window.firebase_auth = {initializeAuth:()=>auth, onAuthStateChanged:(_,callback)=>{
+      changeAccount = callback;
+      return () => {};
+    }};
+    sessionStorage.setItem('hauau.avatarListLocale', 'de');
+    sessionStorage.setItem('hauau.start.labels.v2', JSON.stringify({code:'de', labels:{
+      'avatars.title':'Avatare', 'profile.sellerDisconnected':'Noch kein Verkäufer-Konto verbunden.',
+      'seller.connect':'Als Verkäufer verbinden'
+    }}));
+    window.dispatchEvent(new Event('hauau-start-locale-changed'));
+    sessionStorage.setItem('owner.start.v1.fixture.personal', JSON.stringify({
+      uid:'owner',login:1000,at:Date.now(),data:{displayName:'Test Artist',sellerStatus:'profile.sellerDisconnected',sellerAction:'seller.connect'}
+    }));
+    document.documentElement.dataset.hauauRelease = 'fixture';
+    window.dispatchEvent(new Event('hauau-firebase-ready'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const card = () => document.querySelector('[data-profile-preview]');
+    check(!card(), 'Profile before local sign-in');
+    changeAccount(auth.currentUser = user);
+    check(card()?.querySelector('[data-name]').textContent === 'Test Artist', 'Delayed personal preview');
+    check(getComputedStyle(card().querySelector('h2')).fontSize === '16px' &&
+      getComputedStyle(card().querySelector('[data-name]')).fontSize === '14px', 'Profile type metrics');
+    const preview = card().querySelector('[data-profile-part=payment]');
+    const liveSlot = document.createElement('div');
+    document.body.append(liveSlot);
+    let opens = 0;
+    window.hauauRenderProfilePart(liveSlot, 'payment', {
+      title:'Zahlungsmethoden', status:'Noch kein Verkäufer-Konto verbunden.', action:'Als Verkäufer verbinden'
+    }, () => opens++);
+    const metrics = element => {
+      const box = element.getBoundingClientRect();
+      return [box.width, box.height, getComputedStyle(element).font].join('|');
+    };
+    for (const width of [398, 200]) {
+      preview.parentElement.style.width = liveSlot.style.width = width + 'px';
+      for (const selector of ['h2', 'small', 'b', 'button', 'button span']) {
+        const before = preview.querySelector(selector);
+        const after = liveSlot.querySelector(selector);
+        check(before.getBoundingClientRect().width > 0 && metrics(before) === metrics(after),
+          'Profile handoff changed ' + selector + ' at width ' + width);
+      }
+    }
+    preview.querySelector('button').click();
+    liveSlot.querySelector('button').click();
+    check(opens === 1 && preview.querySelector('button').disabled, 'Seller action handoff');
+    liveSlot.remove();
+    window.hauauBindProfileReload('fixture','owner',1000,()=>auth.currentUser === user);
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    check(JSON.parse(sessionStorage.getItem('hauau.avatarList.reload'))?.route === '#/my-profile', 'Missing warm reload handoff');
+    changeAccount(auth.currentUser = {...user,uid:'next'});
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+    check(!card() && !sessionStorage.getItem('hauau.avatarList.reload'), 'Prior profile survived an account switch');
+  }
   if (home) {
     const shell = document.getElementById('home-start');
-    check(!initial.logo && !shell.querySelector('img, h1'), 'Unknown directory showed onboarding');
+    const intro = shell.querySelector('[data-directory-content]');
+    check(!initial.logo && !intro.querySelector('img, h1'), 'Unknown directory showed onboarding');
     const emptyKey = 'hauau.publicDirectory.empty.v1.fixture';
     sessionStorage.setItem(emptyKey, String(Date.now()));
     syncHomeIntro(shell, 'fixture');
-    check(shell.querySelector('img') && shell.querySelector('small')?.textContent.includes('Avatare'),
+    check(intro.querySelector('img') && intro.querySelector('small')?.textContent.includes('Avatare'),
       'Confirmed empty directory has no onboarding');
     sessionStorage.removeItem(emptyKey);
     syncHomeIntro(shell, 'fixture');
-    check(!shell.querySelector('img, h1'), 'Expired empty state persisted');
+    check(!intro.querySelector('img, h1'), 'Expired empty state persisted');
     const owner = {project:'fixture',uid:'owner',login:1000};
     const save = (part,data) => sessionStorage.setItem('owner.start.v1.fixture.' + part,
       JSON.stringify({...owner,at:Date.now(),data}));

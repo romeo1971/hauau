@@ -1,9 +1,11 @@
-const {test,after}=require('node:test');
+const {test,before,after}=require('node:test');
 const assert=require('node:assert/strict');
 const {randomUUID}=require('node:crypto');
 const admin=require('firebase-admin');
 const {createOffer,consent,design,isLandingLive}=require('../lib/campaignOffers');
 const {mediaKey}=require('../lib/mediaPricing');
+const {localSaleRights}=require('./localMediaStripe.cjs');
+const {declareFixtureMusicRights}=require('./music_rights_fixture.cjs');
 const catalog=require('../lib/campaignCatalog');
 const {promotionAction}=require('../lib/promotions');
 const {settlePromotion}=require('../lib/campaignPayments');
@@ -11,6 +13,7 @@ const {settlePromotion}=require('../lib/campaignPayments');
 assert.match(process.env.FIRESTORE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
 admin.initializeApp({projectId:'demo-hauau-campaigns',storageBucket:'demo-hauau-campaigns.appspot.com'});
 const db=admin.firestore();
+before(()=>require('./localMediaStripe.cjs').seedLocalReferenceRates());
 after(()=>admin.app().delete());
 
 const {notifyCampaignInvitationChange,notifyCampaignConsentChange}=require('../lib/campaignInvitationChanges');
@@ -148,16 +151,21 @@ test('four owner messages, consent, separate payment states, timed publication a
   const owners=Array.from({length:4},()=>randomUUID());
   const items=owners.map(avatarId=>({avatarId,mediaId:'single',documentId:'single',mediaType:'audio'}));
   const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
-  const seller=localMediaSeller(),fan=db.collection('users').doc();
+  const fan=db.collection('users').doc();
+  const bucket=admin.storage().bucket();
+  const url=uid=>'gs://'+bucket.name+'/avatars/'+uid+'/audios/single';
   const seed=db.batch();
   seed.set(fan,{walletVersion:2,credits:1000});
 
   for(const [index,uid] of owners.entries()){
-    seed.set(db.doc('users/'+uid),seller);
+    seed.set(db.doc('users/'+uid),localMediaSeller());
     seed.set(db.doc('avatars/'+uid),{userId:uid,isPublic:true,name:'Artist '+index});
-    seed.set(db.doc('avatars/'+uid+'/audios/single'),{url:'https://example.invalid/'+uid,originalFileName:'Single '+index,price:3,currency:'EUR'});
+    await bucket.file('avatars/'+uid+'/audios/single').save('local song '+index,{resumable:false});
+    seed.set(db.doc('avatars/'+uid+'/audios/single'),{...localSaleRights(uid),url:url(uid),originalFileName:'Single '+index,price:3,currency:'EUR'});
   }
   await seed.commit();
+  await Promise.all(owners.map(uid=>declareFixtureMusicRights({sellerId:uid,avatarId:uid,documentId:'single',
+    mediaType:'audio',expectedUrl:url(uid)},{kind:'direct',territories:['WORLD']})));
   t.mock.method(catalog,'campaignRole',async uid=>uid==='curator'?'admin':'none');
   const act=(action,uid)=>promotionAction.run({data:{action,id},auth:uid?{uid}:undefined});
   const input={id,items,paid:true,design:{preset:'jazz-notes',title:'Session',description:'Live',color:'#ffc630',layout:'grid'},
@@ -218,7 +226,8 @@ test('four owner messages, consent, separate payment states, timed publication a
   assert.equal(new URL(cardParams.success_url).searchParams.get('campaign'),id);
   assert.ok(cardParams.success_url.includes('media_session={CHECKOUT_SESSION_ID}'));
   assert.equal(cardParams.expires_at,Math.floor(input.end/1000));
-  await checkout.handleMediaPurchaseWebhook(stripe.pay(card.sessionId),admin,stripe.client);
+  const paidCard=stripe.pay(card.sessionId);
+  await checkout.handleMediaPurchaseWebhook(paidCard,admin,stripe.client,paidCard.stripeAccount);
   assert.equal((await fan.collection('moments').get()).size,2);
   assert.equal((await ref.collection('sales').get()).size,2);
   await ref.update({end:Date.now()-1});
@@ -243,15 +252,22 @@ test('curation, actual recipients, 24-hour FIFO replacement, paid lineup and reu
   const items=avatarIds.map(avatarId=>({avatarId,documentId:'track',mediaId:'track',mediaType:'audio'}));
   const storageHost=process.env.FIREBASE_STORAGE_EMULATOR_HOST;
   if(storageHost)assert.match(storageHost,/^127\.0\.0\.1:\d+$/);
-  const trackUrl=i=>'gs://demo-hauau-campaigns.appspot.com/avatars/'+avatarIds[i]+'/track.mp3';
+  const trackUrl=i=>storageHost?'gs://demo-hauau-campaigns.appspot.com/avatars/'+avatarIds[i]+'/track.mp3':'https://example.invalid/'+avatarIds[i]+'/track.mp3';
   const batch=db.batch();
   for(const [n,uid] of owners.entries()){
     batch.set(db.doc('users/'+uid),{...localMediaSeller(),email:uid+'@example.invalid'});
     batch.set(db.doc('ownerStorage/'+uid),{plan:'month',paidUntil:now+60*day});
     batch.set(db.doc('avatars/'+avatarIds[n]),{userId:uid,firstName:'Pia',lastName:'Stahl',nickname:'Stage'+n,isPublic:true,avatarImageUrl:'https://example.invalid/avatar'});
-    batch.set(db.doc('avatars/'+avatarIds[n]+'/audios/track'),{originalFileName:'Track '+n,price:3,currency:'EUR',url:trackUrl(n),tags:['RareJazz'+n]});
+    batch.set(db.doc('avatars/'+avatarIds[n]+'/audios/track'),{...localSaleRights(uid),originalFileName:'Track '+n,price:3,currency:'EUR',url:trackUrl(n),tags:['RareJazz'+n]});
   }
   await batch.commit();
+  if(storageHost){
+    const {execFileSync}=require('node:child_process');
+    const track=execFileSync(require('ffmpeg-static'),['-loglevel','error','-f','lavfi','-i','sine=frequency=523:duration=8','-f','mp3','pipe:1']);
+    await Promise.all(avatarIds.map(id=>admin.storage().bucket().file('avatars/'+id+'/track.mp3').save(track,{resumable:false,contentType:'audio/mpeg'})));
+  }
+  await Promise.all(owners.map((uid,n)=>declareFixtureMusicRights({sellerId:uid,avatarId:avatarIds[n],documentId:'track',
+    mediaType:'audio',expectedUrl:trackUrl(n)},{kind:'direct',territories:['WORLD']})));
   t.mock.method(catalog,'campaignRole',async uid=>uid===adminId?'admin':'none');
   const act=(action,uid,extra={})=>promotionAction.run({data:{id,action,...extra},auth:uid?{uid}:undefined});
   const search=async query=>{
@@ -316,11 +332,7 @@ test('curation, actual recipients, 24-hour FIFO replacement, paid lineup and reu
   assert.equal(doc.get('status'),'funded');assert.match(doc.get('page.preset'),/^jazz-(poster|sleeve|notes)$/);
   assert.deepEqual(doc.get('items').map(i=>i.ownerId),owners.slice(2,4));assert.ok(isLandingLive(doc,input.start));
   assert.deepEqual(doc.get('adConnections'),{meta:'test-account-meta',tiktok:'test-account-tiktok'});
-  if(storageHost){
-    const {execFileSync}=require('node:child_process');
-    const track=execFileSync(require('ffmpeg-static'),['-loglevel','error','-f','lavfi','-i','sine=frequency=523:duration=8','-f','mp3','pipe:1']);
-    for(const i of [2,3])await admin.storage().bucket().file('avatars/'+avatarIds[i]+'/track.mp3').save(track,{contentType:'audio/mpeg'});
-  }else{
+  if(!storageHost){
     t.mock.method(require('../lib/campaignAdMedia'),'adAsset',async(_id,item)=>({key:mediaKey([item.version]),title:item.name,owner:item.owner}));
   }
   const {paidPromotion}=require('../lib/campaignDelivery');
@@ -418,6 +430,7 @@ test('one invitation and one per-slot checkout cover repeated files in their exa
   batch.set(db.doc('avatars/'+uid),{userId:uid,name:'Testavatar',isPublic:true});
   for(const f of files)batch.set(db.doc('avatars/'+uid+'/images/'+f.documentId),{url:'https://example.invalid/'+f.documentId,originalFileName:f.documentId,price:0});
   await batch.commit();
+  await Promise.all(files.map(f=>declareFixtureMusicRights({...f,sellerId:uid,expectedUrl:'https://example.invalid/'+f.documentId},{kind:'noMusic'})));
   const input={action:'createWithPlatformBudgets',id,seatLimit:4,items:files,genre:'pop',paid:true,priceRevision:0,facebookBudget:25000,instagramBudget:25000,tiktokBudget:50000,
     design:{title:'Platzprüfung',color:'#885577',layout:'grid'},deadline:now+day,start:now+4*day,end:now+11*day};
   const issue=(data,who=curator)=>paidPromotion.run({auth:{uid:who},data});
@@ -496,6 +509,8 @@ test('two owners confirm disjoint slot groups in reverse order without checkout'
     }
   }
   await seed.commit();
+  await Promise.all(items.map(item=>declareFixtureMusicRights({...item,sellerId:item.expectedOwnerId,
+    expectedUrl:'https://example.invalid/'+item.positions[0]},{kind:'noMusic'})));
   const act=(action,uid,extra={})=>promotionAction.run({data:{id,action,...extra},auth:uid?{uid}:undefined});
   await act('createWithPlacements',curator,{seatLimit:4,items,genre:'pop',paid:false,
     design:{title:'Freie Plätze',color:'#885577',layout:'grid'},deadline:now+day,start:now+2*day,end:now+4*day});
@@ -527,11 +542,15 @@ test('campaign interview shows up to five approved answers and plays the stored 
   await avatar.set({userId:uid,isPublic:true,nickname:'M',nicknamePublic:true,training:{voice:{cloneVoiceId:'existing-voice'}}});
   const file=avatar.collection('images').doc('photo');
   await file.set({url:'https://example.invalid/photo',originalFileName:'Photo',isFree:true});
+  await declareFixtureMusicRights({...media,sellerId:uid,expectedUrl:'https://example.invalid/photo'},{kind:'noMusic'});
   const stamp=(await file.get()).createTime,version=stamp.seconds+'.'+stamp.nanoseconds;
   const answers=avatar.collection('preparedAnswers');
   const base={ownerId:uid,scopeKey:scopeKey(media),sourceVersion:version,revision:1};
   const batch=db.batch();
   batch.set(answers.doc('product'),{...base,question:'Product?',answer:'Product answer'});
+  for(let i=0;i<5;i++){
+    batch.set(answers.doc('product'+i),{...base,question:'Product question '+i,answer:'Product answer '+i});
+  }
   for(let i=0;i<5;i++)batch.set(answers.doc('profile'+i),{...base,scopeKey:'avatar',sourceVersion:'avatar',question:'Profile '+i,answer:'Profile answer'});
   batch.set(answers.doc('stale'),{...base,sourceVersion:'older',question:'Old',answer:'Private'});
   batch.set(answers.doc('foreign'),{...base,ownerId:'elsewhere',question:'Foreign',answer:'Private'});
@@ -555,8 +574,9 @@ test('campaign interview shows up to five approved answers and plays the stored 
   const audio={item:media,answerId:'product',revision:1};
   await assert.rejects(act('campaignAnswerAudio',null,audio));
   const preview=await act('landing',uid,{includeDraftSlots:true});
-  assert.equal(preview.items.length,2);assert.equal(preview.items[0].questions.length,5);
-  assert.deepEqual(preview.items.map(i=>[i.cents,i.currency,i.creditPriceEurCents]),[[29,'eur',29],[29,'eur',29]]);
+  assert.equal(preview.items.length,2);
+  assert.deepEqual(preview.items[0].questions.map(q=>q.id),['product','product0','product1','product2','product3']);
+  assert.deepEqual(preview.items.map(i=>[i.cents,i.currency,i.creditPriceEurCents]),[[0,'eur',0],[0,'eur',0]]);
   assert.equal(preview.items[0].questions[0].id,'product');assert.equal(preview.items[0].publicName,'M');
   assert.equal(preview.items[0].questions[0].audio,true);assert.equal(preview.items[0].questions[1].audio,false);
   const signature=(await campaign.get()).get('signature');
@@ -607,12 +627,14 @@ test('public avatar audio guest checkout and recovery with a verified checkout a
     avatar.set({userId:artist,isPublic:true}),
     db.doc('users/'+artist).set(seller),
     db.doc('ownerStorage/'+artist).set({plan:'month',paidUntil:Date.now()+86400000}),
-    avatar.collection('audios').doc('song').set({url:'gs://'+object.bucket.name+'/'+object.name,originalFileName:'Song.mp3',price:2.99,currency:'EUR'}),
+    avatar.collection('audios').doc('song').set({...localSaleRights(artist),url:'gs://'+object.bucket.name+'/'+object.name,originalFileName:'Song.mp3',price:2.99,currency:'EUR'}),
     playlist.set({weeklySchedules:Array.from({length:7},(_,i)=>({weekday:i+1}))}),
     playlist.collection('timelineAssets').doc('song').set({type:'audio',mediaDocumentId:'song'}),
     entry.set({assetId:'song',order:0,activity:true}),
   ]);
   t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+  await declareFixtureMusicRights({sellerId:artist,avatarId:avatar.id,mediaType:'audio',documentId:'song',
+    expectedUrl:'gs://'+object.bucket.name+'/'+object.name},{kind:'direct',territories:['WORLD']});
   const line={avatarId:avatar.id,mediaId:'song',documentId:'song',mediaType:'audio',playlistId:'public',itemId:'song',
     currency:'eur',amount:299,sellerRevision:seller.sellerDisclosure.revision,deliveryConsent:'digital-media-v1'};
   const origin='http://127.0.0.1:19471',request={action:'startAvatarGuest',requestId:randomUUID(),
@@ -626,8 +648,8 @@ test('public avatar audio guest checkout and recovery with a verified checkout a
   assert.equal(stripe.sessions.size,1);
   const session={...stripe.pay([...stripe.sessions.keys()][0]),customer_details:{email}};
   t.mock.method(admin.auth(),'getUserByEmail',async()=>{throw Object.assign(Error('guest'),{code:'auth/user-not-found'});});
-  await settleCampaignCart(session,stripe.adapter);
-  await settleCampaignCart(session,stripe.adapter);
+  await settleCampaignCart(session,stripe.adapter,true);
+  await settleCampaignCart(session,stripe.adapter,true);
   const order=db.doc('campaignMediaOrders/'+first.order);
   assert.equal((await order.get()).get('claimedBy'),undefined);
   assert.equal((await order.get()).get('returnBase'),origin);
@@ -645,6 +667,37 @@ test('public avatar audio guest checkout and recovery with a verified checkout a
   assert.equal((await recover()).recovered,false);
   assert.equal((await moments.get()).size,1);
   assert.equal((await order.get()).get('claimedBy'),buyer);
+});
+
+test('a free product is available on its landing page without seller onboarding, Stripe or credits',async()=>{
+  const {startCampaignCart}=require('../lib/campaignCart');
+  const {readMediaOffer}=require('../lib/mediaPricing');
+  const {sourceVersion}=require('../lib/campaignSeats');
+  const avatar=db.collection('avatars').doc(),artist=db.collection('users').doc(),fan=db.collection('users').doc();
+  const campaign=db.collection('ownerCampaigns').doc(),file=avatar.collection('audios').doc('demo');
+  const asset=admin.storage().bucket().file(avatar.path+'/audio/demo.wav');
+  await asset.save('test song',{resumable:false,contentType:'audio/wav'});
+  const input={avatarId:avatar.id,mediaId:file.id,documentId:file.id,mediaType:'audio'};
+  await Promise.all([artist.set({}),fan.set({credits:0,walletVersion:2}),avatar.set({userId:artist.id,isPublic:true}),
+    db.doc('ownerStorage/'+artist.id).set({plan:'month',paidUntil:Date.now()+86400000}),
+    file.set({url:'gs://'+asset.bucket.name+'/'+asset.name,originalFileName:'Demo',isFree:true})]);
+  await declareFixtureMusicRights({...input,sellerId:artist.id,expectedUrl:'gs://'+asset.bucket.name+'/'+asset.name},
+    {kind:'direct',territories:['WORLD']});
+  const offer=await db.runTransaction(tx=>readMediaOffer(tx,input));
+  await campaign.set({published:true,status:'published',paid:false,start:Date.now()-1000,end:Date.now()+86400000,
+    owners:[artist.id],confirmed:[artist.id],items:[{...input,ownerId:artist.id,name:'Demo',version:sourceVersion(offer)}],page:{title:'Demo'}});
+  const landing=async()=>(await promotionAction.run({data:{action:'landing',id:campaign.id}})).items[0];
+  const free=await landing();
+  assert.deepEqual([free.cents,free.creditPriceEurCents,free.sellerReady],[0,0,true]);
+  const result=await startCampaignCart(fan.id,{campaignId:campaign.id,method:'credits',requestId:randomUUID(),
+    items:[{...input,amount:0,expectedCredits:0,currency:'eur'}]},()=>assert.fail('Free download must not contact Stripe'));
+  assert.ok(result.ok);
+  assert.equal((await fan.collection('moments').get()).size,1);
+  assert.equal((await fan.get()).get('credits'),0);
+  assert.equal((await artist.collection('sales').get()).size,0);
+  await file.update({isFree:false,price:0.13,currency:'EUR'});
+  const changed=await landing();
+  assert.deepEqual([changed.cents,changed.creditPriceEurCents,changed.sellerReady],[13,13,false]);
 });
 
 test('campaign media charge 19 community credits or the cash price with a 50-cent cart minimum',async t=>{
@@ -665,7 +718,8 @@ test('campaign media charge 19 community credits or the cash price with a 50-cen
     await object.save('local test image',{resumable:false,contentType:'image/jpeg'});
     const input={avatarId:avatar.id,mediaId:name,documentId:name,mediaType:'image'};
     await avatar.collection('images').doc(name).set({url:'gs://'+bucket.name+'/'+object.name,originalFileName:name+'.jpg',
-      ...(name==='first'&&{price:0.29,creditPriceEurCents:19})});
+      ...localSaleRights(owner),price:0.29,...(name==='first'&&{creditPriceEurCents:19})});
+    await declareFixtureMusicRights({...input,sellerId:owner,expectedUrl:'gs://'+bucket.name+'/'+object.name},{kind:'noMusic'});
     const offer=await db.runTransaction(tx=>readMediaOffer(tx,input));
     items.push({...input,ownerId:owner,name,version:sourceVersion(offer)});
     inputs.push({...input,amount:29,currency:'eur',expectedCredits:name==='first'?19:29,sellerRevision:seller.sellerDisclosure.revision,deliveryConsent:'digital-media-v1'});
@@ -674,7 +728,7 @@ test('campaign media charge 19 community credits or the cash price with a 50-cen
   const shop=await promotionAction.run({data:{action:'landing',id}});
   assert.deepEqual(shop.items.map(i=>[i.cents,i.creditPriceEurCents]),[[29,19],[29,29]]);
   const buy=(uid,method,lines,requestId=randomUUID())=>startCampaignCart(uid,{campaignId:id,method,items:lines,requestId,
-    expectedTotal:({50:76,58:84})[lines.reduce((sum,l)=>sum+l.amount,0)]},stripe.client);
+    expectedTotal:lines.reduce((sum,l)=>sum+l.amount,0)},stripe.client);
   await assert.rejects(buy(undefined,'credits',[inputs[0]]));
   await assert.rejects(buy(buyer,'credits',[{...inputs[0],expectedCredits:29}]),/MEDIA_PRICE_CHANGED/);
   await assert.rejects(buy(undefined,'stripe',[inputs[0]]),/0,50/);
@@ -689,17 +743,18 @@ test('campaign media charge 19 community credits or the cash price with a 50-cen
   await buy(undefined,'stripe',inputs,guestRequest);
   const session={...stripe.pay([...stripe.sessions.keys()][0]),customer_details:{email:'guest@example.invalid'}};
   t.mock.method(admin.auth(),'getUserByEmail',async()=>{throw Object.assign(new Error('Local guest'),{code:'auth/user-not-found'});});
-  assert.equal(session.amount_total,84);
-  await settleCampaignCart(session,stripe.adapter);
-  await settleCampaignCart(session,stripe.adapter);
+  assert.equal(session.amount_total,58);
+  await settleCampaignCart(session,stripe.adapter,true);
+  await settleCampaignCart(session,stripe.adapter,true);
   const cash=(await sales.where('method','==','stripe').get()).docs.map(d=>d.data());
   assert.equal(cash.length,2);
-  assert.ok(cash.every(s=>s.grossCents===29&&s.platformFeeCents===7));
-  assert.equal(cash.reduce((sum,s)=>sum+s.stripeFeeCents,0),0);
-  assert.equal(cash.reduce((sum,s)=>sum+s.netCents,0),44);
+  assert.ok(cash.every(s=>s.grossCents===29));
+  assert.deepEqual(cash.map(s=>s.platformFeeCents).sort(),[3,4]);
+  assert.equal(cash.reduce((sum,s)=>sum+s.stripeFeeCents,0),31);
+  assert.equal(cash.reduce((sum,s)=>sum+s.netCents,0),20);
   const settlement=await db.doc('mediaChargeSettlements/ch_'+session.id).get();
-  assert.equal(settlement.get('processingCents'),26);
-  assert.equal(settlement.get('actualStripeFeeCents'),31);
+  assert.equal(settlement.get('processingCents'),undefined);
+  assert.equal(settlement.get('actualStripeFeeCents'),undefined);
 
   const {campaignMediaCheckout}=require('../lib/campaignCart');
   const {campaignFile}=require('../lib/campaignDownloads');
@@ -737,25 +792,29 @@ test('campaign media charge 19 community credits or the cash price with a 50-cen
     assert.equal((await delivery.get()).get('count'),1);
     assert.equal((await delivery.collection('receipts').get()).size,1);
   }
-  await avatar.collection('images').doc('first').update({price:0.50});
+  await avatar.collection('images').doc('first').update({currency:'CHF'});
+  const partial=await promotionAction.run({data:{action:'landing',id}});
+  assert.deepEqual(partial.items.map(i=>[i.documentId,i.position,i.cents,i.currency]),[['second',2,29,'eur']]);
+  await avatar.collection('images').doc('first').update({price:0.50,currency:'EUR'});
   const updated=await promotionAction.run({data:{action:'landing',id}});
   assert.equal(updated.items[0].cents,50);
   assert.equal(updated.items[0].creditPriceEurCents,19);
   await buy(undefined,'stripe',[{...inputs[0],amount:50}]);
-  assert.equal([...stripe.sessions.values()].at(-1).amount_total,76);
+  assert.equal([...stripe.sessions.values()].at(-1).amount_total,50);
   const {reconcileSaleEvent}=require('../lib/mediaSettlementAdjustments');
   const charge='ch_'+session.id;
-  for(const [i,amount] of [-1,-83].entries()){
+  for(const [i,amount] of [-1,-57].entries()){
     const id='re_local_'+i;
-    const event={type:'refund.updated',data:{object:{object:'refund',id,charge}}};
-    const client={refunds:{retrieve:async()=>({charge,status:'succeeded',balance_transaction:{
-      id:'balance_'+id,amount,currency:'eur',fee:0,source:id,type:'refund'}})}};
-    await reconcileSaleEvent(event,client);
-    await reconcileSaleEvent(event,client);
+    const event={id:'evt_'+id,type:'refund.updated',data:{object:{object:'refund',id,charge}}};
+    stripe.refunds.set(id,{id,object:'refund',charge,currency:'eur',metadata:i?{}:{hauau_line:'0'},amount:-amount,status:'succeeded',balance_transaction:{
+      id:'balance_'+id,amount,currency:'eur',fee:0,fee_details:[],source:id,type:'refund'}});
+    await reconcileSaleEvent(event,stripe.adapter);
+    await reconcileSaleEvent(event,stripe.adapter);
   }
   const reversed=(await sales.where('method','==','stripe').get()).docs;
-  assert.ok(reversed.every(doc=>doc.get('reversedGrossCents')===29&&doc.get('sellerEarnings')===0));
-  assert.equal((await settlement.ref.get()).get('processingChange'),-26);
+  assert.ok(reversed.every(doc=>doc.get('reversedGrossCents')===29));
+  assert.equal(reversed.reduce((total,doc)=>total+doc.get('netCents'),0),-31);
+  assert.equal((await settlement.ref.get()).get('processingChange')??0,0);
 });
 
 test('each published position is a separately billable and downloadable product even with repeated files',async t=>{
@@ -778,11 +837,12 @@ test('each published position is a separately billable and downloadable product 
   for(const name of ['a','b']){
     const file=bucket.file('avatars/'+avatar.id+'/images/'+name+'.jpg');
     await file.save('original '+name,{resumable:false,contentType:'image/jpeg'});
-    b.set(avatar.collection('images').doc(name),{originalFileName:name+'.jpg',url:'gs://'+bucket.name+'/'+file.name,price:.29,creditPriceEurCents:19});
+    b.set(avatar.collection('images').doc(name),{...localSaleRights(owner),originalFileName:name+'.jpg',url:'gs://'+bucket.name+'/'+file.name,price:.29,creditPriceEurCents:19});
   }
   await b.commit();
   const products=await Promise.all(['a','b'].map(async name=>{
     const ref={avatarId:avatar.id,mediaType:'image',documentId:name,mediaId:name};
+    await declareFixtureMusicRights({...ref,sellerId:owner,expectedUrl:'gs://'+bucket.name+'/avatars/'+avatar.id+'/images/'+name+'.jpg'},{kind:'noMusic'});
     const o=await db.runTransaction(tx=>readMediaOffer(tx,ref));
     return {...ref,version:sourceVersion(o),ownerId:owner,name:name+'.jpg'};
   }));
@@ -794,7 +854,7 @@ test('each published position is a separately billable and downloadable product 
     sellerRevision:i.sellerDisclosure.revision,deliveryConsent:'digital-media-v1'}));
   assert.deepEqual(entries.map(i=>[i.position,i.version]),lineup.map((item,i)=>[i+1,item.version]));
   const start=(uid,method,items,requestId=randomUUID(),confirmRepeat=false)=>startCampaignCart(uid,
-    {campaignId:campaign.id,requestId,items,method,confirmRepeat,expectedTotal:84},stripe.client);
+    {campaignId:campaign.id,requestId,items,method,confirmRepeat,expectedTotal:items.reduce((sum,item)=>sum+item.amount,0)},stripe.client);
   await assert.rejects(start(buyer,'credits',[entries[0],entries[0]]),/mehrfach/);
   await assert.rejects(start(buyer,'credits',[entries[0],{...entries[1],position:undefined}]),/Platzzuordnung/);
   await assert.rejects(start(buyer,'credits',[{...entries[0],position:3}]),/Platz/);
@@ -810,7 +870,7 @@ test('each published position is a separately billable and downloadable product 
   await assert.rejects(start(buyer,'credits',entries.slice(0,3),request),/geändert/);
   assert.equal((await db.doc('users/'+buyer).get()).get('credits'),174);
   await assert.rejects(start(buyer,'credits',[entries[1]]),e=>e.details?.reason==='recent_purchase');
-  async function checkGrants(uid,positions,order){
+  async function checkGrants(uid,positions,order,fees){
     const buyerRef=db.doc('users/'+uid),receiptIds=new Set();
     for(const [index,position] of positions.entries()){
       const lineId=order+'_'+index,moment=await buyerRef.collection('moments').doc(lineId).get();
@@ -820,33 +880,33 @@ test('each published position is a separately billable and downloadable product 
       assert.equal(receipt.get('momentId'),lineId);
       receiptIds.add(receipt.id);
       const sellerSale=await db.doc('users/'+owner+'/sales/'+lineId).get();
-      assert.deepEqual([sellerSale.get('position'),sellerSale.get('platformFeeCents')],[position,7]);
+      assert.deepEqual([sellerSale.get('position'),sellerSale.get('platformFeeCents')],[position,fees[index]]);
     }
     assert.equal(receiptIds.size,positions.length);
   }
-  await checkGrants(buyer,[1,2,3,4],credits.order);
+  await checkGrants(buyer,[1,2,3,4],credits.order,[2,2,2,2]);
   const cardId=randomUUID(),chosen=[entries[1],entries[0]];
   const card=await start(undefined,'stripe',chosen,cardId);
   assert.deepEqual(await start(undefined,'stripe',chosen.reverse(),cardId),card);
   const session={...stripe.pay([...stripe.sessions.keys()][0]),customer_details:{email:'slot-buyer@example.invalid'}};
-  assert.equal(session.amount_total,84);
+  assert.equal(session.amount_total,58);
   t.mock.method(admin.auth(),'getUserByEmail',async()=>{throw Object.assign(Error('Guest'),{code:'auth/user-not-found'});});
-  await settleCampaignCart(session,stripe.adapter);
-  await settleCampaignCart(session,stripe.adapter);
+  await settleCampaignCart(session,stripe.adapter,true);
+  await settleCampaignCart(session,stripe.adapter,true);
   const claim=()=>claimCart(guest,card.order,'slot-buyer@example.invalid');
   const items=(await claim()).items;
   assert.deepEqual(items.map(i=>[i.index,i.position]),[[0,1],[1,2]]);
   assert.deepEqual((await claim()).items,items);
-  await checkGrants(guest,[1,2],card.order);
+  await checkGrants(guest,[1,2],card.order,[4,3]);
   const member=randomUUID();
   await db.doc('users/'+member).set({walletVersion:2,credits:0});
   const memberCart=await start(member,'stripe',entries.slice(2));
   const memberSession=stripe.pay([...stripe.sessions.keys()].at(-1));
-  await settleCampaignCart(memberSession,stripe.adapter);
-  await settleCampaignCart(memberSession,stripe.adapter);
-  await checkGrants(member,[3,4],memberCart.order);
+  await settleCampaignCart(memberSession,stripe.adapter,true);
+  await settleCampaignCart(memberSession,stripe.adapter,true);
+  await checkGrants(member,[3,4],memberCart.order,[4,3]);
   const repeats=await start(buyer,'credits',[entries[1]],randomUUID(),true);
-  await checkGrants(buyer,[2],repeats.order);
+  await checkGrants(buyer,[2],repeats.order,[7]);
   for(const index of [0,1]){
     const args={order:card.order,index};
     const {attempt}=await campaignFile(guest,{...args,action:'begin'});

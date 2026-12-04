@@ -5,7 +5,7 @@ import {isLiveAvatar} from './avatarPublication';
 import {HttpsError} from 'firebase-functions/v2/https';
 import {clean} from './campaignCatalog';
 import {prices,discountCents} from './campaignPrices';
-import {mediaKey,MediaOffer,campaignPrice,readMediaOffer,validMediaId} from './mediaPricing';
+import {currentMediaCurrency,mediaKey,MediaOffer,readMediaOffer,validMediaId} from './mediaPricing';
 import {openApplications,inviteApplicants,requestItem} from './campaignApplications';
 import {sourceVersion,capacity,candidatesOf,initialSeat,invitationMedia,mySeat,ownerQuote,validatePositions,isRound,poolCollection,randomPreset,reservationDay,seatsOf,updatePoolChoice,writeSeats} from './campaignSeats';
 import {getAutomaticRevision} from './adConnections';
@@ -179,15 +179,18 @@ export async function inviteMore(uid:string,data:any){
   });
 }
 
-export async function currentItems(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.DocumentSnapshot, publicRelease=true,items:any[]=c.get('items'),checkSeller=false) {
-  const offers=(await Promise.all(items.map(i=>readMediaOffer(tx,i)))).map(campaignPrice);
-  if(offers.some((o,i)=>sourceVersion(o)!==items[i].version || o.avatar.get('deleting'))) throw problem('Selected media changed.');
-  if(publicRelease && offers.some(o=>!isLiveAvatar(o.avatar)))
+export async function currentItems(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.DocumentSnapshot, publicRelease=true,items:any[]=c.get('items'),checkSeller=false,displayPublished=false) {
+  const offers=await Promise.all(items.map(i=>readMediaOffer(tx,i,displayPublished?'historical':'offer')));
+  const available=offers.filter(o=>currentMediaCurrency(o.currency));
+  if(offers.some((o,i)=>currentMediaCurrency(o.currency)&&(sourceVersion(o)!==items[i].version || o.avatar.get('deleting')))) throw problem('Selected media changed.');
+  if(publicRelease && available.some(o=>!isLiveAvatar(o.avatar)))
     throw problem('Die ausgewählten Avatare müssen live sein.');
+  if(publicRelease && (await Promise.all(available.map(o=>publicMusicOffer(tx,o)))).some(rights=>!rights))
+    throw problem('Die Musikrechte eines ausgewählten Angebots sind noch nicht für die Veröffentlichung geklärt.');
   if(checkSeller){
     for(const offer of offers.filter(o=>o.cents>0)){
       const profile=(await tx.get(c.ref.firestore.doc('users/'+offer.sellerId))).data();
-      requireReadySeller(profile);
+      requireReadySeller(profile,offer);
       if(!publicSeller(profile?.sellerDisclosure))throw problem('Für den Sofortkauf müssen die Verkäuferangaben vollständig sein.');
     }
   }
@@ -285,3 +288,4 @@ export async function consent(uid:string,id:string,signature:string,reply:'accep
     return {paid:c.get('paid')===true};
   });
 }
+import {publicMusicOffer} from './mediaMusicLicense';

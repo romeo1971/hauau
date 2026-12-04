@@ -5408,13 +5408,17 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
   String _paymentMethod = 'credits'; // 'credits' oder 'stripe'
   bool get _sellerReady =>
       widget.isFree || widget.occurrence?['sellerReady'] == true;
+  bool get _licensedMusic => widget.occurrence?['musicTdmReserved'] == true;
 
   @override
   void initState() {
     super.initState();
-    // Auto-select: Stripe wenn >= 2€, sonst Credits
     if (!widget.isFree &&
-        mediaCardAvailable(widget.price, widget.media.currency)) {
+        mediaCardAvailable(
+          widget.price,
+          widget.media.currency,
+          licensedMusic: _licensedMusic,
+        )) {
       _paymentMethod = 'stripe';
     }
   }
@@ -5697,6 +5701,10 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
             textAlign: TextAlign.center,
           ),
 
+          if (widget.occurrence?['musicTdmReserved'] == true)
+            SelectableText(
+              "${context.watch<LocalizationService>().t('campaignShop.musicTdm')} · kontakt@gema.de",
+            ),
           if (!widget.isFree)
             SellerOfferDetails(widget.occurrence?['sellerDisclosure'] as Map?),
           if (!widget.isFree && _sellerReady)
@@ -5731,7 +5739,7 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
                       'media.noCreditPrice',
                     )
                   : '${widget.media.priceInCredits} Credits',
-              enabled: widget.media.priceInCredits != null,
+              enabled: !_licensedMusic && widget.media.priceInCredits != null,
             ),
 
             const SizedBox(height: 8),
@@ -5741,9 +5749,14 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
               method: 'stripe',
               icon: Icons.credit_card,
               title: 'Kreditkarte (Stripe)',
-              subtitle:
-                  'Mindestbetrag: 2,00 ${mediaCurrencySymbol(widget.media.currency)}',
-              enabled: mediaCardAvailable(widget.price, widget.media.currency),
+              subtitle: _licensedMusic
+                  ? 'Mindestbetrag: 0,50 €'
+                  : 'Mindestbetrag: 2,00 ${mediaCurrencySymbol(widget.media.currency)}',
+              enabled: mediaCardAvailable(
+                widget.price,
+                widget.media.currency,
+                licensedMusic: _licensedMusic,
+              ),
             ),
           ],
         ],
@@ -5772,7 +5785,8 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
                   _isProcessing ||
                       !_sellerReady ||
                       (_paymentMethod == 'credits' &&
-                          widget.media.priceInCredits == null) ||
+                          (_licensedMusic ||
+                              widget.media.priceInCredits == null)) ||
                       (!widget.isFree && !_accepted)
                   ? null
                   : _handlePurchase,

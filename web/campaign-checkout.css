@@ -33,6 +33,7 @@ main { flex: 1; padding-block: clamp(20px, 4vw, 46px); }
 #checkout-title, #checkoutAccount h2 { margin: 0 0 1rem; color: var(--ink); font-size: clamp(1.7rem, 3.4vw, 2.5rem); font-weight: 800; line-height: 1.12; letter-spacing: -.05em; }
 .checkout-body { display: grid; gap: 1.25rem; }
 .checkout-order { min-width: 0; }
+.checkout-lines li[hidden] { display: none; }
 .checkout-order > small:not([hidden]) { display: block; }
 .checkout-lines { list-style: none; margin: 0; padding: 0; border-block-start: 1px solid var(--line); }
 .checkout-lines li { display: flex; align-items: center; gap: .65rem; padding: .38rem 0; border-block-end: 1px solid var(--line); }

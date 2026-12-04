@@ -15,6 +15,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../services/localization_service.dart';
 import '../web/web_helpers.dart' as web;
 import 'avatar_bookmark.dart';
+import '../services/owner_start_session.dart';
 
 typedef _Doc = DocumentReference<Map<String, dynamic>>;
 
@@ -80,9 +81,12 @@ class CommunityActions extends StatefulWidget {
     required this.socialButton,
     required this.fanclubButton,
     required this.privateChat,
+    required this.openTimeline,
+    required this.openFanclub,
   });
   static const double captionHeight = 78;
   final String avatarId, heading, bio;
+  final VoidCallback openTimeline, openFanclub;
   final bool privateChat;
   final Widget timeline, socialButton, fanclubButton;
   final AvatarFavoriteButton favorite;
@@ -312,6 +316,10 @@ class _CommunityActionsState extends State<CommunityActions> {
       request = m['request'] as int;
       if (!_current) throw StateError('Session ended');
       switch (m['action']) {
+        case 'timeline':
+          if (!_expanded && !widget.privateChat) widget.openTimeline();
+        case 'fanclub':
+          if (!_expanded && !widget.privateChat) widget.openFanclub();
         case 'ready':
           break;
         case 'favorite':
@@ -554,6 +562,14 @@ class _CommunityActionsState extends State<CommunityActions> {
       'mail': loc.t('campaignShop.email'),
       'captionMore': mat.moreButtonTooltip,
     };
+    final owner = currentOwnerLogin();
+    final railLogin = owner == null || owner.login == null
+        ? ''
+        : jsonEncode({
+            'project': owner.project,
+            'uid': owner.uid,
+            'login': owner.login,
+          });
     final favoriteColors = AvatarFavoriteButton.gradientOf(context).colors;
     String cssColor(Color color) =>
         '#${color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
@@ -598,6 +614,7 @@ class _CommunityActionsState extends State<CommunityActions> {
                   offstage: _expanded,
                   child: CommunitySurface(
                     htmlSource: html,
+                    captionAvatar: widget.avatarId,
                     state: jsonEncode({
                       'captionOnly': true,
                       'heading': widget.heading,
@@ -657,6 +674,10 @@ class _CommunityActionsState extends State<CommunityActions> {
                               listenable: widget.favorite.favorites,
                               builder: (_, _) => CommunitySurface(
                                 htmlSource: html,
+                                railAvatar: widget.privateChat
+                                    ? null
+                                    : widget.avatarId,
+                                railLogin: railLogin,
                                 state: jsonEncode({
                                   ...state,
                                   'favoriteSelected': widget.favorite.favorites
@@ -664,6 +685,15 @@ class _CommunityActionsState extends State<CommunityActions> {
                                   'favoriteSaving': widget.favorite.favorites
                                       .saving(widget.avatarId),
                                   'favoriteEnabled': widget.favorite.enabled,
+                                  'heartConfirmed': _liked != null,
+                                  'railConfirmed':
+                                      !_signed ||
+                                      (_liked != null &&
+                                          _data != null &&
+                                          widget.favorite.favorites.ready &&
+                                          !widget.favorite.favorites.saving(
+                                            widget.avatarId,
+                                          )),
                                 }),
                                 onMessage: _message,
                               ),

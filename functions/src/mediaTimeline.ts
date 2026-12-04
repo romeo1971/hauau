@@ -1,9 +1,12 @@
 import {publicSeller} from './sellerDisclosure';
+import {isDirectChargeProfile} from './directChargeAccount';
+import {hasSellerFeeConsent} from './sellerFees';
 import {projectPublicAvatar} from './publicAvatarDirectory';
 import {isLiveAvatar} from './avatarPublication';
 import * as admin from 'firebase-admin';
 import { https } from 'firebase-functions/v1';
-import { historicalMatch, mediaCandidates, mediaFolders, mediaPrice, MediaType, validMediaId as validKey } from './mediaPricing';
+import { hasSaleRights,historicalMatch, isBundleOnly, mediaCandidates, mediaFolders, mediaKey, mediaPrice, MediaType, releaseDetails,storedMediaOffer, validMediaId as validKey } from './mediaPricing';
+import {publicMusicOffer} from './mediaMusicLicense';
 import { storageObjectPath } from './mediaDeletion';
 
 export function separatePreviewUrl(value: unknown, original: string): string | null {
@@ -78,16 +81,13 @@ function mediaLink(item: FirebaseFirestore.DocumentData, asset?: FirebaseFiresto
 }
 
 export function sellerReadyForSales(profile: FirebaseFirestore.DocumentData | undefined) {
-  if (!profile?.payoutsEnabled || profile.sellerDisconnecting || !profile.stripeConnectAccountId) return false;
-  const address = profile.address ?? {};
-  const fullName = [profile.firstName,profile.lastName].filter(Boolean).join(' ');
-  const fields = [(profile.businessType==='company' && (profile.businessName || profile.companyName)) || fullName || profile.displayName || profile.name,
-    ...['street', 'postalCode', 'city', 'country'].map(key =>
-      (profile.businessType==='company' && profile['business'+key[0].toUpperCase()+key.slice(1)]) || address[key] || profile[key])];
-  return fields.every(value => typeof value === 'string' && value.trim().length > 0);
+  if (!hasSellerFeeConsent(profile)) return false;
+  if (profile?.sellerDeclaration?.version!=='seller-professional-v1' || !profile.payoutsEnabled || profile.sellerDisconnecting || !profile.stripeConnectAccountId) return false;
+  return publicSeller(profile.sellerDisclosure)?.kind==='trader';
 }
 
-export function requireReadySeller(profile: FirebaseFirestore.DocumentData | undefined) {
+export function requireReadySeller(profile: FirebaseFirestore.DocumentData | undefined, offer:{saleRights:boolean}) {
+  if(!offer.saleRights)throw new https.HttpsError('failed-precondition','Die Verkaufsrechte für diese Datei müssen bestätigt werden.');
   if (!sellerReadyForSales(profile)) {
     throw new https.HttpsError('failed-precondition', 'Der Anbieter muss zuerst sein Auszahlungskonto und seine Verkäuferdaten vervollständigen.');
   }
@@ -172,7 +172,8 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
   const sellerTerms = Promise.resolve(seller).then(doc => {
     const data = !wanted && validKey(sellerId) ? doc?.data() : undefined;
     const sellerDisclosure = publicSeller(data?.sellerDisclosure);
-    return {sellerDisclosure, sellerReady: !!sellerDisclosure && sellerReadyForSales(data)};
+    return {sellerDisclosure, sellerReady: !!sellerDisclosure && sellerReadyForSales(data),
+      directReady:isDirectChargeProfile(data) && data?.stripeConnectStatus==='active'};
   });
   const details = Promise.all([sellerTerms, ...history] as const);
   const result: any[] = [];
@@ -185,7 +186,7 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
     if (window && !pageItems) continue;
     const p = playlist.data()!;
     const occurrences = playlist.ref.collection('timelineItems');
-    const [[{sellerDisclosure, sellerReady}], confirmed, items] = await Promise.all([details,
+    const [[{sellerDisclosure, sellerReady,directReady}], confirmed, items] = await Promise.all([details,
       Promise.all(confirmationLists.splice(0).map(ref =>
         tx.get(ref.collection('confirmedItems').where('userId', '==', uid)))),
       pageItems ?? (specified ? tx.get(occurrences.doc(input.itemId)).then(doc => [doc]) : tx.get(occurrences.orderBy('order')).then(q => q.docs)),
@@ -280,7 +281,10 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
         if (error instanceof https.HttpsError && error.code === 'failed-precondition') continue;
         throw error;
       }
-      const restricted = !owner && price.cents > 0;
+      const bundleOnly=isBundleOnly(m);
+      const rights=owner?{musicTdmReserved:false}:await publicMusicOffer(tx,storedMediaOffer(avatar,found.doc,found.type,price),bundleOnly);
+      if(!rights)continue;
+      const restricted = !owner && (price.cents > 0 || bundleOnly);
       const thumb = restricted ? separatePreviewUrl(m.thumbUrl, m.url) : m.thumbUrl ?? null;
       const covers = (Array.isArray(m.coverImages) ? m.coverImages : []).flatMap(c => {
         if (!c) return [];
@@ -288,14 +292,16 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
         const url = separatePreviewUrl(c.url, m.url), thumbUrl = separatePreviewUrl(c.thumbUrl, m.url);
         return url || thumbUrl ? [{url:url ?? thumbUrl, thumbUrl:thumbUrl ?? url, aspectRatio:c.aspectRatio ?? 1, index:c.index ?? 0}] : [];
       });
-      const url = owner || !price.cents ? m.url : found.type === 'image' ? thumb : '';
+      const url = !restricted ? m.url : found.type === 'image' ? thumb : '';
       result.push({playlistId: playlist.id, itemId: snap.id, order: item.order ?? 0,
-        avatarName,
-        sellerReady,...(price.cents>0 && sellerDisclosure && {sellerDisclosure}),
+        avatarName,sellerKey:mediaKey(['storefront',sellerId]),...(rights.musicTdmReserved&&{musicTdmReserved:true}),
+        ...(bundleOnly&&{bundleOnly}),sellerReady:!bundleOnly && (!price.cents || (sellerReady && hasSaleRights(m,sellerId))),
+        cardSellerReady:!bundleOnly && sellerReady && directReady && hasSaleRights(m,sellerId),...(price.cents>0 && sellerDisclosure && {sellerDisclosure}),
         minDropdown: (typeof item.delaySec === 'number' && item.delaySec > 0
           ? Math.max(1, Math.round(item.delaySec / 60)) : item.minDropdown ?? item.minutes ?? 1), timelineLoop: p.timelineLoop === true,
         timelineShowAsDuration: p.timelineShowAsDuration === true, documentId: found.doc.id,
         media: {id: m.id || found.doc.id, avatarId: avatar.id, type: found.type,
+          ...releaseDetails(m),...(bundleOnly&&{bundleOnly}),...(rights.musicTdmReserved&&{musicTdmReserved:true}),
           url: url || '', thumbUrl: thumb, originalFileName: m.originalFileName ?? null,
           aspectRatio: m.aspectRatio ?? null, durationMs: m.durationMs ?? null,
           coverImages: covers, price: price.price, currency: price.currency, creditPriceEurCents:price.credits,

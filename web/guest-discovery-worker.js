@@ -1,6 +1,7 @@
 // One tab keeps its public directory subscription and nearby pages during a refresh.
 let project, pivot, revision, selected, stopWatch, closeTimer, version = 0;
 const sdk = new URL(location.href).searchParams.get('sdk');
+const target = new URL(location.href).searchParams.get('avatar');
 const localCounts = ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(location.href).hostname)
   ? {worker:performance.timeOrigin, pages:0, posters:0} : null;
 const ports = new Set(), pages = new Map(), pending = new Map();
@@ -53,22 +54,33 @@ async function announce(port) {
   port.photoVersion = version;
 }
 
+async function publicPage(data) {
+  const response = await fetch('https://us-central1-' + project + '.cloudfunctions.net/getPublicAvatars', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({data})
+  });
+  if (!response.ok) throw Error('Public feed ' + response.status);
+  return (await response.json()).result;
+}
+
 async function read(cursor) {
   if (pages.has(cursor)) return pages.get(cursor);
   if (pending.has(cursor)) return pending.get(cursor);
   const generation = version;
   const request = (async () => {
     if (localCounts) localCounts.pages++;
-    const response = await fetch('https://us-central1-' + project + '.cloudfunctions.net/getPublicAvatars', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({data:{discoverFrom:pivot, ...(cursor && {after:cursor})}})
-    });
-    if (!response.ok) throw Error('Public feed ' + response.status);
-    const {result} = await response.json();
+    const requestedAt = Date.now();
+    const [result, clip] = await Promise.all([
+      publicPage(target ? {id:target} : {discoverFrom:pivot, ...(cursor && {after:cursor})}),
+      target ? publicPage({id:target, feedVideo:true}).catch(() => null) : null,
+    ]);
     if (generation !== version) throw Error('Directory changed');
     const page = {items:result.items.filter(row => row.isPublic === true), next:result.next || null};
-    for (const row of page.items) delete row.privateChatForMs;
-    for (let i = page.items.length - 1; i > 0; --i) {
+    for (const row of page.items) {
+      if (target !== null && row.privateChatForMs > 0) row.privateChatUntilMs = requestedAt + row.privateChatForMs;
+      if (row.hasFeedVideo && row.id === target && clip?.items?.[0]?.id === target) row.feedVideoUrl = clip.items[0].feedVideoUrl;
+      delete row.privateChatForMs;
+    }
+    for (let i = target === null ? page.items.length - 1 : 0; i > 0; --i) {
       const j = Math.floor(Math.random() * (i + 1));
       [page.items[i], page.items[j]] = [page.items[j], page.items[i]];
     }
@@ -135,7 +147,8 @@ function start(binding, saved) {
     pending.clear();
     const saved = restore;
     restore = null;
-    if (saved && revision && saved.revision === revision && saved.active?.page) {
+    if (saved && revision && saved.revision === revision && saved.active?.page &&
+        (!target || saved.active.page.items.every(row => row.isPublic === true && row.id === target))) {
       pages.set(saved.active.cursor, saved.active.page);
       selected = saved.selected;
     } else {

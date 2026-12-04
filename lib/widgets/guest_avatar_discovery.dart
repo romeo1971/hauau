@@ -10,14 +10,17 @@ import 'chat_hero_video.dart';
 
 /// One homepage visit and the discovery feed opened from it share this state.
 class GuestAvatarDiscovery {
-  final pages = PublicAvatarService.discovery();
+  final String? directAvatar;
+  final PublicAvatarPages pages;
   final videos = HeroVideoCache();
   final _clips = Expando<Future<String?>>();
   final _posters = <String>{};
   AvatarData? _first;
   String? avatarId;
-  GuestAvatarDiscovery() {
-    final id = web.guestFeedSelected;
+  bool? restoredPhotos;
+  GuestAvatarDiscovery({this.directAvatar})
+    : pages = PublicAvatarService.discovery(id: directAvatar) {
+    final id = web.guestFeedSelected(directAvatar);
     if (id != null && id.isNotEmpty) select(id);
   }
   HeroMediaPosition position = HeroMediaPosition();
@@ -28,6 +31,7 @@ class GuestAvatarDiscovery {
     web.selectGuestFeedAvatar(id);
     position = HeroMediaPosition();
     final saved = web.guestFeedResume(id);
+    restoredPhotos = saved?['photos'] as bool?;
     position.photoUrl = saved?['photo'] as String?;
     final seconds = saved?['seconds'];
     if (saved?['video'] case final String video

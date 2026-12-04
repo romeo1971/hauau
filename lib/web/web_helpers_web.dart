@@ -22,6 +22,19 @@ export 'profile_clip_surface_web.dart' show profileClipSurface;
 export 'profile_image_scroll_region_web.dart' show profileImageScrollRegion;
 export 'guest_reload_video_web.dart' show hasGuestReloadVideo, reloadHeroVideo;
 
+Future<String?> releaseLocaleCatalog(String path) async {
+  final release = html.document.documentElement?.dataset['hauauRelease'];
+  if (release == null || release.isEmpty) return null;
+  final uri = Uri.parse(
+    html.document.baseUri ?? Uri.base.toString(),
+  ).resolve('assets/$path').replace(queryParameters: {'v': release});
+  try {
+    return await html.HttpRequest.getString(uri.toString());
+  } on Object {
+    return null;
+  }
+}
+
 void openOwnerMenuPage(Uri destination) {
   html.window.parent?.postMessage({
     'ownerMenuPage': destination.toString(),
@@ -702,6 +715,99 @@ class _BrowserNavigationBarState extends State<BrowserNavigationBar> {
   }
 }
 
+@JS('hauauRenderProfilePart')
+external JSFunction? get _renderProfilePart;
+bool get usesBrowserProfile => _renderProfilePart != null;
+
+class BrowserProfilePart extends StatefulWidget {
+  const BrowserProfilePart({
+    super.key,
+    required this.part,
+    required this.data,
+    required this.initialHeight,
+    this.onAction,
+  });
+  final String part;
+  final Map<String, Object?> data;
+  final double initialHeight;
+  final VoidCallback? onAction;
+  @override
+  State<BrowserProfilePart> createState() => _BrowserProfilePartState();
+}
+
+class _BrowserProfilePartState extends State<BrowserProfilePart> {
+  web.HTMLElement? _slot;
+  web.ResizeObserver? _observer;
+  double? _height;
+  bool _active = false;
+
+  late final JSFunction _activate = ((JSAny? event) {
+    if (mounted && _active) widget.onAction?.call();
+  }).toJS;
+
+  void _sync() {
+    final slot = _slot;
+    if (slot == null) return;
+    slot.inert = !_active;
+    _renderProfilePart?.callAsFunction(
+      null,
+      slot,
+      widget.part.toJS,
+      {...widget.data, 'direction': Directionality.of(context).name}.jsify(),
+      _active && widget.onAction != null ? _activate : null,
+    );
+  }
+
+  @override
+  void dispose() {
+    _observer?.disconnect();
+    _slot?.firstElementChild?.remove();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _active =
+        ModalRoute.isCurrentOf(context) != false &&
+        TickerMode.valuesOf(context).enabled;
+    _sync();
+    return SizedBox(
+      width: double.infinity,
+      height: _height ?? widget.initialHeight,
+      child: HtmlElementView.fromTagName(
+        tagName: 'div',
+        onElementCreated: (element) {
+          if (!mounted) return;
+          final slot = _slot = element as web.HTMLElement;
+          slot.style.width = '100%';
+          _sync();
+          final content = slot.firstElementChild;
+          if (content == null) return;
+          _observer = web.ResizeObserver(
+            ((
+                  JSArray<web.ResizeObserverEntry> entries,
+                  web.ResizeObserver observer,
+                ) {
+                  if (!mounted || !slot.isConnected || slot.clientWidth == 0) {
+                    return;
+                  }
+                  final height = content
+                      .getBoundingClientRect()
+                      .height
+                      .toDouble();
+                  if (height > 0 &&
+                      height != (_height ?? widget.initialHeight)) {
+                    setState(() => _height = height);
+                  }
+                })
+                .toJS,
+          )..observe(content);
+        },
+      ),
+    );
+  }
+}
+
 @JS('hauauRenderAvatarList')
 external JSFunction? get _avatarListRenderer;
 
@@ -801,13 +907,17 @@ Map<String, dynamic>? guestFeedResume(String id) {
 }
 
 @JS('hauauGuestWatch')
-external JSFunction? _guestWatch(JSString project, JSFunction callback);
+external JSFunction? _guestWatch(
+  JSString project,
+  JSFunction callback,
+  JSString? avatar,
+);
 @JS('hauauGuestRead')
-external JSPromise<JSString> _guestRead(JSString? after);
+external JSPromise<JSString> _guestRead(JSString? after, JSString? avatar);
 @JS('hauauGuestInitial')
-external JSString _guestInitial();
+external JSString _guestInitial(JSString? avatar);
 @JS('hauauGuestSelected')
-external JSString _guestSelected();
+external JSString _guestSelected(JSString? avatar);
 @JS('hauauGuestOpenShare')
 external JSBoolean _openGuestShare(
   JSString id,
@@ -842,10 +952,14 @@ external void _guestSelect(JSString id);
 @JS('hauauGuestClip')
 external void _guestClip(JSString id, JSString url);
 
-String? get guestFeedInitial =>
-    globalContext.has('hauauGuestInitial') ? _guestInitial().toDart : null;
-String? get guestFeedSelected =>
-    globalContext.has('hauauGuestSelected') ? _guestSelected().toDart : null;
+String? guestFeedInitial([String? avatar]) =>
+    globalContext.has('hauauGuestInitial')
+    ? _guestInitial(avatar?.toJS).toDart
+    : null;
+String? guestFeedSelected([String? avatar]) =>
+    globalContext.has('hauauGuestSelected')
+    ? _guestSelected(avatar?.toJS).toDart
+    : null;
 String guestFeedPoster(String url) =>
     globalContext.has('hauauGuestPoster') ? _guestPoster(url.toJS).toDart : url;
 void selectGuestFeedAvatar(String id) {
@@ -856,7 +970,7 @@ void rememberGuestClip(String id, String url) {
   if (globalContext.has('hauauGuestClip')) _guestClip(id.toJS, url.toJS);
 }
 
-Stream<bool>? watchGuestFeed(String project) {
+Stream<bool>? watchGuestFeed(String project, [String? avatar]) {
   if (!globalContext.has('hauauGuestWatch')) return null;
   final events = StreamController<bool>();
   var served = false;
@@ -871,6 +985,7 @@ Stream<bool>? watchGuestFeed(String project) {
         events.add(true);
       }
     }).toJS,
+    avatar?.toJS,
   );
   if (stop == null) {
     events.close();
@@ -880,8 +995,11 @@ Stream<bool>? watchGuestFeed(String project) {
   return events.stream;
 }
 
-Future<Map<String, dynamic>> readGuestFeed(String? after) async =>
-    jsonDecode((await _guestRead(after?.toJS).toDart).toDart)
+Future<Map<String, dynamic>> readGuestFeed(
+  String? after, [
+  String? avatar,
+]) async =>
+    jsonDecode((await _guestRead(after?.toJS, avatar?.toJS).toDart).toDart)
         as Map<String, dynamic>;
 
 bool get hasHomeStart => html.document.getElementById('home-start') != null;
@@ -1043,12 +1161,71 @@ List<String> sessionKeys(String prefix) {
   }
 }
 
+/// Decode the profile image once and keep only the pixels needed in the card.
+Future<Uint8List?> readProfileThumbnail(String url) async {
+  final image = html.ImageElement()..crossOrigin = 'anonymous';
+  final ready = Completer<void>();
+  final load = image.onLoad.listen((_) {
+    if (!ready.isCompleted) ready.complete();
+  });
+  final error = image.onError.listen((_) {
+    if (!ready.isCompleted) {
+      ready.completeError(StateError('Portrait unavailable'));
+    }
+  });
+  try {
+    image.src = url;
+    await ready.future.timeout(const Duration(seconds: 12));
+    if (image.naturalWidth <= 0 || image.naturalHeight <= 0) return null;
+    const w = 120, h = 214;
+    final scale = math.max(w / image.naturalWidth, h / image.naturalHeight);
+    final canvas = html.CanvasElement(width: w, height: h);
+    final width = image.naturalWidth * scale,
+        height = image.naturalHeight * scale;
+    canvas.context2D.drawImageScaled(
+      image,
+      (w - width) / 2,
+      (h - height) / 2,
+      width,
+      height,
+    );
+    return Uri.parse(
+      canvas.toDataUrl('image/jpeg', 0.9),
+    ).data?.contentAsBytes();
+  } catch (_) {
+    return null;
+  } finally {
+    await load.cancel();
+    await error.cancel();
+    image.removeAttribute('src');
+  }
+}
+
 String? getSessionStorage(String key) {
   try {
     return html.window.sessionStorage[key];
   } catch (e) {
     // Fallback bei Browser-Einschränkungen (Private Mode, etc.)
     return null;
+  }
+}
+
+@JS('hauauBindProfileReload')
+external void _bindProfileReload(
+  JSString project,
+  JSString uid,
+  JSNumber login,
+  JSFunction? current,
+);
+
+void bindProfileReload(
+  String project,
+  String uid,
+  int login,
+  bool Function()? current,
+) {
+  if (globalContext.has('hauauBindProfileReload')) {
+    _bindProfileReload(project.toJS, uid.toJS, login.toJS, current?.toJS);
   }
 }
 

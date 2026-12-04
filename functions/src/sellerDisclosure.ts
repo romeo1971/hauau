@@ -1,6 +1,8 @@
 import * as admin from 'firebase-admin';
 import {HttpsError,onCall} from 'firebase-functions/v2/https';
 import {createHash} from 'crypto';
+import {verifiedSellerEmail} from './sellerOnboarding';
+import {hasSellerFeeConsent,sellerFeeVersion,sellerFeeTextLocale} from './sellerFees';
 
 export type SellerDisclosure = {
   kind:'private'|'trader'; name:string; revision:string;
@@ -36,15 +38,54 @@ export function quotedSeller(profile:FirebaseFirestore.DocumentData|undefined,re
 export const setSellerDisclosure=onCall({region:'us-central1'},async({auth,data})=>{
   if(!auth)throw new HttpsError('unauthenticated','Sign in.');
   const party=publicSeller(data?.party);
-  if(!party || data?.publish!==true) throw new HttpsError('invalid-argument','Confirm complete seller information.');
+  if(party?.kind!=='trader' || data?.publish!==true) throw new HttpsError('invalid-argument','Confirm complete seller information.');
   const profile=admin.firestore().collection('users').doc(auth.uid);
   return profile.firestore.runTransaction(async tx=>{
     const current=await tx.get(profile);
     if(!current.exists) throw new HttpsError('not-found','Profile unavailable.');
+    await verifiedSellerEmail(auth.uid,party.email);
     const previous=publicSeller(current.get('sellerDisclosure'));
-    if(previous?.revision===party.revision)return {revision:party.revision};
+    const stored=current.get('sellerDeclaration');
+    const receipts=profile.collection('sellerDeclarations');
+    // Restoring a profile document does not remove its declaration receipts.
+    const declaration=stored ?? (await tx.get(receipts.orderBy('at','desc').limit(1))).docs[0]?.data();
+    const sameParty=declaration?.version==='seller-professional-v1' &&
+      declaration.name===party.name && (declaration.register??'')===(party.register??'');
+    if(stored && sameParty && previous?.revision===party.revision && hasSellerFeeConsent(current.data()))return {revision:party.revision};
     if((previous?.revision??null)!==(data.previousRevision??null))throw new HttpsError('aborted','Seller details changed.');
-    tx.update(profile,{sellerDisclosure:party,sellerDisclosureConfirmedAt:admin.firestore.FieldValue.serverTimestamp()});
+    const at=admin.firestore.FieldValue.serverTimestamp();
+    if(declaration && !sameParty)
+      throw new HttpsError('failed-precondition','The confirmed legal seller cannot be changed.');
+    const feeReceipt=profile.collection('sellerFeeDeclarations').doc(sellerFeeVersion);
+    if(!hasSellerFeeConsent(current.data()) && !(await tx.get(feeReceipt)).exists){
+      const input=data.fees;
+      const locale=sellerFeeTextLocale(input?.locale,input?.text);
+      if(input?.version!==sellerFeeVersion || input.accepted!==true || !locale)
+        throw new HttpsError('failed-precondition','Bitte bestätige die Verkaufsgebühren.');
+      tx.create(feeReceipt,{uid:auth.uid,name:party.name,version:sellerFeeVersion,accepted:true,
+        commissionPercent:10,minimumCommissionCents:7,paymentFees:'allocated_actual_stripe_fee',gema:'as_applicable',
+        commissionRounding:'ceil_minor_unit_per_seller_basket',minimumScope:'seller_subtotal',minimumFxRate:'pre_checkout_ecb',
+        licenseRounding:'sum_exact_work_royalties_then_ceil_per_seller',
+        roundingDifference:'additional_platform_fee',textHash:createHash('sha256').update(input.text).digest('hex'),
+        statement:"Ich akzeptiere die folgenden Abzüge vom Verkaufserlös. hauau erhält 10 % der Bruttosumme der Artikel des jeweiligen Verkäufers im Warenkorb, mindestens 0,07 €. GEMA-Beträge und Mindestvergütungen werden je Werk berechnet. Pro Verkäufer werden Provision und Lizenzsumme jeweils einmal auf volle Cent aufgerundet. Die GEMA erhält den exakten Lizenzbetrag. Rundungsdifferenzen erhält hauau. Die tatsächliche Stripe-Zahlungsgebühr wird im Verhältnis der Verkaufssummen auf die Verkäufer verteilt. Für die Umrechnung des Mindestbetrags gilt der vor dem Checkout festgelegte EZB-Kurs.",
+        locale,text:input.text,at});
+    }
+    if(!declaration){
+      const input=data.declaration;
+      if(input?.version!=='seller-professional-v1' || input.accepted!==true ||
+        typeof input.text!=='string' || input.text.length<15 || input.text.length>1500 ||
+        typeof input.locale!=='string' || !/^[a-z]{2}(-[A-Za-z]+)?$/.test(input.locale))
+        throw new HttpsError('failed-precondition','Confirm the professional seller declaration.');
+      const receipt=receipts.doc();
+      const evidence={uid:auth.uid,accepted:true,version:input.version,locale:input.locale,text:input.text,
+        statement:'Ich bestätige, dass ich auf hauau im Rahmen meiner selbstständigen beruflichen oder gewerblichen Tätigkeit verkaufe oder dazu berechtigt bin, für das angegebene Unternehmen zu verkaufen.',
+        name:party.name,register:party.register??'',receipt:receipt.id,at};
+      tx.create(receipt,evidence);
+      tx.update(profile,{sellerDeclaration:{...evidence,feeVersion:sellerFeeVersion}});
+    }else if(!stored || !hasSellerFeeConsent(current.data())){
+      tx.update(profile,{sellerDeclaration:{...declaration,feeVersion:sellerFeeVersion}});
+    }
+    tx.update(profile,{sellerDisclosure:party,sellerDisclosureConfirmedAt:at});
     return {revision:party.revision};
   });
 });

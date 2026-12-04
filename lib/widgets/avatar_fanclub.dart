@@ -3,28 +3,67 @@ import 'package:provider/provider.dart';
 
 import '../services/localization_service.dart';
 import 'avatar_toolbar.dart';
+import 'community_surface_native.dart'
+    if (dart.library.html) 'community_surface_web.dart';
 
-class FanclubPortrait extends StatelessWidget {
-  const FanclubPortrait({super.key, required this.photo, this.diameter = 42});
-  final String? photo;
+class FanclubPortrait extends StatefulWidget {
+  const FanclubPortrait({
+    super.key,
+    required this.photo,
+    this.avatarId,
+    this.sourcePhoto,
+    this.diameter = 42,
+  });
+  final String? photo, avatarId, sourcePhoto;
   final double diameter;
 
   @override
-  Widget build(BuildContext context) => CircleAvatar(
-    radius: diameter / 2,
-    backgroundColor: Colors.white,
-    child: CircleAvatar(
-      radius: diameter / 2 - 1.5,
-      backgroundColor: const Color(0xff393939),
-      foregroundImage: photo == null ? null : NetworkImage(photo!),
-      onForegroundImageError: photo == null ? null : (_, _) {},
-      child: Icon(
-        Icons.person_outline,
-        size: diameter * 0.57,
-        color: Colors.white,
-      ),
-    ),
+  State<FanclubPortrait> createState() => _FanclubPortraitState();
+}
+
+class _FanclubPortraitState extends State<FanclubPortrait> {
+  Widget? _startup;
+  @override
+  void initState() {
+    super.initState();
+    _capture();
+  }
+
+  void _capture() => _startup = startupFanclubPortrait(
+    widget.avatarId,
+    widget.sourcePhoto,
+    widget.diameter,
   );
+  @override
+  void didUpdateWidget(FanclubPortrait old) {
+    super.didUpdateWidget(old);
+    if (old.avatarId != widget.avatarId ||
+        old.sourcePhoto != widget.sourcePhoto ||
+        old.diameter != widget.diameter) {
+      _capture();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final diameter = widget.diameter, photo = widget.photo;
+    return _startup ??
+        CircleAvatar(
+          radius: diameter / 2,
+          backgroundColor: Colors.white,
+          child: CircleAvatar(
+            radius: diameter / 2 - 1.5,
+            backgroundColor: const Color(0xff393939),
+            foregroundImage: photo == null ? null : NetworkImage(photo),
+            onForegroundImageError: photo == null ? null : (_, _) {},
+            child: Icon(
+              Icons.person_outline,
+              size: diameter * 0.57,
+              color: Colors.white,
+            ),
+          ),
+        );
+  }
 }
 
 class AvatarFanclubProfile extends StatelessWidget {

@@ -99,6 +99,8 @@ dependencies:
   googleapis: ^15.0.0
   googleapis_auth: ^2.0.0
   video_trimmer: 6.0.0
+  country_picker: ^2.0.28
+  phone_numbers_parser: ^9.2.4
 
 dependency_overrides:
 

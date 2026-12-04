@@ -23,10 +23,13 @@ import 'package:image/image.dart' as img;
 import '../widgets/custom_price_field.dart';
 import '../widgets/custom_currency_select.dart';
 import '../widgets/media_price_editor.dart';
+import '../services/avatar_bundle_service.dart';
+import 'avatar_bundle_editor.dart';
 import 'dart:ui' as ui;
 import '../services/media_service.dart';
 import '../services/gallery_media_upload.dart';
 import '../widgets/gallery_storage_usage.dart';
+import '../services/media_rights.dart';
 import '../services/gallery_upload_recovery.dart';
 import '../services/avatar_section_session.dart';
 import '../services/firebase_storage_service.dart';
@@ -43,7 +46,8 @@ import 'package:video_player/video_player.dart';
 import '../services/doc_thumb_service.dart';
 import '../widgets/media/gallery_audio_controls.dart';
 import '../models/media_money.dart';
-import 'package:audioplayers/audioplayers.dart';
+import 'package:audioplayers/audioplayers.dart' hide Source;
+import 'package:just_audio/just_audio.dart' as probe;
 import '../theme/app_theme.dart';
 import '../widgets/video_player_widget.dart';
 import '../widgets/media/gallery_video_poster.dart';
@@ -324,6 +328,23 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
               .replaceAll('.', ','),
         ),
     };
+    Map<String, Map<String, dynamic>>? priceChanges() {
+      final changes = <String, Map<String, dynamic>>{};
+      for (final type in types.keys) {
+        final amount = parseMediaPrice(controllers[type]!.text);
+        if (amount == null) return null;
+        final patch = changedGlobalPriceFields(
+          previous[type],
+          enabled: enabled[type]!,
+          amount: amount,
+          currency: currencies[type]!,
+        );
+        if (!validGlobalPriceChange(patch, currencies[type]!)) return null;
+        if (patch.isNotEmpty) changes[type] = patch;
+      }
+      return changes;
+    }
+
     var saving = false;
     final route = DialogRoute<void>(
       context: context,
@@ -449,28 +470,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                     borderColor: Colors.white24,
                   ),
                   ElevatedButton(
-                    onPressed:
-                        saving ||
-                            controllers.values.any(
-                              (c) => parseMediaPrice(c.text) == null,
-                            )
+                    onPressed: saving || priceChanges() == null
                         ? null
                         : () async {
                             if (saving || !_currentLoad(generation)) return;
-                            final changes = <String, Map<String, dynamic>>{};
-                            for (final type in types.keys) {
-                              final amount = parseMediaPrice(
-                                controllers[type]!.text,
-                              );
-                              if (amount == null) return;
-                              final patch = changedGlobalPriceFields(
-                                previous[type],
-                                enabled: enabled[type]!,
-                                amount: amount,
-                                currency: currencies[type]!,
-                              );
-                              if (patch.isNotEmpty) changes[type] = patch;
-                            }
+                            final changes = priceChanges();
+                            if (changes == null) return;
                             if (changes.isEmpty) {
                               Navigator.pop(ctx);
                               return;
@@ -479,15 +484,27 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                             FocusScope.of(ctx).unfocus();
                             final beforeSave = _globalPricing;
                             try {
-                              await FirebaseFirestore.instance
+                              final ref = FirebaseFirestore.instance
                                   .collection('avatars')
-                                  .doc(avatarId)
-                                  .update({
-                                    for (final entry in changes.entries)
-                                      for (final field in entry.value.entries)
-                                        'globalPricing.${entry.key}.${field.key}':
-                                            field.value,
-                                  });
+                                  .doc(avatarId);
+                              final activating = changes.keys.any(
+                                (type) =>
+                                    enabled[type] == true &&
+                                    (parseMediaPrice(controllers[type]!.text) ??
+                                            0) >
+                                        0,
+                              );
+                              if (activating &&
+                                  !await MediaRights.ensureSeller(ctx)) {
+                                if (ctx.mounted) setLocal(() => saving = false);
+                                return;
+                              }
+                              await ref.update({
+                                for (final entry in changes.entries)
+                                  for (final field in entry.value.entries)
+                                    'globalPricing.${entry.key}.${field.key}':
+                                        field.value,
+                              });
                               if (_currentLoad(generation)) {
                                 setState(() {
                                   if (identical(_globalPricing, beforeSave)) {
@@ -2111,6 +2128,24 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
+  Future<Duration?> _localTrackDuration(XFile file) async {
+    final player = probe.AudioPlayer(
+      handleInterruptions: false,
+      handleAudioSessionActivation: false,
+    );
+    try {
+      return await (kIsWeb
+              ? player.setUrl(file.path)
+              : player.setFilePath(file.path))
+          .timeout(const Duration(seconds: 4));
+    } catch (_) {
+      // Some local players cannot read the container. The server checks its original.
+      return null;
+    } finally {
+      await player.dispose();
+    }
+  }
+
   void _rememberUpload(AvatarMedia media) {
     // A live snapshot may already contain this item, including its first poster.
     if (_items.any(media.isSameItem)) return;
@@ -2341,6 +2376,19 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           onPressed: () => HomeNavigationScreenState.returnToAvatars(context),
         ),
         actions: [
+          IconButton(
+            tooltip: loc.t('gallery.bundle.bundles'),
+            icon: const Icon(Icons.library_music_outlined),
+            onPressed: _loading || _effectiveAvatarId.isEmpty
+                ? null
+                : () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => AvatarBundleEditor(
+                        service: AvatarBundleService(_effectiveAvatarId),
+                      ),
+                    ),
+                  ),
+          ),
           IconButton(
             tooltip: 'Globaler Preis',
             onPressed: _loading || _effectiveAvatarId.isEmpty
@@ -3132,6 +3180,23 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     final name =
         originalName ?? (source.name.isEmpty ? fallbackName : source.name);
     final ext = GalleryMediaUpload.extension(name);
+    final duration = type == AvatarMediaType.audio
+        ? await _localTrackDuration(source)
+        : null;
+    if (!mounted || !_currentLoad(generation)) return null;
+    // Container estimates may include encoder padding. Let the server decide
+    // close calls from the decoded samples.
+    if (duration != null &&
+        duration >
+            GalleryMediaUpload.maxTrackDuration +
+                const Duration(milliseconds: 100)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        buildErrorSnackBar(
+          '$name · ${context.read<LocalizationService>().t('music.trackLimit')}',
+        ),
+      );
+      return null;
+    }
     final collection = _mediaSvc.collection(avatarId, type);
     final upload = GalleryMediaUpload(
       avatarId: avatarId,
@@ -3151,6 +3216,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       url: '',
       originalFileName: name,
       createdAt: upload.createdAt,
+      durationMs: duration?.inMilliseconds,
       coverImages: type == AvatarMediaType.audio ? const [] : null,
       aspectRatio: type == AvatarMediaType.video
           ? await _videoAspectRatio(source)
@@ -3180,6 +3246,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         if (type == AvatarMediaType.document) 'ext': ext,
       },
     );
+    if (!mounted || !_currentLoad(generation)) return null;
+    final rights = await MediaRights.ask(
+      context,
+      name,
+      paid: _priceFor(draft).amount > 0,
+    );
+    if (rights == null || !_currentLoad(generation)) return null;
     String? sourceChecksum;
     bool reserved = false;
     bool transferStarted = false;
@@ -3212,7 +3285,13 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                         : await md5.bind(source.openRead()).first)
                     .bytes,
               );
-              await recovery.reserve(upload, draft, size, sourceChecksum!);
+              await recovery.reserve(
+                upload,
+                draft,
+                size,
+                sourceChecksum!,
+                rights: rights,
+              );
               reserved = true;
             }
             if (!_currentLoad(generation)) {
@@ -3271,6 +3350,17 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       } catch (error) {
         if (!mounted || !_currentLoad(generation)) return null;
         final loc = context.read<LocalizationService>();
+        if (GalleryUploadRecovery.rejectedTrack(error)) {
+          if (reserved) await recovery.cancel(upload);
+          if (mounted && _currentLoad(generation)) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              buildErrorSnackBar(
+                '$name · ${loc.t(GalleryUploadRecovery.trackErrorKey(error))}',
+              ),
+            );
+          }
+          return null;
+        }
         if (error is FirebaseException && error.code == 'resource-exhausted') {
           if (reserved) await recovery.cancel(upload);
           if (!mounted || !_currentLoad(generation)) return null;
@@ -4791,12 +4881,24 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       final original = media.type == AvatarMediaType.image
           ? storageFolder.child('recrop_$version.jpg')
           : null;
+      if (!mounted) return;
+      final rights = original == null
+          ? null
+          : await MediaRights.ask(
+              context,
+              media.originalFileName ?? media.id,
+              paid: _priceFor(media).amount > 0,
+            );
+      if (original != null && (rights == null || !_currentLoad(generation))) {
+        return;
+      }
       final job = await MediaRevision.start(
         avatarId: avatarId,
         id: version,
         collection: folder,
         documentId: media.documentId,
         paths: [thumb.fullPath, if (original != null) original.fullPath],
+        rights: rights,
       );
       try {
         final metadata = SettableMetadata(
@@ -4840,6 +4942,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           tx.update(doc, {
             'thumbUrl': thumbnailUrl,
             if (original != null) ...{
+              ...job.evidence(tx, replacement!),
               'url': replacement,
               'storagePath': original.fullPath,
               'cropSourceUrl': media.url,
@@ -4985,7 +5088,43 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     if (!_pendingPrices.add(key)) return false;
     try {
       final before = _items.firstWhere(media.isSamePriceSource);
-      await _mediaSvc.savePrice(media, changes);
+      final standard = _globalPricing[media.type.name] as Map?;
+      final after = AvatarMedia.fromMap({...before.toMap(), ...changes});
+      final price = after.resolvePrice(standard);
+      if (!supportedMediaCurrency(price.currency) &&
+          changes['isFree'] != true) {
+        return false;
+      }
+      final paid = price.amount > 0;
+      final switched = paid && before.resolvePrice(standard).amount == 0;
+      MediaRights? rights;
+      final downgraded =
+          !paid &&
+          before.resolvePrice(standard).amount > 0 &&
+          changes.isNotEmpty;
+      if (downgraded) changes = {...changes, 'saleSuspended': true};
+      if (changes.isEmpty ||
+          switched ||
+          paid &&
+              !before.hasSaleRightsFor(_galleryUid) &&
+              changes.keys.any(
+                (key) => key != 'releaseDate' && key != 'explicitContent',
+              )) {
+        rights = await MediaRights.ask(
+          context,
+          before.originalFileName ?? before.id,
+          paid: true,
+        );
+        if (rights == null || !_currentLoad(generation)) return false;
+      }
+      await _mediaSvc.savePrice(media, changes, rights: rights);
+      final persisted = rights == null
+          ? null
+          : (await _mediaSvc
+                    .collection(media.avatarId, media.type)
+                    .doc(media.documentId)
+                    .get(const GetOptions(source: Source.server)))
+                .data();
       if (!mounted || !_currentLoad(generation)) return false;
       final index = _items.indexWhere(media.isSamePriceSource);
       if (index < 0) return false;
@@ -4993,6 +5132,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           ? AvatarMedia.fromMap({
               ..._items[index].toMap(),
               ...changes,
+              ...?persisted,
             }, documentId: media.documentId)
           : _items[index];
       setState(() => _items[index] = saved);
@@ -5047,6 +5187,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           }
           return MediaPriceDialog(
             media: current,
+            sellerUid: _galleryUid,
             standard: _globalPricing[current.type.name],
             draft: draft,
             preview:
@@ -5885,6 +6026,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
                   it.priceSourceVersion,
                 )),
                 media: it,
+                sellerUid: _galleryUid,
                 standard: _globalPricing[it.type.name],
                 draft: _audioPriceDrafts.putIfAbsent((
                   it.documentId,

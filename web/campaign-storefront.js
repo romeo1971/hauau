@@ -1,6 +1,5 @@
 import {node,el,button,invoke} from './promotion-client.js';
-import {recentGuestItem,rememberCartOrder,completeCartOrder} from './campaign-cart.js';
-import {euroOrder} from './campaign-euro-price.js';
+import {hasCartPrice,recentGuestItem,rememberCartOrder,completeCartOrder} from './campaign-cart.js';
 import {styleMediaDialog,bindMediaDismiss} from './campaign-look.js';
 
 // A storefront keeps a short-lived preview per file so repeated placements share one read.
@@ -127,30 +126,83 @@ export function bindLandingMedia(){
   document.addEventListener('visibilitychange',()=>{if(document.hidden)pause();});
   window.addEventListener('pagehide',pause);
 }
+function checkoutItems(items,accepted){
+  return items.map(i=>({avatarId:i.avatarId,documentId:i.documentId,mediaId:i.mediaId,mediaType:i.mediaType,position:i.position,version:i.version,amount:i.cents,currency:i.currency,
+    expectedCredits:i.creditPriceEurCents,...(i.cents>0&&{sellerRevision:i.sellerDisclosure?.revision}),
+    ...(accepted&&i.cents>0&&{deliveryConsent:i.sellerDisclosure?.kind==='private'?'digital-private-v1':'digital-media-v1'})}));
+}
+function sourceTotals(items){
+  const totals={};
+  for(const item of items)if(item.cents>0)totals[item.currency]=(totals[item.currency]||0)+item.cents;
+  return totals;
+}
+export async function quoteCart(items,campaignId,uid,labels={},force=false){
+  const lines=checkoutItems(items,false);
+  const key='hauau.currentCartQuote',scope=JSON.stringify([campaignId,uid,lines]);
+  function valid(quote){
+    if(!quote||!['eur','usd'].includes(quote.chargeCurrency)||typeof quote.quoteId!=='string'||!quote.quoteId||
+        !Number.isSafeInteger(quote.expiresAt)||quote.expiresAt<=Date.now()||!Number.isSafeInteger(quote.chargeTotalMinor)||
+        quote.chargeTotalMinor<=0||!Array.isArray(quote.items)||quote.items.length!==lines.length)return false;
+    const seen=new Set();
+    return quote.items.every(row=>{
+      const line=lines[row?.index];
+      if(!Number.isInteger(row?.index)||!line||seen.has(row.index)||row.currency!==line.currency||row.amountMinor!==line.amount||
+          !Number.isSafeInteger(row.chargeMinor)||row.chargeMinor<0||(line.amount===0)!==(row.chargeMinor===0)||
+          (line.currency===quote.chargeCurrency&&row.chargeMinor!==line.amount))return false;
+      seen.add(row.index);return true;
+    })&&quote.items.reduce((sum,row)=>sum+row.chargeMinor,0)===quote.chargeTotalMinor;
+  }
+  if(!force){
+    try{const saved=JSON.parse(sessionStorage.getItem(key));if(saved?.scope===scope&&valid(saved.quote))return saved.quote;}catch{}
+  }
+  const quote=await invoke('campaignMediaCheckout',{action:'basketQuote',source:'campaign',origin:location.origin,campaignId,
+    items:lines,expectedTotals:sourceTotals(items)});
+  if(!valid(quote))throw Error(labels['campaignShop.unavailable']);
+  try{sessionStorage.setItem(key,JSON.stringify({scope,quote}));}catch{}
+  return quote;
+}
 export function cartPayment(items,campaignId,uid,labels={}){
-  const input=items.map(i=>({avatarId:i.avatarId,documentId:i.documentId,mediaId:i.mediaId,mediaType:i.mediaType,position:i.position,version:i.version,amount:i.cents,currency:i.currency,
-    expectedCredits:i.creditPriceEurCents,...(i.cents>0&&{sellerRevision:i.sellerDisclosure?.revision,deliveryConsent:i.sellerDisclosure?.kind==='private'?'digital-private-v1':'digital-media-v1'})}));
-  return async function pay(method){
-    const expectedTotal=method==='stripe'?euroOrder(items)?.total:undefined;
-    const key='hauau.cart.attempt.'+JSON.stringify([campaignId,uid,method,input,...(expectedTotal?[expectedTotal]:[])]);
+  const input=checkoutItems(items,true);
+  return async function pay(method,quote){
+    if(!items.length||!items.every(hasCartPrice))throw Error(labels['campaignShop.unavailable']);
+    const key='hauau.cart.attempt.'+JSON.stringify([campaignId,uid,method,input]);
     let requestId=sessionStorage.getItem(key);
     if(!requestId){requestId=crypto.randomUUID();sessionStorage.setItem(key,requestId);}
     try{
       const repeatPrompt=name=>window.confirm(name+' — '+(labels['campaignShop.repeat']||'In den letzten fünf Minuten gekauft. Erneut kaufen?'));
       const recent=!uid&&recentGuestItem(items);
       if(recent&&!repeatPrompt(recent.name))return;
-      const start=confirmRepeat=>invoke('campaignMediaCheckout',{action:'start',campaignId,method,requestId,items:input,confirmRepeat,...(expectedTotal&&{expectedTotal})});
+      let basket;
+      if(method==='stripe'){
+        if(!quote||quote.expiresAt<=Date.now())throw Object.assign(Error(labels['timeline.cartUpdated']||labels['campaignShop.unavailable']),{details:{reason:'quote_expired'}});
+        const tokenKey=key+'.resume';
+        let resumeToken=sessionStorage.getItem(tokenKey);
+        if(!resumeToken){
+          resumeToken=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
+          sessionStorage.setItem(tokenKey,resumeToken);
+        }
+        basket={action:'basketStart',source:'campaign',origin:location.origin,resumeToken,expectedTotals:sourceTotals(items),
+          quoteId:quote.quoteId,chargeCurrency:quote.chargeCurrency};
+      }
+      const start=confirmRepeat=>invoke('campaignMediaCheckout',{action:'start',campaignId,method,requestId,items:input,confirmRepeat,...basket});
       let result;
       try{result=await start(!!recent);}catch(error){
         if(error.details?.reason!=='recent_purchase')throw error;
         if(!repeatPrompt(error.details.name))return;
         result=await start(true);
       }
-      if(expectedTotal&&result.quotedTotal!==expectedTotal)throw Error(labels['campaignShop.unavailable']||'Bitte die Kasse neu laden.');
+      if(basket){
+        if(!/^[a-f0-9]{64}$/.test(result.basket))throw Error(labels['campaignShop.unavailable']);
+        rememberCartOrder(result.basket,key,items,!uid,campaignId);
+        sessionStorage.setItem('hauau.cart.activeBasket.'+campaignId,JSON.stringify({basket:result.basket,uid}));
+        sessionStorage.setItem('hauau.basket.resume.'+result.basket,basket.resumeToken);
+        location.assign('/promotion.html?basket='+result.basket);
+        return true;
+      }
       rememberCartOrder(result.order,key,items,!uid,campaignId);
-      if(result.url){const url=new URL(result.url);if(url.protocol!=='https:')throw Error('Ungültiger Checkout.');location.assign(url.href);return true;}
+      if(result.url){const url=new URL(result.url);if(url.origin!=='https://checkout.stripe.com')throw Error('Ungültiger Checkout.');location.assign(url.href);return true;}
       if(!result.ok)throw Error('Zahlung noch offen.');
-      completeCartOrder(result.order);location.assign('/promotion.html?order='+encodeURIComponent(result.order));return true;
-    }catch(e){if(e.code==='functions/failed-precondition')sessionStorage.removeItem(key);throw e;}
+      completeCartOrder(result.order);location.assign('/promotion.html?order='+encodeURIComponent(result.order)+'&campaign='+encodeURIComponent(campaignId));return true;
+    }catch(e){if(e.details?.reason==='checkout_expired')sessionStorage.removeItem(key);throw e;}
   };
 }

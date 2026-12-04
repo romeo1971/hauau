@@ -1,3 +1,4 @@
+import 'media_rights.dart';
 import 'media_revision.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/media_models.dart';
@@ -180,28 +181,40 @@ class MediaService {
 
   Future<void> savePrice(
     AvatarMedia expected,
-    Map<String, dynamic> changes,
-  ) async {
+    Map<String, dynamic> changes, {
+    MediaRights? rights,
+  }) async {
     final ref = collection(
       expected.avatarId,
       expected.type,
     ).doc(expected.documentId);
     final stamp = expected.mediaCreatedAt;
+    final editsPrice = changes.keys.any(
+      const {
+        'price',
+        'currency',
+        'isFree',
+        'useGlobalPrice',
+        'creditPriceEurCents',
+      }.contains,
+    );
     final visual =
         expected.type == AvatarMediaType.image ||
         expected.type == AvatarMediaType.video;
-    if (stamp != null && !visual) {
+    if (stamp != null && !visual && rights == null) {
       // The rules reject changing this timestamp, even after a delete/recreate.
       await ref.update({
         ...changes,
         'mediaCreatedAt': stamp,
-        'priceEditedAt': FieldValue.serverTimestamp(),
+        if (editsPrice) 'priceEditedAt': FieldValue.serverTimestamp(),
       });
       return;
     }
+    final receipt = ref.parent.doc().id;
     await _fs.runTransaction((tx) async {
       final row = (await tx.get(ref)).data();
       if (row == null ||
+          (rights != null && row['url'] != expected.url) ||
           row['mediaCreatedAt'] != stamp ||
           (stamp == null &&
               (row['url'] != expected.url ||
@@ -217,7 +230,16 @@ class MediaService {
       );
       tx.update(ref, {
         ...changes,
-        if (stamp != null) 'priceEditedAt': FieldValue.serverTimestamp(),
+        if (rights != null)
+          ...rights.record(
+            tx,
+            ref,
+            receipt,
+            row['storagePath'] as String? ?? expected.url,
+            url: expected.url,
+          ),
+        if (stamp != null && editsPrice)
+          'priceEditedAt': FieldValue.serverTimestamp(),
       });
     });
   }
@@ -330,16 +352,16 @@ class MediaService {
       if (row['url'] != media.url) return false;
       await requireGalleryEditable(tx, ref.parent.parent!, media);
       revision?.publish(tx);
-      tx.update(
-        ref,
-        trimmedVideoFields(
+      tx.update(ref, {
+        ...?revision?.evidence(tx, replacement),
+        ...trimmedVideoFields(
           row,
           sourceUrl: media.url,
           replacement: replacement,
           storagePath: storagePath,
           durationMs: durationMs,
         ),
-      );
+      });
       return true;
     });
     if (!saved) throw StateError('Video changed before trim');

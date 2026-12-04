@@ -52,10 +52,13 @@ export {
 } from './mediaCheckout';
 export * from './stripeConnect';
 export {sellerWithdrawal} from './sellerWithdrawal';
+export {settleMediaConnectSale,retryMediaConnectSales} from './mediaConnectSettlement';
+export {reconcileMediaSellerTaxRefund} from './mediaSellerTax';
 export * from './paymentMethods';
 export * from './mediaPurchase';
 export {campaignMediaCheckout} from './campaignCart';
 export {campaignMediaDownload} from './campaignDownloads';
+export {sendPurchaseConfirmation,retryPurchaseConfirmations} from './purchaseConfirmation';
 export { onCreditMediaStageExpired } from './mediaCreditStaging';
 export { getMediaTimelineOffers } from './mediaTimeline';
 export { getMediaOfferPreview } from './mediaOfferPreview';
@@ -845,6 +848,8 @@ export const fixVideoAspectRatios = functions
 
 // 🧮 Credits für Services (Dynamics, LiveAvatar, VoiceClone) abbuchen
 export { setSellerDisclosure } from './sellerDisclosure';
+export {getAvatarBundleEditor,setAvatarBundle} from './avatarBundleEditor';
+export {manageMediaMusicRights,verifyGalleryTrack} from './mediaMusicRights';
 export { normalizeCreditWallet, spendServiceCredits } from './serviceCredits';
 export { generateAvatarTraining } from './avatarTraining';
 export { createPaidLiveAvatar, getPaidLiveAvatarStatus, releaseStalledLiveAvatarPayments } from './liveAvatarGeneration';
@@ -1182,7 +1187,7 @@ export const onGalleryUploadCancelled = functions.region('us-central1')
   .runWith({failurePolicy: true, timeoutSeconds: 540})
   .firestore.document('avatars/{avatarId}/galleryUploads/{uploadId}')
   .onUpdate(async change => {
-    if (change.before.get('state') === 'pending' && change.after.get('state') === 'cancelled') {
+    if (change.before.get('state') !== 'cancelled' && change.after.get('state') === 'cancelled') {
       await cleanupCancelledGalleryUpload(change.after, admin.storage().bucket());
     }
   });

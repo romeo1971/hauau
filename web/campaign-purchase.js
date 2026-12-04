@@ -1,5 +1,6 @@
 import {actionLink,button,el,invoke,node} from './promotion-client.js';
 import {priceLabel} from './campaign-templates.js';
+import {hasCartPrice} from './campaign-cart.js';
 
 export function showPurchase(item,campaignId){
   const dialog=el('purchaseDialog'), seller=item.sellerDisclosure;
@@ -9,6 +10,7 @@ export function showPurchase(item,campaignId){
   const detail=node('p',priceLabel(item)+' · '+item.owner), actions=node('div'), result=node('p');
   result.className='purchase-feedback';result.setAttribute('role','status');actions.className='actions';
   dialog.replaceChildren(bar,detail);
+  if(!hasCartPrice(item)){dialog.append(node('p','Dieses Medium ist zurzeit nicht kaufbar.'));dialog.showModal();return;}
   const check=node('input');check.type='checkbox';
   if(item.cents>0){
     if(!seller||!item.sellerReady){dialog.append(node('p','Dieses Medium ist zurzeit nicht kaufbar.'));dialog.showModal();return;}
@@ -47,7 +49,7 @@ export function showPurchase(item,campaignId){
     finally{busy=false;close.disabled=false;actions.inert=false;check.disabled=done;}
   }
   if(Number.isSafeInteger(item.creditPriceEurCents))actions.append(button(item.cents?'Für '+item.creditPriceEurCents+' Credits kaufen':'Kostenlos sichern',()=>pay(false)));
-  if(item.cents>=200&&(item.currency!=='jpy'||item.cents%100===0))actions.append(button('Für '+priceLabel(item)+' per Karte kaufen',()=>pay(true)));
+  if(item.cents>=200)actions.append(button('Für '+priceLabel(item)+' per Karte kaufen',()=>pay(true)));
   if(!actions.childElementCount)result.textContent='Für diesen Preis ist derzeit keine Zahlungsart verfügbar.';
   dialog.append(actions,result);dialog.showModal();
 }

@@ -20,7 +20,7 @@ class AvatarTimelineView {
   AvatarTimelineView(this.avatarId, {this.version = ''});
   final String avatarId;
   final String version;
-  static const _browserKey = 'hauau.timeline.first.v1';
+  static const _browserKey = 'hauau.timeline.first.v3';
   final _service = MediaPurchaseService();
   (OwnerLogin?, int, int)? _scope;
   Future<TimelineOfferPage>? _request;
@@ -28,6 +28,7 @@ class AvatarTimelineView {
   final _pages = <String, Future<TimelineOfferPage>>{};
   DateTime? _expires;
   bool paid = false;
+  bool listMode = false;
   AvatarMediaType? type;
 
   Future<TimelineOfferPage> more(Map<String, dynamic> after) {
@@ -53,6 +54,7 @@ class AvatarTimelineView {
     );
     if (scope != _scope) {
       if (_scope != null && kIsWeb) web.removeSessionStorage(_browserKey);
+      if (_scope?.$1 != scope.$1) listMode = false;
       _scope = scope;
       _request = null;
       _firstPage = null;
@@ -85,7 +87,7 @@ class AvatarTimelineView {
             expiry.isAfter(now) &&
             expiry.difference(now) <= const Duration(seconds: 30)) {
           final page = TimelineOfferPage.decode(saved['page']);
-          if (page.items.every((offer) => offer.media.avatarId == avatarId)) {
+          if (page.items.every((offer) => offer.avatarId == avatarId)) {
             _expires = expiry;
             _firstPage = page;
             return _request = Future.value(page);
@@ -171,6 +173,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
   int _loadVersion = 0;
   Map<String, dynamic>? _next;
   Future<void>? _pendingPage;
+  final _expandedBundles = <String>{};
   bool _pageError = false;
   OwnerLogin? _offersUser;
 
@@ -315,8 +318,43 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
     _cart.select(_visibleRows, selected);
   }
 
+  Future<void> _bundleExpanded(
+    TimelineBundleOffer bundle,
+    bool expanded,
+  ) async {
+    if (!expanded) {
+      _expandedBundles.remove(bundle.key);
+      return;
+    }
+    _expandedBundles.add(bundle.key);
+    final version = _loadVersion, session = currentOwnerLogin();
+    final members = {
+      for (final m in bundle.members.where((m) => m['bundleOnly'] != true))
+        (m['mediaType'], m['documentId']),
+    };
+    while (_next?['files'] != null &&
+        !_pageError &&
+        _expandedBundles.contains(bundle.key)) {
+      final known = {
+        for (final item in _items)
+          if (item.offer case TimelineMediaOffer(:final media))
+            (media.type.name, media.documentId),
+      };
+      if (known.containsAll(members)) return;
+      await _loadMore();
+      if (!mounted ||
+          version != _loadVersion ||
+          currentOwnerLogin() != session) {
+        return;
+      }
+    }
+  }
+
   List<TimelineCartItem> get _visibleRows => _items
-      .where((e) => e.free != _paid && (_type == null || e.media.type == _type))
+      .where(
+        (e) =>
+            e.free != _paid && (_type == null || e.offer.includesType(_type!)),
+      )
       .toList();
 
   void _chooseAvailableTab() {
@@ -347,7 +385,13 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
         if (mounted) {
           _view.invalidate();
           setState(() {
-            _items.removeWhere((e) => e.key == item.key);
+            final received = item.files.toSet();
+            _items.removeWhere(
+              (e) =>
+                  e.key == item.key ||
+                  e.offer is TimelineMediaOffer &&
+                      e.files.any(received.contains),
+            );
             _chooseAvailableTab();
           });
         }
@@ -362,8 +406,18 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
   Widget build(BuildContext context) {
     final loc = context.watch<LocalizationService>();
     final rows = _visibleRows;
+    final singles = {
+      for (final row in _items)
+        if (row.offer case TimelineMediaOffer(:final media))
+          (media.type.name, media.documentId): row,
+    };
     final count = '${loc.t('campaignShop.cart')} (${_cart.count})';
-    final selectedCount = rows.where((item) => _cart.contains(item.key)).length;
+    final selectableRows = rows.where(
+      (item) => !item.bundleOnly && !_cart.coveredByBundle(item),
+    );
+    final selectedCount = selectableRows
+        .where((item) => _cart.contains(item.key))
+        .length;
     return SafeArea(
       child: SizedBox(
         height: MediaQuery.sizeOf(context).height * .7,
@@ -388,6 +442,16 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                   ),
+                  IconButton(
+                    tooltip: loc.t(
+                      _view.listMode ? 'release.detail' : 'release.list',
+                    ),
+                    isSelected: _view.listMode,
+                    icon: const Icon(Icons.format_list_numbered),
+                    selectedIcon: const Icon(Icons.view_agenda_outlined),
+                    onPressed: () =>
+                        setState(() => _view.listMode = !_view.listMode),
+                  ),
                   TextButton.icon(
                     icon: const Icon(Icons.shopping_cart_outlined),
                     label: Text(count),
@@ -409,6 +473,15 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                             Padding(
                               padding: const EdgeInsetsDirectional.only(end: 6),
                               child: ChoiceChip(
+                                showCheckmark:
+                                    MediaQuery.sizeOf(context).width > 360,
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 2,
+                                ),
+                                labelPadding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                ),
                                 label: Text(
                                   loc.t(
                                     paid
@@ -426,7 +499,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                   ),
                   TimelineSelectAll(
                     count:
-                        rows.length +
+                        selectableRows.length +
                         (_next != null && rows.isNotEmpty ? 1 : 0),
                     checked: selectedCount,
                     onChanged: _selectAll,
@@ -506,10 +579,40 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                           padding: const EdgeInsets.symmetric(horizontal: 14),
                           child: TimelineProductRow(
                             item: item,
+                            onBundleExpanded: item.offer is TimelineBundleOffer
+                                ? (open) => _bundleExpanded(
+                                    item.offer as TimelineBundleOffer,
+                                    open,
+                                  )
+                                : null,
+                            buildMemberOffer: (member, position) {
+                              final single =
+                                  singles[(
+                                    member['mediaType'],
+                                    member['documentId'],
+                                  )];
+                              if (single == null) return null;
+                              return TimelineProductRow(
+                                item: single,
+                                listPosition: position,
+                                cash: _cart.cash,
+                                showBothPrices: true,
+                                selected: _cart.contains(single.key),
+                                onSelect:
+                                    single.bundleOnly ||
+                                        _cart.coveredByBundle(single)
+                                    ? null
+                                    : (value) => _cart.select([single], value),
+                              );
+                            },
+                            listPosition: _view.listMode ? index + 1 : null,
                             cash: _cart.cash,
                             showBothPrices: true,
                             selected: selected,
-                            onSelect: (value) => _cart.select([item], value),
+                            onSelect:
+                                item.bundleOnly || _cart.coveredByBundle(item)
+                                ? null
+                                : (value) => _cart.select([item], value),
                             onRemove: !selected
                                 ? null
                                 : () async {

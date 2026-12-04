@@ -9,10 +9,9 @@ import '../theme/app_theme.dart';
 import 'custom_currency_select.dart';
 import 'custom_price_field.dart';
 import 'media_price_amount.dart';
+import 'media_music_rights.dart';
 
-const _priceGradient = LinearGradient(
-  colors: [Color(0xFFE91E63), AppColors.lightBlue, Color(0xFF00E5FF)],
-);
+const _priceGradient = AppColors.brandAccentGradient;
 
 String describeMediaPrice(ResolvedMediaPrice price, LocalizationService loc) {
   final key = switch (price.source) {
@@ -62,9 +61,11 @@ class MediaPriceEditor extends StatefulWidget {
     required this.standard,
     required this.draft,
     required this.onSave,
+    this.sellerUid,
   });
 
   final AvatarMedia media;
+  final String? sellerUid;
   final Map? standard;
   final MediaPriceDraft draft;
   final Future<bool> Function(Map<String, dynamic> changes) onSave;
@@ -81,6 +82,9 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
       widget.media.type == AvatarMediaType.audio ||
       widget.standard?['enabled'] == true;
   bool get _showsGlobal => draft._useGlobal == true && _canComparePrices;
+  String get _selectionCurrency => _showsGlobal
+      ? mediaCurrencySymbol(widget.standard?['currency'] as String?)
+      : draft._currency;
 
   @override
   void initState() {
@@ -130,7 +134,10 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
   void _saveSelection() {
     final global = _showsGlobal;
     final amount = draft._ownAmount;
-    if (!global && amount == null) return;
+    if ((!global && amount == null) ||
+        !supportedMediaCurrency(_selectionCurrency)) {
+      return;
+    }
     _save({
       'useGlobalPrice': global,
       if (!global) 'price': amount,
@@ -153,19 +160,29 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
         children: [
           if (editing) ...[
             _input(loc),
-            _PriceHelp(
-              status: describeMediaPrice(price, loc),
-              globalEnabled: widget.standard?['enabled'] == true,
-              invalidAmount: !_showsGlobal && draft._ownAmount == null,
+            SelectionArea(
+              child: _PriceHelp(
+                status: describeMediaPrice(price, loc),
+                globalEnabled: widget.standard?['enabled'] == true,
+                invalidAmount: !_showsGlobal && draft._ownAmount == null,
+              ),
             ),
           ] else
             _summary(price),
+          if (!editing &&
+              price.amount > 0 &&
+              !widget.media.hasSaleRightsFor(widget.sellerUid))
+            TextButton(
+              onPressed: _saving ? null : () => _save({}),
+              child: Text(loc.t('seller.saleRightsAction')),
+            ),
         ],
       ),
     );
   }
 
   Widget _summary(ResolvedMediaPrice price) {
+    final loc = context.watch<LocalizationService>();
     final freeOverride = price.source == MediaPriceSource.free;
     final amount = MediaPriceAmount(
       amount: price.amount,
@@ -183,7 +200,17 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
       ),
     );
     final toggle = InkWell(
-      onTap: _saving ? null : () => _save({'isFree': !freeOverride}),
+      onTap:
+          _saving ||
+              freeOverride &&
+                  !supportedMediaCurrency(
+                    AvatarMedia.fromMap({
+                      ...widget.media.toMap(),
+                      'isFree': false,
+                    }).resolvePrice(widget.standard).currency,
+                  )
+          ? null
+          : () => _save({'isFree': !freeOverride}),
       child: Center(
         child: freeOverride
             ? label
@@ -242,6 +269,66 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
             ),
             visualDensity: VisualDensity.compact,
           ),
+        PopupMenuButton<String>(
+          enabled: !_saving,
+          icon: const Icon(Icons.more_horiz, size: 20),
+          tooltip:
+              '${loc.t('music.title')} · ${loc.t('release.date')} · ${loc.t('release.explicit')}',
+          onSelected: (choice) async {
+            if (choice == 'music') {
+              await showMediaMusicRights(
+                context,
+                widget.media,
+                widget.sellerUid,
+              );
+              return;
+            }
+            if (choice == 'explicit') {
+              await _save({'explicitContent': !widget.media.explicitContent});
+              return;
+            }
+            if (choice == 'clear') {
+              await _save({'releaseDate': null});
+              return;
+            }
+            final today = DateUtils.dateOnly(DateTime.now());
+            final current = DateTime.tryParse(widget.media.releaseDate ?? '');
+            final date = await showDatePicker(
+              context: context,
+              initialDate: current != null && !current.isAfter(today)
+                  ? current
+                  : today,
+              firstDate: DateTime(1),
+              lastDate: today,
+              helpText: loc.t('release.date'),
+            );
+            if (!mounted || date == null) return;
+            await _save({
+              'releaseDate': date.toIso8601String().substring(0, 10),
+            });
+          },
+          itemBuilder: (ctx) => [
+            PopupMenuItem(value: 'music', child: Text(loc.t('music.title'))),
+            PopupMenuItem(
+              value: 'date',
+              child: Text(
+                [loc.t('release.date'), ?widget.media.releaseDate].join(' · '),
+              ),
+            ),
+            if (widget.media.releaseDate != null)
+              PopupMenuItem(
+                value: 'clear',
+                child: Text(
+                  '${MaterialLocalizations.of(ctx).deleteButtonTooltip} · ${loc.t('release.date')}',
+                ),
+              ),
+            CheckedPopupMenuItem(
+              value: 'explicit',
+              checked: widget.media.explicitContent,
+              child: Text(loc.t('release.explicit')),
+            ),
+          ],
+        ),
       ],
     );
     return ColoredBox(
@@ -296,7 +383,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
     final globalCurrency = mediaCurrencySymbol(
       standard?['currency'] as String?,
     );
-    final currency = global ? globalCurrency : draft._currency;
+    final currency = _selectionCurrency;
     final ownLabel = loc.t('gallery.price.myPrice');
     final globalLabel = loc.t('gallery.price.global');
     final own = draft._ownAmount;
@@ -426,6 +513,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
           tooltip: loc.t('avatars.details.saveTooltip'),
           onPressed:
               _saving ||
+                  !supportedMediaCurrency(currency) ||
                   (global ? !globalEnabled : own == null) ||
                   !draft._validCreditPrice
               ? null
@@ -547,7 +635,7 @@ class _PriceHelp extends StatelessWidget {
             text,
             style: const TextStyle(
               color: Colors.white70,
-              fontSize: 12,
+              fontSize: 10,
               height: 1.35,
             ),
           ),
@@ -561,6 +649,9 @@ class _PriceHelp extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           line(Icons.remove_circle_outline, loc.t('gallery.price.commission')),
+          const SizedBox(height: 4),
+          line(Icons.lightbulb_outline, loc.t('seller.priceTip')),
+          const SellerFeeExample(),
           const SizedBox(height: 4),
           if (!globalEnabled)
             line(
@@ -593,9 +684,11 @@ class MediaPriceDialog extends StatefulWidget {
     required this.standard,
     required this.preview,
     required this.onSave,
+    this.sellerUid,
   });
 
   final AvatarMedia media;
+  final String? sellerUid;
   final MediaPriceDraft draft;
   final Map? standard;
   final Widget preview;
@@ -680,6 +773,7 @@ class _MediaPriceDialogState extends State<MediaPriceDialog> {
                           child: SingleChildScrollView(
                             child: MediaPriceEditor(
                               media: widget.media,
+                              sellerUid: widget.sellerUid,
                               standard: widget.standard,
                               draft: widget.draft,
                               onSave: _save,

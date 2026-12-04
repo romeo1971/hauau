@@ -123,8 +123,8 @@ async function promotionCheckout(uid, id, sponsor) {
         return { state: o.get('state') };
     const stripe = (0, mediaCheckout_1.getMediaStripe)(), key = ref.id + '_' + o.get('attempt');
     const line = (cents, name) => ({ quantity: 1, price_data: { currency: 'eur', unit_amount: cents, tax_behavior: 'exclusive', product_data: { name } } });
-    const items = sponsor ? [line(o.get('fee'), 'Hauau · 100 Sponsoreneinblendungen')] :
-        [line(o.get('budget'), 'Hauau · Werbebudget'), ...(o.get('fee') ? [line(o.get('fee'), 'Hauau · Kampagnengebühr')] : [])];
+    const items = sponsor ? [line(o.get('fee'), 'hauau · 100 Sponsoreneinblendungen')] :
+        [line(o.get('budget'), 'hauau · Werbebudget'), ...(o.get('fee') ? [line(o.get('fee'), 'hauau · Kampagnengebühr')] : [])];
     const returnUrl = o.get('returnBase') + (o.get('creatorLandingId') ? '/creator-landing.html?page=' + encodeURIComponent(o.get('creatorLandingId')) :
         '/promotion.html?' + (sponsor ? 'sponsor' : 'offer') + '=' + encodeURIComponent(id));
     const session = await (0, shopCheckoutRecovery_1.recoverShopCheckout)(stripe, o, { mode: 'payment', client_reference_id: uid, payment_method_types: ['card'],

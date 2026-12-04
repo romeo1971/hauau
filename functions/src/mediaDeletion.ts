@@ -2,6 +2,8 @@ import { Bucket } from '@google-cloud/storage';
 import { DocumentData, DocumentReference, DocumentSnapshot, FieldPath, FieldValue, Firestore, QueryDocumentSnapshot, QuerySnapshot, Timestamp, Transaction } from 'firebase-admin/firestore';
 import { releaseMediaFiles } from './mediaFileRelease';
 import { offerPreviewPath } from './mediaPricing';
+import { inspectStoredTrack, maxSingleMs } from './trackDuration';
+import { HttpsError } from 'firebase-functions/v2/https';
 
 const types: Record<string, string> = {
   images: 'image', videos: 'video', documents: 'document', audios: 'audio',
@@ -429,6 +431,49 @@ export async function cleanupCancelledGalleryUpload(job: DocumentSnapshot, bucke
 
 const uploadWindow = 10 * 24 * 3600 * 1000;
 
+/** A gallery original is immutable under Storage rules. Bind consent, bytes and display URL
+ * before Firestore lets the client publish. Repeating an acknowledged call reuses the result. */
+export async function verifyPendingTrack(db: Firestore, bucket: Bucket, uid: string, avatarId: string, id: string, url: string) {
+  const avatar = db.doc('avatars/'+avatarId);
+  const job = avatar.collection('galleryUploads').doc(id);
+  const target = avatar.collection('audios').doc(id);
+  const path = storageObjectPath(url,bucket.name);
+  const conflict = () => new HttpsError('aborted','Upload changed.');
+  let inspected: {generation:string; durationMs:number} | undefined;
+  const rejected = await db.runTransaction(async tx => {
+    const [owner,pending,medium] = await tx.getAll(avatar,job,target);
+    const primary = owner.exists ? owner : await tx.get(db.doc('users/'+uid+'/avatars/'+avatarId));
+    if (primary.get('userId')!==uid || primary.get('deleting')===true || (!owner.exists && primary.get('id')!==avatarId)) {
+      throw new HttpsError('permission-denied','Avatar owner required.');
+    }
+    if (!pending.exists && medium.exists && medium.get('url')===url && medium.get('storagePath')===path) return;
+    if (pending.get('state')==='cancelled' && pending.get('trackRejection')) {
+      throw new HttpsError('failed-precondition','Track rejected.',{reason:pending.get('trackRejection')});
+    }
+    const source = uploadSource(pending,bucket);
+    if (!source || source.data.ownerUid!==uid || source.data.type!=='audio' || source.name!==path ||
+        !['pending','ready'].includes(source.data.state) || medium.exists) throw conflict();
+    const version = await uploadedGeneration(pending,bucket,source);
+    if (!version || version==='different') throw conflict();
+    const generation = String(version.metadata.generation);
+    const prior = source.data.verifiedTrack;
+    if (prior?.generation===generation && prior.url===url && prior.durationMs>0 && prior.durationMs<=maxSingleMs) return;
+    if (inspected?.generation!==generation) {
+      try {
+        inspected = {generation,durationMs:await inspectStoredTrack(bucket,path,generation,source.data.byteLength)};
+      } catch (error) {
+        if (!(error instanceof HttpsError) || error.code !== 'failed-precondition') throw error;
+        tx.update(job,{state:'cancelled',trackRejection:(error.details as {reason:string}).reason,
+          expiresAt:Timestamp.fromMillis(Date.now() + uploadWindow)});
+        return error;
+      }
+    }
+    tx.update(job,{verifiedTrack:{...inspected,url}});
+    return;
+  });
+  if (rejected) throw rejected;
+}
+
 // A missing upload gets a second window for an already-authorized transfer.
 // The expired marker retains the expected digest and never releases bytes.
 export async function resolveAbandonedGalleryUpload(
@@ -453,6 +498,8 @@ export async function resolveAbandonedGalleryUpload(
       if (expiredDeletion) tx.create(expiryReceipt, {handledAt:FieldValue.serverTimestamp()});
       else tx.update(job.ref, {state:'conflict',expiresAt:Timestamp.fromMillis(now + uploadWindow)});
     }
+    if(data.rightsReceipt!==job.id || data.rightsUid!==data.ownerUid ||
+        !['free','paid'].includes(data.rightsMode) || !data.rightsAt)return retireConflict();
     if (!version || version === 'different') {
       if (!expiredDeletion && current.get('state') === 'pending') {
         tx.update(job.ref, {state:'expired', expiresAt:Timestamp.fromMillis(now + uploadWindow)});
@@ -471,6 +518,22 @@ export async function resolveAbandonedGalleryUpload(
     }
     const references = await fileReferences(avatar, bucket.name, tx);
     if (references.paths.has(name)) return retireConflict();
+    let durationMs: number | undefined;
+    if (data.type === 'audio') {
+      try {
+        durationMs = await inspectStoredTrack(bucket,name,String(version.metadata.generation),Number(version.metadata.size));
+      } catch (error) {
+        if (!(error instanceof HttpsError) || error.code !== 'failed-precondition') throw error;
+        // Keep the rejection durable so TTL cannot later publish the same file.
+        if (expiredDeletion) {
+          tx.create(job.ref,{...data,state:'cancelled',expiresAt:Timestamp.fromMillis(now + uploadWindow)});
+          tx.create(expiryReceipt,{handledAt:FieldValue.serverTimestamp()});
+        } else {
+          tx.update(job.ref,{state:'cancelled',expiresAt:Timestamp.fromMillis(now + uploadWindow)});
+        }
+        return;
+      }
+    }
     const token = String(version.metadata.metadata?.firebaseStorageDownloadTokens || '').split(',')[0];
     if (data.profile === true || !token) {
       if (expiredDeletion) {
@@ -489,9 +552,11 @@ export async function resolveAbandonedGalleryUpload(
     const url = host+'/v0/b/'+bucket.name+'/o/'+encodeURIComponent(name)+'?alt=media&token='+encodeURIComponent(token);
     const fields: DocumentData = {};
     for (const key of ['id','avatarId','type','createdAt','originalFileName','durationMs','aspectRatio',
-      'tags','coverImages','price','isFree','useGlobalPrice','currency','platformFeePercent','voiceClone']) {
+      'tags','coverImages','price','isFree','useGlobalPrice','currency','platformFeePercent','voiceClone',
+      'rightsReceipt','rightsUid','rightsMode','rightsAt']) {
       if (key in data) fields[key] = data[key];
     }
+    if (durationMs !== undefined) fields.durationMs = durationMs;
     tx.create(target, {...fields, url, storagePath:name, mediaCreatedAt:FieldValue.serverTimestamp()});
     if (expiredDeletion) tx.create(expiryReceipt, {handledAt:FieldValue.serverTimestamp()});
     else tx.delete(job.ref);

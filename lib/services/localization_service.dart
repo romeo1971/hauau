@@ -55,6 +55,10 @@ class LocalizationService extends ChangeNotifier {
     };
     for (final path in candidates) {
       try {
+        final released = await web.releaseLocaleCatalog(path);
+        if (released != null) {
+          return Map<String, String>.from(json.decode(released) as Map);
+        }
         return await rootBundle.loadStructuredData<Map<String, String>>(path, (
           data,
         ) async {

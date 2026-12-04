@@ -302,7 +302,7 @@ exports.stripeWebhook = functions
         res.status(400).send('Invalid webhook signature');
         return;
     }
-    if (!(0, stripeEnvironment_1.stripeModeMatches)(event.livemode) || (event.data.object.object === 'checkout.session' &&
+    if (event.account || !(0, stripeEnvironment_1.stripeModeMatches)(event.livemode) || (event.data.object.object === 'checkout.session' &&
         !(await (0, stripeEnvironment_1.ownsStripeSession)(event.data.object, stripe)))) {
         res.json({ received: true });
         return;

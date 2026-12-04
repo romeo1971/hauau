@@ -8,8 +8,12 @@ class CommunitySurface extends StatefulWidget {
     required this.htmlSource,
     required this.state,
     required this.onMessage,
+    this.captionAvatar,
+    this.railAvatar,
+    this.railLogin,
   });
   final String htmlSource, state;
+  final String? captionAvatar, railAvatar, railLogin;
   final Future<String> Function(String) onMessage;
   @override
   State<CommunitySurface> createState() => _SurfaceState();
@@ -56,3 +60,6 @@ class _SurfaceState extends State<CommunitySurface> {
     onLoadStop: (ctrl, url) => _send(widget.state),
   );
 }
+
+Widget? startupFanclubPortrait(String? id, String? url, double diameter) =>
+    null;

@@ -130,7 +130,7 @@ function provisionJournal(job, lease, channel) {
                 return found;
             }
             if (op.get('state') === 'pending')
-                throw (0, campaignOffers_1.problem)('Die Plattformbestätigung steht aus. Hauau gleicht die bestehende Buchung erneut ab.');
+                throw (0, campaignOffers_1.problem)('Die Plattformbestätigung steht aus. hauau gleicht die bestehende Buchung erneut ab.');
             tx.set(ref, { key, channel, state: 'pending', updatedAt: (0, campaignOffers_1.stamp)() });
             return null;
         });
@@ -378,7 +378,7 @@ async function runAdJob(job, switchAd) {
         const message = error instanceof Error ? error.message : '';
         // Native encoders, HTTP libraries and storage errors can include sensitive paths.
         failure = error instanceof adProvisionTypes_1.RejectedAdWrite || /^(Meta[: ]|TikTok[: ])/i.test(message) || ('code' in Object(error) && error.code === 'failed-precondition')
-            ? message.slice(0, 350) : 'Die Anzeigenbuchung ist noch offen. Hauau gleicht sie erneut ab.';
+            ? message.slice(0, 350) : 'Die Anzeigenbuchung ist noch offen. hauau gleicht sie erneut ab.';
         next = Date.now() + minutes(Math.min(30, 2 ** Math.min(attempt, 5)));
     }
     if (!failure && next === null && (await job.get()).get('renditionsStored')) {

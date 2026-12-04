@@ -6,7 +6,9 @@ const {startMediaCheckout, handleMediaPurchaseWebhook} = require('../lib/mediaCh
 const {getMediaTimelineOffers} = require('../lib/mediaTimeline');
 const delivery = require('../lib/mediaMoment');
 const {cleanupExpiredCreditStage} = require('../lib/mediaCreditStaging');
-const {localMediaStripe,localMediaSeller} = require('./localMediaStripe.cjs');
+const {localMediaStripe,localMediaSeller,localSaleRights} = require('./localMediaStripe.cjs');
+const {declareFixtureMusicRights} = require('./music_rights_fixture.cjs');
+const {connectTransferRef} = require('../lib/mediaConnectSettlement');
 
 test('exact incarnation and dated legacy rights precede an identical URL', () => {
   const {historicalMatch} = require('../lib/mediaPricing');
@@ -27,9 +29,13 @@ test('CREDIT purchase secures the offered original before debit', {
   t.after(() => admin.app().delete());
   const db = admin.firestore(), bucket = admin.storage().bucket();
   process.env.APP_URL='http://localhost';
-  const local = localMediaStripe(), party=localMediaSeller();
+  const local = localMediaStripe();
+  const declareRecording = (sellerId,avatarId,documentId,expectedUrl) =>
+    declareFixtureMusicRights({sellerId,avatarId,documentId,expectedUrl,mediaType:'audio'},
+      {kind:'direct',territories:['WORLD']});
 
   async function fixture(logicalId = 'audio') {
+    const party=localMediaSeller();
     const avatar = db.collection('avatars').doc(), seller = db.collection('users').doc(), buyer = db.collection('users').doc();
     const media = avatar.collection('audios').doc('audio'), list = avatar.collection('playlists').doc('list');
     const source = bucket.file(`avatars/${avatar.id}/audio/take.wav`);
@@ -38,10 +44,11 @@ test('CREDIT purchase secures the offered original before debit', {
     await Promise.all([source.save('original recording', {contentType:'audio/wav'}),
       avatar.set({userId:seller.id, isPublic:true}), seller.set({...party,walletVersion:2,creditsEarned:0}), buyer.set({walletVersion:2,credits:1000}),
       db.doc('ownerStorage/'+seller.id).set({plan:'month',paidUntil:Date.now()+86400000}),
-      media.set({id:logicalId, url:`gs://${bucket.name}/${source.name}`, originalFileName:'take.wav', price:3}),
+      media.set({...localSaleRights(seller.id),id:logicalId, url:`gs://${bucket.name}/${source.name}`, originalFileName:'take.wav', price:3}),
       list.set({weeklySchedules:[{weekday:new Date().getUTCDay() || 7}]}),
       list.collection('timelineItems').doc('item').set(item), list.collection('timelineAssets').doc('item').set(item)]);
-    return {avatar, seller, buyer, media, source, list, credit: (extra={}) => buyMediaWithCredits(buyer.id, {...data, price:3, ...extra}, local.client),
+    await declareRecording(seller.id,avatar.id,media.id,`gs://${bucket.name}/${source.name}`);
+    return {avatar, seller, buyer, media, source, list,account:party.stripeConnectAccountId, credit: (extra={}) => buyMediaWithCredits(buyer.id, {...data, price:3, ...extra}, local.client),
       card: () => startMediaCheckout(buyer.id, {...data, amount:300}, local.client)};
   }
 
@@ -55,7 +62,16 @@ test('CREDIT purchase secures the offered original before debit', {
   }
   async function verifyBooks(f, credits, purchases) {
     assert.equal((await f.buyer.get()).get('credits'), 1000 - credits);
-    assert.equal((await f.seller.get()).get('creditsEarned'), purchases === 0 ? 0 : (purchases * 270 - (credits === 0 ? 31 : 0)));
+    assert.equal((await f.seller.get()).get('creditsEarned'), credits ? 270 : 0);
+    const sales=await f.seller.collection('sales').get();
+    assert.equal(sales.size,purchases);
+    if(purchases){
+      const sale=sales.docs[0],job=await connectTransferRef(f.seller.id,sale.id).get();
+      assert.deepEqual([sale.get('grossCents'),sale.get('platformFeeCents'),sale.get('stripeFeeCents'),
+        sale.get('netCents'),sale.get('method')],credits?[300,30,0,270,'credits']:[300,30,31,239,'stripe']);
+      assert.equal(job.exists,false);
+      if(!credits)assert.deepEqual([sale.get('payoutMethod'),sale.get('stripeAccount')],['stripe_direct',f.account]);
+    }
     assert.equal((await f.seller.collection('transactions').get()).size, purchases);
     for (const collection of ['purchased_media','transactions','moments']) {
       assert.equal((await f.buyer.collection(collection).get()).size, purchases, collection);
@@ -83,7 +99,7 @@ test('CREDIT purchase secures the offered original before debit', {
       await f.media.delete();
       await f.media.set(row);
     }, /Media offer changed/],
-    ['owner changes', f => f.avatar.update({userId:'new-owner'}), /private|Media offer changed/],
+    ['owner changes', f => f.avatar.update({userId:'new-owner'}), /Verkaufsrechte/],
     ['offer is unpublished', f => f.list.update({timelineEnabled:false}), /not published/],
     ['price changes', f => f.media.update({price:4}), /MEDIA_PRICE_CHANGED/],
   ]) {
@@ -184,7 +200,8 @@ test('CREDIT purchase secures the offered original before debit', {
     const offers = () => getMediaTimelineOffers.run({avatarId:f.avatar.id}, {auth:{uid:f.buyer.id}});
     const other = f.avatar.collection('audios').doc('second-media');
     const fresh = {mediaId:other.id, documentId:other.id};
-    await other.set({url:'https://media.invalid/new', price:3});
+    await other.set({...localSaleRights(f.seller.id),url:'https://media.invalid/new', price:3});
+    await declareRecording(f.seller.id,f.avatar.id,other.id,'https://media.invalid/new');
     for (const col of ['timelineItems','timelineAssets']) {
       await f.list.collection(col).doc('next').set({type:'audio', mediaId:other.id, mediaDocumentId:other.id, assetId:'next', order:1});
     }
@@ -217,7 +234,7 @@ test('CREDIT purchase secures the offered original before debit', {
     const offers = await getMediaTimelineOffers.run({avatarId:f.avatar.id}, {auth:{uid:f.buyer.id}});
     assert(offers.some(row => row.documentId === f.media.id));
     const card = await f.card();
-    await handleMediaPurchaseWebhook(local.pay(card.sessionId), admin, local.client);
+    await handleMediaPurchaseWebhook(local.pay(card.sessionId), admin, local.client,f.account);
     assert.equal((await f.buyer.collection('transactions').doc(card.sessionId).get()).get('type'), 'media_purchase');
     assert.equal((await old.get()).get('storedUrl'), 'https://media.invalid/buyer-old');
     const g = await fixture('reused-credit');
@@ -230,8 +247,8 @@ test('CREDIT purchase secures the offered original before debit', {
       const f = await fixture('same-logical');
       const payCard = async () => {
         const session = local.pay((await f.card()).sessionId);
-        await handleMediaPurchaseWebhook(session, admin, local.client);
-        await handleMediaPurchaseWebhook(session, admin, local.client);
+        await handleMediaPurchaseWebhook(session, admin, local.client,f.account);
+        await handleMediaPurchaseWebhook(session, admin, local.client,f.account);
         assert.equal((await f.buyer.collection('transactions').doc(session.id).get()).get('status'), 'completed');
       };
       if (first === 'card') await payCard(); else await f.credit();
@@ -244,6 +261,8 @@ test('CREDIT purchase secures the offered original before debit', {
       await f.media.delete();
       await f.media.set({...row, url:`gs://${bucket.name}/${newSource.name}`});
       const offers = () => getMediaTimelineOffers.run({avatarId:f.avatar.id}, {auth:{uid:f.buyer.id}});
+      assert.equal((await offers()).length, 0);
+      await declareRecording(f.seller.id,f.avatar.id,f.media.id,`gs://${bucket.name}/${newSource.name}`);
       assert.equal((await offers()).length, 1);
       if (first === 'credit') await payCard(); else assert.equal((await f.credit()).momentCreated, true);
       assert.equal((await receipts.get()).size, 2);
@@ -295,7 +314,7 @@ test('CREDIT purchase secures the offered original before debit', {
     const credit = await f.credit();
     assert.equal(credit.momentCreated, false);
     assert.equal(await (await fetch(credit.downloadUrl)).text(), 'original recording');
-    await handleMediaPurchaseWebhook(paid, admin, local.client);
+    await handleMediaPurchaseWebhook(paid, admin, local.client,f.account);
     assert.equal((await stagedFile(creditKey).exists())[0], false);
     assert.equal((await stagedFile(paid.metadata.orderKey).exists())[0], false);
     await verifyBooks(f, 0, 1);

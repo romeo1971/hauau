@@ -75,7 +75,7 @@ test('withdrawal releases a rejected transfer and reconciles a lost response wit
   await setPayoutTariff('admin',{fixedCents:2,basisPoints:0,direct:false});
   const transfers=new Map();
   let mode='reject', calls=0;
-  const stripe={accounts:{retrieve:async()=>({metadata:{userId:uid},payouts_enabled:true,capabilities:{transfers:'active'},
+  const stripe={accounts:{retrieve:async id=>({id,metadata:{userId:uid},payouts_enabled:true,capabilities:{transfers:'active'},
     settings:{payouts:{schedule:{interval:'monthly'}}}})},transfers:{
     list:async({transfer_group})=>({data:transfers.has(transfer_group)?[transfers.get(transfer_group)]:[]}),
     create:async(data,{idempotencyKey})=>{

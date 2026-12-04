@@ -59,7 +59,7 @@ test('public form sends declaration and automatically downloads the exact receip
     const file=await until(()=>run('document.querySelector("#download")?.download'));
     const receipt=await until(()=>fs.readFile(path.join(downloads,file),'utf8'));
     assert.ok(receipt.includes('Mein Medienpaket'));assert.ok(receipt.includes('Fan Beispiel'));
-    const id=file.slice('Hauau-Eingang-'.length,-4);
+    const id=file.slice('hauau-Eingang-'.length,-4);
     const stored=await admin.firestore().doc('legalDeclarations/'+id).get();
     assert.equal(stored.get('receiptChannel'),'browser-file');
     assert.equal(stored.get('kind'),kind==='kuendigen'?'cancellation':'withdrawal');

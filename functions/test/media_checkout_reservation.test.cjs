@@ -5,7 +5,8 @@ const admin = require('firebase-admin');
 const {startMediaCheckout, cancelReservedCheckout, handleMediaPurchaseWebhook, expireMediaCheckout} = require('../lib/mediaCheckout');
 const {buyMediaWithCredits} = require('../lib/mediaPurchase');
 const {mediaKey} = require('../lib/mediaPricing');
-const {localMediaStripe,localMediaSeller} = require('./localMediaStripe.cjs');
+const {localMediaStripe,localMediaSeller,localSaleRights} = require('./localMediaStripe.cjs');
+const {declareFixtureMusicRights} = require('./music_rights_fixture.cjs');
 
 test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_EMULATOR_HOST}, async t => {
   assert.match(process.env.FIRESTORE_EMULATOR_HOST,/^(127\.0\.0\.1|localhost):\d+$/);
@@ -14,9 +15,15 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
   process.env.APP_URL='http://localhost';
   const party=localMediaSeller();
   const media=avatar.collection('images').doc('doc');
+  assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST,/^(127\.0\.0\.1|localhost):\d+$/);
+  const file=admin.storage().bucket().file('avatars/'+avatar.id+'/uploads/test');
+  await file.save(Buffer.from('reserved original'));
+  const original='gs://'+file.bucket.name+'/'+file.name;
   await Promise.all([avatar.set({userId:seller.id,isPublic:true}),seller.set({...party,walletVersion:2,creditsEarned:0}),
     db.doc('ownerStorage/'+seller.id).set({plan:'month',paidUntil:Date.now()+86400000}),
-    media.set({id:'legacy-id',url:'https://media.invalid/test',price:3,currency:'eur'})]);
+    media.set({...localSaleRights(seller.id),id:'legacy-id',url:'https://media.invalid/test',price:3,currency:'eur'})]);
+  await declareFixtureMusicRights({sellerId:seller.id,avatarId:avatar.id,mediaType:'image',documentId:media.id,
+    expectedUrl:'https://media.invalid/test'},{kind:'noMusic'});
   const list=avatar.collection('playlists').doc('list');
   await list.set({weeklySchedules:[{weekday:new Date().getUTCDay()||7}]});
   await Promise.all(['timelineItems','timelineAssets'].map(collection => list.collection(collection).doc('asset')
@@ -29,9 +36,19 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
     return {user,card:(data={})=>startMediaCheckout(user.id,{...ref,amount:300,...data},local.client),
       credit:(data={})=>buyMediaWithCredits(user.id,{...ref,price:3,...data},local.client)};
   }
-  const complete=session=>handleMediaPurchaseWebhook(session,admin,local.client);
+  const account=party.stripeConnectAccountId;
+  const complete=session=>handleMediaPurchaseWebhook(session,admin,local.client,account);
   const order=key=>db.collection('mediaCheckoutOrders').doc(key);
   try {
+    await t.test('external original cannot create a payable session or debit credits',async()=>{
+      const b=await buyer(),count=local.sessions.size;
+      await assert.rejects(b.card(),/Originaldatei/);
+      await assert.rejects(b.credit(),/Originaldatei/);
+      assert.equal(local.sessions.size,count);
+      assert.equal((await b.user.get()).get('credits'),2000);
+    });
+    await media.update({url:original});
+    await declareFixtureMusicRights({sellerId:seller.id,avatarId:avatar.id,mediaType:'image',documentId:media.id,expectedUrl:original},{kind:'noMusic'});
     await t.test('two request IDs share one payable session, paid return and original webhook retry',async()=>{
       const b=await buyer(), count=local.sessions.size;
       const [left,right]=await Promise.all([b.card({requestId:'one'}),b.card({requestId:'two'})]);
@@ -39,6 +56,13 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
       assert.equal(left.orderKey,right.orderKey);
       assert.equal(local.sessions.size,count+1);
       const paid=local.pay(left.sessionId);
+      const {ownsStripeSession}=require('../lib/stripeEnvironment');
+      assert.equal(await ownsStripeSession(paid,local.adapter,account),true);
+      assert.equal(await ownsStripeSession({...paid,id:'cs_other_same_seller'},local.adapter,account),false);
+      assert.equal(await ownsStripeSession(paid,local.adapter,'acct_other'),false);
+      await handleMediaPurchaseWebhook(paid,admin,local.client);
+      await handleMediaPurchaseWebhook(paid,admin,local.client,'acct_other');
+      assert.equal((await b.user.collection('transactions').get()).size,0);
       const receipt=await b.card();
       assert.equal(receipt.alreadyPaid,true);
       assert.equal(receipt.url,null);
@@ -77,10 +101,10 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
       await assert.rejects(cancelReservedCheckout(seller.id,first,local.client),/Unknown checkout/);
       assert.equal((await cancelReservedCheckout(b.user.id,first,local.client)).paid,false);
       assert.equal(local.sessions.get(first.sessionId).status,'expired');
-      const next=await b.card(), expired=await local.adapter.checkout.sessions.expire(next.sessionId);
+      const next=await b.card(), expired=await local.adapter.checkout.sessions.expire(next.sessionId,{}, {stripeAccount:account});
       const newer=await b.card();
       assert.notEqual(next.sessionId,newer.sessionId);
-      await expireMediaCheckout(expired);
+      await expireMediaCheckout(expired,account);
       assert.equal((await b.card()).sessionId,newer.sessionId);
       await media.update({price:4});
       try {
@@ -103,7 +127,7 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
       implementation.expire=async ()=>{throw Error('temporary outage');};
       try {await assert.rejects(b.credit(),/temporary outage/);} finally {implementation.expire=expire;}
       assert.equal((await b.user.get()).get('credits'),2000);
-      implementation.expire=async id=>{await expire(id);throw Error('response lost');};
+      implementation.expire=async (...args)=>{await expire(...args);throw Error('response lost');};
       try {await b.credit();} finally {implementation.expire=expire;}
       assert.equal((await b.user.get()).get('credits'),1700);
       assert.equal(local.sessions.get(resumed.sessionId).status,'expired');
@@ -128,9 +152,8 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
       async function incoming(uid) {
         const key=mediaKey([randomUUID()]), id='cs_duplicate_'+randomUUID();
         await order(key).set({...((await order(first.orderKey).get()).data()),orderKey:key,userId:uid,sessionId:id,fulfilled:false});
-        const payment = {...paid,id,payment_intent:'pi_'+randomUUID(),metadata:{...paid.metadata,orderKey:key,userId:uid}};
-        local.sessions.set(id,payment);
-        return payment;
+        local.sessions.set(id,{...paid,id,status:'open',payment_status:'unpaid',metadata:{...paid.metadata,orderKey:key,userId:uid}});
+        return local.pay(id);
       }
       const second=await incoming(b.user.id);
       const {create}=local.adapter.refunds;

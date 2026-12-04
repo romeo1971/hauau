@@ -44,10 +44,12 @@ const campaignPrices_1 = require("./campaignPrices");
 const campaignOffers_1 = require("./campaignOffers");
 const campaignPayments_1 = require("./campaignPayments");
 const mediaPricing_1 = require("./mediaPricing");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const sellerWithdrawal_1 = require("./sellerWithdrawal");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 const sellerDisclosure_1 = require("./sellerDisclosure");
 const mediaTimeline_1 = require("./mediaTimeline");
+const directChargeAccount_1 = require("./directChargeAccount");
 const centWallet_1 = require("./centWallet");
 const creditGifts_1 = require("./creditGifts");
 const premiumGift_1 = require("./premiumGift");
@@ -60,7 +62,7 @@ const config_1 = require("./config");
 const mediaCheckout_1 = require("./mediaCheckout");
 const campaignTestCheckout_1 = require("./campaignTestCheckout");
 exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: ['HAUAU_STRIPE_ADMIN_TEST_KEY', 'AGENTADS_PUBLISHER_KEY'] }, async ({ auth, data, rawRequest }) => {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
     const action = data === null || data === void 0 ? void 0 : data.action;
     if (action === 'prices')
         return (0, campaignPrices_1.prices)();
@@ -108,11 +110,11 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 if (!(0, campaignOffers_1.isLandingLive)(current) || current.get('signature') !== c.get('signature'))
                     throw (0, campaignOffers_1.problem)('Die Seite wurde geändert. Bitte erneut öffnen.');
             }
-            const offers = await (0, campaignOffers_1.currentItems)(tx, c, !invited, lineup);
+            const offers = await (0, campaignOffers_1.currentItems)(tx, c, !invited, lineup, false, true);
             const questions = new Map();
             const consents = new Map();
             for (const offer of offers) {
-                if (questions.has(offer.key))
+                if (!(0, mediaPricing_1.currentMediaCurrency)(offer.currency) || questions.has(offer.key))
                     continue;
                 let receipt = consents.get(offer.sellerId);
                 if (!receipt) {
@@ -134,18 +136,22 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 }
             return (0, campaignTranslation_1.translateLanding)(c.ref, data.language, data.texts, allowed);
         }
-        const sellers = [...new Set(offers.map(o => o.sellerId))];
-        const profiles = new Map((await c.ref.firestore.getAll(...sellers.map(uid => c.ref.firestore.collection('users').doc(uid)))).map(doc => [doc.id, doc.data()]));
+        const sellers = [...new Set(offers.filter(o => (0, mediaPricing_1.currentMediaCurrency)(o.currency)).map(o => o.sellerId))];
+        const profiles = new Map((sellers.length ? await c.ref.firestore.getAll(...sellers.map(uid => c.ref.firestore.collection('users').doc(uid))) : []).map(doc => [doc.id, doc.data()]));
         const items = lineup.map((stored, i) => {
+            var _a;
+            if (!(0, mediaPricing_1.currentMediaCurrency)(offers[i].currency))
+                return null;
             const { version, ownerId, picture, tags, ...item } = stored;
             const profile = profiles.get(offers[i].sellerId), sellerDisclosure = (0, sellerDisclosure_1.publicSeller)(profile === null || profile === void 0 ? void 0 : profile.sellerDisclosure);
             const avatar = offers[i].avatar;
             const publicName = (0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, avatar.data());
             const thumb = (0, mediaTimeline_1.separatePreviewUrl)(offers[i].thumbUrl, offers[i].mediaUrl);
             return { ...item, ...(live && { position: i + 1, version }), questions: questions.get(offers[i].key), ...((thumb === null || thumb === void 0 ? void 0 : thumb.startsWith('https://')) && { thumbnail: thumb }), owner: (0, publicAvatarDirectory_1.releasedAvatarName)(publicName), publicName: (0, publicAvatarDirectory_1.releasedAvatarName)(publicName), cents: offers[i].cents, currency: offers[i].currency, creditPriceEurCents: offers[i].credits,
-                sellerReady: (0, mediaTimeline_1.sellerReadyForSales)(profile) && !!sellerDisclosure, ...(offers[i].cents > 0 && sellerDisclosure && { sellerDisclosure }) };
+                sellerKey: (0, mediaPricing_1.mediaKey)(['storefront', offers[i].sellerId]), ...(((_a = offers[i].musicRights) === null || _a === void 0 ? void 0 : _a.kind) === 'gemaFull' && { musicTdmReserved: true }), ...(offers[i].bundleOnly && { bundleOnly: true }), sellerReady: !offers[i].bundleOnly && (offers[i].cents === 0 || ((0, mediaTimeline_1.sellerReadyForSales)(profile) && !!sellerDisclosure && offers[i].saleRights)),
+                cardSellerReady: !offers[i].bundleOnly && offers[i].saleRights && (0, mediaTimeline_1.sellerReadyForSales)(profile) && (0, directChargeAccount_1.isDirectChargeProfile)(profile) && (profile === null || profile === void 0 ? void 0 : profile.stripeConnectStatus) === 'active', ...(offers[i].cents > 0 && sellerDisclosure && { sellerDisclosure }) };
         });
-        let preview = items;
+        let preview = items.filter(Boolean);
         if (data.includeDraftSlots === true && c.get('positioned') && c.get('status') === 'recruiting') {
             const seat = (0, campaignSeats_1.mySeat)(c, auth.uid), slots = Array(c.get('seatLimit')).fill(null);
             lineup.forEach((file, i) => {
@@ -158,14 +164,14 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 preview = slots;
         }
         return { page: c.get('page'), published: live, items: preview, id: c.id, seatLimit: c.get('pageKind') === 'creator' ? items.length : (_c = c.get('seatLimit')) !== null && _c !== void 0 ? _c : 4,
-            ...(c.get('pageKind') === 'creator' && { pageKind: 'creator', creatorName: items[0].publicName }) };
+            ...(c.get('pageKind') === 'creator' && { pageKind: 'creator', creatorName: (_e = (_d = preview.find((row) => row)) === null || _d === void 0 ? void 0 : _d.publicName) !== null && _e !== void 0 ? _e : '' }) };
     }
     if (!auth)
         throw new https_1.HttpsError('unauthenticated', 'Sign in.');
     const uid = auth.uid, db = admin.firestore();
     if (action === 'sponsor' || action === 'impression') {
-        if (((_d = auth.token.firebase) === null || _d === void 0 ? void 0 : _d.sign_in_provider) === 'anonymous' || !auth.token.email_verified ||
-            /bot\b|crawler|spider|headless/i.test(String((_e = rawRequest.headers['user-agent']) !== null && _e !== void 0 ? _e : '')))
+        if (((_f = auth.token.firebase) === null || _f === void 0 ? void 0 : _f.sign_in_provider) === 'anonymous' || !auth.token.email_verified ||
+            /bot\b|crawler|spider|headless/i.test(String((_g = rawRequest.headers['user-agent']) !== null && _g !== void 0 ? _g : '')))
             return {};
         return (0, campaignPayments_1.chatSponsor)(uid, data);
     }
@@ -268,7 +274,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
         case 'saveAdminLandingDesign': {
             const owner = db.collection('campaignDesignDrafts').doc(uid);
             const saving = action === 'saveAdminLandingDesign';
-            const page = saving ? { ...(0, campaignOffers_1.design)({ ...data.page, title: ((_f = data.page) === null || _f === void 0 ? void 0 : _f.title) || 'Entwurf' }), title: (0, campaignCatalog_1.clean)((_g = data.page) === null || _g === void 0 ? void 0 : _g.title) } : undefined;
+            const page = saving ? { ...(0, campaignOffers_1.design)({ ...data.page, title: ((_h = data.page) === null || _h === void 0 ? void 0 : _h.title) || 'Entwurf' }), title: (0, campaignCatalog_1.clean)((_j = data.page) === null || _j === void 0 ? void 0 : _j.title) } : undefined;
             if (saving && (!(page === null || page === void 0 ? void 0 : page.look) || !Number.isSafeInteger(data.revision) || data.revision < 0 ||
                 typeof data.edit !== 'string' || !/^[a-f0-9-]{36}$/i.test(data.edit)))
                 throw (0, campaignOffers_1.problem)('Ungültiger Gestaltungsentwurf.');
@@ -303,18 +309,22 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
             if (!Array.isArray(data.items) || data.items.length > 4)
                 throw (0, campaignOffers_1.problem)('Ungültige Auswahl.');
             return db.runTransaction(async (tx) => Promise.all(data.items.map(async (input) => {
-                const offer = (0, mediaPricing_1.campaignPrice)(await (0, mediaPricing_1.readMediaOffer)(tx, input));
+                const offer = await (0, mediaPricing_1.readMediaOffer)(tx, input);
                 const permitted = await (0, preparedContent_1.readableScope)(tx, offer.avatar, uid, offer);
-                return { questions: permitted ? await (0, preparedContent_1.productQuestions)(tx, offer) : [], publicName: (0, publicAvatarDirectory_1.releasedAvatarName)((0, publicAvatarDirectory_1.projectPublicAvatar)(offer.avatarId, offer.avatar.data())), avatarId: offer.avatarId, documentId: offer.documentId, mediaType: offer.mediaType, cents: offer.cents, currency: offer.currency, creditPriceEurCents: offer.credits };
+                return { questions: permitted ? await (0, preparedContent_1.productQuestions)(tx, offer) : [], publicName: (0, publicAvatarDirectory_1.releasedAvatarName)((0, publicAvatarDirectory_1.projectPublicAvatar)(offer.avatarId, offer.avatar.data())), avatarId: offer.avatarId, documentId: offer.documentId, mediaType: offer.mediaType, cents: offer.cents, currency: offer.currency, creditPriceEurCents: offer.credits, bundleOnly: offer.bundleOnly === true };
             })), { readOnly: true });
         }
+        case 'musicLicensing':
+            if (role !== 'principal')
+                throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
+            return (0, mediaMusicLicense_1.adminMusicLicensing)(uid, data);
         case 'payoutTariff':
         case 'setPayoutTariff':
             if (role !== 'principal')
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
             if (action === 'setPayoutTariff')
                 await (0, sellerWithdrawal_1.setPayoutTariff)(uid, data);
-            return { tariff: (_h = (await (0, sellerWithdrawal_1.payoutTariff)())) !== null && _h !== void 0 ? _h : null };
+            return { tariff: (_k = (await (0, sellerWithdrawal_1.payoutTariff)())) !== null && _k !== void 0 ? _k : null };
         case 'walletStatus': {
             if (role !== 'principal')
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
@@ -333,7 +343,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
             const { from, until, operation } = data;
             if (operation != null && !creditGifts_1.walletOperations.includes(operation))
                 throw new https_1.HttpsError('invalid-argument', 'Ungültige Buchungsaktion.');
-            const pageSize = (_j = data.pageSize) !== null && _j !== void 0 ? _j : 50;
+            const pageSize = (_l = data.pageSize) !== null && _l !== void 0 ? _l : 50;
             if (![25, 50, 100].includes(pageSize))
                 throw new https_1.HttpsError('invalid-argument', 'Ungültige Seitengröße.');
             for (const date of [from, until]) {
@@ -407,7 +417,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 await ref.set({ page, by: uid, updatedAt: (0, campaignOffers_1.stamp)() });
                 return { ok: true };
             }
-            if (!((_k = page.look) === null || _k === void 0 ? void 0 : _k.lead) || !page.look.accentText || !page.description)
+            if (!((_m = page.look) === null || _m === void 0 ? void 0 : _m.lead) || !page.look.accentText || !page.description)
                 throw (0, campaignOffers_1.problem)('Alle drei Mastertexte werden benötigt.');
             return db.runTransaction(async (tx) => {
                 const doc = await tx.get(ref), revision = doc.get('revision') || 0;

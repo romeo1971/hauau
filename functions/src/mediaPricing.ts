@@ -1,19 +1,46 @@
 import * as admin from 'firebase-admin';
 import { https } from 'firebase-functions/v1';
 import { createHash } from 'crypto';
+import {currentMusicRights} from './musicRightsDeclaration';
 
 export const mediaFolders = {image: 'images', video: 'videos', audio: 'audios', document: 'documents'} as const;
 export type MediaType = keyof typeof mediaFolders;
 
-export function mediaCurrency(value: unknown): string {
+export function releaseDetails(media: FirebaseFirestore.DocumentData) {
+  const date = media.releaseDate;
+  const validDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+    Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
+  return {
+    ...(validDate && {releaseDate: date as string}),
+    ...(media.explicitContent === true && {explicitContent: true}),
+  };
+}
+
+export function hasSaleRights(media:FirebaseFirestore.DocumentData, owner:unknown){
+  return media.rightsMode==='paid' && !!media.rightsReceipt && media.rightsUid===owner &&
+    !!media.rightsAt && media.saleSuspended!==true;
+}
+
+export function isBundleOnly(media:FirebaseFirestore.DocumentData){
+  return Array.isArray(media.bundleOnlyIds) && media.bundleOnlyIds.length>0;
+}
+
+export function requireSingleOffer(offer:{bundleOnly?:boolean}){
+  if(offer.bundleOnly)throw new https.HttpsError('failed-precondition','Dieses Medium ist nur im Bundle erhältlich.');
+}
+
+type CurrencyUse='offer'|'historical';
+export function currentMediaCurrency(currency:unknown){return currency==='eur'||currency==='usd';}
+export function mediaCurrency(value: unknown, use:CurrencyUse='offer'): string {
   switch (String(value ?? '').trim().toUpperCase()) {
     case '': case '€': case 'EUR': return 'eur';
     case '$': case 'US$': case 'USD': return 'usd';
-    case '£': case 'GBP': return 'gbp';
-    case '¥': case 'JPY': return 'jpy';
-    case 'CHF': return 'chf';
-    default: throw new https.HttpsError('failed-precondition', 'Unsupported media currency');
+    case '£': case 'GBP': if(use==='historical')return 'gbp';break;
+    case '¥': case 'JPY': if(use==='historical')return 'jpy';break;
+    case 'CHF': if(use==='historical')return 'chf';break;
+    default: if(use==='historical'&&typeof value==='string'&&/^[a-z]{3}$/i.test(value.trim()))return value.trim().toLowerCase();
   }
+  throw new https.HttpsError('failed-precondition','Medienangebote sind nur in EUR oder USD verfügbar.',{reason:'unsupported_media_currency'});
 }
 
 function configuredCredits(media: FirebaseFirestore.DocumentData): number | null {
@@ -21,7 +48,7 @@ function configuredCredits(media: FirebaseFirestore.DocumentData): number | null
   return Number.isSafeInteger(value)&&value>0?value:null;
 }
 
-export function mediaPrice(media: FirebaseFirestore.DocumentData, standard?: FirebaseFirestore.DocumentData) {
+export function mediaPrice(media: FirebaseFirestore.DocumentData, standard?: FirebaseFirestore.DocumentData,use:CurrencyUse='offer') {
   const global = standard?.enabled === true && (media.useGlobalPrice === true || media.price == null);
   const price = media.isFree === true ? 0 : (global ? standard?.price : media.price) ?? 0;
   if (typeof price !== 'number' || !Number.isFinite(price) || price < 0 || !Number.isSafeInteger(Math.round(price * 100))) {
@@ -30,9 +57,9 @@ export function mediaPrice(media: FirebaseFirestore.DocumentData, standard?: Fir
   const cents = Math.round(price * 100);
   if (price > 0 && cents === 0) throw new https.HttpsError('failed-precondition', 'Invalid sub-cent price');
   const currency = mediaCurrency(media.isFree === true ? media.currency ?? standard?.currency :
-    global || media.price == null ? standard?.currency : media.currency);
+    global ? standard?.currency : media.price == null ? standard?.currency ?? media.currency : media.currency,use);
   // Hauau credits are denominated in EUR cents. A foreign cash price is independent.
-  const credits = cents === 0 ? 0 : configuredCredits(media) ?? (currency === 'eur' ? cents : null);
+  const credits = !currentMediaCurrency(currency) ? null : cents === 0 ? 0 : configuredCredits(media) ?? (currency === 'eur' ? cents : null);
   return {price: cents / 100, cents, currency, credits};
 }
 
@@ -43,6 +70,10 @@ export function validMediaId(input: unknown): input is string {
 
 export function mediaKey(parts: string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+export function sourceVersion(o:{key:string;sellerId:string;mediaUrl:string;sourceCreatedAt:FirebaseFirestore.Timestamp}){
+  return mediaKey([o.key,o.sellerId,o.mediaUrl,o.sourceCreatedAt.seconds.toString(),o.sourceCreatedAt.nanoseconds.toString()]);
 }
 
 export function offerPreviewVersion(path: string, generation: string | number, created: number, type?: MediaType) {
@@ -78,7 +109,7 @@ export async function mediaCandidates(tx: FirebaseFirestore.Transaction, avatar:
   return rows;
 }
 
-export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: any) {
+export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: any,use:CurrencyUse='offer') {
   const {avatarId, mediaId, documentId} = input;
   const mediaType = input.mediaType as MediaType;
   if (!validMediaId(avatarId) || !validMediaId(mediaId) || (documentId != null && !validMediaId(documentId)) ||
@@ -92,32 +123,39 @@ export async function readMediaOffer(tx: FirebaseFirestore.Transaction, input: a
   if (!snap || (documentId && (snap.get('id') || snap.id) !== mediaId) || !avatar.exists) {
     throw new https.HttpsError('not-found', 'Media not found');
   }
+  return storedMediaOffer(avatar,snap,mediaType,mediaPrice(snap.data()!,avatar.get('globalPricing')?.[mediaType],use));
+}
+
+export function storedMediaOffer(avatar:FirebaseFirestore.DocumentSnapshot,snap:FirebaseFirestore.DocumentSnapshot,mediaType:MediaType,quoted?:ReturnType<typeof mediaPrice>){
+  const avatarId=avatar.id;
   const sellerId = avatar.get('userId');
   const media = snap.data()!;
   if (!validMediaId(sellerId) || typeof media.url !== 'string' || !media.url) {
     throw new https.HttpsError('failed-precondition', 'Incomplete stored media');
   }
+  const key=mediaKey([avatarId,mediaType,snap.id]);
+  const version=sourceVersion({key,sellerId,mediaUrl:media.url,sourceCreatedAt:snap.createTime!});
+  const musicRights=currentMusicRights(media.musicRights,sellerId,version,mediaType,media.storagePath || media.url);
   return {
-    ...mediaPrice(media, avatar.data()?.globalPricing?.[mediaType]),
-    configuredCredits: configuredCredits(media),
+    ...(quoted??mediaPrice(media, avatar.data()?.globalPricing?.[mediaType])),
+    ...releaseDetails(media),
+    ...(musicRights && {musicRights}),
+    durationMs: typeof media.durationMs === 'number' && media.durationMs > 0 ? media.durationMs : null,
+    saleRights:hasSaleRights(media,sellerId),
+    releaseRights:['free','paid'].includes(media.rightsMode)&&media.rightsUid===sellerId&&!!media.rightsReceipt&&!!media.rightsAt&&media.saleSuspended!==true,
+    ...(isBundleOnly(media)&&{bundleOnly:true}),
     avatar,
     avatarId, mediaId: media.id || snap.id, documentId: snap.id, mediaType, sellerId, mediaUrl: media.url as string,
     mediaName: String(media.originalFileName || 'Media'),
     tags: Array.isArray(media.tags) ? media.tags : [],
     thumbUrl: typeof media.thumbUrl === 'string' ? media.thumbUrl : null,
     historicalUrls: [media.trimOriginalUrl, media.trimSourceUrl, media.cropOriginalUrl, media.cropSourceUrl].filter((url): url is string => typeof url === 'string' && !!url),
-    key: mediaKey([avatarId, mediaType, snap.id]), sourceCreated: snap.createTime!.toMillis(), sourceCreatedAt:snap.createTime!,
+    key, sourceCreated: snap.createTime!.toMillis(), sourceCreatedAt:snap.createTime!,
   };
 }
 
 export type MediaOffer = Awaited<ReturnType<typeof readMediaOffer>>;
 
-// The campaign storefront has a minimum sale price. Other gallery and attachment
-// flows may still offer the same file for free.
-export function campaignPrice(offer: MediaOffer): MediaOffer {
-  if (offer.cents > 0 && (offer.currency !== 'eur' || offer.cents >= 29)) return offer;
-  return {...offer, price:0.29, cents:29, currency:'eur', credits:offer.configuredCredits??29};
-}
 
 // An older purchase can predate a new document which reuses its logical ID.
 export function historicalMatch(row: FirebaseFirestore.DocumentData, documentId: string, created: number | undefined,
@@ -165,14 +203,16 @@ export async function legacyOwnership(tx: FirebaseFirestore.Transaction,
   return matches[0].id === offer.documentId;
 }
 
-export function checkMediaQuote(offer: MediaOffer, expectedCents: unknown, currency: unknown) {
+export function checkMediaQuote(offer: Pick<MediaOffer,'cents'|'currency'>, expectedCents: unknown, currency: unknown) {
+  mediaCurrency(offer.currency);
   if (typeof expectedCents !== 'number' || !Number.isSafeInteger(expectedCents) ||
       offer.cents !== expectedCents || offer.currency !== mediaCurrency(currency)) {
     throw new https.HttpsError('failed-precondition', 'MEDIA_PRICE_CHANGED');
   }
 }
 
-export function checkedCreditPrice(offer: MediaOffer, expected: unknown): number {
+export function checkedCreditPrice(offer: Pick<MediaOffer,'cents'|'credits'|'currency'>, expected: unknown): number {
+  mediaCurrency(offer.currency);
   if (offer.credits === null) {
     throw new https.HttpsError('failed-precondition', 'MEDIA_CREDIT_PRICE_UNAVAILABLE');
   }
@@ -182,9 +222,10 @@ export function checkedCreditPrice(offer: MediaOffer, expected: unknown): number
   return offer.credits;
 }
 
-export function stripeUnitAmount(offer: MediaOffer, minimum = 200) {
-  if (offer.cents < minimum || (offer.currency === 'jpy' && offer.cents % 100 !== 0)) {
+export function stripeUnitAmount(offer: Pick<MediaOffer,'cents'|'currency'>, minimum = 200) {
+  mediaCurrency(offer.currency);
+  if (offer.cents < minimum) {
     throw new https.HttpsError('failed-precondition', 'Card payment unavailable for this amount');
   }
-  return offer.currency === 'jpy' ? offer.cents / 100 : offer.cents;
+  return offer.cents;
 }

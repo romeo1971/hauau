@@ -77,11 +77,18 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
   Widget build(BuildContext context) {
     final price = widget.media.price ?? 0.0;
     final currency = mediaCurrencySymbol(widget.media.currency);
-    final requiredCredits = widget.media.priceInCredits;
+    final licensedMusic = widget.occurrence?['musicTdmReserved'] == true;
+    final requiredCredits = licensedMusic ? null : widget.media.priceInCredits;
     final userCredits = _userProfile?.credits ?? 0;
     final hasEnoughCredits =
         requiredCredits != null && userCredits >= requiredCredits;
-    final canUseStripe = mediaCardAvailable(price, widget.media.currency);
+    final canUseStripe =
+        widget.occurrence?['cardSellerReady'] != false &&
+        mediaCardAvailable(
+          price,
+          widget.media.currency,
+          licensedMusic: licensedMusic,
+        );
 
     return AlertDialog(
       backgroundColor: const Color(0xFF1A1A1A),
@@ -168,6 +175,10 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                   ),
                   const SizedBox(height: 24),
 
+                  if (widget.occurrence?['musicTdmReserved'] == true)
+                    SelectableText(
+                      "${context.watch<LocalizationService>().t('campaignShop.musicTdm')} · kontakt@gema.de",
+                    ),
                   if (price > 0)
                     SellerOfferDetails(
                       widget.occurrence?['sellerDisclosure'] as Map?,
@@ -292,7 +303,9 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                         ),
                       ),
                       child: Text(
-                        price < 2
+                        licensedMusic
+                            ? 'Kartenzahlung ist ab 0,50 € möglich.'
+                            : price < 2
                             ? 'Zahlungen unter 2$currency sind nur mit Credits möglich.'
                             : 'Kartenzahlungen in Yen benötigen einen ganzzahligen Betrag.',
                         style: const TextStyle(
@@ -554,6 +567,8 @@ completeMediaCardPayment({
     );
   }
   if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
+  final issue = MediaCardPaymentIssue.fromReceipt(receipt);
+  if (issue != null) throw issue;
   if (receipt == null &&
       checkout.orderKey != null &&
       await service.cancelCheckout(checkout.orderKey!, checkout.sessionId)) {
@@ -704,24 +719,28 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
     if (_verifying) return;
     _verifying = true;
     await MediaCheckoutReturn.remember(widget.sessionId);
-    if (!mounted || FirebaseAuth.instance.currentUser?.uid != widget.userId)
+    if (!mounted || FirebaseAuth.instance.currentUser?.uid != widget.userId) {
       return;
+    }
     _receipt = MediaPurchaseService()
         .stripeReceipts(widget.userId, widget.sessionId)
         .listen(
           (receipt) async {
             if (!mounted ||
-                FirebaseAuth.instance.currentUser?.uid != widget.userId)
+                FirebaseAuth.instance.currentUser?.uid != widget.userId) {
               return;
+            }
             final first = await MediaCheckoutReturn.confirm(widget.sessionId);
             if (mounted &&
-                FirebaseAuth.instance.currentUser?.uid == widget.userId)
+                FirebaseAuth.instance.currentUser?.uid == widget.userId) {
               Navigator.pop(context, first ? receipt : null);
+            }
           },
           onError: (Object error) {
             if (!mounted ||
-                FirebaseAuth.instance.currentUser?.uid != widget.userId)
+                FirebaseAuth.instance.currentUser?.uid != widget.userId) {
               return;
+            }
             _verifying = false;
             _retry = Timer(const Duration(seconds: 30), _verifyPayment);
           },

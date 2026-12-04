@@ -1,8 +1,17 @@
-// The EUR offer has one processing component per order, including VAT where applicable.
+export function isMediaSaleCurrency(currency){
+  return currency==='eur'||currency==='usd';
+}
+
+export function productPriceCents(price){
+  if(!Number.isFinite(price)||price<0)return null;
+  const cents=Math.round(price*100);
+  if(!Number.isSafeInteger(cents)||(price>0&&cents===0))return null;
+  return cents;
+}
+
 export function euroOrder(items){
   if(!items.length||items.some(i=>!Number.isSafeInteger(i.cents)||i.cents<0||(i.cents&&i.currency!=='eur')))return;
   const subtotal=items.reduce((sum,i)=>sum+i.cents,0);
   if(subtotal<50)return;
-  const total=Math.round((subtotal+25)*1000/985);
-  return {subtotal,total,processing:total-subtotal};
+  return {total:subtotal};
 }

@@ -357,6 +357,21 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
             .listen(
               (data) async {
                 if (!current()) return;
+                final issue = MediaCardPaymentIssue.fromReceipt(data);
+                if (issue != null) {
+                  if (await MediaCheckoutReturn.confirm(session) &&
+                      mounted &&
+                      current()) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          context.read<LocalizationService>().t(issue.label),
+                        ),
+                      ),
+                    );
+                  }
+                  return;
+                }
                 final avatar = data['avatarId'] as String?;
                 final url = data['downloadUrl'] as String?;
                 if (avatar == null || url == null || url.isEmpty) return;
@@ -370,7 +385,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                 }
                 openChat(avatar);
                 try {
-                  await _triggerBrowserDownload(url, filename: name);
+                  if (mediaOrderDownloadPage(url) == null) {
+                    await _triggerBrowserDownload(url, filename: name);
+                  }
                 } finally {
                   if (mounted && _auth.currentUser?.uid == user.uid) {
                     await showPurchaseSuccessDialog(

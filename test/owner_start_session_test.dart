@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/avatar_data.dart';
@@ -165,6 +166,60 @@ void main() {
     session.saveList([]);
     expect(session.listPortrait(card.id), isNull);
   });
+
+  test(
+    'personal details and portrait survive reload for the same login and photo revision',
+    () {
+      const url = 'https://example.test/one.jpg';
+      const replacement = 'https://example.test/two.jpg';
+      final old = bind(alice)
+        ..rememberPersonal({'displayName': 'A', 'profileImageUrl': url});
+      old.rememberPersonalPhoto(url, Uint8List.fromList([1, 2, 3]));
+      final reopened = bind(alice);
+      expect(reopened.personal?['displayName'], 'A');
+      expect(reopened.personalPhoto(url), [1, 2, 3]);
+      reopened.rememberPersonal({'displayName': 'B', 'profileImageUrl': url});
+      expect(reopened.personalPhoto(url), [1, 2, 3]);
+      reopened.rememberPersonal({
+        'displayName': 'B',
+        'profileImageUrl': replacement,
+      });
+      old.rememberPersonalPhoto(url, Uint8List.fromList([8]));
+      expect(reopened.personalPhoto(url), isNull);
+      expect(reopened.personalPhoto(replacement), isNull);
+      reopened.rememberPersonalPhoto(replacement, Uint8List.fromList([4, 5]));
+      expect(reopened.personalPhoto(replacement), [4, 5]);
+      now = now.add(const Duration(hours: 1));
+      expect(bind(alice).personal, isNull);
+      expect(bind(alice).personalPhoto(replacement), isNull);
+      reopened.rememberPersonal(null);
+      expect(tab, isEmpty);
+    },
+  );
+
+  for (final next in [again, bob, otherProject]) {
+    test('personal info and portrait never cross identities $next', () {
+      const url = 'https://example.test/profile.jpg';
+      final old = bind(alice)
+        ..rememberPersonal({'displayName': 'A', 'profileImageUrl': url});
+      old.rememberPersonalPhoto(url, Uint8List.fromList([1]));
+      current = next;
+      final other = bind(next);
+      expect(old.personal, isNull);
+      expect(old.personalPhoto(url), isNull);
+      expect(other.personal, isNull);
+      expect(other.personalPhoto(url), isNull);
+      other.rememberPersonal({'displayName': 'B', 'profileImageUrl': url});
+      other.rememberPersonalPhoto(url, Uint8List.fromList([2]));
+      old.rememberPersonal(null);
+      old.rememberPersonalPhoto(url, Uint8List.fromList([3]));
+      expect(other.personal?['displayName'], 'B');
+      expect(other.personalPhoto(url), [2]);
+      other.clear();
+      expect(other.personal, isNull);
+      expect(other.personalPhoto(url), isNull);
+    });
+  }
 
   test('only finished rows carry a display preview for this sign-in', () {
     final first = bind(alice);

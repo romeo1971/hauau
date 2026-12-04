@@ -1,6 +1,5 @@
 import {paintLook,sceneFor,sceneUrl,analyzeScene,defaultLead,defaultAccent} from './campaign-look.js';
 import {themePreset} from './campaign-themes.js';
-import {euroOrder} from './campaign-euro-price.js';
 
 // A saved campaign keeps its edition and custom copy for the lifetime of its offer.
 export const genres = [
@@ -52,15 +51,14 @@ export const priceLabel=(i,labels={})=>i.cents===0?(labels['campaignShop.free']|
 export function showMediaPrice(host,item,labels={},detail){
   host.replaceChildren();
   if(detail)detail.textContent='';
+  if(item?.bundleOnly){
+    host.append(document.createTextNode(labels['gallery.bundle.only']||labels['campaignShop.unavailable']||'Nur im Bundle'));
+    return;
+  }
   if(!Number.isSafeInteger(item?.cents)||!item.currency)return;
-  const euro=item.currency==='eur'&&item.cents>0;
-  const quote=euro&&euroOrder([item]);
-  host.append(document.createTextNode(quote?priceLabel({cents:quote.total,currency:'eur'},labels):priceLabel(item,labels)));
-  if(euro&&detail){
-    const label=labels['campaignShop.processingFee']||'Stripe-Abwicklungskosten';
-    const percent=new Intl.NumberFormat(labels.locale||'de',{style:'percent',maximumFractionDigits:1}).format(.015);
-    detail.textContent=quote?priceLabel(item,labels)+' + '+priceLabel({cents:quote.processing,currency:'eur'},labels)+' '+label:
-      (labels['campaignShop.cardMinimum']||'Kartenzahlung ab 0,50 € Warenwert.')+' '+label+' · '+percent+' + '+priceLabel({cents:25,currency:'eur'},labels);
+  host.append(document.createTextNode(priceLabel(item,labels)));
+  if(detail&&item.currency==='eur'&&item.cents>0&&item.cents<50){
+    detail.textContent=labels['campaignShop.cardMinimum']||'Kartenzahlung ab 0,50 € Warenwert.';
   }
   if(Number.isSafeInteger(item.creditPriceEurCents)&&item.creditPriceEurCents>0){
     const caption=(labels['campaignShop.orCredits']||'oder {count} Credits').replace('{count}',String(item.creditPriceEurCents));
@@ -174,9 +172,9 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
   paintLook(root,look);
   if(!look.colors)analyzeScene(sceneUrl(look)).then(colors=>paintLook(root,look,colors)).catch(()=>{});
   const hero=element('header','shop-hero'),brand=element('a','shop-brand');brand.href='/';
-  const mark=element('img');mark.src='assets/assets/logo/logo_hauau.png';mark.alt='Hauau';brand.append(mark);
+  const mark=element('img');mark.src='assets/assets/logo/logo_hauau.png';mark.alt='hauau';brand.append(mark);
   const copy=element('div','shop-head-copy'),title=element('h1');
-  const oldTitle=!page.look&&page.title&&page.title!==preset?.name&&page.title!==preset?.page.title&&!page.title.endsWith(' · Hauau-Auswahl');
+  const oldTitle=!page.look&&page.title&&page.title!==preset?.name&&page.title!==preset?.page.title&&!page.title.toLowerCase().endsWith(' · hauau-auswahl');
   const first=look.lead??(oldTitle?page.title:t('defaultLead',defaultLead));
   const last=look.accentText??(oldTitle?'':t('defaultAccent',defaultAccent));
   const leadText=element('span','shop-lead',first+(first&&last?' ':''));
@@ -246,6 +244,14 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
     const metadata=element('div','shop-media-meta');
     if(item?.name)frame.append(element('span','shop-file',item.name));
     metadata.append(credit);
+    if(item?.musicTdmReserved){
+      const notice=element('a','shop-credit');
+      notice.href='mailto:kontakt@gema.de';
+      product.dataset.tdmReservation='1';
+      product.dataset.tdmPolicy='https://www.gema.de/de/w/text-and-data-mining-vorbehalt-ki';
+      const setNotice=()=>{notice.textContent=t('musicTdm','Für Text- und Data-Mining kontaktiere die GEMA');};
+      setNotice();relabel.push(setNotice);metadata.append(notice);
+    }
     product.append(metadata,priceDetail);offers.append(body);aside.append(questions);products.append(product);interviews.append(aside);
     const paintArtwork=source=>{
       if(source.tagName==='IMG'){

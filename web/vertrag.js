@@ -22,7 +22,7 @@ function render(focusHeading = false) {
   const cancellation = action?.kind === 'cancellation';
   const editing = Boolean(action && !receipt);
   heading.textContent = receipt ? 'Deine Eingangsbestätigung' : action?.title ?? overviewTitle;
-  document.title = heading.textContent + ' · Hauau';
+  document.title = heading.textContent + ' · hauau';
   element('choices').hidden = Boolean(action);
   element('change').hidden = !editing;
   element('another').hidden = !receipt;
@@ -40,7 +40,7 @@ function render(focusHeading = false) {
   if (receipt) {
     element('contents').textContent = receipt.text;
     element('download').href = receipt.url;
-    element('download').download = 'Hauau-Eingang-' + receipt.id + '.txt';
+    element('download').download = 'hauau-Eingang-' + receipt.id + '.txt';
   }
   if (focusHeading) heading.focus();
   if (receipt && !receipt.downloadStarted) {
@@ -103,7 +103,7 @@ form.addEventListener('submit', async event => {
     const receipt = await submitDeclaration({...data, id: attempt.id});
     const url = URL.createObjectURL(new Blob([receipt.text + '\n'], {type: 'text/plain;charset=utf-8'}));
     attempt.receipt = {...receipt, url};
-    submitted.message = 'Deine Erklärung ist bei Hauau eingegangen.';
+    submitted.message = 'Deine Erklärung ist bei hauau eingegangen.';
   } catch {
     submitted.message = 'Der Eingang konnte nicht bestätigt werden. Versuche es erneut oder nutze die Kontaktdaten im Impressum.';
   } finally {

@@ -97,7 +97,9 @@ class _PasswordGateState extends State<PasswordGate> {
         backgroundColor: Colors.black,
         body: Center(
           child: CircularProgressIndicator(
-            valueColor: AlwaysStoppedAnimation<Color>(AppColors.accentGreenDark),
+            valueColor: AlwaysStoppedAnimation<Color>(
+              AppColors.accentGreenDark,
+            ),
           ),
         ),
       );
@@ -114,7 +116,7 @@ class _PasswordGateState extends State<PasswordGate> {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 const Text(
-                  'HAUAU',
+                  'hauau',
                   style: TextStyle(
                     fontSize: 32,
                     fontWeight: FontWeight.bold,
@@ -124,10 +126,7 @@ class _PasswordGateState extends State<PasswordGate> {
                 const SizedBox(height: 48),
                 const Text(
                   'Bitte Passwort eingeben',
-                  style: TextStyle(
-                    fontSize: 18,
-                    color: Colors.white70,
-                  ),
+                  style: TextStyle(fontSize: 18, color: Colors.white70),
                 ),
                 const SizedBox(height: 24),
                 TextField(
@@ -157,10 +156,7 @@ class _PasswordGateState extends State<PasswordGate> {
                   const SizedBox(height: 16),
                   const Text(
                     'Falsches Passwort',
-                    style: TextStyle(
-                      color: Colors.red,
-                      fontSize: 14,
-                    ),
+                    style: TextStyle(color: Colors.red, fontSize: 14),
                   ),
                 ],
                 const SizedBox(height: 24),
@@ -179,10 +175,7 @@ class _PasswordGateState extends State<PasswordGate> {
                   ),
                   child: const Text(
                     'Bestätigen',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 16,
-                    ),
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                   ),
                 ),
               ],
@@ -195,4 +188,3 @@ class _PasswordGateState extends State<PasswordGate> {
     return widget.child;
   }
 }
-

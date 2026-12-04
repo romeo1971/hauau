@@ -10,7 +10,9 @@ import 'package:path_provider/path_provider.dart';
 import 'package:image/image.dart' as img;
 import '../services/user_service.dart';
 import '../services/account_profile_documents.dart';
-import '../services/owner_start_session.dart' show ownerLoginFor;
+import '../services/owner_start_session.dart'
+    show OwnerStartSession, ownerLoginFor;
+import '../web/web_helpers.dart' as web;
 import '../models/user_profile.dart';
 import '../services/localization_service.dart';
 import '../theme/app_theme.dart';
@@ -40,17 +42,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   final TextEditingController _displayNameController = TextEditingController();
   final TextEditingController _firstNameController = TextEditingController();
   final TextEditingController _lastNameController = TextEditingController();
-  final TextEditingController _streetController = TextEditingController();
-  final TextEditingController _cityController = TextEditingController();
-  final TextEditingController _postalCodeController = TextEditingController();
-  final TextEditingController _countryController = TextEditingController();
-  final TextEditingController _phoneController = TextEditingController();
 
   late final _auth = widget.auth ?? FirebaseAuth.instance;
   late final _documents = widget.documents ?? AccountProfileDocuments.instance;
   late final UserService _userService = UserService();
 
   UserProfile? _profile;
+  Map<String, dynamic>? _sellerProfile;
+  Map<String, dynamic> _connectionLabels = {};
   bool _loadFailed = false;
   bool _creatingProfile = false;
   final _changes = <String, Object?>{};
@@ -58,6 +57,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   Map<String, Object?>? _savingFields;
   bool get _saving => _savingFields != null;
   bool get _hasChanges => _changes.isNotEmpty;
+  bool _editingPersonal = false;
   DateTime? _selectedDob;
   Object? _photoOperation;
   ImageProvider? _localPhoto;
@@ -74,6 +74,38 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   }
 
   String? _profileImageUrl;
+  ImageProvider? _portrait;
+  void _showProfilePhoto(String? url) {
+    if (_profileImageUrl == url) return;
+    _profileImageUrl = url;
+    _portrait = null;
+    if (url == null || url.isEmpty) return;
+    final user = _auth.currentUser;
+    final session = kIsWeb && user != null
+        ? OwnerStartSession.forOwner(user.uid)
+        : null;
+    if (session == null) {
+      _portrait = NetworkImage(url);
+      return;
+    }
+    final cached = session.personalPhoto(url);
+    if (cached != null) {
+      _portrait = MemoryImage(cached);
+      return;
+    }
+    unawaited(
+      web.readProfileThumbnail(url).then((bytes) {
+        if (!mounted || !session.isCurrent || url != _profileImageUrl) return;
+        if (bytes != null) session.rememberPersonalPhoto(url, bytes);
+        setState(
+          () => _portrait = bytes == null
+              ? NetworkImage(url)
+              : MemoryImage(bytes),
+        );
+      }),
+    );
+  }
+
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _userDocSub;
   bool _pendingStripeRefresh = false;
   bool _openingConnect = false;
@@ -89,23 +121,23 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     'displayName': _displayNameController,
     'firstName': _firstNameController,
     'lastName': _lastNameController,
-    'street': _streetController,
-    'city': _cityController,
-    'postalCode': _postalCodeController,
-    'country': _countryController,
-    'phoneNumber': _phoneController,
   };
 
   void _profileUnavailable({bool keepEdits = false}) {
     if (!mounted) return;
     _dismissPhotoDialog();
-    if (!keepEdits) _changes.clear();
+    if (!keepEdits) {
+      _changes.clear();
+      _editingPersonal = false;
+    }
     for (final field in _textFields.entries) {
       if (!_changes.containsKey(field.key)) field.value.clear();
     }
     setState(() {
       _profile = null;
-      _profileImageUrl = null;
+      _sellerProfile = null;
+      _connectionLabels = {};
+      _showProfilePhoto(null);
       if (!_changes.containsKey('dob')) _selectedDob = null;
       _loadFailed = true;
       _photoOperation = null;
@@ -140,6 +172,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           _profileUnavailable();
           return;
         }
+        if (_confirmedFields.isNotEmpty) {
+          setState(() {
+            _confirmedFields = {};
+            _connectionLabels = {};
+            _syncFields();
+            _showProfilePhoto(null);
+          });
+        }
         if (_creatingProfile) return;
         _creatingProfile = true;
         try {
@@ -155,28 +195,48 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       final updated = UserProfile.fromMap({...data, 'uid': user.uid});
       setState(() {
         _profile = updated;
+        _sellerProfile = Map<String, dynamic>.from(data);
+        _connectionLabels = sellerConnectionLabels(data);
         _confirmedFields = {
           for (final key in [..._textFields.keys, 'dob']) key: data[key],
         };
         _syncFields();
-        _profileImageUrl = updated.profileImageUrl;
+        _showProfilePhoto(updated.profileImageUrl);
         _loadFailed = false;
       });
       if (initial &&
           updated.stripeConnectAccountId != null &&
-          Uri.base.queryParameters.containsKey('seller_return')) {
+          (Uri.base.queryParameters.containsKey('seller_return') ||
+              (data['stripeDirectChargeAccountId'] !=
+                      updated.stripeConnectAccountId &&
+                  updated.stripeConnectStatus != 'reconnect_required'))) {
         unawaited(_refreshStripeStatus());
       }
     }
 
     final confirmed = _documents.confirmed(user.uid);
-    if (confirmed != null) unawaited(apply(confirmed));
+    if (confirmed != null) {
+      unawaited(apply(confirmed));
+    } else if (_documents.personal(user.uid) case final preview?) {
+      _confirmedFields = preview;
+      _connectionLabels = preview;
+      _syncFields();
+      _showProfilePhoto(preview['profileImageUrl'] as String?);
+    }
     _userDocSub = _documents
         .watch(user.uid)
         .listen(
           apply,
           onError: (Object error) {
             if (current()) {
+              if (AccountProfileDocuments.isTransientError(error) &&
+                  _documents.personal(user.uid) != null) {
+                setState(() {
+                  _profile = null;
+                  _sellerProfile = null;
+                });
+                return;
+              }
               _profileUnavailable(
                 keepEdits: AccountProfileDocuments.isTransientError(error),
               );
@@ -748,6 +808,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           }
         }
         _savingFields = null;
+        if (_changes.isEmpty) _editingPersonal = false;
         _syncFields();
       });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -766,10 +827,25 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
   @override
   Widget build(BuildContext context) {
+    final title = context.watch<LocalizationService>().t('profile');
+    final browserProfile = web.usesBrowserProfile;
     return Scaffold(
       backgroundColor: Colors.black, // Schwarz wie im Details Screen
       appBar: AppBar(
-        title: Text(context.watch<LocalizationService>().t('profile')),
+        title: browserProfile ? null : Text(title),
+        flexibleSpace: browserProfile
+            ? SafeArea(
+                bottom: false,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 56),
+                  child: web.BrowserProfilePart(
+                    part: 'title',
+                    data: {'title': title},
+                    initialHeight: kToolbarHeight,
+                  ),
+                ),
+              )
+            : null,
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
         scrolledUnderElevation: 0,
@@ -806,218 +882,164 @@ class _UserProfileScreenState extends State<UserProfileScreen>
               ),
             )
           : SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
               child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Profilbild-Sektion
-                  _buildPhotoSection(),
-                  const SizedBox(height: 6),
-
-                  // Persönliche Daten - ExpansionTile wie im Details Screen
-                  _buildExpandableSection(
-                    context.read<LocalizationService>().t(
-                      'profile.personalData',
-                    ),
-                    [
-                      CustomTextField(
-                        label: context.read<LocalizationService>().t(
-                          'profile.displayName',
-                        ),
-                        controller: _displayNameController,
-                        onChanged: (value) => _edit('displayName', value),
-                      ),
-                      const SizedBox(height: 16),
-                      CustomTextField(
-                        label: context.read<LocalizationService>().t(
-                          'avatars.details.firstNameLabel',
-                        ),
-                        controller: _firstNameController,
-                        onChanged: (value) => _edit('firstName', value),
-                      ),
-                      const SizedBox(height: 16),
-                      CustomTextField(
-                        label: context.read<LocalizationService>().t(
-                          'avatars.details.lastNameLabel',
-                        ),
-                        controller: _lastNameController,
-                        onChanged: (value) => _edit('lastName', value),
-                      ),
-                      const SizedBox(height: 16),
-                      CustomDateField(
-                        label: context.read<LocalizationService>().t(
-                          'avatars.details.birthDateLabel',
-                        ),
-                        selectedDate: _selectedDob,
-                        onDateSelected: (date) {
-                          _selectedDob = date;
-                          _edit('dob', date?.millisecondsSinceEpoch);
-                        },
-                        firstDate: DateTime(1900),
-                        lastDate: DateTime.now(),
-                      ),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(child: _personalSection()),
+                      const SizedBox(width: 14),
+                      _buildPhotoSection(),
                     ],
                   ),
-
-                  const SizedBox(height: 6),
-
-                  // Adressdaten - ExpansionTile wie im Details Screen
-                  _buildExpandableSection(
-                    context.read<LocalizationService>().t('profile.address'),
-                    [
-                      CustomTextField(
-                        label: context.read<LocalizationService>().t(
-                          'profile.streetAndNumber',
-                        ),
-                        controller: _streetController,
-                        onChanged: (value) => _edit('street', value),
-                      ),
-                      const SizedBox(height: 16),
-                      Row(
-                        children: [
-                          Expanded(
-                            flex: 1,
-                            child: CustomTextField(
-                              label: context.read<LocalizationService>().t(
-                                'profile.postalCode',
-                              ),
-                              controller: _postalCodeController,
-                              keyboardType: TextInputType.number,
-                              onChanged: (value) => _edit('postalCode', value),
-                            ),
-                          ),
-                          const SizedBox(width: 16),
-                          Expanded(
-                            flex: 2,
-                            child: CustomTextField(
-                              label: context.read<LocalizationService>().t(
-                                'profile.city',
-                              ),
-                              controller: _cityController,
-                              onChanged: (value) => _edit('city', value),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      CustomTextField(
-                        label: context.read<LocalizationService>().t(
-                          'profile.country',
-                        ),
-                        controller: _countryController,
-                        onChanged: (value) => _edit('country', value),
-                      ),
-                    ],
-                  ),
-
-                  const SizedBox(height: 6),
-
-                  // Telefonnummer - ExpansionTile wie im Details Screen
-                  _buildExpandableSection('Telefonnummer', [
-                    CustomTextField(
-                      label: 'Telefonnummer',
-                      controller: _phoneController,
-                      keyboardType: TextInputType.phone,
-                      onChanged: (value) => _edit('phoneNumber', value),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        const Icon(
-                          Icons.warning,
-                          color: Colors.orange,
-                          size: 20,
-                        ),
-                        const SizedBox(width: 8),
-                        const Expanded(
-                          child: Text(
-                            'Telefonnummer nicht verifiziert',
-                            style: TextStyle(
-                              color: Colors.orange,
-                              fontSize: 14,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    ElevatedButton(
-                      onPressed: () {},
-                      style:
-                          ElevatedButton.styleFrom(
-                            backgroundColor: Colors.transparent,
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                          ).copyWith(
-                            backgroundColor: WidgetStateProperty.all(
-                              Colors.transparent,
-                            ),
-                            overlayColor: WidgetStateProperty.all(
-                              Colors.white.withValues(alpha: 0.1),
-                            ),
-                          ),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [Color(0xFFEC4899), Color(0xFF8B5CF6)],
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                          ),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        child: const Center(
-                          child: Text(
-                            'Verifizieren',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ]),
-
-                  const SizedBox(height: 6),
-
-                  // Zahlungsmethoden - ExpansionTile wie im Details Screen
-                  _buildExpandableSection('Zahlungsmethoden', [
-                    _buildPaymentSection(),
-                  ]),
-
-                  const SizedBox(height: 32),
+                  const SizedBox(height: 24),
+                  if (browserProfile)
+                    _browserPaymentSummary()
+                  else
+                    _heading(_label('menu.paymentMethods')),
+                  if (_connectionLabels['sellerStatus'] != null)
+                    _buildPaymentSection(browserSummary: browserProfile),
+                  if (_profile == null && _confirmedFields.isEmpty)
+                    const LinearProgressIndicator(),
                 ],
               ),
             ),
     );
   }
 
+  String _label(String key) => context.read<LocalizationService>().t(key);
+
+  Widget _heading(String title, {Widget? action}) => Row(
+    children: [
+      Expanded(
+        child: Text(
+          title,
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        ),
+      ),
+      ?action,
+    ],
+  );
+
+  void _togglePersonal() {
+    setState(() {
+      _editingPersonal = !_editingPersonal;
+      if (!_editingPersonal) {
+        _changes.clear();
+        _syncFields();
+      }
+    });
+  }
+
+  Widget _editPersonalButton(bool hasContent) {
+    return IconButton(
+      key: const ValueKey('editPersonal'),
+      tooltip:
+          '${_label('profile.personalData')} · ${_label(_editingPersonal ? 'buttons.cancel' : 'profile.edit')}',
+      icon: Icon(
+        _editingPersonal
+            ? Icons.close
+            : hasContent
+            ? Icons.edit_outlined
+            : Icons.add,
+        size: 18,
+      ),
+      visualDensity: VisualDensity.compact,
+      onPressed: _profile == null || _saving ? null : _togglePersonal,
+    );
+  }
+
+  Widget _input(String key, String label, {TextInputType? keyboard}) => Padding(
+    padding: const EdgeInsets.only(top: 16),
+    child: CustomTextField(
+      label: _label(label),
+      controller: _textFields[key],
+      onChanged: (value) => _edit(key, value),
+      keyboardType: keyboard,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+    ),
+  );
+
+  Widget _personalSection() {
+    final display = _displayNameController.text.trim();
+    final name = [
+      _firstNameController.text.trim(),
+      _lastNameController.text.trim(),
+    ].where((v) => v.isNotEmpty).join(' ');
+    final dob = _selectedDob;
+    if (web.usesBrowserProfile && !_editingPersonal) {
+      return web.BrowserProfilePart(
+        part: 'personal',
+        initialHeight: 32,
+        data: {
+          'title': _label('profile.personalData'),
+          'name': display,
+          'fullName': name,
+          'dob': dob?.millisecondsSinceEpoch,
+          'locale': context.read<LocalizationService>().activeCode,
+          'birthLabel': _label('avatars.details.birthDateLabel'),
+          'editLabel': _label('profile.edit'),
+        },
+        onAction: _profile == null || _saving ? null : _togglePersonal,
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _heading(
+          _label('profile.personalData'),
+          action: _editPersonalButton(
+            display.isNotEmpty || name.isNotEmpty || dob != null,
+          ),
+        ),
+        if (_editingPersonal && _profile != null) ...[
+          _input('displayName', 'profile.displayName'),
+          _input('firstName', 'avatars.details.firstNameLabel'),
+          _input('lastName', 'avatars.details.lastNameLabel'),
+          const SizedBox(height: 16),
+          CustomDateField(
+            label: _label('avatars.details.birthDateLabel'),
+            selectedDate: dob,
+            onDateSelected: (date) {
+              _selectedDob = date;
+              _edit('dob', date?.millisecondsSinceEpoch);
+            },
+            firstDate: DateTime(1900),
+            lastDate: DateTime.now(),
+          ),
+        ] else ...[
+          if (display.isNotEmpty)
+            Text(display, style: const TextStyle(fontWeight: FontWeight.w600)),
+          if (name.isNotEmpty && name != display) Text(name),
+          if (dob != null)
+            Text(
+              '${_label('avatars.details.birthDateLabel')} · ${MaterialLocalizations.of(context).formatCompactDate(dob)}',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildPhotoSection() {
-    final photo =
-        _localPhoto ??
-        (_profileImageUrl == null ? null : NetworkImage(_profileImageUrl!));
+    final photo = _localPhoto ?? _portrait;
     const placeholder = Center(
-      child: Icon(Icons.add_photo_alternate, size: 40, color: Colors.white54),
+      child: Icon(Icons.add_photo_alternate, size: 26, color: Colors.white54),
     );
     return GestureDetector(
       onTap: _profile == null || _photoOperation != null ? null : _uploadPhoto,
       child: Container(
-        width: 120,
-        height: 213, // 9:16 aspect ratio
+        width: 60,
+        // Keep the following DOM row on the same pixel grid during handoff.
+        height: web.usesBrowserProfile ? 107 : 106.67,
         decoration: BoxDecoration(
-          color: Colors.white.withValues(
-            alpha: 0.04,
-          ), // Konsistent mit ExpansionTile
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: Colors.white.withValues(
-              alpha: 0.2,
-            ), // Subtiler weißer Border
-            width: 1,
-          ),
+          color: Colors.white.withValues(alpha: 0.07),
+          borderRadius: BorderRadius.circular(8),
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(11),
+          borderRadius: BorderRadius.circular(8),
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -1038,116 +1060,163 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     );
   }
 
-  Widget _buildExpandableSection(String title, List<Widget> children) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(6),
-      child: ExpansionTile(
-        initiallyExpanded: false,
-        collapsedBackgroundColor: Colors.white.withValues(alpha: 0.04),
-        backgroundColor: Colors.white.withValues(alpha: 0.06),
-        collapsedIconColor: AppColors.magenta, // GMBC Arrow collapsed
-        iconColor: AppColors.lightBlue, // GMBC Arrow expanded
-        title: Text(
-          title,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 6.0),
-            child: _profile == null
-                ? const LinearProgressIndicator()
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: children,
-                  ),
-          ),
-        ],
-      ),
+  VoidCallback? _sellerAction(String? action) {
+    if (_openingConnect || _profile == null || action == null) return null;
+    return action == 'seller.confirmFees'
+        ? _editSellerContact
+        : _manageStripeConnect;
+  }
+
+  Widget _browserPaymentSummary() {
+    final status = _connectionLabels['sellerStatus'] as String?;
+    final action = _connectionLabels['sellerAction'] as String?;
+    return web.BrowserProfilePart(
+      part: 'payment',
+      initialHeight: status == null ? 22 : 90,
+      data: {
+        'title': _label('menu.paymentMethods'),
+        'status': status == null ? null : _label(status),
+        'connected': status != 'profile.sellerDisconnected',
+        'action': action == null ? null : _label(action),
+      },
+      onAction: _sellerAction(action),
     );
   }
 
-  Widget _buildPaymentSection() {
+  Widget _buildPaymentSection({required bool browserSummary}) {
+    final status = _connectionLabels['sellerStatus'] as String;
+    final action = _connectionLabels['sellerAction'] as String?;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            const Icon(Icons.credit_card, color: Colors.white),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                (() {
-                  final accId = _profile?.stripeConnectAccountId;
-                  final status = (_profile?.stripeConnectStatus ?? '')
-                      .toLowerCase();
-                  final payouts = _profile?.payoutsEnabled ?? false;
-                  if (accId == null || accId.isEmpty) {
-                    return 'Noch kein Verkäufer-Konto verbunden.';
-                  }
-                  if (payouts && status == 'active') {
-                    return 'Du bist erfolgreich als Verkäufer bei hauau integriert.';
-                  }
-                  return context.watch<LocalizationService>().t(
-                    'seller.continue',
-                  );
-                })(),
-                style: const TextStyle(color: Colors.white),
+        if (!browserSummary) ...[
+          const SizedBox(height: 4),
+          Text(
+            _label(status),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              fontSize: 12,
+              color: status == 'profile.sellerDisconnected'
+                  ? Colors.red.shade200
+                  : Colors.green.shade200,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              const Text(
+                'Stripe',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
+              ),
+              const SizedBox(width: 14),
+              if (action != null)
+                Flexible(
+                  child: FilledButton(
+                    onPressed: _sellerAction(action),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      disabledBackgroundColor: _openingConnect
+                          ? null
+                          : Colors.white,
+                      textStyle: const TextStyle(fontWeight: FontWeight.normal),
+                      foregroundBuilder: (context, states, child) {
+                        if (_openingConnect &&
+                            states.contains(WidgetState.disabled)) {
+                          return child ?? const SizedBox.shrink();
+                        }
+                        return ShaderMask(
+                          blendMode: BlendMode.srcIn,
+                          shaderCallback:
+                              AppColors.brandAccentGradient.createShader,
+                          child: child,
+                        );
+                      },
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                    ),
+                    child: Text(_label(action), textAlign: TextAlign.center),
+                  ),
+                ),
+            ],
+          ),
+        ],
+        if (_connectionLabels['showSales'] == true)
+          TextButton.icon(
+            onPressed: () => Navigator.of(context).pushNamed('/seller-sales'),
+            icon: const Icon(Icons.receipt_long_outlined, size: 17),
+            label: Text(_label('wallet.mySales')),
+          ),
+        if (_connectionLabels['sellerDeclaredAt'] case int millis)
+          ListTile(
+            leading: const Icon(Icons.verified_outlined),
+            title: Text(
+              context.watch<LocalizationService>().t(
+                'seller.professionalDeclaration',
               ),
             ),
-            // Status wird im Hintergrund aktualisiert; kein Button nötig
-          ],
-        ),
-        const SizedBox(height: 12),
-        const SellerDisclosureButton(),
-        if ((_profile?.stripeConnectAccountId ?? '').isNotEmpty) ...[
-          if (_profile?.payoutsEnabled != true ||
-              _profile?.stripeConnectStatus != 'active')
-            OutlinedButton(
-              onPressed: _openingConnect ? null : _manageStripeConnect,
-              child: Text(
-                context.watch<LocalizationService>().t('seller.continue'),
+            subtitle: Text(
+              context.watch<LocalizationService>().t(
+                'seller.declarationDate',
+                params: {
+                  'date': MaterialLocalizations.of(context).formatMediumDate(
+                    DateTime.fromMillisecondsSinceEpoch(millis),
+                  ),
+                },
               ),
             ),
+            trailing: IconButton(
+              tooltip: context.watch<LocalizationService>().t(
+                'seller.businessContact',
+              ),
+              icon: const Icon(Icons.edit_outlined, size: 18),
+              onPressed: _openingConnect || _profile == null
+                  ? null
+                  : _editSellerContact,
+            ),
+          ),
+        if (_connectionLabels['sellerLinked'] == true) ...[
+          const SizedBox(height: 8),
           // Verbunden: Option zum Trennen (mit Bestätigung)
           OutlinedButton(
-            onPressed: () async {
-              final ok = await showDialog<bool>(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  title: const Text('Verbindung trennen'),
-                  content: const Text(
-                    'Willst du das Verkäufer‑Konto wirklich trennen?',
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(ctx, false),
-                      child: const Text('Abbrechen'),
-                    ),
-                    TextButton(
-                      onPressed: () => Navigator.pop(ctx, true),
-                      child: const Text('Trennen'),
-                    ),
-                  ],
-                ),
-              );
-              if (ok == true) {
-                try {
-                  final fns = FirebaseFunctions.instanceFor(
-                    region: 'us-central1',
-                  );
-                  await fns.httpsCallable('disconnectSellerAccount').call();
-                } catch (e) {
-                  if (!mounted) return;
-                  ScaffoldMessenger.of(
-                    context,
-                  ).showSnackBar(SnackBar(content: Text('Fehler: $e')));
-                }
-              }
-            },
+            onPressed: _profile == null
+                ? null
+                : () async {
+                    final ok = await showDialog<bool>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Verbindung trennen'),
+                        content: const Text(
+                          'Willst du das Verkäufer‑Konto wirklich trennen?',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, false),
+                            child: const Text('Abbrechen'),
+                          ),
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx, true),
+                            child: const Text('Trennen'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (ok == true) {
+                      try {
+                        final fns = FirebaseFunctions.instanceFor(
+                          region: 'us-central1',
+                        );
+                        await fns
+                            .httpsCallable('disconnectSellerAccount')
+                            .call();
+                      } catch (e) {
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(
+                          context,
+                        ).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+                      }
+                    }
+                  },
             style: OutlinedButton.styleFrom(
               side: const BorderSide(color: Colors.white24),
               foregroundColor: Colors.white70,
@@ -1157,52 +1226,33 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           ),
           const SizedBox(height: 8),
           TextButton.icon(
-            onPressed: _openStripeDashboard,
+            onPressed: _profile == null ? null : _openStripeDashboard,
             icon: const Icon(Icons.open_in_new, color: Colors.white70),
             label: const Text(
               'Stripe Dashboard öffnen',
               style: TextStyle(color: Colors.white70),
             ),
           ),
-        ] else ...[
-          // Noch nicht verbunden: auffälliger CTA zum Starten des Onboardings
-          ElevatedButton(
-            onPressed: _openingConnect ? null : _manageStripeConnect,
-            style:
-                ElevatedButton.styleFrom(
-                  backgroundColor: Colors.transparent,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ).copyWith(
-                  backgroundColor: WidgetStateProperty.all(Colors.transparent),
-                  overlayColor: WidgetStateProperty.all(
-                    Colors.white.withValues(alpha: 0.1),
-                  ),
-                ),
-            child: Container(
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Color(0xFFEC4899), Color(0xFF8B5CF6)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                borderRadius: BorderRadius.circular(4),
-              ),
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              child: const Center(
-                child: Text(
-                  'Als Verkäufer verbinden',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-          ),
         ],
       ],
     );
+  }
+
+  Future<void> _editSellerContact() async {
+    final uid = _auth.currentUser?.uid;
+    final profile = _sellerProfile;
+    if (_openingConnect ||
+        uid == null ||
+        profile == null ||
+        _profile?.uid != uid) {
+      return;
+    }
+    setState(() => _openingConnect = true);
+    try {
+      await editSellerInformation(context, uid, profile);
+    } finally {
+      if (mounted) setState(() => _openingConnect = false);
+    }
   }
 
   Future<void> _manageStripeConnect() async {
@@ -1213,18 +1263,43 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       if (user == null) return;
 
       // 1) Seller-Infos via Bottom‑Sheet bestätigen/erfassen
+      final profile = _sellerProfile;
+      if (profile == null || _profile?.uid != user.uid) return;
+      final alreadyDeclared =
+          profile['sellerDeclaration']?['version'] == 'seller-professional-v1';
+      if (!alreadyDeclared ||
+          profile['sellerDeclaration']?['feeVersion'] != sellerFeeVersion) {
+        final saved = await editSellerInformation(
+          context,
+          user.uid,
+          profile,
+          onboarding: true,
+        );
+        if (saved != true || !mounted || _auth.currentUser?.uid != user.uid) {
+          return;
+        }
+      }
       final linked = _profile?.stripeConnectAccountId?.isNotEmpty == true;
-      final info = linked
-          ? <String, String>{}
-          : await _showStripeOnboardingSheet(
-              initialCountry:
-                  (_countryController.text.trim().isNotEmpty
-                          ? _countryController.text.trim()
-                          : (_profile?.country ?? 'DE'))
-                      .toUpperCase(),
-              initialEmail: (user.email ?? _profile?.email ?? ''),
-            );
-      if (info == null || !mounted || _auth.currentUser?.uid != user.uid) {
+      final previous = _profile?.stripeConnectStatus == 'reconnect_required'
+          ? _profile?.stripeConnectAccountId
+          : null;
+      final needsAccount = !linked || previous != null;
+      final account = _auth.currentUser;
+      if (account == null || account.uid != user.uid) return;
+      final accountEmail = account.email ?? '';
+      if (needsAccount && (!account.emailVerified || accountEmail.isEmpty)) {
+        return;
+      }
+      if (needsAccount &&
+          await _showStripeOnboardingSheet(
+                accountEmail,
+                showSellerNotice: alreadyDeclared,
+                reconnect: previous != null,
+              ) !=
+              true) {
+        return;
+      }
+      if (!mounted || _auth.currentUser?.uid != user.uid) {
         return;
       }
 
@@ -1232,8 +1307,11 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
       final fn = fns.httpsCallable('createConnectedAccount');
       final res = await fn.call({
-        ...info,
-        if (!linked) 'consent': 'stripe-profile-v1',
+        if (needsAccount) ...{
+          'email': accountEmail,
+          'consent': 'stripe-email-v1',
+        },
+        'replaceAccount': ?previous,
         if (kIsWeb) 'origin': Uri.base.origin,
       });
 
@@ -1241,7 +1319,8 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       if (!mounted || _auth.currentUser?.uid != user.uid) {
         return;
       }
-      if (data['status'] == 'active') {
+      if (data['status'] == 'active' ||
+          data['status'] == 'reconnect_required') {
         await _refreshStripeStatus();
         return;
       }
@@ -1282,8 +1361,9 @@ class _UserProfileScreenState extends State<UserProfileScreen>
             'Stripe‑Konfiguration fehlt am Server. Bitte STRIPE_SECRET_KEY/WEBHOOK_SECRET setzen.';
       } else if (e.code == 'unauthenticated') {
         msg = 'Bitte erst anmelden, um Stripe Connect zu starten.';
-      } else if (e.code == 'invalid-argument') {
-        msg = 'Bitte Land (ISO‑Code) und E‑Mail korrekt eingeben.';
+      } else if (e.details is Map && e.details['reason'] == 'email_changed') {
+        await _auth.currentUser?.reload();
+        if (!mounted) return;
       }
       ScaffoldMessenger.of(
         context,
@@ -1298,25 +1378,14 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     }
   }
 
-  Future<Map<String, String>?> _showStripeOnboardingSheet({
-    required String initialCountry,
-    required String initialEmail,
-  }) async {
-    final TextEditingController countryCtrl = TextEditingController(
-      text: initialCountry,
-    );
-    final TextEditingController emailCtrl = TextEditingController(
-      text: initialEmail,
-    );
-    String? errorText;
-    String businessType = _profile?.businessType == 'company'
-        ? 'company'
-        : 'individual';
-    bool consent = false;
-    String companyName = _profile?.businessName ?? '';
+  Future<bool?> _showStripeOnboardingSheet(
+    String accountEmail, {
+    required bool showSellerNotice,
+    required bool reconnect,
+  }) {
     final strings = context.read<LocalizationService>();
 
-    return await showModalBottomSheet<Map<String, String>>(
+    return showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF1A1A1A),
@@ -1328,152 +1397,52 @@ class _UserProfileScreenState extends State<UserProfileScreen>
             top: 16,
             bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
           ),
-          child: StatefulBuilder(
-            builder: (ctx, setState) => SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Stripe Connect einrichten',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                    ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Stripe Connect einrichten',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
                   ),
+                ),
+                const SizedBox(height: 12),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text(strings.t('auth.email')),
+                  subtitle: Text(accountEmail),
+                  trailing: const Icon(Icons.verified_outlined, size: 20),
+                ),
+                Text(strings.t('seller.emailConsent')),
+                if (reconnect) Text(strings.t('seller.reconnectNotice')),
+                if (showSellerNotice) ...[
                   const SizedBox(height: 8),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: Colors.white10,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    padding: const EdgeInsets.all(12),
-                    child: const Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'So funktioniert es:',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        SizedBox(height: 6),
-                        Text(
-                          '1) Wähle dein Land (ISO‑Code, z. B. DE).',
-                          style: TextStyle(color: Colors.white70),
-                        ),
-                        Text(
-                          '2) Gib deine E‑Mail an (für Stripe).',
-                          style: TextStyle(color: Colors.white70),
-                        ),
-                        Text(
-                          '3) Wir öffnen den Stripe‑Onboarding‑Link.',
-                          style: TextStyle(color: Colors.white70),
-                        ),
-                        Text(
-                          '4) Nach Abschluss setzt Stripe deinen Auszahlungsstatus.',
-                          style: TextStyle(color: Colors.white70),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: countryCtrl,
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(
-                      labelText: 'Land (ISO, z. B. DE)',
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: emailCtrl,
-                    keyboardType: TextInputType.emailAddress,
-                    decoration: const InputDecoration(labelText: 'E‑Mail'),
-                  ),
-                  DropdownButtonFormField<String>(
-                    initialValue: businessType,
-                    items: [
-                      for (final type in ['individual', 'company'])
-                        DropdownMenuItem(
-                          value: type,
-                          child: Text(strings.t('seller.$type')),
-                        ),
-                    ],
-                    onChanged: (type) {
-                      if (type != null) setState(() => businessType = type);
-                    },
-                  ),
-                  if (businessType == 'company')
-                    TextFormField(
-                      initialValue: companyName,
-                      decoration: InputDecoration(
-                        labelText: strings.t('seller.company'),
+                  Text(strings.t('seller.publicIdentityConsent')),
+                ],
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: Text(strings.t('buttons.cancel')),
                       ),
-                      onChanged: (value) => companyName = value.trim(),
                     ),
-                  CheckboxListTile(
-                    value: consent,
-                    onChanged: (value) =>
-                        setState(() => consent = value == true),
-                    title: Text(strings.t('seller.prefillConsent')),
-                    contentPadding: EdgeInsets.zero,
-                  ),
-                  if (errorText != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      errorText!,
-                      style: const TextStyle(color: Colors.orange),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: ElevatedButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('Weiter zu Stripe'),
+                      ),
                     ),
                   ],
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: () => Navigator.pop(ctx),
-                          child: const Text('Abbrechen'),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: ElevatedButton(
-                          onPressed: !consent
-                              ? null
-                              : () {
-                                  final c = countryCtrl.text
-                                      .trim()
-                                      .toUpperCase();
-                                  final e = emailCtrl.text.trim();
-                                  final bool okCountry = RegExp(
-                                    r'^[A-Z]{2}$',
-                                  ).hasMatch(c);
-                                  final bool okEmail =
-                                      e.contains('@') && e.contains('.');
-                                  if (!okCountry || !okEmail) {
-                                    setState(
-                                      () => errorText =
-                                          'Bitte gültiges Land (ISO) und E‑Mail angeben.',
-                                    );
-                                    return;
-                                  }
-                                  Navigator.pop(ctx, {
-                                    'country': c,
-                                    'email': e,
-                                    'businessType': businessType,
-                                    if (businessType == 'company')
-                                      'companyName': companyName,
-                                  });
-                                },
-                          child: const Text('Weiter zu Stripe'),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         );
@@ -1511,11 +1480,6 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     _displayNameController.dispose();
     _firstNameController.dispose();
     _lastNameController.dispose();
-    _streetController.dispose();
-    _cityController.dispose();
-    _postalCodeController.dispose();
-    _countryController.dispose();
-    _phoneController.dispose();
     _userDocSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();

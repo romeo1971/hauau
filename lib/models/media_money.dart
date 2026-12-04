@@ -19,6 +19,14 @@ String mediaCurrencySymbol(String? value) => switch (mediaCurrencyCode(value)) {
 
 int mediaPriceCents(num price) => (price * 100).round();
 
+bool supportedMediaCurrency(String? currency) =>
+    const {'eur', 'usd'}.contains(mediaCurrencyCode(currency));
+
+bool validGlobalPriceChange(Map<String, dynamic> change, String currency) =>
+    supportedMediaCurrency(currency) ||
+    change.isEmpty ||
+    (change.length == 1 && change['enabled'] == false);
+
 Map<String, dynamic> changedGlobalPriceFields(
   Map? previouslyShown, {
   required bool enabled,
@@ -41,10 +49,16 @@ double? parseMediaPrice(String text) {
   return (amount * 100).roundToDouble() <= maxSafeCents ? amount : null;
 }
 
-bool mediaCardAvailable(num price, String? currency) {
+bool mediaCardAvailable(
+  num price,
+  String? currency, {
+  bool licensedMusic = false,
+}) {
   final cents = mediaPriceCents(price);
-  return cents >= 200 &&
-      (mediaCurrencyCode(currency) != 'jpy' || cents % 100 == 0);
+  final minimum = licensedMusic && mediaCurrencyCode(currency) == 'eur'
+      ? 50
+      : 200;
+  return supportedMediaCurrency(currency) && cents >= minimum;
 }
 
 int? readCreditPriceEurCents(Object? value) {
@@ -63,6 +77,7 @@ int? mediaPriceCredits(
   String? currency, [
   int? creditPriceEurCents,
 ]) {
+  if (!supportedMediaCurrency(currency)) return null;
   if (price == 0) return 0;
   return readCreditPriceEurCents(creditPriceEurCents) ??
       (mediaCurrencyCode(currency) == 'eur' ? mediaPriceCents(price) : null);

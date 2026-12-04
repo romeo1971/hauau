@@ -1,5 +1,7 @@
 import '../../models/media_money.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../../services/localization_service.dart';
 import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
@@ -64,6 +66,9 @@ class TimelineMediaOverlay extends StatefulWidget {
 }
 
 class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
+  bool get _bundleOnly => widget.occurrence?['bundleOnly'] == true;
+  bool get _limitedPreview =>
+      !widget.isPurchased && (_bundleOnly || (widget.media.price ?? 0) > 0);
   AudioPlayer? _audioPlayer;
   Duration _duration = Duration.zero;
   Duration _position = Duration.zero;
@@ -83,8 +88,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   late final _original = TimelinePreviewSource.network(widget.media.url);
   TimelinePreviewSource get _source => _preview ?? _original;
   late final Future<Uint8List?>? _documentPage =
-      widget.media.url.isNotEmpty &&
-          (widget.isPurchased || (widget.media.price ?? 0) <= 0)
+      widget.media.url.isNotEmpty && !_limitedPreview
       ? DocumentPreviewFormat.forFile(
           widget.media.fileName,
         )?.read(widget.media.url)
@@ -120,7 +124,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   void initState() {
     super.initState();
     if (widget.media.url.isEmpty &&
-        (widget.media.price ?? 0) > 0 &&
+        _limitedPreview &&
         widget.media.type != AvatarMediaType.document) {
       _loadOfferPreview();
     }
@@ -321,11 +325,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
     }
 
     // Kostenlos: niemals blurren; kostenpflichtig: Vorschau-Regeln
-    final price = widget.media.price ?? 0.0;
-    final isFree = price == 0.0;
-    final isPreview = !widget.isPurchased && !isFree;
-
-    if (isPreview) {
+    if (_limitedPreview) {
       if (_preview == null &&
           (widget.media.type == AvatarMediaType.image ||
               widget.media.type == AvatarMediaType.document)) {
@@ -371,7 +371,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   Widget _buildVideoContent() => _VideoPlayerWidget(
     source: _source,
     clipped: _preview != null,
-    preview: !widget.isPurchased && (widget.media.price ?? 0) > 0,
+    preview: _limitedPreview,
   );
 
   Widget _buildAudioContent() {
@@ -726,8 +726,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       if (!mounted) return;
       setState(() => _duration = d);
       // The server already clipped a paid visitor sample to the exact length.
-      final isPreview =
-          !widget.isPurchased && (widget.media.price ?? 0.0) > 0.0;
+      final isPreview = _limitedPreview;
       if (isPreview && d.inMilliseconds > 0) {
         final secs = d.inSeconds;
         final cap = (secs * 0.15).clamp(5, 25);
@@ -906,7 +905,9 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
       child: Column(
         children: [
           // Preis: Cash + Credits
-          if (isFree)
+          if (_bundleOnly)
+            Text(context.watch<LocalizationService>().t('gallery.bundle.only'))
+          else if (isFree)
             Text(
               'KOSTENLOS',
               style: TextStyle(
@@ -974,7 +975,9 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
               const Spacer(),
 
               // Annehmen mit GMBC Gradient Text
-              if (!widget.isPurchased && widget.onPurchase != null)
+              if (!widget.isPurchased &&
+                  !_bundleOnly &&
+                  widget.onPurchase != null)
                 ElevatedButton(
                   onPressed: widget.onPurchase,
                   style: ElevatedButton.styleFrom(

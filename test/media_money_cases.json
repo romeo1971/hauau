@@ -5,8 +5,8 @@
   {"amount":0.04,"creditPriceEurCents":7,"credits":7,"input":"$","code":"usd","symbol":"$"},
   {"amount":0.15,"credits":null,"input":" US$ ","code":"usd","symbol":"$"},
   {"amount":1.01,"credits":101,"input":"eur","code":"eur","symbol":"€"},
-  {"amount":1.05,"creditPriceEurCents":120,"credits":120,"input":"£","code":"gbp","symbol":"£"},
+  {"amount":1.05,"creditPriceEurCents":120,"credits":null,"input":"£","code":"gbp","symbol":"£"},
   {"amount":2.55,"creditPriceEurCents":0,"credits":null,"input":"CHF","code":"chf","symbol":"CHF"},
   {"amount":3,"credits":null,"input":"¥","code":"jpy","symbol":"¥"},
-  {"amount":3,"creditPriceEurCents":2,"credits":2,"input":"JPY","code":"jpy","symbol":"¥"}
+  {"amount":3,"creditPriceEurCents":2,"credits":null,"input":"JPY","code":"jpy","symbol":"¥"}
 ]

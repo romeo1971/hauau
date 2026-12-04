@@ -2,6 +2,46 @@ import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 
 import 'media_money.dart';
 
+const sellerFeeVersion = 'seller-fees-v4';
+
+/// Labels for the profile card. This projection carries no Stripe identifiers.
+Map<String, dynamic> sellerConnectionLabels(Map<String, dynamic> profile) {
+  final id = profile['stripeConnectAccountId'];
+  final connected = id is String && id.isNotEmpty;
+  final status = profile['stripeConnectStatus'];
+  final active =
+      connected &&
+      status == 'active' &&
+      profile['payoutsEnabled'] == true &&
+      profile['stripeDirectChargeAccountId'] == id;
+  final feesCurrent =
+      profile['sellerDeclaration']?['feeVersion'] == sellerFeeVersion;
+  final reconnect = status == 'reconnect_required';
+  return {
+    if (connected) 'sellerLinked': true,
+    if (connected ||
+        status == 'disabled' ||
+        profile['sellerDeclaration'] != null ||
+        (profile['totalEarnings'] ?? 0) != 0)
+      'showSales': true,
+    if (profile['sellerDeclaration']?['at'] case Timestamp at)
+      'sellerDeclaredAt': at.millisecondsSinceEpoch,
+    'sellerStatus': reconnect
+        ? 'seller.reconnectNotice'
+        : active
+        ? 'profile.sellerConnected'
+        : connected
+        ? 'seller.continue'
+        : 'profile.sellerDisconnected',
+    if (!active || !feesCurrent)
+      'sellerAction': active
+          ? 'seller.confirmFees'
+          : connected && !reconnect
+          ? 'seller.continue'
+          : 'seller.connect',
+  };
+}
+
 class UserProfile {
   final String uid;
   final String? email;

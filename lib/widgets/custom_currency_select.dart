@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../models/media_money.dart';
 
 /// CustomCurrencySelect - Mini Dropdown für Währungsauswahl
 class CustomCurrencySelect extends StatelessWidget {
@@ -14,18 +15,20 @@ class CustomCurrencySelect extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: value.length > 1 ? 52 : 36,
+      width: value.length > 1 ? 64 : 36,
       height: 28,
       child: Align(
         alignment: Alignment.center,
         child: DropdownButtonHideUnderline(
           child: DropdownButton<String>(
-            value: value.isEmpty ? '€' : value,
-            items: [
-              const DropdownMenuItem(value: '€', child: Text('€')),
-              const DropdownMenuItem(value: '\$', child: Text('\$')),
-              if (value.isNotEmpty && value != '€' && value != r'$')
-                DropdownMenuItem(value: value, child: Text(value)),
+            isExpanded: true,
+            value: supportedMediaCurrency(value)
+                ? mediaCurrencySymbol(value)
+                : null,
+            hint: Text(value),
+            items: const [
+              DropdownMenuItem(value: '€', child: Text('€')),
+              DropdownMenuItem(value: r'$', child: Text(r'$')),
             ],
             onChanged: onChanged,
             style: const TextStyle(

@@ -50,7 +50,7 @@ export async function grantCreditGift(db: FirebaseFirestore.Firestore, auth: adm
   return db.runTransaction(async tx => {
     const [prior, account] = await tx.getAll(gift, profile);
     if (prior.exists) return replay(prior);
-    if (!account.exists) throw new HttpsError('failed-precondition', 'Das Hauau-Profil des Empfängers fehlt.');
+    if (!account.exists) throw new HttpsError('failed-precondition', 'Das hauau-Profil des Empfängers fehlt.');
     const createdAt = admin.firestore.FieldValue.serverTimestamp();
     if (premium && typeof count === 'number') {
       const owner = db.collection('ownerStorage').doc(recipient.uid);

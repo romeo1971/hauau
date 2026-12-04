@@ -17,7 +17,7 @@ async function campaignTestCheckout(stripe, uid, origin, data, project) {
         throw invalid();
     const positions = new Set();
     const paidCurrency = (_a = data.items.find(item => (item === null || item === void 0 ? void 0 : item.cents) > 0)) === null || _a === void 0 ? void 0 : _a.currency;
-    if (!paidCurrency || !/^[a-z]{3}$/.test(paidCurrency))
+    if (!paidCurrency || !/^[a-z]{3}$/.test(paidCurrency) || data.session === undefined && data.items.some(i => { var _a; return !(0, mediaPricing_1.currentMediaCurrency)((_a = i === null || i === void 0 ? void 0 : i.currency) !== null && _a !== void 0 ? _a : paidCurrency); }))
         throw invalid();
     const lines = data.items.map(item => {
         if (!item || !Number.isInteger(item.position) || item.position < 1 || item.position > 4 ||
@@ -35,7 +35,6 @@ async function campaignTestCheckout(stripe, uid, origin, data, project) {
     if (!amount || (paidCurrency === 'eur' && amount < 50))
         throw invalid();
     const reference = (0, mediaPricing_1.mediaKey)(['admin-test', uid, origin, data.id, JSON.stringify(lines)]);
-    const processing = (0, campaignCartAmounts_1.euroProcessingCents)(amount, paidCurrency);
     const back = origin + '/kasse.html?preview=' + data.id;
     let session;
     if (data.session !== undefined) {
@@ -44,18 +43,17 @@ async function campaignTestCheckout(stripe, uid, origin, data, project) {
         session = await stripe.checkout.sessions.retrieve(data.session, { expand: campaignInvoices_1.documentExpansions });
     }
     else {
-        if (processing && data.expectedTotal !== amount + processing)
+        if (paidCurrency === 'eur' && data.expectedTotal !== amount)
             throw invalid();
         session = await stripe.checkout.sessions.create({
-            mode: 'payment', payment_method_types: ['card'], adaptive_pricing: { enabled: false }, line_items: [...lines,
-                ...(processing ? [{ quantity: 1, price_data: { currency: paidCurrency, unit_amount: processing, product_data: { name: campaignCartAmounts_1.processingDescription } } }] : [])],
+            mode: 'payment', payment_method_types: ['card'], adaptive_pricing: { enabled: false }, line_items: lines,
             invoice_creation: { enabled: true },
-            metadata: { type: 'hauau_admin_test', reference, pricing: 'eur-order-v1' },
+            metadata: { type: 'hauau_admin_test', reference, pricing: 'product-price-v2' },
             success_url: back + '&test_session={CHECKOUT_SESSION_ID}', cancel_url: back
-        }, { idempotencyKey: 'eur-order-v1-' + reference });
+        }, { idempotencyKey: 'product-price-v2-' + reference });
     }
     if (session.livemode !== false || ((_b = session.metadata) === null || _b === void 0 ? void 0 : _b.type) !== 'hauau_admin_test' ||
-        session.metadata.reference !== reference || session.amount_total !== amount + (session.metadata.pricing === 'eur-order-v1' ? processing : 0) ||
+        session.metadata.reference !== reference || session.amount_total !== amount + (session.metadata.pricing === 'eur-order-v1' ? (0, campaignCartAmounts_1.euroProcessingCents)(amount, paidCurrency) : 0) ||
         session.currency !== paidCurrency)
         throw invalid();
     if (session.status === 'complete' && session.payment_status === 'paid') {

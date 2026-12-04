@@ -3,7 +3,7 @@
 const watched = new Map();
 // Full media admitted by Hauau Storage fits in this per-visible-hero budget.
 const maxBytes = 50 * 1024 * 1024;
-const pendingPaint = new Map();
+const pendingPaint = new Map(), earlyPaint = new Set();
 const scriptScope = new URL(self.registration.scope);
 const paintPath = new URL('hero-first-paint.js', scriptScope).pathname;
 
@@ -12,7 +12,13 @@ self.addEventListener('activate', event => event.waitUntil(self.clients.claim())
 self.addEventListener('message', ({source, data}) => {
   if (!source?.id) return;
   if (data?.type === 'hero-paint') {
-    pendingPaint.get(data.ticket)?.();
+    const key = source.id + ':' + data.ticket;
+    const finish = pendingPaint.get(key);
+    if (finish) finish();
+    else {
+      earlyPaint.add(key);
+      if (earlyPaint.size > 32) earlyPaint.delete(earlyPaint.values().next().value);
+    }
     return;
   }
   if (data?.type !== 'hero-watch') return;
@@ -24,9 +30,10 @@ self.addEventListener('message', ({source, data}) => {
   const previous = watched.get(source.id);
   if (previous?.url === url.href && previous.owner === data.owner) {
     previous.resuming = data.resuming === true;
+    previous.reuseCached = data.reuseCached === true;
     return;
   }
-  watched.set(source.id, {url:url.href, owner:data.owner, parts:[], resuming:data.resuming === true});
+  watched.set(source.id, {url:url.href, owner:data.owner, parts:[], resuming:data.resuming === true, reuseCached:data.reuseCached === true});
   if (watched.size > 24) watched.delete(watched.keys().next().value);
 });
 
@@ -64,7 +71,11 @@ async function streamHero(event, hero) {
   try {
     const headers = new Headers(request.headers);
     if (fromStart) headers.delete('range');
-    response = await fetch(new Request(request, {mode:'cors', credentials:'omit', headers}));
+    // A normal document reload may ask the browser to revalidate subresources.
+    // Once the directory confirmed the same edition of this video, let the HTTP cache serve it.
+    const options = {mode:'cors', credentials:'omit', headers};
+    if (hero.reuseCached && fromStart) options.cache = 'force-cache';
+    response = await fetch(new Request(request, options));
   } catch (_) {
     return fetch(request);
   }
@@ -84,17 +95,18 @@ async function streamHero(event, hero) {
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   if (url.origin === scriptScope.origin && url.pathname === paintPath) {
-    const ticket = url.searchParams.get('ticket');
+    const key = event.clientId + ':' + url.searchParams.get('ticket');
     // This asynchronous render blocker allows parsing, authentication and
     // decoding to proceed. It never waits on Flutter to render a frame.
     event.respondWith(new Promise(resolve => {
       const finish = () => {
         clearTimeout(timer);
-        pendingPaint.delete(ticket);
+        pendingPaint.delete(key);
         resolve(new Response('', {headers:{'Content-Type':'text/javascript','Cache-Control':'no-store'}}));
       };
-      const timer = setTimeout(finish, 1000);
-      pendingPaint.set(ticket, finish);
+      const timer = setTimeout(finish, url.searchParams.get('publicReload') === '1' ? 9000 : 1000);
+      if (earlyPaint.delete(key)) finish();
+      else pendingPaint.set(key, finish);
     }));
     return;
   }

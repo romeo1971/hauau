@@ -20,7 +20,7 @@ export function invitationDetails(c,t,mediaPreview){
   if(c.paid){
     if(c.positioned)a.append(node('p',(t('unitPrice')||'{count} × {price} netto je Platz. Eine Gesamtzahlung für alle aufgeführten Plätze.').replace('{count}',c.quantity).replace('{price}',money(c.net/c.quantity))));
     a.append(node('p','Dein Werbebudget '+money(c.ownerBudget)+' + Kampagnengebühr '+money(c.ownerFee)+' = '+money(c.net)+' netto zuzüglich anfallender Umsatzsteuer.'),
-      node('p',c.positioned?(t('groupPayment')||'Die Plätze deiner Einladung bleiben gemeinsam 24 Stunden für die Zahlung reserviert. Sobald alle Plätze bezahlt sind, plant Hauau die Anzeigen.'):'Dein Platz bleibt 24 Stunden für die Zahlung reserviert. Sobald alle Plätze bezahlt sind, plant Hauau die Anzeigen auf Facebook, Instagram und TikTok mit einer Vorschau deines Mediums und dem Link zum gemeinsamen Onepager.'));
+      node('p',c.positioned?(t('groupPayment')||'Die Plätze deiner Einladung bleiben gemeinsam 24 Stunden für die Zahlung reserviert. Sobald alle Plätze bezahlt sind, plant hauau die Anzeigen.'):'Dein Platz bleibt 24 Stunden für die Zahlung reserviert. Sobald alle Plätze bezahlt sind, plant hauau die Anzeigen auf Facebook, Instagram und TikTok mit einer Vorschau deines Mediums und dem Link zum gemeinsamen Onepager.'));
     if(c.facebookBudget!=null || c.positioned && c.metaBudget!=null){
       const channels=c.facebookBudget==null?[['Meta (Facebook + Instagram)',c.metaBudget]]:[['Facebook',c.facebookBudget],['Instagram',c.instagramBudget]];
       channels.push(['TikTok',c.tiktokBudget]);

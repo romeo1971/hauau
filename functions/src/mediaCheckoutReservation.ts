@@ -1,17 +1,24 @@
 import * as admin from 'firebase-admin';
 import { https } from 'firebase-functions/v1';
 import Stripe from 'stripe';
-import { MediaOffer, mediaKey, runMediaTransaction } from './mediaPricing';
+import { currentMediaCurrency,MediaOffer, mediaKey, runMediaTransaction } from './mediaPricing';
 import {activeProjectId} from './config';
 import { managedOriginal, releaseCheckoutFiles, stageCheckoutOriginal } from './mediaMoment';
 
-import {digitalConsent, mediaMinimumFeeCents} from './marketWallet';
+import {digitalConsent, mediaMinimumFeeCents, mediaCommissionBps} from './marketWallet';
+import {MusicLicenseTerms,musicCheckoutOptions,musicPriceOptions,musicProductOptions} from './mediaMusicLicense';
+import {DirectFeeReservation,reserveDirectFees,releaseDirectFees} from './mediaDirectFees';
+import {assertSellerCanCharge,checkoutScope} from './mediaCheckoutScope';
+import {mediaCardOptions} from './mediaCardAuthentication';
+import type {purchaseContract} from './purchaseConfirmation';
 
 export type StripeClient = () => Stripe;
 export type CheckoutOrder = Omit<MediaOffer, 'avatar'> & {
   minimumFeeCents?: number; deliveryConsent?:ReturnType<typeof digitalConsent>; userId: string; orderKey: string; amount: number; managed: boolean; campaignId?:string; returnToLanding?:boolean;
+  connectDestination?:string; commissionBps?:number; musicLicense?:MusicLicenseTerms|null;
+  stripeAccount?:string;directFees?:DirectFeeReservation;
   started: number; expires: number; returnBase: string;
-  legacySession?: boolean;
+  legacySession?: boolean; requireCardChallenge?: boolean;
   sessionId?: string; prepared?: boolean; staged?: boolean; closing?: boolean; expired?: boolean; fulfilled?: boolean;
 };
 const db = () => admin.firestore();
@@ -44,7 +51,7 @@ export async function currentOrder(tx: FirebaseFirestore.Transaction, uid: strin
   return {...legacy.data(), ...fields} as CheckoutOrder;
 }
 
-export function reserveOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer, amount: number, campaignEndsAt: number | undefined, campaignId?:string, deliveryConsent?:ReturnType<typeof digitalConsent>, returnToLanding=false): CheckoutOrder {
+export async function reserveOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer, amount: number, campaignEndsAt: number | undefined, campaignId:string|undefined, deliveryConsent:ReturnType<typeof digitalConsent>, returnToLanding:boolean, connect:{stripeAccount:string;musicLicense:MusicLicenseTerms|null;contractSnapshot:ReturnType<typeof purchaseContract>}): Promise<CheckoutOrder> {
   const {avatar, ...snapshot} = offer;
   const started = Math.floor(Date.now() / 1000);
   const expires = campaignEndsAt === undefined ? started + 86400 : Math.min(started + 86400, Math.floor(campaignEndsAt / 1000));
@@ -52,8 +59,10 @@ export function reserveOrder(tx: FirebaseFirestore.Transaction, uid: string, off
   // existing shorter-lived checkout can still be resumed until its deadline.
   if (expires <= started + 1800) throw new https.HttpsError('failed-precondition','The offer ends in less than 30 minutes. You can still pay with credits.', {reason:'card_window'});
   const orderKey = mediaKey([uid, offer.key, db().collection('mediaCheckoutOrders').doc().id]);
-  const order = {...snapshot, minimumFeeCents:mediaMinimumFeeCents, userId:uid, orderKey, amount, managed:managedOriginal(offer),
-    started, expires, returnBase:process.env.APP_URL || 'https://'+activeProjectId()+'.web.app',
+  const directFees=await reserveDirectFees(tx,{orderKey,sellerId:offer.sellerId,account:connect.stripeAccount,currency:offer.currency,
+    lines:[{id:'single',amountMinor:amount,...(connect.musicLicense&&{musicLicense:connect.musicLicense})}]});
+  const order = {...snapshot, minimumFeeCents:mediaMinimumFeeCents,...connect,directFees,commissionBps:mediaCommissionBps, userId:uid, orderKey, amount, managed:managedOriginal(offer),
+    started, expires, requireCardChallenge:true, returnBase:process.env.APP_URL || 'https://'+activeProjectId()+'.web.app',
     ...(campaignId && {campaignId}), ...(campaignId && returnToLanding && {returnToLanding:true}), ...(deliveryConsent && {deliveryConsent})};
   tx.create(orderRef(orderKey), {...order, createdAt:admin.firestore.FieldValue.serverTimestamp()});
   tx.set(slotRef(uid, offer.key), {orderKey});
@@ -82,13 +91,16 @@ export async function prepareOrder(order: CheckoutOrder) {
 function params(order: CheckoutOrder): Stripe.Checkout.SessionCreateParams {
   const {avatarId,mediaId,mediaName,mediaType,mediaUrl,documentId,orderKey} = order;
   const landing=order.returnToLanding && order.campaignId ? order.returnBase+'/promotion.html?campaign='+encodeURIComponent(order.campaignId) : null;
-  return {mode:'payment', payment_method_types:['card'], expires_at:order.expires,
-    line_items:[{quantity:1,price_data:{currency:order.currency,unit_amount:order.amount,
-      product_data:{name:mediaName,description:'Type: '+mediaType}}}],
-    success_url:landing?landing+'&media_session={CHECKOUT_SESSION_ID}':`${order.returnBase}/stripe_success.html?avatarId=${encodeURIComponent(avatarId)}&mediaId=${encodeURIComponent(mediaId)}&mediaName=${encodeURIComponent(mediaName)}&session_id={CHECKOUT_SESSION_ID}`,
+  const ref=order.stripeAccount?'&order='+orderKey:'';
+  return {...musicCheckoutOptions(order.musicLicense,order.stripeAccount),mode:'payment', payment_method_types:['card'], expires_at:order.expires,
+    ...(order.requireCardChallenge&&mediaCardOptions),
+    ...(order.directFees&&{payment_intent_data:{...(order.requireCardChallenge&&mediaCardOptions.payment_intent_data),application_fee_amount:order.directFees.applicationFeeAmount},invoice_creation:{enabled:true},adaptive_pricing:{enabled:false}}),
+    line_items:[{quantity:1,price_data:{...musicPriceOptions(order.musicLicense),currency:order.currency,unit_amount:order.amount,
+      product_data:{...musicProductOptions(order.musicLicense),name:mediaName,description:'Type: '+mediaType}}}],
+    success_url:landing?landing+'&media_session={CHECKOUT_SESSION_ID}'+ref:`${order.returnBase}/stripe_success.html?avatarId=${encodeURIComponent(avatarId)}&mediaId=${encodeURIComponent(mediaId)}&mediaName=${encodeURIComponent(mediaName)}&session_id={CHECKOUT_SESSION_ID}${ref}`,
     cancel_url:landing?landing+'&cancelled=true':order.returnBase+'/stripe_success.html?cancelled=true',
     metadata:{type:'media_purchase',userId:order.userId,avatarId,mediaId,documentId,mediaType,
-      mediaName:mediaName.slice(0,500),mediaUrl:mediaUrl.length <= 500 ? mediaUrl : '',orderKey}};
+      mediaName:mediaName.slice(0,500),mediaUrl:!order.musicLicense && mediaUrl.length <= 500 ? mediaUrl : '',orderKey}};
 }
 
 // If the creating process died before recording Stripe's response, retry the
@@ -96,30 +108,50 @@ function params(order: CheckoutOrder): Stripe.Checkout.SessionCreateParams {
 // including a payment whose completion webhook has not arrived yet.
 export async function stripeSession(order: CheckoutOrder, stripe: Stripe) {
   const sessions = stripe.checkout.sessions;
-  if (order.sessionId) return sessions.retrieve(order.sessionId);
+  const scope=checkoutScope(order.stripeAccount);
+  if(!!order.directFees!==!!order.stripeAccount)throw Error('Incomplete direct charge reservation');
+  if (order.sessionId) return sessions.retrieve(order.sessionId,{},scope);
   let session: Stripe.Checkout.Session | undefined;
-  if (order.legacySession || Math.floor(Date.now()/1000) + 1800 >= order.expires) {
-    for await (const s of sessions.list({created:{gte:order.started-5,lte:order.expires},limit:100})) {
+  const platformOrder=!order.directFees&&!order.stripeAccount;
+  const retiredCurrency=!currentMediaCurrency(order.currency);
+  if (platformOrder || order.legacySession || retiredCurrency || Math.floor(Date.now()/1000) + 1800 >= order.expires) {
+    for await (const s of sessions.list({created:{gte:order.started-5,lte:order.expires},limit:100},scope)) {
       if (s.metadata?.orderKey === order.orderKey) {session = s; break;}
     }
-    const safeAfter = order.legacySession ? order.started+300 : order.expires;
+    const safeAfter = order.legacySession||platformOrder||retiredCurrency ? order.started+300 : order.expires;
     if (!session && Date.now()/1000 < safeAfter) {
       throw new https.HttpsError('unavailable', 'Verifying checkout expiration');
     }
     if (!session) return null;
   } else {
-    session = await sessions.create(params(order), {idempotencyKey:order.orderKey});
+    if(order.stripeAccount)await assertSellerCanCharge(stripe,order.stripeAccount,order.sellerId);
+    session = await sessions.create(params(order), {...scope,idempotencyKey:order.orderKey});
   }
   await orderRef(order.orderKey).update({sessionId:session.id});
   return session;
 }
 
-export async function markExpired(key: string, expectedSession?: string) {
+export async function markExpired(key: string, expectedSession?: string, reason?: 'card_authorization_declined') {
   const release = await runMediaTransaction(db(), async tx => {
     const ref = orderRef(key);
     const order = (await tx.get(ref)).data();
     if (!order || order.fulfilled || (expectedSession && order.sessionId && expectedSession !== order.sessionId)) return false;
-    tx.update(ref, {expired:true, ...(expectedSession ? {sessionId:expectedSession} : {})});
+    const outcome = reason && expectedSession
+      ? await tx.get(db().collection('users').doc(order.userId).collection('transactions').doc(expectedSession))
+      : null;
+    if (outcome?.exists && (outcome.get('type') !== 'media_payment_declined' || outcome.get('orderKey') !== key)) {
+      throw Error('Checkout already has a different buyer outcome');
+    }
+    if(order.directFees)await releaseDirectFees(tx,key);
+    if (outcome && !outcome.exists) {
+      // The buyer's checkout listener also receives declines. Only completed
+      // ledger entries have an amount, invoice data and a booking timestamp.
+      tx.create(outcome.ref, {
+        type:'media_payment_declined', status:reason, orderKey:key, stripeSessionId:expectedSession,
+        userId:order.userId, resolvedAt:admin.firestore.FieldValue.serverTimestamp(),
+      });
+    }
+    tx.update(ref, {expired:true, ...(reason && {reason}), ...(expectedSession ? {sessionId:expectedSession} : {})});
     return order.managed === true;
   });
   if (release) await releaseCheckoutFiles(key);
@@ -128,12 +160,13 @@ export async function markExpired(key: string, expectedSession?: string) {
 // Free/credit purchases and price changes use the same Stripe close path.
 // Once 'closing' is set, no invocation may return this checkout URL anymore.
 export async function closeOrder(key: string, client: StripeClient,
-    fulfill: (session: Stripe.Checkout.Session) => Promise<void>) {
+    fulfill: (session: Stripe.Checkout.Session,account?:string) => Promise<void>) {
   const order = await runMediaTransaction(db(), async tx => {
     const ref = orderRef(key);
     const current = (await tx.get(ref)).data() as CheckoutOrder;
     if (current.expired || current.fulfilled) return null;
     if (!current.prepared) {
+      if(current.directFees)await releaseDirectFees(tx,key);
       tx.update(ref, {closing:true, expired:true});
       return null;
     }
@@ -147,14 +180,19 @@ export async function closeOrder(key: string, client: StripeClient,
   }
   const stripe = client();
   let session = await stripeSession(order, stripe);
+  if (session?.status==='complete' && order.requireCardChallenge){
+    await fulfill(session,order.stripeAccount);
+    return;
+  }
   if (session && session.status !== 'expired' && session.payment_status !== 'paid') {
-    try { session = await stripe.checkout.sessions.expire(session.id); }
+    try { session = await stripe.checkout.sessions.expire(session.id,{},checkoutScope(order.stripeAccount)); }
     catch (error) {
-      session = await stripe.checkout.sessions.retrieve(session.id);
+      session = await stripe.checkout.sessions.retrieve(session.id,{},checkoutScope(order.stripeAccount));
+      if(session.status==='complete' && order.requireCardChallenge){await fulfill(session,order.stripeAccount);return;}
       if (session.status !== 'expired' && session.payment_status !== 'paid') throw error;
     }
   }
-  if (session?.payment_status === 'paid') {await fulfill(session); return;}
+  if (session?.payment_status === 'paid') {await fulfill(session,order.stripeAccount); return;}
   if (session && session.status !== 'expired') throw new https.HttpsError('unavailable', 'Checkout pending');
   await markExpired(key, session?.id);
 }

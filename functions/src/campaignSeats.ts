@@ -1,9 +1,9 @@
 import * as admin from 'firebase-admin';
 import {randomInt} from 'crypto';
 import {HttpsError} from 'firebase-functions/v2/https';
-import {mediaKey,MediaOffer} from './mediaPricing';
+import {mediaKey,sourceVersion} from './mediaPricing';
 
-export const sourceVersion=(o:Pick<MediaOffer,'key'|'sellerId'|'mediaUrl'|'sourceCreatedAt'>)=>mediaKey([o.key,o.sellerId,o.mediaUrl,o.sourceCreatedAt.seconds.toString(),o.sourceCreatedAt.nanoseconds.toString()]);
+export {sourceVersion};
 export const reservationDay = 24 * 60 * 60 * 1000;
 export const campaignGenres = ['pop','hiphop','electronic','rock','jazz','classical'];
 type State = 'invited'|'waiting'|'reserved'|'paid'|'declined'|'expired'|'pool';

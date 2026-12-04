@@ -118,7 +118,7 @@ function caption(plan, assetTitle) {
         if (units <= 100)
             return value;
     }
-    return 'Auf Hauau entdecken';
+    return 'Auf hauau entdecken';
 }
 function verifyAd(ad, expected, plan, account, campaign, group) {
     requireState(ad.advertiser_id === account.accountId && ad.campaign_id === campaign &&

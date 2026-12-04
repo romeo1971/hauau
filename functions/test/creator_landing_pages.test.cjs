@@ -6,10 +6,11 @@ const {promotionAction}=require('../lib/promotions');
 const {getMediaOfferPreview}=require('../lib/mediaOfferPreview');
 const {recordingRef,scopeKey,avatarPreparedContent}=require('../lib/preparedContent');
 const {isLandingLocale}=require('../lib/campaignTranslation');
-const {localMediaSeller}=require('./localMediaStripe.cjs');
+const {localMediaSeller,localSaleRights}=require('./localMediaStripe.cjs');
+const {declareFixtureMusicRights}=require('./music_rights_fixture.cjs');
 
 assert.match(process.env.FIRESTORE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
-if(process.env.FIREBASE_STORAGE_EMULATOR_HOST)assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST,/^127\.0\.0\.1:\d+$/);
+assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
 const bucket='demo-hauau-campaigns.appspot.com';
 admin.initializeApp({projectId:'demo-hauau-campaigns',storageBucket:bucket});
 const db=admin.firestore();
@@ -39,17 +40,22 @@ async function fixture(){
   batch.set(avatar,{userId:owner,isPublic:true,firstName:'Privat',lastName:'Geheim',nickname:'Pia',nicknamePublic:true,
     training:{voice:{cloneVoiceId:'fixture'}}});
   batch.set(image,{url:'gs://'+bucket+'/'+path+'photo.jpg',originalFileName:'Photo.jpg',creditPriceEurCents:19});
-  batch.set(document,{url:'gs://'+bucket+'/'+path+'book.pdf',originalFileName:'Book.pdf',currency:'EUR',price:1.99});
+  batch.set(document,{...localSaleRights(owner),url:'gs://'+bucket+'/'+path+'book.pdf',originalFileName:'Book.pdf',currency:'EUR',price:1.99});
   batch.set(avatar.collection('images').doc('broken'),{url:'gs://'+bucket+'/'+path+'broken.jpg',price:-1});
   batch.set(avatar.collection('images').doc('unmanaged'),{url:'https://example.invalid/foreign.jpg',price:3});
   await batch.commit();
+  const storage=admin.storage().bucket(),jpeg=await require('sharp')({create:{width:4,height:4,channels:3,background:'#369'}}).jpeg().toBuffer();
+  await Promise.all([storage.file(path+'photo.jpg').save(jpeg,{resumable:false}),
+    storage.file(path+'book.pdf').save('%PDF-1.7\nSynthetic document without media\n%%EOF',{resumable:false})]);
+  await declareFixtureMusicRights({sellerId:owner,avatarId,documentId:'book',mediaType:'document',
+    expectedUrl:'gs://'+bucket+'/'+path+'book.pdf'},{kind:'noMusic'});
   const act=(action,uid=owner,extra={})=>promotionAction.run({auth:uid?{uid}:undefined,data:{action,id,avatarId,...extra}});
   let cursor,items=[];do{const result=await act('creatorMedia',owner,{cursor});items.push(...result.items);cursor=result.next;}while(cursor);
   const design={title:'Auswahl von Pia',description:'',layout:'grid',color:'#ff3377',language:'zh-Hant',look:{scene:'forest',lead:'',accentText:''}};
   const draft={revision:0,items,design,includeQuestions:true};
   const save=(changes={})=>act('saveCreatorDraft',owner,{...draft,...changes});
   const publish=revision=>act('publishCreator',owner,{revision});
-  return {owner,id,avatarId,avatar,image,term,profile,paidUntil,act,items,draft,save,publish,path};
+  return {owner,id,avatarId,avatar,image,term,profile,act,items,draft,save,publish,path};
 }
 
 test('file FAQs open on their own media, cap concurrent additions at five and republish only on request',async()=>{
@@ -89,7 +95,7 @@ test('owner-only media, draft, revision conflicts and safe reopening of removed 
   const f=await fixture(),outsider=randomUUID();
   assert.deepEqual(f.items.map(i=>i.name),['Photo.jpg','Book.pdf']);
   const [photo,book]=f.items;
-  assert.deepEqual([photo.cents,photo.creditPriceEurCents,photo.publicName],[29,19,'Pia']);
+  assert.deepEqual([photo.cents,photo.creditPriceEurCents,photo.publicName],[0,0,'Pia']);
   await assert.rejects(f.act('creatorMedia',outsider),/Eigener Avatar/);
   await assert.rejects(f.act('creatorPages',null),/Sign in/);
   await assert.rejects(f.save({items:[{...photo,avatarId:outsider}]}));
@@ -137,8 +143,9 @@ test('publish one public snapshot with released name, authorized questions, arch
   assert.equal(edited.items[0].questions[0].audio,true);
   await assert.rejects(f.act('publishCreator',randomUUID(),{revision:1}),/Entwurf nicht gefunden/);
   await f.term.update({paidUntil:Date.now()-1});
-  await assert.rejects(f.publish(1),/Premium/);
-  await f.term.update({paidUntil:f.paidUntil});
+  await f.avatar.update({isPublic:false});
+  await assert.rejects(f.publish(1),/live sein/);
+  await f.avatar.update({isPublic:true});
   await f.profile.update({payoutsEnabled:false});
   await assert.rejects(f.publish(1));
   await f.profile.update({payoutsEnabled:true});
@@ -150,7 +157,7 @@ test('publish one public snapshot with released name, authorized questions, arch
   assert.equal(live.creatorName,'Pia');
   assert.equal(live.page.language,'zh-Hant');
   assert.ok(live.page.look.lead&&live.page.look.accentText&&live.page.description);
-  assert.deepEqual(live.items.map(i=>[i.name,i.cents]),[['Photo.jpg',29],['Photo.jpg',29],['Book.pdf',199]]);
+  assert.deepEqual(live.items.map(i=>[i.name,i.cents]),[['Photo.jpg',0],['Photo.jpg',0],['Book.pdf',199]]);
   assert.equal(live.seatLimit,3);
   assert.equal(live.items[0].questions[0].answer,text);
   assert.equal(live.items[0].questions[0].audio,true);
@@ -175,8 +182,8 @@ test('publish one public snapshot with released name, authorized questions, arch
   await f.publish(2);
   assert.equal((await f.act('landing',null)).items.length,1);
   assert.equal((await f.act('creatorDraft')).publishedRevision,2);
-  await f.term.update({paidUntil:Date.now()-1});
-  await assert.rejects(f.act('landing',null),/Premium/);
+  await f.avatar.update({isPublic:false});
+  await assert.rejects(f.act('landing',null),/live sein/);
 });
 
 test('private advertising orders cannot become a second landing page or invite other owners',async t=>{

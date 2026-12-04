@@ -9,8 +9,7 @@ export function splitCartAmount(amount:number, weights:number[]){
     const share=next-allocated;allocated=next;return share;
   });
 }
-// The EUR offer includes one processing allowance per order. At the standard
-// tariff the fee is assessed on the final amount, including the allowance.
+// Verify the total of previously issued eur-order-v1 test sessions.
 export function euroProcessingCents(subtotal:number,currency:string){
   if(currency!=='eur'||subtotal<50)return 0;
   return Math.round((subtotal+25)*1000/985)-subtotal;

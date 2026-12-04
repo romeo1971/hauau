@@ -155,7 +155,7 @@ async function publishedOffer(uid: string | undefined, data: any) {
   const creator=!!uid&&data?.creatorPreview===true;
   if (!creator && !curator && !data?.campaignId && (!validMediaId(data?.playlistId) || !validMediaId(data?.itemId))) throw previewError();
   return admin.firestore().runTransaction(async tx => {
-    const offer = await readMediaOffer(tx, data);
+    const offer = await readMediaOffer(tx, data,creator||curator?'historical':'offer');
     if (data.adminMediaView===true && (offer.avatar.get('deleting') || (data.version && data.version!==sourceVersion(offer)))) throw previewError();
     if(creator){
       if(offer.sellerId!==uid||offer.avatar.get('deleting')||data.version!==sourceVersion(offer))throw previewError();
@@ -167,6 +167,8 @@ async function publishedOffer(uid: string | undefined, data: any) {
     if (!available) {
       throw new functions.https.HttpsError('permission-denied', 'Angebot nicht veröffentlicht');
     }
+    if(!curator&&offer.sellerId!==uid&&!await permitsMusicSample(offer))
+      throw new functions.https.HttpsError('failed-precondition','Für diesen Inhalt steht keine öffentliche Vorschau zur Verfügung.');
     return offer;
   }, {readOnly:true});
 }
@@ -305,3 +307,4 @@ export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeco
     queryParams:{generation:String(metadata.generation)}});
   return {url};
 });
+import {permitsMusicSample} from './mediaMusicLicense';

@@ -11,34 +11,220 @@ import 'localization_service.dart';
 import '../models/media_money.dart';
 import '../web/web_helpers.dart' as web;
 
-class TimelineMediaOffer {
+sealed class TimelineOffer {
+  Map<String, dynamic> get occurrence;
+  String get avatarId;
+  String get title;
+  double get price;
+  String? get currency;
+  int? get credits;
+  String get key;
+  bool includesType(AvatarMediaType type);
+}
+
+typedef MediaBasketStatus = ({
+  String state,
+  String? reason,
+  List<int> paidItems,
+});
+
+class TimelineMediaOffer extends TimelineOffer {
   final AvatarMedia media;
+  @override
   final Map<String, dynamic> occurrence;
+  @override
+  String get avatarId => media.avatarId;
+  @override
+  String get title => media.fileName;
+  @override
+  double get price => media.price ?? 0;
+  @override
+  String? get currency => media.currency;
+  @override
+  int? get credits =>
+      occurrence['musicTdmReserved'] == true ? null : media.priceInCredits;
+  @override
+  bool includesType(AvatarMediaType type) => media.type == type;
+  @override
   String get key =>
       jsonEncode([media.avatarId, media.type.name, media.documentId]);
   TimelineMediaOffer(this.media, this.occurrence);
 }
 
+class TimelineBundleOffer extends TimelineOffer {
+  TimelineBundleOffer(this.occurrence);
+  @override
+  final Map<String, dynamic> occurrence;
+  String get id => occurrence['bundleId'] as String;
+  int get revision => occurrence['revision'] as int;
+  @override
+  String get avatarId => occurrence['avatarId'] as String;
+  @override
+  String get title => occurrence['title'] as String;
+  @override
+  double get price => (occurrence['cents'] as int) / 100;
+  @override
+  String get currency => occurrence['currency'] as String;
+  @override
+  int? get credits => mediaPriceCredits(
+    price,
+    currency,
+    readCreditPriceEurCents(occurrence['creditPriceEurCents']),
+  );
+  @override
+  String get key => jsonEncode([avatarId, 'bundle', id]);
+  List<Map<String, dynamic>> get members =>
+      (occurrence['items'] as List).cast<Map<String, dynamic>>();
+  @override
+  bool includesType(AvatarMediaType type) =>
+      members.any((m) => m['mediaType'] == type.name);
+}
+
 class TimelineOfferPage {
   const TimelineOfferPage(this.items, this.next);
-  final List<TimelineMediaOffer> items;
+  final List<TimelineOffer> items;
   final Map<String, dynamic>? next;
 
   factory TimelineOfferPage.decode(dynamic data) {
     final rows = (data is List ? data : data['items']) as List;
-    return TimelineOfferPage([
+    final items = <TimelineOffer>[
       for (final row in rows)
-        TimelineMediaOffer(
-          AvatarMedia.fromMap(row['media'], documentId: row['documentId']),
-          row,
-        ),
-    ], data is Map ? data['next'] as Map<String, dynamic>? : null);
+        if (row['bundleId'] is String)
+          TimelineBundleOffer(row)
+        else
+          TimelineMediaOffer(
+            AvatarMedia.fromMap(row['media'], documentId: row['documentId']),
+            row,
+          ),
+    ];
+    return TimelineOfferPage(
+      items.where((offer) => supportedMediaCurrency(offer.currency)).toList(),
+      data is Map ? data['next'] as Map<String, dynamic>? : null,
+    );
+  }
+}
+
+Uri? mediaOrderDownloadPage(String value) {
+  final link = Uri.tryParse(value);
+  if (link == null || link.path != '/promotion.html') return null;
+  final order = link.queryParameters['order'] ?? '';
+  final file = link.queryParameters['file'] ?? '';
+  if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(order) ||
+      !RegExp(r'^(0|[1-9][0-9]*)$').hasMatch(file)) {
+    return null;
+  }
+  final base = kIsWeb
+      ? Uri.base
+      : Uri.https(
+          '${FirebaseFirestore.instance.app.options.projectId}.web.app',
+        );
+  return base
+      .resolve('/promotion.html')
+      .replace(queryParameters: {'order': order, 'file': file});
+}
+
+class MediaCardPaymentIssue implements Exception {
+  const MediaCardPaymentIssue._(this.label);
+  const MediaCardPaymentIssue.declined()
+    : label = 'campaignShop.cardAuthorizationDeclined';
+  final String label;
+
+  factory MediaCardPaymentIssue.refund(String? status) =>
+      MediaCardPaymentIssue._(switch (status) {
+        'refunded' => 'creatorAd.refunded',
+        'pending' || 'refund_pending' => 'creatorAd.refundPending',
+        _ => 'creatorAd.refundReview',
+      });
+
+  static MediaCardPaymentIssue? fromReceipt(Map<String, dynamic>? receipt) {
+    if (receipt?['type'] == 'media_payment_declined' &&
+        receipt?['status'] == 'card_authorization_declined') {
+      return const MediaCardPaymentIssue.declined();
+    }
+    if (receipt?['type'] == 'media_purchase_refund') {
+      return MediaCardPaymentIssue.refund(receipt?['status'] as String?);
+    }
+    return null;
+  }
+}
+
+class MediaBasketQuote {
+  const MediaBasketQuote._(
+    this.id,
+    this.currency,
+    this.total,
+    this.expiresAt,
+    this.converted,
+  );
+  final String id, currency;
+  final int total;
+  final DateTime expiresAt;
+  final Map<String, int> converted;
+  bool get valid => expiresAt.isAfter(DateTime.now());
+
+  factory MediaBasketQuote.read(Map data, List<TimelineOffer> offers) {
+    final id = data['quoteId'], currency = data['chargeCurrency'];
+    final total = data['chargeTotalMinor'],
+        expiry = data['expiresAt'],
+        rows = data['items'];
+    if (id is! String ||
+        id.isEmpty ||
+        !const {'eur', 'usd'}.contains(currency) ||
+        total is! int ||
+        total <= 0 ||
+        expiry is! int ||
+        rows is! List ||
+        rows.length != offers.length) {
+      throw const FormatException('Invalid checkout quote');
+    }
+    final converted = <String, int>{}, seen = <int>{};
+    var sum = 0;
+    for (final row in rows) {
+      final index = row['index'], amount = row['chargeMinor'];
+      if (index is! int ||
+          index < 0 ||
+          index >= offers.length ||
+          !seen.add(index) ||
+          amount is! int ||
+          amount < 0) {
+        throw const FormatException('Invalid checkout item');
+      }
+      final offer = offers[index];
+      final source = mediaPriceCents(offer.price);
+      if (row['amountMinor'] != source ||
+          row['currency'] != mediaCurrencyCode(offer.currency) ||
+          (source == 0) != (amount == 0) ||
+          row['currency'] == currency && source != amount) {
+        throw const FormatException('Checkout price changed');
+      }
+      if (row['currency'] != currency && amount > 0) {
+        converted[offer.key] = amount;
+      }
+      sum += amount;
+    }
+    if (sum != total) throw const FormatException('Checkout total changed');
+    return MediaBasketQuote._(
+      id,
+      currency as String,
+      total,
+      DateTime.fromMillisecondsSinceEpoch(expiry),
+      Map.unmodifiable(converted),
+    );
   }
 }
 
 String mediaPurchaseError(Object error, LocalizationService localization) {
+  if (error is MediaCardPaymentIssue) return localization.t(error.label);
   if (error is FirebaseFunctionsException) {
     final details = error.details;
+    if (details is Map && details['reason'] == 'music_refund') {
+      return localization.t(
+        MediaCardPaymentIssue.refund(details['status'] as String?).label,
+      );
+    }
+    if (details is Map && details['reason'] == 'card_authentication') {
+      return localization.t('campaignShop.cardAuthorizationDeclined');
+    }
     if (details is Map && details['reason'] == 'card_window') {
       return localization.t('media.cardWindow');
     }
@@ -54,9 +240,37 @@ class MediaPurchaseService {
   final _firestore = FirebaseFirestore.instance;
   final _functions = FirebaseFunctions.instance;
   static ({String key, String version, String url})? _lastPreview;
+  static ({String key, MediaBasketQuote quote})? _lastBasketQuote;
 
-  Future<List<TimelineMediaOffer>> timeline(String avatarId) async =>
-      (await _offers(avatarId)).items;
+  Future<List<TimelineMediaOffer>> timeline(String avatarId) async {
+    final response = await _timelineFiles(avatarId);
+    final page = TimelineOfferPage.decode(
+      jsonDecode(jsonEncode(response.data)),
+    );
+    return page.items.cast<TimelineMediaOffer>();
+  }
+
+  Future<HttpsCallableResult> _timelineFiles(
+    String avatarId, {
+    bool paged = false,
+    Map<String, dynamic>? after,
+  }) => _functions.httpsCallable('getMediaTimelineOffers').call({
+    'avatarId': avatarId,
+    if (paged) 'paged': true,
+    'after': ?after,
+    'utcOffsetMinutes': DateTime.now().timeZoneOffset.inMinutes,
+  });
+
+  Future<List<TimelineOffer>> shopOffers(String avatarId) async {
+    final items = <TimelineOffer>[];
+    Map<String, dynamic>? cursor;
+    do {
+      final page = await _offers(avatarId, after: cursor);
+      items.addAll(page.items);
+      cursor = page.next;
+    } while (cursor != null);
+    return items;
+  }
 
   Future<TimelineOfferPage> timelinePage(
     String avatarId, {
@@ -68,16 +282,25 @@ class MediaPurchaseService {
     bool paged = false,
     Map<String, dynamic>? after,
   }) async {
-    final response = await _functions
-        .httpsCallable('getMediaTimelineOffers')
-        .call({
+    final sources = <String, Future<HttpsCallableResult>>{
+      if (after == null || after['bundles'] != null)
+        'bundles': _functions.httpsCallable('campaignMediaCheckout').call({
+          'action': 'listAvatarBundles',
           'avatarId': avatarId,
-          if (paged) 'paged': true,
-          'after': ?after,
-          'utcOffsetMinutes': DateTime.now().timeZoneOffset.inMinutes,
-        });
-    // The callable codec can return maps with Object? keys at nested levels.
-    return TimelineOfferPage.decode(jsonDecode(jsonEncode(response.data)));
+          if (after != null) 'after': after['bundles'],
+        }),
+      if (after == null || after['files'] != null)
+        'files': _timelineFiles(avatarId, paged: paged, after: after?['files']),
+    };
+    final results = await Future.wait(sources.values);
+    final items = <TimelineOffer>[], next = <String, dynamic>{};
+    for (final (i, source) in sources.keys.indexed) {
+      final data = jsonDecode(jsonEncode(results[i].data));
+      final rows = data is List ? data : data['items'] as List;
+      items.addAll(TimelineOfferPage.decode(rows).items);
+      if (data is Map && data['next'] != null) next[source] = data['next'];
+    }
+    return TimelineOfferPage(items, next.isEmpty ? null : next);
   }
 
   Future<String> preview(
@@ -143,23 +366,330 @@ class MediaPurchaseService {
     };
   }
 
-  Future<Uri> startAvatarGuestCheckout(List<TimelineMediaOffer> offers) async {
+  Map<String, dynamic> _bundleLine(TimelineBundleOffer offer) => {
+    'avatarId': offer.avatarId,
+    'bundleId': offer.id,
+    'revision': offer.revision,
+    'amount': mediaPriceCents(offer.price),
+    'currency': mediaCurrencyCode(offer.currency),
+    ..._consent(offer.occurrence, offer.price > 0),
+  };
+
+  Future<({String order, Uri purchasePage, Uri? checkout})> startBundle(
+    TimelineBundleOffer offer,
+    String buyer, {
+    required bool cash,
+  }) async {
+    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+      throw StateError('Checkout session changed');
+    }
+    if (!supportedMediaCurrency(offer.currency)) {
+      throw StateError('Unsupported offer currency');
+    }
+    final card = cash && offer.price > 0;
+    final total = card ? mediaPriceCents(offer.price) : offer.credits;
+    if (total == null) throw StateError('Credit price unavailable');
+    final payload = {
+      'action': 'startAvatarBundle',
+      ..._bundleLine(offer),
+      'method': card ? 'stripe' : 'credits',
+      'expectedCredits': offer.credits,
+      'expectedTotal': total,
+      if (kIsWeb) 'origin': Uri.base.origin,
+    };
+    final fingerprint = sha256
+        .convert(utf8.encode(jsonEncode(payload)))
+        .toString();
+    final key =
+        'hauau.avatarBundle.${_firestore.app.options.projectId}.$buyer.$fingerprint';
+    final requestId = await _requestId(key, fingerprint);
+    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+      throw StateError('Checkout session changed');
+    }
+    final result = await _startOrder(key, requestId, payload);
+    final data = result.data as Map;
+    if (FirebaseAuth.instance.currentUser?.uid != buyer ||
+        card && data['quotedTotal'] != total ||
+        !card && data['ok'] != true) {
+      throw StateError('Checkout not confirmed');
+    }
+    final page = Uri.parse(data['purchasePage'] as String);
+    if (page.path != '/promotion.html' ||
+        page.queryParameters['order'] != data['order'] ||
+        !(page.scheme == 'https' ||
+            page.scheme == 'http' &&
+                const {'127.0.0.1', 'localhost'}.contains(page.host))) {
+      throw const FormatException('Invalid bundle purchase page');
+    }
+    final checkout = data['ok'] == true
+        ? null
+        : Uri.parse(data['url'] as String);
+    if (checkout != null &&
+        (checkout.scheme != 'https' ||
+            checkout.host != 'checkout.stripe.com')) {
+      throw StateError('Checkout unavailable');
+    }
+    return (
+      order: data['order'] as String,
+      purchasePage: page,
+      checkout: checkout,
+    );
+  }
+
+  Future<Map<String, dynamic>> avatarOrderStatus(
+    String order,
+    String uid,
+  ) async {
+    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+      throw StateError('Checkout session changed');
+    }
+    final result = await _functions.httpsCallable('campaignMediaCheckout').call(
+      {'action': 'avatarOrderStatus', 'order': order},
+    );
+    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+      throw StateError('Checkout session changed');
+    }
+    return Map<String, dynamic>.from(result.data as Map);
+  }
+
+  Map<String, int> _basketTotals(List<Map<String, dynamic>> lines) {
+    final totals = <String, int>{};
+    for (final line in lines) {
+      final currency = line['currency'] as String,
+          amount = line['amount'] as int;
+      if (amount > 0) totals[currency] = (totals[currency] ?? 0) + amount;
+    }
+    return totals;
+  }
+
+  String basketTermsKey(List<TimelineOffer> offers) =>
+      jsonEncode(offers.map(_basketLine).toList());
+
+  Future<MediaBasketQuote> quoteAvatarBasket(
+    List<TimelineOffer> offers, {
+    bool refresh = false,
+  }) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final cacheKey = jsonEncode([
+      _firestore.app.options.projectId,
+      uid,
+      basketTermsKey(offers),
+    ]);
+    final last = _lastBasketQuote;
+    if (!refresh && last?.key == cacheKey && last!.quote.valid) {
+      return last.quote;
+    }
+    final lines = offers.map(_basketLine).toList();
+    for (final line in lines) {
+      line.remove('deliveryConsent');
+    }
+    final response = await _functions
+        .httpsCallable('campaignMediaCheckout')
+        .call({
+          'action': 'basketQuote',
+          'source': 'avatars',
+          'items': lines,
+          'expectedTotals': _basketTotals(lines),
+          if (kIsWeb) 'origin': Uri.base.origin,
+        });
+    final quote = MediaBasketQuote.read(response.data as Map, offers);
+    if (!quote.valid || FirebaseAuth.instance.currentUser?.uid != uid) {
+      throw StateError('Checkout quote expired');
+    }
+    _lastBasketQuote = (key: cacheKey, quote: quote);
+    return quote;
+  }
+
+  Map<String, dynamic> _basketLine(TimelineOffer offer) {
+    if (!supportedMediaCurrency(offer.currency)) {
+      throw StateError('Unsupported offer currency');
+    }
+    return switch (offer) {
+      TimelineBundleOffer() => _bundleLine(offer),
+      TimelineMediaOffer() => {
+        ..._offer(offer.media, offer.occurrence),
+        ..._consent(offer.occurrence, offer.price > 0),
+        'amount': mediaPriceCents(offer.price),
+      },
+    };
+  }
+
+  Future<Uri> purchaseAvatarCartWithCredits(
+    List<TimelineOffer> offers,
+    String buyer,
+  ) async {
+    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+      throw StateError('Checkout session changed');
+    }
     final lines = [
       for (final offer in offers)
-        {
-          ..._offer(offer.media, offer.occurrence),
-          ..._consent(offer.occurrence, (offer.media.price ?? 0) > 0),
-          'amount': mediaPriceCents(offer.media.price ?? 0),
-        },
-    ]..sort((a, b) => jsonEncode(a).compareTo(jsonEncode(b)));
-    final total = lines.fold<int>(0, (subtotal, line) {
-      final cents = line['amount'] as int;
-      return subtotal + (line['currency'] == 'jpy' ? cents ~/ 100 : cents);
-    });
+        {..._basketLine(offer), 'expectedCredits': offer.credits},
+    ];
+    final credits = offers.fold<int>(
+      0,
+      (n, i) =>
+          n + (i.credits ?? (throw StateError('Credit price unavailable'))),
+    );
     final fingerprint = sha256
         .convert(utf8.encode(jsonEncode(lines)))
         .toString();
-    final key = 'hauau.avatarGuest.${_firestore.app.options.projectId}';
+    final key =
+        'hauau.avatarCartCredits.${_firestore.app.options.projectId}.$buyer.$fingerprint';
+    final request = await _requestId(key, fingerprint);
+    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+      throw StateError('Checkout session changed');
+    }
+    final result = await _startOrder(key, request, {
+      'action': 'startAvatarCart',
+      'method': 'credits',
+      'items': lines,
+      'expectedTotal': credits,
+      if (kIsWeb) 'origin': Uri.base.origin,
+    });
+    if (FirebaseAuth.instance.currentUser?.uid != buyer) {
+      throw StateError('Checkout session changed');
+    }
+    final data = result.data as Map;
+    final page = Uri.parse(data['purchasePage'] as String);
+    if (data['ok'] != true ||
+        page.path != '/promotion.html' ||
+        page.queryParameters['order'] != data['order'] ||
+        !(page.scheme == 'https' ||
+            page.scheme == 'http' &&
+                const {'127.0.0.1', 'localhost', '::1'}.contains(page.host))) {
+      throw StateError('Checkout unavailable');
+    }
+    await _forgetAttempt(key, request);
+    return page;
+  }
+
+  Future<
+    ({
+      String id,
+      String token,
+      MediaBasketStatus status,
+      Uri page,
+      Future<void> Function() finishAttempt,
+    })
+  >
+  startAvatarBasket(
+    List<TimelineOffer> offers,
+    String? buyer,
+    MediaBasketQuote quote,
+  ) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (buyer != null && uid != buyer) {
+      throw StateError('Checkout session changed');
+    }
+    final lines = offers.map(_basketLine).toList();
+    if (!quote.valid) throw StateError('Checkout quote expired');
+    final fingerprint = sha256
+        .convert(utf8.encode(jsonEncode(lines)))
+        .toString();
+    final key =
+        'hauau.basket.${_firestore.app.options.projectId}.${buyer ?? 'guest'}.$fingerprint';
+    final request = await _requestId(key, fingerprint);
+    final token = await _requestId('$key.resume', request, bytes: 32);
+    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+      throw StateError('Checkout session changed');
+    }
+    final response = await _startOrder(key, request, {
+      'action': 'basketStart',
+      'source': 'avatars',
+      'items': lines,
+      'expectedTotals': _basketTotals(lines),
+      'quoteId': quote.id,
+      'chargeCurrency': quote.currency,
+      'resumeToken': token,
+      if (kIsWeb) 'origin': Uri.base.origin,
+    });
+    final data = response.data as Map;
+    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+      throw StateError('Checkout session changed');
+    }
+    final page = Uri.parse(data['resumePage'] as String);
+    final basket = data['basket'] as String;
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(basket) ||
+        page.path != '/promotion.html' ||
+        page.queryParameters['basket'] != basket ||
+        page.fragment != 'resume=$token' ||
+        !(page.scheme == 'https' ||
+            page.scheme == 'http' &&
+                const {'127.0.0.1', 'localhost', '::1'}.contains(page.host))) {
+      throw const FormatException('Invalid basket page');
+    }
+    if (data['state'] == 'paid' || data['state'] == 'expired') {
+      await _forgetAttempt(key, request);
+    }
+    return (
+      id: basket,
+      token: token,
+      status: (
+        state: data['state'] as String,
+        reason: data['reason'] as String?,
+        paidItems: List<int>.from(data['paidItemIndexes'] as List),
+      ),
+      finishAttempt: () => _forgetAttempt(key, request),
+      page: page,
+    );
+  }
+
+  Future<MediaBasketStatus> avatarBasketState(
+    String basket,
+    String token,
+  ) async {
+    final response = await _functions
+        .httpsCallable('campaignMediaCheckout')
+        .call({'action': 'basketNext', 'basket': basket, 'resumeToken': token});
+    if (response.data['basket'] != basket) {
+      throw const FormatException('Invalid basket response');
+    }
+    return (
+      state: response.data['state'] as String,
+      reason: response.data['reason'] as String?,
+      paidItems: List<int>.from(response.data['paidItemIndexes'] as List),
+    );
+  }
+
+  Future<HttpsCallableResult> _startOrder(
+    String key,
+    String requestId,
+    Map<String, dynamic> payload,
+  ) async {
+    try {
+      return await _functions
+          .httpsCallable(
+            'campaignMediaCheckout',
+            options: HttpsCallableOptions(timeout: const Duration(minutes: 4)),
+          )
+          .call({...payload, 'requestId': requestId});
+    } on FirebaseFunctionsException catch (error) {
+      if (error.details is Map &&
+          error.details['reason'] == 'checkout_expired') {
+        await _forgetAttempt(key, requestId);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _forgetAttempt(String key, String requestId) async {
+    if (kIsWeb) {
+      if (web.getSessionStorage(key)?.split(':').last == requestId) {
+        web.removeSessionStorage(key);
+      }
+    } else {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getStringList(key)?.lastOrNull == requestId) {
+        await prefs.remove(key);
+      }
+    }
+  }
+
+  Future<String> _requestId(
+    String key,
+    String fingerprint, {
+    int bytes = 18,
+  }) async {
     final prefs = kIsWeb ? null : await SharedPreferences.getInstance();
     final last = kIsWeb
         ? web.getSessionStorage(key)?.split(':')
@@ -174,7 +704,7 @@ class MediaPurchaseService {
                 const Duration(days: 1).inMilliseconds
         ? last[2]
         : List.generate(
-            18,
+            bytes,
             (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
           ).join();
     if (last == null || last.lastOrNull != requestId) {
@@ -185,52 +715,7 @@ class MediaPurchaseService {
         throw StateError('Checkout unavailable');
       }
     }
-    final result = await _functions
-        .httpsCallable(
-          'campaignMediaCheckout',
-          options: HttpsCallableOptions(timeout: const Duration(minutes: 4)),
-        )
-        .call({
-          'action': 'startAvatarGuest',
-          'method': 'stripe',
-          'items': lines,
-          'expectedTotal': total,
-          'requestId': requestId,
-          if (kIsWeb) 'origin': Uri.base.origin,
-        });
-    final data = result.data as Map;
-    if (data['quotedTotal'] != total) {
-      throw StateError('Checkout amount changed');
-    }
-    final paid = data['ok'] == true;
-    final url = Uri.parse(
-      (paid ? data['purchasePage'] : data['url']) as String,
-    );
-    if (!paid && (url.scheme != 'https' || url.host != 'checkout.stripe.com')) {
-      throw StateError('Checkout unavailable');
-    }
-    if (!paid && kIsWeb) {
-      final attempt = 'hauau.avatarGuest.attempt.${data['order']}';
-      web.setSessionStorage(attempt, requestId);
-      web.setSessionStorage(
-        'hauau.cart.return.${data['order']}',
-        jsonEncode({
-          'attempt': attempt,
-          'avatarAttempt': key,
-          'guest': true,
-          'ids': [],
-          'media': [],
-        }),
-      );
-    }
-    if (paid) {
-      if (kIsWeb) {
-        web.removeSessionStorage(key);
-      } else {
-        await prefs!.remove(key);
-      }
-    }
-    return url;
+    return requestId;
   }
 
   Future<({String downloadUrl, String? transactionId})?>
@@ -241,7 +726,10 @@ class MediaPurchaseService {
     Map<String, dynamic>? occurrence,
   }) async {
     try {
-      if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
+      if (FirebaseAuth.instance.currentUser?.uid != userId ||
+          !supportedMediaCurrency(media.currency)) {
+        return null;
+      }
       final result = await _functions
           .httpsCallable('purchaseMediaWithCredits')
           .call({
@@ -257,7 +745,7 @@ class MediaPurchaseService {
         return null;
       }
       return (
-        downloadUrl: row['downloadUrl'] as String,
+        downloadUrl: (row['downloadPage'] ?? row['downloadUrl']) as String,
         transactionId: row['transactionId'] as String?,
       );
     } catch (error) {
@@ -280,7 +768,11 @@ class MediaPurchaseService {
   }) async {
     final cents = mediaPriceCents(media.price ?? 0);
     if (FirebaseAuth.instance.currentUser?.uid != userId ||
-        !mediaCardAvailable(media.price ?? 0, media.currency)) {
+        !mediaCardAvailable(
+          media.price ?? 0,
+          media.currency,
+          licensedMusic: occurrence?['musicTdmReserved'] == true,
+        )) {
       return null;
     }
     final result = await _functions
@@ -302,6 +794,9 @@ class MediaPurchaseService {
       'orderKey': orderKey,
       'sessionId': sessionId,
     });
+    if (result.data['reason'] == 'card_authorization_declined') {
+      throw const MediaCardPaymentIssue.declined();
+    }
     return result.data['paid'] == true;
   }
 
@@ -309,10 +804,13 @@ class MediaPurchaseService {
     String userId,
     String sessionId,
   ) async {
-    return stripeReceipts(
+    final receipt = await stripeReceipts(
       userId,
       sessionId,
     ).timeout(const Duration(seconds: 45)).first;
+    final issue = MediaCardPaymentIssue.fromReceipt(receipt);
+    if (issue != null) throw issue;
+    return receipt;
   }
 
   Stream<Map<String, dynamic>> stripeReceipts(String userId, String sessionId) {
@@ -325,12 +823,16 @@ class MediaPurchaseService {
           (s) =>
               s.data()?['stripeSessionId'] == sessionId &&
               (s.data()?['userId'] == null || s.data()?['userId'] == userId) &&
-              s.data()?['type'] == 'media_purchase' &&
-              s.data()?['status'] == 'completed',
+              (MediaCardPaymentIssue.fromReceipt(s.data()) != null ||
+                  s.data()?['type'] == 'media_purchase' &&
+                      s.data()?['status'] == 'completed'),
         )
         .take(1)
-        .asyncExpand(
-          (txn) => buyer
+        .asyncExpand((txn) {
+          if (MediaCardPaymentIssue.fromReceipt(txn.data()) != null) {
+            return Stream.value(txn.data()!);
+          }
+          return buyer
               .collection('moments')
               .doc(sessionId)
               .snapshots()
@@ -339,10 +841,12 @@ class MediaPurchaseService {
                 (s) => {
                   ...txn.data()!,
                   'downloadUrl':
-                      s.data()?['storedUrl'] ?? txn.data()?['mediaUrl'],
+                      s.data()?['downloadPage'] ??
+                      s.data()?['storedUrl'] ??
+                      txn.data()?['mediaUrl'],
                 },
               )
-              .take(1),
-        );
+              .take(1);
+        });
   }
 }

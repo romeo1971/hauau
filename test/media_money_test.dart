@@ -81,8 +81,29 @@ void main() {
       expect(mediaCurrencySymbol(row['input']), row['symbol']);
     }
     expect(mediaCardAvailable(1.99, 'EUR'), isFalse);
+    expect(mediaCardAvailable(1.44, 'EUR', licensedMusic: true), isTrue);
+    expect(mediaCardAvailable(0.50, 'EUR', licensedMusic: true), isTrue);
+    expect(mediaCardAvailable(0.49, 'EUR', licensedMusic: true), isFalse);
+    expect(mediaCardAvailable(1.44, 'USD', licensedMusic: true), isFalse);
     expect(mediaCardAvailable(2, 'USD'), isTrue);
     expect(mediaCardAvailable(2.55, '¥'), isFalse);
-    expect(mediaCardAvailable(3, 'JPY'), isTrue);
+    expect(mediaCardAvailable(3, 'JPY'), isFalse);
+    expect(mediaCardAvailable(10, 'CHF'), isFalse);
+    expect(mediaPriceCredits(0, 'JPY'), isNull);
+    expect(mediaPriceCredits(0, null), 0);
+  });
+  test('an old standard can be disabled or migrated independently', () {
+    expect(validGlobalPriceChange({}, 'GBP'), isTrue);
+    expect(validGlobalPriceChange({'enabled': false}, 'GBP'), isTrue);
+    expect(
+      validGlobalPriceChange({'enabled': false, 'price': 3}, 'GBP'),
+      isFalse,
+    );
+    expect(validGlobalPriceChange({'enabled': true}, 'GBP'), isFalse);
+    expect(validGlobalPriceChange({'price': 1}, 'GBP'), isFalse);
+    expect(
+      validGlobalPriceChange({'price': 1, 'currency': r'$'}, r'$'),
+      isTrue,
+    );
   });
 }

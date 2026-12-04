@@ -34,7 +34,7 @@ function bySeller(lines) {
     }
     return groups;
 }
-function invoiceOptions(lines) {
+function invoiceOptions(lines, sellerTax = false) {
     const groups = bySeller(lines);
     // A persisted checkout from before invoice support keeps its original Stripe parameters.
     if (!lines.some(line => line.issuer))
@@ -46,17 +46,17 @@ function invoiceOptions(lines) {
             throw Error('Invalid invoice issuer');
         accounts.add(issuer);
     }
-    return groups.size === 1 ? { invoice_creation: { enabled: true, invoice_data: {
+    return groups.size === 1 && !sellerTax ? { invoice_creation: { enabled: true, invoice_data: {
                 issuer: { type: 'account', account: [...accounts][0] }
             } }, adaptive_pricing: { enabled: false } } :
         { customer_creation: 'always', adaptive_pricing: { enabled: false } };
 }
 // A Checkout invoice has a single issuer. For a mixed basket the one card
 // payment is settled first, then each seller documents only their paid items.
-async function prepareSellerInvoices(stripe, session, order, lines, processingCents = 0) {
+async function prepareSellerInvoices(stripe, session, order, lines, processingCents = 0, quotes) {
     var _a, _b, _c, _d, _e, _f;
     const groups = bySeller(lines);
-    if (groups.size < 2 || !lines.some(line => line.issuer))
+    if (groups.size < 2 && !quotes || !lines.some(line => line.issuer))
         return;
     const customer = typeof session.customer === 'string' ? session.customer : (_a = session.customer) === null || _a === void 0 ? void 0 : _a.id;
     if (!customer || session.customer_creation !== 'always' || !session.currency || session.status !== 'complete' || session.payment_status !== 'paid' ||
@@ -97,14 +97,23 @@ async function prepareSellerInvoices(stripe, session, order, lines, processingCe
             issuer: { type: 'account', account: issuer }, collection_method: 'send_invoice', days_until_due: 1, auto_advance: false,
             pending_invoice_items_behavior: 'exclude', discounts: [], metadata: { order, checkout: session.id, seller } }, { idempotencyKey: key });
         const share = processing[result.length];
-        const entries = group.map(l => ({ amount: l.unit, discountable: false, description: l.position ? 'Platz ' + l.position + ' · ' + l.mediaName : l.mediaName }));
+        const entries = group.map(l => {
+            var _a, _b, _c;
+            const q = quotes === null || quotes === void 0 ? void 0 : quotes[String(lines.indexOf(l))];
+            if (q && (q.taxAccount !== issuer || q.grossCents !== l.unit || q.sessionId !== session.id))
+                throw Error('Incorrect seller invoice tax scope');
+            return { amount: l.unit, discountable: false, description: (_b = (_a = l.bundle) === null || _a === void 0 ? void 0 : _a.title) !== null && _b !== void 0 ? _b : (l.position ? 'Platz ' + l.position + ' · ' + l.mediaName : l.mediaName),
+                ...(((_c = q === null || q === void 0 ? void 0 : q.invoiceTaxAmounts) === null || _c === void 0 ? void 0 : _c.length) && { tax_amounts: q.invoiceTaxAmounts }) };
+        });
         if (share)
             entries.push({ amount: share, discountable: false, description: campaignCartAmounts_1.processingDescription });
         if (invoice.status === 'draft' && !invoice.lines.data.length) {
             invoice = await stripe.invoices.addLines(invoice.id, { lines: entries }, { idempotencyKey: key + '-lines' });
         }
         const amount = sellerAmounts[result.length] + share;
-        if (invoice.currency !== session.currency || invoice.total !== amount || invoice.lines.data.length !== entries.length ||
+        const invoiceLineCount = invoice.lines.has_more ?
+            (await stripe.invoices.listLineItems(invoice.id, { limit: 100 }).autoPagingToArray({ limit: entries.length + 1 })).length : invoice.lines.data.length;
+        if (invoice.currency !== session.currency || invoice.total !== amount || invoiceLineCount !== entries.length ||
             ((_e = invoice.issuer) === null || _e === void 0 ? void 0 : _e.type) !== 'account' || invoice.issuer.account !== issuer)
             throw Error('Seller invoice amount mismatch');
         if (invoice.status === 'draft')

@@ -34,6 +34,8 @@ export const httpsCallable=(_,name)=>async input=>{
    return {data:{translations:input.texts.map(s=>strings[s])}};
  }
  if(name==='promotionAction'&&input.action==='productView')return {data:{}};
+ if(input.action==='basketQuote')return {data:{quoteId:'price-v1',chargeCurrency:'eur',chargeTotalMinor:input.expectedTotals.eur,
+   expiresAt:Date.now()+600000,items:input.items.map((row,index)=>({index,currency:row.currency,amountMinor:row.amount,chargeMinor:row.amount}))}};
  if(name==='campaignMediaCheckout'&&input.action==='start'){
    const calls=JSON.parse(sessionStorage.getItem('test.orders')||'[]');
    calls.push({method:input.method,items:input.items,uid:auth.currentUser?.uid});
@@ -100,11 +102,11 @@ function storefrontScenario(){
          doc.querySelector('.scene-shop,dialog[open]'))throw Error('Checkout location or overlay');
       const review=doc.querySelector('#purchaseDialog');
       if(review.tagName!=='DIV'||review.querySelector('h1')?.textContent!=='Kasse'||
-         !review.querySelector('.checkout-total').textContent.includes('0,84'))throw Error('Checkout title or total');
+         !review.querySelector('.checkout-total').textContent.includes('0,58'))throw Error('Checkout title or total');
       const lines=[...review.querySelectorAll('.checkout-line-name')].map(line=>[...line.children].map(n=>n.textContent).join(' · '));
       if(lines.join('|')!=='Platz 1 · Küste|Platz 2 · Küste')throw Error('Wrong order items');
       const logo=doc.querySelector('header img');
-      if(logo?.getAttribute('src')!=='/assets/assets/logo/logo_hauau.png'||logo.alt!=='Hauau')throw Error('Missing Hauau checkout logo');
+      if(logo?.getAttribute('src')!=='/assets/assets/logo/logo_hauau.png'||logo.alt!=='hauau')throw Error('Missing hauau checkout logo');
       await until(()=>logo.complete&&logo.naturalWidth>0,'Checkout logo not loaded');
       for(const href of ['/#/legal-imprint','/#/legal-terms','/vertrag.html?aktion=widerrufen','/#/legal-privacy']){
         const links=doc.querySelectorAll('a[href="'+href+'"]');
@@ -129,6 +131,7 @@ function storefrontScenario(){
     const firstReview=firstCheckout.querySelector('#purchaseDialog');
     if(!button(firstReview,'Kostenpflichtig kaufen').disabled||firstReview.querySelector('input[name=payment]:checked'))throw Error('Unexpected default purchase');
     firstReview.querySelector('input[value=stripe]').click();
+    await until(()=>!firstReview.querySelector('input[type=checkbox]').disabled,'Confirmed cart quote');
     if(!button(firstReview,'Kostenpflichtig kaufen').disabled||!firstReview.textContent.includes('Du bestätigst den angezeigten Gesamtpreis bei Stripe.')||firstReview.textContent.includes('Kartenaufschlag'))throw Error('Unexpected card hint or consent state');
     firstCheckout.querySelector('#checkoutBack').click();
     const returned=await restoredShop(firstCheckout);
@@ -145,8 +148,8 @@ function storefrontScenario(){
     await click(signin,'Zur Anmeldung');await click(signin,'Mit Google anmelden');
     await until(()=>review.querySelector('input[value=credits]:checked')&&review.querySelector('a[href="/#/credits-shop"]'),'Credits selected after authentication');
     if(screen()!==secondCheckout||!signin.closest('[hidden]')||!review.textContent.includes('Mit 38 Credits bezahlen')||
-       !review.textContent.includes('Mit Stripe bezahlen · 0,84')||!review.querySelector('.checkout-total').textContent.includes('38 Credits')||
-       !review.querySelector('.checkout-order > small').hidden)throw Error('Both methods after checkout authentication');
+       !review.textContent.includes('Mit Stripe bezahlen · 0,58')||!review.querySelector('.checkout-total').textContent.includes('38 Credits')||
+       review.querySelector('.checkout-order > small:not([hidden])'))throw Error('Both methods after checkout authentication');
     const creditShop=review.querySelector('a[href="/#/credits-shop"]');
     if(creditShop.textContent!=='Credits kaufen'||creditShop.target!=='_blank'||!creditShop.relList.contains('noopener'))throw Error('Creditshop target');
     creditShop.click();
@@ -174,10 +177,13 @@ function storefrontScenario(){
     completeCartOrder('local-order');completeCartOrder('local-order');
     if(sessionStorage.getItem('hauau.cart.receipt-test')!==JSON.stringify([remaining])||
        sessionStorage.getItem('hauau.cart.local-test')!==originalCart)throw Error('Wrong products cleared');
-    const copies=[1,2].map(position=>({...item,position,cents:29,sellerReady:true,version:'v1'}));
+    const copies=[1,2].map(position=>({...item,position,cents:29,currency:'eur',sellerReady:true,version:'v1'}));
     const keys=copies.map(i=>JSON.stringify(['a','image','paid',i.position,i.version]));
     if(restoreCartSelection([purchased],copies).join()!==keys[0])throw Error('Legacy selection duplicated');
     if(restoreCartSelection(keys,[copies[0],{...copies[1],version:'v2'}]).join()!==keys[0])throw Error('Stale position restored');
+    const currencies=['usd','chf'];
+    const repriced=copies.map((i,n)=>({...i,currency:currencies[n]}));
+    if(restoreCartSelection(keys,repriced).join()!==keys[0])throw Error('Only currently offered currencies can be purchased');
     sessionStorage.setItem('hauau.cart.receipt-test',JSON.stringify(keys));
     rememberCartOrder('placed-order','placed-attempt',[copies[1]],true,'receipt-test');completeCartOrder('placed-order');
     if(sessionStorage.getItem('hauau.cart.receipt-test')!==JSON.stringify([keys[0]])||!recentGuestItem([copies[0]]))throw Error('Placement-specific payment return');
@@ -185,7 +191,7 @@ function storefrontScenario(){
   })().catch(error=>{document.documentElement.dataset.check=error.message;});
 }
 
-async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='local-test',query,rpc,mediaPlayback=false,navigate=false,ownerTool=false,assets={},screenshot}={}){
+async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='local-test',query,rpc,mediaPlayback=false,navigate=false,ownerTool=false,assets={},screenshot,simulateStripe=false}={}){
   const start='/promotion.html?'+new URLSearchParams(query||{campaign:id});
   let finishLayout;
   const layoutFinished=new Promise(resolve=>{finishLayout=resolve;});
@@ -204,6 +210,7 @@ async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='loc
         return res.end('<!doctype html><script>if(location.hash==="#/credits-shop"){localStorage.setItem("test.creditshop","opened");window.close();}</script>');
       }
       if(file==='local-firebase.js'){res.setHeader('Content-Type','text/javascript');return res.end(client);}
+      if(simulateStripe&&file==='test-stripe'){res.setHeader('Content-Type','text/html');return res.end('<!doctype html><title>Local card provider</title>');}
       if(Object.hasOwn(assets,file)){
         const [relative,mime]=assets[file];res.setHeader('Content-Type',mime);
         const bytes=await fs.readFile(path.join(web,relative));
@@ -228,6 +235,7 @@ async function checkStorefront(t,{scenario=storefrontScenario,client=sdk,id='loc
       if(file==='campaign-i18n/ta.json'){res.setHeader('Content-Type','application/json');return res.end(await fs.readFile(path.join(web,file)));}
       if(!files.has(file)){res.writeHead(404).end();return;}
       let body=await fs.readFile(path.join(web,file),'utf8');
+      if(simulateStripe&&file==='campaign-downloads.js')body=body.replace("'https://checkout.stripe.com'",'location.origin');
       if(file==='promotion.html'||file==='kasse.html'){
         const imports=['app','auth','firestore','functions'].map(k=>JSON.stringify('https://www.gstatic.com/firebasejs/11.10.0/firebase-'+k+'.js')+':"/local-firebase.js"').join(',');
         if(body.includes('{"imports":{'))body=body.replace('{"imports":{','{"imports":{'+imports+',');
@@ -376,6 +384,122 @@ test('reloading offers validates membership once and reuses only current card co
 test('guest cart opens a standalone checkout, keeps selection through login and creditshop, and returns safely', {skip:!existsSync(chrome),timeout:45000},
   t=>checkStorefront(t,{navigate:true}));
 
+test('one quote and card payment for a mixed-currency, multi-seller basket resumes safely after cancellation', {skip:!existsSync(chrome),timeout:45000}, async t=>{
+  const client=authSDK+`
+    const items=['A1','B1','A2'].map((name,i)=>({name,avatarId:name,documentId:name,mediaId:name,mediaType:'audio',
+      position:i+1,version:'v1',sellerReady:true,cardSellerReady:true,sellerKey:name[0],sellerDisclosure:{name:'Label',kind:'trader',revision:'same'},
+      currency:i===1?'usd':'eur',cents:[144,200,100][i],creditPriceEurCents:null}));
+    items[1].sellerDisclosure={name:'Zweites Label',kind:'private',revision:'second'};
+    const basket='a'.repeat(64),order='1'.repeat(64);
+    export const httpsCallable=(_,endpoint)=>async input=>{
+      if(input.action==='landing')return {data:{id:'local-test',published:true,page:{title:'Musik',language:'de'},items}};
+      if(input.action==='landingTranslation')return {data:{translations:input.texts}};
+      if(input.action==='productView')return {data:{}};
+      if(input.action==='basketQuote'){
+        if(input.items.some(i=>i.deliveryConsent))throw Error('Consent sent before purchase');
+        const renewed=!!sessionStorage.getItem('test.renewed'),converted=renewed?102:100;
+        return {data:{chargeCurrency:'eur',chargeTotalMinor:244+converted,quoteId:renewed?'mixed-v2':'mixed',expiresAt:Date.now()+600000,
+          items:input.items.map((i,index)=>({index,currency:i.currency,amountMinor:i.amount,chargeMinor:index===1?converted:i.amount}))}};
+      }
+      if(input.action==='basketStart'){
+        if(input.quoteId==='mixed'){
+          sessionStorage.setItem('test.renewed',input.requestId);
+          throw Object.assign(Error('Warenkorbpreis aktualisieren'),{details:{reason:'quote_expired'}});
+        }
+        if(input.source!=='campaign'||input.expectedTotals.eur!==244||input.expectedTotals.usd!==200||input.quoteId!=='mixed-v2'||input.items.length!==3||
+          input.requestId!==sessionStorage.getItem('test.renewed')||
+          input.items.map(i=>i.deliveryConsent).join()!=='digital-media-v1,digital-private-v1,digital-media-v1'||!(/^[a-f0-9]{64}$/).test(input.resumeToken))throw Error('Incorrect cart quote');
+        if(sessionStorage.getItem('test.started'))throw Error('Duplicate purchase');
+        sessionStorage.setItem('test.started',input.resumeToken);
+      }else if(input.action!=='basketNext'||input.basket!==basket||input.resumeToken!==sessionStorage.getItem('test.started'))throw Error('Incorrect resume');
+      const paid=Number(sessionStorage.getItem('test.paid')||0);
+      return {data:{basket,order,state:paid?'paid':'open',totalGroups:1,paidOrders:paid?[order]:[],
+        paidItemIndexes:paid?[0,1,2]:[],purchasePages:paid?[location.origin+'/promotion.html?order='+order]:[],
+        url:location.origin+'/test-stripe?step=1'}};
+    };
+  `;
+  async function scenario(){
+    const frame=document.querySelector('iframe'),page=()=>frame.contentDocument,basket='a'.repeat(64);
+    async function until(fn,label){for(let i=0;i<240;i++){const value=fn();if(value)return value;await new Promise(r=>setTimeout(r,25));}throw Error(label);}
+    try{
+      const {placementKey}=await import('./campaign-cart.js');
+      const items=['A1','B1','A2'].map((id,i)=>placementKey({avatarId:id,mediaType:'audio',documentId:id,version:'v1'},i+1));
+      sessionStorage.setItem('hauau.cart.local-test',JSON.stringify(items));
+      frame.src='/kasse.html?campaign=local-test';
+      const form=await until(()=>page()?.querySelector('.checkout-form'),'Checkout');
+      const radios=form.querySelectorAll('input[value=stripe]');
+      if(radios.length!==1)throw Error('Expected one card option');
+      radios[0].click();
+      await until(()=>!form.querySelector('input[type=checkbox]').disabled,'Final charge');
+      if(page().querySelectorAll('.checkout-lines li:not([hidden])').length!==3||
+        !page().querySelector('.checkout-total').textContent.includes('3,44')||form.textContent.includes('separate Zahlungen')||
+        form.querySelectorAll('input[type=checkbox]').length!==1||!form.querySelector('[type=submit]').disabled||
+        !page().querySelector('.checkout-lines li:nth-child(2)').textContent.includes('→'))throw Error('Cart quote');
+      form.querySelector('input[type=checkbox]').click();form.querySelector('[type=submit]').click();
+      await until(()=>page()?.querySelector('.checkout-total')?.textContent.includes('3,46'),'Updated quote');
+      if(form.querySelector('input[type=checkbox]').checked||!form.querySelector('[type=submit]').disabled||sessionStorage.getItem('test.started'))
+        throw Error('New price reused an old confirmation');
+      form.querySelector('input[type=checkbox]').click();form.querySelector('[type=submit]').click();
+      const step=n=>until(()=>page()?.location.pathname==='/test-stripe'&&page().location.search==='?step='+n,'Stripe step '+n);
+      await step(1);
+      const token=sessionStorage.getItem('test.started');
+      if(!token)throw Error('Missing start');
+      sessionStorage.removeItem('hauau.basket.resume.'+basket);
+      frame.src='/promotion.html?basket='+basket+'&cancelled=true#resume='+token;
+      const resumeButton=()=>[...(page()?.querySelectorAll('#content button')||[])].find(b=>b.textContent==='Zahlung fortsetzen');
+      await until(resumeButton,'Resume');
+      if(page().location.hash||page().querySelector('#content').textContent.includes('von 1')||
+        sessionStorage.getItem('hauau.cart.local-test')!==JSON.stringify(items))throw Error('Cancellation lost cart');
+      const partial=page();
+      frame.src='/kasse.html?campaign=local-test';
+      const resume=await until(()=>page()!==partial&&resumeButton(),'Existing checkout after reopening cart');
+      resume.click();await step(1);
+      sessionStorage.setItem('test.paid','1');
+      frame.src='/promotion.html?basket='+basket+'&order='+'1'.repeat(64)+'&checkout=cs_only';
+      await until(()=>page()?.querySelectorAll('#content a[href*="order="]').length===1,'Final receipt');
+      if(page().querySelector('#content').textContent.includes('von 1')||sessionStorage.getItem('hauau.cart.local-test')!=='[]')throw Error('Final cart state');
+      document.documentElement.dataset.check='passed';
+    }catch(error){document.documentElement.dataset.check=error.message;}
+  }
+  await checkStorefront(t,{scenario,client,navigate:true,simulateStripe:true});
+});
+
+test('a declined card authorization keeps the selection and shows a terminal result on both return paths', {skip:!existsSync(chrome),timeout:45000}, async t=>{
+  const client=authSDK+`
+    export const httpsCallable=()=>async input=>{
+      if(input.action==='landing')return {data:{published:false}};
+      if(input.action==='basketNext')return {data:{basket:input.basket,state:'expired',reason:'card_authorization_declined',
+        totalGroups:1,paidOrders:[],paidItemIndexes:[],purchasePages:[]}};
+      if(input.action==='return')return {data:{expired:true,paid:false,reason:'card_authorization_declined'}};
+      throw Error('Unexpected request');
+    };
+  `;
+  async function scenario(){
+    try{
+      const {rememberCartOrder,placementKey}=await import('./campaign-cart.js');
+      const frame=document.querySelector('iframe'),basket='a'.repeat(64),order='b'.repeat(64);
+      const item={avatarId:'artist',documentId:'title',mediaType:'audio',position:1},campaign='local-test';
+      const selected=JSON.stringify([placementKey(item)]);
+      sessionStorage.setItem('hauau.cart.'+campaign,selected);
+      for(const [id,query] of [[basket,'basket='+basket],[order,'order='+order+'&campaign=local-test&checkout=cs_declined']]){
+        const key='attempt-'+id;sessionStorage.setItem(key,'r');
+        rememberCartOrder(id,key,[item],true,campaign);
+        const previous=frame.contentDocument;frame.src='/promotion.html?'+query;
+        let content;
+        for(let i=0;i<200;i++){
+          const doc=frame.contentDocument;
+          if(doc&&doc!==previous&&doc.querySelector('#content')?.textContent.includes('3-D Secure')){content=doc.querySelector('#content');break;}
+          await new Promise(resolve=>setTimeout(resolve,25));
+        }
+        if(!content||content.querySelector('button')||!content.querySelector('a[href*="kasse.html"]')||
+            sessionStorage.getItem('hauau.cart.'+campaign)!==selected||sessionStorage.getItem(key))throw Error('Declined cart state');
+      }
+      document.documentElement.dataset.check='passed';
+    }catch(error){document.documentElement.dataset.check=error.message;}
+  }
+  await checkStorefront(t,{scenario,client,navigate:true});
+});
+
 function changedOfferScenario(){
   const frame=document.querySelector('iframe'),doc=()=>frame.contentDocument;
   const until=async(predicate,message)=>{for(let i=0;i<200;i++){const result=predicate();if(result)return result;await new Promise(r=>setTimeout(r,30));}throw Error(message);};
@@ -424,7 +548,7 @@ function receiptLanguageScenario(){
     await until(()=>content.querySelector('button')?.textContent==='Accéder aux fichiers achetés','Guest receipt language');
     await until(()=>content.querySelector('a[href="https://pay.stripe.com/invoice/local-test/pdf"]'),'Guest invoice without sign-in');
     if(!content.textContent.includes('1,43')||location.search.includes('checkout='))throw Error('Paid guest amount or return URL');
-    if(document.documentElement.lang!=='fr'||document.title!=='Vos fichiers achetés · Hauau'||
+    if(document.documentElement.lang!=='fr'||document.title!=='Vos fichiers achetés · hauau'||
        document.querySelector('.campaign-footer a').textContent!=='Mentions légales')throw Error('Receipt metadata or footer');
     content.querySelector('button').click();
     if(document.activeElement!==signin.email||signin.querySelector('h2').textContent!=='Se connecter')throw Error('Localized claim sign-in');
@@ -664,7 +788,7 @@ function publishedCreatorScenario(){
     const slots=page.querySelectorAll('.shop-tab');
     if(slots.length!==4)throw Error('Four published placements expected');
     for(const slot of slots){slot.click();add();}
-    if(page.querySelector('.shop-total strong').textContent.replace(/\s/g,'')!=='1,43€')throw Error('Wrong cart total');
+    if(page.querySelector('.shop-total strong').textContent.replace(/\s/g,'')!=='1,16€')throw Error('Wrong cart total');
     const names=[...page.querySelectorAll('.cart-name')].map(n=>n.textContent);
     if(names.join('|')!=='Platz 1 · Küste.jpg|Platz 2 · Küste.jpg|Platz 3 · Wald.jpg|Platz 4 · Wald.jpg')throw Error('Published placements in cart');
     page.querySelector('.basket-checkout').click();
@@ -672,6 +796,7 @@ function publishedCreatorScenario(){
     if(review.ownerDocument.location.pathname!=='/kasse.html'||review.ownerDocument.location.search!==campaignSearch)throw Error('Standalone creator checkout');
     if(!review.querySelector('input[value=stripe]')||!review.querySelector('input[value=credits]'))throw Error('Checkout methods');
     review.querySelector('input[value=stripe]').click();
+    await until(()=>!review.querySelector('input[type=checkbox]').disabled,'Confirmed cart quote');
     review.querySelector('input[type=checkbox]').click();
     [...review.querySelectorAll('button')].find(b=>b.textContent==='Kostenpflichtig kaufen').click();
     await until(()=>review.ownerDocument.documentElement.dataset.testStripeOrder,'Local Stripe order');
@@ -685,10 +810,15 @@ test('creator publishes two own products, a guest reviews the live page, and bot
   const admin=require('firebase-admin'),{randomUUID}=require('node:crypto');
   assert.match(process.env.FIRESTORE_EMULATOR_HOST,/^127\.0\.0\.1:\d+$/);
   assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST,/^127\.0\.0\.1:\d+$/);
+  const previousUrl=process.env.APP_URL;
+  process.env.APP_URL='http://127.0.0.1';
+  t.after(()=>{if(previousUrl===undefined)delete process.env.APP_URL;else process.env.APP_URL=previousUrl;});
   admin.initializeApp({projectId:'demo-hauau-campaigns',storageBucket:'demo-hauau-campaigns.appspot.com'});
   t.after(()=>admin.app().delete());
   const {promotionAction}=require('../lib/promotions');
   const {startCampaignCart,settleCampaignCart}=require('../lib/campaignCart');
+  const {checkoutBasket}=require('../lib/mediaCheckoutBasket');
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
   const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
   const {scopeKey,recordingRef}=require('../lib/preparedContent');
   const {sourceVersion}=require('../lib/campaignSeats'),{readMediaOffer}=require('../lib/mediaPricing');
@@ -704,8 +834,9 @@ test('creator publishes two own products, a guest reviews the live page, and bot
   for(const name of ['Küste','Wald']){
     const file=avatar.collection('images').doc(),object=bucket.file('avatars/'+avatar.id+'/images/'+file.id+'.jpg');
     await object.save('image fixture',{resumable:false,contentType:'image/jpeg'});
-    await file.set({url:'gs://'+bucket.name+'/'+object.name,originalFileName:name+'.jpg',price:0.29,creditPriceEurCents:19});
+    await file.set({...require('./localMediaStripe.cjs').localSaleRights(owner),url:'gs://'+bucket.name+'/'+object.name,originalFileName:name+'.jpg',price:0.29,creditPriceEurCents:19});
     const input={avatarId:avatar.id,mediaId:file.id,documentId:file.id,mediaType:'image'};
+    await require('./music_rights_fixture.cjs').declareFixtureMusicRights({...input,sellerId:owner,expectedUrl:'gs://'+bucket.name+'/'+object.name},{kind:'noMusic'});
     const offer=await db.runTransaction(tx=>readMediaOffer(tx,input));
     items.push({...input,version:sourceVersion(offer)});
     if(items.length===1){
@@ -728,10 +859,14 @@ test('creator publishes two own products, a guest reviews the live page, and bot
   const payload=await act('landing');assert.equal(payload.creatorName,'Luna');assert.equal(payload.items.length,4);
   assert.equal((await act('campaignAnswerAudio',null,{item:items[0],answerId:'one',revision:1})).url,
     'data:audio/mpeg;base64,'+Buffer.from('recorded fixture').toString('base64'));
+  let checkoutError;
   const rpc=async({name,input})=>{
     if(name==='promotionAction'&&input.action==='landing'&&input.id===id)return act('landing',null,input);
     if(name==='getMediaOfferPreview')return {};
-    if(name==='campaignMediaCheckout'&&input.action==='start')return startCampaignCart(undefined,input,stripe.client);
+    if(name==='campaignMediaCheckout'&&['basketStart','basketQuote'].includes(input.action)){
+      try{return await checkoutBasket(undefined,input,stripe.client,'127.0.0.1',input.origin,startCampaignCart);}
+      catch(error){checkoutError=error;throw error;}
+    }
     throw Error('Unexpected browser request');
   };
   const client=authSDK+`export const httpsCallable=(_service,name)=>async input=>{
@@ -744,16 +879,25 @@ test('creator publishes two own products, a guest reviews the live page, and bot
     }
     return {data};
   };`;
-  await checkStorefront(t,{scenario:publishedCreatorScenario,client,id,rpc,navigate:true});
+  try{await checkStorefront(t,{scenario:publishedCreatorScenario,client,id,rpc,navigate:true});}
+  catch(error){throw checkoutError??error;}
   const lines=payload.items.map(i=>({avatarId:i.avatarId,documentId:i.documentId,mediaId:i.mediaId,mediaType:i.mediaType,position:i.position,version:i.version,
     amount:i.cents,currency:i.currency,expectedCredits:i.creditPriceEurCents,sellerRevision:i.sellerDisclosure.revision,deliveryConsent:'digital-media-v1'}));
   const pay=(uid,method)=>startCampaignCart(uid,{campaignId:id,method,requestId:randomUUID(),items:lines},stripe.client);
   assert.ok((await pay(buyer,'credits')).ok);assert.equal((await db.doc('users/'+buyer).get()).get('credits'),24);
   assert.equal(stripe.sessions.size,1);
-  const session={...stripe.pay([...stripe.sessions.keys()][0]),customer_details:{email:'buyer@example.invalid'}};
+  const [sessionId]=stripe.sessions.keys();
+  stripe.sessions.get(sessionId).customer_details={email:'buyer@example.invalid'};
+  const session=stripe.pay(sessionId);
   t.mock.method(admin.auth(),'getUserByEmail',async()=>{throw Object.assign(Error('Local guest'),{code:'auth/user-not-found'});});
-  assert.equal(session.amount_total,143);
-  await settleCampaignCart(session,stripe.adapter);
+  assert.equal(session.amount_total,116);
+  await settleCampaignCart(session,stripe.adapter,true);
   const sales=await db.collection('users/'+owner+'/sales').get();
-  assert.equal(sales.size,8);assert.ok(sales.docs.every(doc=>doc.get('platformFeeCents')===7));
+  assert.equal(sales.size,8);
+  for(const [card,expected] of [[true,12],[false,8]]){
+    const positions=sales.docs.filter(doc=>(doc.get('payoutMethod')==='stripe_connect')===card);
+    assert.equal(positions.length,4);
+    assert.equal(positions.reduce((total,doc)=>total+doc.get('platformFeeCents'),0),expected);
+  }
+  assert.equal(sales.docs.filter(doc=>doc.get('payoutMethod')==='stripe_direct').length,0);
 });

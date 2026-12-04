@@ -100,7 +100,7 @@ async function readableScope(tx, avatar, uid, s, offset = 0, expectedFile) {
     const owner = avatar.get('userId') === uid;
     if (!s)
         return owner || await (0, avatarPublication_1.privateChatDeadline)(avatar, tx) ? { version: 'avatar', name: null } : null;
-    const offer = await (0, mediaPricing_1.readMediaOffer)(tx, { avatarId: avatar.id, ...s });
+    const offer = await (0, mediaPricing_1.readMediaOffer)(tx, { avatarId: avatar.id, ...s }, 'historical');
     if (expectedFile != null && (0, campaignSeats_1.sourceVersion)(offer) !== expectedFile)
         throw new https_1.HttpsError('aborted', 'File changed.');
     const source = { version: offer.sourceCreatedAt.seconds + '.' + offer.sourceCreatedAt.nanoseconds, name: offer.mediaName };
@@ -110,7 +110,7 @@ async function readableScope(tx, avatar, uid, s, offset = 0, expectedFile) {
     const receipt = await (0, mediaPricing_1.scopedReceipt)(tx, purchases, offer.key, offer.documentId, offer.sourceCreated, [offer.mediaUrl, ...offer.historicalUrls], offer.sourceCreatedAt);
     if (receipt.exists || await (0, mediaPricing_1.legacyOwnership)(tx, await tx.get(purchases.doc(offer.mediaId)), offer))
         return source;
-    return (await (0, mediaTimeline_1.publishedItems)(tx, uid, avatar, { utcOffsetMinutes: offset }, s)).length ? source : null;
+    return (0, mediaPricing_1.currentMediaCurrency)(offer.currency) && (await (0, mediaTimeline_1.publishedItems)(tx, uid, avatar, { utcOffsetMinutes: offset }, s)).length ? source : null;
 }
 async function productQuestions(tx, offer, approvedAt) {
     const key = (0, exports.scopeKey)(offer), version = offer.sourceCreatedAt.seconds + '.' + offer.sourceCreatedAt.nanoseconds;

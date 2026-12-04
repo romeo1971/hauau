@@ -5,14 +5,16 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
 import 'owner_start_session.dart';
+import '../models/user_profile.dart' show sellerConnectionLabels;
 
 typedef AccountProfileDocument = DocumentSnapshot<Map<String, dynamic>>;
 
 /// The users/{uid} listener and its last confirmed result live for one sign-in.
-/// No profile fields are persisted outside Firestore's own storage.
+/// The tab keeps a display-only preview for this exact sign-in.
 class AccountProfileDocuments {
   static final instance = AccountProfileDocuments.bound(
     current: currentOwnerLogin,
+    session: OwnerStartSession.forOwner,
     accounts: FirebaseAuth.instance.authStateChanges().map(
       (user) => ownerLoginFor(user),
     ),
@@ -27,12 +29,15 @@ class AccountProfileDocuments {
     required OwnerLogin? Function() current,
     required Stream<OwnerLogin?> accounts,
     required Stream<AccountProfileDocument> Function(String) documents,
+    OwnerStartSession? Function(String)? session,
   }) : _current = current,
+       _session = session,
        _documents = documents {
     _accounts = accounts.listen((_) => _syncOwner());
   }
 
   final OwnerLogin? Function() _current;
+  final OwnerStartSession? Function(String)? _session;
   final Stream<AccountProfileDocument> Function(String) _documents;
   late final StreamSubscription<OwnerLogin?> _accounts;
   _AccountFeed? _feed;
@@ -48,6 +53,12 @@ class AccountProfileDocuments {
   AccountProfileDocument? confirmed(String uid) {
     _syncOwner();
     return _feed?.owner.uid == uid ? _feed?.confirmed : null;
+  }
+
+  Map<String, dynamic>? personal(String uid) {
+    _syncOwner();
+    if (_current()?.uid != uid) return null;
+    return _feed?.personal ?? _session?.call(uid)?.personal;
   }
 
   static bool isTransientError(Object error) =>
@@ -92,6 +103,21 @@ class AccountProfileDocuments {
         if (!doc.metadata.isFromCache && !doc.metadata.hasPendingWrites) {
           feed.confirmed = doc;
           feed.retrySeconds = 1;
+          final data = doc.data();
+          feed.personal = data == null
+              ? null
+              : {
+                  for (final key in [
+                    'displayName',
+                    'firstName',
+                    'lastName',
+                    'profileImageUrl',
+                  ])
+                    if (data[key] is String) key: data[key],
+                  if (data['dob'] is int) 'dob': data['dob'],
+                  ...sellerConnectionLabels(data),
+                };
+          _session?.call(feed.owner.uid)?.rememberPersonal(feed.personal);
         }
         feed.events.add(doc);
       },
@@ -105,6 +131,9 @@ class AccountProfileDocuments {
             if (feed.events.hasListener) _connect(feed);
           });
           if (feed.retrySeconds < 32) feed.retrySeconds *= 2;
+        } else {
+          feed.personal = null;
+          _session?.call(feed.owner.uid)?.rememberPersonal(null);
         }
         feed.events.addError(error, stack);
       },
@@ -129,6 +158,7 @@ class _AccountFeed {
   Timer? retry;
   int retrySeconds = 1;
   AccountProfileDocument? confirmed;
+  Map<String, dynamic>? personal;
 
   void close() {
     retry?.cancel();

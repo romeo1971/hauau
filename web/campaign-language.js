@@ -30,7 +30,7 @@ export function preferredLandingLanguage(defaultLanguage){
 }
 const catalogs=new Map();
 export function landingCatalog(language){
-  if(!catalogs.has(language))catalogs.set(language,fetch((language==='ta'?'campaign-i18n/':'assets/assets/lang/')+language+'.json?landing=1')
+  if(!catalogs.has(language))catalogs.set(language,fetch((language==='ta'?'campaign-i18n/':'assets/assets/lang/')+language+'.json?landing=2')
     .then(async response=>{if(!response.ok)throw Error();return response.json();})
     .catch(error=>{catalogs.delete(language);throw error;}));
   return catalogs.get(language);

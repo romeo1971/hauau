@@ -71,7 +71,24 @@ class AvatarMedia {
 
   /// Immutable server time of this incarnation. Historical rows have no stamp.
   final Timestamp? mediaCreatedAt;
+  final String? rightsMode;
+  final Timestamp? rightsAt;
+  final String? rightsUid;
+  final String? rightsReceipt;
+  final bool saleSuspended;
+  bool hasSaleRightsFor(String? sellerUid) =>
+      sellerUid != null &&
+      rightsUid == sellerUid &&
+      rightsMode == 'paid' &&
+      rightsAt != null &&
+      rightsReceipt?.isNotEmpty == true &&
+      !saleSuspended;
+
   final int? durationMs;
+  final bool explicitContent;
+
+  /// Calendar date of the release, independent of upload time and time zone.
+  final String? releaseDate;
   final double?
   aspectRatio; // width / height (z.B. 9/16 für Portrait, 16/9 für Landscape)
   final List<String>? tags; // KI-generierte Tags für Bilderkennung
@@ -105,7 +122,14 @@ class AvatarMedia {
     this.thumbUrl,
     required this.createdAt,
     this.mediaCreatedAt,
+    this.rightsMode,
+    this.rightsAt,
+    this.rightsUid,
+    this.rightsReceipt,
+    this.saleSuspended = false,
     this.durationMs,
+    this.explicitContent = false,
+    this.releaseDate,
     this.aspectRatio,
     this.tags,
     this.originalFileName,
@@ -130,7 +154,14 @@ class AvatarMedia {
     thumbUrl: thumbUrl,
     createdAt: createdAt,
     mediaCreatedAt: mediaCreatedAt,
+    rightsMode: rightsMode,
+    rightsAt: rightsAt,
+    rightsUid: rightsUid,
+    rightsReceipt: rightsReceipt,
+    saleSuspended: saleSuspended,
     durationMs: durationMs,
+    explicitContent: explicitContent,
+    releaseDate: releaseDate,
     aspectRatio: aspectRatio,
     tags: tags,
     originalFileName: originalFileName,
@@ -292,7 +323,16 @@ class AvatarMedia {
       thumbUrl: map['thumbUrl'] as String?,
       createdAt: toMillis(map['createdAt']),
       mediaCreatedAt: map['mediaCreatedAt'] as Timestamp?,
+      rightsMode: map['rightsMode'] as String?,
+      rightsUid: map['rightsUid'] as String?,
+      rightsReceipt: map['rightsReceipt'] as String?,
+      saleSuspended: map['saleSuspended'] == true,
+      rightsAt: map['rightsAt'] as Timestamp?,
       durationMs: toMillisNullable(map['durationMs']),
+      explicitContent: map['explicitContent'] == true,
+      releaseDate: map['releaseDate'] is String
+          ? map['releaseDate'] as String
+          : null,
       aspectRatio: (map['aspectRatio'] as num?)?.toDouble(),
       tags: (map['tags'] as List<dynamic>?)?.cast<String>(),
       originalFileName: map['originalFileName'] as String?,
@@ -334,7 +374,14 @@ class AvatarMedia {
       'thumbUrl': thumbUrl,
       'createdAt': createdAt,
       if (mediaCreatedAt != null) 'mediaCreatedAt': mediaCreatedAt,
+      if (rightsMode != null) 'rightsMode': rightsMode,
+      if (rightsAt != null) 'rightsAt': rightsAt,
+      if (rightsUid != null) 'rightsUid': rightsUid,
+      if (rightsReceipt != null) 'rightsReceipt': rightsReceipt,
+      if (saleSuspended) 'saleSuspended': true,
       'durationMs': durationMs,
+      if (explicitContent) 'explicitContent': true,
+      if (releaseDate != null) 'releaseDate': releaseDate,
       if (aspectRatio != null) 'aspectRatio': aspectRatio,
       if (tags != null) 'tags': tags,
       if (originalFileName != null) 'originalFileName': originalFileName,

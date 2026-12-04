@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#000000">
-  <title>Hauau</title>
+  <title>hauau</title>
   <link rel="stylesheet" href="promotion.css">
   <link rel="stylesheet" href="campaign-editions.css?layout=scene-8">
   <link rel="stylesheet" href="campaign-admin.css?scene=10">
@@ -42,7 +42,7 @@
           <a href="https://app.tryagentads.com/" target="_blank" rel="noopener">AgentAds-Dashboard öffnen</a>
           <details><summary>Bestätigten Betrag aus dem Anbieterbericht übernehmen</summary>
             <form id="chatAdStatement">
-              <label>Bestätigter Hauau-Erlös in USD<input name="amount" type="number" min="0" step="0.000001" required></label>
+              <label>Bestätigter hauau-Erlös in USD<input name="amount" type="number" min="0" step="0.000001" required></label>
               <label>Belegreferenz für diesen Monat und Publisher<input name="source" maxlength="180" required></label>
               <button type="submit" disabled>Abgleich speichern</button>
             </form>
@@ -181,7 +181,7 @@
               <div class="editor-fields">
                 <label><span data-curation="feeReduction">Gebührenrabatt (%)</span><input type="number" id="discount" min="0" max="100"></label>
               </div>
-              <p>Hauau bucht die Anzeigen nach vollständiger Finanzierung über die <a href="#connections">verbundenen Werbekonten</a>.</p>
+              <p>hauau bucht die Anzeigen nach vollständiger Finanzierung über die <a href="#connections">verbundenen Werbekonten</a>.</p>
             </div>
           </fieldset>
           <div id="target" class="block"></div><div class="actions" id="invite"></div>
@@ -234,14 +234,36 @@
           </div>
         </div>
         <details class="block"><summary>Stripe-Auszahlungsgebühr</summary><p id="feePolicy"></p>
-          <label>Wer zahlt laut Stripe-Vertrag?<select id="feePayer"><option value="">Auswählen</option><option value="platform">Hauau gibt die Gebühr weiter</option><option value="direct">Stripe belastet das Verkäuferkonto</option></select></label>
+          <label>Wer zahlt laut Stripe-Vertrag?<select id="feePayer"><option value="">Auswählen</option><option value="platform">hauau gibt die Gebühr weiter</option><option value="direct">Stripe belastet das Verkäuferkonto</option></select></label>
           <div class="row"><label>Festbetrag je Auszahlung (Cent)<input type="number" id="payoutFixed" min="0" step="1"></label><label>Prozent je Auszahlung<input type="number" id="payoutPercent" min="0" max="99.99" step="0.01"></label></div><div class="actions" id="savePayoutFee"></div></details>
+        <details class="block" id="musicLicense"><summary>Musiklizenzen für Downloads</summary>
+          <p id="musicPolicyState" role="status"></p>
+          <form id="musicPolicyForm">
+            <label><input name="active" type="checkbox"> VR-OD 7 für Downloads in Deutschland aktivieren</label>
+            <fieldset id="musicPolicyFields" disabled><legend>Vereinbarte Konditionen</legend>
+              <label>GEMA-Vertragsreferenz<input name="contractReference" required maxlength="200"></label>
+              <div class="row"><label>Gültig ab<input name="validFrom" type="date" required></label><label>Gültig bis einschließlich<input name="validUntil" type="date" required></label></div>
+              <label><input name="sellerTaxConfirmed" type="checkbox" required> Für diese Downloads ist der Verkäufer Rechnungsaussteller und schuldet eine gegebenenfalls anfallende Umsatzsteuer.</label>
+              <div class="row"><label>Stripe-Tax-Produktcode für Audiodownloads<input name="audioTaxCode" required pattern="txcd_[0-9]{8}" placeholder="txcd_…"></label><label>Stripe-Tax-Produktcode für Musikvideos<input name="musicVideoTaxCode" required pattern="txcd_[0-9]{8}" placeholder="txcd_…"></label></div>
+              <label><input name="priceOnlyBasisConfirmed" type="checkbox" required> Laut Vertrag bildet bei diesen Downloads allein der Verkaufspreis ohne Umsatzsteuer die Erlösbasis.</label>
+              <label><input name="territoryControlConfirmed" type="checkbox" required> Die für diese Verkäufe eingerichtete Stripe-Gebietskontrolle beschränkt den Verkauf auf Deutschland.</label>
+              <label><input name="standardSingleRatesConfirmed" type="checkbox" required> Der Vertrag deckt die verwendeten VR-OD-7-Sätze für einzelne Downloads ab.</label>
+            </fieldset>
+            <button type="submit" disabled>Lizenzkonditionen speichern</button>
+          </form>
+          <h3>Abrechnung je Monat</h3>
+          <p>Der Abrufbericht zeigt, wann hauau die vollständige Datei bereitgestellt und der Käufer den Empfang bestätigt hat. Gleiche Verkäufe, Abrufe und einbehaltene Beträge mit der GEMA-Abrechnung ab. VR-OD 7 sieht mindestens 240 € netto pro Jahr vor. <a href="https://www.gema.de/de/musiknutzer/tarifuebersicht/tarif-vr-od-7">Tarif VR-OD 7</a></p>
+          <form id="musicReportForm"><label>Bericht<select name="operation"><option value="report">Verkäufe und Lizenzbeträge</option><option value="usage">Dateiabrufe und Empfangsbestätigungen</option></select></label><label>Abrechnungsmonat<input name="month" type="month" required></label><button type="submit">Buchungen anzeigen</button></form>
+          <p id="musicReportState" role="status"></p>
+          <div class="wallet-scroll"><table aria-label="GEMA-Buchungen" hidden id="musicReportTable"><thead><tr><th>Verkauf</th><th>Titel und Werkreferenz</th><th>Gebiet</th><th>Brutto</th><th>Umsatzsteuer</th><th>Lizenzbasis</th><th>Lizenzbetrag netto</th><th>Lizenzrückstellung netto</th></tr></thead><tbody id="musicReportRows"></tbody></table></div>
+          <div class="actions" id="musicReportMore"></div>
+        </details>
       </section>
       <section id="connections" class="panel" hidden>
-        <div class="block"><h2>Verbundene Werbekonten</h2><p>Über diese Konten bucht Hauau die Anzeigen für bezahlte Kampagnen in <strong id="connectionProject"></strong>. Die Verbindung wird einmal je Plattform eingerichtet.</p><div class="actions" id="refreshConnections"></div></div>
+        <div class="block"><h2>Verbundene Werbekonten</h2><p>Über diese Konten bucht hauau die Anzeigen für bezahlte Kampagnen in <strong id="connectionProject"></strong>. Die Verbindung wird einmal je Plattform eingerichtet.</p><div class="actions" id="refreshConnections"></div></div>
         <div id="connectionForms"></div>
       </section>
-      <section id="roles" class="panel" hidden><div class="block"><h2>Admin ernennen</h2><label>Bestätigte E-Mail-Adresse des Hauau-Kontos<input id="adminEmail" type="email"></label><div id="appoint" class="actions"></div></div></section>
+      <section id="roles" class="panel" hidden><div class="block"><h2>Admin ernennen</h2><label>Bestätigte E-Mail-Adresse des hauau-Kontos<input id="adminEmail" type="email"></label><div id="appoint" class="actions"></div></div></section>
     </div>
   </div>
 </main>
@@ -259,6 +281,6 @@
 <script type="importmap">
     {"imports":{"./promotion-client.js":"./promotion-client.js?admin=2","./campaign-look.js":"./campaign-look.js?aurora=8","./campaign-look-editor.js":"./campaign-look-editor.js?aurora=4","./campaign-storefront.js":"./campaign-storefront.js?aurora=3","./campaign-language.js":"./campaign-language.js?aurora=2","./campaign-cart.js":"./campaign-cart.js?scene=7","./campaign-downloads.js":"./campaign-downloads.js?scene=3","./campaign-templates.js":"./campaign-templates.js?aurora=22","./campaign-themes.js":"./campaign-themes.js?art=4","./campaign-curation.js":"./campaign-curation.js?aurora=1","./campaign-draft-selection.js":"./campaign-draft-selection.js?media=9","./campaign-media-view.js":"./campaign-media-view.js?aurora=3"}}
 </script>
-    <script type="module" src="campaign-admin.js?v=14"></script>
+    <script type="module" src="campaign-admin.js?v=15"></script>
 </body>
 </html>

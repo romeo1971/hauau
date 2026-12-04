@@ -48,7 +48,7 @@ function invoiceBasis(row, invoiceNumber, dateMs, buyerId, buyerData = {}, selle
         ...(row.deliveryConsent && { deliveryConsent: { text: row.deliveryConsent.text, acceptedMs: row.deliveryConsent.acceptedAt.toMillis() } }),
         description, buyer, seller, totalCents, netCents, vatCents: totalCents - netCents, vatPercent };
 }
-function invoiceXml(basis) {
+function invoiceXml(basis, terms) {
     const escape = (value) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
     const amount = (cents) => (cents / 100).toFixed(2);
@@ -64,6 +64,7 @@ function invoiceXml(basis) {
         `<Total>${amount(basis.totalCents)}</Total>` +
         `<Currency>${escape(basis.currency)}</Currency>` +
         (basis.deliveryConsent ? `<DeliveryConsent acceptedAt="${new Date(basis.deliveryConsent.acceptedMs).toISOString()}">${escape(basis.deliveryConsent.text)}</DeliveryConsent>` : '') +
+        (terms ? '<ContractTerms>' + escape(terms) + '</ContractTerms>' : '') +
         `</${tag}>`;
 }
 //# sourceMappingURL=invoiceBasis.js.map

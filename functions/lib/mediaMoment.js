@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.managedOriginal = void 0;
+exports.missingPaidOriginal = exports.managedOriginal = void 0;
 exports.purchasedMoment = purchasedMoment;
 exports.sourcePath = sourcePath;
 exports.creditSourcePath = creditSourcePath;
@@ -46,6 +46,7 @@ const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
 const crypto_1 = require("crypto");
 const mediaDeletion_1 = require("./mediaDeletion");
+const libraryDelivery_1 = require("./libraryDelivery");
 function purchasedMoment(uid, id, asset, method) {
     var _a, _b, _c, _d;
     return {
@@ -72,7 +73,8 @@ function creditSourcePath(asset) {
 }
 const managedOriginal = (asset) => sourcePath(asset, asset.mediaUrl) != null;
 exports.managedOriginal = managedOriginal;
-async function copyOnce(source, destination, filename, sourceMetadata) {
+exports.missingPaidOriginal = 'Die Originaldatei fehlt. Der Verkäufer kann sie in der Mediengalerie des Avatars hochladen und danach zum Verkauf anbieten.';
+async function copyOnce(source, destination, filename, sourceMetadata, reserveTdm = false) {
     var _a;
     const bucket = admin.storage().bucket();
     const file = bucket.file(destination);
@@ -84,10 +86,18 @@ async function copyOnce(source, destination, filename, sourceMetadata) {
             const stagingToken = source.startsWith('protectedMediaCheckout/') && ((_a = meta.metadata) === null || _a === void 0 ? void 0 : _a.firebaseStorageDownloadTokens);
             const token = typeof stagingToken === 'string' && stagingToken
                 ? (0, crypto_1.createHmac)('sha256', stagingToken).update(destination).digest('hex') : (0, crypto_1.randomUUID)();
+            const metadata = { ...meta.metadata };
+            if (reserveTdm) {
+                delete metadata.firebaseStorageDownloadTokens;
+                metadata['TDM-Reservation'] = '1';
+                metadata['TDM-Policy'] = 'https://www.gema.de/de/w/text-and-data-mining-vorbehalt-ki';
+            }
+            else
+                metadata.firebaseStorageDownloadTokens = token;
             await bucket.file(source, { generation: meta.generation }).copy(file, {
                 preconditionOpts: { ifGenerationMatch: 0 }, contentType: meta.contentType,
                 contentDisposition: `attachment; filename="${filename}"`,
-                metadata: { ...meta.metadata, firebaseStorageDownloadTokens: token },
+                metadata,
             });
         }
         catch (error) {
@@ -102,10 +112,24 @@ async function copyOnce(source, destination, filename, sourceMetadata) {
 }
 const stagedPath = (orderKey, slot) => `protectedMediaCheckout/${orderKey}/${slot}`;
 async function stageCheckoutOriginal(asset, orderKey, metadata) {
+    var _a, _b, _c;
     const source = sourcePath(asset, asset.mediaUrl);
     if (!source)
         return false;
-    await copyOnce(source, stagedPath(orderKey, 'original'), 'original', metadata);
+    const expected = (_a = asset.musicRights) === null || _a === void 0 ? void 0 : _a.sourceGeneration;
+    if (expected) {
+        metadata = metadata !== null && metadata !== void 0 ? metadata : await creditSourceMetadata(source, expected);
+        if (String(metadata.generation) !== expected)
+            throw new v1_1.https.HttpsError('failed-precondition', 'Originaldatei seit der Rechteerklärung geändert.');
+    }
+    else if (!asset.musicRights && asset.mediaType === 'image') {
+        metadata = metadata !== null && metadata !== void 0 ? metadata : await creditSourceMetadata(source);
+        const { isVerifiedStillImage } = await Promise.resolve().then(() => __importStar(require('./verifiedStillImage')));
+        const image = { ...asset, mediaType: 'image', sellerId: (_b = asset.sellerId) !== null && _b !== void 0 ? _b : '', musicRights: undefined };
+        if (!await isVerifiedStillImage(image, String(metadata.generation)))
+            throw new v1_1.https.HttpsError('failed-precondition', 'Rechte dieser Bilddatei müssen bestätigt werden.');
+    }
+    await copyOnce(source, stagedPath(orderKey, 'original'), 'original', metadata, ((_c = asset.musicLicense) === null || _c === void 0 ? void 0 : _c.schema) === 'gema-single-v1');
     const thumb = asset.thumbUrl && sourcePath(asset, asset.thumbUrl);
     if (thumb)
         await copyOnce(thumb, stagedPath(orderKey, 'thumbnail'), 'thumbnail').catch(() => undefined);
@@ -140,6 +164,7 @@ function invoicePreviewPath(uid, momentId, asset, stagedOrder) {
     return undefined;
 }
 async function copyPurchasedAsset(ref, uid, asset, stagedOrder) {
+    let downloadPage;
     async function copy(url, filename, slot) {
         var _a, _b;
         const path = sourcePath(asset, url);
@@ -155,12 +180,32 @@ async function copyPurchasedAsset(ref, uid, asset, stagedOrder) {
         catch (error) {
             // After successful delivery the staging copy is released. A later repair
             // may use the seller's object only if it is the exact purchased generation.
-            if (!stagedOrder || slot !== 'original' || !asset.sourceGeneration ||
-                Number(error.code) !== 404)
+            if (!stagedOrder || slot !== 'original' || Number(error.code) !== 404)
                 throw error;
-            file = await copyOnce(path, destinationPath, safeName, await creditSourceMetadata(path, asset.sourceGeneration));
+            const current = await creditSourceMetadata(path, asset.sourceGeneration);
+            if (!asset.sourceGeneration) {
+                const saved = await (0, libraryDelivery_1.savedLibraryOriginal)(uid, ref.id);
+                if (!(saved === null || saved === void 0 ? void 0 : saved.md5Hash) || saved.md5Hash !== current.md5Hash || saved.size !== Number(current.size))
+                    throw error;
+            }
+            file = await copyOnce(path, destinationPath, safeName, current);
         }
         const [destination] = await file.getMetadata();
+        if (slot === 'original' && stagedOrder && asset.price > 0) {
+            const original = await file.bucket.file(source).getMetadata().then(([m]) => m).catch(async (error) => {
+                if (Number(error.code) !== 404)
+                    throw error;
+                const saved = await (0, libraryDelivery_1.savedLibraryOriginal)(uid, ref.id);
+                if ((saved === null || saved === void 0 ? void 0 : saved.basis) === 'checkout_original' && saved.path === file.name)
+                    return saved;
+                if (!asset.sourceGeneration)
+                    throw error;
+                return creditSourceMetadata(path, asset.sourceGeneration);
+            });
+            if (!original.md5Hash || original.md5Hash !== destination.md5Hash || Number(original.size) !== Number(destination.size))
+                throw Error('Kaufkopie weicht vom bestätigten Original ab.');
+            downloadPage = (0, libraryDelivery_1.libraryPage)(await (0, libraryDelivery_1.registerLibraryOriginal)(uid, ref.id, file.name, destination, filename, 'checkout_original'));
+        }
         const token = String((_b = (_a = destination.metadata) === null || _a === void 0 ? void 0 : _a.firebaseStorageDownloadTokens) !== null && _b !== void 0 ? _b : '').split(',')[0];
         if (!token)
             throw new Error('Missing download token on purchased copy');
@@ -173,7 +218,7 @@ async function copyPurchasedAsset(ref, uid, asset, stagedOrder) {
     // A retry can resume from the already durable buyer copy after this point.
     if (stagedOrder && asset.sourceGeneration)
         await releaseCheckoutFiles(stagedOrder);
-    await ref.update({ storedUrl, thumbUrl, copyPending: false });
+    await ref.update({ storedUrl, thumbUrl, copyPending: false, ...(downloadPage && { downloadPage }) });
     return storedUrl;
 }
 //# sourceMappingURL=mediaMoment.js.map

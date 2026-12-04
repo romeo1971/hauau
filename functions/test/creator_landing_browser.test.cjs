@@ -137,7 +137,7 @@ async function scenario(){
   const previewId=new URL(frame.contentWindow.location.href).searchParams.get('preview');
   const snapshot=JSON.parse(frame.contentWindow.sessionStorage.getItem('hauau.checkout.preview.'+previewId));
   check(snapshot.items[0].position===1&&snapshot.items[0].name==='Küstenbild'&&!('questions' in snapshot.items[0]),'Nur gekaufte Produktdaten im Kassenentwurf');
-  check(checkout.querySelector('h1,h2').textContent==='Kasse'&&checkout.ownerDocument.title==='Kasse · Hauau','Titel auf der Kassenseite');
+  check(checkout.querySelector('h1,h2').textContent==='Kasse'&&checkout.ownerDocument.title==='Kasse · hauau','Titel auf der Kassenseite');
   check(checkout.textContent.includes('0,50')&&!checkout.querySelector('input[value=stripe]'),'Kartenzahlungsminimum');
   checkout.querySelector('input[type=checkbox]').click();checkout.querySelector('button[type=submit]').click();
   check(checkout.querySelector('.checkout-feedback').textContent.includes('19 Credits'),'Simulierter Credits-Kauf');
@@ -802,7 +802,7 @@ test(title, {skip:!existsSync(chrome),timeout:55000},async t=>{
       if(name==='unmarked-frame'&&mode==='creator-guest')return end('text/html','<!doctype html><iframe></iframe><script>document.querySelector("iframe").src=new URLSearchParams(location.search).get("destination")</script>');
       if(mode==='cold'&&['creator-landing.js','promotion-entry.js'].includes(name))return end('text/javascript','');
       if(name==='local-firebase.js')return end('text/javascript',signedInSDK+(['guest','creator-guest'].includes(mode)?'\nauth.currentUser=null;':''));
-      if(!name&&['admin-logout','member','guest','creator-guest'].includes(mode))return end('text/html','<main id="app-entry">Hauau</main>');
+      if(!name&&['admin-logout','member','guest','creator-guest'].includes(mode))return end('text/html','<main id="app-entry">hauau</main>');
       if(name==='test-upgrade'&&mode==='upgrade'&&req.method==='POST'){backend.upgrade();return end('text/plain','ok');}
       if(name==='test-write-count'&&mode==='upgrade')return end('text/plain',String(backend.calls.filter(c=>c.input.action==='saveCreatorDraft').length));
       if(name==='retire-after-save'&&mode==='tabs'&&req.method==='POST'){retireAfterSave=true;return end('text/plain','ok');}

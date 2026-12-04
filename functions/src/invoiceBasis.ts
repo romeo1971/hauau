@@ -3,7 +3,7 @@ import {publicSeller} from './sellerDisclosure';
 type Party = {kind?:'private'|'trader'; phone?:string; register?:string; name: string; street?: string; postalCode?: string; city?: string; country?: string; vatId?: string; email?: string};
 export type InvoiceBasis = {
   invoiceNumber: string; dateMs: number; currency: string; seller: Party; buyer: Party; description: string;
-  confirmationOnly?: boolean; deliveryConsent?: {text:string; acceptedMs:number}; previewStoragePath?: string; netCents: number; vatCents: number; totalCents: number; vatPercent: number;
+  confirmationOnly?: boolean; confirmationId?:string; deliveryConsent?: {text:string; acceptedMs:number}; previewStoragePath?: string; netCents: number; vatCents: number; totalCents: number; vatPercent: number;
 };
 
 function company(): Party {
@@ -49,7 +49,7 @@ export function invoiceBasis(row: FirebaseFirestore.DocumentData, invoiceNumber:
     description, buyer, seller, totalCents, netCents, vatCents:totalCents - netCents, vatPercent};
 }
 
-export function invoiceXml(basis: InvoiceBasis) {
+export function invoiceXml(basis: InvoiceBasis,terms?:string) {
   const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
   const amount = (cents: number) => (cents / 100).toFixed(2);
@@ -65,5 +65,6 @@ export function invoiceXml(basis: InvoiceBasis) {
     `<Total>${amount(basis.totalCents)}</Total>` +
     `<Currency>${escape(basis.currency)}</Currency>` +
     (basis.deliveryConsent ? `<DeliveryConsent acceptedAt="${new Date(basis.deliveryConsent.acceptedMs).toISOString()}">${escape(basis.deliveryConsent.text)}</DeliveryConsent>` : '') +
+    (terms ? '<ContractTerms>'+escape(terms)+'</ContractTerms>' : '') +
     `</${tag}>`;
 }

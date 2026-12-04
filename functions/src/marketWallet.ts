@@ -2,6 +2,10 @@ import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v2/https';
 import type {SellerDisclosure} from './sellerDisclosure';
 import {walletAmount, walletChanges} from './centWallet';
+import {queueConnectSale} from './mediaConnectSettlement';
+import {allocateMusicReserve,bookMusicLicense,MusicLicenseQuote,roundMusicSale} from './mediaMusicLicense';
+import {DirectFeeLine,roundedSaleFees} from './mediaDirectFees';
+import type {PlatformPayout} from './mediaPlatformCartAmounts';
 
 type Profile = FirebaseFirestore.DocumentData;
 export function earnedBalance(profile: Profile) {
@@ -43,34 +47,63 @@ export function postSellerFunds(profile: Profile, cents: number, earned = 0) {
 export const mediaMinimumFeeCents = 7;
 
 // Amounts are EUR cents, including credit sales. A fully reversed sale has no commission.
-export function mediaCommission(grossCents: number, minimumCents: number) {
-  return grossCents === 0 ? 0 : Math.max(minimumCents, Math.round(grossCents / 10));
+export const mediaCommissionBps=1000;
+export function mediaCommission(grossCents: number, minimumCents: number, basisPoints=mediaCommissionBps) {
+  return grossCents === 0 ? 0 : Math.max(minimumCents, Math.round(grossCents*basisPoints/10000));
 }
 
 export function bookMediaSale(tx: FirebaseFirestore.Transaction, seller: FirebaseFirestore.DocumentSnapshot,
     input: {id:string; buyerId:string; avatarId:string; mediaId:string; mediaName:string; gross:number;
-      stripeFee:number; minimumFeeCents?:number; method:'stripe'|'credits'; position?:number; balanceTransaction?:string; chargeId?:string}, balances?:Map<string,Profile>, route?:FirebaseFirestore.DocumentReference) {
+      stripeFee:number; minimumFeeCents?:number; commissionBps?:number; method:'stripe'|'credits'; position?:number; balanceTransaction?:string;
+      chargeId?:string; destination?:string; chargeCurrency?:string;chargeAmountMinor?:number; liveMode?:boolean; exchangeRate?:number|null; musicLicense?:MusicLicenseQuote|null;directFee?:DirectFeeLine;creditFee?:ReturnType<typeof roundedSaleFees>;sellerCartFee?:ReturnType<typeof roundedSaleFees>;payout?:PlatformPayout}, balances?:Map<string,Profile>, route?:FirebaseFirestore.DocumentReference) {
   const {id, buyerId, avatarId, mediaId, mediaName, gross, stripeFee, method} = input;
-  if (!seller.exists || seller.id === buyerId || !Number.isSafeInteger(gross) || gross <= 0 ||
+  if (!seller.exists || seller.id === buyerId || !Number.isSafeInteger(gross) || gross < 0 || !gross&&!input.sellerCartFee ||
       !Number.isSafeInteger(stripeFee) || stripeFee < 0) throw Error('Invalid sale');
   const minimumFeeCents = input.minimumFeeCents ?? mediaMinimumFeeCents;
-  const fee = mediaCommission(gross, minimumFeeCents);
-  const net = gross - fee - stripeFee;
+  const commissionBps=input.commissionBps??mediaCommissionBps;
+  const direct=input.directFee,rounded=direct!==undefined||method==='credits';
   const profile=balances?.get(seller.id)??seller.data()!;
-  const funds = postSellerFunds(profile, net, net);
-  balances?.set(seller.id,{...profile,...funds.changes});
+  const feePolicy=input.sellerCartFee?'seller-basket-ceil-v1':direct?.feePolicy??(method==='credits'?'basket-ceil-v2':'ceil-v1');
+  const license=input.musicLicense?(input.sellerCartFee?
+    {...input.musicLicense,allocationPolicy:'seller-basket-ceil-v1' as const,reserveCents:input.sellerCartFee.licenseCents,surplusMicros:input.sellerCartFee.licenseRoundingMicros,previousSurplusMicros:0}:direct?.feePolicy==='basket-ceil-v2'?
+    {...input.musicLicense,allocationPolicy:direct.feePolicy,reserveCents:direct.licenseCents,surplusMicros:direct.licenseRoundingMicros,previousSurplusMicros:0}:
+    rounded?roundMusicSale(input.musicLicense):allocateMusicReserve(input.musicLicense,profile.musicReserveSurplusMicros)):null;
+  const breakdown=direct??input.sellerCartFee??input.creditFee??(rounded?roundedSaleFees(gross,license?.royaltyMicros??0,minimumFeeCents,commissionBps):undefined);
+  const fee=breakdown?.commissionCents??mediaCommission(gross,minimumFeeCents,commissionBps);
+  const reserve=license?.reserveCents??0;
+  if(!Number.isSafeInteger(reserve)||reserve<0)throw Error('Invalid music license reserve');
+  if(direct&&(method!=='stripe'||!input.chargeId||direct.grossCents!==gross||direct.stripeFeeCents!==stripeFee||
+      direct.commissionCents!==fee||direct.licenseCents!==reserve))throw Error('Invalid direct sale');
+  const applicationFeeCents=direct?.applicationFeeCents??fee+reserve;
+  const net = gross - applicationFeeCents - stripeFee;
+  const connect=!direct&&input.destination!==undefined;
+  if(connect&&(method!=='stripe'||!input.chargeId||!input.chargeCurrency))throw Error('Invalid transfer basis');
+  const funds = connect||direct?null:postSellerFunds(profile, net, net);
+  if(funds)balances?.set(seller.id,{...profile,...funds.changes});
   const createdAt = admin.firestore.FieldValue.serverTimestamp();
   const fields = {sellerId:seller.id, buyerId, avatarId, mediaId, mediaName, transactionId:id, method,...(input.position&&{position:input.position}),
-    grossCents:gross, minimumFeeCents, platformFeeCents:fee, stripeFeeCents:stripeFee, netCents:net, creditUnit:'cent',
+    grossCents:gross, minimumFeeCents, commissionBps, platformFeeCents:fee, stripeFeeCents:stripeFee, licenseReserveCents:reserve, originalNetCents:net, netCents:net, creditUnit:'cent',
+    ...(breakdown&&{...breakdown,feePolicy,applicationFeeCents}),...(input.payout&&{payout:input.payout}),
+    ...(direct&&{payoutMethod:'stripe_direct',stripeAccount:direct.account,applicationFeeId:direct.applicationFeeId,
+      directFeeOrder:direct.orderKey,feeCurrencyAdjustmentCents:direct.feeCurrencyAdjustmentCents,
+      feeCurrencyAdjustmentMicros:direct.feeCurrencyAdjustmentMicros}),
     currency:'eur', createdAt, status:'completed', ...(input.balanceTransaction && {balanceTransaction:input.balanceTransaction, chargeId:input.chargeId})};
   tx.create(seller.ref.collection('sales').doc(id), {...fields, amount:gross/100, platformFee:fee/100,
-    sellerEarnings:net/100, credits:net});
+    sellerEarnings:net/100, credits:connect||direct?0:net,...(connect&&{payoutMethod:'stripe_connect',transferStatus:net>0?'pending':net===0?'no_transfer':'uncovered',
+      transferredCents:0,uncoveredCents:Math.max(0,-net),destination:input.destination,chargeCurrency:input.chargeCurrency,
+      ...(input.chargeAmountMinor!=null&&{chargeAmountMinor:input.chargeAmountMinor}),exchangeRate:input.exchangeRate??null})});
   tx.create(seller.ref.collection('transactions').doc('sale_'+id), {...fields, userId:seller.id,
-    type:'credit_earned', credits:funds.walletDelta});
-  tx.update(seller.ref, {...funds.changes, totalEarnings:admin.firestore.FieldValue.increment(net/100)});
+    type:direct?'media_direct_sale':connect?'media_connect_sale':'credit_earned', credits:funds?.walletDelta??0});
+  tx.update(seller.ref, {...funds?.changes, totalEarnings:admin.firestore.FieldValue.increment(net/100)});
+  if(license)bookMusicLicense(tx,id,seller.id,license);
+  if(connect&&!input.payout)queueConnectSale(tx,seller.id,id,input.destination!,input.chargeId!,input.chargeCurrency!,
+    {grossCents:gross,platformFeeCents:fee,stripeFeeCents:stripeFee,licenseReserveCents:reserve,originalNetCents:net},input.liveMode===true);
   if (input.chargeId) {
     tx.create(route ?? seller.ref.firestore.collection('mediaChargeSettlements').doc(input.chargeId),
-      {sellerId:seller.id, saleId:id, gross, minimumFeeCents, saleFee:stripeFee, grossChange:0, refundFee:0, net});
+      {sellerId:seller.id, saleId:id, gross, minimumFeeCents, commissionBps, saleFee:stripeFee, grossChange:0, refundFee:0, net,
+        licenseReserveCents:reserve,...(input.payout&&{payout:input.payout}),...(input.sellerCartFee&&{feePolicy,originalCommissionCents:fee}),...(connect&&{payoutMethod:'stripe_connect'}),...(direct&&{payoutMethod:'stripe_direct',
+          stripeAccount:direct.account,feePolicy,directFeeOrder:direct.orderKey,applicationFeeId:direct.applicationFeeId,
+          directLine:direct.id,applicationFeeCents,liabilityMicros:direct.licenseLiabilityMicros})});
   }
 }
 

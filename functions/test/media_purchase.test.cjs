@@ -9,7 +9,10 @@ const {getMediaTimelineOffers} = require('../lib/mediaTimeline');
 
 test('money parity and inherited, free, zero and dormant individual prices', () => {
   for (const row of cases) {
-    const price = mediaPrice({price: row.amount, currency: row.input, creditPriceEurCents:row.creditPriceEurCents});
+    const raw={price:row.amount,currency:row.input,creditPriceEurCents:row.creditPriceEurCents};
+    const current=['eur','usd'].includes(row.code);
+    if(!current)assert.throws(()=>mediaPrice(raw),e=>e.details?.reason==='unsupported_media_currency');
+    const price = mediaPrice(raw,undefined,current?'offer':'historical');
     assert.equal(price.credits, row.credits);
     assert.equal(price.currency, row.code);
   }
@@ -18,6 +21,8 @@ test('money parity and inherited, free, zero and dormant individual prices', () 
   assert.equal(mediaPrice({price: 0}, standard).price, 0);
   assert.equal(mediaPrice({isFree: true, price: 9}, standard).credits, 0);
   assert.equal(mediaPrice({useGlobalPrice: true, price: 9}, {...standard, enabled: false}).price, 9);
+  assert.throws(()=>mediaPrice({useGlobalPrice:true,price:8,currency:'EUR'},{...standard,currency:'CHF'}),/EUR oder USD/);
+  assert.throws(()=>mediaPrice({isFree:true,currency:'GBP'}),/EUR oder USD/);
   assert.throws(() => mediaPrice({price: NaN}));
 });
 
@@ -41,7 +46,7 @@ test('Stripe return keeps an embedded checkout in place and separates cancel fro
   assert.deepEqual(run(false,'?session_id=cs_test','done'), {events:['/#/home'], stored:[]});
 });
 
-test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {skip: !process.env.FIRESTORE_EMULATOR_HOST}, async () => {
+test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {skip: !process.env.FIRESTORE_EMULATOR_HOST||!process.env.FIREBASE_STORAGE_EMULATOR_HOST}, async () => {
   assert.match(process.env.FIRESTORE_EMULATOR_HOST, /^(127\.0\.0\.1|localhost):\d+$/);
   admin.initializeApp({projectId: 'demo-media-actions', storageBucket: 'demo-media-actions.appspot.com'});
   const db = admin.firestore();
@@ -50,7 +55,9 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
     const avatar = db.collection('avatars').doc();
     const buyer = db.collection('users').doc();
     const seller = db.collection('users').doc();
-    const party = require('./localMediaStripe.cjs').localMediaSeller();
+    const {localMediaSeller,localSaleRights,seedLocalReferenceRates}=require('./localMediaStripe.cjs');
+    await seedLocalReferenceRates();
+    const party = localMediaSeller();
     await db.doc('ownerStorage/'+seller.id).set({plan:'month',paidUntil:Date.now()+86400000});
     process.env.APP_URL='http://localhost:18412';
     await Promise.all([avatar.set({userId: seller.id, isPublic: true, globalPricing: {video: {enabled: true, price: 2.55, currency: 'USD'}}}),
@@ -58,11 +65,16 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
     const image = avatar.collection('images').doc('historical-document-id');
     const video = avatar.collection('videos').doc('same-logical-id');
     const logical = video.id;
-    const media = {id: logical, url: 'https://media.invalid/example', originalFileName: 'original', currency: '€', price: 1.01};
+    assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST,/^(localhost|127\.0\.0\.1):\d+$/);
+    const sample=admin.storage().bucket().file('avatars/'+avatar.id+'/uploads/example');
+    await sample.save(Buffer.from('original fixture file'),{contentType:'application/octet-stream'});
+    const media = {...localSaleRights(seller.id),id: logical, url:'gs://'+sample.bucket.name+'/'+sample.name, originalFileName: 'original', currency: '€', price: 1.01};
     await Promise.all([image.set(media), video.set({...media, useGlobalPrice: true})]);
     const list = avatar.collection('playlists').doc('public-list');
     await list.set({weeklySchedules: [{weekday: new Date().getUTCDay() || 7}]});
     async function publish(type, doc, id, order) {
+      await require('./music_rights_fixture.cjs').declareFixtureMusicRights({avatarId:avatar.id,documentId:doc.id,
+        mediaType:type,expectedUrl:(await doc.get()).get('url'),sellerId:seller.id},{kind:'noMusic'});
       await list.collection('timelineAssets').doc(doc.id).set({type, mediaId:id, mediaDocumentId:doc.id});
       await list.collection('timelineItems').doc(doc.id).set({order, assetId: doc.id, type, mediaId: id, mediaDocumentId: doc.id});
     }
@@ -96,10 +108,12 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
     await assert.rejects(buy({...input,sellerRevision:'obsolete'}), error => error.details?.reason === 'seller_changed');
     await assert.rejects(buy({...input,deliveryConsent:null}),/Widerruf/);
     const bought = await Promise.all([buy(input), buy({...input, documentId: image.id})]);
-    assert.ok(bought.every(x => x.ok && x.downloadUrl === media.url));
+    assert.ok(bought.every(x=>x.ok&&x.downloadPage===bought[0].downloadPage));
+    assert.match(bought[0].downloadPage,/^\/promotion\.html\?order=[a-f0-9]{64}&file=0$/);
+    assert.equal(await (await fetch(bought[0].downloadUrl)).text(),'original fixture file');
     assert.equal((await buyer.get()).get('credits'), 899);
-    assert.equal((await seller.get()).get('creditsEarned'), 91);
-    assert.equal((await seller.get()).get('redeemableCredits'),91);
+    assert.equal((await seller.get()).get('creditsEarned'), 90);
+    assert.equal((await seller.get()).get('redeemableCredits'),90);
     assert.equal((await buyer.collection('transactions').get()).size, 1);
     assert.equal((await buyer.collection('moments').get()).size, 1);
     stage = 'credit delivery retry';
@@ -108,11 +122,13 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
     const savedImage = (await image.get()).data();
     await image.delete();
     const restored = await buy({...input, documentId: image.id});
-    assert.equal(restored.downloadUrl, media.url);
+    assert.equal(restored.downloadPage,bought[0].downloadPage);
+    assert.equal(await (await fetch(restored.downloadUrl)).text(),'original fixture file');
     assert.equal((await creditMoment.get()).get('copyPending'), false);
     assert.equal((await buyer.get()).get('credits'), 899);
     await image.set(savedImage);
     // An identical URL on a newly created source document represents a new offer.
+    await publish('image', image, logical, 0);
     assert.deepEqual((await offers()).map(row => row.media.type), ['image', 'video']);
 
     stage = 'checkout';
@@ -128,17 +144,22 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
     assert.equal((await buyer.collection('transactions').get()).size, 1);
     await video.update({url: 'https://media.invalid/replacement', useGlobalPrice: false, price: 8});
     stage = 'parallel paid events';
-    await Promise.all([handleMediaPurchaseWebhook(paid,admin,localStripe), handleMediaPurchaseWebhook(paid,admin,localStripe)]);
+    const account=party.stripeConnectAccountId;
+    await Promise.all([handleMediaPurchaseWebhook(paid,admin,localStripe,account), handleMediaPurchaseWebhook(paid,admin,localStripe,account)]);
     const stripeTx = await buyer.collection('transactions').doc(stripeId).get();
-    assert.equal((await seller.get()).get('redeemableCredits'),91+255-26-31);
+    assert.equal((await seller.get()).get('redeemableCredits'),90);
+    const cardSale=await seller.collection('sales').doc(stripeId).get();
+    assert.deepEqual([cardSale.get('payoutMethod'),cardSale.get('netCents'),cardSale.get('stripeAccount')],['stripe_direct',255-26-31,account]);
     assert.ok(stripeTx.get('invoiceBasis.deliveryConsent.acceptedMs')>0);
     assert.equal(stripeTx.get('amount'), 255);
     assert.equal(stripeTx.get('mediaUrl'), media.url);
     stage = 'card delivery retry';
     const cardMoment = buyer.collection('moments').doc(stripeId);
+    assert.ok((await cardMoment.get()).get('downloadPage'),'First paid delivery registers the original');
     await cardMoment.update({copyPending: true, storedUrl: 'pending'});
-    await handleMediaPurchaseWebhook(paid,admin,localStripe);
-    assert.equal((await cardMoment.get()).get('storedUrl'), media.url);
+    await handleMediaPurchaseWebhook(paid,admin,localStripe,account);
+    assert.equal((await cardMoment.get()).get('copyPending'),false,'Paid webhook restores the completed buyer copy');
+    assert.equal(await (await fetch((await cardMoment.get()).get('storedUrl'))).text(),'original fixture file');
     assert.equal((await cardMoment.get()).get('copyPending'), false);
     assert.equal((await buyer.collection('moments').get()).size, 2);
     assert.equal((await buyer.collection('purchased_media').get()).size, 2);
@@ -166,13 +187,16 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
       const source = bucket.file(`avatars/${avatar.id}/audios/persist.wav`);
       const audio = avatar.collection('audios').doc('persist');
       const firebaseUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(source.name)}?alt=media`;
-      await audio.set({url: firebaseUrl, originalFileName: 'persist.wav', price: 0.01});
+      await audio.set({...localSaleRights(seller.id),url: firebaseUrl, originalFileName: 'persist.wav', price: 0.01});
+      await source.save(Buffer.from('original bytes'), {contentType:'audio/wav'});
       await publish('audio', audio, audio.id, 3);
+      await source.delete();
       const audioRequest = {...input, mediaType:'audio', mediaId:audio.id, documentId:audio.id, price:0.01};
       await assert.rejects(buy(audioRequest));
       assert.equal((await buyer.get()).get('credits'), 899);
       await assert.rejects(buy({...audioRequest, deliveryOnly:true}), /No existing delivery/);
       await source.save(Buffer.from('original bytes'), {contentType: 'audio/wav'});
+      await publish('audio', audio, audio.id, 3);
       const delivered = await buy(audioRequest);
       assert.equal((await buyer.get()).get('credits'), 898);
       assert.notEqual(delivered.downloadUrl, firebaseUrl);
@@ -193,15 +217,15 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
       const cardAudio = avatar.collection('audios').doc('card-audio');
       const original = bucket.file(`users/${seller.id}/uploads/legacy.wav`);
       await original.save(Buffer.from('old generation'), {contentType:'audio/wav'});
-      await cardAudio.set({url:`gs://${bucket.name}/${original.name}`, originalFileName:'legacy.wav', price:2.55, currency:'USD'});
+      await cardAudio.set({...localSaleRights(seller.id),url:`gs://${bucket.name}/${original.name}`, originalFileName:'legacy.wav', price:2.55, currency:'USD'});
       await publish('audio', cardAudio, cardAudio.id, 4);
       const cardInput = {...stripeInput, mediaType:'audio', mediaId:cardAudio.id, requestId:'cancel-me'};
       const first = await startMediaCheckout(buyer.id, cardInput, localStripe);
-      const cancelled = await adapter.checkout.sessions.expire(first.sessionId);
+      const cancelled = await adapter.checkout.sessions.expire(first.sessionId,{}, {stripeAccount:account});
       const stageFile = key => bucket.file(`protectedMediaCheckout/${key}/original`);
       assert.ok((await stageFile(cancelled.metadata.orderKey).exists())[0]);
-      await expireMediaCheckout(cancelled);
-      await expireMediaCheckout(cancelled);
+      await expireMediaCheckout(cancelled,account);
+      await expireMediaCheckout(cancelled,account);
       assert.ok(!(await stageFile(cancelled.metadata.orderKey).exists())[0]);
       const second = await startMediaCheckout(buyer.id, cardInput, localStripe);
       assert.notEqual(first.sessionId, second.sessionId);
@@ -211,28 +235,35 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
       const verified = pay(second.sessionId);
       await original.delete();
       await cardAudio.delete();
-      await assert.rejects(handleMediaPurchaseWebhook({...verified, amount_total:100},admin,localStripe), /settlement|differs from stored order/);
-      await handleMediaPurchaseWebhook(verified,admin,localStripe);
-      await handleMediaPurchaseWebhook(verified,admin,localStripe);
+      await assert.rejects(handleMediaPurchaseWebhook({...verified, amount_total:100},admin,localStripe,account), /differs from (?:the reserved|stored) order|settlement/);
+      await handleMediaPurchaseWebhook(verified,admin,localStripe,account);
+      await handleMediaPurchaseWebhook(verified,admin,localStripe,account);
       assert.ok(!(await stageFile(verified.metadata.orderKey).exists())[0]);
       const row = await buyer.collection('moments').doc(verified.id).get();
       assert.equal(await (await fetch(row.get('storedUrl'))).text(), 'old generation');
     }
-    stage = 'owner-priced JPY media, EUR payment and immutable confirmation';
+    stage = 'retired JPY price, explicit USD repricing and immutable EUR credit confirmation';
     await avatar.update({isPublic:true});
     const yen = avatar.collection('documents').doc('yen');
     const foreignBuyer = db.collection('users').doc();
     await foreignBuyer.create({credits:1000,walletVersion:2});
-    await yen.create({price:3,currency:'¥',url:'https://media.invalid/yen'});
+    await yen.create({...localSaleRights(seller.id),price:3,currency:'¥',url:'https://media.invalid/yen'});
     await publish('document',yen,yen.id,5);
-    const foreignInput = {...input, mediaType:'document',mediaId:yen.id,documentId:yen.id,currency:'jpy',price:3};
+    const foreignInput = {...input, mediaType:'document',mediaId:yen.id,documentId:yen.id,currency:'usd',price:3};
     const acquire = data => purchaseMediaWithCredits.run(data,{auth:{uid:foreignBuyer.id}});
+    await assert.rejects(acquire({...foreignInput,currency:'jpy',expectedCredits:300}),/EUR oder USD/);
+    assert.equal((await offers()).some(row=>row.documentId===yen.id),false);
+    await assert.rejects(startMediaCheckout(foreignBuyer.id,{...foreignInput,currency:'jpy',amount:300},()=>{throw Error('Unexpected Stripe call');}),/EUR oder USD/);
+    await yen.update({currency:'USD'});
     await assert.rejects(acquire({...foreignInput,expectedCredits:300}),/MEDIA_CREDIT_PRICE_UNAVAILABLE/);
     await yen.update({creditPriceEurCents:2});
     const quoted = (await offers()).find(row => row.documentId === yen.id);
     assert.equal(quoted.media.creditPriceEurCents,2);
     await yen.update({creditPriceEurCents:4});
     await assert.rejects(acquire({...foreignInput,expectedCredits:2}),/MEDIA_PRICE_CHANGED/);
+    await assert.rejects(acquire({...foreignInput,expectedCredits:4}),/Originaldatei/);
+    await yen.update({url:media.url});
+    await publish('document',yen,yen.id,5);
     await assert.rejects(acquire(foreignInput),/MEDIA_PRICE_CHANGED/);
     assert.equal((await foreignBuyer.get()).get('credits'),1000);
     const yenReceipt = await acquire({...foreignInput,expectedCredits:4});
@@ -244,10 +275,13 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
     assert.equal(buyerRow.currency,'eur');
     assert.equal(buyerRow.invoiceBasis.totalCents,4);
     assert.equal(buyerRow.invoiceBasis.currency,'EUR');
-    assert.equal(buyerRow.offerCurrency,'jpy');
+    assert.equal(buyerRow.offerCurrency,'usd');
     assert.equal(buyerRow.offerCents,300);
     assert.equal((await foreignBuyer.get()).get('credits'),996);
     assert.equal((await seller.collection('sales').doc(yenReceipt.transactionId).get()).get('grossCents'),4);
+    await yen.update({currency:'JPY'});
+    assert.equal((await acquire({...foreignInput,currency:'jpy',expectedCredits:4})).transactionId,yenReceipt.transactionId);
+    assert.equal((await foreignBuyer.get()).get('credits'),996);
   } catch (error) {
     throw new Error(stage + ': ' + error.message, {cause:error});
   } finally {

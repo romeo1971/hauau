@@ -17,7 +17,7 @@ const [editorMessages,germanMessages]=await Promise.all([curationLabels(),
 const original=germanMessages||editorMessages;
 const labels={...original,...editorMessages};
 const t=key=>labels['creatorLanding.'+key],shop=key=>labels['campaignShop.'+key],look=key=>labels['campaignLook.'+key];
-document.title=t('heading')+' · Hauau';
+document.title=t('heading')+' · hauau';
 fillLandingLanguages(el('pageLanguage'));
 for(const [attribute,source] of [['creator',t],['look',look],['shop',shop]]){
   for(const target of document.querySelectorAll('[data-'+attribute+']'))target.textContent=source(target.dataset[attribute]);

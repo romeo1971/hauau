@@ -19,7 +19,26 @@ class MomentsService {
     return _fs.collection('users').doc(userId).collection('moments');
   }
 
-  /// Verbraucht vor dem Öffnen einen Abruf und liefert das Restkontingent.
+  Future<String?> originalDownloadPage(Moment moment) async {
+    if (_auth.currentUser?.uid != moment.userId) {
+      throw StateError('Account changed');
+    }
+    final result = await FirebaseFunctions.instance
+        .httpsCallable('campaignMediaDownload')
+        .call({
+          'action': 'resolve',
+          'collection': moment.fromPurchaseReceipt
+              ? 'purchased_media'
+              : 'moments',
+          'id': moment.id,
+        });
+    if (_auth.currentUser?.uid != moment.userId) {
+      throw StateError('Account changed');
+    }
+    return result.data['page'] as String?;
+  }
+
+  /// Verbraucht bei einem älteren Direktlink vor dem Öffnen einen Abruf.
   Future<int> reserveDownload(Moment moment) async {
     if (_auth.currentUser?.uid != moment.userId) {
       throw StateError('Account changed');
@@ -44,7 +63,6 @@ class MomentsService {
 
   MomentArchive openArchive(String uid, {String? avatarId}) =>
       MomentArchive(_fs, uid, avatarId);
-
 
   static bool needsRecovery(Map<String, dynamic> row) =>
       ((row['storedUrl'] ?? '') == '' && (row['originalUrl'] ?? '') == '') ||

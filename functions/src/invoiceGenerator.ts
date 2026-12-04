@@ -2,6 +2,7 @@ import * as functions from 'firebase-functions/v1';
 import PDFDocument from 'pdfkit';
 import * as admin from 'firebase-admin';
 import { invoiceBasis, InvoiceBasis, invoiceXml } from './invoiceBasis';
+import {confirmedTerms} from './purchaseConfirmation';
 import {storageObjectPath} from './mediaDeletion';
 import {mediaKey, validMediaId} from './mediaPricing';
 
@@ -164,7 +165,7 @@ async function renderStyledInvoice(doc: any, args: {
   }
 }
 
-async function renderPdf(basis: InvoiceBasis, rbr: string) {
+async function renderPdf(basis: InvoiceBasis, rbr: string,terms?:string) {
   const doc = new PDFDocument({size:'A4', margin:50});
   const buffers: Buffer[] = [];
   const result = new Promise<Buffer>((resolve, reject) => {
@@ -177,6 +178,21 @@ async function renderPdf(basis: InvoiceBasis, rbr: string) {
     seller:basis.seller, buyer:basis.buyer, currency:basis.currency, basis, rbr,
     mediaThumb:basis.previewStoragePath ? await tryDownloadBufferFromStorage(basis.previewStoragePath, 5 * 1024 * 1024) : null,
     items:[{description:basis.description, quantity:1, unitPrice:total, total}]});
+  if(terms){
+    doc.addPage();
+    for(const [index,section] of terms.split('\n\n').entries()){
+      const paragraphs=section.split('\n');
+      if(index===0||/^\d+\.\s/.test(paragraphs[0])){
+        if(doc.y>doc.page.height-112)doc.addPage();
+        doc.fillColor('#000').font('Helvetica-Bold').fontSize(index===0?15:11).text(paragraphs.shift()!,{width:495});
+        doc.moveDown(0.35);
+      }
+      if(paragraphs.length){
+        doc.font('Helvetica').fontSize(10).text(paragraphs.join('\n'),{width:495,lineGap:1.5,paragraphGap:3});
+        doc.moveDown(0.6);
+      }
+    }
+  }
   doc.end();
   return result;
 }
@@ -222,8 +238,9 @@ export async function ensurePurchaseInvoice(userId: string, txId: string) {
       if (Number((error as {code?: number}).code) !== 412) throw error;
     }
   }
-  await Promise.all([createMissing(pdf, 'application/pdf', () => renderPdf(basis, 'RBR-' + number)),
-    createMissing(xml, 'application/xml', async () => invoiceXml(basis))]);
+  const terms=basis.confirmationId?await confirmedTerms(basis.confirmationId):undefined;
+  await Promise.all([createMissing(pdf, 'application/pdf', () => renderPdf(basis, 'RBR-' + number,terms)),
+    createMissing(xml, 'application/xml', async () => invoiceXml(basis,terms))]);
   return {invoiceNumber:number, invoicePdfPath:pdf.name, invoiceXmlPath:xml.name, status:'ready'};
 }
 

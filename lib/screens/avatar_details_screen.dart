@@ -3,6 +3,7 @@ import 'avatar_media_setup_screen.dart';
 import 'media_gallery_screen.dart' show showVideoThumbnailSelector;
 import '../widgets/media/profile_video_clip_dialog.dart';
 import '../services/media_revision.dart';
+import '../services/media_rights.dart';
 import '../services/gallery_upload_recovery.dart';
 import '../services/gallery_media_upload.dart';
 import '../services/profile_media_update.dart';
@@ -5091,6 +5092,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     String avatarId,
     String name, {
     required AvatarMediaType type,
+    required MediaRights rights,
     Uint8List? bytes,
     File? file,
     int? durationMs,
@@ -5142,12 +5144,15 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       originalFileName: name,
       durationMs: durationMs,
       aspectRatio: type == AvatarMediaType.image ? 9 / 16 : null,
+      isFree: true,
     );
+    if (!mounted) throw StateError('Upload closed');
     await recovery.reserve(
       upload,
       draft,
       size,
       checksum,
+      rights: rights,
       profile: true,
       guidePhotoBefore: guidePhotoBefore,
     );
@@ -5317,11 +5322,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         );
         final cropped = await _cropPreparedPortrait(cropSource);
         if (cropped == null || !mounted) continue;
+        final rights = await MediaRights.ask(context, file.name, paid: false);
+        if (rights == null || !mounted) continue;
         Future<String> save(ValueChanged<double> onProgress) =>
             _saveProfileUpload(
               avatarId,
               file.name,
               type: AvatarMediaType.image,
+              rights: rights,
               bytes: cropped,
               guidePhotoBefore: guidePhotoBefore,
               onProgress: onProgress,
@@ -5386,6 +5394,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         if (clip == null || !await _canContinueProfileAction() || !mounted) {
           return;
         }
+        final rights = await MediaRights.ask(context, clip.name!, paid: false);
+        if (rights == null || !mounted) return;
         final url = await _showBlockingProgress<String>(
           showInGuide: true,
           title: loc.t('avatars.details.uploadVideosTitle'),
@@ -5398,6 +5408,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             avatarId,
             clip.name!,
             type: AvatarMediaType.video,
+            rights: rights,
             bytes: clip.bytes!,
             durationMs: clip.endMs - clip.startMs,
             onProgress: (part) => progress.value = part,
@@ -5413,6 +5424,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       for (int i = 0; i < accepted.length; i++) {
         final file = accepted[i];
         try {
+          if (!mounted) break;
+          final rights = await MediaRights.ask(context, file.name, paid: false);
+          if (rights == null || !mounted) continue;
           Uint8List? bytes;
           if (kIsWeb) {
             if (file.bytes != null) {
@@ -5432,6 +5446,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             avatarId,
             file.name,
             type: AvatarMediaType.video,
+            rights: rights,
             bytes: bytes,
             file: !kIsWeb && file.path != null ? File(file.path!) : null,
             onProgress: (part) =>
@@ -7173,21 +7188,30 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
       final cropped = await _cropPreparedPortrait(cropSource);
       if (cropped == null || !mounted) return;
+      final docs = await _profileMediaDocs(avatarId, url, video: false);
+      final imageDocs = FirebaseFirestore.instance
+          .collection('avatars')
+          .doc(avatarId)
+          .collection('images');
+      final revision = imageDocs.doc().id;
+      final suffix = cropped.first == 0x89 ? 'png' : 'jpg';
+      final path = 'avatars/$avatarId/images/recrop_$revision.$suffix';
+      if (!mounted) return;
+      final rights = await MediaRights.askForStored(
+        context,
+        imageDocs.doc(docs.isEmpty ? revision : docs.single.id),
+        AvatarMediaType.image,
+        _fileNameFromUrl(url),
+      );
+      if (rights == null || !mounted) return;
       await _savePhotoWithPreview(cropped, cropSource, (onProgress) async {
-        final docs = await _profileMediaDocs(avatarId, url, video: false);
-        final imageDocs = FirebaseFirestore.instance
-            .collection('avatars')
-            .doc(avatarId)
-            .collection('images');
-        final revision = imageDocs.doc().id;
-        final suffix = cropped.first == 0x89 ? 'png' : 'jpg';
-        final path = 'avatars/$avatarId/images/recrop_$revision.$suffix';
         final job = await MediaRevision.start(
           avatarId: avatarId,
           id: revision,
           collection: 'images',
           documentId: docs.isEmpty ? revision : docs.single.id,
           paths: [path],
+          rights: rights,
         );
         late String newUrl;
         final name = _fileNameFromUrl(url);
@@ -7220,13 +7244,19 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
             change: (media) => media.replace(url, newUrl),
             writeDocuments: (tx, current) {
               job.publish(tx);
+              final evidence = job.evidence(tx, newUrl);
               for (final doc in docs) {
-                tx.update(doc.reference, fields(current[doc.id]!));
+                tx.update(doc.reference, {
+                  ...fields(current[doc.id]!),
+                  ...evidence,
+                });
               }
               if (docs.isEmpty) {
                 tx.set(imageDocs.doc(revision), {
                   'mediaCreatedAt': FieldValue.serverTimestamp(),
                   ...fields(const {}),
+                  ...evidence,
+                  'isFree': true,
                   'id': revision,
                   'type': 'image',
                   'avatarId': avatarId,
@@ -8590,8 +8620,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           confirmedDynamicsUrl: confirmedDynamics,
           writeDocuments: (tx, current) {
             job.publish(tx);
+            final evidence = job.evidence(tx, replacement);
             for (final doc in docs) {
-              tx.update(doc.reference, fields(current[doc.id]!));
+              tx.update(doc.reference, {
+                ...fields(current[doc.id]!),
+                ...evidence,
+              });
             }
             if (docs.isEmpty) {
               tx.set(fallback, {
@@ -8606,6 +8640,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   createdAt: DateTime.now().millisecondsSinceEpoch,
                 ).toMap(),
                 ...fields(const {}),
+                ...evidence,
+                'isFree': true,
               });
             }
           },

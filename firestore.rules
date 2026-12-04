@@ -23,12 +23,14 @@ service cloud.firestore {
     // Media-Pricing validieren
     function validMediaPricing(data) {
       let alternate = data.get('creditPriceEurCents', null);
-      return (alternate == null || (alternate is int && alternate > 0 && alternate <= 9007199254740991))
+      let release = data.get('releaseDate', null);
+      return data.get('explicitContent', false) is bool
+        && (release == null || (release is string && release.matches('[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])')))
+        && (alternate == null || (alternate is int && alternate > 0 && alternate <= 9007199254740991))
         && (data.get('isFree', null) == true
         || data.get('isFree', null) == null
         || (data.isFree == false 
             && (!('price' in data) || data.price == null || (data.price is number && data.price >= 0))
-            && (!('currency' in data) || data.currency == null || data.currency in ['EUR', 'USD', '€', '$', '£', '¥', 'CHF'])
             && (!('platformFeePercent' in data) || data.platformFeePercent == null 
                 || (data.platformFeePercent is number && data.platformFeePercent >= 0 && data.platformFeePercent <= 100))));
     }
@@ -70,15 +72,109 @@ service cloud.firestore {
       }
     }
 
-    function createTypedMedia(avatarId) {
+    function professionalSeller(){
+      let declaration=get(/databases/$(db)/documents/users/$(request.auth.uid)).data.get('sellerDeclaration',{});
+      return declaration.get('version','') == 'seller-professional-v1' && declaration.get('feeVersion','') == 'seller-fees-v4';
+    }
+    function paidDefault(section) {
+      return section.get('enabled',false)==true && section.get('price',0)>0;
+    }
+    function saleCurrency(data) {
+      return data.get('currency',null) in [null,'','EUR','eur','€','USD','usd','$','US$'];
+    }
+    function validDefaultChange(before, after, key) {
+      let a=before.get(key,{}); let b=after.get(key,{});
+      return a==b || (b.get('enabled',false)==false && b.diff(a).affectedKeys().hasOnly(['enabled']))
+        || (saleCurrency(b) && (!paidDefault(b) || professionalSeller()));
+    }
+    function validGlobalPriceUpdate() {
+      let a=resource.data.get('globalPricing',{}); let b=request.resource.data.get('globalPricing',{});
+      return a==b || (validDefaultChange(a,b,'audio') && validDefaultChange(a,b,'image')
+        && validDefaultChange(a,b,'video') && validDefaultChange(a,b,'document'));
+    }
+    function paidMedia(data,standard){
+      return data.get('isFree',false)!=true && (standard.get('enabled',false)==true &&
+        (data.get('useGlobalPrice',false)==true || data.get('price',null)==null)
+        ? paidDefault(standard) : data.get('price',0) is number && data.get('price',0)>0);
+    }
+    function validRights(avatarId,table,id,data) {
+      let receipt=data.rightsReceipt;
+      let proof=getAfter(/databases/$(db)/documents/users/$(request.auth.uid)/mediaDeclarations/$(receipt)).data;
+      return data.rightsUid==request.auth.uid && proof.target=='avatars/'+avatarId+'/'+table+'/'+id &&
+        proof.source==data.get('storagePath',data.get('url','')) &&
+        proof.rightsMode==data.rightsMode && proof.rightsAt==data.rightsAt &&
+        (proof.get('url',null)==null || proof.url==data.get('url','')) &&
+        (data.rightsMode!='paid' || professionalSeller());
+    }
+    function standardMediaPrice(avatarId,type) {
+      let avatar=/databases/$(db)/documents/avatars/$(avatarId);
+      return exists(avatar) ? get(avatar).data.get('globalPricing',{}).get(type,{}) : {};
+    }
+    function validOfferCurrency(data,standard) {
+      return saleCurrency(data) && (data.get('isFree',false)==true || !paidDefault(standard)
+        || (data.get('useGlobalPrice',false)!=true && data.get('price',null)!=null) || saleCurrency(standard));
+    }
+    function priceMatchesRights(avatarId,type,data) {
+      let inherited=data.get('useGlobalPrice',false)==true || data.get('price',null)==null;
+      let standard=inherited && data.get('isFree',false)!=true ? standardMediaPrice(avatarId,type) : {};
+      return validOfferCurrency(data,standard) && (data.rightsMode=='paid' || data.get('isFree',false)==true
+        || !paidMedia(data,standard));
+    }
+    function publishedWithRights(avatarId,table,id){
+      let d=request.resource.data;
+      let job=/databases/$(db)/documents/avatars/$(avatarId)/galleryUploads/$(id);
+      return validRights(avatarId,table,id,d) && ((d.rightsAt==request.time &&
+        d.url==getAfter(/databases/$(db)/documents/users/$(request.auth.uid)/mediaDeclarations/$(d.rightsReceipt)).data.get('url',null)) ||
+        (d.rightsReceipt==id && get(job).data.rightsReceipt==id && !existsAfter(job)));
+    }
+    function validRightsEdit(avatarId,table,id,changes) {
+      let old=resource.data; let d=request.resource.data;
+      let standard=standardMediaPrice(avatarId,
+        {'images':'image','videos':'video','audios':'audio','documents':'document'}[table]);
+      let before=paidMedia(old,standard); let after=paidMedia(d,standard);
+      let fresh=d.get('rightsAt',null)==request.time && validRights(avatarId,table,id,d);
+      let sameObject=!changes.hasAny(['storagePath','rightsUid','rightsReceipt','rightsMode','rightsAt']) &&
+        (!changes.hasAny(['url']) || (old.url.matches('https://firebasestorage[.]googleapis[.]com/v0/b/[^/]+/o/[^?]+[?].*') &&
+          old.url.split('[?]')[0]==d.url.split('[?]')[0]));
+      return (sameObject || (fresh &&
+        d.url==getAfter(/databases/$(db)/documents/users/$(request.auth.uid)/mediaDeclarations/$(d.rightsReceipt)).data.get('url',null)))
+        && (!changes.hasAny(['price','currency','isFree','useGlobalPrice','creditPriceEurCents'])
+          || validOfferCurrency(d,standard) || (d.get('isFree',false)==true && !changes.hasAny(['currency']))
+          || (d.get('useGlobalPrice',false)==true && standard.get('enabled',false)==true
+            && saleCurrency(standard) && !changes.hasAny(['currency','price'])))
+        && (!changes.hasAny(['saleSuspended']) || d.get('saleSuspended',false)==true || fresh)
+        && (!after || !changes.hasAny(['price','isFree','useGlobalPrice','currency','creditPriceEurCents']) ||
+          (professionalSeller() && d.get('rightsUid','')==request.auth.uid && d.get('rightsMode','')=='paid'
+            && d.get('rightsReceipt','')!='' && d.get('saleSuspended',false)!=true))
+        && (sameObject || !after || d.rightsMode=='paid')
+        && (before || !after || (fresh && d.rightsMode=='paid'))
+        && (!before || after || d.get('saleSuspended',false)==true);
+    }
+    function createTypedMedia(avatarId,table,id) {
       return ownsAvatar(avatarId) && validMediaPricing(request.resource.data)
+        && (table != 'audios' || verifiedAudioUpload(avatarId,id,request.resource.data))
+        && !request.resource.data.keys().hasAny(['bundleOnlyIds','musicRights'])
+        && priceMatchesRights(avatarId,{'images':'image','videos':'video','audios':'audio','documents':'document'}[table],request.resource.data)
+        && publishedWithRights(avatarId,table,id)
         && request.resource.data.mediaCreatedAt == request.time;
     }
 
-    function updateTypedMedia(avatarId) {
+    function verifiedAudioUpload(avatarId,id,data) {
+      let job = /databases/$(db)/documents/avatars/$(avatarId)/galleryUploads/$(id);
+      let pending = get(job).data;
+      let verified = pending.verifiedTrack;
+      return !existsAfter(job) && pending.ownerUid == request.auth.uid && pending.type == 'audio'
+        && pending.storagePath == data.storagePath && verified.url == data.url
+        && data.durationMs is int && data.durationMs == verified.durationMs
+        && data.durationMs > 0 && data.durationMs <= 600000;
+    }
+
+    function updateTypedMedia(avatarId,table,id) {
       let changes = request.resource.data.diff(resource.data).affectedKeys();
       return ownsAvatar(avatarId) && validMediaPricing(request.resource.data)
-        && !changes.hasAny(['mediaCreatedAt'])
+        && !changes.hasAny(['mediaCreatedAt','bundleOnlyIds','musicRights'])
+        && (!changes.hasAny(['url','storagePath','rightsUid','rightsReceipt','rightsMode','rightsAt',
+          'saleSuspended','price','isFree','useGlobalPrice','currency','creditPriceEurCents']) || validRightsEdit(avatarId,table,id,changes))
         && (!('mediaCreatedAt' in resource.data)
           || !changes.hasAny(['price','currency','isFree','useGlobalPrice','creditPriceEurCents'])
           || request.resource.data.get('priceEditedAt', null) == request.time);
@@ -86,10 +182,10 @@ service cloud.firestore {
 
     // Provider bindings and authorization data are exclusively server-managed.
     function serverProfileFields() {
-      return ['isAdmin', 'admin', 'role', 'roles', 'sellerDisclosure', 'sellerDisclosureConfirmedAt', 'stripeCustomerId', 'stripeConnectAccountId',
-        'stripeConnectStatus', 'payoutsEnabled', 'isSeller', 'pendingEarnings', 'totalEarnings',
+      return ['isAdmin', 'admin', 'role', 'roles', 'sellerDeclaration', 'sellerDisclosure', 'sellerDisclosureConfirmedAt', 'stripeCustomerId', 'stripeConnectAccountId',
+        'stripeConnectStatus', 'stripeDirectChargeAccountId', 'payoutsEnabled', 'isSeller', 'pendingEarnings', 'totalEarnings',
         'sellerDisconnectRequested', 'sellerDisconnectRequestedAt', 'sellerDisconnecting', 'creditsRemainder',
-        'redeemableCredits', 'creditsFrozen', 'payoutsFrozen', 'pendingWithdrawal', 'sellerDebtCents',
+        'redeemableCredits', 'creditsFrozen', 'payoutsFrozen', 'pendingWithdrawal', 'sellerDebtCents', 'musicReserveSurplusMicros',
         'creditsPurchasedRemainder', 'creditsSpentRemainder', 'creditsEarnedRemainder'];
     }
 
@@ -99,6 +195,15 @@ service cloud.firestore {
 
     // User-Dokumente (Struppi-System)
     match /users/{uid} {
+      match /mediaDeclarations/{receipt} {
+        allow get: if signedIn() && request.auth.uid==uid;
+        allow create: if signedIn() && request.auth.uid==uid && request.resource.data.rightsUid==uid &&
+          request.resource.data.rightsAt==request.time && request.resource.data.rightsReceipt==receipt &&
+          request.resource.data.version=='media-rights-v1' && request.resource.data.rightsMode in ['free','paid'] &&
+          request.resource.data.accepted==true && request.resource.data.statement=='Ich bestätige, dass ich über alle erforderlichen Rechte verfüge, diesen Inhalt einschließlich aller enthaltenen Bestandteile über Hauau wie angegeben anzubieten. Das umfasst die Veröffentlichung und bei einem kostenpflichtigen Angebot auch den Verkauf.' &&
+          validString(request.resource.data.text,15,1500) && validString(request.resource.data.locale,2,12) &&
+          validString(request.resource.data.source,1,4096) && validString(request.resource.data.target,1,4096);
+      }
       allow get: if signedIn() && uid == request.auth.uid;
       // The server reserves this slot before contacting Stripe and releases it
       // only once the underlying checkout or subscription has been reconciled.
@@ -224,6 +329,7 @@ service cloud.firestore {
       // Allgemeines Update (ursprünglich): Owner + Konsistenz der IDs + updatedAt Pflicht
       allow update: if isOwner(resource.data)
           && !resource.data.get('deleting', false)
+          && validGlobalPriceUpdate()
           && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPublic']) || request.resource.data.get('isPublic',false) is bool)
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['deleting','deletionReceipt'])
           && request.resource.data.userId == resource.data.userId
@@ -240,11 +346,16 @@ service cloud.firestore {
       allow get: if ownsAvatar(avatarId);
       allow list: if ownsAvatar(avatarId) && resource.data.ownerUid == request.auth.uid;
       allow create: if ownsAvatar(avatarId) && request.resource.data.state == 'pending'
+        && priceMatchesRights(avatarId,request.resource.data.type,request.resource.data)
+        && getAfter(/databases/$(db)/documents/users/$(request.auth.uid)/mediaDeclarations/$(uploadId)).data.checksum==request.resource.data.contentMd5
+        && request.resource.data.rightsAt==request.time && request.resource.data.rightsReceipt==uploadId
+        && validRights(avatarId,{'image':'images','video':'videos','document':'documents','audio':'audios'}[request.resource.data.type],
+          uploadId,request.resource.data)
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.id == uploadId && request.resource.data.avatarId == avatarId
         && request.resource.data.type in ['image', 'video', 'document', 'audio']
         && (!request.resource.data.get('profile', false) || request.resource.data.type in ['image','video'])
-        && !request.resource.data.keys().hasAny(['expiresAt','storagePermit','storagePermits']);
+        && !request.resource.data.keys().hasAny(['expiresAt','storagePermit','storagePermits','verifiedTrack']);
       allow update: if ownsAvatar(avatarId) && resource.data.ownerUid == request.auth.uid
         && resource.data.state == 'pending' && request.resource.data.state == 'cancelled'
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state','expiresAt'])
@@ -297,26 +408,26 @@ service cloud.firestore {
     // Avatar-Medien (separate Collections pro Typ)
     match /avatars/{avatarId}/images/{mediaId} {
       allow get, list: if ownsAvatar(avatarId);
-      allow create: if createTypedMedia(avatarId);
-      allow update: if updateTypedMedia(avatarId);
+      allow create: if createTypedMedia(avatarId,'images',mediaId);
+      allow update: if updateTypedMedia(avatarId,'images',mediaId);
       allow delete: if ownsAvatar(avatarId);
     }
     match /avatars/{avatarId}/videos/{mediaId} {
       allow get, list: if ownsAvatar(avatarId);
-      allow create: if createTypedMedia(avatarId);
-      allow update: if updateTypedMedia(avatarId);
+      allow create: if createTypedMedia(avatarId,'videos',mediaId);
+      allow update: if updateTypedMedia(avatarId,'videos',mediaId);
       allow delete: if ownsAvatar(avatarId);
     }
     match /avatars/{avatarId}/documents/{mediaId} {
       allow get, list: if ownsAvatar(avatarId);
-      allow create: if createTypedMedia(avatarId);
-      allow update: if updateTypedMedia(avatarId);
+      allow create: if createTypedMedia(avatarId,'documents',mediaId);
+      allow update: if updateTypedMedia(avatarId,'documents',mediaId);
       allow delete: if ownsAvatar(avatarId);
     }
     match /avatars/{avatarId}/audios/{mediaId} {
       allow get, list: if ownsAvatar(avatarId);
-      allow create: if createTypedMedia(avatarId);
-      allow update: if updateTypedMedia(avatarId);
+      allow create: if createTypedMedia(avatarId,'audios',mediaId);
+      allow update: if updateTypedMedia(avatarId,'audios',mediaId);
       allow delete: if ownsAvatar(avatarId);
     }
     // Legacy-Pfad entfernt: /avatars/{avatarId}/media/** ist obsolet

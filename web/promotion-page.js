@@ -6,14 +6,15 @@ import {renderEdition} from './campaign-templates.js';
 import {invitationDetails,invitationApproval} from './campaign-invitation-view.js';
 import {ownerApplications} from './campaign-applications.js';
 import {campaignCart,restoreCartSelection} from './campaign-cart.js';
-import {bindLandingMedia,landingMedia,campaignPreviews} from './campaign-storefront.js';
+import {bindLandingMedia,landingMedia,campaignPreviews,quoteCart} from './campaign-storefront.js';
 import {downloadPage} from './campaign-downloads.js';
 import {clearOfferCopy,inboxVersion,offerCopy} from './campaign-offer-cache.js';
 bindLandingMedia();
 const q=new URLSearchParams(location.search),campaign=q.get('campaign'),offer=q.get('offer'),sponsor=q.get('sponsor');
-const offerLabels=!campaign&&!sponsor&&!q.has('order')&&!q.has('purchases')?curationLabels():null;
+const buyerOrder=q.has('basket')||q.has('order')||q.has('purchases');
+const offerLabels=!campaign&&!sponsor&&!buyerOrder?curationLabels():null;
 let uid,epoch=0,disposeOffers;const accountLabels={};
-const shop = campaign && !q.has('order') && !q.has('purchases');
+const shop = campaign && !buyerOrder;
 const accountDialog = el('campaignAccount');
 let accountEntry;
 if (shop) {
@@ -42,7 +43,7 @@ window.addEventListener('pageshow',event=>{if(event.persisted)syncActiveCart?.()
 function renderPage(p,baseLabels){
   const language=landingLanguage(baseLabels,(language,texts)=>call('landingTranslation',{id:p.id,language,texts}),{defaultLanguage:p.page.language});
   const labels=language.labels;
-  document.body.classList.add('campaign-view');document.title=p.page.title+' · Hauau';
+  document.body.classList.add('campaign-view');document.title=p.page.title+' · hauau';
   const container=el('content');el('heading').textContent=p.page.title;
   const storage='hauau.cart.'+p.id;
   const slotKey='hauau.landing.slot.'+p.id;
@@ -55,6 +56,7 @@ function renderPage(p,baseLabels){
     }catch{return [];}
   }
   const basket=campaignCart({labels,selected:new Set(savedSelection()),onChange:ids=>sessionStorage.setItem(storage,JSON.stringify([...ids])),
+    quote:items=>quoteCart(items,p.id,uid||null,labels),
     checkout:()=>location.assign('/kasse.html?campaign='+encodeURIComponent(p.id))});
   syncActiveCart=()=>{
     basket.selected.clear();
@@ -72,7 +74,7 @@ function renderPage(p,baseLabels){
       const cover=landingMedia(item,previews,sleeve,labels);previews.observe(tab,item,sleeve,paintArtwork);
       card.append(cover);
       if(uid&&p.published)cover.addEventListener('click',()=>call('productView',{id:p.id,index}).catch(()=>{}),{once:true});
-      if(p.published)basket.action({body,item,index,tab},item.cents===0||item.sellerReady);
+      if(p.published)basket.action({body,item,index,tab},!item.bundleOnly&&(item.cents===0||item.sellerReady));
     }
   });
   if(p.published)basket.mount(edition);container.replaceChildren(edition);
@@ -81,7 +83,7 @@ function renderPage(p,baseLabels){
     if(account)account.textContent=accountEntry.textContent=t('accountEntry');
     share.textContent=t('share');
     document.documentElement.lang=edition.lang;document.documentElement.dir=edition.dir;
-    const pageTitle=language.text(p.page.title);if(pageTitle)document.title=pageTitle+' · Hauau';
+    const pageTitle=language.text(p.page.title);if(pageTitle)document.title=pageTitle+' · hauau';
     sessionStorage.setItem('hauau.lastShopLocale',edition.lang);
     for(const dialog of [accountDialog,el('landingMedia')]){dialog.lang=edition.lang;dialog.dir=edition.dir;}
     el('campaignAccountClose').textContent=el('landingMediaClose').textContent=t('close');
@@ -160,15 +162,15 @@ async function render(user){
     const label = await curationLabels();
     if (run !== epoch) return;
     if(!uid)accountEntry.textContent=label['campaignShop.accountEntry']||'Anmelden / Registrieren';
-    el('campaignAccountTitle').textContent = user?.email || 'Hauau';
+    el('campaignAccountTitle').textContent = user?.email || 'hauau';
   }
   const out=el('content');out.replaceChildren();
-  if(q.has('order')||q.has('purchases')){
+  if(buyerOrder){
     const locale=preferredLandingLanguage(sessionStorage.getItem('hauau.lastShopLocale')),labels=await landingCatalog(locale);
     labels.locale=locale;
     if(run!==epoch)return;
     document.documentElement.lang=locale;document.documentElement.dir=landingDirection(locale);
-    document.title=labels['campaignShop.purchasedFiles']+' · Hauau';
+    document.title=labels['campaignShop.purchasedFiles']+' · hauau';
     for(const key of ['imprint','terms','privacy']){
       const link=document.querySelector('.campaign-footer a[href="/#/legal-'+key+'"]');
       if(link)link.textContent=labels['campaignShop.'+key];
@@ -182,7 +184,7 @@ async function render(user){
       const p=await call('landing',{id:campaign,includeDraftSlots:true});
       if(run!==epoch)return;
       if(p.upcoming){
-        el('heading').textContent=p.page.title;document.title=p.page.title+' · Hauau';
+        el('heading').textContent=p.page.title;document.title=p.page.title+' · hauau';
         out.replaceChildren(node('p','Die Kampagne startet am '+date(p.start)+'. Ab dann findest du die Medien hier.'));
         window.setTimeout(()=>{if(run===epoch)render(user);},Math.min(2147483647,Math.max(1000,p.start-Date.now()+1000)));
       }else {const labels=await curationLabels();if(run===epoch)renderPage(p,labels);}
@@ -368,5 +370,5 @@ function observeInvitations(user,messages,out,run){
   }
   return dispose;
 }
-const buyerEntry=!!shop||q.has('order')||q.has('purchases');
+const buyerEntry=!!shop||buyerOrder;
 login(render,{labels:buyerEntry?accountLabels:null,registration:buyerEntry,allowSignOut:false});

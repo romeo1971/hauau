@@ -13,6 +13,9 @@ class AppColors {
   static const Color magenta = Color(0xFFFF2EC8); // CI Magenta
   static const Color lightBlue = Color(0xFF8AB4F8); // helles Blau
   static const Color greenBlue = Color(0xFF00C2FF); // Grün‑Blau Akzent
+  static const brandAccentGradient = LinearGradient(
+    colors: [Color(0xFFE91E63), lightBlue, Color(0xFF00E5FF)],
+  );
   static const Color accentLightGreen = Color(0xFF66FFCC); // helles Grün Akzent
   static const Color accentGreenDark = Color(
     0xFF00DFA8,

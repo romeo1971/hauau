@@ -2,8 +2,32 @@ import * as functions from 'firebase-functions/v1';
 import * as admin from 'firebase-admin';
 import { payConfirmedCredits } from './creditPayout';
 import {startSellerOnboarding} from './sellerOnboarding';
-import { ownedStripeAccount } from './stripeAccountOwner';
-import {signingSecret, stripeKey, stripeModeMatches} from './stripeEnvironment';
+import { ownedStripeAccount, sellerAccountBinding, sellerUidForStripeAccount, stripeAccountBelongsTo } from './stripeAccountOwner';
+import {disconnectConnectedAccount,isDirectChargeAccount,sellerAccountStatus,sellerDashboardUrl} from './directChargeAccount';
+import type Stripe from 'stripe';
+import {ownsStripeSession, signingSecret, stripeKey, stripeModeMatches} from './stripeEnvironment';
+import {settleCampaignCart} from './campaignCart';
+import {expireMediaCheckout, handleMediaPurchaseWebhook} from './mediaCheckout';
+import {reconcileSaleEvent} from './mediaSettlementAdjustments';
+
+export async function handleConnectedPayment(event: Stripe.Event, stripe: Stripe) {
+  const account = event.account;
+  if (!account || !/^acct_[a-zA-Z0-9_]+$/.test(account)) return;
+  if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired' ||
+      event.type === 'checkout.session.async_payment_succeeded') {
+    const session = event.data.object;
+    if (!(await ownsStripeSession(session, stripe, account))) return;
+    if (session.metadata?.type === 'campaign_cart') {
+      await settleCampaignCart(session, stripe, true, account);
+    } else if (event.type === 'checkout.session.expired') {
+      await expireMediaCheckout(session, account);
+    } else {
+      await handleMediaPurchaseWebhook(session, admin, () => stripe, account);
+    }
+    return;
+  }
+  await reconcileSaleEvent(event, stripe);
+}
 
 // Stripe nur initialisieren wenn Secret Key vorhanden
 const getStripe = () => {
@@ -63,7 +87,7 @@ export const stripeConnectWebhook = functions
       } else if (t === 'account.application.deauthorized' || t === 'v2.core.account.closed') {
         await handleAccountDeauthorized(event.account || event.data.object.id);
       } else {
-        // ignore other v2 events like account_person.*
+        await handleConnectedPayment(event, stripe);
       }
       res.json({ received: true });
     } catch (error: any) {
@@ -75,27 +99,22 @@ export const stripeConnectWebhook = functions
 /**
  * Account Updated - KYC Status, Payouts etc.
  */
-async function handleAccountUpdated(account: any) {
+async function handleAccountUpdated(account: Stripe.Account, verifiedUserId?: string) {
   const accountId = account.id;
   console.log(`Account Updated: ${accountId}`);
 
-  const userId = account.metadata?.userId;
+  const userId = verifiedUserId ?? await sellerUidForStripeAccount(account);
   if (typeof userId !== 'string' || !userId || userId.includes('/')) return;
   const ref = admin.firestore().collection('users').doc(userId);
 
-  // Status ermitteln
-  let status = 'pending';
-  if (account.details_submitted && account.charges_enabled && account.payouts_enabled) {
-    status = 'active';
-  } else if (account.requirements?.disabled_reason) {
-    status = 'restricted';
-  }
+  const status = sellerAccountStatus(account);
 
   // Firestore aktualisieren
   await admin.firestore().runTransaction(async tx => {
     const profile = await tx.get(ref);
     if (profile.get('stripeConnectAccountId') !== accountId || profile.get('sellerDisconnecting') === true) return;
     tx.update(ref, {stripeConnectStatus: status, payoutsEnabled: account.payouts_enabled === true,
+      stripeDirectChargeAccountId:isDirectChargeAccount(account)?accountId:admin.firestore.FieldValue.delete(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()});
   });
 
@@ -108,12 +127,17 @@ async function handleAccountUpdated(account: any) {
 async function handleAccountDeauthorized(accountId: string) {
   if (typeof accountId !== 'string' || !accountId.startsWith('acct_')) return;
   const db = admin.firestore();
+  const binding=sellerAccountBinding(accountId);
+  await db.runTransaction(async tx=>{
+    if((await tx.get(binding)).exists)tx.update(binding,{status:'disconnected',disconnectedAt:admin.firestore.FieldValue.serverTimestamp()});
+  });
   const matches = await db.collection('users').where('stripeConnectAccountId', '==', accountId).get();
   for (const entry of matches.docs) {
     await db.runTransaction(async tx => {
       const profile = await tx.get(entry.ref);
       if (profile.get('stripeConnectAccountId') !== accountId) return;
       tx.update(entry.ref, {isSeller: false, stripeConnectAccountId: null, stripeConnectStatus: 'disabled',
+        stripeDirectChargeAccountId:admin.firestore.FieldValue.delete(),
         sellerDisconnecting:admin.firestore.FieldValue.delete(), payoutsEnabled: false, updatedAt: admin.firestore.FieldValue.serverTimestamp()});
     });
   }
@@ -153,14 +177,8 @@ export const refreshSellerStatus = functions
         throw new functions.https.HttpsError('failed-precondition', 'Kein verbundenes Verkäufer-Konto vorhanden');
       }
       const account = await ownedStripeAccount(stripe, accId, userId);
-      let status = 'pending';
-      if ((account as any).details_submitted && (account as any).charges_enabled && (account as any).payouts_enabled) {
-        status = 'active';
-      } else if ((account as any)?.requirements?.disabled_reason) {
-        status = 'restricted';
-      }
-      await handleAccountUpdated(account);
-      return { status, payoutsEnabled: (account as any).payouts_enabled || false };
+      await handleAccountUpdated(account, userId);
+      return {status:sellerAccountStatus(account), payoutsEnabled:account.payouts_enabled};
     } catch (error: any) {
       if (error instanceof functions.https.HttpsError) throw error;
       console.error('refreshSellerStatus error:', error);
@@ -195,8 +213,8 @@ export const disconnectSellerAccount = functions
       try {
         const account=await stripe.accounts.retrieve(accId);
         if(!account.deleted) {
-          if(account.metadata?.userId!==userId) throw new functions.https.HttpsError('permission-denied','Kontozuordnung konnte nicht bestätigt werden.');
-          await stripe.accounts.del(accId);
+          if(!await stripeAccountBelongsTo(account,userId)) throw new functions.https.HttpsError('permission-denied','Kontozuordnung konnte nicht bestätigt werden.');
+          await disconnectConnectedAccount(stripe,account,process.env.HAUAU_STRIPE_CONNECT_CLIENT_ID || functions.config().stripe?.connect_client_id);
         }
       }catch(error){
         const code=(error as {code?:string}).code;
@@ -210,7 +228,8 @@ export const disconnectSellerAccount = functions
       }
       await ref.firestore.runTransaction(async tx=>{
         if((await tx.get(ref)).get('stripeConnectAccountId')!==accId)return;
-        tx.update(ref,{isSeller:false,stripeConnectAccountId:admin.firestore.FieldValue.delete(),
+        tx.set(sellerAccountBinding(accId),{uid:userId,status:'disconnected',disconnectedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+        tx.update(ref,{isSeller:false,stripeConnectAccountId:admin.firestore.FieldValue.delete(),stripeDirectChargeAccountId:admin.firestore.FieldValue.delete(),
           sellerDisconnecting:admin.firestore.FieldValue.delete(),stripeConnectStatus:'disabled',payoutsEnabled:false,
           updatedAt:admin.firestore.FieldValue.serverTimestamp()});
       });
@@ -280,9 +299,8 @@ export const createSellerDashboardLink = functions
       if (!userData.stripeConnectAccountId) {
         throw new functions.https.HttpsError('failed-precondition', 'Kein Connected Account vorhanden');
       }
-      await ownedStripeAccount(stripe, userData.stripeConnectAccountId, userId);
-      const loginLink = await stripe.accounts.createLoginLink(userData.stripeConnectAccountId);
-      return { url: loginLink.url };
+      const account=await ownedStripeAccount(stripe, userData.stripeConnectAccountId, userId);
+      return {url:await sellerDashboardUrl(stripe,account)};
     } catch (error: any) {
       if (error instanceof functions.https.HttpsError) throw error;
       console.error('Fehler beim Erstellen des Dashboard Links:', error);

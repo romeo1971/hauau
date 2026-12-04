@@ -34,16 +34,22 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.mediaFolders = void 0;
+exports.releaseDetails = releaseDetails;
+exports.hasSaleRights = hasSaleRights;
+exports.isBundleOnly = isBundleOnly;
+exports.requireSingleOffer = requireSingleOffer;
+exports.currentMediaCurrency = currentMediaCurrency;
 exports.mediaCurrency = mediaCurrency;
 exports.mediaPrice = mediaPrice;
 exports.validMediaId = validMediaId;
 exports.mediaKey = mediaKey;
+exports.sourceVersion = sourceVersion;
 exports.offerPreviewVersion = offerPreviewVersion;
 exports.offerPreviewPath = offerPreviewPath;
 exports.runMediaTransaction = runMediaTransaction;
 exports.mediaCandidates = mediaCandidates;
 exports.readMediaOffer = readMediaOffer;
-exports.campaignPrice = campaignPrice;
+exports.storedMediaOffer = storedMediaOffer;
 exports.historicalMatch = historicalMatch;
 exports.scopedReceipt = scopedReceipt;
 exports.legacyOwnership = legacyOwnership;
@@ -53,8 +59,30 @@ exports.stripeUnitAmount = stripeUnitAmount;
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
 const crypto_1 = require("crypto");
+const musicRightsDeclaration_1 = require("./musicRightsDeclaration");
 exports.mediaFolders = { image: 'images', video: 'videos', audio: 'audios', document: 'documents' };
-function mediaCurrency(value) {
+function releaseDetails(media) {
+    const date = media.releaseDate;
+    const validDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+        Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
+    return {
+        ...(validDate && { releaseDate: date }),
+        ...(media.explicitContent === true && { explicitContent: true }),
+    };
+}
+function hasSaleRights(media, owner) {
+    return media.rightsMode === 'paid' && !!media.rightsReceipt && media.rightsUid === owner &&
+        !!media.rightsAt && media.saleSuspended !== true;
+}
+function isBundleOnly(media) {
+    return Array.isArray(media.bundleOnlyIds) && media.bundleOnlyIds.length > 0;
+}
+function requireSingleOffer(offer) {
+    if (offer.bundleOnly)
+        throw new v1_1.https.HttpsError('failed-precondition', 'Dieses Medium ist nur im Bundle erhältlich.');
+}
+function currentMediaCurrency(currency) { return currency === 'eur' || currency === 'usd'; }
+function mediaCurrency(value, use = 'offer') {
     switch (String(value !== null && value !== void 0 ? value : '').trim().toUpperCase()) {
         case '':
         case '€':
@@ -63,19 +91,30 @@ function mediaCurrency(value) {
         case 'US$':
         case 'USD': return 'usd';
         case '£':
-        case 'GBP': return 'gbp';
+        case 'GBP':
+            if (use === 'historical')
+                return 'gbp';
+            break;
         case '¥':
-        case 'JPY': return 'jpy';
-        case 'CHF': return 'chf';
-        default: throw new v1_1.https.HttpsError('failed-precondition', 'Unsupported media currency');
+        case 'JPY':
+            if (use === 'historical')
+                return 'jpy';
+            break;
+        case 'CHF':
+            if (use === 'historical')
+                return 'chf';
+            break;
+        default: if (use === 'historical' && typeof value === 'string' && /^[a-z]{3}$/i.test(value.trim()))
+            return value.trim().toLowerCase();
     }
+    throw new v1_1.https.HttpsError('failed-precondition', 'Medienangebote sind nur in EUR oder USD verfügbar.', { reason: 'unsupported_media_currency' });
 }
 function configuredCredits(media) {
     const value = media.creditPriceEurCents;
     return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
-function mediaPrice(media, standard) {
-    var _a, _b, _c;
+function mediaPrice(media, standard, use = 'offer') {
+    var _a, _b, _c, _d;
     const global = (standard === null || standard === void 0 ? void 0 : standard.enabled) === true && (media.useGlobalPrice === true || media.price == null);
     const price = media.isFree === true ? 0 : (_a = (global ? standard === null || standard === void 0 ? void 0 : standard.price : media.price)) !== null && _a !== void 0 ? _a : 0;
     if (typeof price !== 'number' || !Number.isFinite(price) || price < 0 || !Number.isSafeInteger(Math.round(price * 100))) {
@@ -85,9 +124,9 @@ function mediaPrice(media, standard) {
     if (price > 0 && cents === 0)
         throw new v1_1.https.HttpsError('failed-precondition', 'Invalid sub-cent price');
     const currency = mediaCurrency(media.isFree === true ? (_b = media.currency) !== null && _b !== void 0 ? _b : standard === null || standard === void 0 ? void 0 : standard.currency :
-        global || media.price == null ? standard === null || standard === void 0 ? void 0 : standard.currency : media.currency);
+        global ? standard === null || standard === void 0 ? void 0 : standard.currency : media.price == null ? (_c = standard === null || standard === void 0 ? void 0 : standard.currency) !== null && _c !== void 0 ? _c : media.currency : media.currency, use);
     // Hauau credits are denominated in EUR cents. A foreign cash price is independent.
-    const credits = cents === 0 ? 0 : (_c = configuredCredits(media)) !== null && _c !== void 0 ? _c : (currency === 'eur' ? cents : null);
+    const credits = !currentMediaCurrency(currency) ? null : cents === 0 ? 0 : (_d = configuredCredits(media)) !== null && _d !== void 0 ? _d : (currency === 'eur' ? cents : null);
     return { price: cents / 100, cents, currency, credits };
 }
 function validMediaId(input) {
@@ -96,6 +135,9 @@ function validMediaId(input) {
 }
 function mediaKey(parts) {
     return (0, crypto_1.createHash)('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+function sourceVersion(o) {
+    return mediaKey([o.key, o.sellerId, o.mediaUrl, o.sourceCreatedAt.seconds.toString(), o.sourceCreatedAt.nanoseconds.toString()]);
 }
 function offerPreviewVersion(path, generation, created, type) {
     return mediaKey([type === 'video' ? 'fragmented-video-v2' : 'v1', path, String(generation), String(created)]);
@@ -126,8 +168,8 @@ async function mediaCandidates(tx, avatar, type, key, exact) {
     }
     return rows;
 }
-async function readMediaOffer(tx, input) {
-    var _a, _b;
+async function readMediaOffer(tx, input, use = 'offer') {
+    var _a;
     const { avatarId, mediaId, documentId } = input;
     const mediaType = input.mediaType;
     if (!validMediaId(avatarId) || !validMediaId(mediaId) || (documentId != null && !validMediaId(documentId)) ||
@@ -142,30 +184,35 @@ async function readMediaOffer(tx, input) {
     if (!snap || (documentId && (snap.get('id') || snap.id) !== mediaId) || !avatar.exists) {
         throw new v1_1.https.HttpsError('not-found', 'Media not found');
     }
+    return storedMediaOffer(avatar, snap, mediaType, mediaPrice(snap.data(), (_a = avatar.get('globalPricing')) === null || _a === void 0 ? void 0 : _a[mediaType], use));
+}
+function storedMediaOffer(avatar, snap, mediaType, quoted) {
+    var _a, _b;
+    const avatarId = avatar.id;
     const sellerId = avatar.get('userId');
     const media = snap.data();
     if (!validMediaId(sellerId) || typeof media.url !== 'string' || !media.url) {
         throw new v1_1.https.HttpsError('failed-precondition', 'Incomplete stored media');
     }
+    const key = mediaKey([avatarId, mediaType, snap.id]);
+    const version = sourceVersion({ key, sellerId, mediaUrl: media.url, sourceCreatedAt: snap.createTime });
+    const musicRights = (0, musicRightsDeclaration_1.currentMusicRights)(media.musicRights, sellerId, version, mediaType, media.storagePath || media.url);
     return {
-        ...mediaPrice(media, (_b = (_a = avatar.data()) === null || _a === void 0 ? void 0 : _a.globalPricing) === null || _b === void 0 ? void 0 : _b[mediaType]),
-        configuredCredits: configuredCredits(media),
+        ...(quoted !== null && quoted !== void 0 ? quoted : mediaPrice(media, (_b = (_a = avatar.data()) === null || _a === void 0 ? void 0 : _a.globalPricing) === null || _b === void 0 ? void 0 : _b[mediaType])),
+        ...releaseDetails(media),
+        ...(musicRights && { musicRights }),
+        durationMs: typeof media.durationMs === 'number' && media.durationMs > 0 ? media.durationMs : null,
+        saleRights: hasSaleRights(media, sellerId),
+        releaseRights: ['free', 'paid'].includes(media.rightsMode) && media.rightsUid === sellerId && !!media.rightsReceipt && !!media.rightsAt && media.saleSuspended !== true,
+        ...(isBundleOnly(media) && { bundleOnly: true }),
         avatar,
         avatarId, mediaId: media.id || snap.id, documentId: snap.id, mediaType, sellerId, mediaUrl: media.url,
         mediaName: String(media.originalFileName || 'Media'),
         tags: Array.isArray(media.tags) ? media.tags : [],
         thumbUrl: typeof media.thumbUrl === 'string' ? media.thumbUrl : null,
         historicalUrls: [media.trimOriginalUrl, media.trimSourceUrl, media.cropOriginalUrl, media.cropSourceUrl].filter((url) => typeof url === 'string' && !!url),
-        key: mediaKey([avatarId, mediaType, snap.id]), sourceCreated: snap.createTime.toMillis(), sourceCreatedAt: snap.createTime,
+        key, sourceCreated: snap.createTime.toMillis(), sourceCreatedAt: snap.createTime,
     };
-}
-// The campaign storefront has a minimum sale price. Other gallery and attachment
-// flows may still offer the same file for free.
-function campaignPrice(offer) {
-    var _a;
-    if (offer.cents > 0 && (offer.currency !== 'eur' || offer.cents >= 29))
-        return offer;
-    return { ...offer, price: 0.29, cents: 29, currency: 'eur', credits: (_a = offer.configuredCredits) !== null && _a !== void 0 ? _a : 29 };
 }
 // An older purchase can predate a new document which reuses its logical ID.
 function historicalMatch(row, documentId, created, urls, createdAt) {
@@ -221,12 +268,14 @@ async function legacyOwnership(tx, receipt, offer, allowEditedOffer = false) {
     return matches[0].id === offer.documentId;
 }
 function checkMediaQuote(offer, expectedCents, currency) {
+    mediaCurrency(offer.currency);
     if (typeof expectedCents !== 'number' || !Number.isSafeInteger(expectedCents) ||
         offer.cents !== expectedCents || offer.currency !== mediaCurrency(currency)) {
         throw new v1_1.https.HttpsError('failed-precondition', 'MEDIA_PRICE_CHANGED');
     }
 }
 function checkedCreditPrice(offer, expected) {
+    mediaCurrency(offer.currency);
     if (offer.credits === null) {
         throw new v1_1.https.HttpsError('failed-precondition', 'MEDIA_CREDIT_PRICE_UNAVAILABLE');
     }
@@ -236,9 +285,10 @@ function checkedCreditPrice(offer, expected) {
     return offer.credits;
 }
 function stripeUnitAmount(offer, minimum = 200) {
-    if (offer.cents < minimum || (offer.currency === 'jpy' && offer.cents % 100 !== 0)) {
+    mediaCurrency(offer.currency);
+    if (offer.cents < minimum) {
         throw new v1_1.https.HttpsError('failed-precondition', 'Card payment unavailable for this amount');
     }
-    return offer.currency === 'jpy' ? offer.cents / 100 : offer.cents;
+    return offer.cents;
 }
 //# sourceMappingURL=mediaPricing.js.map

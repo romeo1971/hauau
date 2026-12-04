@@ -15,6 +15,23 @@ class Sale {
   final int? adjustedStripeFeeCents;
   final int reversedGrossCents;
   final int? adjustedPlatformFeeCents;
+  final int? licenseReserveCents;
+  final int? adjustedLicenseReserveCents;
+  final int? commissionExactMicros;
+  final int? licenseLiabilityMicros;
+  final int? commissionRoundingMicros;
+  final int? licenseRoundingMicros;
+  final int? roundingRevenueMicros;
+  final int? feeCurrencyAdjustmentCents;
+  final int? feeCurrencyAdjustmentMicros;
+  final String? chargeCurrency;
+  final int? chargeAmountMinor;
+  final String? referenceDate;
+  final int? unitsPerEuroMicros;
+  final String? payoutMethod;
+  final String? transferStatus;
+  final int? transferredCents;
+  final int uncoveredCents;
   final double sellerEarnings; // Verkäufer erhält
   final DateTime createdAt;
   final String status; // pending, completed, refunded
@@ -33,6 +50,23 @@ class Sale {
     this.adjustedStripeFeeCents,
     this.reversedGrossCents = 0,
     this.adjustedPlatformFeeCents,
+    this.licenseReserveCents,
+    this.adjustedLicenseReserveCents,
+    this.commissionExactMicros,
+    this.licenseLiabilityMicros,
+    this.commissionRoundingMicros,
+    this.licenseRoundingMicros,
+    this.roundingRevenueMicros,
+    this.feeCurrencyAdjustmentCents,
+    this.feeCurrencyAdjustmentMicros,
+    this.chargeCurrency,
+    this.chargeAmountMinor,
+    this.referenceDate,
+    this.unitsPerEuroMicros,
+    this.payoutMethod,
+    this.transferStatus,
+    this.transferredCents,
+    this.uncoveredCents = 0,
     required this.sellerEarnings,
     required this.createdAt,
     required this.status,
@@ -62,6 +96,49 @@ class Sale {
       reversedGrossCents: (map['reversedGrossCents'] as num?)?.toInt() ?? 0,
       adjustedPlatformFeeCents: (map['adjustedPlatformFeeCents'] as num?)
           ?.toInt(),
+      licenseReserveCents: (map['licenseReserveCents'] as num?)?.toInt(),
+      adjustedLicenseReserveCents: (map['adjustedLicenseReserveCents'] as num?)
+          ?.toInt(),
+      commissionExactMicros:
+          ((map['adjustedCommissionExactMicros'] ??
+                      map['commissionExactMicros'])
+                  as num?)
+              ?.toInt(),
+      licenseLiabilityMicros: (map['licenseLiabilityMicros'] as num?)?.toInt(),
+      commissionRoundingMicros:
+          ((map['adjustedCommissionRoundingMicros'] ??
+                      map['commissionRoundingMicros'])
+                  as num?)
+              ?.toInt(),
+      licenseRoundingMicros:
+          ((map['adjustedLicenseRoundingMicros'] ??
+                      map['licenseRoundingMicros'])
+                  as num?)
+              ?.toInt(),
+      feeCurrencyAdjustmentCents:
+          ((map['adjustedFeeCurrencyAdjustmentCents'] ??
+                      map['feeCurrencyAdjustmentCents'])
+                  as num?)
+              ?.toInt(),
+      roundingRevenueMicros:
+          ((map['adjustedRoundingRevenueMicros'] ??
+                      map['roundingRevenueMicros'])
+                  as num?)
+              ?.toInt(),
+      feeCurrencyAdjustmentMicros:
+          ((map['adjustedFeeCurrencyAdjustmentMicros'] ??
+                      map['feeCurrencyAdjustmentMicros'])
+                  as num?)
+              ?.toInt(),
+      chargeCurrency: map['chargeCurrency'] as String?,
+      chargeAmountMinor: (map['chargeAmountMinor'] as num?)?.toInt(),
+      referenceDate: map['referenceRate']?['date'] as String?,
+      unitsPerEuroMicros: (map['referenceRate']?['unitsPerEuroMicros'] as num?)
+          ?.toInt(),
+      payoutMethod: map['payoutMethod'] as String?,
+      transferStatus: map['transferStatus'] as String?,
+      transferredCents: (map['transferredCents'] as num?)?.toInt(),
+      uncoveredCents: (map['uncoveredCents'] as num?)?.toInt() ?? 0,
       sellerEarnings: (map['sellerEarnings'] as num).toDouble(),
       createdAt: (map['createdAt'] as Timestamp).toDate(),
       status: (map['status'] as String?) ?? 'completed',
@@ -82,6 +159,35 @@ class Sale {
       if (reversedGrossCents != 0) 'reversedGrossCents': reversedGrossCents,
       if (adjustedPlatformFeeCents != null)
         'adjustedPlatformFeeCents': adjustedPlatformFeeCents,
+      if (licenseReserveCents != null)
+        'licenseReserveCents': licenseReserveCents,
+      if (adjustedLicenseReserveCents != null)
+        'adjustedLicenseReserveCents': adjustedLicenseReserveCents,
+      if (commissionExactMicros != null)
+        'commissionExactMicros': commissionExactMicros,
+      if (licenseLiabilityMicros != null)
+        'licenseLiabilityMicros': licenseLiabilityMicros,
+      if (commissionRoundingMicros != null)
+        'commissionRoundingMicros': commissionRoundingMicros,
+      if (licenseRoundingMicros != null)
+        'licenseRoundingMicros': licenseRoundingMicros,
+      if (feeCurrencyAdjustmentCents != null)
+        'feeCurrencyAdjustmentCents': feeCurrencyAdjustmentCents,
+      if (roundingRevenueMicros != null)
+        'roundingRevenueMicros': roundingRevenueMicros,
+      if (feeCurrencyAdjustmentMicros != null)
+        'feeCurrencyAdjustmentMicros': feeCurrencyAdjustmentMicros,
+      if (chargeCurrency != null) 'chargeCurrency': chargeCurrency,
+      if (chargeAmountMinor != null) 'chargeAmountMinor': chargeAmountMinor,
+      if (referenceDate != null)
+        'referenceRate': {
+          'date': referenceDate,
+          'unitsPerEuroMicros': unitsPerEuroMicros,
+        },
+      if (payoutMethod != null) 'payoutMethod': payoutMethod,
+      if (transferStatus != null) 'transferStatus': transferStatus,
+      if (transferredCents != null) 'transferredCents': transferredCents,
+      if (uncoveredCents != 0) 'uncoveredCents': uncoveredCents,
       'sellerEarnings': sellerEarnings,
       if (stripeFee != null) 'stripeFeeCents': (stripeFee! * 100).round(),
       if (adjustedStripeFeeCents != null)

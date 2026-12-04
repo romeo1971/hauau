@@ -2,7 +2,7 @@ import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v2/https';
 import {campaignRef,currentItems,design,problem,stamp} from './campaignOffers';
 import {sourceVersion} from './campaignSeats';
-import {MediaOffer,MediaType,campaignPrice,mediaFolders,mediaKey,readMediaOffer,validMediaId} from './mediaPricing';
+import {MediaOffer,MediaType,mediaFolders,mediaKey,readMediaOffer,validMediaId} from './mediaPricing';
 import {sourcePath} from './mediaMoment';
 import {productQuestions} from './preparedContent';
 import {projectPublicAvatar,releasedAvatarName} from './publicAvatarDirectory';
@@ -50,13 +50,13 @@ type FileQuestions=Awaited<ReturnType<typeof productQuestions>>;
 function faqSignature(sets:(FileQuestions|null)[]){
   return mediaKey([JSON.stringify(sets.map(rows=>rows?.map(q=>[q.id,q.revision,q.audioVersion??null])??null))]);
 }
-async function ownerMediaRow(tx:Tx,offer:MediaOffer,withQuestions=true){
-  const avatar=offer.avatar,o=campaignPrice(offer);
+async function ownerMediaRow(tx:Tx,o:MediaOffer,withQuestions=true){
+  const avatar=o.avatar;
   const covers=o.mediaType==='audio'?(await tx.get(avatar.ref.collection(mediaFolders.audio).doc(o.documentId))).get('coverImages'):null;
   const firstCover=Array.isArray(covers)?[...covers].filter(c=>c?.thumbUrl||c?.url).sort((a,b)=>(a.index??0)-(b.index??0))[0]:null;
   const thumbnail=separatePreviewUrl(firstCover?.thumbUrl||firstCover?.url,o.mediaUrl)||separatePreviewUrl(o.thumbUrl,o.mediaUrl);
   return {...refFields(o),ownerId:o.sellerId,publicName:releasedAvatarName(projectPublicAvatar(avatar.id,avatar.data())),
-    ...(thumbnail?.startsWith('https://')&&{thumbnail}),cents:o.cents,currency:o.currency,creditPriceEurCents:o.credits,
+    ...(thumbnail?.startsWith('https://')&&{thumbnail}),cents:o.cents,currency:o.currency,creditPriceEurCents:o.credits,...(o.bundleOnly&&{bundleOnly:true}),
     questions:withQuestions?await productQuestions(tx,o):[]};
 }
 

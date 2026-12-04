@@ -17,9 +17,19 @@
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
   <!-- hauau-firebase-release -->
   <script>
     const initialRoute = location.hash.split('?')[0];
+    const sectionLabels = {
+      '#/creator-landing.html': ['creatorLanding.heading', 'Meine Landingpages'],
+      '#/promotion.html': ['campaign.offers', 'Kampagnenangebote'],
+      '#/favorites': ['navigation.favorites', 'Favoriten'],
+      '#/moments': ['navigation.moments', 'Momente'],
+      '#/my-profile': ['profile', 'Mein Profil'],
+      '#/seller-onboarding': ['profile', 'Mein Profil'],
+    };
     // Only the checkout tab carries this marker. The FAQ stays in its original tab.
     if (location.hash === '#/payment-overview') {
       try {
@@ -52,12 +62,58 @@
         return !!app?.options?.projectId && ('owner.start.v1.' + app.options.projectId + '.profile') in sessionStorage;
       } catch { return false; }
     })();
-    if (['#/media-gallery', '#/avatar-list', '#/home', '#/explore', '#/favorites', '#/moments', '#/creator-landing.html', '#/promotion.html', '#/my-profile'].includes(initialRoute)) {
+    function returningAvatarMember() {
+      try {
+        const project = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent)?.options.projectId;
+        if (!project) return false;
+        const login = JSON.parse(localStorage.getItem('hauau.profile.login.' + project));
+        if (!login || login.project !== project || !login.uid || !Number.isSafeInteger(login.login)) return false;
+        if (typeof login.member === 'boolean') return login.member;
+        // Migrate the navigation hint for an existing signed-in owner's visit.
+        if (returningOwnerShell) return true;
+        const previous = JSON.parse(localStorage.getItem('hauau.publicAvatar.last.' + project));
+        return previous?.media?.account === JSON.stringify(login) &&
+          previous?.media?.memberNav === true;
+      } catch (_) { return false; }
+    }
+    function publicAvatarVisit() {
+      const [route, query] = location.hash.split('?');
+      const params = new URLSearchParams(query);
+      try {
+        const id = route.startsWith('#/feed/') ? decodeURIComponent(route.slice(7)) :
+          route === '#/avatar-chat' && params.get('mode') !== 'private' ? params.get('avatarId') : '';
+        return id && !id.includes('/') ? id : '';
+      } catch (_) { return ''; }
+    }
+    const avatarStartup = publicAvatarVisit() || initialRoute === '#/avatar-chat';
+    if (avatarStartup) {
+      const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
+      if (config) {
+        const main = document.createElement('link');
+        main.rel = 'preload';
+        main.as = 'script';
+        main.href = 'main.dart.js?v=' + config.build.slice('release-'.length);
+        document.head.append(main);
+        const controls = document.createElement('link');
+        controls.rel = 'preload';
+        controls.as = 'fetch';
+        controls.crossOrigin = 'anonymous';
+        controls.href = 'assets/assets/community/avatar_panel_v3.html?release=' + encodeURIComponent(config.build);
+        document.head.append(controls);
+        for (const service of ['app','auth','firestore','functions','storage','database']) {
+          const module = document.createElement('link');
+          module.rel = 'modulepreload';
+          module.href = 'https://www.gstatic.com/firebasejs/' + config.sdk + '/firebase-' + service + '.js';
+          document.head.append(module);
+        }
+      }
+    }
+    if (publicAvatarVisit() || sectionLabels[initialRoute] || ['#/media-gallery', '#/avatar-list', '#/home', '#/explore'].includes(initialRoute)) {
       document.documentElement.style.backgroundColor = '#000';
     }
   </script>
-  <script src="hero-media-start.js?v=4"></script>
-  <script src="guest-discovery-start.js?v=13"></script>
+  <script src="hero-media-start.js?v=10"></script>
+  <script src="guest-discovery-start.js?v=22"></script>
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="hauau - HOW•ARE•U - Your AI Assistant.">
 
@@ -84,6 +140,32 @@
       #section-start header svg { width:24px; justify-self:center; }
       #section-start header a, #section-start header button { display:grid; place-items:center; height:48px; color:inherit; }
       #section-start header button { cursor:pointer; border:0; background:none; }
+      /* The first paint and the interactive web profile use these same elements. */
+      @font-face { font-family:HauauProfile; src:url('assets/assets/fonts/PlusJakartaSans.ttf') format('truetype'); font-weight:200 800; font-display:block; }
+      [data-profile-part] { box-sizing:border-box; display:flow-root; margin:0; user-select:text; -webkit-user-select:text; color:#ccc; text-align:start; font:400 14px/20px HauauProfile,sans-serif; letter-spacing:.25px; overflow-wrap:anywhere; text-size-adjust:100%; -webkit-text-size-adjust:100%; }
+      [data-profile-part=title] { display:grid; height:56px; place-content:center; text-align:center; font-size:20px; font-weight:700; line-height:26px; letter-spacing:0; color:white; }
+      [data-profile-part] h2 { margin:0; font:600 16px/22px HauauProfile,sans-serif; letter-spacing:.25px; }
+      [data-profile-part=personal] > div { display:flex; align-items:center; justify-content:space-between; min-height:32px; }
+      [data-profile-part=personal] p { margin:0; }
+      [data-profile-part] [data-name] { font-weight:600; }
+      [data-profile-part] small { display:block; font-size:12px; line-height:16px; letter-spacing:.4px; }
+      [data-profile-part] button { appearance:none; border:none; margin:0; cursor:pointer; }
+      [data-profile-part] button:disabled { cursor:default; opacity:1; }
+      [data-profile-part] [data-edit-personal] { flex:none; width:32px; height:32px; display:grid; place-items:center; padding:0; background:transparent; color:#ff2ec8; }
+      [data-profile-part] [data-edit-personal] svg { width:18px; height:18px; fill:currentColor; }
+      [data-profile-part] [data-seller-summary] small { margin-top:4px; color:#ef9a9a; }
+      [data-profile-part] [data-seller-summary][data-connected=true] small { color:#a5d6a7; }
+      [data-profile-part] [data-seller-summary] div { display:flex; gap:14px; align-items:center; margin-top:16px; }
+      [data-profile-part] [data-seller-summary] b { font-size:17px; font-weight:700; line-height:24px; }
+      [data-profile-part] [data-connect] { border-radius:99px; padding:6px 14px; background:white; font:400 14px/20px HauauProfile,sans-serif; letter-spacing:.1px; }
+      [data-profile-part] [data-connect] span { background:linear-gradient(to right,#e91e63,#8ab4f8,#00e5ff); background-clip:text; -webkit-text-fill-color:transparent; }
+      [data-profile-part] [hidden] { display:none; }
+      #section-start [data-profile-preview] { padding:8px 16px 24px; }
+      #section-start [data-profile-row] { display:flex; align-items:flex-start; gap:14px; margin-bottom:24px; }
+      #section-start [data-profile-row] > div:first-child { flex:1; min-width:0; }
+      #section-start [data-profile-photo] { flex:none; width:60px; height:107px; border-radius:8px; overflow:hidden; background:#121212; }
+      #section-start [data-profile-photo] img { width:100%; height:100%; object-fit:cover; display:block; }
+      #section-start [data-profile-photo] img[hidden] { display:none; }
       @font-face { font-family:'Plus Jakarta Sans'; src:url('assets/assets/fonts/PlusJakartaSans.ttf') format('truetype'); font-weight:200 800; font-display:swap; }
       @font-face { font-family:'Plus Jakarta Sans'; src:url('assets/assets/fonts/PlusJakartaSans-Italic.ttf') format('truetype'); font-weight:200 800; font-style:italic; font-display:block; }
       #home-start, .hauau-avatar-list { position:fixed; inset:0; z-index:10; overflow:auto; color:white; font:16px 'Plus Jakarta Sans',sans-serif; }
@@ -103,7 +185,20 @@
       #home-start [data-guest-preview] footer { position:absolute; inset:auto 0 0; padding:24px 60px 10px 12px; background:linear-gradient(transparent,#000b); }
       #home-start [data-guest-preview] span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
       #home-start [data-home-menu] { z-index:1; }
+      #home-start[data-public-avatar], #home-start[data-public-avatar] main { overflow:clip; }
+      #home-start[data-public-avatar] main { height:100%; min-height:0; }
+      #home-start[data-public-avatar] [data-guest-preview] :is(video,img:not([hidden])) { display:block; }
+      #home-start[data-public-avatar] [data-guest-preview]::after { content:""; position:absolute; inset:34% 0 0; pointer-events:none; background:linear-gradient(to top,#000000f0, #0006 52%, transparent); }
+      #home-start[data-public-avatar] [data-guest-preview] footer { z-index:2; inset:auto 0 0; height:78px; padding:0; background:none; }
+      #home-start[data-public-avatar] footer iframe { position:absolute; inset-block:0; inset-inline:0 60px; width:calc(100% - 60px); height:100%; border:0; pointer-events:auto; }
+      #home-start [data-start-rail] { position:absolute; inset-inline-end:8px; bottom:78px; width:48px; display:flex; flex-direction:column; align-items:center; z-index:2; pointer-events:auto; }
+      #home-start [data-start-rail] iframe { display:block; width:48px; border:0; }
+      #home-start [data-start-rail] button { display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; background:transparent; color:white; cursor:pointer; }
+      #home-start [data-start-rail] button[data-shortcut=fanclub] { position:relative; margin-top:10px; }
+      #home-start [data-start-rail] svg { width:24px; height:24px; fill:currentColor; }
+      #home-start [data-start-rail] img { position:absolute; width:28px; height:28px; box-sizing:border-box; border:1.5px solid white; border-radius:50%; object-fit:cover; }
       #home-start[data-discovery] main { padding-bottom:0; }
+      body:has(> .hauau-start-nav:not([hidden])) #home-start[data-public-avatar] { bottom:calc(64px + env(safe-area-inset-bottom,0px)); }
       #home-start[data-discovery] [data-directory-content]:empty::after { content:none; }
       #home-start[data-discovery]:has([data-guest-preview][hidden]) { visibility:hidden; }
       #home-start h1 { color:rgba(255,255,255,.9); font-size:24px; line-height:1.4; letter-spacing:.25px; margin:32px 0 16px; }
@@ -204,9 +299,7 @@
   
   </style>
   <title>hauau - HOW•ARE•U</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
-  <link rel="preload" href="avatar-list-start.js?navigation=19" as="script">
+  <link rel="preload" href="avatar-list-start.js?navigation=27" as="script">
   <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="manifest" href="manifest.json">
@@ -232,6 +325,11 @@
       <div hidden data-pages><button type="button" data-list-action="previous">‹</button> <span></span> <button type="button" data-list-action="next">›</button></div>
     </main>
   </template>
+  <template id="avatar-rail-start">
+    <button type="button" data-shortcut="timeline" aria-label="Timeline"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M23 8c0 1.1-.9 2-2 2-.18 0-.35-.02-.51-.07l-3.56 3.55A2 2 0 1 1 13 14c0-.18.02-.35.07-.51l-2.55-2.55a2 2 0 0 1-1.04 0l-4.55 4.55A2 2 0 1 1 3 14c.18 0 .35.02.51.07l4.55-4.55A2 2 0 1 1 12 9c0 .18-.02.35-.07.51l2.55 2.55a2 2 0 0 1 1.04 0l3.55-3.55A2 2 0 1 1 23 8Z"/></svg></button>
+    <iframe sandbox="allow-scripts allow-forms" title="hauau"></iframe>
+    <button type="button" data-shortcut="fanclub"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20m0 5a3 3 0 1 1 0 6 3 3 0 0 1 0-6m0 13a8 8 0 0 1-6.3-3.1c1-1.7 4-2.5 6.3-2.5s5.3.8 6.3 2.5A8 8 0 0 1 12 20"/></svg><img alt=""></button>
+  </template>
   <template id="home-intro">
     <main><button data-home-menu type="button" aria-haspopup="menu" aria-label="Menü"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
       <div data-directory-content></div>
@@ -251,19 +349,12 @@
     <a href="#/moments"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M19 2H7c-1.1 0-2 .9-2 2h14v12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-4 4H5c-1.1 0-2 .9-2 2v14l7-3 7 3V8c0-1.1-.9-2-2-2zm0 12.97l-5-2.14-5 2.14V8h10z"/><path d="M19 2H7c-1.1 0-2 .9-2 2h12c1.1 0 2 .9 2 2v12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-4 4H5c-1.1 0-2 .9-2 2v14l7-3 7 3V8c0-1.1-.9-2-2-2z"/></svg><span data-label="navigation.moments">Momente</span></a>
   </nav>
   <script>
-    const sectionLabels = {
-      '#/creator-landing.html': ['creatorLanding.heading', 'Meine Landingpages'],
-      '#/promotion.html': ['campaign.offers', 'Kampagnenangebote'],
-      '#/favorites': ['navigation.favorites', 'Favoriten'],
-      '#/moments': ['navigation.moments', 'Momente'],
-      '#/my-profile': ['profile', 'Mein Profil'],
-    };
     function mountSectionHeader(host, route) {
       const section = sectionLabels[route];
       if (!section || host.querySelector('header > strong')?.dataset.label === section[0]) return;
       const main = document.createElement('main');
-      main.innerHTML = route === '#/my-profile'
-        ? '<header><a data-start-profile-back href="#/home" aria-label="Zurück"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M20 12v-1H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20z"/></svg></a><strong></strong></header>'
+      main.innerHTML = section[0] === 'profile'
+        ? '<header><a data-start-profile-back href="#/home" aria-label="Zurück"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M20 12v-1H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20z"/></svg></a><strong data-profile-part="title"></strong></header>'
         : '<header><button type="button" data-section-menu aria-label="Menü"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button><strong></strong></header>';
       const title = main.querySelector('strong');
       title.dataset.label = section[0];
@@ -279,7 +370,8 @@
     (() => {
       const nav = document.querySelector('.hauau-start-nav');
       const tab = [...nav.children].find(link => link.hash === initialRoute);
-      const home = initialRoute === '#/home' || initialRoute === '#/explore';
+      const avatar = publicAvatarVisit();
+      const home = !!avatar || initialRoute === '#/home' || initialRoute === '#/explore';
       const params = new URLSearchParams(location.hash.split('?')[1]);
       const chat = initialRoute === '#/avatar-chat' && params.get('mode') === 'private' && params.get('avatarId');
       if (!(tab || home || chat || sectionLabels[initialRoute])) return;
@@ -308,7 +400,8 @@
       }
       host.id = home ? 'home-start' : initialRoute === '#/avatar-list' ? 'avatar-list-start' : 'section-start';
       if (home) {
-        if (initialRoute === '#/explore') host.dataset.discovery = '';
+        if (avatar || initialRoute === '#/explore') host.dataset.discovery = '';
+        if (avatar) host.dataset.publicAvatar = avatar;
         host.append(document.querySelector('#home-intro').content.cloneNode(true));
         syncHomeIntro(host);
         host.onclick = event => {
@@ -337,8 +430,8 @@
           host.dir = nav.dir = ['ar', 'he', 'fa'].includes(saved.code) ? 'rtl' : 'ltr';
         }
       } catch { /* A new tab uses the labels in the document. */ }
-      if (tab) tab.setAttribute('aria-current', 'page');
-      nav.hidden = initialRoute === '#/explore' || !returningOwnerShell;
+      if (tab || avatar) (tab || nav.firstElementChild).setAttribute('aria-current', 'page');
+      nav.hidden = initialRoute === '#/explore' || initialRoute === '#/seller-onboarding' || !(avatar ? returningAvatarMember() : returningOwnerShell);
       // Flutter checks the active account before opening the queued destination.
       nav.onclick = event => {
         const link = event.target.closest('a');
@@ -350,8 +443,8 @@
   </script>
   <script>window.hauauGuestShellReady?.();</script>
   <script src="owner-avatar-connection.js?v=2" defer></script>
-  <script src="private-chat-start.js?v=8" defer></script>
-  <script src="avatar-list-start.js?navigation=19" defer></script>
+  <script src="private-chat-start.js?v=9" defer></script>
+  <script src="avatar-list-start.js?navigation=27" defer></script>
   <script>
     function loadOnDemand(url, configure) {
       let pending;

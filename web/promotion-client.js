@@ -63,7 +63,7 @@ export function login(callback,{registration=false,labels=null,allowSignOut=true
     google.setCustomParameters({prompt:'select_account'});
     toggle=button('Konto registrieren',()=>{
       registering=!registering;
-      f.querySelector('h2').textContent=registering?'Hauau-Konto registrieren':'Anmelden';
+      f.querySelector('h2').textContent=registering?'hauau-Konto registrieren':'Anmelden';
       submit.textContent=registering?'Registrieren':'Anmelden';
       toggle.textContent=registering?'Zur Anmeldung':'Konto registrieren';
       f.password.autocomplete=registering?'new-password':'current-password';
@@ -88,7 +88,7 @@ export function login(callback,{registration=false,labels=null,allowSignOut=true
   const googleButton=button('Mit Google anmelden',()=>signInWithPopup(auth,google)),signout=allowSignOut?button('Abmelden',()=>signOut(auth)):null;
   f.append(googleButton);if(signout)el('account').append(signout);
   if(labels)f.refreshLanguage=()=>{
-    f.querySelector('h2').textContent=registering?t('createAccount','Hauau-Konto registrieren'):t('signIn','Anmelden');
+    f.querySelector('h2').textContent=registering?t('createAccount','hauau-Konto registrieren'):t('signIn','Anmelden');
     submit.textContent=registering?t('register','Registrieren'):t('signIn','Anmelden');
     if(toggle)toggle.textContent=registering?t('backToSignIn','Zur Anmeldung'):t('registerAccount','Konto registrieren');
     f.email.parentNode.firstChild.nodeValue=t('email','E-Mail');f.password.parentNode.firstChild.nodeValue=t('password','Passwort');
@@ -109,7 +109,7 @@ export function adminSession(callback,labels,endSession){
   async function show(user){
     if(user!==auth.currentUser)return;
     el('desk').hidden=true;el('menuToggle').hidden=true;el('adminLabel').hidden=true;
-    document.title='Hauau';verify.hidden=true;account.hidden=true;status('');
+    document.title='hauau';verify.hidden=true;account.hidden=true;status('');
     if(sessionUser&&sessionUser!==user?.uid)endSession();
     if(!user){
       location.replace('/#/sign-in');

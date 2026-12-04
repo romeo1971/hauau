@@ -1,9 +1,9 @@
 import {HttpsError} from 'firebase-functions/v2/https';
 import type Stripe from 'stripe';
-import {mediaKey} from './mediaPricing';
+import {currentMediaCurrency,mediaKey} from './mediaPricing';
 import {projectStripeOrigin} from './stripeEnvironment';
 import {documentExpansions,sessionDocument} from './campaignInvoices';
-import {euroProcessingCents,processingDescription} from './campaignCartAmounts';
+import {euroProcessingCents} from './campaignCartAmounts';
 
 const invalid = () => new HttpsError('invalid-argument', 'Ungültiger Testwarenkorb.');
 type Item = {position: number; name: string; cents: number; currency: string};
@@ -17,7 +17,7 @@ export async function campaignTestCheckout(stripe: Stripe, uid: string, origin: 
       !Array.isArray(data.items) || !data.items.length || data.items.length > 4) throw invalid();
   const positions = new Set<number>();
   const paidCurrency = data.items.find(item => item?.cents > 0)?.currency;
-  if (!paidCurrency || !/^[a-z]{3}$/.test(paidCurrency)) throw invalid();
+  if (!paidCurrency || !/^[a-z]{3}$/.test(paidCurrency)||data.session===undefined&&data.items.some(i=>!currentMediaCurrency(i?.currency??paidCurrency))) throw invalid();
   const lines = data.items.map(item => {
     if (!item || !Number.isInteger(item.position) || item.position < 1 || item.position > 4 ||
         positions.has(item.position) || typeof item.name !== 'string' || !item.name.trim() ||
@@ -32,24 +32,22 @@ export async function campaignTestCheckout(stripe: Stripe, uid: string, origin: 
   const amount = lines.reduce((sum, line) => sum + line.price_data.unit_amount, 0);
   if (!amount || (paidCurrency === 'eur' && amount < 50)) throw invalid();
   const reference = mediaKey(['admin-test', uid, origin, data.id, JSON.stringify(lines)]);
-  const processing=euroProcessingCents(amount,paidCurrency);
   const back = origin + '/kasse.html?preview=' + data.id;
   let session: Stripe.Checkout.Session;
   if (data.session !== undefined) {
     if (!/^cs_test_[A-Za-z0-9]{1,200}$/.test(data.session)) throw invalid();
     session = await stripe.checkout.sessions.retrieve(data.session,{expand:documentExpansions});
   } else {
-    if(processing&&data.expectedTotal!==amount+processing)throw invalid();
+    if(paidCurrency==='eur'&&data.expectedTotal!==amount)throw invalid();
     session = await stripe.checkout.sessions.create({
-      mode: 'payment', payment_method_types: ['card'], adaptive_pricing:{enabled:false}, line_items: [...lines,
-        ...(processing?[{quantity:1,price_data:{currency:paidCurrency,unit_amount:processing,product_data:{name:processingDescription}}}]:[])],
+      mode: 'payment', payment_method_types: ['card'], adaptive_pricing:{enabled:false}, line_items: lines,
       invoice_creation:{enabled:true},
-      metadata: {type: 'hauau_admin_test', reference, pricing:'eur-order-v1'},
+      metadata: {type: 'hauau_admin_test', reference, pricing:'product-price-v2'},
       success_url: back + '&test_session={CHECKOUT_SESSION_ID}', cancel_url: back
-    }, {idempotencyKey: 'eur-order-v1-'+reference});
+    }, {idempotencyKey: 'product-price-v2-'+reference});
   }
   if (session.livemode !== false || session.metadata?.type !== 'hauau_admin_test' ||
-      session.metadata.reference !== reference || session.amount_total !== amount+(session.metadata.pricing==='eur-order-v1'?processing:0) ||
+      session.metadata.reference !== reference || session.amount_total !== amount+(session.metadata.pricing==='eur-order-v1'?euroProcessingCents(amount,paidCurrency):0) ||
       session.currency !== paidCurrency) throw invalid();
   if (session.status === 'complete' && session.payment_status === 'paid') {
     const document=sessionDocument(session);

@@ -7,6 +7,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 void openOwnerMenuPage(Uri destination) {}
 
+Future<String?> releaseLocaleCatalog(String path) async => null;
+
 Widget profileImageScrollRegion(Widget child) => child;
 
 void replaceOwnerToolRoute(Uri page) {}
@@ -116,6 +118,13 @@ Future<FilePickerResult?> pickGuideFile(
 );
 
 String? getSessionStorage(String key) => null;
+void bindProfileReload(
+  String project,
+  String uid,
+  int login,
+  bool Function()? current,
+) {}
+Future<Uint8List?> readProfileThumbnail(String url) async => null;
 Stream<Map<String, dynamic>?>? watchPrivateChat(
   String project,
   String uid,
@@ -152,6 +161,24 @@ Stream<List<Map<String, dynamic>>?>? subscribeAvatarRows(
 ) => null;
 
 Stream<bool> get browserConnectivity => Stream.value(true);
+bool get usesBrowserProfile => false;
+
+class BrowserProfilePart extends StatelessWidget {
+  const BrowserProfilePart({
+    super.key,
+    required this.part,
+    required this.data,
+    required this.initialHeight,
+    this.onAction,
+  });
+  final String part;
+  final Map<String, Object?> data;
+  final double initialHeight;
+  final VoidCallback? onAction;
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+}
+
 bool get usesHtmlAvatarList => false;
 
 class BrowserAvatarList extends StatelessWidget {
@@ -170,15 +197,15 @@ String? get avatarListStartGuide => null;
 String? get avatarListStartAction => null;
 void rememberGuestMedia(String id, String? photo, String? video, bool photos) {}
 Map<String, dynamic>? guestFeedResume(String id) => null;
-String? get guestFeedInitial => null;
-String? get guestFeedSelected => null;
+String? guestFeedInitial([String? avatar]) => null;
+String? guestFeedSelected([String? avatar]) => null;
 bool openGuestShare(String id, Uri url, VoidCallback returned) => false;
 void reattachComposerVideo(String avatarId, String? url) {}
 String guestFeedPoster(String url) => url;
 void selectGuestFeedAvatar(String id) {}
 void rememberGuestClip(String id, String url) {}
-Stream<bool>? watchGuestFeed(String project) => null;
-Future<Map<String, dynamic>> readGuestFeed(String? after) =>
+Stream<bool>? watchGuestFeed(String project, [String? avatar]) => null;
+Future<Map<String, dynamic>> readGuestFeed(String? after, [String? avatar]) =>
     throw UnsupportedError('Browser feed');
 
 bool get hasHomeStart => false;

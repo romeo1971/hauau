@@ -29,6 +29,30 @@ async function status(user, method, path, fields) {
   return response.status;
 }
 const mediaStamp = {fieldPath:'mediaCreatedAt',setToServerValue:'REQUEST_TIME'};
+const rightsStamp={fieldPath:'rightsAt',setToServerValue:'REQUEST_TIME'};
+const restName=path=>'projects/'+project+'/databases/(default)/documents/'+path;
+function restFields(row){
+  return Object.fromEntries(Object.entries(row).map(([k,v])=>[k,typeof v==='boolean'?{booleanValue:v}:
+    typeof v==='number'?{integerValue:String(v)}:{stringValue:v}]));
+}
+function mediaDeclaration(target,source,mode,id=require('node:crypto').randomUUID()){
+  const marker={rightsReceipt:id,rightsUid:owner.uid,rightsMode:mode};
+  const text=require('../assets/lang/de.json')['seller.mediaRights'];
+  return {marker,path:'users/'+owner.uid+'/mediaDeclarations/'+id,
+    proof:{...marker,target,source,version:'media-rights-v1',locale:'de',text,statement:text,accepted:true}};
+}
+function declaredMediaWrites(path,url,price=0){
+  const declaration=mediaDeclaration(path,url,price?'paid':'free');
+  return [
+    {update:{name:restName(declaration.path),fields:restFields({...declaration.proof,url})},updateTransforms:[rightsStamp]},
+    {update:{name:restName(path),fields:restFields({...declaration.marker,url,price})},updateTransforms:[rightsStamp,mediaStamp]},
+  ];
+}
+function savedRightsFields(row){
+  return {...restFields({rightsReceipt:row.rightsReceipt,rightsUid:row.rightsUid,rightsMode:row.rightsMode}),
+    rightsAt:{timestampValue:new Date(row.rightsAt.seconds*1000).toISOString().replace('.000Z','.'+
+      String(row.rightsAt.nanoseconds).padStart(9,'0')+'Z')}};
+}
 async function writeAsOwner(...writes) {
   return fetch(base.slice(0,-1)+':commit',{method:'POST',
     headers:{'content-type':'application/json',authorization:'Bearer '+owner.token},
@@ -65,8 +89,10 @@ async function ownerUpload(path, markers = {}, body = 'local image bytes') {
 }
 const privateId = 'access-private', publicId = 'access-public', legacyId='access-legacy';
 test('owner can set and clear an alternate credit price, but cannot store zero, fractions or unsafe amounts', async () => {
-  const media = db.collection('avatars').doc(privateId).collection('audios').doc('yen-price');
-  await media.create({price:3,currency:'¥',mediaCreatedAt:new Date()});
+  const media = db.collection('avatars').doc(privateId).collection('audios').doc('usd-price');
+  await db.doc('users/'+owner.uid).set({sellerDeclaration:{version:'seller-professional-v1',feeVersion:'seller-fees-v4'}},{merge:true});
+  await media.create({price:3,currency:'USD',url:'local-fixture',rightsUid:owner.uid,rightsMode:'paid',
+    rightsReceipt:'test-sale-rights',mediaCreatedAt:new Date()});
   const name='projects/'+project+'/databases/(default)/documents/'+media.path;
   const change = (value, stamped = true) => writeAsOwner({update:{name,fields:{creditPriceEurCents:value}},
     updateMask:{fieldPaths:['creditPriceEurCents']}, ...(stamped && {updateTransforms:[
@@ -151,11 +177,11 @@ test('an owner may create, edit and delete each kind of medium; foreign mappings
     assert.equal(await status(owner,'GET',path),200);
     assert.equal(await status(reader,'GET',path),403);
     assert.equal(await status(reader,'DELETE',path),403);
-    assert.equal(await status(owner,'PATCH',path,{price:2,currency:'EUR',isFree:false}),200);
+    assert.equal(await status(owner,'PATCH',path,{price:2,currency:'EUR',isFree:false}),403,'legacy media needs a sale-rights declaration');
     assert.equal(await status(owner,'DELETE',path),200);
     assert.equal(await status(owner,'PATCH',path,{url:'restored'}),403);
     const name='projects/'+project+'/databases/(default)/documents/'+path;
-    const create=()=>writeAsOwner({update:{name,fields:{url:{stringValue:'restored'}}},updateTransforms:[mediaStamp]});
+    const create=()=>writeAsOwner(...declaredMediaWrites(path,'restored',1));
     const price=(stamp,amount)=>writeAsOwner({update:{name,fields:{
       price:{integerValue:String(amount)},mediaCreatedAt:{timestampValue:stamp}}},
       updateMask:{fieldPaths:['price','mediaCreatedAt']},currentDocument:{exists:true},
@@ -275,7 +301,8 @@ test('published profile link, paid preview and purchased copy still deliver the 
     avatar.update({avatarImageUrl:profileUrl}),
     list.set({weeklySchedules:[{weekday:new Date().getUTCDay() || 7}]}),
     list.collection('timelineAssets').doc('item').set(item),list.collection('timelineItems').doc('item').set(item),
-    image.set({url:sourceUrl,thumbUrl:sourceUrl,price:1,originalFileName:'print.png'}),
+    image.set({...local('./test/localMediaStripe.cjs').localSaleRights(owner.uid),
+      url:sourceUrl,storagePath:source.name,thumbUrl:sourceUrl,price:1,originalFileName:'print.png'}),
     db.doc('users/'+owner.uid).set(party,{merge:true}),
     db.doc('users/'+reader.uid).set({walletVersion:2,credits:250},{merge:true})
   ]);
@@ -290,6 +317,7 @@ test('published profile link, paid preview and purchased copy still deliver the 
   assert.equal(profile.status,200);
   assert.deepEqual(Buffer.from(await profile.arrayBuffer()),profileBytes);
   const data = {avatarId:avatar.id,mediaType:'image',mediaId:image.id,documentId:image.id,playlistId:list.id,itemId:'item'};
+  await local('./test/music_rights_fixture.cjs').declareFixtureMusicRights({...data,expectedUrl:sourceUrl,sellerId:owner.uid},{kind:'noMusic'});
   const context = {auth:{uid:reader.uid}};
   const offers = await getMediaTimelineOffers.run({avatarId:avatar.id},context);
   assert.equal(offers.length,1);
@@ -355,7 +383,7 @@ test('revision journal recovers after restart and keeps published and independen
   const fields = row => Object.fromEntries(Object.entries(row).map(([k,v])=>[k,{stringValue:v}]));
   const name = ref => 'projects/'+project+'/databases/(default)/documents/'+ref.path;
   const response = await fetch(base.slice(0,-1)+':commit',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+owner.token},
-    body:JSON.stringify({writes:[{update:{name:name(target),fields:fields({id:'historical',url:'gs://'+storage.name+'/'+success.crop})},updateTransforms:[mediaStamp]},
+    body:JSON.stringify({writes:[...declaredMediaWrites(target.path,'gs://'+storage.name+'/'+success.crop),
       {update:{name:name(success.job),fields:fields({state:'published'})},updateMask:{fieldPaths:['state']}}]})});
   assert.equal(response.status,200);
   assert.equal(await status(owner,'DELETE',success.job.path),403);
@@ -376,7 +404,12 @@ test('gallery originals bind bytes and identity; cancelled transfers release onl
     const data = {...markers,state:'pending',id,avatarId:source.id,storagePath:path,bucket:storage.name,
       createdAt:Date.now(),originalFileName:'Original.jpg',byteLength:payload.length,
       contentMd5:createHash('md5').update(payload).digest('base64'), ...settings};
-    await job.set(data);
+    const declaration=mediaDeclaration(source.path+'/images/'+id,path,'free',id);
+    const stamp=local('firebase-admin/firestore').Timestamp.now();
+    const batch=db.batch();
+    batch.create(db.doc(declaration.path),{...declaration.proof,rightsAt:stamp,checksum:data.contentMd5});
+    batch.create(job,{...data,...declaration.marker,rightsAt:stamp});
+    await batch.commit();
     assert.equal(await ownerUpload(path,{...markers,firebaseStorageDownloadTokens:require('node:crypto').randomUUID()},payload),200,'marked upload');
     return {job,path,markers};
   }
@@ -408,6 +441,7 @@ test('gallery originals bind bytes and identity; cancelled transfers release onl
   const docName = path => 'projects/'+project+'/databases/(default)/documents/'+path;
   const publishProfile = {update:{name:docName(avatar.path+'/images/'+profile.job.id),fields:{
     id:{stringValue:profile.job.id},url:{stringValue:profileUrl},storagePath:{stringValue:profile.path},
+    ...savedRightsFields(profileRow),
     createdAt:{integerValue:String(profileRow.createdAt)}}},updateTransforms:[mediaStamp]};
   const finishProfile = {delete:docName(profile.job.path)};
   assert.equal((await writeAsOwner(publishProfile,finishProfile)).status,403,'profile slot required');
@@ -466,9 +500,10 @@ test('gallery originals bind bytes and identity; cancelled transfers release onl
   const published=await prepare('published-image');
   const name = ref => 'projects/'+project+'/databases/(default)/documents/'+ref.path;
   const target=avatar.collection('images').doc(published.job.id);
+  const saved=(await published.job.get()).data();
   const commit=await fetch(base.slice(0,-1)+':commit',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+owner.token},
     body:JSON.stringify({writes:[{update:{name:name(target),fields:{id:{stringValue:target.id},url:{stringValue:'gs://'+storage.name+'/'+published.path},storagePath:{stringValue:published.path},
-      createdAt:{integerValue:String((await published.job.get()).get('createdAt'))}}},updateTransforms:[mediaStamp]},{delete:name(published.job)}]})});
+      ...savedRightsFields(saved),createdAt:{integerValue:String(saved.createdAt)}}},updateTransforms:[mediaStamp]},{delete:name(published.job)}]})});
   assert.equal(commit.status,200,'atomic publication consumes intent');
   assert.equal(await storageStatus(owner,'DELETE',published.path),403,'direct deletion cannot bypass reference checks');
   const removed=await target.get();

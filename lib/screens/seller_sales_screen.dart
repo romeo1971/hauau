@@ -16,7 +16,6 @@ class SellerSalesScreen extends StatefulWidget {
 }
 
 class _SellerSalesScreenState extends State<SellerSalesScreen> {
-  final _dateFormat = DateFormat('dd.MM.yyyy HH:mm');
   String? _selectedAvatarId; // null = alle Avatare
   Map<String, String> _avatars = {}; // avatarId → name
 
@@ -60,9 +59,9 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
           icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () => Navigator.pop(context),
         ),
-        title: const Text(
-          'Meine Verkäufe',
-          style: TextStyle(color: Colors.white, fontSize: 20),
+        title: Text(
+          context.watch<LocalizationService>().t('wallet.mySales'),
+          style: const TextStyle(color: Colors.white, fontSize: 20),
         ),
         actions: [
           // Avatar Filter
@@ -134,21 +133,66 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
             padding: const EdgeInsets.all(16),
             itemCount: sales.length,
             itemBuilder: (context, index) {
-              return _buildSaleCard(sales[index]);
+              final sale = sales[index];
+              return SellerSaleCard(
+                key: ValueKey(sale.id),
+                sale: sale,
+                avatarName: _avatars[sale.avatarId] ?? 'Unbekannt',
+              );
             },
           );
         },
       ),
     );
   }
+}
 
-  Widget _buildSaleCard(Sale sale) {
+class SellerSaleCard extends StatelessWidget {
+  const SellerSaleCard({
+    super.key,
+    required this.sale,
+    required this.avatarName,
+  });
+
+  final Sale sale;
+  final String avatarName;
+  static final _dateFormat = DateFormat('dd.MM.yyyy HH:mm');
+
+  @override
+  Widget build(BuildContext context) {
     final locale = context.watch<LocalizationService>();
     final money = NumberFormat.simpleCurrency(
       locale: locale.activeCode,
       name: 'EUR',
     );
-    final avatarName = _avatars[sale.avatarId] ?? 'Unbekannt';
+
+    final connect = sale.payoutMethod == 'stripe_connect';
+    final direct = sale.payoutMethod == 'stripe_direct';
+    final preciseMoney = NumberFormat.currency(
+      locale: locale.activeCode,
+      symbol: money.currencySymbol,
+      decimalDigits: 6,
+    )..minimumFractionDigits = 2;
+    final reserve =
+        sale.adjustedLicenseReserveCents ?? sale.licenseReserveCents;
+    final platformFee =
+        sale.adjustedPlatformFeeCents ?? (sale.platformFee * 100).round();
+    final stripeFee =
+        sale.adjustedStripeFeeCents ?? ((sale.stripeFee ?? 0) * 100).round();
+    final transferLabel = switch (sale.transferStatus) {
+      'transferred' => 'wallet.sent',
+      'adjusted' || 'uncovered' => 'wallet.adjustment',
+      'review' => 'wallet.unavailable',
+      'no_transfer' => 'wallet.net',
+      _ => 'facts.status.pending',
+    };
+    Widget amountRow(String label, double value, {bool exact = false}) => Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Expanded(child: Text(label)),
+        Text((exact ? preciseMoney : money).format(value)),
+      ],
+    );
 
     return Container(
       margin: const EdgeInsets.only(bottom: 16),
@@ -205,13 +249,14 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    Text(
-                      '${sale.stripeFee == null ? sale.credits : (sale.sellerEarnings * 100).round()} Credits',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.6),
-                        fontSize: 12,
+                    if (!connect && !direct)
+                      Text(
+                        '${sale.stripeFee == null ? sale.credits : (sale.sellerEarnings * 100).round()} Credits',
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.6),
+                          fontSize: 12,
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ],
@@ -227,16 +272,86 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
               ),
             ),
             const SizedBox(height: 8),
-            if (sale.stripeFee != null) ...[
-              Text('${locale.t('wallet.gross')}  ${money.format(sale.amount)}'),
-              Text(
-                '${locale.t('wallet.processingFee')}  ${money.format(sale.adjustedStripeFeeCents == null ? sale.stripeFee! : sale.adjustedStripeFeeCents! / 100)}',
+            amountRow(locale.t('wallet.gross'), sale.amount),
+            if (sale.reversedGrossCents != 0)
+              amountRow(
+                locale.t('wallet.reversal'),
+                -sale.reversedGrossCents / 100,
               ),
-              if (sale.reversedGrossCents != 0)
-                Text(
-                  '${locale.t('wallet.reversal')}  ${money.format(sale.reversedGrossCents / 100)}',
+            amountRow('hauau', -platformFee / 100),
+            if (reserve != null && reserve != 0)
+              amountRow(locale.t('wallet.musicLicenseRounded'), -reserve / 100),
+            if (sale.stripeFee != null)
+              amountRow(locale.t('wallet.processingFee'), -stripeFee / 100),
+            if ((sale.feeCurrencyAdjustmentCents ?? 0) != 0)
+              amountRow(
+                locale.t('wallet.currencyAdjustment'),
+                -sale.feeCurrencyAdjustmentCents! / 100,
+              ),
+            if (direct) amountRow(locale.t('wallet.net'), sale.sellerEarnings),
+            if (connect) ...[
+              amountRow(
+                locale.t('wallet.net'),
+                (sale.transferredCents ?? 0) / 100,
+              ),
+              if (sale.transferStatus != 'no_transfer')
+                Text(locale.t(transferLabel)),
+              if (sale.uncoveredCents > 0)
+                amountRow(
+                  locale.t('wallet.uncoveredAmount'),
+                  -sale.uncoveredCents / 100,
                 ),
             ],
+            if (sale.commissionExactMicros != null)
+              ExpansionTile(
+                key: PageStorageKey('sale-fees-${sale.id}'),
+                title: Text(locale.t('wallet.feeDetails')),
+                tilePadding: EdgeInsets.zero,
+                dense: true,
+                shape: const Border(),
+                children: [
+                  amountRow(
+                    'hauau',
+                    sale.commissionExactMicros! / 1000000,
+                    exact: true,
+                  ),
+                  amountRow(
+                    '${locale.t('wallet.roundingRevenue')} (hauau)',
+                    (sale.commissionRoundingMicros ?? 0) / 1000000,
+                    exact: true,
+                  ),
+                  if ((sale.licenseLiabilityMicros ?? 0) > 0) ...[
+                    amountRow(
+                      'GEMA',
+                      sale.licenseLiabilityMicros! / 1000000,
+                      exact: true,
+                    ),
+                    amountRow(
+                      '${locale.t('wallet.roundingRevenue')} (GEMA)',
+                      (sale.licenseRoundingMicros ?? 0) / 1000000,
+                      exact: true,
+                    ),
+                  ],
+                  if ((sale.feeCurrencyAdjustmentMicros ?? 0) != 0)
+                    amountRow(
+                      locale.t('wallet.currencyAdjustment'),
+                      sale.feeCurrencyAdjustmentMicros! / 1000000,
+                      exact: true,
+                    ),
+                  if (sale.chargeAmountMinor != null &&
+                      sale.chargeCurrency != null &&
+                      sale.chargeCurrency != 'eur')
+                    Text(
+                      '${locale.t('wallet.gross')} · ${NumberFormat.currency(locale: locale.activeCode, name: sale.chargeCurrency!.toUpperCase()).format(sale.chargeAmountMinor! / (sale.chargeCurrency == 'jpy' ? 1 : 100))}',
+                    ),
+                  if (sale.referenceDate != null &&
+                      sale.unitsPerEuroMicros != null)
+                    Text(
+                      'ECB · ${sale.referenceDate} · 1 EUR = ${NumberFormat('0.######', locale.activeCode).format(sale.unitsPerEuroMicros! / 1000000)} ${sale.chargeCurrency?.toUpperCase()}',
+                    ),
+                ],
+              ),
+            const SizedBox(height: 8),
             // Details
             Row(
               children: [
@@ -250,20 +365,6 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
                   _dateFormat.format(sale.createdAt),
                   style: TextStyle(
                     color: Colors.white.withValues(alpha: 0.6),
-                    fontSize: 13,
-                  ),
-                ),
-                const SizedBox(width: 16),
-                Icon(
-                  Icons.remove_circle_outline,
-                  size: 14,
-                  color: Colors.red.withValues(alpha: 0.8),
-                ),
-                const SizedBox(width: 4),
-                Text(
-                  'Hauau  ${money.format(sale.adjustedPlatformFeeCents == null ? sale.platformFee : sale.adjustedPlatformFeeCents! / 100)}',
-                  style: TextStyle(
-                    color: Colors.red.withValues(alpha: 0.8),
                     fontSize: 13,
                   ),
                 ),

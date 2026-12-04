@@ -124,7 +124,7 @@ exports.generateVideoPreview = (0, firestore_2.onDocumentWritten)({
         return;
     const { avatarId, mediaId, documentId, version } = task.data();
     const read = () => db.runTransaction(async (tx) => {
-        const offer = await (0, mediaPricing_1.readMediaOffer)(tx, { avatarId, mediaId, documentId, mediaType: 'video' });
+        const offer = await (0, mediaPricing_1.readMediaOffer)(tx, { avatarId, mediaId, documentId, mediaType: 'video' }, 'historical');
         if (offer.avatar.get('deleting') || (0, campaignSeats_1.sourceVersion)(offer) !== version)
             throw new ObsoleteVideo();
         return offer;

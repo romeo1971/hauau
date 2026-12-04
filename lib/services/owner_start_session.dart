@@ -167,7 +167,9 @@ class OwnerStartSession {
       final saved = DateTime.fromMillisecondsSinceEpoch(entry['at'] as int);
       if (entry['uid'] == owner.uid &&
           entry['login'] == owner.login &&
-          !saved.isAfter(_now())) {
+          !saved.isAfter(_now()) &&
+          (part != 'personal' ||
+              _now().difference(saved) < const Duration(hours: 1))) {
         return entry['data'];
       }
     } catch (_) {
@@ -216,6 +218,51 @@ class OwnerStartSession {
 
   void invalidateProfile() {
     if (isCurrent) _removeStorage('${_prefix}profile');
+  }
+
+  Map<String, dynamic>? get personal {
+    final value = _read('personal');
+    return value is Map<String, dynamic> ? value : null;
+  }
+
+  void rememberPersonal(Map<String, dynamic>? value) {
+    if (!isCurrent) return;
+    if (value == null ||
+        value['profileImageUrl'] != personal?['profileImageUrl']) {
+      _removeStorage('${_prefix}personalPhoto');
+    }
+    if (value == null) {
+      _removeStorage('${_prefix}personal');
+    } else {
+      _write('personal', value);
+    }
+    web.bindProfileReload(
+      owner.project,
+      owner.uid,
+      owner.login!,
+      value == null ? null : () => isCurrent,
+    );
+  }
+
+  Uint8List? personalPhoto(String url) {
+    final photo = _read('personalPhoto');
+    if (personal?['profileImageUrl'] != url ||
+        photo is! Map ||
+        photo['url'] != url ||
+        photo['jpeg'] is! String) {
+      return null;
+    }
+    try {
+      return base64Decode(photo['jpeg'] as String);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  void rememberPersonalPhoto(String url, Uint8List bytes) {
+    if (personal?['profileImageUrl'] == url && bytes.length < 64000) {
+      _write('personalPhoto', {'url': url, 'jpeg': base64Encode(bytes)});
+    }
   }
 
   ({String key, Uint8List bytes})? listPortrait(String avatarId) {
@@ -289,6 +336,11 @@ class OwnerStartSession {
 
   void _purge() {
     _dropOldPortraits(const {});
+    if (owner.login case final login?) {
+      web.bindProfileReload(owner.project, owner.uid, login, null);
+    }
+    _removeStorage('${_prefix}personal');
+    _removeStorage('${_prefix}personalPhoto');
     _removeStorage('${_prefix}profile');
     _removeStorage('${_prefix}list');
     _removeStorage('${_prefix}position');

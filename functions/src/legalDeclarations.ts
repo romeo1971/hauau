@@ -32,7 +32,7 @@ const dateTime = (ms:number) => new Intl.DateTimeFormat('de-DE',{
 export function declarationReceipt(id:string, data:ReturnType<typeof declarationInput>, at:number) {
   const withdrawal = data.kind === 'withdrawal';
   return [
-    'Hauau · Eingangsbestätigung', 'Vorgang '+id, 'Eingegangen am '+dateTime(at),
+    'hauau · Eingangsbestätigung', 'Vorgang '+id, 'Eingegangen am '+dateTime(at),
     '', withdrawal ? 'Hiermit widerrufe ich meinen Vertrag.' :
       'Hiermit kündige ich meinen Vertrag '+(data.extraordinary?'außerordentlich.':'ordentlich.'),
     'Vertrag / Bestellung: '+data.contract, 'Erklärende Person: '+data.name,
@@ -40,7 +40,7 @@ export function declarationReceipt(id:string, data:ReturnType<typeof declaration
     'Bestätigt über die Schaltfläche am angegebenen Zeitpunkt. Zustellung: persönliche Textdatei in diesem Browser.',
     ...(!withdrawal ? ['Gewünschtes Vertragsende: '+(data.requestedDate || 'zum nächstmöglichen Zeitpunkt'),
       ...(data.reason ? ['Begründung: '+data.reason] : [])] : []),
-    '', 'Hauau hat diese Erklärung zum angegebenen Zeitpunkt erhalten. Bitte bewahre die Bestätigung auf.',
+    '', 'hauau hat diese Erklärung zum angegebenen Zeitpunkt erhalten. Bitte bewahre die Bestätigung auf.',
     'Rückfragen: support@hauau.de',
   ].join('\n');
 }

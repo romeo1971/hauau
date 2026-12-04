@@ -4,6 +4,7 @@ import '../models/media_models.dart';
 import 'media_price_amount.dart';
 import '../services/localization_service.dart';
 import '../services/timeline_cart.dart';
+import '../services/media_purchase_service.dart';
 import '../theme/app_theme.dart';
 import 'media/timeline_media_overlay.dart';
 
@@ -59,7 +60,7 @@ Future<bool> confirmTimelineRemoval(
       content: Text(
         loc.t(
           'campaignShop.confirmRemoveFile',
-          params: {'name': item.media.fileName},
+          params: {'name': item.offer.title},
         ),
       ),
       actions: [
@@ -122,6 +123,10 @@ class TimelineSelectAll extends StatelessWidget {
 
 class TimelineProductRow extends StatelessWidget {
   final TimelineCartItem item;
+  final String? convertedPrice;
+  final int? listPosition;
+  final Widget? Function(Map<String, dynamic>, int)? buildMemberOffer;
+  final ValueChanged<bool>? onBundleExpanded;
   final bool cash, showBothPrices, processing;
   final bool? selected;
   final ValueChanged<bool>? onSelect;
@@ -129,6 +134,10 @@ class TimelineProductRow extends StatelessWidget {
   const TimelineProductRow({
     super.key,
     required this.item,
+    this.convertedPrice,
+    this.listPosition,
+    this.buildMemberOffer,
+    this.onBundleExpanded,
     required this.cash,
     this.showBothPrices = false,
     this.selected,
@@ -140,16 +149,19 @@ class TimelineProductRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final loc = context.watch<LocalizationService>();
-    final media = item.media, photo = item.avatarPhoto;
-    final credits = media.priceInCredits;
+    final offer = item.offer;
+    final credits = offer.credits;
     final showCreditLine = showBothPrices && !item.free && credits != null;
     const lineHeight = 32.0;
     final showCash = cash || showBothPrices;
-    final price = item.free
+    final originalPrice = item.free
         ? loc.t('gallery.price.free')
         : showCash
-        ? localizedMediaAmount(media.price ?? 0, media.currency, loc)
+        ? localizedMediaAmount(offer.price, offer.currency, loc)
         : '${credits ?? '—'} ${loc.t('campaignShop.creditUnit')}';
+    final price = convertedPrice == null
+        ? originalPrice
+        : '$originalPrice → $convertedPrice';
     final available =
         item.sellerReady &&
         (showBothPrices
@@ -158,6 +170,202 @@ class TimelineProductRow extends StatelessWidget {
             ? item.cardAvailable
             : credits != null);
     final small = Theme.of(context).textTheme.bodySmall;
+    final date = switch (offer) {
+      TimelineMediaOffer(:final media) => DateTime.tryParse(
+        media.releaseDate ?? '',
+      ),
+      TimelineBundleOffer(:final occurrence) =>
+        occurrence['releaseDate'] is String
+            ? DateTime.tryParse(occurrence['releaseDate'])
+            : occurrence['publishedAt'] is int
+            ? DateTime.fromMillisecondsSinceEpoch(occurrence['publishedAt'])
+            : null,
+    };
+    final explicit = switch (offer) {
+      TimelineMediaOffer(:final media) => media.explicitContent,
+      TimelineBundleOffer(:final members) => members.any(
+        (m) => m['explicitContent'] == true,
+      ),
+    };
+    final releaseInfo = [
+      if (explicit) loc.t('release.explicit'),
+      if (offer.occurrence['musicTdmReserved'] == true)
+        "${loc.t('campaignShop.musicTdm')} · kontakt@gema.de",
+      if (date != null)
+        '${loc.t('release.date')} ${MaterialLocalizations.of(context).formatCompactDate(date)}',
+      if (!item.free && item.seller?['kind'] == 'trader')
+        [
+          loc.t('seller.commercialTrader'),
+          if (item.seller?['name'] case String name) name,
+        ].join(' · '),
+    ].join(' · ');
+    if (offer is TimelineBundleOffer) {
+      return ExpansionTile(
+        key: PageStorageKey(offer.key),
+        onExpansionChanged: onBundleExpanded,
+        dense: true,
+        tilePadding: EdgeInsets.zero,
+        leading: listPosition == null
+            ? const Icon(Icons.library_music_outlined)
+            : Text('$listPosition', style: small),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                offer.title,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+            if (selected != null)
+              Checkbox(
+                value: selected,
+                onChanged: onSelect == null
+                    ? null
+                    : (v) => onSelect!(v == true),
+              ),
+            if (onRemove != null)
+              IconButton(
+                onPressed: onRemove,
+                tooltip: loc.t('campaignShop.remove'),
+                icon: const Icon(Icons.delete_outline, size: 20),
+              ),
+          ],
+        ),
+        subtitle: Text(
+          [
+            loc.t('gallery.bundle.title'),
+            if (item.avatarName != item.seller?['name']) item.avatarName,
+            price,
+            if (showCreditLine) '$credits ${loc.t('campaignShop.creditUnit')}',
+            if (releaseInfo.isNotEmpty) releaseInfo,
+            if (!available) loc.t('timeline.unavailable'),
+          ].join(' · '),
+          style: small,
+        ),
+        children: [
+          for (final (index, m) in offer.members.indexed)
+            buildMemberOffer?.call(m, index + 1) ??
+                ListTile(
+                  dense: true,
+                  leading: Text('${index + 1}', style: small),
+                  title: Text(m['name'] as String),
+                  subtitle: Text(
+                    [
+                      loc.t('campaignShop.${m['mediaType']}'),
+                      if (m['bundleOnly'] == true) loc.t('gallery.bundle.only'),
+                      if (m['explicitContent'] == true)
+                        loc.t('release.explicit'),
+                    ].join(' · '),
+                    style: small,
+                  ),
+                  trailing:
+                      (m['mediaType'] == 'audio' ||
+                              m['mediaType'] == 'video') &&
+                          (m['durationMs'] as int? ?? 0) > 0
+                      ? Text(
+                          _duration(
+                            Duration(milliseconds: m['durationMs'] as int),
+                          ),
+                          style: small,
+                        )
+                      : null,
+                ),
+        ],
+      );
+    }
+    final media = item.media, photo = item.avatarPhoto;
+    if (listPosition != null) {
+      final duration = Duration(milliseconds: media.durationMs ?? 0);
+      final details = [
+        item.avatarName,
+        if (releaseInfo.isNotEmpty) releaseInfo,
+      ].where((part) => part.isNotEmpty).join(' · ');
+      final hasDuration =
+          (media.type == AvatarMediaType.audio ||
+              media.type == AvatarMediaType.video) &&
+          duration > Duration.zero;
+      final compact = Row(
+        children: [
+          SizedBox(width: 24, child: Text('$listPosition', style: small)),
+          MediaOfferPreviewButton(
+            media: media,
+            occurrence: item.offer.occurrence,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Tooltip(
+                  message: media.fileName,
+                  child: Text(
+                    media.fileName,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                if (details.isNotEmpty) Text(details, style: small),
+                if (!available && !item.bundleOnly)
+                  Text(loc.t('timeline.unavailable'), style: small),
+              ],
+            ),
+          ),
+          const SizedBox(width: 6),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 90),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                if (item.bundleOnly)
+                  Text(
+                    loc.t('gallery.bundle.only'),
+                    textAlign: TextAlign.end,
+                    style: small,
+                  )
+                else
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      price,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                if (showCreditLine && !item.bundleOnly)
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      '$credits ${loc.t('campaignShop.creditUnit')}',
+                      style: small,
+                    ),
+                  ),
+                if (hasDuration)
+                  Text(
+                    '${duration.inMinutes}:${duration.inSeconds.remainder(60).toString().padLeft(2, '0')}',
+                    style: small,
+                  ),
+              ],
+            ),
+          ),
+          if (selected != null)
+            Checkbox(
+              value: selected,
+              onChanged: item.bundleOnly || onSelect == null
+                  ? null
+                  : (v) => onSelect!(v == true),
+            ),
+        ],
+      );
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: item.bundleOnly || onSelect == null
+            ? compact
+            : InkWell(
+                onTap: () => onSelect!(!(selected ?? false)),
+                child: compact,
+              ),
+      );
+    }
     final row = Row(
       children: [
         SizedBox.square(
@@ -166,7 +374,7 @@ class TimelineProductRow extends StatelessWidget {
             fit: StackFit.expand,
             children: [
               _TimelineMediaThumb(media, size: 48),
-              if (showBothPrices && onSelect != null)
+              if (showBothPrices)
                 Center(
                   child: DecoratedBox(
                     decoration: const BoxDecoration(
@@ -220,7 +428,10 @@ class TimelineProductRow extends StatelessWidget {
                   FittedBox(
                     fit: BoxFit.scaleDown,
                     alignment: AlignmentDirectional.centerEnd,
-                    child: Text(price, maxLines: 1),
+                    child: Text(
+                      item.bundleOnly ? loc.t('gallery.bundle.only') : price,
+                      maxLines: 1,
+                    ),
                   ),
                 ],
               ),
@@ -324,11 +535,29 @@ class TimelineProductRow extends StatelessWidget {
         ),
       ],
     );
+    final content = !showBothPrices || releaseInfo.isEmpty
+        ? row
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              row,
+              Padding(
+                padding: const EdgeInsetsDirectional.only(start: 56),
+                child: Text(releaseInfo, style: small),
+              ),
+            ],
+          );
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: onSelect == null
-          ? row
-          : InkWell(onTap: () => onSelect!(!(selected ?? false)), child: row),
+          ? content
+          : InkWell(
+              onTap: () => onSelect!(!(selected ?? false)),
+              child: content,
+            ),
     );
   }
+
+  static String _duration(Duration value) =>
+      '${value.inMinutes}:${value.inSeconds.remainder(60).toString().padLeft(2, '0')}';
 }

@@ -17,8 +17,7 @@ function splitCartAmount(amount, weights) {
         return share;
     });
 }
-// The EUR offer includes one processing allowance per order. At the standard
-// tariff the fee is assessed on the final amount, including the allowance.
+// Verify the total of previously issued eur-order-v1 test sessions.
 function euroProcessingCents(subtotal, currency) {
     if (currency !== 'eur' || subtotal < 50)
         return 0;

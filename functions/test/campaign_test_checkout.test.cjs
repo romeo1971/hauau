@@ -12,29 +12,29 @@ test('admin draft uses a test session for four placements and verifies the paid 
   const sessionId = 'cs_test_fixture', url = 'https://checkout.stripe.com/c/pay/' + sessionId;
   const stripe = {checkout:{sessions:{
     async create(params, options) {
-      assert.deepEqual(params.line_items.map(line=>line.price_data.unit_amount), [29,29,29,29,27]);
+      assert.deepEqual(params.line_items.map(line=>line.price_data.unit_amount), [29,29,29,29]);
       assert.equal(params.invoice_creation.enabled,true);
       assert.equal(params.cancel_url, origin + '/kasse.html?preview=' + id);
       assert.equal(params.success_url, params.cancel_url + '&test_session={CHECKOUT_SESSION_ID}');
       assert.equal(params.metadata.type, 'hauau_admin_test');
       if(requestKey)assert.equal(options.idempotencyKey, requestKey);
       requestKey = options.idempotencyKey;
-      saved = {metadata:params.metadata, livemode:false, status:'open', payment_status:'unpaid', amount_total:143, currency:'eur', url,invoice_creation:params.invoice_creation};
+      saved = {metadata:params.metadata, livemode:false, status:'open', payment_status:'unpaid', amount_total:116, currency:'eur', url,invoice_creation:params.invoice_creation};
       return saved;
     },
     async retrieve(key) { assert.equal(key,sessionId); return saved; }
   }}};
-  const run = (changes={}, uid='admin') => campaignTestCheckout(stripe,uid,origin,{id,items,expectedTotal:143,...changes},'hauau-dev');
-  await assert.rejects(run({expectedTotal:116}));
-  assert.deepEqual(await run(), {url,quotedTotal:143});
-  assert.deepEqual(await run(), {url,quotedTotal:143});
+  const run = (changes={}, uid='admin') => campaignTestCheckout(stripe,uid,origin,{id,items,expectedTotal:116,...changes},'hauau-dev');
+  await assert.rejects(run({expectedTotal:143}));
+  assert.deepEqual(await run(), {url,quotedTotal:116});
+  assert.deepEqual(await run(), {url,quotedTotal:116});
   const back = {session:sessionId};
   await assert.rejects(run(back));
   Object.assign(saved, {status:'complete', payment_status:'paid'});
-  assert.deepEqual(await run(back), {paid:true,pending:true,amountTotal:143,currency:'eur'});
+  assert.deepEqual(await run(back), {paid:true,pending:true,amountTotal:116,currency:'eur'});
   const pdf='https://pay.stripe.com/invoice/test-only/pdf',receipt='https://pay.stripe.com/receipts/test-only';
   saved.invoice={status:'paid',invoice_pdf:pdf};
-  assert.deepEqual(await run(back), {paid:true,documents:[{kind:'invoice',url:pdf}],amountTotal:143,currency:'eur'});
+  assert.deepEqual(await run(back), {paid:true,documents:[{kind:'invoice',url:pdf}],amountTotal:116,currency:'eur'});
   delete saved.metadata.pricing;
   Object.assign(saved,{amount_total:116,invoice:null,invoice_creation:null,payment_intent:{latest_charge:{paid:true,receipt_url:receipt}}});
   assert.deepEqual(await run(back),{paid:true,documents:[{kind:'receipt',url:receipt}],amountTotal:116,currency:'eur'});
@@ -64,9 +64,9 @@ test('Dev and Prod route only their own Stripe return URLs, even in a shared san
       const id=randomUUID(), items=[{name:'Foto',position:1,cents:58,currency:'eur'}];
       const stripe = {checkout:{sessions:{create:async p => {
         assert.equal(p.cancel_url,origin+'/kasse.html?preview='+id);
-        return {livemode:false,metadata:p.metadata,amount_total:84,currency:'eur',status:'open',url:'https://checkout.stripe.com/test'};
+        return {livemode:false,metadata:p.metadata,amount_total:58,currency:'eur',status:'open',url:'https://checkout.stripe.com/test'};
       }}}};
-      assert.ok((await campaignTestCheckout(stripe,'admin',origin,{id,items,expectedTotal:84},project)).url);
+      assert.ok((await campaignTestCheckout(stripe,'admin',origin,{id,items,expectedTotal:58},project)).url);
       await assert.rejects(campaignTestCheckout(stripe,'admin',origin,{id,items},other));
     }
     assert.equal(checkoutBelongsHere('https://hauau-dev.web.app.example.org/pay',project),false);

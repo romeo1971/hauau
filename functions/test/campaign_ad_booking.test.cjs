@@ -8,7 +8,8 @@ const payments=require('../lib/campaignPayments');
 const accounts=require('../lib/adConnections');
 const platforms=require('../lib/adPlatforms');
 const {mediaKey}=require('../lib/mediaPricing');
-const {localMediaSeller}=require('./localMediaStripe.cjs');
+const {localMediaSeller,localSaleRights}=require('./localMediaStripe.cjs');
+const {declareFixtureMusicRights}=require('./music_rights_fixture.cjs');
 
 assert.match(process.env.FIRESTORE_EMULATOR_HOST||'',/^127\.0\.0\.1:\d+$/);
 const app=admin.initializeApp({projectId:'demo-hauau-campaigns'});
@@ -95,9 +96,11 @@ for(const split of [false,true])test((split?'separate Facebook, Instagram and Ti
     batch.set(db.doc('users/'+uid),localMediaSeller());
     batch.set(db.doc('ownerStorage/'+uid),{plan:'month',paidUntil:end+day});
     batch.set(db.doc('avatars/'+uid),{userId:uid,isPublic:true,name:'Artist '+i});
-    batch.set(db.doc('avatars/'+uid+'/audios/track'),{url:'https://example.invalid/'+uid,originalFileName:'Track '+i,price:3,currency:'EUR'});
+    batch.set(db.doc('avatars/'+uid+'/audios/track'),{...localSaleRights(uid),url:'https://example.invalid/'+uid,originalFileName:'Track '+i,price:3,currency:'EUR'});
   }
   await batch.commit();
+  await Promise.all(owners.map(uid=>declareFixtureMusicRights({sellerId:uid,avatarId:uid,documentId:'track',
+    mediaType:'audio',expectedUrl:'https://example.invalid/'+uid},{kind:'direct',territories:['WORLD']})));
   await paidPromotion.run({auth:{uid:creator},data:{action:split?'createWithPlatformBudgets':'create',id,paid:true,seatLimit:2,genre:'jazz',priceRevision:0,
     items:items.map((item,i)=>split?{...item,positions:[i+1],expectedOwnerId:owners[i]}:item),deadline:now+day,start,end,...(split?{facebookBudget:11001,instagramBudget:12999,tiktokBudget}:{metaBudget}),design:{title:'Die Live-Runde',description:'Zwei neue Titel',layout:'grid',color:'#cab690'}}});
   const signature=(await ref.get()).get('signature');

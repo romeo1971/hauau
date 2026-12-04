@@ -13,7 +13,7 @@ test('EUR offer for four positions, one seller, multiple sellers and historic ch
   for(const subtotal of [0,29,49,50,58,116,199,1000,89199]){
     const fee=euroProcessingCents(subtotal,'eur');
     const ui=euroOrder([{cents:subtotal,currency:'eur'}]);
-    assert.equal(ui?.processing||0,fee);
+    assert.equal(ui?.total,subtotal>=50?subtotal:undefined);
     if(fee)assert.equal(Math.round((subtotal+fee)*.015)+25,fee);
   }
   assert.equal(euroProcessingCents(116,'eur'),27);
@@ -57,4 +57,20 @@ test('four issuers share one paid order and one processing component, including 
   assert.deepEqual(invoices.map(i=>i.issuer.account),lines.map(l=>l.issuer));
   assert.deepEqual(invoices.map(i=>i.lines.data[0].amount),[29,29,29,29]);
   assert.equal(invoices.reduce((sum,i)=>sum+i.total,0),143);
+});
+
+test('seller invoice shows the tax included in the authorized price, including one-seller music baskets',async()=>{
+  const music=[{...lines[0],unit:119,mediaName:'Titel'}];
+  assert.equal(invoiceOptions(music,true).customer_creation,'always');
+  const tax=[{amount:19,taxable_amount:100,taxability_reason:'standard_rated',
+    tax_rate_data:{country:'DE',display_name:'USt.',inclusive:true,percentage:19}}];
+  const paid={...session,amount_total:119};
+  const quote={0:{sessionId:paid.id,taxAccount:music[0].issuer,grossCents:119,invoiceTaxAmounts:tax}};
+  const stripe={customers:{listBalanceTransactions:()=>[],createBalanceTransaction:async()=>{}},
+    invoices:{list:()=>[],create:async p=>({...p,id:'in_1',status:'draft',lines:{data:[]}}),
+      addLines:async(id,{lines:items})=>{
+        assert.deepEqual(items[0].tax_amounts,tax);assert.equal(items[0].amount,119);
+        return {id,status:'draft',currency:'eur',total:119,issuer:{type:'account',account:music[0].issuer},lines:{data:items}};
+      },finalizeInvoice:async id=>({id,status:'paid',amount_due:0,amount_remaining:0})}};
+  assert.deepEqual(await prepareSellerInvoices(stripe,paid,'order',music,0,quote),[{id:'in_1',seller:'Avatar 1'}]);
 });

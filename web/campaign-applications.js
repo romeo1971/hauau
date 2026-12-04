@@ -25,7 +25,7 @@ export function ownerApplications(labels={}){
     if(loaded){content.hidden=!content.hidden;return;}
     const [avatars,requests]=await Promise.all([readAll('myAvatars'),readAll('myApplications')]);
     if(!avatars.length){content.replaceChildren(node('p','Du kannst hier ein Medium deines eigenen Avatars vorschlagen.'));return;}
-    loaded=true;content.replaceChildren(node('p','Schlage Hauau ein Medium für eine gemeinsame Kampagne vor. Die Anfrage ist kostenlos. Bei einer Einladung siehst du den Preis und entscheidest über die Teilnahme.'));
+    loaded=true;content.replaceChildren(node('p','Schlage hauau ein Medium für eine gemeinsame Kampagne vor. Die Anfrage ist kostenlos. Bei einer Einladung siehst du den Preis und entscheidest über die Teilnahme.'));
     const artist=node('select'),media=node('select'),style=node('select'),history=node('div'),submitted=node('div');
     const label=(s,i)=>{const l=node('label',s);l.append(i);return l;};
     artist.append(...avatars.map(i=>new Option(i.owner,i.avatarId)));
@@ -45,7 +45,7 @@ export function ownerApplications(labels={}){
       try{
         const r=await call('applyForCampaign',{genre:style.value,item:{avatarId:item.avatarId,mediaId:item.mediaId,documentId:item.documentId,mediaType:item.mediaType}});
         requests.splice(0,requests.length,...await readAll('myApplications'));showRequests();
-        status(r.state==='invited'?'Für dieses Medium liegt bereits eine Einladung vor.':'Deine Anfrage liegt Hauau zur Auswahl vor.');
+        status(r.state==='invited'?'Für dieses Medium liegt bereits eine Einladung vor.':'Deine Anfrage liegt hauau zur Auswahl vor.');
       }finally{busy=false;artist.disabled=media.disabled=style.disabled=false;setTimeout(gates,0);}
     });
     function showRequests(){

@@ -270,16 +270,19 @@ async function inviteMore(uid, data) {
         return { added: candidates.length };
     });
 }
-async function currentItems(tx, c, publicRelease = true, items = c.get('items'), checkSeller = false) {
-    const offers = (await Promise.all(items.map(i => (0, mediaPricing_1.readMediaOffer)(tx, i)))).map(mediaPricing_1.campaignPrice);
-    if (offers.some((o, i) => (0, campaignSeats_1.sourceVersion)(o) !== items[i].version || o.avatar.get('deleting')))
+async function currentItems(tx, c, publicRelease = true, items = c.get('items'), checkSeller = false, displayPublished = false) {
+    const offers = await Promise.all(items.map(i => (0, mediaPricing_1.readMediaOffer)(tx, i, displayPublished ? 'historical' : 'offer')));
+    const available = offers.filter(o => (0, mediaPricing_1.currentMediaCurrency)(o.currency));
+    if (offers.some((o, i) => (0, mediaPricing_1.currentMediaCurrency)(o.currency) && ((0, campaignSeats_1.sourceVersion)(o) !== items[i].version || o.avatar.get('deleting'))))
         throw (0, exports.problem)('Selected media changed.');
-    if (publicRelease && offers.some(o => !(0, avatarPublication_1.isLiveAvatar)(o.avatar)))
+    if (publicRelease && available.some(o => !(0, avatarPublication_1.isLiveAvatar)(o.avatar)))
         throw (0, exports.problem)('Die ausgewählten Avatare müssen live sein.');
+    if (publicRelease && (await Promise.all(available.map(o => (0, mediaMusicLicense_1.publicMusicOffer)(tx, o)))).some(rights => !rights))
+        throw (0, exports.problem)('Die Musikrechte eines ausgewählten Angebots sind noch nicht für die Veröffentlichung geklärt.');
     if (checkSeller) {
         for (const offer of offers.filter(o => o.cents > 0)) {
             const profile = (await tx.get(c.ref.firestore.doc('users/' + offer.sellerId))).data();
-            (0, mediaTimeline_1.requireReadySeller)(profile);
+            (0, mediaTimeline_1.requireReadySeller)(profile, offer);
             if (!(0, sellerDisclosure_1.publicSeller)(profile === null || profile === void 0 ? void 0 : profile.sellerDisclosure))
                 throw (0, exports.problem)('Für den Sofortkauf müssen die Verkäuferangaben vollständig sein.');
         }
@@ -404,4 +407,5 @@ async function consent(uid, id, signature, reply = 'accept', nextRound = false, 
         return { paid: c.get('paid') === true };
     });
 }
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 //# sourceMappingURL=campaignOffers.js.map

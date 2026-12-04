@@ -5,6 +5,7 @@ import '../models/media_models.dart';
 /// The document and object identifiers are allocated once per picked file.
 /// The video repair tool derives the full document ID before the first "_".
 class GalleryMediaUpload {
+  static const maxTrackDuration = Duration(minutes: 10);
   GalleryMediaUpload({
     required this.avatarId,
     required this.type,

@@ -76,7 +76,7 @@ async function sessionFor(stripe, order) {
         adaptive_pricing: { enabled: false }, payment_method_types: ['card'],
         line_items: [{ quantity: 1, price_data: { currency: 'eur', unit_amount: exports.storagePlans[plan].cents,
                     tax_behavior: 'inclusive', ...(plan === 'month' && { recurring: { interval: 'month' } }),
-                    product_data: { name: plan === 'year' ? 'Hauau Premium · 10 GB für 12 Monate (Einmalzahlung)' : 'Hauau Premium · 5 GB pro Monat' } } }],
+                    product_data: { name: plan === 'year' ? 'hauau Premium · 10 GB für 12 Monate (Einmalzahlung)' : 'hauau Premium · 5 GB pro Monat' } } }],
         success_url: url, cancel_url: url,
     }, 'storage-subscription-' + order.id);
     if (!session)

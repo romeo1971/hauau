@@ -235,7 +235,7 @@ export const stripeWebhook = functions
       res.status(400).send('Invalid webhook signature');
       return;
     }
-    if (!stripeModeMatches(event.livemode) || (event.data.object.object === 'checkout.session' &&
+    if (event.account || !stripeModeMatches(event.livemode) || (event.data.object.object === 'checkout.session' &&
         !(await ownsStripeSession(event.data.object,stripe)))) {
       res.json({received:true}); return;
     }

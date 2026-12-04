@@ -91,13 +91,13 @@ function refFields(o) {
 function faqSignature(sets) {
     return (0, mediaPricing_1.mediaKey)([JSON.stringify(sets.map(rows => { var _a; return (_a = rows === null || rows === void 0 ? void 0 : rows.map(q => { var _a; return [q.id, q.revision, (_a = q.audioVersion) !== null && _a !== void 0 ? _a : null]; })) !== null && _a !== void 0 ? _a : null; }))]);
 }
-async function ownerMediaRow(tx, offer, withQuestions = true) {
-    const avatar = offer.avatar, o = (0, mediaPricing_1.campaignPrice)(offer);
+async function ownerMediaRow(tx, o, withQuestions = true) {
+    const avatar = o.avatar;
     const covers = o.mediaType === 'audio' ? (await tx.get(avatar.ref.collection(mediaPricing_1.mediaFolders.audio).doc(o.documentId))).get('coverImages') : null;
     const firstCover = Array.isArray(covers) ? [...covers].filter(c => (c === null || c === void 0 ? void 0 : c.thumbUrl) || (c === null || c === void 0 ? void 0 : c.url)).sort((a, b) => { var _a, _b; return ((_a = a.index) !== null && _a !== void 0 ? _a : 0) - ((_b = b.index) !== null && _b !== void 0 ? _b : 0); })[0] : null;
     const thumbnail = (0, mediaTimeline_1.separatePreviewUrl)((firstCover === null || firstCover === void 0 ? void 0 : firstCover.thumbUrl) || (firstCover === null || firstCover === void 0 ? void 0 : firstCover.url), o.mediaUrl) || (0, mediaTimeline_1.separatePreviewUrl)(o.thumbUrl, o.mediaUrl);
     return { ...refFields(o), ownerId: o.sellerId, publicName: (0, publicAvatarDirectory_1.releasedAvatarName)((0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, avatar.data())),
-        ...((thumbnail === null || thumbnail === void 0 ? void 0 : thumbnail.startsWith('https://')) && { thumbnail }), cents: o.cents, currency: o.currency, creditPriceEurCents: o.credits,
+        ...((thumbnail === null || thumbnail === void 0 ? void 0 : thumbnail.startsWith('https://')) && { thumbnail }), cents: o.cents, currency: o.currency, creditPriceEurCents: o.credits, ...(o.bundleOnly && { bundleOnly: true }),
         questions: withQuestions ? await (0, preparedContent_1.productQuestions)(tx, o) : [] };
 }
 async function creatorPages(uid, after) {

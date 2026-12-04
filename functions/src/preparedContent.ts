@@ -4,7 +4,7 @@ import {ownerHasPremium} from './ownerStorage';
 import * as admin from 'firebase-admin';
 import {preparedAudioPrice} from './campaignPrices';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
-import { mediaFolders, mediaKey, readMediaOffer, scopedReceipt, legacyOwnership, validMediaId } from './mediaPricing';
+import { currentMediaCurrency,mediaFolders, mediaKey, readMediaOffer, scopedReceipt, legacyOwnership, validMediaId } from './mediaPricing';
 import { sourcePath } from './mediaMoment';
 import { publishedItems } from './mediaTimeline';
 
@@ -54,14 +54,14 @@ export async function approvedRecording(tx:Tx,avatar:Doc,answerId:string|null,te
 export async function readableScope(tx: Tx, avatar: Doc, uid: string, s: AnswerScope | null, offset = 0, expectedFile?:string) {
   const owner = avatar.get('userId') === uid;
   if (!s) return owner || await privateChatDeadline(avatar,tx) ? {version:'avatar', name:null} : null;
-  const offer = await readMediaOffer(tx, {avatarId:avatar.id, ...s});
+  const offer = await readMediaOffer(tx, {avatarId:avatar.id, ...s},'historical');
   if (expectedFile != null && sourceVersion(offer)!==expectedFile) throw new HttpsError('aborted','File changed.');
   const source = {version:offer.sourceCreatedAt.seconds+'.'+offer.sourceCreatedAt.nanoseconds, name:offer.mediaName};
   if (owner) return source;
   const purchases = admin.firestore().collection('users').doc(uid).collection('purchased_media');
   const receipt = await scopedReceipt(tx, purchases, offer.key, offer.documentId, offer.sourceCreated, [offer.mediaUrl, ...offer.historicalUrls], offer.sourceCreatedAt);
   if (receipt.exists || await legacyOwnership(tx, await tx.get(purchases.doc(offer.mediaId)), offer)) return source;
-  return (await publishedItems(tx, uid, avatar, {utcOffsetMinutes:offset}, s)).length ? source : null;
+  return currentMediaCurrency(offer.currency)&&(await publishedItems(tx, uid, avatar, {utcOffsetMinutes:offset}, s)).length ? source : null;
 }
 
 export async function productQuestions(tx:Tx,offer:Awaited<ReturnType<typeof readMediaOffer>>,approvedAt?:FirebaseFirestore.Timestamp){

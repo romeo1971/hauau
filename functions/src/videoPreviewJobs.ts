@@ -82,7 +82,7 @@ export const generateVideoPreview = onDocumentWritten({
   if (!latest.updateTime?.isEqual(task.updateTime!)) return;
   const {avatarId, mediaId, documentId, version} = task.data()!;
   const read = () => db.runTransaction(async tx => {
-    const offer = await readMediaOffer(tx, {avatarId, mediaId, documentId, mediaType: 'video'});
+    const offer = await readMediaOffer(tx, {avatarId, mediaId, documentId, mediaType: 'video'},'historical');
     if (offer.avatar.get('deleting') || sourceVersion(offer) !== version) throw new ObsoleteVideo();
     return offer;
   }, {readOnly: true});

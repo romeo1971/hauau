@@ -42,6 +42,7 @@ const functions = __importStar(require("firebase-functions/v1"));
 const pdfkit_1 = __importDefault(require("pdfkit"));
 const admin = __importStar(require("firebase-admin"));
 const invoiceBasis_1 = require("./invoiceBasis");
+const purchaseConfirmation_1 = require("./purchaseConfirmation");
 const mediaDeletion_1 = require("./mediaDeletion");
 const mediaPricing_1 = require("./mediaPricing");
 async function tryDownloadBufferFromStorage(storagePath, maxBytes) {
@@ -195,7 +196,7 @@ async function renderStyledInvoice(doc, args) {
         doc.font('Helvetica').fontSize(10).text(new Date(consent.acceptedMs).toISOString() + ' · ' + consent.text, left, doc.y + 6, { width: right - left });
     }
 }
-async function renderPdf(basis, rbr) {
+async function renderPdf(basis, rbr, terms) {
     const doc = new pdfkit_1.default({ size: 'A4', margin: 50 });
     const buffers = [];
     const result = new Promise((resolve, reject) => {
@@ -208,6 +209,22 @@ async function renderPdf(basis, rbr) {
         seller: basis.seller, buyer: basis.buyer, currency: basis.currency, basis, rbr,
         mediaThumb: basis.previewStoragePath ? await tryDownloadBufferFromStorage(basis.previewStoragePath, 5 * 1024 * 1024) : null,
         items: [{ description: basis.description, quantity: 1, unitPrice: total, total }] });
+    if (terms) {
+        doc.addPage();
+        for (const [index, section] of terms.split('\n\n').entries()) {
+            const paragraphs = section.split('\n');
+            if (index === 0 || /^\d+\.\s/.test(paragraphs[0])) {
+                if (doc.y > doc.page.height - 112)
+                    doc.addPage();
+                doc.fillColor('#000').font('Helvetica-Bold').fontSize(index === 0 ? 15 : 11).text(paragraphs.shift(), { width: 495 });
+                doc.moveDown(0.35);
+            }
+            if (paragraphs.length) {
+                doc.font('Helvetica').fontSize(10).text(paragraphs.join('\n'), { width: 495, lineGap: 1.5, paragraphGap: 3 });
+                doc.moveDown(0.6);
+            }
+        }
+    }
     doc.end();
     return result;
 }
@@ -261,8 +278,9 @@ async function ensurePurchaseInvoice(userId, txId) {
                 throw error;
         }
     }
-    await Promise.all([createMissing(pdf, 'application/pdf', () => renderPdf(basis, 'RBR-' + number)),
-        createMissing(xml, 'application/xml', async () => (0, invoiceBasis_1.invoiceXml)(basis))]);
+    const terms = basis.confirmationId ? await (0, purchaseConfirmation_1.confirmedTerms)(basis.confirmationId) : undefined;
+    await Promise.all([createMissing(pdf, 'application/pdf', () => renderPdf(basis, 'RBR-' + number, terms)),
+        createMissing(xml, 'application/xml', async () => (0, invoiceBasis_1.invoiceXml)(basis, terms))]);
     return { invoiceNumber: number, invoicePdfPath: pdf.name, invoiceXmlPath: xml.name, status: 'ready' };
 }
 // Older clients open an external URL. New clients download the immutable object
