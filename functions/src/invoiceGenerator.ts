@@ -34,7 +34,7 @@ async function renderStyledInvoice(doc: any, args: {
   invoiceNumber: string;
   date: Date;
   seller: InvoiceBasis['seller'];
-  buyer: { name: string; email?: string };
+  buyer: InvoiceBasis['buyer'];
   items: Array<{ description: string; quantity: number; unitPrice: number; total: number }>;
   currency: string;
   mediaThumb?: Buffer | null;
@@ -87,7 +87,7 @@ async function renderStyledInvoice(doc: any, args: {
   doc.font('Helvetica').text('Kunde', left, buyerY);
   doc.font('Helvetica-Bold').text(args.buyer.name);
   doc.font('Helvetica');
-  if (args.buyer.email) doc.text(args.buyer.email);
+  for(const value of [args.buyer.street,[args.buyer.postalCode,args.buyer.city].filter(Boolean).join(' '),args.buyer.country,args.buyer.email])if(value)doc.text(value);
 
   // Optionales Media-Thumb rechts
   if (args.mediaThumb) {

@@ -34,7 +34,9 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getMediaTimelineOffers = void 0;
+exports.hasTimelineAudioSource = hasTimelineAudioSource;
 exports.separatePreviewUrl = separatePreviewUrl;
+exports.timelineCoverImages = timelineCoverImages;
 exports.sellerReadyForSales = sellerReadyForSales;
 exports.requireReadySeller = requireReadySeller;
 exports.publishedItems = publishedItems;
@@ -48,6 +50,13 @@ const v1_1 = require("firebase-functions/v1");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const mediaDeletion_1 = require("./mediaDeletion");
+const mediaMoment_1 = require("./mediaMoment");
+// The avatar publishes a bounded audio sample by scheduling this exact file.
+// Sale and campaign permissions are evaluated independently.
+function hasTimelineAudioSource(offer) {
+    return offer.mediaType === 'audio' && !!admin.app().options.storageBucket &&
+        !!(0, mediaMoment_1.sourcePath)(offer, offer.mediaUrl);
+}
 function separatePreviewUrl(value, original) {
     if (typeof value !== 'string' || !value || value === original)
         return null;
@@ -62,6 +71,19 @@ function separatePreviewUrl(value, original) {
     catch (_a) {
         return null;
     }
+}
+function timelineCoverImages(covers, original, restricted) {
+    if (!Array.isArray(covers))
+        return [];
+    return covers.flatMap(c => {
+        var _a, _b;
+        if (!c)
+            return [];
+        if (!restricted)
+            return [c];
+        const url = separatePreviewUrl(c.url, original), thumbUrl = separatePreviewUrl(c.thumbUrl, original);
+        return url || thumbUrl ? [{ url: url !== null && url !== void 0 ? url : thumbUrl, thumbUrl: thumbUrl !== null && thumbUrl !== void 0 ? thumbUrl : url, aspectRatio: (_a = c.aspectRatio) !== null && _a !== void 0 ? _a : 1, index: (_b = c.index) !== null && _b !== void 0 ? _b : 0 }] : [];
+    });
 }
 function epoch(value) {
     if (typeof value === 'number')
@@ -360,33 +382,44 @@ async function publishedItems(tx, uid, avatar, input, wanted, page) {
                 throw error;
             }
             const bundleOnly = (0, mediaPricing_1.isBundleOnly)(m);
-            const rights = owner ? { musicTdmReserved: false } : await (0, mediaMusicLicense_1.publicMusicOffer)(tx, (0, mediaPricing_1.storedMediaOffer)(avatar, found.doc, found.type, price), bundleOnly);
-            if (!rights)
-                continue;
-            const restricted = !owner && (price.cents > 0 || bundleOnly);
-            const thumb = restricted ? separatePreviewUrl(m.thumbUrl, m.url) : (_j = m.thumbUrl) !== null && _j !== void 0 ? _j : null;
-            const covers = (Array.isArray(m.coverImages) ? m.coverImages : []).flatMap(c => {
-                var _a, _b;
-                if (!c)
-                    return [];
-                if (!restricted)
-                    return [c];
-                const url = separatePreviewUrl(c.url, m.url), thumbUrl = separatePreviewUrl(c.thumbUrl, m.url);
-                return url || thumbUrl ? [{ url: url !== null && url !== void 0 ? url : thumbUrl, thumbUrl: thumbUrl !== null && thumbUrl !== void 0 ? thumbUrl : url, aspectRatio: (_a = c.aspectRatio) !== null && _a !== void 0 ? _a : 1, index: (_b = c.index) !== null && _b !== void 0 ? _b : 0 }] : [];
-            });
+            let rights = { musicTdmReserved: false, licensedDownload: false };
+            let previewOnly = false;
+            let metadataOnly = false;
+            if (!owner) {
+                if (typeof m.url !== 'string' || !m.url)
+                    continue;
+                const offer = (0, mediaPricing_1.storedMediaOffer)(avatar, found.doc, found.type, price);
+                const publicRights = await (0, mediaMusicLicense_1.publicMusicOffer)(tx, offer, bundleOnly);
+                if (publicRights) {
+                    rights = publicRights;
+                }
+                else {
+                    const sample = hasTimelineAudioSource(offer) ||
+                        (found.type !== 'document' && !!admin.app().options.storageBucket && !!(0, mediaMoment_1.sourcePath)(offer, offer.mediaUrl) &&
+                            (m.musicRights == null || !!offer.musicRights) && await (0, mediaMusicLicense_1.permitsMusicSample)(offer));
+                    if (!sample && !page)
+                        continue;
+                    metadataOnly = !sample;
+                    previewOnly = true;
+                }
+            }
+            const restricted = !owner && (price.cents > 0 || bundleOnly || previewOnly);
+            const thumb = metadataOnly ? null : restricted ? separatePreviewUrl(m.thumbUrl, m.url) : (_j = m.thumbUrl) !== null && _j !== void 0 ? _j : null;
+            const covers = metadataOnly ? [] : timelineCoverImages(m.coverImages, m.url, restricted);
             const url = !restricted ? m.url : found.type === 'image' ? thumb : '';
             result.push({ playlistId: playlist.id, itemId: snap.id, order: (_k = item.order) !== null && _k !== void 0 ? _k : 0,
-                avatarName, sellerKey: (0, mediaPricing_1.mediaKey)(['storefront', sellerId]), ...(rights.musicTdmReserved && { musicTdmReserved: true }),
-                ...(bundleOnly && { bundleOnly }), sellerReady: !bundleOnly && (!price.cents || (sellerReady && (0, mediaPricing_1.hasSaleRights)(m, sellerId))),
-                cardSellerReady: !bundleOnly && sellerReady && directReady && (0, mediaPricing_1.hasSaleRights)(m, sellerId), ...(price.cents > 0 && sellerDisclosure && { sellerDisclosure }),
+                avatarName, sellerKey: (0, mediaPricing_1.mediaKey)(['storefront', sellerId]), ...(rights.licensedDownload && { licensedDownload: true }), ...(rights.musicTdmReserved && { musicTdmReserved: true }),
+                ...(metadataOnly && { metadataOnly: true }),
+                ...(bundleOnly && { bundleOnly }), ...(previewOnly && { previewOnly }), sellerReady: !previewOnly && !bundleOnly && (!price.cents || (sellerReady && (0, mediaPricing_1.hasSaleRights)(m, sellerId))),
+                cardSellerReady: !previewOnly && !bundleOnly && sellerReady && directReady && (0, mediaPricing_1.hasSaleRights)(m, sellerId), ...(price.cents > 0 && sellerDisclosure && { sellerDisclosure }),
                 minDropdown: (typeof item.delaySec === 'number' && item.delaySec > 0
-                    ? Math.max(1, Math.round(item.delaySec / 60)) : (_m = (_l = item.minDropdown) !== null && _l !== void 0 ? _l : item.minutes) !== null && _m !== void 0 ? _m : 1), timelineLoop: p.timelineLoop === true,
+                    ? Math.max(1, Math.round(item.delaySec / 60)) : (_m = (_l = item.minDropdown) !== null && _l !== void 0 ? _l : item.minutes) !== null && _m !== void 0 ? _m : 1), timelineLoop: p.timelineLoop !== false,
                 timelineShowAsDuration: p.timelineShowAsDuration === true, documentId: found.doc.id,
                 media: { id: m.id || found.doc.id, avatarId: avatar.id, type: found.type,
                     ...(0, mediaPricing_1.releaseDetails)(m), ...(bundleOnly && { bundleOnly }), ...(rights.musicTdmReserved && { musicTdmReserved: true }),
                     url: url || '', thumbUrl: thumb, originalFileName: (_o = m.originalFileName) !== null && _o !== void 0 ? _o : null,
                     aspectRatio: (_p = m.aspectRatio) !== null && _p !== void 0 ? _p : null, durationMs: (_q = m.durationMs) !== null && _q !== void 0 ? _q : null,
-                    coverImages: covers, price: price.price, currency: price.currency, creditPriceEurCents: price.credits,
+                    coverImages: covers, price: price.price, currency: price.currency, creditPriceEurCents: rights.licensedDownload ? null : price.credits,
                     isFree: price.cents === 0 } });
         }
     }

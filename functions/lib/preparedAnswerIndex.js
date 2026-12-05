@@ -34,7 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.preparedChatContext = exports.syncPreparedAnswer = void 0;
-const avatarPublication_1 = require("./avatarPublication");
+const circles_1 = require("./circles");
 const admin = __importStar(require("firebase-admin"));
 const firestore_1 = require("firebase-functions/v2/firestore");
 const https_1 = require("firebase-functions/v2/https");
@@ -71,16 +71,13 @@ exports.syncPreparedAnswer = (0, firestore_1.onDocumentWritten)({
 });
 // The Python fallback shares the same media entitlement check as the main chat.
 exports.preparedChatContext = (0, https_1.onCall)({ region: 'us-central1', secrets: ['PINECONE_API_KEY', 'MISTRAL_API_KEY'] }, async ({ auth, data }) => {
-    var _a, _b;
     if (!auth)
         throw new https_1.HttpsError('unauthenticated', 'Sign in.');
     if (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.avatarId) || typeof data.query !== 'string' || !data.query.trim())
         throw new https_1.HttpsError('invalid-argument', 'Invalid question.');
     const scope = (0, preparedContent_1.parseScope)(data.scope);
     const avatar = await admin.firestore().collection('avatars').doc(data.avatarId).get();
-    if (!avatar.exists || avatar.get('deleting') || (avatar.get('userId') !== auth.uid && (((_b = (_a = auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous' || !(await (0, avatarPublication_1.privateChatDeadline)(avatar))))) {
-        throw new https_1.HttpsError('permission-denied', 'Avatar unavailable.');
-    }
+    await avatar.ref.firestore.runTransaction(async (tx) => (0, circles_1.requireCircleChat)(tx, await tx.get(avatar.ref), auth.uid));
     if ((await avatar.ref.collection('preparedAnswers').limit(1).select().get()).empty)
         return { texts: [] };
     const service = new pinecone_service_1.PineconeService();

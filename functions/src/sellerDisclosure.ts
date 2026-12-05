@@ -2,7 +2,7 @@ import * as admin from 'firebase-admin';
 import {HttpsError,onCall} from 'firebase-functions/v2/https';
 import {createHash} from 'crypto';
 import {verifiedSellerEmail} from './sellerOnboarding';
-import {hasSellerFeeConsent,sellerFeeVersion,sellerFeeTextLocale} from './sellerFees';
+import {hasSellerFeeConsent,legacySellerFeeVersion,sellerFeeVersion,sellerFeeTextLocale} from './sellerFees';
 
 export type SellerDisclosure = {
   kind:'private'|'trader'; name:string; revision:string;
@@ -51,23 +51,28 @@ export const setSellerDisclosure=onCall({region:'us-central1'},async({auth,data}
     const declaration=stored ?? (await tx.get(receipts.orderBy('at','desc').limit(1))).docs[0]?.data();
     const sameParty=declaration?.version==='seller-professional-v1' &&
       declaration.name===party.name && (declaration.register??'')===(party.register??'');
-    if(stored && sameParty && previous?.revision===party.revision && hasSellerFeeConsent(current.data()))return {revision:party.revision};
+    const previousFees=hasSellerFeeConsent(current.data())?stored.feeVersion:undefined;
+    const feeVersion=previousFees===sellerFeeVersion||data.fees?.version===sellerFeeVersion?sellerFeeVersion:
+      previousFees===legacySellerFeeVersion||data.fees?.version===legacySellerFeeVersion?legacySellerFeeVersion:sellerFeeVersion;
+    const needsConsent=previousFees!==feeVersion;
+    if(stored && sameParty && previous?.revision===party.revision && !needsConsent)return {revision:party.revision};
     if((previous?.revision??null)!==(data.previousRevision??null))throw new HttpsError('aborted','Seller details changed.');
     const at=admin.firestore.FieldValue.serverTimestamp();
     if(declaration && !sameParty)
       throw new HttpsError('failed-precondition','The confirmed legal seller cannot be changed.');
-    const feeReceipt=profile.collection('sellerFeeDeclarations').doc(sellerFeeVersion);
-    if(!hasSellerFeeConsent(current.data()) && !(await tx.get(feeReceipt)).exists){
+    const feeReceipt=profile.collection('sellerFeeDeclarations').doc(feeVersion);
+    if(needsConsent && !(await tx.get(feeReceipt)).exists){
       const input=data.fees;
-      const locale=sellerFeeTextLocale(input?.locale,input?.text);
-      if(input?.version!==sellerFeeVersion || input.accepted!==true || !locale)
+      const locale=sellerFeeTextLocale(input?.locale,input?.text,feeVersion);
+      if(input?.version!==feeVersion || input.accepted!==true || !locale)
         throw new HttpsError('failed-precondition','Bitte bestätige die Verkaufsgebühren.');
-      tx.create(feeReceipt,{uid:auth.uid,name:party.name,version:sellerFeeVersion,accepted:true,
+      tx.create(feeReceipt,{uid:auth.uid,name:party.name,version:feeVersion,accepted:true,
+        ...(feeVersion===sellerFeeVersion&&{negotiatedLicenseRates:'per_society_download_type_and_billing_country'}),
         commissionPercent:10,minimumCommissionCents:7,paymentFees:'allocated_actual_stripe_fee',gema:'as_applicable',
         commissionRounding:'ceil_minor_unit_per_seller_basket',minimumScope:'seller_subtotal',minimumFxRate:'pre_checkout_ecb',
         licenseRounding:'sum_exact_work_royalties_then_ceil_per_seller',
         roundingDifference:'additional_platform_fee',textHash:createHash('sha256').update(input.text).digest('hex'),
-        statement:"Ich akzeptiere die folgenden Abzüge vom Verkaufserlös. hauau erhält 10 % der Bruttosumme der Artikel des jeweiligen Verkäufers im Warenkorb, mindestens 0,07 €. GEMA-Beträge und Mindestvergütungen werden je Werk berechnet. Pro Verkäufer werden Provision und Lizenzsumme jeweils einmal auf volle Cent aufgerundet. Die GEMA erhält den exakten Lizenzbetrag. Rundungsdifferenzen erhält hauau. Die tatsächliche Stripe-Zahlungsgebühr wird im Verhältnis der Verkaufssummen auf die Verkäufer verteilt. Für die Umrechnung des Mindestbetrags gilt der vor dem Checkout festgelegte EZB-Kurs.",
+        statement:feeVersion===sellerFeeVersion?input.text:"Ich akzeptiere die folgenden Abzüge vom Verkaufserlös. hauau erhält 10 % der Bruttosumme der Artikel des jeweiligen Verkäufers im Warenkorb, mindestens 0,07 €. GEMA-Beträge und Mindestvergütungen werden je Werk berechnet. Pro Verkäufer werden Provision und Lizenzsumme jeweils einmal auf volle Cent aufgerundet. Die GEMA erhält den exakten Lizenzbetrag. Rundungsdifferenzen erhält hauau. Die tatsächliche Stripe-Zahlungsgebühr wird im Verhältnis der Verkaufssummen auf die Verkäufer verteilt. Für die Umrechnung des Mindestbetrags gilt der vor dem Checkout festgelegte EZB-Kurs.",
         locale,text:input.text,at});
     }
     if(!declaration){
@@ -81,9 +86,9 @@ export const setSellerDisclosure=onCall({region:'us-central1'},async({auth,data}
         statement:'Ich bestätige, dass ich auf hauau im Rahmen meiner selbstständigen beruflichen oder gewerblichen Tätigkeit verkaufe oder dazu berechtigt bin, für das angegebene Unternehmen zu verkaufen.',
         name:party.name,register:party.register??'',receipt:receipt.id,at};
       tx.create(receipt,evidence);
-      tx.update(profile,{sellerDeclaration:{...evidence,feeVersion:sellerFeeVersion}});
-    }else if(!stored || !hasSellerFeeConsent(current.data())){
-      tx.update(profile,{sellerDeclaration:{...declaration,feeVersion:sellerFeeVersion}});
+      tx.update(profile,{sellerDeclaration:{...evidence,feeVersion}});
+    }else if(!stored || needsConsent){
+      tx.update(profile,{sellerDeclaration:{...declaration,feeVersion}});
     }
     tx.update(profile,{sellerDisclosure:party,sellerDisclosureConfirmedAt:at});
     return {revision:party.revision};

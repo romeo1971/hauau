@@ -556,6 +556,7 @@ export async function resolveAbandonedGalleryUpload(
       'rightsReceipt','rightsUid','rightsMode','rightsAt']) {
       if (key in data) fields[key] = data[key];
     }
+    if (data.explicitContent===true)fields.explicitContent=true;
     if (durationMs !== undefined) fields.durationMs = durationMs;
     tx.create(target, {...fields, url, storagePath:name, mediaCreatedAt:FieldValue.serverTimestamp()});
     if (expiredDeletion) tx.create(expiryReceipt, {handledAt:FieldValue.serverTimestamp()});

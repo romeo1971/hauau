@@ -798,7 +798,13 @@
     }
 #rail{position:static;align-items:center}#overlayComments .sheet.sheet-comments .sheet-close{display:block;color:#222;z-index:5} .sheet{background:white} @media(prefers-reduced-motion:reduce){.sheet{animation:none!important}}
     #rail { gap: clamp(2px, calc((100vh - 156px) / 3), 7px); padding-top: 6px; }
-    #rail.public-feed { position:absolute; inset:auto 0 0; }
+    #rail { display:grid; grid-template-columns:100%; grid-template-rows:45px 30px; justify-items:center; }
+    #rail.public-feed { position:absolute; inset:auto 0 0; grid-template-rows:45px 30px 45px 30px; gap:7px; }
+    #rail [data-act=like] { grid-row:1; }
+    #rail [data-act=favorite] { grid-row:2; }
+    #rail [data-act=comments] { grid-row:3; }
+    #rail [data-act=share] { grid-row:4; }
+    #rail .card-side-action:hover { transform:none; }
     .rail-group { display: contents; }
     .community-loading .rail-group { visibility: hidden; }
     #railFavorite { position: relative; width: 44px; }
@@ -1107,7 +1113,7 @@
     </div>
   </div>
   <div class="card-side-actions" id="rail" hidden>
-    <div id="railLike" class="rail-group"></div>
+    <div id="railLike" class="rail-group"><button type="button" data-id="entry" class="card-side-action" data-act="like"><svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54z"></path></svg><span class="card-side-count"></span></button></div>
     <button type="button" class="card-side-action" id="railFavorite" data-act="favorite" aria-pressed="false">
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <defs>
@@ -1119,7 +1125,7 @@
         <path d="m12 2.8 2.8 5.9 6.5 1-4.7 4.6 1.1 6.5-5.7-3.1-5.7 3.1 1.1-6.5-4.7-4.6 6.5-1z"/>
       </svg>
     </button>
-    <div id="railDiscussion" class="rail-group"></div>
+    <div id="railDiscussion" class="rail-group"><button type="button" data-id="entry" class="card-side-action" data-act="comments"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"></path></svg><span class="card-side-count"></span></button><button type="button" data-id="entry" class="card-side-action" data-act="share"><svg viewBox="0 0 512 512" aria-hidden="true" fill="#ffffff"><path d="M512,253.001L295.204,36.204v144.388C132.168,180.592,0,312.76,0,475.796c59.893-109.171,178.724-165.462,295.204-151.033v145.034L512,253.001z"></path></svg></button></div>
   </div>
   <div class="overlay" id="overlayComments" hidden role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="commentsSheetTitle">
     <div class="sheet sheet-comments">
@@ -1186,7 +1192,7 @@ function isEntryLikedCached() { return state.liked; }
 function commentsVisibleForEntry() { return state.visible; }
 function isCommentLikedCached(entryId,id) { return state.likes.includes(id); }
 async function heart(id,liked) {
-  if (!currentUserUid) return rpc('login');
+  if (!currentUserUid) return rpc('login', {reason:'heart'});
   if (writes.has(id)) return;
   writes.add(id);
   try { await rpc('heart',{row:id,liked:!liked}); } finally { writes.delete(id); }
@@ -1648,85 +1654,34 @@ function updateShare(){
 shareOverlay.onclick=ev=>{if(ev.target===shareOverlay)closeSheet();};
 window.addEventListener('resize',()=>{if(!shareOverlay.hidden)positionShareSheet(null);});
 
+const like = rail.querySelector('[data-act=like]');
+const comments = rail.querySelector('[data-act=comments]');
+const share = rail.querySelector('[data-act=share]');
+
+function describeRailButton(button, key) {
+  const label = tr(key);
+  button.title = label;
+  button.setAttribute('aria-label', label);
+}
+
 function drawRail() {
-  const id='entry', d=state, likeCountByEntryId={entry:state.hearts}, commentsCountByEntryId={entry:state.count};
-      var shareBadgeHtml =
-      '<button type="button" class="card-side-action" data-act="share" data-id="' +
-          esc(id) +
-          '" aria-label="' +
-          esc(tr('shareListing')) +
-          '" title="' +
-          esc(tr('shareListing')) +
-          '">' +
-          '<svg viewBox="0 0 512 512" aria-hidden="true" fill="#ffffff">' +
-          '<path d="M512,253.001L295.204,36.204v144.388C132.168,180.592,0,312.76,0,475.796c59.893-109.171,178.724-165.462,295.204-151.033v145.034L512,253.001z"></path>' +
-          '</svg>' +
-          '</button>';
-    var likeBadgeHtml =
-      ('<button type="button" class="card-side-action' +
-          (isEntryLikedCached(id) ? ' is-liked' : '') +
-          '" data-act="like" data-id="' +
-          esc(id) +
-          '" aria-pressed="' +
-          (isEntryLikedCached(id) ? 'true' : 'false') +
-          '" aria-label="' +
-          esc(
-            isEntryLikedCached(id)
-              ? tr('unlikeListing')
-              : tr('likeListing')
-          ) +
-          '" title="' +
-          esc(
-            isEntryLikedCached(id)
-              ? tr('unlikeListing')
-              : tr('likeListing')
-          ) +
-          '">' +
-          '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">' +
-          '<path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54z"></path>' +
-          '</svg>' +
-          '<span class="card-side-count">' +
-          (state.previewOnly ? '' : esc(formatLikeCount(likeCountByEntryId[id] || 0))) +
-          '</span>' +
-          '</button>');
-    
-    
-    
-    var commentBadgeHtml = '';
-    if (state.signedIn && commentsVisibleForEntry(d)) {
-      var commentBadgeCount = commentsCountByEntryId[id] || 0;
-      var commentBadgeReadonly = !currentUserUid;
-      commentBadgeHtml =
-        '<button type="button" class="card-side-action' +
-        '" data-act="comments" data-id="' +
-        esc(id) +
-        '"' +
-        (commentBadgeReadonly
-          ? ' aria-haspopup="dialog" aria-expanded="false"'
-          : '') +
-        ' aria-label="' +
-        esc(tr('commentsTitle')) +
-        '" title="' +
-        esc(tr('commentsTitle')) +
-        '">' +
-        '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
-        '<path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"></path>' +
-        '</svg>' +
-        '<span class="card-side-count">' +
-        (state.previewOnly ? '' : esc(formatLikeCount(commentBadgeCount))) +
-        '</span>' +
-        '</button>';
-    }
-  document.getElementById('railLike').innerHTML = state.signedIn ? likeBadgeHtml : '';
-  document.getElementById('railDiscussion').innerHTML =
-    state.privateChat ? '' : commentBadgeHtml + shareBadgeHtml;
   rail.classList.toggle('community-loading', !state.ready);
   rail.classList.toggle('public-feed', !state.privateChat);
+  like.hidden = !state.signedIn && !!state.privateChat;
   favorite.hidden = !state.signedIn;
-  favorite.setAttribute('aria-label', tr('favorite'));
-  favorite.title = tr('favorite');
-  favorite.setAttribute('aria-pressed', String(state.favoriteSelected));
-  favorite.setAttribute('aria-busy', String(state.favoriteSaving));
+  comments.hidden = !state.signedIn || !commentsVisibleForEntry() || state.privateChat;
+  share.hidden = !!state.privateChat;
+  like.classList.toggle('is-liked', !!state.liked);
+  like.setAttribute('aria-pressed', String(!!state.liked));
+  like.querySelector('.card-side-count').textContent =
+    Number.isFinite(state.hearts) && !state.previewOnly ? formatLikeCount(state.hearts) : '';
+  comments.querySelector('.card-side-count').textContent = state.previewOnly ? '' : formatLikeCount(state.count || 0);
+  describeRailButton(like, state.liked ? 'unlikeListing' : 'likeListing');
+  describeRailButton(comments, 'commentsTitle');
+  describeRailButton(share, 'shareListing');
+  describeRailButton(favorite, 'favorite');
+  favorite.setAttribute('aria-pressed', String(!!state.favoriteSelected));
+  favorite.setAttribute('aria-busy', String(!!state.favoriteSaving));
   favorite.disabled = !state.favoriteEnabled;
   favorite.style.setProperty('--favorite-start', state.favoriteStart);
   favorite.style.setProperty('--favorite-end', state.favoriteEnd);

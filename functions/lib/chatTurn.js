@@ -2,7 +2,9 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.TurnError = void 0;
 exports.beginChatTurn = beginChatTurn;
-const avatarPublication_1 = require("./avatarPublication");
+const circles_1 = require("./circles");
+const ghostWallet_1 = require("./ghostWallet");
+const mediaPricing_1 = require("./mediaPricing");
 const node_crypto_1 = require("node:crypto");
 class TurnError extends Error {
     constructor(status, message) {
@@ -11,7 +13,7 @@ class TurnError extends Error {
     }
 }
 exports.TurnError = TurnError;
-async function beginChatTurn(chat, userId, avatarId, id, message) {
+async function beginChatTurn(chat, userId, avatarId, id, message, circleId, revision) {
     if (!/^[a-zA-Z0-9_-]{16,80}$/.test(id))
         throw new TurnError(400, 'Invalid turn ID');
     const receipt = chat.collection('turns').doc(id);
@@ -20,17 +22,16 @@ async function beginChatTurn(chat, userId, avatarId, id, message) {
     const avatar = chat.firestore.collection('avatars').doc(avatarId);
     const digest = (0, node_crypto_1.createHash)('sha256').update(message, 'utf8').digest('hex');
     const claim = (0, node_crypto_1.randomUUID)();
-    const requireAccess = async (doc, tx) => {
-        if (!doc.exists || doc.get('deleting') || (doc.get('userId') !== userId && !(await (0, avatarPublication_1.privateChatDeadline)(doc, tx))))
-            throw new TurnError(403, 'Avatar unavailable');
-    };
+    let context = '';
     const replay = await chat.firestore.runTransaction(async (tx) => {
         var _a, _b;
         const [current, profile] = await Promise.all([tx.get(receipt), tx.get(avatar)]);
-        await requireAccess(profile, tx);
+        const access = await (0, circles_1.chatMembership)(tx, profile, userId, circleId, revision);
+        const member = access.member;
+        context = access.context;
         const now = Date.now();
         if (current.exists) {
-            if (current.get('digest') !== digest)
+            if (current.get('digest') !== digest || current.get('circleId') !== circleId || current.get('revision') !== revision)
                 throw new TurnError(409, 'Turn ID already used');
             if (current.get('state') === 'done') {
                 if (current.get('speechPendingUntil') > now)
@@ -48,22 +49,33 @@ async function beginChatTurn(chat, userId, avatarId, id, message) {
             if (current.get('state') === 'processing' && current.get('leaseUntil') > now)
                 throw new TurnError(202, 'Processing');
         }
-        else {
+        if (member.get('answers') >= 5)
+            throw new TurnError(403, 'Circle complete');
+        if (member.get('leaseUntil') > now)
+            throw new TurnError(409, 'Another answer is pending');
+        tx.update(member.ref, { lease: claim, leaseUntil: now + 15 * 60000 });
+        if (!current.exists) {
             tx.set(question, { sender: 'user', content: message, text: message, timestamp: now, user_id: userId,
                 avatar_id: avatarId, message_id: question.id, isUser: true });
-            tx.set(chat, { userId, avatarId, updatedAt: now }, { merge: true });
+            tx.set(chat, { userId, avatarId, circleId, updatedAt: now }, { merge: true });
         }
-        tx.set(receipt, { digest, claim, state: 'processing', leaseUntil: now + 15 * 60000 });
+        tx.set(receipt, { digest, claim, circleId, revision, state: 'processing', leaseUntil: now + 15 * 60000 });
         return null;
     });
     return {
-        replay,
+        replay, context,
         async finish(answer, sources, confidence, pendingSpeech = false) {
             await chat.firestore.runTransaction(async (tx) => {
                 const [current, profile] = await Promise.all([tx.get(receipt), tx.get(avatar)]);
-                await requireAccess(profile, tx);
+                const { member } = await (0, circles_1.chatMembership)(tx, profile, userId, circleId, revision);
+                const answers = member.get('answers') + 1;
+                if (member.get('lease') !== claim || answers > 5 || !answer.trim())
+                    throw new TurnError(409, 'Circle changed');
+                const bonus = answers === 5 ? await (0, ghostWallet_1.prepareGhostEntry)(tx, userId, 'chat_' + (0, mediaPricing_1.mediaKey)([avatarId, circleId]), 25, 'chat', { avatarId, circleId }) : null;
                 if (current.get('claim') !== claim || current.get('state') !== 'processing')
                     throw new TurnError(409, 'Turn was reclaimed');
+                bonus === null || bonus === void 0 ? void 0 : bonus();
+                tx.update(member.ref, { answers, lease: '', leaseUntil: 0 });
                 tx.set(reply, { sender: 'avatar', content: answer, text: answer, timestamp: Date.now(),
                     avatar_id: avatarId, user_id: userId, message_id: reply.id, isUser: false, sources, confidence });
                 tx.update(receipt, { state: 'done', speechStatus: pendingSpeech ? 'unknown' : 'notRequested',
@@ -81,8 +93,13 @@ async function beginChatTurn(chat, userId, avatarId, id, message) {
         async release() {
             await chat.firestore.runTransaction(async (tx) => {
                 const doc = await tx.get(receipt);
-                if (doc.exists && doc.get('claim') === claim && doc.get('state') === 'processing')
+                const ref = avatar.collection('circles').doc(circleId).collection('members').doc(userId);
+                const member = await tx.get(ref);
+                if (doc.exists && doc.get('claim') === claim && doc.get('state') === 'processing') {
                     tx.update(receipt, { state: 'retry' });
+                    if (member.get('lease') === claim)
+                        tx.update(ref, { lease: '', leaseUntil: 0 });
+                }
             });
         },
     };

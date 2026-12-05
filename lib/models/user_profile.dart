@@ -2,7 +2,12 @@ import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 
 import 'media_money.dart';
 
-const sellerFeeVersion = 'seller-fees-v4';
+const sellerFeeVersion = 'seller-fees-v5';
+
+bool hasStandardSellerFeeConsent(Map<String, dynamic>? profile) => const {
+  'seller-fees-v4',
+  sellerFeeVersion,
+}.contains(profile?['sellerDeclaration']?['feeVersion']);
 
 /// Labels for the profile card. This projection carries no Stripe identifiers.
 Map<String, dynamic> sellerConnectionLabels(Map<String, dynamic> profile) {
@@ -14,8 +19,7 @@ Map<String, dynamic> sellerConnectionLabels(Map<String, dynamic> profile) {
       status == 'active' &&
       profile['payoutsEnabled'] == true &&
       profile['stripeDirectChargeAccountId'] == id;
-  final feesCurrent =
-      profile['sellerDeclaration']?['feeVersion'] == sellerFeeVersion;
+  final feesCurrent = hasStandardSellerFeeConsent(profile);
   final reconnect = status == 'reconnect_required';
   return {
     if (connected) 'sellerLinked': true,

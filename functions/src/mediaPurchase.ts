@@ -3,12 +3,15 @@ import {quoteMusicLicense} from './mediaMusicLicense';
 import {invoiceBasis} from './invoiceBasis';
 import {confirmationId,confirmedOrderAddress,purchaseContract,queueSingleConfirmation} from './purchaseConfirmation';
 import {walletAmount} from './centWallet';
+import {ghostOffer} from './circles';
+import {redeemWhiteLabel} from './ghostLabels';
+import {prepareGhostEntry,syncGhostWallet,zeroGhostAmounts} from './ghostWallet';
 import {quotedSeller} from './sellerDisclosure';
 import {campaignAccess,campaignRef} from './campaignOffers';
 import * as functions from 'firebase-functions/v1';
 import * as admin from 'firebase-admin';
 import { requireCreditStage, reserveCreditStage } from './mediaCreditStaging';
-import { checkMediaQuote, checkedCreditPrice, legacyOwnership, MediaOffer, mediaKey, readMediaOffer, requireSingleOffer, runMediaTransaction, scopedReceipt, validMediaId } from './mediaPricing';
+import { checkMediaQuote, checkedCreditPrice, legacyOwnership, MediaOffer, mediaKey, readMediaOffer, requireSingleOffer, runMediaTransaction, scopedReceipt, sourceVersion, validMediaId } from './mediaPricing';
 import { copyPurchasedAsset, invoicePreviewPath, creditSourceMetadata, creditSourcePath, missingPaidOriginal,PurchasedAsset, purchasedMoment, releaseCheckoutFiles, stageCheckoutOriginal } from './mediaMoment';
 import { publishedItems, requireReadySeller } from './mediaTimeline';
 import { closeOrder, currentOrder, orderRef, StripeClient } from './mediaCheckoutReservation';
@@ -19,6 +22,7 @@ export const purchaseMediaWithCredits = functions.https.onCall(async (data, cont
   if (!uid || context.auth?.token?.firebase?.sign_in_provider === 'anonymous') {
     throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
   }
+  if(data?.whiteLabelId != null)return redeemWhiteLabel(uid,data);
   return buyMediaWithCredits(uid,data,getMediaStripe,confirmedOrderAddress(context.auth?.token));
 });
 
@@ -159,19 +163,22 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
       return historicalDelivery(tx, buyer, legacy, offer.mediaId);
     }
     requireSingleOffer(offer);
-    const promoted=await campaignAccess(tx,data.campaignId,offer);
+    const ghostPoints=data.paymentMethod==='ghost' ? await ghostOffer(tx,uid,offer,data) : 0;
+    const promoted=!ghostPoints && await campaignAccess(tx,data.campaignId,offer);
     if(data.campaignId && !promoted) throw new functions.https.HttpsError('failed-precondition','Kampagnenangebot nicht verfügbar.');
-    if (offer.sellerId !== uid && !promoted && !(await publishedItems(tx, uid, offer.avatar, data, offer)).length) {
+    if (!ghostPoints && offer.sellerId !== uid && !promoted && !(await publishedItems(tx, uid, offer.avatar, data, offer)).length) {
       throw new functions.https.HttpsError('permission-denied', 'Media is not published');
     }
-    checkMediaQuote(offer, typeof data.price === 'number' ? Math.round(data.price * 100) : null, data.currency);
+    if (!ghostPoints) checkMediaQuote(offer, typeof data.price === 'number' ? Math.round(data.price * 100) : null, data.currency);
     if (!account.exists) throw new functions.https.HttpsError('not-found', 'Buyer user not found');
-    const credits = checkedCreditPrice(offer, data.expectedCredits);
+    const credits = ghostPoints ? 0 : checkedCreditPrice(offer, data.expectedCredits);
     if (credits && uid === offer.sellerId) throw new functions.https.HttpsError('failed-precondition','Keine Eigenkäufe.');
     const sellerProfile = offer.sellerId === uid ? account : await tx.get(db.collection('users').doc(offer.sellerId));
     if (credits) requireReadySeller(sellerProfile.data(),offer);
     const consent = credits ? digitalConsent(data,quotedSeller(sellerProfile.data(),data.sellerRevision)) : null;
-    const balance = walletAmount(account.data());
+    const ghostDebit=ghostPoints ? await prepareGhostEntry(tx,uid,'redeem_'+receipt.id,-ghostPoints,'redeem',
+      {avatarId:offer.avatarId,circleId:data.circleId,documentId:offer.documentId,receiptId:receipt.id}) : null;
+    const balance = ghostPoints ? 0 : walletAmount(account.data());
     if (!Number.isSafeInteger(balance) || balance < credits) {
       throw new functions.https.HttpsError('failed-precondition', 'NOT_ENOUGH_CREDITS');
     }
@@ -181,7 +188,7 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
       return {action: 'close' as const, orderKey:active.orderKey};
     }
     const path = creditSourcePath(offer);
-    if(credits&&!path)throw new functions.https.HttpsError('failed-precondition',missingPaidOriginal);
+    if((credits || ghostPoints)&&!path)throw new functions.https.HttpsError('failed-precondition',missingPaidOriginal);
     if (snapshot) {
       const prior = snapshot.offer;
       if (!path || prior.key !== offer.key || prior.mediaId !== offer.mediaId || prior.sellerId !== offer.sellerId ||
@@ -196,13 +203,15 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
     if (!snapshot && metadata) {
       return {action: 'prepare' as const, offer, metadata, key:reserveCreditStage(tx, receipt)};
     }
-    const method = credits > 0 ? 'credits' : 'free';
+    const method = ghostPoints ? 'ghost' : credits > 0 ? 'credits' : 'free';
     const timestamp = admin.firestore.FieldValue.serverTimestamp();
-    const fields = {mediaId: offer.mediaId, documentId: offer.documentId, avatarId: offer.avatarId,
+    const fields = {explicitContent:offer.explicitContent===true,mediaId: offer.mediaId, documentId: offer.documentId, avatarId: offer.avatarId,
       mediaUrl: offer.mediaUrl, mediaName: offer.mediaName, currency: offer.currency};
-    const paidAmounts = {price:credits / 100, currency:'eur', credits, offerCents:offer.cents, offerCurrency:offer.currency};
+    const paidAmounts = {price:credits / 100, currency:'eur', credits, offerCents:offer.cents, offerCurrency:offer.currency,
+      ...(ghostPoints && {ghostPoints,paymentMethod:method,...zeroGhostAmounts,offerCents:0,offerCurrency:'eur'})};
     const {avatar,musicRights:privateDeclaration,...fieldsForDelivery} = offer;
-    const deliverySnapshot = snapshot ? {...fieldsForDelivery, sourceGeneration:snapshot.generation} : fieldsForDelivery;
+    const deliverySnapshot = {...fieldsForDelivery, ...(snapshot && {sourceGeneration:snapshot.generation}),
+      ...(ghostPoints && {price:0,cents:0,credits:0,currency:'eur',paymentMethod:'ghost'})};
     const buyerTx = buyer.collection('transactions').doc();
     const moment = buyer.collection('moments').doc(receipt.id);
     const invoice = invoiceBasis({...fields, ...(consent && {deliveryConsent:consent}), currency:'eur', amount:credits, credits,
@@ -219,6 +228,11 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
       type: credits > 0 ? 'credit_spent' : 'media_purchase',
       ...(consent && {creditPayoutVersion: 2,creditUnit:'cent',deliveryConsent:consent}),
       invoiceNumber: invoice.invoiceNumber, invoiceBasis:invoice});
+    if (ghostDebit) {
+      ghostDebit();
+      tx.create(sellerProfile.ref.collection('ghostRedemptions').doc(buyerTx.id),{
+        ...zeroGhostAmounts,ghostPoints,avatarId:offer.avatarId,trackVersion:sourceVersion(offer),mediaName:offer.mediaName,at:timestamp});
+    }
     if (credits > 0) {
       queueSingleConfirmation(tx,buyerTx,uid,invoice,'credits',offer.mediaName,purchaseContract(orderEmail));
       tx.update(buyer,debitWallet(account.data()!,credits));
@@ -230,6 +244,7 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
 }
 
 export async function buyMediaWithCredits(uid: string, data: any, client: StripeClient = getMediaStripe,orderEmail?:string) {
+  if(data?.paymentMethod==='ghost')await syncGhostWallet(uid);
   let snapshot: CreditSnapshot | undefined;
   for (let attempt = 0; attempt < 5; attempt++) {
     let result;
@@ -268,7 +283,7 @@ export async function buyMediaWithCredits(uid: string, data: any, client: Stripe
     if (snapshot && snapshot.key !== result.staged) await releaseCheckoutFiles(snapshot.key);
     const downloadUrl = result.copy
       ? await copyPurchasedAsset(result.moment, uid, result.offer, result.staged) : result.downloadUrl;
-    const saved=result.transactionId&&result.offer.price>0?(await result.moment.get()).get('downloadPage'):undefined;
+    const saved=result.transactionId&&(result.offer.price>0 || result.offer.paymentMethod==='ghost')?(await result.moment.get()).get('downloadPage'):undefined;
     return {ok:true,momentCreated:result.created,downloadUrl,...(saved&&{downloadPage:saved}),transactionId:result.transactionId??null};
   }
   if (snapshot) await releaseCheckoutFiles(snapshot.key);

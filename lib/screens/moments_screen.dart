@@ -14,6 +14,7 @@ import '../models/moment.dart';
 import '../theme/app_theme.dart';
 import '../services/localization_service.dart';
 import '../web/web_helpers.dart' as web;
+import 'ghost_labels_screen.dart';
 import '../widgets/app_drawer.dart';
 import '../widgets/moment_viewer.dart';
 
@@ -87,6 +88,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
   final _confirmedRemaining = <(String, bool, String), int>{};
   List<Moment> _items = [];
   StreamSubscription<User?>? _authSubscription;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _reveals;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _directorySubscription;
   MomentArchive? _archive;
@@ -119,6 +121,27 @@ class _MomentsScreenState extends State<MomentsScreen> {
       _purchasesOnly = false;
       _searchCtrl.clear();
       _reset(user?.uid);
+      _reveals?.cancel();
+      if (user != null && !user.isAnonymous) {
+        _reveals = FirebaseFirestore.instance
+            .collection('users')
+            .doc(user.uid)
+            .collection('ghostReveals')
+            .orderBy('releaseAt', descending: true)
+            .limit(1)
+            .snapshots()
+            .where((s) => !s.metadata.isFromCache)
+            .skip(1)
+            .listen((_) {
+              if (!mounted ||
+                  FirebaseAuth.instance.currentUser?.uid != user.uid)
+                return;
+              _archive = _svc.openArchive(user.uid);
+              _items = [];
+              _enrichment.clear();
+              unawaited(_showPage(_page));
+            }, onError: (Object _) {});
+      }
     });
     // Auto-Refresh wenn neue Momente erstellt/gelöscht wurden
     MomentsService.refreshTicker.addListener(_onMomentsChanged);
@@ -129,6 +152,7 @@ class _MomentsScreenState extends State<MomentsScreen> {
     MomentsService.refreshTicker.removeListener(_onMomentsChanged);
     _enrichment.clear();
     _authSubscription?.cancel();
+    _reveals?.cancel();
     _directorySubscription?.cancel();
     _debounce?.cancel();
     _searchCtrl.dispose();
@@ -255,14 +279,16 @@ class _MomentsScreenState extends State<MomentsScreen> {
       _failed = false;
     });
     if (uid == null) return;
-    final archive = _archive!;
     _directorySubscription = FirebaseFirestore.instance
         .doc('publicAvatarDirectory/changes')
         .snapshots()
         .where((s) => !s.metadata.isFromCache)
         .skip(1)
         .listen((_) {
-          if (!_current(archive)) return;
+          if (!mounted ||
+              _archive?.uid != uid ||
+              FirebaseAuth.instance.currentUser?.uid != uid)
+            return;
           _avatarNames.clear();
           _avatarImageUrls.clear();
           if (_paging) {
@@ -476,6 +502,12 @@ class _MomentsScreenState extends State<MomentsScreen> {
           context.watch<LocalizationService>().t('navigation.moments'),
         ),
         actions: [
+          if (FirebaseAuth.instance.currentUser != null)
+            IconButton(
+              icon: const Icon(Icons.notifications_outlined),
+              tooltip: 'GHOST REVEAL',
+              onPressed: () => openGhostInbox(context),
+            ),
           FilterChip(
             label: Text(
               context.watch<LocalizationService>().t('moments.myPurchases'),
@@ -715,7 +747,13 @@ class _MomentsScreenState extends State<MomentsScreen> {
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                   subtitle: Text(
-                                    '$avatarName  •  $subtitle',
+                                    [
+                                      if (m.explicitContent)
+                                        context.watch<LocalizationService>().t(
+                                          'release.advisory',
+                                        ),
+                                      '$avatarName  •  $subtitle',
+                                    ].join(' · '),
                                     style: const TextStyle(
                                       color: Colors.white38,
                                       fontSize: 12,

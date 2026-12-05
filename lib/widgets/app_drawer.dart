@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../services/auth_service.dart';
 import '../services/localization_service.dart';
 import '../theme/app_theme.dart';
+import '../screens/auth_screen.dart';
 import '../screens/home_navigation_screen.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
@@ -60,7 +61,7 @@ class AppDrawer extends StatelessWidget {
               }
             : null);
 
-    void navigate(String route) {
+    void navigate(String route, {Object? arguments}) {
       if (openPage != null) {
         openPage!(
           route == '/support'
@@ -69,8 +70,8 @@ class AppDrawer extends StatelessWidget {
         );
         return;
       }
-      Navigator.pop(context);
-      Navigator.pushNamed(context, route);
+      navigator.pop();
+      navigator.pushNamed(route, arguments: arguments);
     }
 
     return Drawer(
@@ -234,6 +235,20 @@ class AppDrawer extends StatelessWidget {
             ),
           ),
 
+          if (HomeNavigationScreenState.showsAdminReturn(navigator))
+            ListTile(
+              leading: const Icon(Icons.admin_panel_settings),
+              title: Text(
+                context.read<LocalizationService>().t('ghost.adminView'),
+              ),
+              onTap: () {
+                navigator.pop();
+                HomeNavigationScreenState.returnToHome(
+                  navigator,
+                  (home) => home.returnToAdmin(),
+                );
+              },
+            ),
           // Footer mit Logout
           _DrawerAuthFooter(
             child: ListTile(
@@ -271,7 +286,7 @@ class AppDrawer extends StatelessWidget {
               ),
               onTap: () async {
                 if (!signedIn) {
-                  navigate('/sign-in');
+                  navigate('/sign-in', arguments: AuthScreen.avatarMenuEntry);
                   return;
                 }
                 final messenger = ScaffoldMessenger.of(context);

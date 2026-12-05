@@ -163,8 +163,8 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
     const campaign = avatarCheckout ? null : (0, campaignOffers_1.campaignRef)(data.campaignId);
     const ref = cartRef((0, mediaPricing_1.mediaKey)(['cart', uid || 'guest', data.requestId]));
     const positioned = data.items.some((i) => (i === null || i === void 0 ? void 0 : i.position) !== undefined);
-    if (avatarCheckout && (positioned || data.items.some((i) => !i || (i.campaignId && (!signedCart || i.bundleId || !(0, mediaPricing_1.validMediaId)(i.campaignId))) ||
-        (i.bundleId != null ? !(0, mediaPricing_1.validMediaId)(i.bundleId) || !(0, mediaPricing_1.validMediaId)(i.avatarId) : !signedCart && (!i.playlistId || !i.itemId)))))
+    if (avatarCheckout && (positioned || data.items.some((i) => !i || (i.campaignId && (i.bundleId || !(0, mediaPricing_1.validMediaId)(i.campaignId))) ||
+        (i.bundleId != null ? !(0, mediaPricing_1.validMediaId)(i.bundleId) || !(0, mediaPricing_1.validMediaId)(i.avatarId) : !signedCart && !i.campaignId && (!i.playlistId || !i.itemId)))))
         throw fail('Veröffentlichter Titel fehlt.');
     if (!avatarCheckout && data.items.some((i) => (i === null || i === void 0 ? void 0 : i.bundleId) != null))
         throw fail('Bundles sind nur im Avatar-Angebot erhältlich.');
@@ -176,7 +176,7 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
     const inputs = [...data.items].sort((a, b) => { var _a, _b; return positioned ? a.position - b.position : String((_a = a.bundleId) !== null && _a !== void 0 ? _a : a.documentId).localeCompare(String((_b = b.bundleId) !== null && _b !== void 0 ? _b : b.documentId)); });
     // Keep the original signature for clients resuming an existing checkout without positions.
     const signature = (0, mediaPricing_1.mediaKey)([(_a = campaign === null || campaign === void 0 ? void 0 : campaign.id) !== null && _a !== void 0 ? _a : 'avatar-guest', method, ...inputs.map(i => i.bundleId ? JSON.stringify(['bundle', i.avatarId, i.bundleId, i.revision, i.amount, i.currency, i.expectedCredits, i.sellerRevision, i.deliveryConsent]) : JSON.stringify([i.avatarId, i.documentId, i.mediaType, i.mediaId,
-            i.amount, i.currency, i.expectedCredits, i.sellerRevision, i.deliveryConsent, ...(positioned ? [i.position, i.version] : []), ...(avatarCheckout ? [i.playlistId, i.itemId] : []), ...(i.campaignId ? [i.campaignId] : [])]))]);
+            i.amount, i.currency, i.expectedCredits, i.sellerRevision, i.deliveryConsent, ...(positioned ? [i.position, i.version] : []), ...(avatarCheckout ? [i.playlistId, i.itemId] : []), ...(i.campaignId ? [i.campaignId] : []), ...(i.timelineVersion ? [i.timelineVersion] : [])]))]);
     const cart = await db().runTransaction(async (tx) => {
         var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
         const old = (await tx.get(ref)).data();
@@ -252,7 +252,9 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
                 if (!await (0, campaignOffers_1.campaignAccess)(tx, campaign.id, offer, undefined, input.position))
                     throw fail('Angebot an diesem Platz nicht verfügbar.');
             }
-            else if (signedCart && input.campaignId) {
+            else if (avatarCheckout && input.campaignId) {
+                if (input.timelineVersion && input.timelineVersion !== (0, campaignSeats_1.sourceVersion)(offer))
+                    throw fail('Angebot geändert.');
                 if (!await (0, campaignOffers_1.campaignAccess)(tx, input.campaignId, offer))
                     throw fail('Kampagnenangebot nicht verfügbar.');
                 deadline = Math.min(deadline, (_c = (await tx.get((0, campaignOffers_1.campaignRef)(input.campaignId))).get('end')) !== null && _c !== void 0 ? _c : expiresTomorrow);
@@ -271,7 +273,7 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
             if (offer.cents)
                 (0, mediaTimeline_1.requireReadySeller)(profile, offer);
             const consent = offer.cents ? (0, marketWallet_1.digitalConsent)(input, (0, sellerDisclosure_1.quotedSeller)(profile, input.sellerRevision)) : null;
-            const licensedSingle = !bundle && offer.currency === 'eur' && ((_d = offer.musicRights) === null || _d === void 0 ? void 0 : _d.kind) === 'gemaFull';
+            const licensedSingle = !bundle && offer.currency === 'eur' && ((0, mediaMusicLicense_1.needsMusicTariff)((_d = offer.musicRights) === null || _d === void 0 ? void 0 : _d.kind) || !!(0, mediaMusicLicense_1.directSaleTerritories)(offer.musicRights));
             const minimum = newPlatform || (campaign || input.campaignId) && offer.currency === 'eur' ? 1 : licensedSingle ? 50 : 200;
             const unit = method === 'credits' ? (0, mediaPricing_1.checkedCreditPrice)(offer, bundle && bundle.index > 0 ? 0 : input.expectedCredits) : offer.cents ? (0, mediaPricing_1.stripeUnitAmount)(offer, minimum) : 0;
             const original = (0, mediaMoment_1.creditSourcePath)(offer);
@@ -287,7 +289,7 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
             if (price && (!bundle || !bundle.index) && (price.amountMinor !== unit || price.currency !== offer.currency || musicLicense && ((_g = control === null || control === void 0 ? void 0 : control.price) === null || _g === void 0 ? void 0 : _g.chargeCurrency) !== 'eur'))
                 throw fail('Der bestätigte Produktpreis hat sich geändert.');
             const line = { ...rest, ...(bundle && { bundle }), ...(method === 'credits' && { inputIndex }), ...(musicLicense && { musicLicense }), ...(positioned && { position: input.position }),
-                ...(signedCart && input.campaignId && { campaignSource: input.campaignId }),
+                ...(avatarCheckout && input.campaignId && { campaignSource: input.campaignId }),
                 ...(method === 'stripe' && unit > 0 && { issuer: newPlatform ? (0, mediaConnectSettlement_1.connectDestination)(profile === null || profile === void 0 ? void 0 : profile.stripeConnectAccountId) : (0, mediaCheckoutScope_1.sellerCheckoutAccount)(profile) }),
                 ...(externalOriginal && { externalOriginal: true }), stage: (0, mediaPricing_1.mediaKey)([ref.id, offer.key]), generation, unit: price && unit ? price.chargeMinor : unit, consent };
             if (uid && !existing) {
@@ -324,7 +326,8 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
         const usdValuation = price ? await (0, mediaReferenceRates_1.mediaReferenceRate)('usd') : undefined;
         if (newPlatform)
             (0, mediaPlatformCartAmounts_1.checkSellerFeeCoverage)(lines.map(l => { var _a, _b; return ({ sellerId: l.sellerId, gross: l.unit, royaltyMicros: (_b = (_a = l.musicLicense) === null || _a === void 0 ? void 0 : _a.minimumMicros) !== null && _b !== void 0 ? _b : 0 }); }), (price === null || price === void 0 ? void 0 : price.chargeCurrency) === 'usd' && usdValuation ? usdValuation.unitsPerEuroMicros / 1000000 : 1);
-        const result = { musicRightsChecked: true, minimumFeeCents: marketWallet_1.mediaMinimumFeeCents, ...(account && { stripeAccount: account, commissionBps: marketWallet_1.mediaCommissionBps }),
+        const challengeDirectCart = !!account && lines.some(l => { var _a; return ((_a = l.musicLicense) === null || _a === void 0 ? void 0 : _a.schema) === 'society-download-v1' || (0, mediaMusicLicense_1.directSaleTerritories)(l.musicRights); });
+        const result = { musicRightsChecked: true, ...(challengeDirectCart && { challengeDirectCart: true }), minimumFeeCents: marketWallet_1.mediaMinimumFeeCents, ...(account && { stripeAccount: account, commissionBps: marketWallet_1.mediaCommissionBps }),
             ...(control && { basketId: control.id }), ...(price && { platformPrice: price, connectSettlementVersion: 1, commissionBps: marketWallet_1.mediaCommissionBps }),
             ...(usdValuation && { usdValuation }),
             ...(method === 'credits' && { sellerCreditFeePolicy: true }), uid: uid || null, method, campaign: (_m = campaign === null || campaign === void 0 ? void 0 : campaign.id) !== null && _m !== void 0 ? _m : null, signature, lines, total, currency, base: checkoutBase(),
@@ -506,7 +509,10 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
         ...(cart.directFees ? { invoice_creation: { enabled: true }, adaptive_pricing: { enabled: false },
             ...(cart.directFees.applicationFeeAmount > 0 && { payment_intent_data: { application_fee_amount: cart.directFees.applicationFeeAmount } }) } : (0, campaignInvoices_1.invoiceOptions)(cart.lines, Boolean(cart.platformPrice && music))),
         ...(cart.platformPrice ? (music ? { billing_address_collection: 'required' } : {}) : (0, mediaMusicLicense_1.musicCheckoutOptions)(music, account)),
+        ...(cart.lines.some(l => (0, mediaMusicLicense_1.directSaleTerritories)(l.musicRights)) && { billing_address_collection: 'required' }),
         mode: 'payment', payment_method_types: ['card'], expires_at: cart.expires,
+        ...(cart.challengeDirectCart && { ...mediaCardAuthentication_1.mediaCardOptions, payment_intent_data: { ...mediaCardAuthentication_1.mediaCardOptions.payment_intent_data,
+                application_fee_amount: cart.directFees.applicationFeeAmount } }),
         ...(cart.platformPrice && { ...mediaCardAuthentication_1.mediaCardOptions, payment_intent_data: { ...mediaCardAuthentication_1.mediaCardOptions.payment_intent_data, transfer_group: ref.id } }),
         line_items: [...checkoutLines.map(({ line: l, index }) => {
                 var _a, _b;
@@ -531,7 +537,7 @@ async function startCampaignCart(uid, data, client = mediaCheckout_1.getMediaStr
                 tx.update(ref, { session: session.id, ...(taxLines && { taxLines }) });
         });
     }
-    if (session.payment_status === 'paid' || cart.platformPrice && session.status === 'complete') {
+    if (session.payment_status === 'paid' || (cart.platformPrice || cart.challengeDirectCart) && session.status === 'complete') {
         await settleCampaignCart(session, stripe, true, account);
         const saved = (await ref.get()).data();
         if (saved.state === 'expired')
@@ -560,7 +566,7 @@ function grant(tx, ref, cart, uid, i, receipt, buyer) {
     const l = cart.lines[i], id = ref.id + '_' + i, u = userRef(uid), amount = cart.method === 'credits' || cart.platformPrice ? l.unit : l.cents;
     const gateway = l.externalOriginal ? l.mediaUrl : cart.base + '/promotion.html?order=' + ref.id + '&file=' + i;
     const method = l.bundle && l.bundle.index > 0 ? 'bundle' : l.unit ? cart.method : 'free', date = (_a = cart.paidAt) !== null && _a !== void 0 ? _a : Date.now();
-    const fields = { mediaId: l.mediaId, mediaType: l.mediaType, avatarId: l.avatarId, documentId: l.documentId, mediaName: l.mediaName,
+    const fields = { explicitContent: l.explicitContent === true, mediaId: l.mediaId, mediaType: l.mediaType, avatarId: l.avatarId, documentId: l.documentId, mediaName: l.mediaName,
         ...(l.position && { position: l.position }), ...(l.bundle && { bundleId: l.bundle.id, bundleTitle: l.bundle.title, bundleRevision: l.bundle.revision }),
         currency: cart.currency, amount, price: amount / 100, sourceCreatedAt: l.sourceCreatedAt, ...(l.consent && { deliveryConsent: l.consent }) };
     // The first purchase of a file populates its canonical receipt. Other copies
@@ -657,7 +663,7 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
         return;
     if ((account || order.platformPrice) && !order.session)
         throw Error('Awaiting session binding');
-    if (order.platformPrice && order.state === 'expired') {
+    if ((order.platformPrice || order.challengeDirectCart) && order.state === 'expired') {
         if (session.payment_status !== 'paid')
             return;
         const intent = typeof session.payment_intent === 'string' ? session.payment_intent : (_c = session.payment_intent) === null || _c === void 0 ? void 0 : _c.id;
@@ -687,30 +693,41 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
         }
         checkedBuyer = true;
     }
-    if (order.platformPrice && order.state === 'open') {
+    if ((order.platformPrice || order.challengeDirectCart) && order.state === 'open') {
         let declinedReason = 'card_authorization_declined';
-        const outcome = await (0, mediaCardAuthentication_1.authenticateMediaCheckout)(stripe, session, { orderKey: key, amount: order.total, currency: order.currency }, async (at) => {
-            var _a;
+        const outcome = await (0, mediaCardAuthentication_1.authenticateMediaCheckout)(stripe, session, { orderKey: key, amount: order.total, currency: order.currency, account }, async (at) => {
+            var _a, _b, _c, _d, _e;
             await resolveBuyer();
             if (buyerId && order.lines.some(l => l.unit && l.sellerId === buyerId)) {
                 declinedReason = 'seller_purchase';
                 throw new functions.https.HttpsError('failed-precondition', 'Keine Eigenkäufe.', { reason: 'music_review' });
             }
-            if (sellerMusicQuotes || !order.lines.some(l => l.musicLicense))
+            try {
+                for (const line of order.lines) {
+                    (0, mediaMusicLicense_1.checkDirectSaleCountry)((0, mediaMusicLicense_1.directSaleTerritories)(line.musicRights), (_b = (_a = session.customer_details) === null || _a === void 0 ? void 0 : _a.address) === null || _b === void 0 ? void 0 : _b.country);
+                    if (order.challengeDirectCart && line.musicLicense)
+                        (0, mediaMusicLicense_1.musicTermsForCountry)(line.musicLicense, (_d = (_c = session.customer_details) === null || _c === void 0 ? void 0 : _c.address) === null || _d === void 0 ? void 0 : _d.country, at);
+                }
+            }
+            catch (error) {
+                declinedReason = 'seller_tax_review';
+                throw error;
+            }
+            if (order.challengeDirectCart || sellerMusicQuotes || !order.lines.some(l => l.musicLicense))
                 return;
             let result;
             try {
                 result = await (0, mediaSellerTax_1.calculateCartMusicTax)(stripe, session, order.lines, at);
             }
             catch (error) {
-                if (((_a = error.details) === null || _a === void 0 ? void 0 : _a.reason) === 'music_review')
+                if (((_e = error.details) === null || _e === void 0 ? void 0 : _e.reason) === 'music_review')
                     declinedReason = 'seller_tax_review';
                 throw error;
             }
             try {
                 (0, mediaPlatformCartAmounts_1.checkSellerFeeCoverage)(order.lines.map((l, i) => { var _a, _b; return ({ sellerId: l.sellerId, gross: l.unit, royaltyMicros: (_b = (_a = result[String(i)]) === null || _a === void 0 ? void 0 : _a.royaltyMicros) !== null && _b !== void 0 ? _b : 0 }); }), 1);
             }
-            catch (_b) {
+            catch (_f) {
                 declinedReason = 'seller_fee_coverage';
                 throw new functions.https.HttpsError('failed-precondition', 'Der Kaufpreis deckt die Gebühren nicht.', { reason: 'music_review' });
             }
@@ -735,6 +752,8 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
                 const row = await tx.get(ref);
                 if (row.get('session') !== session.id || row.get('state') !== 'open')
                     return false;
+                if (order.directFees)
+                    await (0, mediaDirectFees_1.releaseDirectFees)(tx, key);
                 tx.update(ref, { state: 'expired', reason: declinedReason });
                 return true;
             });
@@ -743,7 +762,7 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
             return;
         }
         if (session.payment_status !== 'paid') {
-            session = await stripe.checkout.sessions.retrieve(session.id);
+            session = await stripe.checkout.sessions.retrieve(session.id, {}, (0, mediaCheckoutScope_1.checkoutScope)(account));
             if (session.payment_status !== 'paid')
                 throw Error('Awaiting paid checkout after capture');
         }
@@ -809,7 +828,7 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
         }
     }
     const requiresRefund = await db().runTransaction(async (tx) => {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s;
         const c = (await tx.get(ref)).data();
         if (c.session && c.session !== session.id || c.total !== session.amount_total || c.currency !== session.currency || c.method !== 'stripe')
             throw fail('Zahlung stimmt nicht mit der Bestellung überein.');
@@ -912,7 +931,8 @@ async function settleCampaignCart(session, stripe, prepareInvoices = true, accou
                 balanceCurrency: bal.currency, balanceAmount: bal.amount, balanceFee: bal.fee, unitsPerEuro, minimumUnitsPerEuro }),
             ...(account && { stripeAccount: account, payoutMethod: 'stripe_direct' }), ...(c.connectSettlementVersion && { connectSettlementVersion: c.connectSettlementVersion }), ...(c.processingCents && { processingCents: c.processingCents, actualStripeFeeCents: bal.fee }) });
         (0, purchaseConfirmation_1.queueCartConfirmation)(tx, ref, c, charge.created * 1000, (_p = session.customer_details) === null || _p === void 0 ? void 0 : _p.email);
-        tx.update(ref, { state: 'paid', session: session.id, intent, paidAt: charge.created * 1000, ...(buyerId && { claimedBy: buyerId }), ...(((_q = session.customer_details) === null || _q === void 0 ? void 0 : _q.email) && { emailKey: mailHash(session.customer_details.email) }) });
+        tx.update(ref, { state: 'paid', session: session.id, intent, paidAt: charge.created * 1000,
+            ...(musicIndex >= 0 && ((_r = (_q = session.customer_details) === null || _q === void 0 ? void 0 : _q.address) === null || _r === void 0 ? void 0 : _r.country) && { licenseCountry: session.customer_details.address.country }), ...(buyerId && { claimedBy: buyerId }), ...(((_s = session.customer_details) === null || _s === void 0 ? void 0 : _s.email) && { emailKey: mailHash(session.customer_details.email) }) });
         return false;
     });
     if (requiresRefund)
@@ -934,10 +954,12 @@ async function claimCart(uid, key, email) {
             if (owned)
                 return owned;
             const single = await tx.get(db().collection('mediaCheckoutOrders').doc(key));
-            if (single.get('userId') !== uid || single.get('fulfilled') !== true || single.get('musicLicense.schema') !== 'gema-single-v1' ||
+            if (single.get('userId') !== uid || single.get('fulfilled') !== true || !(0, mediaMusicLicense_1.isMusicLicenseSchema)(single.get('musicLicense.schema')) ||
                 !single.get('staged') || single.get('duplicate') || single.get('settlementReview') || !single.get('sessionId'))
                 throw new functions.https.HttpsError('permission-denied', 'Für den Abruf ist das zugehörige hauau-Konto erforderlich.');
-            return { order: key, items: [{ index: 0, name: single.get('mediaName'), musicTdmReserved: true }] };
+            const license = single.get('musicLicense');
+            const resolved = license.schema === 'society-download-v1' ? (0, mediaMusicLicense_1.musicTermsForCountry)(license, single.get('licenseCountry'), single.get('licensePaidAt')) : license;
+            return { order: key, items: [{ index: 0, name: single.get('mediaName'), ...((0, mediaMusicLicense_1.isGemaReservation)(resolved) && { musicTdmReserved: true }) }] };
         }
         const bound = (cart === null || cart === void 0 ? void 0 : cart.claimedBy) || (cart === null || cart === void 0 ? void 0 : cart.uid);
         if (!cart || cart.state !== 'paid' || (bound ? bound !== uid : !email || cart.emailKey !== mailHash(email)))
@@ -953,7 +975,7 @@ async function claimCart(uid, key, email) {
             }
             tx.update(ref, { claimedBy: uid, claimedIndexes: [...granted] });
         }
-        return { order: key, ...(cart.method === 'stripe' && { stripeDocuments: true }), items: cart.lines.flatMap((l, i) => { var _a; return ((_a = cart.revokedFileIndexes) === null || _a === void 0 ? void 0 : _a.includes(i)) ? [] : [{ index: i, name: l.mediaName, ...(l.position && { position: l.position }), ...(l.musicLicense && { musicTdmReserved: true }), ...(l.externalOriginal && { externalUrl: l.mediaUrl }) }]; }) };
+        return { order: key, ...(cart.method === 'stripe' && { stripeDocuments: true }), items: cart.lines.flatMap((l, i) => { var _a, _b; return ((_a = cart.revokedFileIndexes) === null || _a === void 0 ? void 0 : _a.includes(i)) ? [] : [{ index: i, name: l.mediaName, ...(l.position && { position: l.position }), ...((0, mediaMusicLicense_1.isGemaReservation)(((_b = l.musicLicense) === null || _b === void 0 ? void 0 : _b.schema) === 'society-download-v1' ? (0, mediaMusicLicense_1.musicTermsForCountry)(l.musicLicense, cart.licenseCountry, cart.paidAt) : l.musicLicense) && { musicTdmReserved: true }), ...(l.externalOriginal && { externalUrl: l.mediaUrl }) }]; }) };
     });
 }
 async function reconcileKnownCartSession(key, order, stripe) {
@@ -972,7 +994,7 @@ async function reconcileKnownCartSession(key, order, stripe) {
                 throw error;
         }
     }
-    if (session.status === 'expired' || session.payment_status === 'paid' || order.platformPrice && session.status === 'complete')
+    if (session.status === 'expired' || session.payment_status === 'paid' || (order.platformPrice || order.challengeDirectCart) && session.status === 'complete')
         await settleCampaignCart(session, stripe, false, order.stripeAccount);
 }
 exports.campaignMediaCheckout = functions.runWith({ timeoutSeconds: 240 }).https.onCall(async (data, ctx) => {
@@ -995,7 +1017,7 @@ exports.campaignMediaCheckout = functions.runWith({ timeoutSeconds: 240 }).https
         if (order.state === 'open' && order.method === 'stripe' && order.session)
             await reconcileKnownCartSession(ref.id, order, (0, mediaCheckout_1.getMediaStripe)());
         const saved = await ref.get(), state = saved.get('state');
-        return { paid: state === 'paid', expired: state === 'expired', review: state === 'review', ...(state === 'expired' && saved.get('reason') === 'card_authorization_declined' && { reason: 'card_authorization_declined' }),
+        return { paid: state === 'paid', expired: state === 'expired', review: state === 'review', ...(state === 'expired' && (0, mediaCardAuthentication_1.declinedMediaReason)(saved.get('reason'))),
             ...(state === 'paid' && { purchasePage: (order.returnBase || order.base) + '/promotion.html?order=' + ref.id }) };
     }
     if ((data === null || data === void 0 ? void 0 : data.action) === 'documents') {
@@ -1081,7 +1103,7 @@ exports.campaignMediaCheckout = functions.runWith({ timeoutSeconds: 240 }).https
             throw fail('Ungültiger Checkout.');
         await reconcileKnownCartSession(data.order, order, (0, mediaCheckout_1.getMediaStripe)());
         const saved = await cartRef(data.order).get(), status = saved.get('state');
-        return { paid: status === 'paid', expired: status === 'expired', review: status === 'review', ...(status === 'expired' && saved.get('reason') === 'card_authorization_declined' && { reason: 'card_authorization_declined' }), ...(saved.get('reason') === 'music_review' && { refundStatus: saved.get('refundStatus') || 'pending' }) };
+        return { paid: status === 'paid', expired: status === 'expired', review: status === 'review', ...(status === 'expired' && (0, mediaCardAuthentication_1.declinedMediaReason)(saved.get('reason'))), ...(saved.get('reason') === 'music_review' && { refundStatus: saved.get('refundStatus') || 'pending' }) };
     }
     if (!['start', 'startAvatarGuest', 'startAvatarBundle', 'startAvatarCart'].includes(data === null || data === void 0 ? void 0 : data.action))
         throw fail('Unbekannte Aktion.');

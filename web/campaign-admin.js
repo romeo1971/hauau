@@ -1,4 +1,5 @@
 import {musicLicensing} from './campaign-music-licensing.js';
+import {enterUserView,ghostManagement} from './campaign-ghost.js';
 import {landingLanguage} from './campaign-language.js';
 import {chatAdReporting} from './campaign-chat-ads.js';
 import {lookEditor} from './campaign-look-editor.js';
@@ -16,6 +17,8 @@ import {DraftSelection} from './campaign-draft-selection.js';
 import {genres,presets,findPreset,renderEdition,renderQuestions,showMediaPrice} from './campaign-templates.js';
 
 const shopLabels=await curationLabels();
+let ghostSession;
+const ghostDesk=ghostManagement(shopLabels,()=>ghostSession);
 for(const element of document.querySelectorAll('[data-label]')){
   if(shopLabels[element.dataset.label])element.textContent=shopLabels[element.dataset.label];
 }
@@ -63,11 +66,13 @@ function effectiveCopy(design){
 }
 const draftMedia=new DraftSelection();
 let draft=crypto.randomUUID(),sponsorId=crypto.randomUUID(),templates=[],tariff,revision,currentUser;
-const musicPolicy=musicLicensing(()=>currentUser);
+const musicPolicy=musicLicensing(()=>currentUser,shopLabels);
 const connections=adConnectionPanel();
 const clips=campaignAdPreview(el('adClipDialog'),input=>invoke('paidPromotion',{action:'adPreview',...input}));
 const tabNames={connections:'Werbekonten',discover:'Avatare finden',catalog:'Kampagne erstellen',applications:'Owner-Anfragen',overview:'Kampagnen',sponsoring:'Sponsoring',pricing:'Preise',gifts:el('gifts').querySelector('h2').textContent,declarations:'Vertragserklärungen',roles:'Admins'};
+tabNames.ghost='GHOST · White Labels';
 const navPaths={
+  ghost:'M4 21V10a8 8 0 0 1 16 0v11l-4-3-4 3-4-3z M9 10h1 M14 10h1',
   connections:'M3 7h18v12H3z M3 11h18 M7 15h4',
   discover:'M15 15l6 6 M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0',
   overview:'M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z',
@@ -130,6 +135,7 @@ async function showRoute(){
   el('pageTitle').textContent=tabNames[id];el('startCampaign').hidden=id!=='overview';el('discoverNext').hidden=id!=='discover';
   if(previous)window.scrollTo(0,0);
   try{
+    if(id==='ghost')await ghostDesk();
     if(id==='discover')await curator.discover();
     if(id==='catalog'&&step==='media')await curator.lists();
     if(previous===id)return;
@@ -141,6 +147,7 @@ async function showRoute(){
     if(id==='applications')await applications();
     if(id==='declarations')await declarations();
     if(id==='gifts')await Promise.all([walletHistory(),loadPayoutPolicy()]);
+    if(id==='pricing'&&!el('timelinePackage').hidden)await loadTimelinePrice();
   }catch(error){if(activeTab===id)status(error.message);}
 }
 window.addEventListener('hashchange',showRoute);
@@ -358,7 +365,7 @@ function showPreview(design,items,places=Number(el('seatLimit').value),back={}){
     const priceJobs=avatarIds.map(async avatarId=>{
       const offers=await invoke('getMediaTimelineOffers',{avatarId});
       const rows=offers.map(x=>({avatarId:x.media.avatarId,mediaType:x.media.type,documentId:x.documentId,
-        cents:productPriceCents(x.media.price),currency:x.media.currency,creditPriceEurCents:x.media.creditPriceEurCents,bundleOnly:x.media.bundleOnly===true})).filter(row=>row.cents!==null);
+        explicitContent:x.media.explicitContent===true,cents:productPriceCents(x.media.price),currency:x.media.currency,creditPriceEurCents:x.media.creditPriceEurCents,bundleOnly:x.media.bundleOnly===true})).filter(row=>row.cents!==null);
       paint(rows);
       return rows;
     });
@@ -542,6 +549,24 @@ function packRows(){
   for(const p of tariff.packages){const row=node('div');row.className='row';number(row,'Credits',p.credits,v=>p.credits=v);number(row,'Paketpreis (Cent)',p.cents,v=>p.cents=v);number(row,'Rabatt (%)',p.discount,v=>p.discount=v);
     row.append(button('Entfernen',()=>{tariff.packages=tariff.packages.filter(x=>x!==p);packRows();}));el('packs').append(row);}
 }
+let timelinePriceVersion;
+async function loadTimelinePrice(){
+  const {quote}=await call('timelinePackagePrice');
+  timelinePriceVersion=quote?.version??null;
+  el('timelinePrice').value=quote?(quote.cents/100).toFixed(2):'';
+  el('timelinePriceForm').querySelector('button').disabled=false;
+}
+el('timelinePriceForm').onsubmit=async event=>{
+  event.preventDefault();
+  const save=event.submitter, input=el('timelinePrice');
+  if(!save||save.disabled||timelinePriceVersion===undefined)return;
+  save.disabled=input.disabled=true;
+  try{
+    const {quote}=await call('setTimelinePackagePrice',{previous:timelinePriceVersion,cents:Math.round(input.valueAsNumber*100)});
+    timelinePriceVersion=quote.version;status(shopLabels['creatorLanding.saved']);
+  }catch(error){status(error.message);await loadTimelinePrice();}
+  finally{save.disabled=input.disabled=false;}
+};
 async function loadPrices(){
   const [result]=await Promise.all([call('prices'),curator.localize()]);tariff=result.values;revision=result.revision;el('tariffs').replaceChildren();
   for(const [k,label] of fields)number(el('tariffs'),label||curator.label(k==='ownerFee'?'slotFeeLabel':'slotBudgetLabel'),tariff[k],v=>tariff[k]=v);
@@ -837,13 +862,16 @@ adminSession(async (user,current)=>{
   if(role==='none'){location.replace('/');return;}
   if(role!=='principal' && role!=='admin')throw Error(shopLabels['auth.errorNetworkFailed']);
   currentUser=user.uid;
+  ghostSession=user;
+  const view=el('userView');view.textContent=shopLabels['ghost.userView'];view.hidden=role!=='principal';
+  view.onclick=role==='principal'?()=>enterUserView(user):null;
   el('adminLabel').hidden=false;el('account').hidden=false;
   document.title=el('adminLabel').textContent+' · hauau';
   connections.session(user.uid,user.auth.app.options.projectId);
-  if(role==='principal')enableCreditGifts(user);
+  if(role==='principal'){enableCreditGifts(user);el('timelinePackage').hidden=false;}
   el('tabs').replaceChildren();
   for(const [id,label] of Object.entries(tabNames)){
-    if(['roles','gifts','declarations'].includes(id)&&role!=='principal')continue;
+    if(['roles','gifts','declarations','ghost'].includes(id)&&role!=='principal')continue;
     const link=actionLink(label,'#'+id);link.prepend(navIcon(id));el('tabs').append(link);
   }
   await Promise.all([loadTemplates(),loadPrices()]);
@@ -863,7 +891,9 @@ adminSession(async (user,current)=>{
     }
   }
 },shopLabels,()=>{
-  currentUser=undefined;
+  currentUser=undefined;ghostSession=null;el('userView').hidden=true;el('userView').onclick=null;
+  el('timelinePackage').hidden=true;el('timelinePriceForm').reset();timelinePriceVersion=undefined;
+  el('ghostAvatar').replaceChildren();el('ghostLabels').replaceChildren();
   musicPolicy.reset();
   historyFilters.reset();
   resetHistory();

@@ -13,6 +13,8 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/localization_service.dart';
+import '../services/ghost_avatar_share.dart';
+import '../screens/auth_screen.dart' show AuthScreen;
 import '../web/web_helpers.dart' as web;
 import 'avatar_bookmark.dart';
 import '../services/owner_start_session.dart';
@@ -56,7 +58,14 @@ void _error(BuildContext context, Object e) {
   );
 }
 
-void _login(BuildContext context) {
+Future<void> _login(BuildContext context, {bool forHeart = false}) async {
+  if (forHeart) {
+    if (ModalRoute.isCurrentOf(context) == false) return;
+    await Navigator.of(
+      context,
+    ).pushNamed('/sign-in', arguments: AuthScreen.votePrompt);
+    return;
+  }
   ScaffoldMessenger.of(context).showSnackBar(
     SnackBar(
       content: Text(_label(context, 'campaign.signIn')),
@@ -77,6 +86,7 @@ class CommunityActions extends StatefulWidget {
     required this.onPanel,
     required this.onComposerReturn,
     required this.timeline,
+    this.whiteLabels,
     required this.favorite,
     required this.socialButton,
     required this.fanclubButton,
@@ -89,6 +99,7 @@ class CommunityActions extends StatefulWidget {
   final VoidCallback openTimeline, openFanclub;
   final bool privateChat;
   final Widget timeline, socialButton, fanclubButton;
+  final Widget? whiteLabels;
   final AvatarFavoriteButton favorite;
   final ValueChanged<bool> onPanel;
   final VoidCallback onComposerReturn;
@@ -97,8 +108,9 @@ class CommunityActions extends StatefulWidget {
 }
 
 class _CommunityActionsState extends State<CommunityActions> {
-  static final _source = rootBundle.loadString(
-    'assets/community/avatar_panel_v3.html',
+  static final _source = web.publicCommunityDocument().then<String>(
+    (html) =>
+        html ?? rootBundle.loadString('assets/community/avatar_panel_v3.html'),
   );
   late final _ref = _feed(widget.avatarId);
   final _viewer = FirebaseAuth.instance.currentUser;
@@ -115,7 +127,10 @@ class _CommunityActionsState extends State<CommunityActions> {
       _open = false,
       _sharing = false;
   LocalHistoryEntry? _history;
-  AppLifecycleListener? _composerReturn;
+  AppLifecycleListener? _composerReturn, _shareVisitLifecycle;
+  String? _outgoingToken, _incomingToken, _openedToken, _openingToken;
+  Timer? _shareRetry;
+  int _shareRetries = 0;
   String? _panel;
   bool get _expanded => _panel != null;
   final _writing = <String>{};
@@ -130,8 +145,98 @@ class _CommunityActionsState extends State<CommunityActions> {
     _subscribe();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final location = Uri.tryParse(ModalRoute.settingsOf(context)?.name ?? '');
+    final token = switch (location?.pathSegments) {
+      ['feed', final id]
+          when id == widget.avatarId &&
+              ModalRoute.isCurrentOf(context) != false =>
+        location?.queryParameters['share'],
+      _ => null,
+    };
+    if (token == _incomingToken) return;
+    _incomingToken = token;
+    _shareRetry?.cancel();
+    _shareVisitLifecycle?.dispose();
+    _shareVisitLifecycle = null;
+    _shareRetries = 0;
+    if (token == null || !GhostAvatarShare.tokenFormat.hasMatch(token)) return;
+    _shareVisitLifecycle = AppLifecycleListener(onResume: _recordShareVisit);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _recordShareVisit());
+  }
+
+  Future<void> _recordShareVisit() async {
+    if (!_current) return;
+    final token = _incomingToken;
+    bool visible() =>
+        _current &&
+        token == _incomingToken &&
+        !widget.privateChat &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        ModalRoute.isCurrentOf(context) != false;
+    if (token == null ||
+        token == _openedToken ||
+        token == _openingToken ||
+        !visible()) {
+      return;
+    }
+    _openingToken = token;
+    try {
+      await GhostAvatarShare.open(
+        widget.avatarId,
+        _signed ? _viewer!.uid : null,
+        token,
+        visible,
+      );
+      _openedToken = token;
+    } on FirebaseFunctionsException catch (error) {
+      if (visible() &&
+          const {
+            'unavailable',
+            'deadline-exceeded',
+            'internal',
+            'aborted',
+          }.contains(error.code) &&
+          _shareRetries < 3) {
+        _shareRetry?.cancel();
+        _shareRetry = Timer(
+          Duration(seconds: 2 << _shareRetries++),
+          _recordShareVisit,
+        );
+      }
+    } catch (_) {
+      // A browser without persistent storage can still view the public avatar.
+    } finally {
+      if (_openingToken == token) _openingToken = null;
+    }
+  }
+
+  Future<void> _openSharePanel() async {
+    if (_expanded ||
+        widget.privateChat ||
+        (_signed && _data == null) ||
+        !_writing.add('shareLink')) {
+      return;
+    }
+    try {
+      if (_signed) {
+        _outgoingToken ??= await GhostAvatarShare.link(
+          widget.avatarId,
+          _viewer!.uid,
+        );
+      }
+      if (mounted && _current && ModalRoute.isCurrentOf(context) != false) {
+        _showPanel('share');
+      }
+    } finally {
+      _writing.remove('shareLink');
+    }
+  }
+
   void _subscribe() {
-    if (!_signed) return;
+    if (!_signed && widget.privateChat) return;
     _summary?.cancel();
     _heart?.cancel();
     _summary = _ref
@@ -143,6 +248,7 @@ class _CommunityActionsState extends State<CommunityActions> {
               _statsFailed = false;
               _data = doc.metadata.isFromCache ? null : doc.data() ?? {};
             });
+            if (!_signed) return;
             if (_panel != 'caption' && (_data == null || !_visible && _open)) {
               _history?.remove();
             }
@@ -154,6 +260,7 @@ class _CommunityActionsState extends State<CommunityActions> {
               _data = null;
               _statsFailed = true;
             });
+            if (!_signed) return;
             _stopDiscussion();
             if (_panel != 'caption') _history?.remove();
           },
@@ -233,7 +340,7 @@ class _CommunityActionsState extends State<CommunityActions> {
     if (_history != null ||
         widget.privateChat ||
         (panel == 'caption' ? widget.bio.isEmpty : _signed && _data == null) ||
-        (panel == 'comments' && !_visible)) {
+        (panel == 'comments' && (!_signed || !_visible))) {
       return;
     }
     _history = LocalHistoryEntry(
@@ -297,6 +404,8 @@ class _CommunityActionsState extends State<CommunityActions> {
 
   @override
   void dispose() {
+    _shareRetry?.cancel();
+    _shareVisitLifecycle?.dispose();
     _composerReturn?.dispose();
     _composerReturn = null;
     _summary?.cancel();
@@ -327,7 +436,7 @@ class _CommunityActionsState extends State<CommunityActions> {
             await widget.favorite.onPressed();
           }
         case 'login':
-          _login(context);
+          if (!_signed) await _login(context, forHeart: m['reason'] == 'heart');
         case 'open':
           if (widget.privateChat) break;
           if (_signed) {
@@ -338,7 +447,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         case 'close':
           _history?.remove();
         case 'share':
-          if (!_signed || _data != null) _showPanel('share');
+          await _openSharePanel();
         case 'systemShare':
           if (_panel == 'share') await _share(context);
         case 'copyLink':
@@ -471,10 +580,11 @@ class _CommunityActionsState extends State<CommunityActions> {
   String get _shareUrl {
     final project = FirebaseFirestore.instance.app.options.projectId;
     final origin = kIsWeb ? Uri.base.origin : 'https://$project.web.app';
-    final route = Uri(pathSegments: ['', 'feed', widget.avatarId]);
-    return Uri.parse(
+    return GhostAvatarShare.url(
       origin,
-    ).replace(path: '/', fragment: route.toString()).toString();
+      widget.avatarId,
+      _signed ? _outgoingToken : null,
+    );
   }
 
   Future<void> _share(BuildContext anchor) async {
@@ -585,7 +695,7 @@ class _CommunityActionsState extends State<CommunityActions> {
       'compose': _data?['compose'] != false,
       'heading': widget.heading,
       'initial': _viewer?.displayName ?? '',
-      'hearts': _data?['hearts'] ?? 0,
+      'hearts': _data == null ? null : (_data!['hearts'] ?? 0),
       'count': _data?['comments'] ?? 0,
       'liked': _liked == true,
       'favoriteStart': cssColor(favoriteColors.first),
@@ -642,8 +752,12 @@ class _CommunityActionsState extends State<CommunityActions> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (!_expanded) widget.timeline,
-                  if (!_expanded && !widget.privateChat) widget.socialButton,
+                  if (!_expanded && widget.whiteLabels != null)
+                    SizedBox.square(dimension: 48, child: widget.whiteLabels),
+                  if (!_expanded)
+                    SizedBox.square(dimension: 48, child: widget.timeline),
+                  if (!_expanded && !widget.privateChat)
+                    SizedBox(height: 40, child: widget.socialButton),
                   Flexible(
                     key: const ValueKey('community-panel'),
                     fit: _expanded ? FlexFit.tight : FlexFit.loose,
@@ -651,21 +765,24 @@ class _CommunityActionsState extends State<CommunityActions> {
                       width: double.infinity,
                       height: _expanded
                           ? null
-                          : !_signed
-                          ? 52
                           : widget.privateChat
                           ? 86
                           : 178,
-                      child: (_statsFailed || html == null) && !_expanded
+                      child: _statsFailed && _signed && !_expanded
                           ? Column(
                               children: [
-                                if (_statsFailed)
-                                  IconButton(
+                                SizedBox(height: widget.privateChat ? 6 : 7),
+                                SizedBox(
+                                  height: 45,
+                                  child: IconButton(
                                     icon: const Icon(Icons.refresh),
                                     tooltip: mat.refreshIndicatorSemanticLabel,
                                     onPressed: _subscribe,
                                   ),
-                                if (_signed) widget.favorite,
+                                ),
+                                SizedBox(height: widget.privateChat ? 2 : 7),
+                                if (_signed)
+                                  SizedBox(height: 30, child: widget.favorite),
                               ],
                             )
                           : html == null
@@ -700,10 +817,12 @@ class _CommunityActionsState extends State<CommunityActions> {
                             ),
                     ),
                   ),
-                  if (!_expanded && widget.privateChat) widget.socialButton,
+                  if (!_expanded && widget.privateChat)
+                    SizedBox(height: 40, child: widget.socialButton),
                   if (!_expanded && !widget.privateChat)
                     const SizedBox(height: 10),
-                  if (!_expanded) widget.fanclubButton,
+                  if (!_expanded)
+                    SizedBox.square(dimension: 48, child: widget.fanclubButton),
                 ],
               ),
             ),

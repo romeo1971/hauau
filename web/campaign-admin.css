@@ -118,6 +118,12 @@ main .primary, main button.primary, #invite button, #find button:first-child {
 #walletPages { margin-top:5px; align-items:center; font-size:.7rem; }
 #walletPages button { padding:3px 7px; font-size:.7rem; border-radius:4px; }
 .wallet-scroll { overflow-x:auto; }
+#musicLicense table { width:100%; border-collapse:collapse; text-align:start; font-size:.85rem; font-variant-numeric:tabular-nums; }
+#musicLicense :is(th,td) { padding:.45rem; text-align:start; vertical-align:top; border-bottom:1px solid var(--line); }
+#musicLicense caption { text-align:start; padding:.45rem 0; font-weight:650; }
+#musicTariffForm .tariff-active { display:flex; align-items:center; }
+#musicTariffForm :is(input[name=percent],input[name=minimum],input[name=fixed],input[name=country],input[type=date]) { max-width:12rem; }
+#musicTariffForm input[name=country] { max-width:5rem; text-transform:uppercase; }
 .wallet-history table { width:100%; border-collapse:collapse; text-align:start; font-size:.75rem; line-height:1.25; font-variant-numeric:tabular-nums; }
 .wallet-history :is(th,td) { text-align:start; vertical-align:top; padding:4px; border-bottom:1px solid var(--line); }
 .wallet-history th { color:var(--muted); font-weight:600; }

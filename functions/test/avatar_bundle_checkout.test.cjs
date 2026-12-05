@@ -428,9 +428,11 @@ test('licensed signed card checkout keeps the original behind five counted downl
   const {adminMusicLicensing}=require('../lib/mediaMusicLicense');
   const {avatar,seller,items,quote}=await setup(),source=avatar.collection('audios').doc(items[0].documentId);
   const sellerAccount=(await seller.get()).get('stripeConnectAccountId'),raw=(await source.get()).get('url');
-  await source.update({price:1.44,currency:'EUR'});
+  const durationMs=1000, original=require('./music_rights_fixture.cjs').silentWav(durationMs);
+  await Promise.all([bucket.file(source.path).save(original,{resumable:false,contentType:'audio/wav'}),
+    source.update({price:1.44,currency:'EUR'})]);
   await declareFixtureMusicRights({...items[0],expectedUrl:raw,sellerId:seller.id},{kind:'gemaFull',territories:['DE'],workReference:'Testwerk',
-    durationMs:160000,workCount:1,usage:'musicTrack'});
+    durationMs,workCount:1,usage:'musicTrack'});
   const before=await adminMusicLicensing('example-admin',{operation:'get'});
   await adminMusicLicensing('example-admin',{operation:'save',revision:before.revision,terms:{
     active:true,tariff:'VR-OD7',territory:'DE',contractReference:'synthetischer Testvertrag',validFrom:'2000-01-01',validUntil:'2099-12-31',
@@ -473,11 +475,11 @@ test('licensed signed card checkout keeps the original behind five counted downl
   assert.equal(restored.downloadUrl,moment.get('storedUrl'));
   await assert.rejects(require('../lib/mediaCheckout').copyMediaToMoments.run({mediaUrl:raw,avatarId:avatar.id},{auth:{uid:accepted.user.id}}));
   const args={index:0,order:accepted.order};
-  const hash=new (require('@google-cloud/storage').CRC32C)();hash.update(Buffer.from('original file0'));
+  const hash=new (require('@google-cloud/storage').CRC32C)();hash.update(original);
   for(let n=0;n<5;n++){
     const {attempt}=await campaignFile(accepted.user.id,{...args,action:'begin'});
     const chunk=await campaignFile(accepted.user.id,{...args,attempt,action:'chunk',offset:0});
-    assert.equal(Buffer.from(chunk.bytes,'base64').toString(),'original file0');
+    assert.deepEqual(Buffer.from(chunk.bytes,'base64'),original);
     await campaignFile(accepted.user.id,{...args,attempt,action:'finish',crc32c:hash.toString()});
   }
   await assert.rejects(campaignFile(accepted.user.id,{...args,action:'begin'}));
@@ -513,10 +515,14 @@ test('licensed signed card checkout keeps the original behind five counted downl
     return result;
   };
   const video=items[2],plain=items[3],vid=avatar.collection('videos').doc(video.documentId);
+  const movie=require('node:child_process').execFileSync(require('ffmpeg-static'),[
+    '-nostdin','-v','error','-f','lavfi','-i','color=c=blue:size=32x24:rate=10:duration=1',
+    '-f','lavfi','-i','sine=frequency=440:duration=1','-c:v','ffv1','-c:a','pcm_s16le','-f','matroska','pipe:1']);
+  await bucket.file(vid.path).save(movie,{resumable:false,contentType:'video/x-matroska'});
   await Promise.all([source.update({originalFileName:'Gleichnamig'}),vid.update({price:1.44,currency:'eur',originalFileName:'Gleichnamig'}),
     avatar.collection('documents').doc(plain.documentId).update({price:2,currency:'eur'})]);
   await declareFixtureMusicRights({...video,expectedUrl:(await vid.get()).get('url'),sellerId:seller.id},
-    {kind:'gemaFull',territories:['DE'],workReference:'Videotest',durationMs:120000,workCount:1,usage:'musicVideo'});
+    {kind:'gemaFull',territories:['DE'],workReference:'Videotest',durationMs,workCount:1,usage:'musicVideo'});
   const lines=[{...input,...plain,itemId:plain.documentId,amount:200},{...input,...video,itemId:video.documentId},input];
   for(const changedLine of [false,true]){
     const user=db.collection('users').doc();await user.set({});
@@ -541,9 +547,10 @@ test('licensed signed card checkout keeps the original behind five counted downl
     }
   }
   const secondShop=await setup(),secondItem=secondShop.items[0],audio=secondShop.avatar.collection('audios').doc(secondItem.documentId);
-  await audio.update({price:1.44,currency:'eur'});
+  await Promise.all([bucket.file(audio.path).save(original,{resumable:false,contentType:'audio/wav'}),
+    audio.update({price:1.44,currency:'eur'})]);
   await declareFixtureMusicRights({...secondItem,sellerId:secondShop.seller.id,expectedUrl:(await audio.get()).get('url')},
-    {kind:'gemaFull',territories:['DE'],workReference:'Zweites Werk',durationMs:160000,workCount:1,usage:'musicTrack'});
+    {kind:'gemaFull',territories:['DE'],workReference:'Zweites Werk',durationMs,workCount:1,usage:'musicTrack'});
   const crossStripe=localMediaStripe(),crossBuyer=db.collection('users').doc();await crossBuyer.set({});
   const crossStart={action:'basketStart',source:'avatars',requestId:randomUUID(),expectedTotals:{eur:288},
     items:[input,{...input,...secondItem,sellerRevision:secondShop.quote.sellerRevision,itemId:secondItem.documentId}]};

@@ -5,15 +5,17 @@
   const script = new URL('hero-media-worker.js', document.baseURI);
   const control = () => workers.controller?.scriptURL === script.href ? workers.controller : null;
   let current, ticket;
-  function watch(owner, url, receive, resuming = false, reuseCached = false) {
+  function watch(owner, url, receive, resuming = false, reuseCached = false, warmGuestResume = false) {
     if (!url && current?.owner !== owner) return;
-    const changed = current?.url !== url || current?.owner !== owner || current?.resuming !== resuming || current?.reuseCached !== reuseCached;
-    current = url ? {owner, url, receive, resuming, reuseCached} : null;
+    const changed = current?.url !== url || current?.owner !== owner || current?.resuming !== resuming ||
+      current?.reuseCached !== reuseCached || current?.warmGuestResume !== warmGuestResume;
+    current = url ? {owner, url, receive, resuming, reuseCached, warmGuestResume} : null;
     if (changed) tellWorker();
   }
   function tellWorker() {
     control()?.postMessage({type:'hero-watch', url:current?.url, owner:current?.owner,
-      bucket:config.options.storageBucket, resuming:current?.resuming, reuseCached:current?.reuseCached});
+      bucket:config.options.storageBucket, resuming:current?.resuming, reuseCached:current?.reuseCached,
+      warmGuestResume:current?.warmGuestResume});
   }
   function reveal() {
     if (!ticket) return;
@@ -34,9 +36,9 @@
   const route = location.hash.split('?')[0];
   function returningToMedia() {
     try {
-      const id = publicAvatarVisit();
+      const id = avatarStartupScope();
       if (id) return navType === 'reload' &&
-        !!sessionStorage.getItem('hauau.guest.discovery.v1.' + config.options.projectId + '.' + config.build + '.' + id);
+        !!avatarPlayback.read(config,id,avatarPlayback.login(config.options.projectId));
       if (route === '#/explore') return !!sessionStorage.getItem('hauau.guest.discovery.v1.' + config.options.projectId + '.tab');
       if (route !== '#/avatar-chat') return false;
       const params = new URLSearchParams(location.hash.split('?')[1]);
@@ -52,10 +54,10 @@
     fence.id = ticket;
     fence.async = true;
     fence.setAttribute('blocking','render');
-    fence.src = 'hero-first-paint.js?ticket=' + ticket + (publicAvatarVisit() ? '&publicReload=1' : '');
+    fence.src = 'hero-first-paint.js?ticket=' + ticket + (avatarStartupScope() ? '&publicReload=1' : '');
     document.head.append(fence);
   }
-  if (publicAvatarVisit() || ['', '#', '#/', '#/explore', '#/avatar-chat', '#/home'].includes(route)) {
+  if (publicAvatarVisit() || ['', '#', '#/', '#/sign-in', '#/explore', '#/avatar-chat', '#/home'].includes(route)) {
     workers.register(script.href).catch(() => {});
   }
 })();

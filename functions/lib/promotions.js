@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.promotionAction = void 0;
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const campaignCatalog_1 = require("./campaignCatalog");
@@ -44,8 +45,9 @@ const campaignPrices_1 = require("./campaignPrices");
 const campaignOffers_1 = require("./campaignOffers");
 const campaignPayments_1 = require("./campaignPayments");
 const mediaPricing_1 = require("./mediaPricing");
-const mediaMusicLicense_1 = require("./mediaMusicLicense");
+const mediaMusicLicense_2 = require("./mediaMusicLicense");
 const sellerWithdrawal_1 = require("./sellerWithdrawal");
+const timelineAds_1 = require("./timelineAds");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 const sellerDisclosure_1 = require("./sellerDisclosure");
 const mediaTimeline_1 = require("./mediaTimeline");
@@ -104,17 +106,18 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
         if (!live && !invited)
             throw new https_1.HttpsError('not-found', 'Diese Kampagne ist zurzeit nicht öffentlich.');
         const lineup = (0, campaignSeats_1.isRound)(c) && c.get('status') === 'recruiting' ? (0, campaignSeats_1.candidatesOf)(c).filter(i => i.ownerId === (auth === null || auth === void 0 ? void 0 : auth.uid)) : c.get('items');
-        const { offers, questions } = await c.ref.firestore.runTransaction(async (tx) => {
+        const { offers, questions, publicLicenses } = await c.ref.firestore.runTransaction(async (tx) => {
             if (c.get('pageKind') === 'creator') {
                 const current = await tx.get(c.ref);
                 if (!(0, campaignOffers_1.isLandingLive)(current) || current.get('signature') !== c.get('signature'))
                     throw (0, campaignOffers_1.problem)('Die Seite wurde geändert. Bitte erneut öffnen.');
             }
-            const offers = await (0, campaignOffers_1.currentItems)(tx, c, !invited, lineup, false, true);
+            const publicLicenses = new Map();
+            const offers = await (0, campaignOffers_1.currentItems)(tx, c, live || !invited, lineup, false, true, publicLicenses);
             const questions = new Map();
             const consents = new Map();
             for (const offer of offers) {
-                if (!(0, mediaPricing_1.currentMediaCurrency)(offer.currency) || questions.has(offer.key))
+                if (!(0, mediaPricing_1.currentMediaCurrency)(offer.currency) || publicLicenses.get(offer.key) === null || questions.has(offer.key))
                     continue;
                 let receipt = consents.get(offer.sellerId);
                 if (!receipt) {
@@ -125,7 +128,7 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 const approved = receipt.get('includeQuestions') === true && receipt.get('acceptedAt');
                 questions.set(offer.key, approved || ownPreview ? await (0, preparedContent_1.productQuestions)(tx, offer, ownPreview ? undefined : approved) : []);
             }
-            return { offers, questions };
+            return { offers, questions, publicLicenses };
         }, { readOnly: true });
         if (action === 'landingTranslation') {
             const page = c.get('page'), allowed = new Set([(_a = page.look) === null || _a === void 0 ? void 0 : _a.lead, (_b = page.look) === null || _b === void 0 ? void 0 : _b.accentText, page.description, page.title].filter(Boolean));
@@ -139,16 +142,18 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
         const sellers = [...new Set(offers.filter(o => (0, mediaPricing_1.currentMediaCurrency)(o.currency)).map(o => o.sellerId))];
         const profiles = new Map((sellers.length ? await c.ref.firestore.getAll(...sellers.map(uid => c.ref.firestore.collection('users').doc(uid))) : []).map(doc => [doc.id, doc.data()]));
         const items = lineup.map((stored, i) => {
-            var _a;
-            if (!(0, mediaPricing_1.currentMediaCurrency)(offers[i].currency))
+            var _a, _b;
+            const rights = publicLicenses.get(offers[i].key);
+            if (!(0, mediaPricing_1.currentMediaCurrency)(offers[i].currency) || rights === null)
                 return null;
+            const licensed = (_a = rights === null || rights === void 0 ? void 0 : rights.licensedDownload) !== null && _a !== void 0 ? _a : (0, mediaMusicLicense_1.needsMusicTariff)((_b = offers[i].musicRights) === null || _b === void 0 ? void 0 : _b.kind);
             const { version, ownerId, picture, tags, ...item } = stored;
             const profile = profiles.get(offers[i].sellerId), sellerDisclosure = (0, sellerDisclosure_1.publicSeller)(profile === null || profile === void 0 ? void 0 : profile.sellerDisclosure);
             const avatar = offers[i].avatar;
             const publicName = (0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, avatar.data());
             const thumb = (0, mediaTimeline_1.separatePreviewUrl)(offers[i].thumbUrl, offers[i].mediaUrl);
-            return { ...item, ...(live && { position: i + 1, version }), questions: questions.get(offers[i].key), ...((thumb === null || thumb === void 0 ? void 0 : thumb.startsWith('https://')) && { thumbnail: thumb }), owner: (0, publicAvatarDirectory_1.releasedAvatarName)(publicName), publicName: (0, publicAvatarDirectory_1.releasedAvatarName)(publicName), cents: offers[i].cents, currency: offers[i].currency, creditPriceEurCents: offers[i].credits,
-                sellerKey: (0, mediaPricing_1.mediaKey)(['storefront', offers[i].sellerId]), ...(((_a = offers[i].musicRights) === null || _a === void 0 ? void 0 : _a.kind) === 'gemaFull' && { musicTdmReserved: true }), ...(offers[i].bundleOnly && { bundleOnly: true }), sellerReady: !offers[i].bundleOnly && (offers[i].cents === 0 || ((0, mediaTimeline_1.sellerReadyForSales)(profile) && !!sellerDisclosure && offers[i].saleRights)),
+            return { ...item, explicitContent: offers[i].explicitContent === true, ...(live && { position: i + 1, version }), questions: questions.get(offers[i].key), ...((thumb === null || thumb === void 0 ? void 0 : thumb.startsWith('https://')) && { thumbnail: thumb }), owner: (0, publicAvatarDirectory_1.releasedAvatarName)(publicName), publicName: (0, publicAvatarDirectory_1.releasedAvatarName)(publicName), cents: offers[i].cents, currency: offers[i].currency, creditPriceEurCents: licensed ? null : offers[i].credits,
+                sellerKey: (0, mediaPricing_1.mediaKey)(['storefront', offers[i].sellerId]), ...(licensed && { licensedDownload: true }), ...((rights === null || rights === void 0 ? void 0 : rights.musicTdmReserved) && { musicTdmReserved: true }), ...(offers[i].bundleOnly && { bundleOnly: true }), sellerReady: !offers[i].bundleOnly && (offers[i].cents === 0 || ((0, mediaTimeline_1.sellerReadyForSales)(profile) && !!sellerDisclosure && offers[i].saleRights)),
                 cardSellerReady: !offers[i].bundleOnly && offers[i].saleRights && (0, mediaTimeline_1.sellerReadyForSales)(profile) && (0, directChargeAccount_1.isDirectChargeProfile)(profile) && (profile === null || profile === void 0 ? void 0 : profile.stripeConnectStatus) === 'active', ...(offers[i].cents > 0 && sellerDisclosure && { sellerDisclosure }) };
         });
         let preview = items.filter(Boolean);
@@ -311,13 +316,18 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
             return db.runTransaction(async (tx) => Promise.all(data.items.map(async (input) => {
                 const offer = await (0, mediaPricing_1.readMediaOffer)(tx, input);
                 const permitted = await (0, preparedContent_1.readableScope)(tx, offer.avatar, uid, offer);
-                return { questions: permitted ? await (0, preparedContent_1.productQuestions)(tx, offer) : [], publicName: (0, publicAvatarDirectory_1.releasedAvatarName)((0, publicAvatarDirectory_1.projectPublicAvatar)(offer.avatarId, offer.avatar.data())), avatarId: offer.avatarId, documentId: offer.documentId, mediaType: offer.mediaType, cents: offer.cents, currency: offer.currency, creditPriceEurCents: offer.credits, bundleOnly: offer.bundleOnly === true };
+                return { explicitContent: permitted && offer.explicitContent === true, questions: permitted ? await (0, preparedContent_1.productQuestions)(tx, offer) : [], publicName: (0, publicAvatarDirectory_1.releasedAvatarName)((0, publicAvatarDirectory_1.projectPublicAvatar)(offer.avatarId, offer.avatar.data())), avatarId: offer.avatarId, documentId: offer.documentId, mediaType: offer.mediaType, cents: offer.cents, currency: offer.currency, creditPriceEurCents: offer.credits, bundleOnly: offer.bundleOnly === true };
             })), { readOnly: true });
         }
         case 'musicLicensing':
             if (role !== 'principal')
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
-            return (0, mediaMusicLicense_1.adminMusicLicensing)(uid, data);
+            return (0, mediaMusicLicense_2.adminMusicLicensing)(uid, data);
+        case 'timelinePackagePrice':
+        case 'setTimelinePackagePrice':
+            if (role !== 'principal')
+                throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
+            return (0, timelineAds_1.timelinePackagePrice)(uid, data);
         case 'payoutTariff':
         case 'setPayoutTariff':
             if (role !== 'principal')

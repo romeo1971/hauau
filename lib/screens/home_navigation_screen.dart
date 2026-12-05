@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import '../services/auth_service.dart';
 import '../services/avatar_service.dart';
@@ -18,6 +19,7 @@ import 'favorites_screen.dart';
 import 'avatar_list_screen.dart';
 import 'moments_screen.dart';
 import 'deferred_avatar_chat.dart';
+import 'circles_screen.dart';
 import '../theme/app_theme.dart';
 import '../widgets/purchase_success_dialog.dart';
 import '../widgets/first_avatar_intro.dart';
@@ -35,6 +37,7 @@ class HomeNavigationScreen extends StatefulWidget {
   final int initialIndex;
   final Uri? initialOwnerPage;
   final bool prepareAvatarReturn;
+  final FavoriteAvatarReturn? initialFavoriteAvatar;
   final FirebaseAuth? auth;
   final Future<bool> Function()? checkAdminRole;
 
@@ -42,6 +45,7 @@ class HomeNavigationScreen extends StatefulWidget {
     super.key,
     this.initialIndex = 0,
     this.prepareAvatarReturn = false,
+    this.initialFavoriteAvatar,
     this.initialOwnerPage,
     this.auth,
     this.checkAdminRole,
@@ -52,6 +56,7 @@ class HomeNavigationScreen extends StatefulWidget {
     this.checkAdminRole,
   }) : initialIndex = _momentsIndex,
        prepareAvatarReturn = false,
+       initialFavoriteAvatar = null,
        initialOwnerPage = null;
 
   const HomeNavigationScreen.profile({
@@ -60,6 +65,7 @@ class HomeNavigationScreen extends StatefulWidget {
     this.checkAdminRole,
   }) : initialIndex = _profileIndex,
        prepareAvatarReturn = false,
+       initialFavoriteAvatar = null,
        initialOwnerPage = null;
 
   @override
@@ -82,6 +88,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       _lastHome[_homeNavigator!] = this;
     }
   }
+
+  static bool showsAdminReturn(NavigatorState navigator) =>
+      _lastHome[navigator]?.canReturnToAdmin == true;
 
   static bool returnToHome(
     NavigatorState navigator,
@@ -114,6 +123,43 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     allowPendingRole: index == 1,
   );
 
+  static Future<bool> returnToFavorites(
+    NavigatorState navigator,
+    Route<dynamic> from,
+    FavoriteAvatarReturn avatar,
+  ) async {
+    final home = _lastHome[navigator];
+    if (home == null || !home.mounted || home._owner != avatar.owner) {
+      return false;
+    }
+    final route = ModalRoute.of(home.context);
+    if (route == null || !route.isActive || route.navigator != navigator) {
+      return false;
+    }
+    // Keep the visible detail in place while this same home's role check finishes.
+    if (home._checkingRole) await home._entryResolution;
+    if (!home.mounted ||
+        !from.isCurrent ||
+        avatar.owner != home._currentOwner) {
+      avatar.release();
+      return true;
+    }
+    if (home._roleCheckFailed || home._adminEntry) {
+      avatar.release();
+      navigator.popUntil((entry) => entry == route);
+      return true;
+    }
+    return returnToHome(navigator, (home) {
+      if (home._visitedTabs.contains(2)) {
+        avatar.release();
+      } else {
+        home._favoriteReturn?.release();
+        home._favoriteReturn = avatar;
+      }
+      home._selectTab(2);
+    });
+  }
+
   static void returnToAvatars(BuildContext context) {
     final navigator = Navigator.of(context);
     if (!returnToHome(
@@ -136,7 +182,24 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   bool _authResolved = false;
   // This selects a destination. The backend verifies account ownership and role.
   bool _adminEntry = false;
+  bool _canManage = false;
+  static OwnerLogin? _nativeUserView;
+  static String _viewKey(OwnerLogin owner) =>
+      'hauau.userView.${owner.project}.${owner.uid}.${(owner.login ?? 0) ~/ 1000}';
+  bool get canReturnToAdmin =>
+      _canManage && !_adminEntry && _owner == _currentOwner;
+  void returnToAdmin() {
+    final owner = _currentOwner;
+    if (!canReturnToAdmin || owner == null) return;
+    web.removeSessionStorage(_viewKey(owner));
+    _nativeUserView = null;
+    setState(() => _adminEntry = true);
+    if (!kIsWeb) unawaited(_openAdmin());
+  }
+
   bool _checkingRole = false;
+  Future<void>? _entryResolution;
+  FavoriteAvatarReturn? _favoriteReturn;
   bool _openedDuringRoleCheck = false;
   bool _roleCheckFailed = false;
   int _accountRevision = 0;
@@ -149,6 +212,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   final GlobalKey<ExploreScreenState> _exploreKey =
       GlobalKey<ExploreScreenState>();
 
+  final _circleAvatar = ValueNotifier<String?>(null);
   final _visitedTabs = <int>{};
   final _videos = HeroVideoCache();
   late final List<Widget> _screens;
@@ -165,7 +229,12 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     _currentIndex = widget.initialIndex;
 
     _screens = [
-      ExploreScreen(key: _exploreKey, inHomeNavigation: true, videos: _videos),
+      ExploreScreen(
+        key: _exploreKey,
+        inHomeNavigation: true,
+        videos: _videos,
+        circleAvatar: _circleAvatar,
+      ),
       ScaffoldMessenger(
         child: AvatarListScreen(
           videos: _videos,
@@ -174,7 +243,11 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
           onSelectTab: _selectTab,
         ),
       ),
-      FavoritesScreen(onHeaderReady: (open) => _finishStartupSection(2, open)),
+      FavoritesScreen(
+        directory: () => _exploreKey.currentState?.memberDirectory,
+        returningAvatar: () => _favoriteReturn,
+        onHeaderReady: (open) => _finishStartupSection(2, open),
+      ),
       MomentsScreen(onHeaderReady: (open) => _finishStartupSection(3, open)),
     ];
 
@@ -191,12 +264,28 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   void _onAccountChanged(User? user) {
     final owner = ownerLoginFor(user, _auth);
     if (!mounted || owner != _currentOwner) return;
+    final startLogin = web.homeStartLogin;
+    if (startLogin != null &&
+        (owner == null ||
+            startLogin !=
+                jsonEncode({
+                  'project': owner.project,
+                  'uid': owner.uid,
+                  'login': owner.login,
+                }))) {
+      web.finishHomeStart();
+    }
     if (web.hasAvatarListStart &&
         (owner == null || (_owner != null && owner != _owner))) {
       _dismissAvatarListStart();
     }
     if (_authResolved && owner == _owner) return;
     final firstAccount = !_authResolved;
+    _favoriteReturn?.release();
+    _favoriteReturn =
+        firstAccount && widget.initialFavoriteAvatar?.owner == owner
+        ? widget.initialFavoriteAvatar
+        : null;
     if (!firstAccount) _videos.clear();
     if (!firstAccount) _finishProvisionalNavigation(allow: false);
     final revision = ++_accountRevision;
@@ -205,6 +294,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     setState(() {
       _authResolved = true;
       _owner = owner;
+      _canManage = false;
       _adminEntry = false;
       _checkingRole = owner != null;
       _roleCheckFailed = false;
@@ -230,7 +320,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     });
     unawaited(_resumeCheckout(null));
     if (user != null && owner != null) {
-      unawaited(_resolveEntry(user, owner, revision));
+      _entryResolution = _resolveEntry(user, owner, revision);
     }
   }
 
@@ -254,6 +344,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     } catch (_) {
       if (mounted && current()) {
         _finishProvisionalNavigation(allow: false);
+        _favoriteReturn?.release();
         setState(() {
           _checkingRole = false;
           _roleCheckFailed = true;
@@ -262,6 +353,14 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       return;
     }
     if (!mounted || !current()) return;
+    _canManage =
+        admin && user.emailVerified && isPrincipalAdminEmail(user.email);
+    final mode = web.getSessionStorage(_viewKey(owner));
+    final userView =
+        _canManage &&
+        (mode == '1' || mode == 'create' || _nativeUserView == owner);
+    admin = admin && !userView;
+    if (admin) _favoriteReturn?.release();
     _finishProvisionalNavigation(allow: !admin);
     final creator = _toolPages[_creator];
     if (!admin &&
@@ -288,6 +387,14 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       }
     });
     if (admin) return;
+    if (userView && mode == 'create') {
+      web.setSessionStorage(_viewKey(owner), '1');
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && current() && ModalRoute.isCurrentOf(context) == true) {
+          unawaited(_createFirstAvatar());
+        }
+      });
+    }
     unawaited(_resumeCheckout(user));
   }
 
@@ -423,6 +530,8 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
   @override
   void dispose() {
+    _circleAvatar.dispose();
+    _favoriteReturn?.release();
     final navigator = _homeNavigator;
     if (navigator != null && _lastHome[navigator] == this) {
       _lastHome[navigator] = null;
@@ -622,6 +731,8 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   }
 
   void _selectTab(int index) {
+    if (index != 2) _favoriteReturn?.release();
+    if (index != 0 && web.homeStartLogin != null) web.finishHomeStart();
     _exploreKey.currentState?.closePrivate();
     _selectedTabInAddress = true;
     setState(() {
@@ -735,7 +846,11 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                     _roleCheckFailed = false;
                     _checkingRole = true;
                   });
-                  unawaited(_resolveEntry(user, owner, _accountRevision));
+                  _entryResolution = _resolveEntry(
+                    user,
+                    owner,
+                    _accountRevision,
+                  );
                 },
               ),
             ],
@@ -759,12 +874,30 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       }
       return Scaffold(
         body: Center(
-          child: FilledButton.icon(
-            onPressed: _openAdmin,
-            icon: const Icon(Icons.admin_panel_settings),
-            label: Text(
-              context.watch<LocalizationService>().t('profile.manage'),
-            ),
+          child: Wrap(
+            alignment: WrapAlignment.center,
+            children: [
+              FilledButton.icon(
+                onPressed: _openAdmin,
+                icon: const Icon(Icons.admin_panel_settings),
+                label: Text(
+                  context.watch<LocalizationService>().t('profile.manage'),
+                ),
+              ),
+              if (_canManage && !kIsWeb)
+                TextButton(
+                  onPressed: () {
+                    final owner = _currentOwner;
+                    final user = _auth.currentUser;
+                    if (owner == null || user == null) return;
+                    _nativeUserView = owner;
+                    unawaited(_resolveEntry(user, owner, _accountRevision));
+                  },
+                  child: Text(
+                    context.watch<LocalizationService>().t('ghost.userView'),
+                  ),
+                ),
+            ],
           ),
         ),
       );
@@ -791,6 +924,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                 (_currentIndex == 1 ||
                     _currentIndex == HomeNavigationScreen._momentsIndex)));
     final currentRoute = ModalRoute.isCurrentOf(context) == true;
+    if (_routeWasCurrent && !currentRoute && web.homeStartLogin != null) {
+      web.finishHomeStart();
+    }
     if (currentRoute && !_routeWasCurrent && _selectedTabInAddress) {
       // Navigator restores the enclosing route's name when a detail page pops.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1008,7 +1144,15 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         ],
       ),
       bottomNavigationBar: authenticated
-          ? HomeTabBar(selected: _currentIndex, onSelect: _selectTab)
+          ? (_currentIndex == 0 && _activeChatAvatarId == null && showTabs
+                ? CircleNavigation(
+                    avatar: _circleAvatar,
+                    navigation: HomeTabBar(
+                      selected: _currentIndex,
+                      onSelect: _selectTab,
+                    ),
+                  )
+                : HomeTabBar(selected: _currentIndex, onSelect: _selectTab))
           : null,
     );
   }

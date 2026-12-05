@@ -244,6 +244,14 @@ export function renderEdition(page,items,{preview=false,sampleInterview=false,ac
     const metadata=element('div','shop-media-meta');
     if(item?.name)frame.append(element('span','shop-file',item.name));
     metadata.append(credit);
+    if(item){
+      const advisory=element('strong','shop-credit');
+      const showAdvisory=()=>{
+        advisory.textContent=labels['release.advisory']||'Parental Advisory – Explicit Content';
+        advisory.hidden=item.explicitContent!==true;
+      };
+      showAdvisory();relabel.push(showAdvisory);metadata.append(advisory);
+    }
     if(item?.musicTdmReserved){
       const notice=element('a','shop-credit');
       notice.href='mailto:kontakt@gema.de';

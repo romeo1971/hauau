@@ -1131,6 +1131,55 @@ void main() {
     },
   );
 
+  testWidgets(
+    'verified admin enters the regular avatar flow and returns through its drawer',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      final adminAuth = _AdminAuth(
+        _NewAdmin('struppilog@gmail.com', uid: 'new-profile-owner'),
+      );
+      addTearDown(adminAuth.changes.close);
+      store.FirebaseFirestorePlatform.instance = homeBackend;
+      SharedPreferences.setMockInitialValues({});
+      final strings = _DelayedTranslations()..complete();
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<AuthService>(create: (_) => AuthService()),
+            ChangeNotifierProvider<LocalizationService>.value(value: strings),
+            ChangeNotifierProvider<LanguageService>(
+              create: (_) => _SelectedLanguage(),
+            ),
+          ],
+          child: MaterialApp(
+            theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+            home: HomeNavigationScreen.profile(
+              auth: adminAuth,
+              checkAdminRole: () async => true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
+      await tester.tap(find.text('ghost.userView'));
+      await tester.pumpAndSettle();
+      expect(find.byType(UserProfileScreen), findsOneWidget);
+      homeBackend.updates.add(null);
+      await tester.pump();
+      await tester.tap(find.text('navigation.home'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.menu).first);
+      await tester.pumpAndSettle();
+      expect(find.text('ghost.adminView'), findsOneWidget);
+      await tester.tap(find.text('ghost.adminView'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
+    },
+  );
+
   testWidgets('new main admin goes to the backend before avatar onboarding', (
     tester,
   ) async {

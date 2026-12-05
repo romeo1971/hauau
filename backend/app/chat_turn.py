@@ -5,12 +5,16 @@ import time
 import uuid
 
 from fastapi import HTTPException
+import json
 from firebase_admin import firestore
 from .avatar_publication import can_read_avatar
 
 
 class ChatTurn:
-    def __init__(self, db, user_id, avatar_id, turn_id, message):
+    def __init__(self, db, user_id, avatar_id, turn_id, message, circle_id, revision):
+        if (not isinstance(circle_id, str) or not circle_id or circle_id in ('.', '..') or '/' in circle_id
+                or len(circle_id.encode('utf-8')) > 1500 or not revision):
+            raise HTTPException(403, 'Circle required')
         if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", turn_id):
             raise HTTPException(400, "Invalid turn ID")
         self.db = db
@@ -18,6 +22,9 @@ class ChatTurn:
         self.aid = avatar_id
         self.chat = db.collection("avatarUserChats").document(f"{user_id}_{avatar_id}")
         self.avatar = db.collection("avatars").document(avatar_id)
+        self.circle = self.avatar.collection('circles').document(circle_id)
+        self.member = self.circle.collection('members').document(user_id)
+        self.revision = revision
         self.receipt = self.chat.collection("turns").document(turn_id)
         self.question = self.chat.collection("messages").document(f"u-{turn_id}")
         self.reply = self.chat.collection("messages").document(f"a-{turn_id}")
@@ -28,8 +35,16 @@ class ChatTurn:
 
     def _check_access(self, tx):
         data = self.avatar.get(transaction=tx).to_dict() or {}
-        if not can_read_avatar(self.db, data, self.uid, transaction=tx):
+        circle = self.circle.get(transaction=tx).to_dict() or {}
+        member = self.member.get(transaction=tx).to_dict() or {}
+        posts = circle.get('posts', [])
+        if (data.get('isPublic') is not True or not posts or not circle.get('active') or
+                circle.get('ownerId') != data.get('userId') or circle.get('revision') != self.revision or
+                member.get('revision') != self.revision or member.get('next') != len(posts) or
+                not can_read_avatar(self.db, data, '', transaction=tx)):
             raise HTTPException(403, "Avatar unavailable")
+        self.context = {'circle': circle['title'], 'posts': [{k: post[k] for k in ('title', 'caption')} for post in posts]}
+        return member
 
     def _message_data(self, ref, sender, text):
         return {"sender": sender, "content": text, "text": text, "message_id": ref.id,
@@ -40,10 +55,10 @@ class ChatTurn:
         @firestore.transactional
         def begin(tx):
             current = self.receipt.get(transaction=tx).to_dict()
-            self._check_access(tx)
+            member = self._check_access(tx)
             now = int(time.time() * 1000)
             if current:
-                if current.get("digest") != self.digest:
+                if current.get('circleId') != self.circle.id or current.get('revision') != self.revision or current.get('digest') != self.digest:
                     raise HTTPException(409, "Turn ID already used")
                 if current.get("state") == "done":
                     if current.get("speechPendingUntil", 0) > now:
@@ -57,10 +72,14 @@ class ChatTurn:
                     return answer["content"]
                 if current.get("state") == "processing" and current["leaseUntil"] > now:
                     raise HTTPException(202, "Processing")
-            else:
+            if member.get('answers', 0) >= 5 or member.get('leaseUntil', 0) > now:
+                raise HTTPException(409, 'Circle complete or answer pending')
+            tx.update(self.member, {'lease': self.claim, 'leaseUntil': now + 15 * 60_000})
+            if not current:
                 tx.set(self.question, self._message_data(self.question, "user", self.message))
-                tx.set(self.chat, {"userId": self.uid, "avatarId": self.aid, "updatedAt": now}, merge=True)
-            tx.set(self.receipt, {"digest": self.digest, "claim": self.claim, "state": "processing",
+                tx.set(self.chat, {"userId": self.uid, "avatarId": self.aid, "circleId": self.circle.id, "updatedAt": now}, merge=True)
+            tx.set(self.receipt, {"circleId": self.circle.id, "revision": self.revision,
+                                  "digest": self.digest, "claim": self.claim, "state": "processing",
                                   "leaseUntil": now + 15 * 60_000})
             return None
         return begin(self.db.transaction())
@@ -69,9 +88,26 @@ class ChatTurn:
         @firestore.transactional
         def finish(tx):
             row = self.receipt.get(transaction=tx).to_dict() or {}
-            self._check_access(tx)
-            if row.get("claim") != self.claim or row.get("state") != "processing":
+            member = self._check_access(tx)
+            if not answer.strip() or member.get('lease') != self.claim or row.get("claim") != self.claim or row.get("state") != "processing":
                 raise HTTPException(409, "Turn was reclaimed")
+            answers = member.get('answers', 0) + 1
+            if answers > 5:
+                raise HTTPException(403, 'Circle complete')
+            if answers == 5:
+                journal = self.db.collection('ghostWallets').document(self.uid)
+                wallet = journal.collection('avatars').document(self.aid)
+                key = json.dumps([self.aid, self.circle.id], separators=(',', ':'), ensure_ascii=False)
+                entry = journal.collection('entries').document('chat_' + hashlib.sha256(key.encode()).hexdigest())
+                if not entry.get(transaction=tx).exists:
+                    balance = (wallet.get(transaction=tx).to_dict() or {}).get('balance', 0)
+                    if type(balance) is not int or not 0 <= balance <= 2**53 - 26:
+                        raise HTTPException(409, 'Invalid Ghost balance')
+                    tx.set(wallet, {'balance': balance + 25}, merge=True)
+                    tx.create(entry, {'avatarId': self.aid, 'avatarScoped': True, 'circleId': self.circle.id, 'points': 25,
+                                      'reason': 'chat', 'grossCents': 0, 'sellerNetCents': 0, 'platformFeeCents': 0,
+                                      'currency': 'eur', 'at': firestore.SERVER_TIMESTAMP})
+            tx.update(self.member, {'answers': answers, 'lease': '', 'leaseUntil': 0})
             tx.set(self.reply, self._message_data(self.reply, "avatar", answer))
             tx.update(self.receipt, {"state": "done", "speechStatus": "notRequested"})
         finish(self.db.transaction())
@@ -81,5 +117,8 @@ class ChatTurn:
         def release(tx):
             row = self.receipt.get(transaction=tx).to_dict() or {}
             if row.get("claim") == self.claim and row.get("state") == "processing":
+                member = self.member.get(transaction=tx).to_dict() or {}
+                if member.get('lease') == self.claim:
+                    tx.update(self.member, {'lease': '', 'leaseUntil': 0})
                 tx.update(self.receipt, {"state": "retry"})
         release(self.db.transaction())

@@ -41,6 +41,11 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     await occurrence('gone', {}, {mediaType:'audio', mediaDocumentId:'same'});
     const input = {avatarId:avatar.id};
     const rows = await getMediaTimelineOffers.run(input, {auth:{uid:'buyer'}});
+    for (const context of [{}, {auth:{uid:'guest',token:{firebase:{sign_in_provider:'anonymous'}}}}]) {
+      const page = await getMediaTimelineOffers.run({...input,paged:true}, context);
+      assert.deepEqual(page.items,rows);
+      assert.ok(page.items.every(item=>item.timelineLoop));
+    }
     const marked = rows.find(row=>row.itemId === 'historicalVideo').media;
     assert.equal(marked.releaseDate, '2024-02-29');
     assert.equal(marked.explicitContent, true);

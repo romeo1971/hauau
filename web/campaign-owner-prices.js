@@ -29,7 +29,7 @@ export async function ownGalleryPrices(items,{privatePreview=false}={}){
       const configured=media.creditPriceEurCents;
       const credits=cents===0?0:Number.isSafeInteger(configured)&&configured>0?configured:iso==='EUR'?cents:null;
       quotes.push({avatarId:id,mediaType:item.mediaType,documentId:item.documentId,cents,currency:iso.toLowerCase(),creditPriceEurCents:credits,
-        bundleOnly:Array.isArray(media.bundleOnlyIds)&&media.bundleOnlyIds.length>0,
+        bundleOnly:Array.isArray(media.bundleOnlyIds)&&media.bundleOnlyIds.length>0,explicitContent:media.explicitContent===true,
         ...(privatePreview&&typeof thumbnail==='string'&&thumbnail.startsWith('https://')&&{thumbnail}),
         ...(privatePreview&&typeof source==='string'&&source.startsWith('https://')&&{privatePreviewUrl:source})});
     }));

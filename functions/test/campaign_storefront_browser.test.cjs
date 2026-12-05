@@ -23,7 +23,7 @@ export const sendEmailVerification=async()=>{},reload=async()=>{},signOut=async(
 const sdk = authSDK + `
 const items=['Küste','Wald'].map((name,i)=>({avatarId:'local-seller',documentId:'item'+i,mediaId:'item'+i,mediaType:'image',name,
   thumbnail:'campaign-art/'+(i?'theme-3.png':'neon-coast.png'),cents:29,currency:'eur',creditPriceEurCents:19,sellerReady:true,publicName:'Test-Avatar',
-  questions:[{id:'q',question:'Was siehst du?',answer:'Den Wald.',audio:true,revision:2}],
+  explicitContent:i===0,questions:[{id:'q',question:'Was siehst du?',answer:'Den Wald.',audio:true,revision:2}],
   sellerDisclosure:{kind:'private',name:'Test-Avatar',revision:'local-v1'}}));
 export const httpsCallable=(_,name)=>async input=>{
  if(name==='promotionAction'&&input.action==='landing')return {data:{id:'local-test',published:true,pageKind:'creator',creatorName:'Test-Avatar',page:{title:'Lokale Testauswahl',language:'fr'},
@@ -57,6 +57,8 @@ function storefrontScenario(){
     await until(()=>flag.value==='fr'&&shop.querySelector('.shop-byline')?.textContent==='Par Test-Avatar','Initial creator language and identity');
     flag.value='de';flag.dispatchEvent(new Event('change'));
     await until(()=>shop.querySelector('.shop-byline').textContent==='Von Test-Avatar','German creator byline');
+    const advisories=[...shop.querySelectorAll('.shop-media-meta strong')];
+    if(advisories.length!==4||advisories.some((badge,i)=>badge.hidden!==(i>=2)||badge.textContent!=='Parental Advisory – Explicit Content'))throw Error('Wrong product advisory');
     const interview=shop.querySelector('.shop-questions');
     if(interview.querySelector('h2').textContent!=='Wusstest Du das schon?'||
        interview.querySelector('p').textContent!=='Hier kannst Du ein paar Hintergrundinfos direkt von Test-Avatar hören.')throw Error('Released interview name');
@@ -104,7 +106,7 @@ function storefrontScenario(){
       if(review.tagName!=='DIV'||review.querySelector('h1')?.textContent!=='Kasse'||
          !review.querySelector('.checkout-total').textContent.includes('0,58'))throw Error('Checkout title or total');
       const lines=[...review.querySelectorAll('.checkout-line-name')].map(line=>[...line.children].map(n=>n.textContent).join(' · '));
-      if(lines.join('|')!=='Platz 1 · Küste|Platz 2 · Küste')throw Error('Wrong order items');
+      if(lines.join('|')!=='Platz 1 · Küste · Parental Advisory – Explicit Content|Platz 2 · Küste · Parental Advisory – Explicit Content')throw Error('Wrong items or advisory at checkout');
       const logo=doc.querySelector('header img');
       if(logo?.getAttribute('src')!=='/assets/assets/logo/logo_hauau.png'||logo.alt!=='hauau')throw Error('Missing hauau checkout logo');
       await until(()=>logo.complete&&logo.naturalWidth>0,'Checkout logo not loaded');
@@ -536,6 +538,20 @@ test('checkout revalidates changed offers and preserves an RTL visitor language'
       throw Error('Unexpected call '+name);
     };`;
   await checkStorefront(t,{scenario:changedOfferScenario,client,navigate:true});
+});
+
+test('timeline ad opens the booked product position and a changed version cannot open a substitute', {skip:!existsSync(chrome),timeout:45000},async t=>{
+  await checkStorefront(t,{query:{campaign:'local-test',trackSlot:3,trackVersion:'item1'},navigate:true,scenario:async function(){
+    const frame=document.querySelector('iframe'),page=()=>frame.contentDocument;
+    async function until(check){for(let i=0;i<220;i++){if(check())return;await new Promise(r=>setTimeout(r,25));}throw Error('Promotion page did not settle');}
+    try{
+      await until(()=>page().querySelectorAll('.shop-tab')[3]?.getAttribute('aria-pressed')==='true');
+      frame.src='/promotion.html?campaign=local-test&trackSlot=3&trackVersion=removed';
+      await until(()=>page().querySelector('#content p')&&!page().querySelector('.shop-tab'));
+      if(page().querySelector('.basket-checkout'))throw Error('A changed product was offered');
+      document.documentElement.dataset.check='passed';
+    }catch(e){document.documentElement.dataset.check=e.message;}
+  }});
 });
 
 function receiptLanguageScenario(){

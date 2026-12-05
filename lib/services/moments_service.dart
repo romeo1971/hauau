@@ -368,6 +368,7 @@ List<Map<String, dynamic>> mergeMomentLibrary(
       'storedUrl': receipt['storedUrl'] ?? original ?? '',
       'thumbUrl': receipt['thumbUrl'],
       'originalFileName': receipt['mediaName'] ?? 'Media',
+      'explicitContent': receipt['explicitContent'] == true,
       'acquiredAt': millis(receipt['purchasedAt']),
       'price': receipt['price'],
       'currency': receipt['currency'],

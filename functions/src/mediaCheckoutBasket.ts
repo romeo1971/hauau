@@ -2,8 +2,10 @@ import {createHash,randomUUID,timingSafeEqual} from 'node:crypto';
 import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v1/https';
 import type Stripe from 'stripe';
-import {checkMediaQuote,currentMediaCurrency,mediaKey,readMediaOffer,stripeUnitAmount,validMediaId} from './mediaPricing';
+import {checkMediaQuote,currentMediaCurrency,mediaKey,readMediaOffer,sourceVersion,stripeUnitAmount,validMediaId} from './mediaPricing';
 import {readAvatarBundle} from './avatarBundleOffers';
+import {declinedMediaReason} from './mediaCardAuthentication';
+import {needsMusicTariff} from './mediaMusicLicense';
 import {maxBundleFiles} from './avatarBundleLimits';
 import {publishedItems} from './mediaTimeline';
 import {campaignAccess} from './campaignOffers';
@@ -25,7 +27,7 @@ const changed=()=>new HttpsError('failed-precondition','Warenkorb oder Gesamtpre
 const key=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
 const digest=(token:string)=>createHash('sha256').update(token).digest('hex');
 const itemKeys=['avatarId','documentId','mediaId','mediaType','bundleId','revision','position','version','playlistId',
-  'itemId','amount','currency','expectedCredits','sellerRevision','deliveryConsent','campaignId','utcOffsetMinutes'];
+  'itemId','amount','currency','expectedCredits','sellerRevision','deliveryConsent','campaignId','timelineVersion','utcOffsetMinutes'];
 const identifierKeys=new Set(['avatarId','documentId','mediaId','bundleId','playlistId','itemId','campaignId']);
 function cleanItems(value:unknown,limit:number):Item[]{
   if(!Array.isArray(value)||!value.length||value.length>limit)throw invalid('Ungültige Anzahl an Warenkorbpositionen.');
@@ -68,7 +70,8 @@ async function groupItems(items:Item[],uid:string|undefined,campaignId?:string){
         seller=bundle.sellerId;price=bundle.price;files+=bundle.files.length;
       }else{
         const offer=await readMediaOffer(tx,item);
-        if(offer.cents&&offer.musicRights?.kind==='gemaFull')requiresEuro=true;
+        if(item.timelineVersion && item.timelineVersion!==sourceVersion(offer))throw changed();
+        if(offer.cents&&needsMusicTariff(offer.musicRights?.kind))requiresEuro=true;
         const campaign=campaignId||item.campaignId;
         const visible=campaign?await campaignAccess(tx,campaign,offer,undefined,typeof item.position==='number'?item.position:undefined):
           (await publishedItems(tx,uid??null,offer.avatar,item,offer)).length>0;
@@ -172,7 +175,7 @@ export async function checkoutBasket(uid:string|undefined,data:any,client:()=>St
   for(const g of basket.groups){
     const order=db().collection('campaignMediaOrders').doc(g.order);
     const saved=await order.get(),state=saved.get('state');
-    if(state==='expired'||state==='review')return {...result,state,...(state==='expired'&&saved.get('reason')==='card_authorization_declined'&&{reason:'card_authorization_declined'})};
+    if(state==='expired'||state==='review')return {...result,state,...(state==='expired'&&declinedMediaReason(saved.get('reason')))};
     if(basket.expiredGroup===g.order&&!state)return {...result,state:'expired'};
     if(state!=='paid'){
       if(!state&&Date.now()-basket.createdAt>=86400000)return {...result,state:'expired'};
@@ -182,7 +185,7 @@ export async function checkoutBasket(uid:string|undefined,data:any,client:()=>St
         if(!('ok' in next)||!next.ok)throw changed();
       }catch(error){
         const e=error as {code?:string;details?:{reason?:string}};
-        if(e.details?.reason==='checkout_expired')return {...result,state:'expired',...((await order.get()).get('reason')==='card_authorization_declined'&&{reason:'card_authorization_declined'})};
+        if(e.details?.reason==='checkout_expired')return {...result,state:'expired',...declinedMediaReason((await order.get()).get('reason'))};
         if(e.details?.reason==='music_refund'||(await order.get()).get('state')==='review')return {...result,state:'review'};
         // Previous purchases are durable even when a remaining offer has changed.
         if(paidOrders.length&&['failed-precondition','not-found','already-exists','permission-denied'].includes(e.code??'')){

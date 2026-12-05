@@ -629,6 +629,8 @@ async function resolveAbandonedGalleryUpload(job, bucket, now, expiredDeletion =
             if (key in data)
                 fields[key] = data[key];
         }
+        if (data.explicitContent === true)
+            fields.explicitContent = true;
         if (durationMs !== undefined)
             fields.durationMs = durationMs;
         tx.create(target, { ...fields, url, storagePath: name, mediaCreatedAt: firestore_1.FieldValue.serverTimestamp() });

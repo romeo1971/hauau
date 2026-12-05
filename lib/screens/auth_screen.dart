@@ -5,6 +5,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../web/web_helpers.dart' show BrowserTextSelection;
 import '../widgets/legal/contract_links.dart';
 import 'package:flutter/foundation.dart'
     show kIsWeb, defaultTargetPlatform, TargetPlatform;
@@ -23,8 +24,17 @@ import '../services/localization_service.dart';
 import 'language_screen.dart';
 
 class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key, this.fromFeed = false});
+  const AuthScreen({
+    super.key,
+    this.fromFeed = false,
+    this.fromGuestLike = false,
+    this.showForm = false,
+  });
   final bool fromFeed;
+  final bool fromGuestLike;
+  final bool showForm;
+  static const votePrompt = 'feed.signInToLike';
+  static const avatarMenuEntry = 'avatar-menu';
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
@@ -33,9 +43,11 @@ class AuthScreen extends StatefulWidget {
 class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
-  var _enteredEmail = '';
-  var _enteredPassword = '';
-  var _isLoading = false;
+  final _introSelection = BrowserTextSelection();
+  final _submitting = ValueNotifier<bool>(false);
+  bool get _isLoading => _submitting.value;
+  String? _formError;
+  ModalRoute<void>? _authDialog;
   var _isAuthenticating = false; // Flag: Verhindert Dialog nach Login
   bool _pwaHintScheduled = false;
   bool _showIntro = false;
@@ -91,7 +103,8 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (ModalRoute.isCurrentOf(context) != true ||
+    if (widget.showForm ||
+        ModalRoute.isCurrentOf(context) != true ||
         FirebaseAuth.instance.currentUser?.isAnonymous == false ||
         _discovery != null) {
       return;
@@ -166,14 +179,15 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       ),
     ]).animate(_logoAnimController);
     _initializeLanguage();
-    _initIntroVideoIfNeeded();
+    if (!widget.showForm) _initIntroVideoIfNeeded();
     // Schließt jedes offene Auth-Dialog-Fenster sofort, sobald ein User eingeloggt ist
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
       User? user,
     ) {
       if (user != null && !user.isAnonymous) _releaseDiscovery();
-      if (!mounted || (widget.fromFeed && _authService.pendingSignIn != null))
+      if (!mounted || (widget.fromFeed && _authService.pendingSignIn != null)) {
         return;
+      }
       if (user != null && (!widget.fromFeed || !user.isAnonymous)) {
         if (!_isLoading && ModalRoute.isCurrentOf(context) != true) return;
         // Alle offenen Dialoge schließen und Auth-UI blockieren
@@ -181,16 +195,14 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
         setState(() => _isAuthenticating = true);
       }
     });
-    _maybeShowPwaHint();
+    if (!widget.showForm) _maybeShowPwaHint();
   }
 
   void _closeAuthDialogs() {
-    final route = ModalRoute.of(context);
-    if (route?.isActive != true) return;
-    Navigator.of(context).popUntil(
-      (candidate) =>
-          candidate.isFirst || (widget.fromFeed && candidate == route),
-    );
+    final dialog = _authDialog;
+    if (dialog != null && dialog.isActive) {
+      dialog.navigator!.removeRoute(dialog);
+    }
   }
 
   // Device-Locale als Startsprache setzen (falls noch keine gesetzt)
@@ -449,11 +461,20 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _introSelection.update(null);
     _releaseDiscovery();
     _contentFadeController.dispose();
     _logoAnimController.dispose();
     _introVideoController?.dispose();
     _authSubscription?.cancel();
+    // Firebase may replace the landing screen before the popup future settles.
+    final dialog = _authDialog;
+    if (dialog != null && dialog.isActive) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (dialog.isActive) dialog.navigator!.removeRoute(dialog);
+      });
+    }
+    _submitting.dispose();
     _emailController.dispose();
     _passwordController.dispose();
     super.dispose();
@@ -502,7 +523,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   }
 
   // Auth-Dialog (Login/Registrierung in einem)
-  void _showAuthDialog({bool isLogin = true}) {
+  Future<void> _showAuthDialog({bool isLogin = true}) async {
     // NICHT öffnen wenn bereits eingeloggt!
     final user = FirebaseAuth.instance.currentUser;
     if (_isAuthenticating ||
@@ -510,420 +531,428 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       return;
     }
 
+    if (_authDialog?.isActive == true || _isLoading) return;
+    _formError = null;
+    final buildForm = _authForm(isLogin: isLogin);
+    await showDialog<void>(
+      context: context,
+      useSafeArea: false,
+      builder: (dialogContext) {
+        _authDialog = ModalRoute.of<void>(dialogContext);
+        return buildForm(dialogContext);
+      },
+    );
+  }
+
+  late final _routeForm = _authForm(isLogin: true);
+
+  WidgetBuilder _authForm({required bool isLogin}) {
     final gradients = Theme.of(context).extension<AppGradients>()!;
     final loc = Provider.of<LocalizationService>(context, listen: false);
     final formKey = GlobalKey<FormState>();
     bool currentIsLogin = isLogin;
 
-    // Lokale Controller für den Dialog
-    final emailController = TextEditingController();
-    final passwordController = TextEditingController();
+    _emailController.clear();
+    _passwordController.clear();
     bool isEmailValid = false;
     bool isPasswordValid = false;
-    String enteredEmail = '';
-    String enteredPassword = '';
+    Widget buildForm(BuildContext context) => StatefulBuilder(
+      builder: (dialogContext, setDialogState) {
+        // Language Keys
+        final loginText = loc.t('auth.login');
+        final registerText = loc.t('auth.register');
+        final emailText = loc.t('auth.email');
+        final passwordText = loc.t('auth.password');
+        final emailErrorText = loc.t('auth.emailValidError');
+        final passwordErrorText = loc.t('auth.passwordLengthError');
+        final orText = loc.t('auth.or');
+        final googleSignInText = loc.t('auth.googleSignIn');
+        final passwordForgotText = loc.t('auth.passwordForgot');
+        final noAccountText = loc.t('auth.noAccount');
+        final hasAccountText = loc.t('auth.hasAccount');
 
-    showDialog(
-      context: context,
-      barrierDismissible: true,
-      useSafeArea: false,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) {
-          // Language Keys
-          final loginText = loc.t('auth.login');
-          final registerText = loc.t('auth.register');
-          final emailText = loc.t('auth.email');
-          final passwordText = loc.t('auth.password');
-          final emailErrorText = loc.t('auth.emailValidError');
-          final passwordErrorText = loc.t('auth.passwordLengthError');
-          final orText = loc.t('auth.or');
-          final googleSignInText = loc.t('auth.googleSignIn');
-          final passwordForgotText = loc.t('auth.passwordForgot');
-          final noAccountText = loc.t('auth.noAccount');
-          final hasAccountText = loc.t('auth.hasAccount');
-
-          return Dialog(
-            backgroundColor: const Color(0xFF111111),
-            insetPadding: EdgeInsets.zero,
-            shape: const RoundedRectangleBorder(
-              borderRadius: BorderRadius.zero,
-            ),
-            child: SizedBox(
-              width: MediaQuery.of(dialogContext).size.width,
-              height: MediaQuery.of(dialogContext).size.height,
-              child: Stack(
-                children: [
-                  // Scrollbarer Inhalt mit Content Wrapper
-                  Center(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        minWidth: 300,
-                        maxWidth: AppLayout.maxContentWidth,
+        return Dialog(
+          backgroundColor: const Color(0xFF111111),
+          insetPadding: EdgeInsets.zero,
+          shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+          child: SizedBox(
+            width: MediaQuery.of(dialogContext).size.width,
+            height: MediaQuery.of(dialogContext).size.height,
+            child: Stack(
+              children: [
+                // Scrollbarer Inhalt mit Content Wrapper
+                Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minWidth: 300,
+                      maxWidth: AppLayout.maxContentWidth,
+                    ),
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 24,
+                        vertical: 60,
                       ),
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 60,
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            // Title
-                            Center(
-                              child: ShaderMask(
-                                shaderCallback: (bounds) =>
-                                    gradients.magentaBlue.createShader(bounds),
-                                child: Text(
-                                  currentIsLogin ? loginText : registerText,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 32,
-                                  ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          // Title
+                          Center(
+                            child: ShaderMask(
+                              shaderCallback: (bounds) =>
+                                  gradients.magentaBlue.createShader(bounds),
+                              child: Text(
+                                currentIsLogin ? loginText : registerText,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 32,
                                 ),
                               ),
                             ),
-                            const SizedBox(height: 40),
-                            // Form Content
-                            Form(
-                              key: formKey,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  // Email TextField
-                                  CustomTextField(
-                                    label: emailText,
-                                    controller: emailController,
-                                    keyboardType: TextInputType.emailAddress,
-                                    validator: (value) {
-                                      if (value == null ||
-                                          value.trim().isEmpty ||
-                                          !value.contains('@')) {
-                                        return emailErrorText;
-                                      }
-                                      return null;
-                                    },
-                                    onChanged: (value) {
+                          ),
+                          if (widget.fromGuestLike) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              loc.t(AuthScreen.votePrompt),
+                              textAlign: TextAlign.center,
+                              style: Theme.of(
+                                dialogContext,
+                              ).textTheme.titleMedium,
+                            ),
+                          ],
+                          const SizedBox(height: 40),
+                          // Form Content
+                          Form(
+                            key: formKey,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                // Email TextField
+                                CustomTextField(
+                                  label: emailText,
+                                  controller: _emailController,
+                                  keyboardType: TextInputType.emailAddress,
+                                  validator: (value) {
+                                    if (value == null ||
+                                        value.trim().isEmpty ||
+                                        !value.contains('@')) {
+                                      return emailErrorText;
+                                    }
+                                    return null;
+                                  },
+                                  onChanged: (value) {
+                                    setDialogState(() {
+                                      isEmailValid =
+                                          value.contains('@') &&
+                                          value.trim().isNotEmpty;
+                                    });
+                                  },
+                                ),
+                                const SizedBox(height: 16),
+
+                                // Password TextField
+                                CustomTextField(
+                                  label: passwordText,
+                                  controller: _passwordController,
+                                  obscureText: true,
+                                  validator: (value) {
+                                    if (value == null ||
+                                        value.trim().length < 6) {
+                                      return passwordErrorText;
+                                    }
+                                    return null;
+                                  },
+                                  onChanged: (value) {
+                                    setDialogState(() {
+                                      isPasswordValid =
+                                          value.trim().length >= 6;
+                                    });
+                                  },
+                                ),
+                                const SizedBox(height: 24),
+
+                                if (_formError != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 12),
+                                    child: Text(
+                                      _formError!,
+                                      style: TextStyle(
+                                        color: Theme.of(
+                                          dialogContext,
+                                        ).colorScheme.error,
+                                      ),
+                                    ),
+                                  ),
+
+                                // Loading Indicator
+                                if (_isLoading)
+                                  ShaderMask(
+                                    shaderCallback: (bounds) => gradients
+                                        .magentaBlue
+                                        .createShader(bounds),
+                                    child: const CircularProgressIndicator(
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                        Colors.white,
+                                      ),
+                                    ),
+                                  ),
+
+                                // Submit Button
+                                if (!_isLoading)
+                                  Container(
+                                    width: double.infinity,
+                                    height: 52,
+                                    decoration: BoxDecoration(
+                                      color: (isEmailValid && isPasswordValid)
+                                          ? Colors.white
+                                          : Colors.white.withValues(alpha: 0.2),
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: Colors.white.withValues(
+                                          alpha: 0.3,
+                                        ),
+                                        width: 1,
+                                      ),
+                                    ),
+                                    child: ElevatedButton(
+                                      onPressed:
+                                          (isEmailValid && isPasswordValid)
+                                          ? () {
+                                              if (formKey.currentState!
+                                                  .validate()) {
+                                                if (currentIsLogin) {
+                                                  _submitLogin();
+                                                } else {
+                                                  _submitRegistration();
+                                                }
+                                              }
+                                            }
+                                          : null,
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: Colors.transparent,
+                                        shadowColor: Colors.transparent,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            12,
+                                          ),
+                                        ),
+                                      ),
+                                      child: (isEmailValid && isPasswordValid)
+                                          ? ShaderMask(
+                                              shaderCallback: (bounds) =>
+                                                  gradients.magentaBlue
+                                                      .createShader(bounds),
+                                              child: Text(
+                                                currentIsLogin
+                                                    ? loginText
+                                                    : registerText,
+                                                style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 16,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                            )
+                                          : Text(
+                                              currentIsLogin
+                                                  ? loginText
+                                                  : registerText,
+                                              style: TextStyle(
+                                                color: Colors.white.withValues(
+                                                  alpha: 0.5,
+                                                ),
+                                                fontSize: 16,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                    ),
+                                  ),
+
+                                const SizedBox(height: 16),
+
+                                // Toggle zwischen Login/Registrierung
+                                if (!_isLoading)
+                                  TextButton(
+                                    onPressed: () {
                                       setDialogState(() {
-                                        isEmailValid =
-                                            value.contains('@') &&
-                                            value.trim().isNotEmpty;
-                                        enteredEmail = value;
+                                        currentIsLogin = !currentIsLogin;
                                       });
                                     },
-                                  ),
-                                  const SizedBox(height: 16),
-
-                                  // Password TextField
-                                  CustomTextField(
-                                    label: passwordText,
-                                    controller: passwordController,
-                                    obscureText: true,
-                                    validator: (value) {
-                                      if (value == null ||
-                                          value.trim().length < 6) {
-                                        return passwordErrorText;
-                                      }
-                                      return null;
-                                    },
-                                    onChanged: (value) {
-                                      setDialogState(() {
-                                        isPasswordValid =
-                                            value.trim().length >= 6;
-                                        enteredPassword = value;
-                                      });
-                                    },
-                                  ),
-                                  const SizedBox(height: 24),
-
-                                  // Loading Indicator
-                                  if (_isLoading)
-                                    ShaderMask(
+                                    style: TextButton.styleFrom(
+                                      overlayColor: Colors.transparent,
+                                    ),
+                                    child: ShaderMask(
                                       shaderCallback: (bounds) => gradients
                                           .magentaBlue
                                           .createShader(bounds),
-                                      child: const CircularProgressIndicator(
-                                        valueColor:
-                                            AlwaysStoppedAnimation<Color>(
-                                              Colors.white,
-                                            ),
-                                      ),
-                                    ),
-
-                                  // Submit Button
-                                  if (!_isLoading)
-                                    Container(
-                                      width: double.infinity,
-                                      height: 52,
-                                      decoration: BoxDecoration(
-                                        color: (isEmailValid && isPasswordValid)
-                                            ? Colors.white
-                                            : Colors.white.withValues(
-                                                alpha: 0.2,
-                                              ),
-                                        borderRadius: BorderRadius.circular(12),
-                                        border: Border.all(
-                                          color: Colors.white.withValues(
-                                            alpha: 0.3,
-                                          ),
-                                          width: 1,
+                                      child: Text(
+                                        currentIsLogin
+                                            ? noAccountText
+                                            : hasAccountText,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w600,
+                                          height: 1.4,
                                         ),
                                       ),
-                                      child: ElevatedButton(
-                                        onPressed:
-                                            (isEmailValid && isPasswordValid)
-                                            ? () {
-                                                if (formKey.currentState!
-                                                    .validate()) {
-                                                  Navigator.of(
-                                                    dialogContext,
-                                                  ).pop();
-                                                  setState(() {
-                                                    _enteredEmail =
-                                                        enteredEmail;
-                                                    _enteredPassword =
-                                                        enteredPassword;
-                                                  });
-                                                  if (currentIsLogin) {
-                                                    _submitLogin(dialogContext);
-                                                  } else {
-                                                    _submitRegistration(
-                                                      dialogContext,
-                                                    );
-                                                  }
-                                                }
-                                              }
-                                            : null,
+                                    ),
+                                  ),
+
+                                const SizedBox(height: 16),
+
+                                // Divider
+                                Row(
+                                  children: [
+                                    const Expanded(
+                                      child: Divider(
+                                        color: Color(0xFF333333),
+                                        thickness: 1,
+                                      ),
+                                    ),
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12.0,
+                                      ),
+                                      child: Text(
+                                        orText,
+                                        style: const TextStyle(
+                                          color: Color(0xFFAAAAAA),
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ),
+                                    const Expanded(
+                                      child: Divider(
+                                        color: Color(0xFF333333),
+                                        thickness: 1,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+
+                                const SizedBox(height: 16),
+
+                                // Google Sign-In Button
+                                if (!_isLoading)
+                                  Container(
+                                    width: double.infinity,
+                                    height: 52,
+                                    decoration: BoxDecoration(
+                                      gradient: gradients.magentaBlue,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Container(
+                                      margin: const EdgeInsets.all(2),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF111111),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: ElevatedButton.icon(
+                                        icon: const Icon(
+                                          Icons.login,
+                                          color: Colors.white,
+                                        ),
+                                        label: Text(
+                                          googleSignInText,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        onPressed: _isLoading
+                                            ? null
+                                            : _handleGoogleSignIn,
                                         style: ElevatedButton.styleFrom(
                                           backgroundColor: Colors.transparent,
                                           shadowColor: Colors.transparent,
                                           shape: RoundedRectangleBorder(
                                             borderRadius: BorderRadius.circular(
-                                              12,
+                                              10,
                                             ),
                                           ),
                                         ),
-                                        child: (isEmailValid && isPasswordValid)
-                                            ? ShaderMask(
-                                                shaderCallback: (bounds) =>
-                                                    gradients.magentaBlue
-                                                        .createShader(bounds),
-                                                child: Text(
-                                                  currentIsLogin
-                                                      ? loginText
-                                                      : registerText,
-                                                  style: const TextStyle(
-                                                    color: Colors.white,
-                                                    fontSize: 16,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
-                                                ),
-                                              )
-                                            : Text(
-                                                currentIsLogin
-                                                    ? loginText
-                                                    : registerText,
-                                                style: TextStyle(
-                                                  color: Colors.white
-                                                      .withValues(alpha: 0.5),
-                                                  fontSize: 16,
-                                                  fontWeight: FontWeight.w700,
-                                                ),
-                                              ),
                                       ),
                                     ),
-
-                                  const SizedBox(height: 16),
-
-                                  // Toggle zwischen Login/Registrierung
-                                  if (!_isLoading)
-                                    TextButton(
-                                      onPressed: () {
-                                        setDialogState(() {
-                                          currentIsLogin = !currentIsLogin;
-                                        });
-                                      },
-                                      style: TextButton.styleFrom(
-                                        overlayColor: Colors.transparent,
-                                      ),
-                                      child: ShaderMask(
-                                        shaderCallback: (bounds) => gradients
-                                            .magentaBlue
-                                            .createShader(bounds),
-                                        child: Text(
-                                          currentIsLogin
-                                              ? noAccountText
-                                              : hasAccountText,
-                                          style: const TextStyle(
-                                            color: Colors.white,
-                                            fontWeight: FontWeight.w600,
-                                            height: 1.4,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-
-                                  const SizedBox(height: 16),
-
-                                  // Divider
-                                  Row(
-                                    children: [
-                                      const Expanded(
-                                        child: Divider(
-                                          color: Color(0xFF333333),
-                                          thickness: 1,
-                                        ),
-                                      ),
-                                      Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12.0,
-                                        ),
-                                        child: Text(
-                                          orText,
-                                          style: const TextStyle(
-                                            color: Color(0xFFAAAAAA),
-                                            fontWeight: FontWeight.w700,
-                                            fontSize: 12,
-                                          ),
-                                        ),
-                                      ),
-                                      const Expanded(
-                                        child: Divider(
-                                          color: Color(0xFF333333),
-                                          thickness: 1,
-                                        ),
-                                      ),
-                                    ],
                                   ),
 
-                                  const SizedBox(height: 16),
+                                const SizedBox(height: 16),
 
-                                  // Google Sign-In Button
-                                  if (!_isLoading)
-                                    Container(
-                                      width: double.infinity,
-                                      height: 52,
-                                      decoration: BoxDecoration(
-                                        gradient: gradients.magentaBlue,
-                                        borderRadius: BorderRadius.circular(12),
-                                      ),
-                                      child: Container(
-                                        margin: const EdgeInsets.all(2),
-                                        decoration: BoxDecoration(
-                                          color: const Color(0xFF111111),
-                                          borderRadius: BorderRadius.circular(
-                                            10,
-                                          ),
-                                        ),
-                                        child: ElevatedButton.icon(
-                                          icon: const Icon(
-                                            Icons.login,
-                                            color: Colors.white,
-                                          ),
-                                          label: Text(
-                                            googleSignInText,
-                                            style: const TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 16,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                          onPressed: _isLoading
-                                              ? null
-                                              : () => _handleGoogleSignIn(
-                                                  dialogContext,
-                                                ),
-                                          style: ElevatedButton.styleFrom(
-                                            backgroundColor: Colors.transparent,
-                                            shadowColor: Colors.transparent,
-                                            shape: RoundedRectangleBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(10),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-
-                                  const SizedBox(height: 16),
-
-                                  // Password Reset Button (nur bei Login) oder Platzhalter
-                                  TextButton(
-                                    onPressed: currentIsLogin
-                                        ? () {
+                                // Password Reset Button (nur bei Login) oder Platzhalter
+                                TextButton(
+                                  onPressed: currentIsLogin && !_isLoading
+                                      ? () {
+                                          if (!widget.showForm) {
                                             Navigator.of(dialogContext).pop();
-                                            _showPasswordResetDialog();
                                           }
-                                        : null,
-                                    style: TextButton.styleFrom(
-                                      overlayColor: Colors.transparent,
-                                    ),
-                                    child: Text(
-                                      currentIsLogin ? passwordForgotText : '',
-                                      style: TextStyle(
-                                        color: currentIsLogin
-                                            ? const Color(0xFF888888)
-                                            : Colors.transparent,
-                                        fontWeight: FontWeight.w500,
-                                      ),
+                                          _showPasswordResetDialog();
+                                        }
+                                      : null,
+                                  style: TextButton.styleFrom(
+                                    overlayColor: Colors.transparent,
+                                  ),
+                                  child: Text(
+                                    currentIsLogin ? passwordForgotText : '',
+                                    style: TextStyle(
+                                      color: currentIsLogin
+                                          ? const Color(0xFF888888)
+                                          : Colors.transparent,
+                                      fontWeight: FontWeight.w500,
                                     ),
                                   ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  // Close Button oben rechts
-                  Positioned(
-                    top: 0,
-                    right: 0,
-                    child: SafeArea(
-                      child: Padding(
-                        padding: const EdgeInsets.all(16.0),
-                        child: Material(
-                          color: Colors.transparent,
-                          child: InkWell(
-                            onTap: () => Navigator.of(dialogContext).pop(),
-                            borderRadius: BorderRadius.circular(24),
-                            child: Container(
-                              width: 48,
-                              height: 48,
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.5),
-                                borderRadius: BorderRadius.circular(24),
-                              ),
-                              child: const Icon(
-                                Icons.close,
-                                color: Colors.white,
-                                size: 28,
-                              ),
+                                ),
+                              ],
                             ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
                   ),
-                ],
-              ),
+                ),
+                // Close Button oben rechts
+                Positioned(
+                  top: 0,
+                  right: 0,
+                  child: SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16.0),
+                      child: IconButton(
+                        tooltip: MaterialLocalizations.of(
+                          dialogContext,
+                        ).closeButtonLabel,
+                        onPressed: () => Navigator.of(dialogContext).pop(),
+                        style: IconButton.styleFrom(
+                          fixedSize: const Size.square(48),
+                          backgroundColor: Colors.black.withValues(alpha: 0.5),
+                          foregroundColor: Colors.white,
+                        ),
+                        icon: const Icon(Icons.close, size: 28),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
+    );
+    return (context) => ListenableBuilder(
+      listenable: _submitting,
+      builder: (context, _) => buildForm(context),
     );
   }
 
-  void _submitLogin(BuildContext dialogContext) async {
-    setState(() {
-      _isLoading = true;
-    });
+  void _submitLogin() async {
+    if (_isLoading) return;
+    _formError = null;
+    _submitting.value = true;
 
     try {
       await _authService.signInWithEmailAndPassword(
-        email: _enteredEmail,
-        password: _enteredPassword,
+        email: _emailController.text.trim(),
+        password: _passwordController.text,
       );
 
       // Dialog schließen nach erfolgreichem Login
@@ -934,7 +963,6 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       }
     } on FirebaseAuthException catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).clearSnackBars();
         final loc = Provider.of<LocalizationService>(context, listen: false);
 
         String errorMessage;
@@ -964,34 +992,26 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
             errorMessage = loc.t('auth.errorDefault');
         }
 
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              errorMessage,
-              style: const TextStyle(color: Colors.white),
-            ),
-            backgroundColor: Colors.red[700],
-          ),
-        );
+        _formError = errorMessage;
+      }
+    } catch (_) {
+      if (mounted) {
+        _formError = context.read<LocalizationService>().t('auth.errorDefault');
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
-      }
+      if (mounted) _submitting.value = false;
     }
   }
 
-  void _submitRegistration(BuildContext dialogContext) async {
-    setState(() {
-      _isLoading = true;
-    });
+  void _submitRegistration() async {
+    if (_isLoading) return;
+    _formError = null;
+    _submitting.value = true;
 
     try {
       await _authService.createUserWithEmailAndPassword(
-        email: _enteredEmail,
-        password: _enteredPassword,
+        email: _emailController.text.trim(),
+        password: _passwordController.text,
         registrationLanguage: context.read<LanguageService>().languageCode,
       );
 
@@ -1007,8 +1027,6 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
           ),
         );
         setState(() {
-          _enteredEmail = '';
-          _enteredPassword = '';
           _emailController.clear();
           _passwordController.clear();
         });
@@ -1017,7 +1035,6 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       }
     } on FirebaseAuthException catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).clearSnackBars();
         final loc = Provider.of<LocalizationService>(context, listen: false);
 
         String errorMessage;
@@ -1056,30 +1073,22 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
             errorMessage = loc.t('auth.errorDefault');
         }
 
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              errorMessage,
-              style: const TextStyle(color: Colors.white),
-            ),
-            backgroundColor: Colors.red[700],
-          ),
-        );
+        _formError = errorMessage;
+      }
+    } catch (_) {
+      if (mounted) {
+        _formError = context.read<LocalizationService>().t('auth.errorDefault');
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
-      }
+      if (mounted) _submitting.value = false;
     }
   }
 
-  void _handleGoogleSignIn(BuildContext dialogContext) async {
+  void _handleGoogleSignIn() async {
     final registrationLanguage = context.read<LanguageService>().languageCode;
-    setState(() {
-      _isLoading = true;
-    });
+    if (_isLoading) return;
+    _formError = null;
+    _submitting.value = true;
 
     try {
       await _authService.signInWithGoogle(
@@ -1100,7 +1109,6 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       }
     } on FirebaseAuthException catch (error) {
       if (mounted) {
-        ScaffoldMessenger.of(context).clearSnackBars();
         final loc = Provider.of<LocalizationService>(context, listen: false);
         String errorMessage;
         switch (error.code) {
@@ -1121,15 +1129,7 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
             errorMessage =
                 error.message ?? loc.t('auth.errorGoogleSignInFailed');
         }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              errorMessage,
-              style: const TextStyle(color: Colors.white),
-            ),
-            backgroundColor: Colors.red[700],
-          ),
-        );
+        _formError = errorMessage;
       }
     } catch (e) {
       // GoogleSignInException wenn User abbricht - KEINE Meldung
@@ -1139,27 +1139,16 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       }
       if (mounted) {
         final loc = Provider.of<LocalizationService>(context, listen: false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              loc.t('auth.errorGeneric', params: {'msg': e.toString()}),
-              style: const TextStyle(color: Colors.white),
-            ),
-            backgroundColor: Colors.red[700],
-          ),
-        );
+        _formError = loc.t('auth.errorGoogleSignInFailed');
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
-      }
+      if (mounted) _submitting.value = false;
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.showForm) return _routeForm(context);
     final gradients = Theme.of(context).extension<AppGradients>()!;
     final languageService = context.watch<LanguageService>();
     final loc = context.watch<LocalizationService>();
@@ -1314,135 +1303,151 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                   ),
                   const SizedBox(height: 24),
 
-                  // Claim 1 - Hauptslogan (70vw, auto-resize)
-                  Center(
-                    child: SizedBox(
-                      width: MediaQuery.of(context).size.width * 0.7,
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: const Text(
-                          'DEIN AVATAR IN 2 MINUTEN LIVE',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w300,
-                            fontSize: 24,
-                            height: 1,
-                            fontFamily: 'Roboto',
-                            letterSpacing: 0.5,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-
-                  // Sub-Text unter Claim 1
-                  Center(
-                    child: SizedBox(
-                      width: MediaQuery.of(context).size.width * 0.7,
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          context.watch<LocalizationService>().t(
-                            'avatars.introHint',
-                          ),
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: Color(0xFFBBBBBB),
-                            fontWeight: FontWeight.w300,
-                            fontSize: 18,
-                            height: 1,
-                            fontFamily: 'Roboto',
-                            letterSpacing: 0.3,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 32),
-
-                  // Claim 2 - Beschreibung (responsive fontSize, center)
-                  Center(
-                    child: SizedBox(
-                      width: MediaQuery.of(context).size.width * 0.7,
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          final double responsiveFontSize =
-                              constraints.maxWidth > 300 ? 15 : 13;
-                          return Text(
-                            'Im privaten 1:1 Chat antwortet Dein Avatar 24/7 weltweit mit Deiner Stimme. Sieht aus wie du und klingt und antwortet wie du.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: const Color(0xFFBBBBBB),
-                              fontSize: responsiveFontSize,
-                              fontWeight: FontWeight.w300,
-                              height: 1.4,
-                              fontFamily: 'Roboto',
-                              letterSpacing: 0.2,
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 32),
-
-                  // Claim 3 - Use Cases
-                  Center(
-                    child: SizedBox(
-                      width: MediaQuery.of(context).size.width * 0.7,
+                  Focus(
+                    canRequestFocus: false,
+                    onFocusChange: (focused) {
+                      if (!focused) _introSelection.update(null);
+                    },
+                    child: SelectionArea(
+                      onSelectionChanged: (selection) =>
+                          _introSelection.update(selection?.plainText),
                       child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          ShaderMask(
-                            shaderCallback: (bounds) =>
-                                gradients.magentaBlue.createShader(bounds),
-                            child: const Text(
-                              'Wer erreicht wen?',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                                fontFamily: 'Roboto',
+                          // Claim 1 - Hauptslogan (70vw, auto-resize)
+                          Center(
+                            child: SizedBox(
+                              width: MediaQuery.of(context).size.width * 0.7,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: const Text(
+                                  'DEIN AVATAR IN 2 MINUTEN LIVE',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w300,
+                                    fontSize: 24,
+                                    height: 1,
+                                    fontFamily: 'Roboto',
+                                    letterSpacing: 0.5,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
                           const SizedBox(height: 8),
-                          const Text(
-                            'Artists → Fans, Marketer → Kunden, Coaches → Schüler',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w400,
-                              height: 1.5,
-                              fontFamily: 'Roboto',
+
+                          // Sub-Text unter Claim 1
+                          Center(
+                            child: SizedBox(
+                              width: MediaQuery.of(context).size.width * 0.7,
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  context.watch<LocalizationService>().t(
+                                    'avatars.introHint',
+                                  ),
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: Color(0xFFBBBBBB),
+                                    fontWeight: FontWeight.w300,
+                                    fontSize: 18,
+                                    height: 1,
+                                    fontFamily: 'Roboto',
+                                    letterSpacing: 0.3,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 12),
-                          const Text(
-                            'Sei erreichbar und antworte, wenn Du grad kein Zeit hast.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w400,
-                              height: 1.5,
-                              fontFamily: 'Roboto',
+                          const SizedBox(height: 32),
+
+                          // Claim 2 - Beschreibung (responsive fontSize, center)
+                          Center(
+                            child: SizedBox(
+                              width: MediaQuery.of(context).size.width * 0.7,
+                              child: LayoutBuilder(
+                                builder: (context, constraints) {
+                                  final double responsiveFontSize =
+                                      constraints.maxWidth > 300 ? 15 : 13;
+                                  return Text(
+                                    loc.t('avatars.privateChatIntro'),
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      color: const Color(0xFFBBBBBB),
+                                      fontSize: responsiveFontSize,
+                                      fontWeight: FontWeight.w300,
+                                      height: 1.4,
+                                      fontFamily: 'Roboto',
+                                      letterSpacing: 0.2,
+                                    ),
+                                  );
+                                },
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 16),
-                          const Text(
-                            'Menschen bleiben unvergessen - lege z.B. einen Avatar für geliebte Menschen an, die nicht mehr da sind und halte sie und ihre Geschichten am Leben.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: Colors.white70,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w300,
-                              height: 1.6,
-                              fontFamily: 'Roboto',
-                              fontStyle: FontStyle.italic,
+                          const SizedBox(height: 32),
+
+                          // Claim 3 - Use Cases
+                          Center(
+                            child: SizedBox(
+                              width: MediaQuery.of(context).size.width * 0.7,
+                              child: Column(
+                                children: [
+                                  ShaderMask(
+                                    shaderCallback: (bounds) => gradients
+                                        .magentaBlue
+                                        .createShader(bounds),
+                                    child: const Text(
+                                      'Wer erreicht wen?',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w700,
+                                        fontFamily: 'Roboto',
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  const Text(
+                                    'Artists → Fans, Marketer → Kunden, Coaches → Schüler',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w400,
+                                      height: 1.5,
+                                      fontFamily: 'Roboto',
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  const Text(
+                                    'Sei erreichbar und antworte, wenn Du grad kein Zeit hast.',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w400,
+                                      height: 1.5,
+                                      fontFamily: 'Roboto',
+                                    ),
+                                  ),
+                                  const SizedBox(height: 16),
+                                  const Text(
+                                    'Menschen bleiben unvergessen - lege z.B. einen Avatar für geliebte Menschen an, die nicht mehr da sind und halte sie und ihre Geschichten am Leben.',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      color: Colors.white70,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w300,
+                                      height: 1.6,
+                                      fontFamily: 'Roboto',
+                                      fontStyle: FontStyle.italic,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ],

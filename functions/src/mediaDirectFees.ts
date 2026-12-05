@@ -2,7 +2,7 @@ import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v2/https';
 import type Stripe from 'stripe';
 import {splitCartAmount} from './campaignCartAmounts';
-import type {MusicLicenseQuote,MusicLicenseTerms} from './mediaMusicLicense';
+import {isMusicLicenseSchema,maxMusicRoyaltyMicros,MusicLicenseQuote,MusicLicenseTerms} from './mediaMusicLicense';
 import {fxFeeBasis,mediaReferenceRate,ReferenceRate} from './mediaReferenceRates';
 import {allocateBasketUnits,basketGroupFees,BasketProgress,initialBasketProgress} from './mediaBasketAmounts';
 
@@ -84,7 +84,7 @@ export async function reserveDirectFees(tx:Tx,input:{orderKey:string;sellerId:st
     if(musicLicense&&(currency!=='eur'||musicLicense.grossCents!==amountMinor||musicLicense.sellerId!==sellerId))
       throw Error('Music terms do not match fee quote');
     // Tax-inclusive gross gives the upper limit before Checkout learns the billing address.
-    const maxRoyaltyMicros=musicLicense?Math.max(musicLicense.minimumMicros,amountMinor*musicLicense.rateBps):0;
+    const maxRoyaltyMicros=musicLicense?maxMusicRoyaltyMicros(musicLicense,amountMinor):0;
     const fee=roundedSaleFees(amountMinor,maxRoyaltyMicros);
     return {id,amountMinor,maxRoyaltyMicros,licenseMinor:fee.licenseCents,commissionMinor:rate?fxFeeBasis(amountMinor,rate).minor:fee.commissionCents,
       ...(musicLicense&&{declarationId:musicLicense.declarationId,sourceVersion:musicLicense.sourceVersion})};
@@ -189,7 +189,7 @@ export async function settleDirectFees(stripe:Stripe,quote:DirectFeeReservation,
   const feeMinorPerEuroCent=fee.currency==='eur'?1:fee.currency===charge.currency?total/euroCharge:
     fee.currency===balance.currency?balance.amount/euroCharge:fee.amount/(quote.applicationFeeAmount*euroCharge/total);
   const royalties=quote.lines.map(l=>{
-    const music=evidence&&('schema' in evidence&&evidence.schema==='gema-single-v1'?evidence as MusicLicenseQuote:
+    const music=evidence&&('schema' in evidence&&isMusicLicenseSchema(evidence.schema)?evidence as MusicLicenseQuote:
       (evidence as Record<string,MusicLicenseQuote>)[l.id]);
     if(l.maxRoyaltyMicros>0&&(!music||music.sellerId!==quote.sellerId||music.grossCents!==l.amountMinor||
        music.declarationId!==l.declarationId||music.sourceVersion!==l.sourceVersion||music.royaltyMicros>l.maxRoyaltyMicros))

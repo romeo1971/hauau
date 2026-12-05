@@ -9,8 +9,8 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { MediaOffer, mediaFolders, mediaKey, offerPreviewVersion, offerPreviewPath, readMediaOffer, validMediaId } from './mediaPricing';
-import { publishedItems, separatePreviewUrl } from './mediaTimeline';
+import { campaignSampleVersion, MediaOffer, mediaFolders, mediaKey, offerPreviewVersion, offerPreviewPath, readMediaOffer, validMediaId } from './mediaPricing';
+import { hasTimelineAudioSource, publishedItems, separatePreviewUrl } from './mediaTimeline';
 import {campaignAccess} from './campaignOffers';
 import {campaignRole} from './campaignCatalog';
 import {sourceVersion} from './campaignSeats';
@@ -31,7 +31,7 @@ export function previewSeconds(duration: number) {
 
 // ffmpeg-static ships the encoder but no ffprobe. For containers without a duration
 // header (notably MediaRecorder/WebM), 167 seconds of decoded timestamps suffice.
-async function encode(input: string, output: string, type: 'video' | 'audio', campaignAudio=false) {
+export async function probe(input:string,type:'video'|'audio',preview:boolean) {
   if (!ffmpeg) throw previewError();
   const args = ['-nostdin', '-hide_banner', '-protocol_whitelist', 'file,pipe',
     '-format_whitelist', 'mov,matroska,webm,mp3,wav,flac,ogg,aac,aiff,avi,flv,asf,mpeg,mpegts,amr,ac3,caf,h264',
@@ -46,10 +46,25 @@ async function encode(input: string, output: string, type: 'video' | 'audio', ca
   const stream = type === 'video' ? '0:v:0' : '0:a:0';
   if (!duration) {
     const measured = await exec(ffmpeg, [...args, '-loglevel', 'error', '-progress', 'pipe:1',
-      '-nostats', '-t', '167', '-map', stream, '-f', 'null', '-'], limits);
+      '-nostats', ...(preview ? ['-t','167'] : []), '-map', stream, ...(preview ? [] : ['-c','copy']),'-f', 'null', '-'], limits);
     for (const match of measured.stdout.matchAll(/out_time_us=(\d+)/g)) duration = Number(match[1]) / 1000000;
   }
   if (!duration || !Number.isFinite(duration)) throw new UnsupportedPreviewSource();
+  return {args,limits,stream,duration};
+}
+
+export async function circleMediaDuration(file:File,type:'video'|'audio') {
+  const dir=await fs.mkdtemp(join(tmpdir(),'hauau-circle-'));
+  try {
+    const input=join(dir,'file');
+    await file.download({destination:input});
+    return Math.round((await probe(input,type,false)).duration*1000);
+  } finally { await fs.rm(dir,{recursive:true,force:true}); }
+}
+
+export async function encode(input: string, output: string, type: 'video' | 'audio', campaignAudio=false) {
+  if (!ffmpeg) throw previewError();
+  const {args,limits,stream,duration}=await probe(input,type,true);
   const codec = type === 'audio' ? ['-vn', '-c:a', 'libmp3lame', '-b:a', '80k', '-f', 'mp3'] :
     ['-map', '0:a:0?', '-vf', "scale=w='min(640,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24",
       '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-crf', '30', '-maxrate', '700k', '-bufsize', '350k',
@@ -126,6 +141,7 @@ async function render(source: File, cache: File, type: 'image' | 'video' | 'audi
       } else {
         const duration = await encode(input,output,type,campaignAudio);
         if (type === 'video') videoInfo = videoHeader(await fs.readFile(output), duration);
+        if (campaignAudio) videoInfo.sampleDurationMs = String(Math.round(duration*1000));
       }
     }
     if (beforeUpload) await beforeUpload();
@@ -156,6 +172,7 @@ async function publishedOffer(uid: string | undefined, data: any) {
   if (!creator && !curator && !data?.campaignId && (!validMediaId(data?.playlistId) || !validMediaId(data?.itemId))) throw previewError();
   return admin.firestore().runTransaction(async tx => {
     const offer = await readMediaOffer(tx, data,creator||curator?'historical':'offer');
+    if (data.timelineVersion && (data.timelineVersion!==sourceVersion(offer)||data.timelineGeneration!==offer.musicRights?.sourceGeneration)) throw previewError();
     if (data.adminMediaView===true && (offer.avatar.get('deleting') || (data.version && data.version!==sourceVersion(offer)))) throw previewError();
     if(creator){
       if(offer.sellerId!==uid||offer.avatar.get('deleting')||data.version!==sourceVersion(offer))throw previewError();
@@ -167,7 +184,8 @@ async function publishedOffer(uid: string | undefined, data: any) {
     if (!available) {
       throw new functions.https.HttpsError('permission-denied', 'Angebot nicht veröffentlicht');
     }
-    if(!curator&&offer.sellerId!==uid&&!await permitsMusicSample(offer))
+    const timelineSong = !data.campaignId && !data.adminPreview && !data.timelineVersion && hasTimelineAudioSource(offer);
+    if(!curator&&offer.sellerId!==uid&&!timelineSong&&!await permitsMusicSample(offer))
       throw new functions.https.HttpsError('failed-precondition','Für diesen Inhalt steht keine öffentliche Vorschau zur Verfügung.');
     return offer;
   }, {readOnly:true});
@@ -178,8 +196,8 @@ type PreviewFile = {cache:File; metadata:FileMetadata; version:string; bytes?:Bu
 type Unchanged = {unchanged:true; version:string};
 
 function preparePreview(offer:MediaOffer,recheck:OfferCheck):Promise<PreviewFile>;
-function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display',knownVersion:unknown,campaignAudio?:boolean):Promise<PreviewFile | Unchanged>;
-async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display'=false,knownVersion?:unknown,campaignAudio=false):Promise<PreviewFile | Unchanged> {
+function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display',knownVersion:unknown,campaignAudio?:boolean,measured?:boolean):Promise<PreviewFile | Unchanged>;
+async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boolean | 'display'=false,knownVersion?:unknown,campaignAudio=false,measured=false):Promise<PreviewFile | Unchanged> {
   if (offer.mediaType === 'document') throw previewError(); // Document tiles use a separate thumbnail or file details.
   const path = sourcePath(offer, offer.mediaUrl);
   if (!path) throw previewError();
@@ -191,12 +209,13 @@ async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boo
   if (!original.generation) throw previewError();
   if (Number(original.size) > 1024 * 1024 * 100) throw new UnsupportedPreviewSource();
   const version = adminImage ? mediaKey([adminImage === 'display' ? 'admin-display-image-v1' : 'admin-image-v1', path, String(original.generation), sourceVersion(offer)]) :
-    campaignAudio ? mediaKey(['campaign-audio-20-v1',path,String(original.generation),sourceVersion(offer)]) :
+    campaignAudio ? campaignSampleVersion(path,String(original.generation),sourceVersion(offer)) :
     offerPreviewVersion(path, original.generation, offer.sourceCreated, offer.mediaType);
   if (knownVersion === version) return {version,unchanged:true};
   let metadata = stored === undefined ? await cachedMetadata(cache) : stored;
   let bytes:Buffer | undefined;
-  if (metadata?.metadata?.previewVersion !== version) {
+  if (metadata?.metadata?.previewVersion !== version || measured&&!metadata.metadata.sampleDurationMs) {
+    if (process.env.HAUAU_LOCAL_GUEST_READ_ONLY === '1') throw previewError();
     async function confirmSource() {
       const [current, [source]] = await Promise.all([recheck(), bucket.file(path!).getMetadata()]);
       if (sourceVersion(current) !== sourceVersion(offer) || source.generation !== original.generation ||
@@ -286,7 +305,7 @@ export const getMediaOfferPreview = functions.runWith({memory:'1GB', timeoutSeco
     return {url};
   }
   const timeline = !data.campaignId && !data.creatorPreview && !data.adminPreview;
-  const sample=await preparePreview(offer,recheck,false,timeline ? data.knownVersion : undefined,(!!data.campaignId||data.creatorPreview===true) && offer.mediaType==='audio');
+  const sample=await preparePreview(offer,recheck,false,timeline ? data.knownVersion : undefined,(!!data.campaignId||data.creatorPreview===true) && offer.mediaType==='audio',!!data.timelineVersion&&!!data.campaignId&&offer.mediaType==='audio');
   if ('unchanged' in sample) return sample;
   const {cache,metadata}=sample;
   if (timeline) {

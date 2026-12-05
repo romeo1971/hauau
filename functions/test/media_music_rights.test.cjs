@@ -80,6 +80,34 @@ test('claims distinguish direct, partial, unresolved and one track without inven
     {kind:'direct',territories:['AT','DE'],evidenceReference:'L1'});
 });
 
+test('external rights notices on each media type reach the administrator and never activate a GEMA price',async()=>{
+  const {adminMusicLicensing,quoteMusicLicense}=require('../lib/mediaMusicLicense');
+  const avatar=db.collection('avatars').doc(),sellerId='owner-'+avatar.id;
+  await avatar.set({userId:sellerId});
+  const declarations=[];
+  for(const [mediaType,folder] of Object.entries({audio:'audios',video:'videos',image:'images',document:'documents'})){
+    const media=avatar.collection(folder).doc('track'),expectedUrl='https://example.invalid/'+folder;
+    const target={avatarId:avatar.id,sellerId,documentId:media.id,mediaType,expectedUrl};
+    await media.set({url:expectedUrl,originalFileName:folder});
+    const previous=await invoke(target,'get');
+    const data={kind:'collective',societies:[' BIEM ','ASCAP','ascap'],territories:['DE'],workReference:'W-1'};
+    const saved=await change(target,previous,data);
+    assert.deepEqual(saved.declaration.societies,['ASCAP','BIEM']);
+    assert.equal((await change(target,previous,data)).declaration.receiptId,saved.declaration.receiptId);
+    await assert.rejects(change(target,saved,{...data,societies:[]}),{code:'invalid-argument'});
+    const offer=await read(target);
+    assert.equal(await permitsMusicSample(offer),false);
+    await assert.rejects(db.runTransaction(tx=>quoteMusicLicense(tx,[offer],{buyerId:'buyer',method:'stripe',grossCents:200,currency:'eur',bundle:false})),e=>e.details?.reason==='music_license');
+    declarations.push({target,saved});
+  }
+  const report=async()=>(await adminMusicLicensing('test-operator',{operation:'societies'})).rows.filter(row=>row.sellerId===sellerId);
+  const rows=await report();
+  assert.equal(rows.length,4);
+  assert.ok(rows.every(row=>row.workReference==='W-1'&&row.societies.join(',')==='ASCAP,BIEM'));
+  await change(declarations[0].target,declarations[0].saved,{kind:'noMusic'});
+  assert.equal((await report()).length,3);
+});
+
 test('only the owner can classify one incarnation, including a legacy product; edits keep immutable receipts',async()=>{
   const avatar=db.collection('avatars').doc(),sellerId='owner-'+avatar.id;
   await avatar.set({userId:sellerId});

@@ -38,14 +38,16 @@ function restFields(row){
 function mediaDeclaration(target,source,mode,id=require('node:crypto').randomUUID()){
   const marker={rightsReceipt:id,rightsUid:owner.uid,rightsMode:mode};
   const text=require('../assets/lang/de.json')['seller.mediaRights'];
+  // MediaRights stamps the canonical v1 declaration independently of the translated text shown.
+  const statement='Ich bestätige, dass ich über alle erforderlichen Rechte verfüge, diesen Inhalt einschließlich aller enthaltenen Bestandteile über Hauau wie angegeben anzubieten. Das umfasst die Veröffentlichung und bei einem kostenpflichtigen Angebot auch den Verkauf.';
   return {marker,path:'users/'+owner.uid+'/mediaDeclarations/'+id,
-    proof:{...marker,target,source,version:'media-rights-v1',locale:'de',text,statement:text,accepted:true}};
+    proof:{...marker,target,source,version:'media-rights-v1',locale:'de',text,statement,accepted:true}};
 }
-function declaredMediaWrites(path,url,price=0){
-  const declaration=mediaDeclaration(path,url,price?'paid':'free');
+function declaredMediaWrites(path,url,price=0,fields={}){
+  const declaration=mediaDeclaration(path,fields.storagePath??url,price?'paid':'free');
   return [
     {update:{name:restName(declaration.path),fields:restFields({...declaration.proof,url})},updateTransforms:[rightsStamp]},
-    {update:{name:restName(path),fields:restFields({...declaration.marker,url,price})},updateTransforms:[rightsStamp,mediaStamp]},
+    {update:{name:restName(path),fields:restFields({...declaration.marker,...fields,url,price})},updateTransforms:[rightsStamp,mediaStamp]},
   ];
 }
 function savedRightsFields(row){
@@ -141,7 +143,22 @@ before(async () => {
 });
 after(() => deleteApp(app));
 
-test('owners publish without Premium; visitors can write chat messages only during the owner paid term', async () => {
+test('only registered members can read visible avatar comments', async () => {
+  const feed = db.doc('avatars/'+publicId+'/community/feed');
+  const thread = feed.collection('threads').doc('comment');
+  const member = {};
+  await signIn(member,{email:'comments-'+Date.now()+'@example.test',password:'only-a-test'});
+  await Promise.all([feed.set({visible:true}), thread.set({comment:'Members only'})]);
+  for (const guest of [null,reader]) {
+    assert.equal(await status(guest,'GET',feed.path),200);
+    assert.equal(await status(guest,'GET',thread.path),403);
+  }
+  assert.equal(await status(member,'GET',thread.path),200);
+  await feed.update({visible:false});
+  assert.equal(await status(member,'GET',thread.path),403);
+});
+
+test('owners publish without Premium; visitors read server chat messages only with a completed Circle and active owner term', async () => {
   const id='premium-draft', path='avatars/'+id;
   const data={id,userId:reader.uid,firstName:'Draft',createdAt:1,updatedAt:1};
   assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),200);
@@ -163,8 +180,27 @@ test('owners publish without Premium; visitors can write chat messages only duri
   await signIn(visitor, {email:'chat-visitor-'+Date.now()+'@example.test',password:'only-a-test'});
   const chat='avatarUserChats/'+visitor.uid+'_'+id+'/messages/';
   const message={avatar_id:id,user_id:visitor.uid,sender:'user',content:'Hi',timestamp:1};
-  assert.equal(await status(visitor,'PATCH',chat+'active',message),200);
+  assert.equal(await status(visitor,'PATCH',chat+'active',message),403);
+  const circle = db.doc(path+'/circles/circle'), member = circle.collection('members').doc(visitor.uid);
+  const wallet = db.doc('ghostWallets/'+visitor.uid+'/avatars/'+id);
+  await Promise.all([circle.set({active:true,ownerId:reader.uid,revision:'v1',posts:[{title:'Post'}]}),
+    member.set({revision:'v1',next:0}), wallet.set({balance:7}), db.doc(chat+'active').set(message),
+    db.doc('avatarUserChats/'+visitor.uid+'_'+id).set({userId:visitor.uid,avatarId:id,circleId:'circle'})]);
+  assert.equal(await status(visitor,'GET',chat+'active'),403);
+  assert.equal(await status(visitor,'PATCH',member.path,{revision:'v1',next:1}),403);
+  assert.equal(await status(visitor,'GET',wallet.path),200);
+  assert.equal(await status(owner,'GET',wallet.path),403);
+  assert.equal(await status(visitor,'PATCH',wallet.path,{balance:999}),403);
+  await member.update({next:1});
+  assert.equal(await status(visitor,'GET',member.path),200);
+  assert.equal(await status(visitor,'GET',chat+'active'),200);
+  assert.equal(await status(visitor,'PATCH',chat+'forged',message),403);
+  await circle.update({active:false});
+  assert.equal(await status(visitor,'GET',member.path),403);
+  assert.equal(await status(visitor,'GET',chat+'active'),403);
+  await circle.update({active:true});
   await term.update({paidUntil:Date.now()-1});
+  assert.equal(await status(visitor,'GET',chat+'active'),403);
   assert.equal(await status(visitor,'PATCH',chat+'expired',message),403);
   assert.equal(await status(reader,'PATCH',path,{...data,isPublic:false}),200);
   assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),403);
@@ -172,6 +208,8 @@ test('owners publish without Premium; visitors can write chat messages only duri
 });
 
 test('an owner may create, edit and delete each kind of medium; foreign mappings do not grant write rights', async () => {
+  await db.doc('users/'+owner.uid).set({sellerDeclaration:{version:'seller-professional-v1',
+    feeVersion:local('./lib/sellerFees').sellerFeeVersion}},{merge:true});
   for (const collection of ['images','videos','documents','audios']) {
     const path='avatars/'+privateId+'/'+collection+'/sample';
     assert.equal(await status(owner,'GET',path),200);
@@ -181,7 +219,20 @@ test('an owner may create, edit and delete each kind of medium; foreign mappings
     assert.equal(await status(owner,'DELETE',path),200);
     assert.equal(await status(owner,'PATCH',path,{url:'restored'}),403);
     const name='projects/'+project+'/databases/(default)/documents/'+path;
-    const create=()=>writeAsOwner(...declaredMediaWrites(path,'restored',1));
+    const create=async()=>{
+      if(collection!=='audios')return writeAsOwner(...declaredMediaWrites(path,'restored',1));
+      const job=db.doc('avatars/'+privateId+'/galleryUploads/sample'),storagePath='avatars/'+privateId+'/audio/sample_track.wav';
+      const url='gs://'+storage.name+'/'+storagePath, bytes=local('./test/music_rights_fixture.cjs').silentWav(1000);
+      const markers={ownerUid:owner.uid,type:'audio',mediaId:'sample'},createdAt=Date.now();
+      const fields={id:'sample',storagePath,createdAt,durationMs:1000};
+      await job.create({...markers,...fields,avatarId:privateId,state:'pending',bucket:storage.name,originalFileName:'track.wav',
+        byteLength:bytes.length,contentMd5:require('node:crypto').createHash('md5').update(bytes).digest('base64')});
+      await storage.file(storagePath).save(bytes,{resumable:false,metadata:{metadata:markers}});
+      const publish=()=>writeAsOwner(...declaredMediaWrites(path,url,1,fields),{delete:restName(job.path)});
+      assert.equal((await publish()).status,403,'unverified audio cannot be published');
+      await local('./lib/mediaDeletion').verifyPendingTrack(db,storage,owner.uid,privateId,'sample',url);
+      return publish();
+    };
     const price=(stamp,amount)=>writeAsOwner({update:{name,fields:{
       price:{integerValue:String(amount)},mediaCreatedAt:{timestampValue:stamp}}},
       updateMask:{fieldPaths:['price','mediaCreatedAt']},currentDocument:{exists:true},

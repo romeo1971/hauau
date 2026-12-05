@@ -71,15 +71,17 @@ async function applyMovements(route: FirebaseFirestore.DocumentReference,
         amount:row.amount, stripeFee:row.fee, kind:row.type, createdAt:now});
     }
     const retained = Math.max(0, Math.min(original.gross, original.gross + grossChange));
-    const platformFee = mediaCommission(retained, original.minimumFeeCents ?? 0,original.commissionBps);
+    const platformFee = original.notBefore && retained ? Math.ceil(Math.max((original.minimumFeeCents??0)*10000,retained*original.commissionBps)/10000) : mediaCommission(retained, original.minimumFeeCents ?? 0,original.commissionBps);
     // Payment reversals alone are not a licensor credit note.
     const reserve=original.licenseReserveCents??0;
-    const net = retained - platformFee - original.saleFee - refundFee-reserve;
+    const tax=original.merchantTaxCents?Math.round(original.merchantTaxCents*retained/original.gross):0;
+    const net = retained - platformFee - original.saleFee - refundFee-reserve-tax;
     const correction = net - original.net;
     tx.update(route, {grossChange, refundFee, net});
     const reversedGross = original.gross - retained;
     tx.update(sale, {settlementStatus: !retained ? 'reversed' : reversedGross ? 'adjusted' : 'settled',
       reversedGrossCents:reversedGross, adjustedPlatformFeeCents:platformFee, adjustedStripeFeeCents:original.saleFee+refundFee,
+      ...(original.merchantTaxCents!=null&&{adjustedMerchantTaxCents:tax}),
       adjustedLicenseReserveCents:reserve,netCents:net,sellerEarnings:net/100, updatedAt:now});
     if (correction) {
       if(connect){
@@ -160,6 +162,11 @@ export async function reconcileSaleEvent(event: Stripe.Event, stripe: Stripe) {
       if(!cart.exists||cart.get('stripeAccount')!==account||account&&cart.get('session')!==session.id||
           ['refunding','refunded','review'].includes(cart.get('state')))return;
       throw Error('Awaiting cart settlement');
+    }
+    if(session?.metadata?.type==='ghost_cash' && orderKey){
+      const order=await db.collection('ghostCashOrders').doc(orderKey).get();
+      if(order.exists&&order.get('state')==='pending')throw Error('Awaiting GHOST settlement');
+      return;
     }
     if (session?.metadata?.type !== 'media_purchase' || !orderKey) return;
     const order = await db.collection('mediaCheckoutOrders').doc(orderKey).get();

@@ -121,6 +121,7 @@ async function ownsStripeSession(session, stripe, account) {
         return false;
     const db = (0, firebase_admin_1.firestore)();
     switch (md.type) {
+        case 'ghost_cash': return (await db.collection('ghostCashOrders').doc(id).get()).exists;
         case 'media_purchase': return (await db.collection('mediaCheckoutOrders').doc(id).get()).exists;
         case 'campaign_cart': return (await db.collection('campaignMediaOrders').doc(id).get()).exists;
         case 'hauau_promotion': return (await db.collection('promotionPayments').doc(id).get()).exists;

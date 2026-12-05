@@ -15,7 +15,7 @@
   <div class="brand"><img src="assets/assets/logo/logo_hauau.png" width="1077" height="339" alt="hauau"><span id="adminLabel" hidden>Administration</span></div>
   <div class="header-controls">
     <button id="menuToggle" aria-controls="tabs" aria-expanded="false" hidden>Menü</button>
-    <details id="account" hidden><summary>Konto</summary><span id="accountEmail"></span></details>
+    <details id="account" hidden><summary>Konto</summary><span id="accountEmail"></span><a id="userView" hidden href="/#/home"></a></details>
   </div>
 </header>
 <main>
@@ -190,9 +190,16 @@
       <section id="pricing" class="panel" hidden>
         <div class="block"><h2>Tarife und Rabatte</h2><div id="tariffs"></div></div>
         <div class="block"><h2>Creditpakete</h2><div id="packs"></div><div class="actions" id="priceActions"></div></div>
+        <section id="timelinePackage" class="block" hidden>
+          <h2 data-label="timelineAd.title">Werbung in Hauau-Timelines</h2>
+          <form id="timelinePriceForm"><label><span data-label="timelineAd.view">Einblendungen</span> × 1.000 (€)
+            <input id="timelinePrice" type="number" min="0.01" step="0.01" required></label>
+            <button type="submit" data-label="creatorLanding.save" disabled>Speichern</button></form>
+        </section>
       </section>
       <section id="sponsoring" class="panel" hidden><div class="block"><h2>Sponsorplatz für 100 Einblendungen</h2><label>Avatar-ID des Fan-Chats<input id="avatar"></label><label>Name des Werbepartners<input id="partner"></label><div id="sponsorActions" class="actions"></div></div></section>
       <section id="declarations" class="panel" hidden><div class="block"><div class="section-head"><h2>Kündigungen und Widerrufe</h2><div id="declarationActions"></div></div><div id="requests"></div></div></section>
+      <section id="ghost" class="panel" hidden><div class="block"><h2>GHOST</h2><div id="ghostAvatar" class="actions"></div><div id="ghostLabels"></div></div></section>
       <section id="gifts" class="panel" hidden>
         <div class="block"><h2 data-label="adminGifts.title">Credits und Premium</h2><form id="giftForm">
           <div class="row"><label>Aktion<select name="operation"><option value="gift">Credits schenken</option><option value="premium" data-label="adminGifts.grantPremium">Premium verschenken</option><option value="debit">Credits abziehen</option><option value="freeze">Guthaben sperren</option><option value="unfreeze">Guthaben freigeben</option><option value="holdPayout">Auszahlungen sperren</option><option value="releasePayout">Auszahlungen freigeben</option></select></label><label>E-Mail des registrierten Empfängers<input name="recipient" type="email" required></label></div>
@@ -251,11 +258,39 @@
             </fieldset>
             <button type="submit" disabled>Lizenzkonditionen speichern</button>
           </form>
+          <h3 data-label="mediaTariff.title">Vereinbarte Tarife je Verwertungsgesellschaft</h3>
+          <div class="actions"><button type="button" id="newMusicTariff" data-label="mediaTariff.add">Tarif anlegen</button><button type="button" id="refreshMusicTariffs" data-label="mediaTariff.reload">Tarifliste neu laden</button></div>
+          <p id="musicTariffListState" role="status"></p>
+          <div class="wallet-scroll"><table id="musicTariffTable" hidden><caption data-label="mediaTariff.table">Hinterlegte Tarife</caption>
+            <thead><tr><th scope="col" data-label="mediaTariff.scope">Gesellschaft und Nutzung</th><th scope="col" data-label="mediaTariff.country">Rechnungsland (ISO-Code)</th><th scope="col" data-label="mediaTariff.period">Gültigkeit</th><th scope="col" data-label="mediaTariff.status">Status</th><th scope="col"></th></tr></thead>
+            <tbody id="musicTariffRows"></tbody></table></div>
+          <button type="button" id="moreMusicTariffs" data-label="mediaTariff.newer" hidden>Weitere Tarife</button>
+          <form id="musicTariffForm" hidden>
+            <fieldset><legend data-label="mediaTariff.title">Vereinbarte Tarife je Verwertungsgesellschaft</legend>
+              <div class="row"><label><span data-label="mediaTariff.society">Verwertungsgesellschaft</span><input name="society" list="musicSocieties" maxlength="120" required></label>
+                <datalist id="musicSocieties"><option value="GEMA"></option><option value="ASCAP"></option><option value="BIEM"></option></datalist>
+                <label><span data-label="mediaTariff.usage">Nutzungsart</span><select name="usage" required><option value="audioDownload" data-label="mediaTariff.audioDownload">Audiodownload</option><option value="videoDownload" data-label="mediaTariff.videoDownload">Videodownload</option><option value="imageDownload" data-label="mediaTariff.imageDownload">Bilddownload</option><option value="documentDownload" data-label="mediaTariff.documentDownload">Dokumentdownload</option></select></label>
+                <label><span data-label="mediaTariff.country">Rechnungsland (ISO-Code)</span><input name="country" maxlength="2" pattern="[A-Za-z]{2}" autocapitalize="characters" placeholder="DE" required></label></div>
+              <label><span data-label="mediaTariff.reference">Vertragsreferenz</span><input name="contractReference" maxlength="300" required></label>
+              <div class="row"><label><span data-label="mediaTariff.from">Gültig ab</span><input name="validFrom" type="date" required></label>
+                <label><span data-label="mediaTariff.until">Gültig bis einschließlich</span><input name="validUntil" type="date" required></label>
+                <label><span data-label="mediaTariff.taxCode">Stripe-Tax-Produktcode</span><input name="taxCode" pattern="txcd_[0-9]{8}" placeholder="txcd_…" required></label></div>
+              <div class="row"><label><span data-label="mediaTariff.rate">Preisanteil (%)</span><input name="percent" inputmode="decimal" value="0" required></label>
+                <label><span data-label="mediaTariff.basis">Bemessungsgrundlage</span><select name="basis"><option value="net" data-label="mediaTariff.net">Preis ohne Umsatzsteuer</option><option value="gross" data-label="mediaTariff.gross">Bruttopreis</option></select></label></div>
+              <div class="row"><label><span data-label="mediaTariff.minimum">Mindestbetrag für den Preisanteil (€)</span><input name="minimum" inputmode="decimal" value="0" required></label>
+                <label><span data-label="mediaTariff.fixed">Zusätzlicher Festbetrag (€)</span><input name="fixed" inputmode="decimal" value="0" required></label></div>
+              <p data-label="mediaTariff.formula">Je Download gilt der höhere Betrag aus Preisanteil und Mindestbetrag. Der Festbetrag kommt hinzu.</p>
+              <label class="tariff-active"><input name="active" type="checkbox" checked><span data-label="mediaTariff.active">Aktiv</span></label>
+              <div class="actions"><button type="submit" class="primary" data-label="mediaTariff.save">Tarif speichern</button><button type="button" id="closeMusicTariff" data-label="mediaTariff.cancel">Schließen</button></div>
+            </fieldset>
+          </form>
+          <p id="musicTariffState" role="status"></p>
           <h3>Abrechnung je Monat</h3>
-          <p>Der Abrufbericht zeigt, wann hauau die vollständige Datei bereitgestellt und der Käufer den Empfang bestätigt hat. Gleiche Verkäufe, Abrufe und einbehaltene Beträge mit der GEMA-Abrechnung ab. VR-OD 7 sieht mindestens 240 € netto pro Jahr vor. <a href="https://www.gema.de/de/musiknutzer/tarifuebersicht/tarif-vr-od-7">Tarif VR-OD 7</a></p>
-          <form id="musicReportForm"><label>Bericht<select name="operation"><option value="report">Verkäufe und Lizenzbeträge</option><option value="usage">Dateiabrufe und Empfangsbestätigungen</option></select></label><label>Abrechnungsmonat<input name="month" type="month" required></label><button type="submit">Buchungen anzeigen</button></form>
+          <p><span data-label="mediaTariff.reportHelp">Der Abrufbericht zeigt die vollständige Bereitstellung und den bestätigten Empfang der Datei. Für GEMA-Verträge nach VR-OD 7 sieht der Tarif mindestens 240 € netto pro Jahr vor.</span> <a href="https://www.gema.de/de/musiknutzer/tarifuebersicht/tarif-vr-od-7">Tarif VR-OD 7</a></p>
+          <form id="musicReportForm"><label>Bericht<select name="operation"><option value="report">Verkäufe und Lizenzbeträge</option><option value="usage">Dateiabrufe und Empfangsbestätigungen</option><option value="societies" data-label="mediaTariff.declared">Gemeldete Rechtezuordnungen je Medium</option></select></label><label>Abrechnungsmonat<input name="month" type="month" required></label><button type="submit">Anzeigen</button></form>
           <p id="musicReportState" role="status"></p>
-          <div class="wallet-scroll"><table aria-label="GEMA-Buchungen" hidden id="musicReportTable"><thead><tr><th>Verkauf</th><th>Titel und Werkreferenz</th><th>Gebiet</th><th>Brutto</th><th>Umsatzsteuer</th><th>Lizenzbasis</th><th>Lizenzbetrag netto</th><th>Lizenzrückstellung netto</th></tr></thead><tbody id="musicReportRows"></tbody></table></div>
+          <div id="musicReportSocieties" hidden><strong data-label="mediaTariff.totalBySociety">Lizenzsummen der angezeigten Verkäufe je Gesellschaft</strong><ul></ul></div>
+          <div class="wallet-scroll"><table hidden id="musicReportTable"><caption data-label="mediaTariff.licenseReport">Lizenzbuchungen</caption><thead><tr><th>Verkauf</th><th>Titel und Werkreferenz</th><th>Gebiet</th><th>Brutto</th><th>Umsatzsteuer</th><th>Verkaufspreis ohne USt.</th><th>Lizenzbetrag netto</th><th>Lizenzrückstellung netto</th></tr></thead><tbody id="musicReportRows"></tbody></table></div>
           <div class="actions" id="musicReportMore"></div>
         </details>
       </section>

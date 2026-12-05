@@ -12,6 +12,7 @@ class Moment {
   final String storedUrl; // Gespeicherte URL in Moments
   final String? thumbUrl; // Optional: Thumbnail
   final String? originalFileName;
+  final bool explicitContent;
   final int acquiredAt; // Timestamp wann gekauft/angenommen
   final double? price; // Preis (0.0 = kostenlos)
   final String? currency; // '€' oder '$'
@@ -31,6 +32,7 @@ class Moment {
     required this.storedUrl,
     this.thumbUrl,
     this.originalFileName,
+    this.explicitContent = false,
     required this.acquiredAt,
     this.price,
     this.currency,
@@ -52,6 +54,7 @@ class Moment {
       storedUrl: (map['storedUrl'] as String?) ?? '',
       thumbUrl: map['thumbUrl'] as String?,
       originalFileName: map['originalFileName'] as String?,
+      explicitContent: map['explicitContent'] == true,
       acquiredAt: (map['acquiredAt'] as int?) ?? 0,
       price: (map['price'] as num?)?.toDouble(),
       currency: map['currency'] as String?,
@@ -73,6 +76,7 @@ class Moment {
       'storedUrl': storedUrl,
       if (thumbUrl != null) 'thumbUrl': thumbUrl,
       if (originalFileName != null) 'originalFileName': originalFileName,
+      if (explicitContent) 'explicitContent': true,
       'acquiredAt': acquiredAt,
       if (price != null) 'price': price,
       if (currency != null) 'currency': currency,

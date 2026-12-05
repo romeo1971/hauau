@@ -6,7 +6,7 @@ import {activeProjectId} from './config';
 import { managedOriginal, releaseCheckoutFiles, stageCheckoutOriginal } from './mediaMoment';
 
 import {digitalConsent, mediaMinimumFeeCents, mediaCommissionBps} from './marketWallet';
-import {MusicLicenseTerms,musicCheckoutOptions,musicPriceOptions,musicProductOptions} from './mediaMusicLicense';
+import {directSaleTerritories,MusicLicenseTerms,musicCheckoutOptions,musicPriceOptions,musicProductOptions} from './mediaMusicLicense';
 import {DirectFeeReservation,reserveDirectFees,releaseDirectFees} from './mediaDirectFees';
 import {assertSellerCanCharge,checkoutScope} from './mediaCheckoutScope';
 import {mediaCardOptions} from './mediaCardAuthentication';
@@ -92,7 +92,7 @@ function params(order: CheckoutOrder): Stripe.Checkout.SessionCreateParams {
   const {avatarId,mediaId,mediaName,mediaType,mediaUrl,documentId,orderKey} = order;
   const landing=order.returnToLanding && order.campaignId ? order.returnBase+'/promotion.html?campaign='+encodeURIComponent(order.campaignId) : null;
   const ref=order.stripeAccount?'&order='+orderKey:'';
-  return {...musicCheckoutOptions(order.musicLicense,order.stripeAccount),mode:'payment', payment_method_types:['card'], expires_at:order.expires,
+  return {...musicCheckoutOptions(order.musicLicense,order.stripeAccount),...(directSaleTerritories(order.musicRights)&&{billing_address_collection:'required'}),mode:'payment', payment_method_types:['card'], expires_at:order.expires,
     ...(order.requireCardChallenge&&mediaCardOptions),
     ...(order.directFees&&{payment_intent_data:{...(order.requireCardChallenge&&mediaCardOptions.payment_intent_data),application_fee_amount:order.directFees.applicationFeeAmount},invoice_creation:{enabled:true},adaptive_pricing:{enabled:false}}),
     line_items:[{quantity:1,price_data:{...musicPriceOptions(order.musicLicense),currency:order.currency,unit_amount:order.amount,
@@ -131,7 +131,7 @@ export async function stripeSession(order: CheckoutOrder, stripe: Stripe) {
   return session;
 }
 
-export async function markExpired(key: string, expectedSession?: string, reason?: 'card_authorization_declined') {
+export async function markExpired(key: string, expectedSession?: string, reason?: 'card_authorization_declined'|'seller_tax_review') {
   const release = await runMediaTransaction(db(), async tx => {
     const ref = orderRef(key);
     const order = (await tx.get(ref)).data();

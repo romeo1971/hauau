@@ -110,7 +110,9 @@ class _LkAudioPub:
             url = LIVEKIT_URL
             token = None
             token_url = os.getenv("LIVEKIT_TOKEN_URL", "").strip()
-            if token_url:
+            # The internal audio publisher uses its own server credential. A visitor's
+            # Circle token is issued only to that visitor and cannot be reused here.
+            if token_url and not (LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
                 import httpx
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     r = await client.post(token_url, json={"room": room_name, "identity": "orchestrator-audio"})
@@ -126,7 +128,7 @@ class _LkAudioPub:
                     "sub": "orchestrator-audio",
                     "nbf": int(now.timestamp()),
                     "exp": int(exp.timestamp()),
-                    "audio": {"room": room_name, "roomJoin": True},
+                    "video": {"room": room_name, "roomJoin": True, "canPublish": True},
                 }
                 token = jwt.encode(payload, LIVEKIT_API_SECRET, algorithm="HS256")
 
@@ -228,15 +230,18 @@ async def mint_livekit_token(req: Request):
     if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
         raise HTTPException(status_code=500, detail="LiveKit env missing")
     body = await req.json()
-    # room optional: wenn nicht gesetzt, generieren wir einen eindeutigen
-    room = (body.get("room") or "").strip()
-    if not room:
-        uid = (body.get("user_id") or "anon").strip()
-        short = uid[:8] if uid else "anon"
-        import time
-        room = f"mt-{short}-{int(time.time()*1000)}"
-    uid = (body.get("user_id") or "anon").strip()
-    avatar_id = (body.get("avatar_id") or "avatar").strip()
+    import httpx
+    from training_proxy import firebase_target
+    bearer, project = firebase_target(req)
+    uid, avatar_id = body.get("user_id"), body.get("avatar_id")
+    permission = {"action":"voice", "avatarId":avatar_id, "userId":uid,
+                  "circleId":body.get("circle_id"), "revision":body.get("revision")}
+    async with httpx.AsyncClient(timeout=5) as client:
+        checked = await client.post(f"https://us-central1-{project}.cloudfunctions.net/circleAction",
+                                    json={"data": permission}, headers={"Authorization": bearer})
+    if checked.status_code != 200 or checked.json().get("result") != {"uid":uid, "avatarId":avatar_id}:
+        raise HTTPException(403, "Circle required")
+    room = f"user_{uid}_avatar_{avatar_id}"[:128]
     identity = f"{uid}-{avatar_id}"
     now = dt.datetime.utcnow()
     exp = now + dt.timedelta(hours=1)
@@ -250,32 +255,6 @@ async def mint_livekit_token(req: Request):
     }
     token = jwt.encode(payload, LIVEKIT_API_SECRET, algorithm="HS256")
     return {"url": LIVEKIT_URL, "room": room, "token": token}
-
-@app.get("/livekit/token")
-async def mint_livekit_token_get(room: Optional[str] = None, user_id: Optional[str] = None, avatar_id: Optional[str] = None):
-    require_live_voice()
-    if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
-        raise HTTPException(status_code=500, detail="LiveKit env missing")
-    room = (room or "").strip()
-    if not room:
-        uid = (user_id or "anon").strip()
-        short = uid[:8] if uid else "anon"
-        import time
-        room = f"mt-{short}-{int(time.time()*1000)}"
-    identity = f"{(user_id or 'anon').strip()}-{(avatar_id or 'avatar').strip()}"
-    now = dt.datetime.utcnow()
-    exp = now + dt.timedelta(hours=1)
-    payload = {
-        "iss": LIVEKIT_API_KEY,
-        "sub": identity,
-        "name": (avatar_id or 'avatar').strip(),
-        "nbf": int(now.timestamp()),
-        "exp": int(exp.timestamp()),
-        "video": {"room": room, "roomJoin": True}
-    }
-    token = jwt.encode(payload, LIVEKIT_API_SECRET, algorithm="HS256")
-    return {"url": LIVEKIT_URL, "room": room, "token": token}
-
 
 # MuseTalk entfernt – Publisher Integration deaktiviert
 MUSETALK_URL = ""

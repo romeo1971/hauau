@@ -23,7 +23,7 @@ export function watchMediaReceipt(uid,id,onPaid,onError){
   },onError);
 }
 export const call=async(action,input={})=>(await httpsCallable(functions,'promotionAction')({action,...input})).data;
-export const invoke=async(name,input)=>(await httpsCallable(functions,name,{timeout:240000})(input)).data;
+export const invoke=async(name,input,timeout=240000)=>(await httpsCallable(functions,name,{timeout})(input)).data;
 export const el=id=>document.getElementById(id);
 export const node=(tag,text)=>{const item=document.createElement(tag);if(text!=null)item.textContent=text;return item;};
 export const money=cents=>new Intl.NumberFormat('de-DE',{style:'currency',currency:'EUR'}).format(cents/100);

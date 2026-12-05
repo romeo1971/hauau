@@ -239,6 +239,10 @@ export const stripeWebhook = functions
         !(await ownsStripeSession(event.data.object,stripe)))) {
       res.json({received:true}); return;
     }
+    if ((event.type==='checkout.session.completed'||event.type==='checkout.session.expired')&&event.data.object.metadata?.type==='ghost_cash'){
+      try {const {settleGhostCash}=await import('./ghostCash');await settleGhostCash(stripe,event.data.object);res.json({received:true});}
+      catch {res.status(500).send('GHOST settlement pending');}return;
+    }
     if ((event.type==='checkout.session.completed'||event.type==='checkout.session.expired')&&event.data.object.metadata?.type==='campaign_cart'){
       try {await settleCampaignCart(event.data.object,stripe);res.json({received:true});}
       catch {res.status(500).send('Cart settlement pending');}

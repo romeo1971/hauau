@@ -78,7 +78,7 @@ exports.setSellerDisclosure = (0, https_1.onCall)({ region: 'us-central1' }, asy
         throw new https_1.HttpsError('invalid-argument', 'Confirm complete seller information.');
     const profile = admin.firestore().collection('users').doc(auth.uid);
     return profile.firestore.runTransaction(async (tx) => {
-        var _a, _b, _c, _d, _e, _f;
+        var _a, _b, _c, _d, _e, _f, _g, _h;
         const current = await tx.get(profile);
         if (!current.exists)
             throw new https_1.HttpsError('not-found', 'Profile unavailable.');
@@ -90,25 +90,30 @@ exports.setSellerDisclosure = (0, https_1.onCall)({ region: 'us-central1' }, asy
         const declaration = stored !== null && stored !== void 0 ? stored : (_a = (await tx.get(receipts.orderBy('at', 'desc').limit(1))).docs[0]) === null || _a === void 0 ? void 0 : _a.data();
         const sameParty = (declaration === null || declaration === void 0 ? void 0 : declaration.version) === 'seller-professional-v1' &&
             declaration.name === party.name && ((_b = declaration.register) !== null && _b !== void 0 ? _b : '') === ((_c = party.register) !== null && _c !== void 0 ? _c : '');
-        if (stored && sameParty && (previous === null || previous === void 0 ? void 0 : previous.revision) === party.revision && (0, sellerFees_1.hasSellerFeeConsent)(current.data()))
+        const previousFees = (0, sellerFees_1.hasSellerFeeConsent)(current.data()) ? stored.feeVersion : undefined;
+        const feeVersion = previousFees === sellerFees_1.sellerFeeVersion || ((_d = data.fees) === null || _d === void 0 ? void 0 : _d.version) === sellerFees_1.sellerFeeVersion ? sellerFees_1.sellerFeeVersion :
+            previousFees === sellerFees_1.legacySellerFeeVersion || ((_e = data.fees) === null || _e === void 0 ? void 0 : _e.version) === sellerFees_1.legacySellerFeeVersion ? sellerFees_1.legacySellerFeeVersion : sellerFees_1.sellerFeeVersion;
+        const needsConsent = previousFees !== feeVersion;
+        if (stored && sameParty && (previous === null || previous === void 0 ? void 0 : previous.revision) === party.revision && !needsConsent)
             return { revision: party.revision };
-        if (((_d = previous === null || previous === void 0 ? void 0 : previous.revision) !== null && _d !== void 0 ? _d : null) !== ((_e = data.previousRevision) !== null && _e !== void 0 ? _e : null))
+        if (((_f = previous === null || previous === void 0 ? void 0 : previous.revision) !== null && _f !== void 0 ? _f : null) !== ((_g = data.previousRevision) !== null && _g !== void 0 ? _g : null))
             throw new https_1.HttpsError('aborted', 'Seller details changed.');
         const at = admin.firestore.FieldValue.serverTimestamp();
         if (declaration && !sameParty)
             throw new https_1.HttpsError('failed-precondition', 'The confirmed legal seller cannot be changed.');
-        const feeReceipt = profile.collection('sellerFeeDeclarations').doc(sellerFees_1.sellerFeeVersion);
-        if (!(0, sellerFees_1.hasSellerFeeConsent)(current.data()) && !(await tx.get(feeReceipt)).exists) {
+        const feeReceipt = profile.collection('sellerFeeDeclarations').doc(feeVersion);
+        if (needsConsent && !(await tx.get(feeReceipt)).exists) {
             const input = data.fees;
-            const locale = (0, sellerFees_1.sellerFeeTextLocale)(input === null || input === void 0 ? void 0 : input.locale, input === null || input === void 0 ? void 0 : input.text);
-            if ((input === null || input === void 0 ? void 0 : input.version) !== sellerFees_1.sellerFeeVersion || input.accepted !== true || !locale)
+            const locale = (0, sellerFees_1.sellerFeeTextLocale)(input === null || input === void 0 ? void 0 : input.locale, input === null || input === void 0 ? void 0 : input.text, feeVersion);
+            if ((input === null || input === void 0 ? void 0 : input.version) !== feeVersion || input.accepted !== true || !locale)
                 throw new https_1.HttpsError('failed-precondition', 'Bitte bestätige die Verkaufsgebühren.');
-            tx.create(feeReceipt, { uid: auth.uid, name: party.name, version: sellerFees_1.sellerFeeVersion, accepted: true,
+            tx.create(feeReceipt, { uid: auth.uid, name: party.name, version: feeVersion, accepted: true,
+                ...(feeVersion === sellerFees_1.sellerFeeVersion && { negotiatedLicenseRates: 'per_society_download_type_and_billing_country' }),
                 commissionPercent: 10, minimumCommissionCents: 7, paymentFees: 'allocated_actual_stripe_fee', gema: 'as_applicable',
                 commissionRounding: 'ceil_minor_unit_per_seller_basket', minimumScope: 'seller_subtotal', minimumFxRate: 'pre_checkout_ecb',
                 licenseRounding: 'sum_exact_work_royalties_then_ceil_per_seller',
                 roundingDifference: 'additional_platform_fee', textHash: (0, crypto_1.createHash)('sha256').update(input.text).digest('hex'),
-                statement: "Ich akzeptiere die folgenden Abzüge vom Verkaufserlös. hauau erhält 10 % der Bruttosumme der Artikel des jeweiligen Verkäufers im Warenkorb, mindestens 0,07 €. GEMA-Beträge und Mindestvergütungen werden je Werk berechnet. Pro Verkäufer werden Provision und Lizenzsumme jeweils einmal auf volle Cent aufgerundet. Die GEMA erhält den exakten Lizenzbetrag. Rundungsdifferenzen erhält hauau. Die tatsächliche Stripe-Zahlungsgebühr wird im Verhältnis der Verkaufssummen auf die Verkäufer verteilt. Für die Umrechnung des Mindestbetrags gilt der vor dem Checkout festgelegte EZB-Kurs.",
+                statement: feeVersion === sellerFees_1.sellerFeeVersion ? input.text : "Ich akzeptiere die folgenden Abzüge vom Verkaufserlös. hauau erhält 10 % der Bruttosumme der Artikel des jeweiligen Verkäufers im Warenkorb, mindestens 0,07 €. GEMA-Beträge und Mindestvergütungen werden je Werk berechnet. Pro Verkäufer werden Provision und Lizenzsumme jeweils einmal auf volle Cent aufgerundet. Die GEMA erhält den exakten Lizenzbetrag. Rundungsdifferenzen erhält hauau. Die tatsächliche Stripe-Zahlungsgebühr wird im Verhältnis der Verkaufssummen auf die Verkäufer verteilt. Für die Umrechnung des Mindestbetrags gilt der vor dem Checkout festgelegte EZB-Kurs.",
                 locale, text: input.text, at });
         }
         if (!declaration) {
@@ -120,12 +125,12 @@ exports.setSellerDisclosure = (0, https_1.onCall)({ region: 'us-central1' }, asy
             const receipt = receipts.doc();
             const evidence = { uid: auth.uid, accepted: true, version: input.version, locale: input.locale, text: input.text,
                 statement: 'Ich bestätige, dass ich auf hauau im Rahmen meiner selbstständigen beruflichen oder gewerblichen Tätigkeit verkaufe oder dazu berechtigt bin, für das angegebene Unternehmen zu verkaufen.',
-                name: party.name, register: (_f = party.register) !== null && _f !== void 0 ? _f : '', receipt: receipt.id, at };
+                name: party.name, register: (_h = party.register) !== null && _h !== void 0 ? _h : '', receipt: receipt.id, at };
             tx.create(receipt, evidence);
-            tx.update(profile, { sellerDeclaration: { ...evidence, feeVersion: sellerFees_1.sellerFeeVersion } });
+            tx.update(profile, { sellerDeclaration: { ...evidence, feeVersion } });
         }
-        else if (!stored || !(0, sellerFees_1.hasSellerFeeConsent)(current.data())) {
-            tx.update(profile, { sellerDeclaration: { ...declaration, feeVersion: sellerFees_1.sellerFeeVersion } });
+        else if (!stored || needsConsent) {
+            tx.update(profile, { sellerDeclaration: { ...declaration, feeVersion } });
         }
         tx.update(profile, { sellerDisclosure: party, sellerDisclosureConfirmedAt: at });
         return { revision: party.revision };

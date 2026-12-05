@@ -105,6 +105,19 @@ async def authorize_avatar(request: Request):
     public_chat = request.url.path in ("/avatar/chat", "/avatar/chat/history", "/avatar/info", "/livekit/token")
     if not can_read_avatar(db, avatar, uid, allow_public=public_chat and token.get("firebase", {}).get("sign_in_provider") != "anonymous"):
         raise HTTPException(403, "Avatar access denied")
+    if request.url.path in ("/avatar/chat/history", "/livekit/token"):
+        chat = db.collection("avatarUserChats").document(f"{uid}_{aid}").get().to_dict() or {}
+        cid = data.get("circle_id") or chat.get("circleId")
+        if not isinstance(cid, str) or not cid or "/" in cid:
+            raise HTTPException(403, "Circle required")
+        ref = db.collection("avatars").document(aid).collection("circles").document(cid)
+        circle = ref.get().to_dict() or {}
+        member = ref.collection("members").document(uid).get().to_dict() or {}
+        if (not circle.get("active") or circle.get("ownerId") != avatar.get("userId") or
+                not avatar.get("isPublic") or not can_read_avatar(db, avatar, "") or
+                member.get("revision") != circle.get("revision") or member.get("next") != len(circle.get("posts", [])) or
+                (request.url.path == "/livekit/token" and (member.get("answers", 0) >= 5 or data.get("revision") != circle.get("revision")))):
+            raise HTTPException(403, "Complete the Circle first")
     request.state.avatar = avatar
 
 
@@ -1675,6 +1688,8 @@ def memory_query(payload: QueryRequest) -> QueryResponse:
         return QueryResponse(namespace=namespace, results=[])
 
 class ChatRequest(BaseModel):
+    circle_id: str | None = None
+    revision: str | None = None
     turn_id: str | None = None
     user_id: str
     avatar_id: str
@@ -2038,22 +2053,15 @@ def chat_with_avatar(payload: ChatRequest, request: Request) -> ChatResponse:
     from .chat_turn import ChatTurn
     turn = None
     source_message_id = None
-    if payload.turn_id is not None:
-        turn = ChatTurn(db, payload.user_id, payload.avatar_id, payload.turn_id, payload.message)
-        answer = turn.begin()
-        if answer is not None:
-            return ChatResponse(answer=answer, used_context=[], chat_id=turn.chat.id,
-                                speakTriggered=turn.speech_status == "accepted", speechStatus=turn.speech_status)
-        source_message_id = turn.question.id
-    else:
-        # Older Flutter clients persist the question before POST. Never guess a fact source.
-        try:
-            latest = db.collection("avatarUserChats").document(f"{payload.user_id}_{payload.avatar_id}") \
-                .collection("messages").order_by("timestamp", direction=firestore.Query.DESCENDING).limit(1).get()
-            if latest and latest[0].get("sender") == "user" and latest[0].get("content") == payload.message:
-                source_message_id = latest[0].id
-        except Exception:
-            pass
+    if not payload.turn_id or not payload.circle_id or not payload.revision:
+        raise HTTPException(403, 'Complete the Circle first')
+    turn = ChatTurn(db, payload.user_id, payload.avatar_id, payload.turn_id, payload.message,
+                    payload.circle_id, payload.revision)
+    answer = turn.begin()
+    if answer is not None:
+        return ChatResponse(answer=answer, used_context=[], chat_id=turn.chat.id,
+                            speakTriggered=turn.speech_status == "accepted", speechStatus=turn.speech_status)
+    source_message_id = turn.question.id
     try:
         return _generate_chat_answer(payload, request, turn, source_message_id)
     except Exception:
@@ -2237,6 +2245,7 @@ def _generate_chat_answer(payload: ChatRequest, request: Request, turn, source_m
         "avatarProfile": json.loads(avatar_profile_facts(avatar) or "{}"),
         "avatarName": next(iter(visible_names), ""),
         "visitorName": known_user_name,
+        "circleContext": turn.context if turn else None,
         "personalMemory": context_texts,
         "question": payload.message,
     }, ensure_ascii=False)

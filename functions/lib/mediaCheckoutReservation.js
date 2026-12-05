@@ -124,7 +124,7 @@ function params(order) {
     const { avatarId, mediaId, mediaName, mediaType, mediaUrl, documentId, orderKey } = order;
     const landing = order.returnToLanding && order.campaignId ? order.returnBase + '/promotion.html?campaign=' + encodeURIComponent(order.campaignId) : null;
     const ref = order.stripeAccount ? '&order=' + orderKey : '';
-    return { ...(0, mediaMusicLicense_1.musicCheckoutOptions)(order.musicLicense, order.stripeAccount), mode: 'payment', payment_method_types: ['card'], expires_at: order.expires,
+    return { ...(0, mediaMusicLicense_1.musicCheckoutOptions)(order.musicLicense, order.stripeAccount), ...((0, mediaMusicLicense_1.directSaleTerritories)(order.musicRights) && { billing_address_collection: 'required' }), mode: 'payment', payment_method_types: ['card'], expires_at: order.expires,
         ...(order.requireCardChallenge && mediaCardAuthentication_1.mediaCardOptions),
         ...(order.directFees && { payment_intent_data: { ...(order.requireCardChallenge && mediaCardAuthentication_1.mediaCardOptions.payment_intent_data), application_fee_amount: order.directFees.applicationFeeAmount }, invoice_creation: { enabled: true }, adaptive_pricing: { enabled: false } }),
         line_items: [{ quantity: 1, price_data: { ...(0, mediaMusicLicense_1.musicPriceOptions)(order.musicLicense), currency: order.currency, unit_amount: order.amount,

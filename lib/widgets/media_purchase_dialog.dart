@@ -77,7 +77,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
   Widget build(BuildContext context) {
     final price = widget.media.price ?? 0.0;
     final currency = mediaCurrencySymbol(widget.media.currency);
-    final licensedMusic = widget.occurrence?['musicTdmReserved'] == true;
+    final licensedMusic = requiresLicensedCardPayment(widget.occurrence);
     final requiredCredits = licensedMusic ? null : widget.media.priceInCredits;
     final userCredits = _userProfile?.credits ?? 0;
     final hasEnoughCredits =

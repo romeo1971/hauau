@@ -1,3 +1,4 @@
+import 'avatar_start_slot_web.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:firebase_core/firebase_core.dart';
@@ -18,9 +19,37 @@ import 'dart:html' as html;
 // ignore: avoid_web_libraries_in_flutter
 import 'dart:ui_web' as ui;
 
+export 'avatar_toolbar_web.dart' show BrowserAvatarTools;
 export 'profile_clip_surface_web.dart' show profileClipSurface;
 export 'profile_image_scroll_region_web.dart' show profileImageScrollRegion;
 export 'guest_reload_video_web.dart' show hasGuestReloadVideo, reloadHeroVideo;
+
+/// Gives the browser's native Copy command the text selected on Flutter's canvas.
+class BrowserTextSelection {
+  html.SpanElement? _span;
+
+  void update(String? text) {
+    if (text == null || text.isEmpty) {
+      _span?.remove();
+      _span = null;
+      return;
+    }
+    final selection = html.window.getSelection();
+    if (selection == null) return;
+    final span = _span ??= html.SpanElement()
+      ..setAttribute('aria-hidden', 'true')
+      ..style.cssText =
+          'position:fixed;left:0;top:0;width:1px;height:1px;overflow:hidden;'
+          'opacity:0;pointer-events:none;white-space:pre;user-select:text;'
+          '-webkit-user-select:text;';
+    if (span.parent == null) html.document.body?.append(span);
+    span.text = text;
+    final range = html.Range()..selectNodeContents(span);
+    selection
+      ..removeAllRanges()
+      ..addRange(range);
+  }
+}
 
 Future<String?> releaseLocaleCatalog(String path) async {
   final release = html.document.documentElement?.dataset['hauauRelease'];
@@ -890,19 +919,26 @@ external void _guestMedia(
   JSString? photo,
   JSString? video,
   JSBoolean photos,
+  JSString? scope,
 );
 @JS('hauauGuestResume')
-external JSString _guestResume(JSString id);
+external JSString _guestResume(JSString id, JSString? scope);
 
-void rememberGuestMedia(String id, String? photo, String? video, bool photos) {
+void rememberGuestMedia(
+  String id,
+  String? photo,
+  String? video,
+  bool photos, {
+  String? scope,
+}) {
   if (globalContext.has('hauauGuestMedia')) {
-    _guestMedia(id.toJS, photo?.toJS, video?.toJS, photos.toJS);
+    _guestMedia(id.toJS, photo?.toJS, video?.toJS, photos.toJS, scope?.toJS);
   }
 }
 
-Map<String, dynamic>? guestFeedResume(String id) {
+Map<String, dynamic>? guestFeedResume(String id, {String? scope}) {
   if (!globalContext.has('hauauGuestResume')) return null;
-  final raw = _guestResume(id.toJS).toDart;
+  final raw = _guestResume(id.toJS, scope?.toJS).toDart;
   return raw.isEmpty ? null : jsonDecode(raw) as Map<String, dynamic>;
 }
 
@@ -946,11 +982,15 @@ void reattachComposerVideo(String avatarId, String? url) {
 }
 
 @JS('hauauGuestPoster')
-external JSString _guestPoster(JSString url);
+external JSString _guestPoster(
+  JSString url,
+  JSBoolean portraitOnly,
+  JSString? scope,
+);
 @JS('hauauGuestSelect')
-external void _guestSelect(JSString id);
+external void _guestSelect(JSString id, JSString? scope);
 @JS('hauauGuestClip')
-external void _guestClip(JSString id, JSString url);
+external void _guestClip(JSString id, JSString url, JSString? scope);
 
 String? guestFeedInitial([String? avatar]) =>
     globalContext.has('hauauGuestInitial')
@@ -960,14 +1000,21 @@ String? guestFeedSelected([String? avatar]) =>
     globalContext.has('hauauGuestSelected')
     ? _guestSelected(avatar?.toJS).toDart
     : null;
-String guestFeedPoster(String url) =>
-    globalContext.has('hauauGuestPoster') ? _guestPoster(url.toJS).toDart : url;
-void selectGuestFeedAvatar(String id) {
-  if (globalContext.has('hauauGuestSelect')) _guestSelect(id.toJS);
+String guestFeedPoster(
+  String url, {
+  bool portraitOnly = false,
+  String? scope,
+}) => globalContext.has('hauauGuestPoster')
+    ? _guestPoster(url.toJS, portraitOnly.toJS, scope?.toJS).toDart
+    : url;
+void selectGuestFeedAvatar(String id, {String? scope}) {
+  if (globalContext.has('hauauGuestSelect')) _guestSelect(id.toJS, scope?.toJS);
 }
 
-void rememberGuestClip(String id, String url) {
-  if (globalContext.has('hauauGuestClip')) _guestClip(id.toJS, url.toJS);
+void rememberGuestClip(String id, String url, {String? scope}) {
+  if (globalContext.has('hauauGuestClip')) {
+    _guestClip(id.toJS, url.toJS, scope?.toJS);
+  }
 }
 
 Stream<bool>? watchGuestFeed(String project, [String? avatar]) {
@@ -1002,7 +1049,24 @@ Future<Map<String, dynamic>> readGuestFeed(
     jsonDecode((await _guestRead(after?.toJS, avatar?.toJS).toDart).toDart)
         as Map<String, dynamic>;
 
+@JS('hauauCommunityDocument')
+external JSPromise<JSString?> _communityDocument();
+Future<String?> publicCommunityDocument() async =>
+    globalContext.has('hauauCommunityDocument')
+    ? (await _communityDocument().toDart)?.toDart
+    : null;
+
 bool get hasHomeStart => html.document.getElementById('home-start') != null;
+String? get homeStartLogin =>
+    html.document.getElementById('home-start')?.dataset['homeLogin'];
+@JS('hauauTakeAvatarToolbarAction')
+external JSString _takeAvatarToolbarAction(JSString id, JSBoolean mediaReady);
+
+String takeAvatarToolbarAction(String id, bool mediaReady) =>
+    globalContext.has('hauauTakeAvatarToolbarAction')
+    ? _takeAvatarToolbarAction(id.toJS, mediaReady.toJS).toDart
+    : '';
+
 @JS('hauauGuestWaitForVideo')
 external void _waitForGuestVideo(JSString url, JSFunction callback);
 void onGuestVideoFrame(String url, void Function() callback) {
@@ -1023,7 +1087,11 @@ String? takeStartupTab() =>
 bool finishHomeStart() {
   final host = html.document.getElementById('home-start');
   final openMenu = host?.dataset['openMenu'] == 'true';
-  host?.remove();
+  if (host != null) {
+    final cover = web.document.getElementById('home-start');
+    if (cover != null) handoffAvatarStart(cover);
+    host.remove();
+  }
   return openMenu;
 }
 

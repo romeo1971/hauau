@@ -55,7 +55,7 @@ export function mediaCommission(grossCents: number, minimumCents: number, basisP
 export function bookMediaSale(tx: FirebaseFirestore.Transaction, seller: FirebaseFirestore.DocumentSnapshot,
     input: {id:string; buyerId:string; avatarId:string; mediaId:string; mediaName:string; gross:number;
       stripeFee:number; minimumFeeCents?:number; commissionBps?:number; method:'stripe'|'credits'; position?:number; balanceTransaction?:string;
-      chargeId?:string; destination?:string; chargeCurrency?:string;chargeAmountMinor?:number; liveMode?:boolean; exchangeRate?:number|null; musicLicense?:MusicLicenseQuote|null;directFee?:DirectFeeLine;creditFee?:ReturnType<typeof roundedSaleFees>;sellerCartFee?:ReturnType<typeof roundedSaleFees>;payout?:PlatformPayout}, balances?:Map<string,Profile>, route?:FirebaseFirestore.DocumentReference) {
+      merchantTaxCents?:number;notBefore?:number; chargeId?:string; destination?:string; chargeCurrency?:string;chargeAmountMinor?:number; liveMode?:boolean; exchangeRate?:number|null; musicLicense?:MusicLicenseQuote|null;directFee?:DirectFeeLine;creditFee?:ReturnType<typeof roundedSaleFees>;sellerCartFee?:ReturnType<typeof roundedSaleFees>;payout?:PlatformPayout}, balances?:Map<string,Profile>, route?:FirebaseFirestore.DocumentReference) {
   const {id, buyerId, avatarId, mediaId, mediaName, gross, stripeFee, method} = input;
   if (!seller.exists || seller.id === buyerId || !Number.isSafeInteger(gross) || gross < 0 || !gross&&!input.sellerCartFee ||
       !Number.isSafeInteger(stripeFee) || stripeFee < 0) throw Error('Invalid sale');
@@ -75,7 +75,9 @@ export function bookMediaSale(tx: FirebaseFirestore.Transaction, seller: Firebas
   if(direct&&(method!=='stripe'||!input.chargeId||direct.grossCents!==gross||direct.stripeFeeCents!==stripeFee||
       direct.commissionCents!==fee||direct.licenseCents!==reserve))throw Error('Invalid direct sale');
   const applicationFeeCents=direct?.applicationFeeCents??fee+reserve;
-  const net = gross - applicationFeeCents - stripeFee;
+  const merchantTax=input.merchantTaxCents??0;
+  if(!Number.isSafeInteger(merchantTax)||merchantTax<0||merchantTax>gross)throw Error('Invalid merchant tax');
+  const net = gross - applicationFeeCents - stripeFee - merchantTax;
   const connect=!direct&&input.destination!==undefined;
   if(connect&&(method!=='stripe'||!input.chargeId||!input.chargeCurrency))throw Error('Invalid transfer basis');
   const funds = connect||direct?null:postSellerFunds(profile, net, net);
@@ -83,12 +85,14 @@ export function bookMediaSale(tx: FirebaseFirestore.Transaction, seller: Firebas
   const createdAt = admin.firestore.FieldValue.serverTimestamp();
   const fields = {sellerId:seller.id, buyerId, avatarId, mediaId, mediaName, transactionId:id, method,...(input.position&&{position:input.position}),
     grossCents:gross, minimumFeeCents, commissionBps, platformFeeCents:fee, stripeFeeCents:stripeFee, licenseReserveCents:reserve, originalNetCents:net, netCents:net, creditUnit:'cent',
+    ...(input.notBefore&&{availableAt:input.notBefore,merchantTaxCents:merchantTax}),
     ...(breakdown&&{...breakdown,feePolicy,applicationFeeCents}),...(input.payout&&{payout:input.payout}),
     ...(direct&&{payoutMethod:'stripe_direct',stripeAccount:direct.account,applicationFeeId:direct.applicationFeeId,
       directFeeOrder:direct.orderKey,feeCurrencyAdjustmentCents:direct.feeCurrencyAdjustmentCents,
       feeCurrencyAdjustmentMicros:direct.feeCurrencyAdjustmentMicros}),
     currency:'eur', createdAt, status:'completed', ...(input.balanceTransaction && {balanceTransaction:input.balanceTransaction, chargeId:input.chargeId})};
   tx.create(seller.ref.collection('sales').doc(id), {...fields, amount:gross/100, platformFee:fee/100,
+    ...(license?.schema==='society-download-v1'&&{licenseSocieties:license.allocations!.map(a=>a.society)}),
     sellerEarnings:net/100, credits:connect||direct?0:net,...(connect&&{payoutMethod:'stripe_connect',transferStatus:net>0?'pending':net===0?'no_transfer':'uncovered',
       transferredCents:0,uncoveredCents:Math.max(0,-net),destination:input.destination,chargeCurrency:input.chargeCurrency,
       ...(input.chargeAmountMinor!=null&&{chargeAmountMinor:input.chargeAmountMinor}),exchangeRate:input.exchangeRate??null})});
@@ -97,10 +101,10 @@ export function bookMediaSale(tx: FirebaseFirestore.Transaction, seller: Firebas
   tx.update(seller.ref, {...funds?.changes, totalEarnings:admin.firestore.FieldValue.increment(net/100)});
   if(license)bookMusicLicense(tx,id,seller.id,license);
   if(connect&&!input.payout)queueConnectSale(tx,seller.id,id,input.destination!,input.chargeId!,input.chargeCurrency!,
-    {grossCents:gross,platformFeeCents:fee,stripeFeeCents:stripeFee,licenseReserveCents:reserve,originalNetCents:net},input.liveMode===true);
+    {grossCents:gross,platformFeeCents:fee,stripeFeeCents:stripeFee,licenseReserveCents:reserve,originalNetCents:net},input.liveMode===true,undefined,input.notBefore);
   if (input.chargeId) {
     tx.create(route ?? seller.ref.firestore.collection('mediaChargeSettlements').doc(input.chargeId),
-      {sellerId:seller.id, saleId:id, gross, minimumFeeCents, commissionBps, saleFee:stripeFee, grossChange:0, refundFee:0, net,
+      {sellerId:seller.id, saleId:id, gross, minimumFeeCents, commissionBps, saleFee:stripeFee, grossChange:0, refundFee:0, net,...(input.notBefore&&{notBefore:input.notBefore,merchantTaxCents:merchantTax}),
         licenseReserveCents:reserve,...(input.payout&&{payout:input.payout}),...(input.sellerCartFee&&{feePolicy,originalCommissionCents:fee}),...(connect&&{payoutMethod:'stripe_connect'}),...(direct&&{payoutMethod:'stripe_direct',
           stripeAccount:direct.account,feePolicy,directFeeOrder:direct.orderKey,applicationFeeId:direct.applicationFeeId,
           directLine:direct.id,applicationFeeCents,liabilityMicros:direct.licenseLiabilityMicros})});

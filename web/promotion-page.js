@@ -47,6 +47,10 @@ function renderPage(p,baseLabels){
   const container=el('content');el('heading').textContent=p.page.title;
   const storage='hauau.cart.'+p.id;
   const slotKey='hauau.landing.slot.'+p.id;
+  const promoted=q.has('trackVersion')?Number(q.get('trackSlot')):null;
+  if(promoted!==null&&(!q.has('trackSlot')||!Number.isInteger(promoted)||!p.items[promoted]||p.items[promoted].version!==q.get('trackVersion'))){
+    container.replaceChildren(node('p',labels['campaign.unavailable']));return;
+  }
   function savedSelection(){
     try{
       const stored=sessionStorage.getItem(storage);
@@ -67,7 +71,7 @@ function renderPage(p,baseLabels){
   const account=uid?null:button('',()=>openAccount());
   const share=button('',()=>copyLink(location.pathname+'?campaign='+encodeURIComponent(p.id),labels['campaignShop.linkCopied']));
   const edition=renderEdition(p.page,p.items,{
-    labels,language,pageKind:p.pageKind,creatorName:p.creatorName,initialSlot:Number(sessionStorage.getItem(slotKey)),account,answerAudio:(item,answer)=>call('campaignAnswerAudio',{id:p.id,item:{avatarId:item.avatarId,mediaType:item.mediaType,documentId:item.documentId,mediaId:item.mediaId},answerId:answer.id,revision:answer.revision}),
+    labels,language,pageKind:p.pageKind,creatorName:p.creatorName,initialSlot:promoted??Number(sessionStorage.getItem(slotKey)),account,answerAudio:(item,answer)=>call('campaignAnswerAudio',{id:p.id,item:{avatarId:item.avatarId,mediaType:item.mediaType,documentId:item.documentId,mediaId:item.mediaId},answerId:answer.id,revision:answer.revision}),
     preview:!p.published,places:p.seatLimit??4,share,
     actions:({card,sleeve,body,item,index,paintArtwork,tab})=>{
       tab.addEventListener('click',()=>sessionStorage.setItem(slotKey,String(index)));

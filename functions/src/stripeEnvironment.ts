@@ -70,6 +70,7 @@ export async function ownsStripeSession(session: Stripe.Checkout.Session, stripe
   if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return false;
   const db = firestore();
   switch (md.type) {
+    case 'ghost_cash': return (await db.collection('ghostCashOrders').doc(id).get()).exists;
     case 'media_purchase': return (await db.collection('mediaCheckoutOrders').doc(id).get()).exists;
     case 'campaign_cart': return (await db.collection('campaignMediaOrders').doc(id).get()).exists;
     case 'hauau_promotion': return (await db.collection('promotionPayments').doc(id).get()).exists;

@@ -1,5 +1,5 @@
 // Observe the normal streaming request for the active hero. Keep no media in
-// persistent storage. The owning tab's feed/chat worker retains complete clips.
+// persistent storage here. The public feed owns its durable, revision-scoped copies.
 const watched = new Map();
 // Full media admitted by Hauau Storage fits in this per-visible-hero budget.
 const maxBytes = 50 * 1024 * 1024;
@@ -31,9 +31,11 @@ self.addEventListener('message', ({source, data}) => {
   if (previous?.url === url.href && previous.owner === data.owner) {
     previous.resuming = data.resuming === true;
     previous.reuseCached = data.reuseCached === true;
+    previous.warmGuestResume = data.warmGuestResume === true;
     return;
   }
-  watched.set(source.id, {url:url.href, owner:data.owner, parts:[], resuming:data.resuming === true, reuseCached:data.reuseCached === true});
+  watched.set(source.id, {url:url.href, owner:data.owner, parts:[], resuming:data.resuming === true,
+    reuseCached:data.reuseCached === true, warmGuestResume:data.warmGuestResume === true});
   if (watched.size > 24) watched.delete(watched.keys().next().value);
 });
 
@@ -70,12 +72,14 @@ async function streamHero(event, hero) {
   let response;
   try {
     const headers = new Headers(request.headers);
-    if (fromStart) headers.delete('range');
+    if (fromStart && (!hero.resuming || hero.warmGuestResume)) headers.delete('range');
     // A normal document reload may ask the browser to revalidate subresources.
     // Once the directory confirmed the same edition of this video, let the HTTP cache serve it.
     const options = {mode:'cors', credentials:'omit', headers};
     if (hero.reuseCached && fromStart) options.cache = 'force-cache';
-    response = await fetch(new Request(request, options));
+    if (hero.warmGuestResume) options.cache = 'force-cache';
+    response = hero.resuming && !hero.warmGuestResume
+      ? await fetch(request) : await fetch(new Request(request, options));
   } catch (_) {
     return fetch(request);
   }
@@ -88,6 +92,16 @@ async function streamHero(event, hero) {
   if ((response.status === 200 || match) && length > 0 && end - start + 1 === length &&
       end < size && size <= maxBytes && !/no-store/i.test(response.headers.get('cache-control') || '')) {
     event.waitUntil(saveBytes(event, hero, response.clone(), start, end, size).catch(() => {}));
+  }
+  // A warm discovery reload may have only an HTTP-cached whole response.
+  // Share that one stream with the byte cache and answer the decoder's actual
+  // range request as a range, so it can seek before the stream has completed.
+  if (hero.warmGuestResume && fromStart && response.status === 200) {
+    if (!length || response.headers.get('content-encoding')) return fetch(request);
+    const headers = new Headers(response.headers);
+    headers.set('accept-ranges', 'bytes');
+    headers.set('content-range', 'bytes 0-' + (length - 1) + '/' + length);
+    return new Response(response.body, {status:206, headers});
   }
   return response;
 }
@@ -116,7 +130,8 @@ self.addEventListener('fetch', event => {
   // including later seeks outside its initial buffer. A rewritten first
   // response can be playable while exposing a seekable interval of [0, 0].
   if (event.request.method === 'GET' && event.request.destination === 'video' &&
-      hero?.url === url.href && !hero.done && !hero.resuming) {
+      hero?.url === url.href && !hero.done &&
+      (!hero.resuming || hero.warmGuestResume || hero.owner?.startsWith('guest/'))) {
     event.respondWith(streamHero(event, hero));
   }
 });

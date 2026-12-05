@@ -42,7 +42,7 @@ class TimelineMediaOffer extends TimelineOffer {
   String? get currency => media.currency;
   @override
   int? get credits =>
-      occurrence['musicTdmReserved'] == true ? null : media.priceInCredits;
+      requiresLicensedCardPayment(occurrence) ? null : media.priceInCredits;
   @override
   bool includesType(AvatarMediaType type) => media.type == type;
   @override
@@ -127,6 +127,8 @@ class MediaCardPaymentIssue implements Exception {
   const MediaCardPaymentIssue._(this.label);
   const MediaCardPaymentIssue.declined()
     : label = 'campaignShop.cardAuthorizationDeclined';
+  const MediaCardPaymentIssue.licenseUnavailable()
+    : label = 'mediaTariff.saleUnavailable';
   final String label;
 
   factory MediaCardPaymentIssue.refund(String? status) =>
@@ -140,6 +142,10 @@ class MediaCardPaymentIssue implements Exception {
     if (receipt?['type'] == 'media_payment_declined' &&
         receipt?['status'] == 'card_authorization_declined') {
       return const MediaCardPaymentIssue.declined();
+    }
+    if (receipt?['type'] == 'media_payment_declined' &&
+        receipt?['status'] == 'seller_tax_review') {
+      return const MediaCardPaymentIssue.licenseUnavailable();
     }
     if (receipt?['type'] == 'media_purchase_refund') {
       return MediaCardPaymentIssue.refund(receipt?['status'] as String?);
@@ -242,6 +248,21 @@ class MediaPurchaseService {
   static ({String key, String version, String url})? _lastPreview;
   static ({String key, MediaBasketQuote quote})? _lastBasketQuote;
 
+  HttpsCallable _guestMediaRead(String name, {HttpsCallableOptions? options}) {
+    const port = int.fromEnvironment('HAUAU_LOCAL_GUEST_MEDIA_PORT');
+    if (kIsWeb &&
+        port > 0 &&
+        port <= 65535 &&
+        FirebaseAuth.instance.currentUser == null &&
+        const {'localhost', '127.0.0.1'}.contains(Uri.base.host)) {
+      return _functions.httpsCallableFromUri(
+        Uri(scheme: 'http', host: Uri.base.host, port: port, path: name),
+        options: options,
+      );
+    }
+    return _functions.httpsCallable(name, options: options);
+  }
+
   Future<List<TimelineMediaOffer>> timeline(String avatarId) async {
     final response = await _timelineFiles(avatarId);
     final page = TimelineOfferPage.decode(
@@ -254,12 +275,22 @@ class MediaPurchaseService {
     String avatarId, {
     bool paged = false,
     Map<String, dynamic>? after,
-  }) => _functions.httpsCallable('getMediaTimelineOffers').call({
+  }) => _guestMediaRead('getMediaTimelineOffers').call({
     'avatarId': avatarId,
     if (paged) 'paged': true,
     'after': ?after,
     'utcOffsetMinutes': DateTime.now().timeZoneOffset.inMinutes,
   });
+
+  Future<TimelineOffer> refreshAdOffer(String id) async {
+    final reply = await _functions.httpsCallable('timelineAdAction').call({
+      'action': 'offer',
+      'id': id,
+    });
+    return TimelineOfferPage.decode(
+      jsonDecode(jsonEncode([reply.data])),
+    ).items.single;
+  }
 
   Future<List<TimelineOffer>> shopOffers(String avatarId) async {
     final items = <TimelineOffer>[];
@@ -312,12 +343,18 @@ class MediaPurchaseService {
     final key = jsonEncode([uid, request]);
     final previous = _lastPreview;
     final cached = previous?.key == key ? previous : null;
-    final result = await _functions
-        .httpsCallable(
-          'getMediaOfferPreview',
-          options: HttpsCallableOptions(timeout: const Duration(minutes: 4)),
-        )
-        .call({...request, if (cached != null) 'knownVersion': cached.version});
+    final options = HttpsCallableOptions(timeout: const Duration(minutes: 4));
+    final callable =
+        media.type == AvatarMediaType.audio &&
+            request['campaignId'] == null &&
+            request['playlistId'] != null &&
+            request['itemId'] != null
+        ? _guestMediaRead('getMediaOfferPreview', options: options)
+        : _functions.httpsCallable('getMediaOfferPreview', options: options);
+    final result = await callable.call({
+      ...request,
+      if (cached != null) 'knownVersion': cached.version,
+    });
     if (uid != FirebaseAuth.instance.currentUser?.uid) {
       throw StateError('Preview session changed');
     }
@@ -347,6 +384,8 @@ class MediaPurchaseService {
     if (occurrence != null) ...{
       if (occurrence['campaignId'] != null)
         'campaignId': occurrence['campaignId'],
+      'timelineVersion': ?occurrence['timelineVersion'],
+      'timelineGeneration': ?occurrence['timelineGeneration'],
       'playlistId': occurrence['playlistId'],
       'itemId': occurrence['itemId'],
     },
@@ -771,7 +810,7 @@ class MediaPurchaseService {
         !mediaCardAvailable(
           media.price ?? 0,
           media.currency,
-          licensedMusic: occurrence?['musicTdmReserved'] == true,
+          licensedMusic: requiresLicensedCardPayment(occurrence),
         )) {
       return null;
     }
@@ -796,6 +835,9 @@ class MediaPurchaseService {
     });
     if (result.data['reason'] == 'card_authorization_declined') {
       throw const MediaCardPaymentIssue.declined();
+    }
+    if (result.data['reason'] == 'seller_tax_review') {
+      throw const MediaCardPaymentIssue.licenseUnavailable();
     }
     return result.data['paid'] == true;
   }

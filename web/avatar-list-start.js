@@ -359,6 +359,7 @@
   const nav = document.querySelector('.hauau-start-nav');
   const links = [...nav.children];
   let navOwner = null;
+  let pendingAvatarFavorites;
   let navObserver = null;
   let attachNavAfterStart = null;
   function updateNav(selected, labels) {
@@ -376,6 +377,10 @@
     if (nav.inert || nav.hidden) return;
     pendingOpen = null;
     if (!navOwner && (document.getElementById('private-chat-start') || publicAvatarVisit())) {
+      if (link.hash === '#/favorites' && publicAvatarVisit()) {
+        pendingAvatarFavorites = publicAvatarVisit();
+        return;
+      }
       location.hash = link.hash;
       return;
     }
@@ -394,6 +399,13 @@
       return;
     }
     navOwner = owner;
+    if (pendingAvatarFavorites && pendingAvatarFavorites === publicAvatarVisit()) {
+      requestAnimationFrame(() => {
+        if (navOwner !== owner || !pendingAvatarFavorites || pendingAvatarFavorites !== publicAvatarVisit()) return;
+        pendingAvatarFavorites = null;
+        owner(links.findIndex(link => link.hash === '#/favorites'));
+      });
+    } else pendingAvatarFavorites = null;
     nav.inert = false;
     nav.dir = direction;
     updateNav(selected, labels);
@@ -623,7 +635,7 @@
     }
   }
   function renderNavigation(profile) {
-    const avatar = !!publicAvatarVisit();
+    const avatar = !!publicAvatarVisit() || !!host?.dataset.homeLogin;
     const visible = avatar
       ? (authResolved ? !!user && !user.isAnonymous : returningAvatarMember())
       : (authResolved ? !!user && profile?.onboarded === true : returningOwnerShell);
@@ -647,6 +659,13 @@
     }
     renderNavigation(profile);
     if (host.id === 'home-start') {
+      if (host.dataset.homeLogin) {
+        if (!passwordAccepted() || (authResolved && host.dataset.homeLogin !== window.hauauAvatarViewer())) {
+          host.remove();
+          window.hauauHeroMedia?.reveal();
+        }
+        return;
+      }
       if (!passwordAccepted() || (route() !== '#/explore' && profile?.onboarded === false)) {
         delete host.dataset.openMenu;
       }
@@ -1020,7 +1039,7 @@
     pendingOpen = previewReceiver = null;
     clearTimeout(reloadTimer);
     reloadOwner = null;
-    if (!navOwner && !(publicAvatarVisit() && !nav.hidden)) { nav.hidden = true; nav.remove(); }
+    if (!navOwner && !(avatarStartupScope() && !nav.hidden)) { nav.hidden = true; nav.remove(); }
     labelRequest++;
     unsubscribe?.();
     unsubscribe = null;

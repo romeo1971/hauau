@@ -19,6 +19,7 @@ class Sale {
   final int? adjustedLicenseReserveCents;
   final int? commissionExactMicros;
   final int? licenseLiabilityMicros;
+  final List<String>? licenseSocieties;
   final int? commissionRoundingMicros;
   final int? licenseRoundingMicros;
   final int? roundingRevenueMicros;
@@ -31,6 +32,8 @@ class Sale {
   final String? payoutMethod;
   final String? transferStatus;
   final int? transferredCents;
+  final int? availableAt;
+  final int? merchantTaxCents;
   final int uncoveredCents;
   final double sellerEarnings; // Verkäufer erhält
   final DateTime createdAt;
@@ -54,6 +57,7 @@ class Sale {
     this.adjustedLicenseReserveCents,
     this.commissionExactMicros,
     this.licenseLiabilityMicros,
+    this.licenseSocieties,
     this.commissionRoundingMicros,
     this.licenseRoundingMicros,
     this.roundingRevenueMicros,
@@ -66,6 +70,8 @@ class Sale {
     this.payoutMethod,
     this.transferStatus,
     this.transferredCents,
+    this.availableAt,
+    this.merchantTaxCents,
     this.uncoveredCents = 0,
     required this.sellerEarnings,
     required this.createdAt,
@@ -105,6 +111,9 @@ class Sale {
                   as num?)
               ?.toInt(),
       licenseLiabilityMicros: (map['licenseLiabilityMicros'] as num?)?.toInt(),
+      licenseSocieties: (map['licenseSocieties'] as List?)
+          ?.whereType<String>()
+          .toList(),
       commissionRoundingMicros:
           ((map['adjustedCommissionRoundingMicros'] ??
                       map['commissionRoundingMicros'])
@@ -138,6 +147,10 @@ class Sale {
       payoutMethod: map['payoutMethod'] as String?,
       transferStatus: map['transferStatus'] as String?,
       transferredCents: (map['transferredCents'] as num?)?.toInt(),
+      availableAt: (map['availableAt'] as num?)?.toInt(),
+      merchantTaxCents:
+          ((map['adjustedMerchantTaxCents'] ?? map['merchantTaxCents']) as num?)
+              ?.toInt(),
       uncoveredCents: (map['uncoveredCents'] as num?)?.toInt() ?? 0,
       sellerEarnings: (map['sellerEarnings'] as num).toDouble(),
       createdAt: (map['createdAt'] as Timestamp).toDate(),
@@ -165,6 +178,7 @@ class Sale {
         'adjustedLicenseReserveCents': adjustedLicenseReserveCents,
       if (commissionExactMicros != null)
         'commissionExactMicros': commissionExactMicros,
+      if (licenseSocieties != null) 'licenseSocieties': licenseSocieties,
       if (licenseLiabilityMicros != null)
         'licenseLiabilityMicros': licenseLiabilityMicros,
       if (commissionRoundingMicros != null)
@@ -187,6 +201,8 @@ class Sale {
       if (payoutMethod != null) 'payoutMethod': payoutMethod,
       if (transferStatus != null) 'transferStatus': transferStatus,
       if (transferredCents != null) 'transferredCents': transferredCents,
+      if (availableAt != null) 'availableAt': availableAt,
+      if (merchantTaxCents != null) 'merchantTaxCents': merchantTaxCents,
       if (uncoveredCents != 0) 'uncoveredCents': uncoveredCents,
       'sellerEarnings': sellerEarnings,
       if (stripeFee != null) 'stripeFeeCents': (stripeFee! * 100).round(),

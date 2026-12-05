@@ -192,7 +192,13 @@ class _CartSheetState extends State<_CartSheet> {
         final artist = entry.value;
         var offers = <TimelineOffer>[];
         try {
-          offers = await _service.shopOffers(entry.key);
+          if (items.any(
+            (i) =>
+                i.offer.avatarId == entry.key &&
+                i.offer.occurrence['timelineAdId'] == null,
+          )) {
+            offers = await _service.shopOffers(entry.key);
+          }
         } on FirebaseFunctionsException catch (error) {
           if (error.code != 'permission-denied' && error.code != 'not-found') {
             rethrow;
@@ -208,6 +214,26 @@ class _CartSheetState extends State<_CartSheet> {
               avatarPhoto: artist.avatarPhoto,
             ),
           );
+        }
+        for (final item in items.where((i) => i.offer.avatarId == entry.key)) {
+          final id = item.offer.occurrence['timelineAdId'];
+          if (id is! String) continue;
+          rows.remove(item.key);
+          try {
+            final fresh = await _service.refreshAdOffer(id);
+            rows[item.key] = TimelineCartItem(
+              fresh,
+              avatarName: item.avatarName,
+              avatarPhoto: item.avatarPhoto,
+            );
+          } on FirebaseFunctionsException catch (error) {
+            if (!const {
+              'failed-precondition',
+              'not-found',
+              'permission-denied',
+            }.contains(error.code))
+              rethrow;
+          }
         }
         return (entry.key, rows.values.toList());
       }),
@@ -313,6 +339,9 @@ class _CartSheetState extends State<_CartSheet> {
             status.state == 'expired' &&
                     status.reason == 'card_authorization_declined'
                 ? 'campaignShop.cardAuthorizationDeclined'
+                : status.state == 'expired' &&
+                      status.reason == 'seller_tax_review'
+                ? 'mediaTariff.saleUnavailable'
                 : status.state == 'review'
                 ? 'campaignShop.paymentReview'
                 : status.state == 'expired'

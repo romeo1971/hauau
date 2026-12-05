@@ -62,7 +62,8 @@ import '../widgets/liveportrait_canvas.dart';
 import '../widgets/chat_bubbles/user_message_bubble.dart';
 import '../widgets/chat_bubbles/avatar_message_bubble.dart';
 import '../widgets/hero_chat_fab_button.dart';
-import '../widgets/media/timeline_media_slider.dart';
+import '../widgets/avatar_timeline_player.dart';
+import '../widgets/timeline_items_sheet.dart';
 import '../widgets/media/timeline_media_overlay.dart';
 import 'hero_chat_screen.dart';
 import '../services/audio_cover_service.dart';
@@ -73,6 +74,8 @@ import '../helpers/web_audio_recorder.dart';
 final Map<String, DateTime> _globalActiveMuseTalkRooms = {};
 
 class AvatarChatScreen extends StatelessWidget {
+  final String? circleId, revision, uid;
+  final int total;
   final PrivateChatVisit? visit;
   final HeroMediaPosition? mediaPosition;
   final bool fromFeed;
@@ -83,6 +86,10 @@ class AvatarChatScreen extends StatelessWidget {
   const AvatarChatScreen({
     super.key,
     this.avatarId,
+    this.circleId,
+    this.revision,
+    this.uid,
+    this.total = 0,
     this.onClose,
     this.restoreHistory = false,
     this.visit,
@@ -91,24 +98,66 @@ class AvatarChatScreen extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) => AccountSessionView(
-    child: _AccountChat(
-      avatarId: avatarId,
-      onClose: onClose,
-      restoreHistory: restoreHistory,
-      visit: visit,
-      mediaPosition: mediaPosition,
-      fromFeed: fromFeed,
-      key: ValueKey(avatarId),
-    ),
-  );
+  Widget build(BuildContext context) {
+    if (circleId == null || uid == null || avatarId == null)
+      return const SizedBox.shrink();
+    return AccountSessionView(
+      child: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+        stream: FirebaseFirestore.instance
+            .collection('avatars')
+            .doc(avatarId)
+            .collection('circles')
+            .doc(circleId)
+            .collection('members')
+            .doc(uid)
+            .snapshots(includeMetadataChanges: true),
+        builder: (ctx, snapshot) {
+          final row = snapshot.data?.data();
+          if (snapshot.hasError ||
+              FirebaseAuth.instance.currentUser?.uid != uid ||
+              (row != null &&
+                  (row['revision'] != revision || row['next'] != total))) {
+            return Scaffold(
+              appBar: AppBar(),
+              body: Center(
+                child: Text(
+                  ctx.watch<LocalizationService>().t('campaign.unavailable'),
+                ),
+              ),
+            );
+          }
+          if (row == null || snapshot.data!.metadata.isFromCache)
+            return const Scaffold(
+              body: Center(child: CircularProgressIndicator()),
+            );
+          return _AccountChat(
+            circleId: circleId!,
+            revision: revision!,
+            answers: row['answers'] as int? ?? 0,
+            avatarId: avatarId,
+            onClose: onClose,
+            restoreHistory: restoreHistory,
+            visit: visit,
+            mediaPosition: mediaPosition,
+            fromFeed: fromFeed,
+            key: ValueKey((uid, avatarId, circleId, revision)),
+          );
+        },
+      ),
+    );
+  }
 }
 
 class _AccountChat extends StatefulWidget {
+  final String circleId, revision;
+  final int answers;
   const _AccountChat({
     super.key,
     this.avatarId,
     this.onClose,
+    required this.circleId,
+    required this.revision,
+    required this.answers,
     required this.restoreHistory,
     required this.visit,
     required this.mediaPosition,
@@ -169,26 +218,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
   bool _isMultiDeleteMode = false;
   final Set<String> _selectedMessageIds = {};
 
-  // Timeline Integration (Playlist-basiert)
-  AvatarMedia? _activeTimelineItem;
-  Timer? _timelineTimer;
-  bool _timelineSliderVisible = false;
-  List<AvatarMedia> _timelineItems = []; // Media Assets
-  List<Map<String, dynamic>> _timelineItemsMetadata =
-      []; // Playlist Metadata (minutes, delaySec, startSec)
-  int _timelineCurrentIndex = 0; // Aktueller Index
-  final Stopwatch _chatStopwatch = Stopwatch(); // Chat-Zeit (00:00 bei Start)
-  bool _timelineLoop = false; // Loop am Ende?
-  bool _timelineShowAsDuration = false; // Anzeige: Dauer/Position
-  OverlayEntry?
-  _timelineOverlay; // Overlay für Timeline-Slider (immer top-most)
-  List<int> _timelineStartAtSec = []; // Startzeiten je Item (ab Chat-Start)
-  List<int> _timelineItemsScheduledStartSeconds =
-      []; // Absolute Startzeiten (Chat-Zeit)
-  List<bool> _timelineShown = []; // bereits angezeigt
-  int? _activeTimelineIndex; // aktuell sichtbarer Index
-  Timer? _timelineScheduleTicker; // 1s-Ticker für Startzeiten
-  Timer? _timelineHideTimer; // Timeout je Item
+  final _chatStopwatch = Stopwatch();
+  AvatarTimelineView? _playlistView;
 
   StreamSubscription<PlayerState>? _playerStateSub;
   StreamSubscription<Duration>? _playerPositionSub;
@@ -239,8 +270,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
   // ENTFERNT: Widget-lokale Guards (ersetzt durch globale Map!)
   // String? _activeMuseTalkRoom;
   // DateTime? _museTalkSessionStartedAt;
-  String?
-  _persistentRoomName; // Room-Name bleibt während gesamter Chat-Session gleich!
   int _silenceMs = 0;
   bool _sttBusy = false;
   bool _segmentClosing = false;
@@ -478,7 +507,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
     _heroForeground = state == null || state == AppLifecycleState.resumed;
     if (_sharedBackdrop && wasVisible && !_heroRouteVisible) {
       _chatStopwatch.stop();
-      _removeTimelineOverlay();
       _teaserEntry?.remove();
       _teaserEntry = null;
       if (_player.playing) unawaited(_player.pause());
@@ -529,16 +557,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
         // Explizit gesetzter Token‑Endpoint (Orchestrator o.ä.)
         tokenUri = Uri.parse(tokenUrlEnv);
       } else if (base.isEmpty) {
-        // Fallback: Direkt aus der Env-Datei joinen, wenn ein Test‑Token hinterlegt ist
-        final testToken = (dotenv.env['LIVEKIT_TEST_TOKEN'] ?? '').trim();
-        final url = (dotenv.env['LIVEKIT_URL'] ?? '').trim();
-        if (testToken.isNotEmpty && url.isNotEmpty) {
-          await LiveKitService().join(
-            room: (dotenv.env['LIVEKIT_TEST_ROOM'] ?? 'sunriza').trim(),
-            token: testToken,
-            urlOverride: url,
-          );
-        }
         return;
       } else {
         tokenUri = Uri.parse('$base/livekit/token');
@@ -546,14 +564,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
       final user = FirebaseAuth.instance.currentUser;
       if (user == null || _avatarData == null) return;
 
-      // Raum vorab bestimmen (für GET-Fallback nutzbar)
-      String roomCandidate =
-          LiveKitService().roomName ?? _persistentRoomName ?? '';
-      if (roomCandidate.isEmpty) {
-        final uid = user.uid;
-        roomCandidate = 'mt-$uid-${DateTime.now().millisecondsSinceEpoch}';
-        _persistentRoomName = roomCandidate;
-      }
       // Avatar-Info optional senden (fire-and-forget, mit kurzem Timeout)
       unawaited(() async {
         try {
@@ -577,128 +587,41 @@ class _AvatarChatScreenState extends State<_AccountChat>
         } catch (_) {}
       }());
       final uri = tokenUri;
-      final res = await http
+      final memoryOrigin = Uri.parse(EnvService.memoryApiBaseUrl()).origin;
+      final orchestrator = Uri.parse(EnvService.livekitApiBaseUrl());
+      if (uri.origin != memoryOrigin &&
+          !(uri.scheme == 'https' &&
+              (uri.host == 'romeo1971--lipsync-orchestrator-asgi.modal.run' ||
+                  uri.origin == orchestrator.origin)))
+        return;
+      final response = await http
           .post(
             uri,
-            headers:
-                uri.origin == Uri.parse(EnvService.memoryApiBaseUrl()).origin
-                ? await firebaseJsonHeaders()
-                : {'Content-Type': 'application/json'},
+            headers: await firebaseJsonHeaders(),
             body: jsonEncode({
               'user_id': user.uid,
               'avatar_id': _avatarData!.id,
-              'room': roomCandidate,
+              'circle_id': widget.circleId,
+              'revision': widget.revision,
               'name': user.displayName,
-              'avatar_image_url': _avatarData?.avatarImageUrl,
             }),
           )
-          .timeout(const Duration(seconds: 6));
-      debugPrint('📥 Token response: ${res.statusCode}');
-      Map<String, dynamic>? data;
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        data = jsonDecode(res.body) as Map<String, dynamic>;
-      } else {
-        debugPrint('⚠️ Token POST failed (${res.statusCode}) – trying GET...');
-        try {
-          final getUri = Uri.parse(
-            tokenUri.toString(),
-          ).replace(queryParameters: {'room': roomCandidate});
-          final getRes = await http
-              .get(getUri)
-              .timeout(const Duration(seconds: 6));
-          debugPrint('📥 Token GET response: ${getRes.statusCode}');
-          if (getRes.statusCode >= 200 && getRes.statusCode < 300) {
-            data = jsonDecode(getRes.body) as Map<String, dynamic>;
-          }
-        } catch (e) {
-          debugPrint('⚠️ Token GET exception: ${e.runtimeType}');
-        }
-
-        if (data == null) {
-          // Letzter Fallback: Env-Test‑Join
-          final testToken = (dotenv.env['LIVEKIT_TEST_TOKEN'] ?? '').trim();
-          final url = (dotenv.env['LIVEKIT_URL'] ?? '').trim();
-          final fallbackRoom = (dotenv.env['LIVEKIT_TEST_ROOM'] ?? 'sunriza')
-              .trim();
-          if (testToken.isNotEmpty && url.isNotEmpty) {
-            debugPrint('⚠️ Falling back to TEST env token');
-            await LiveKitService().join(
-              room: fallbackRoom,
-              token: testToken,
-              urlOverride: url,
-            );
-          }
-          return;
-        }
-      }
-
-      final token = (data['token'] as String?)?.trim();
-      String? room = (data['room'] as String?)?.trim();
-      final lkUrl = (data['url'] as String?)?.trim();
-
-      // Dynamischer Raum, falls Backend keinen liefert ODER statischen Default liefert
-      const knownStaticRooms = {'sunriza26', 'sunriza'};
-      if (room == null || room.isEmpty || knownStaticRooms.contains(room)) {
-        // WICHTIG: Room nur 1× generieren (persistent über Chat-Sessions hinweg!)
-        // 1. Prüfe ob LiveKit schon einen Room hat (vom vorherigen Chat)
-        final existingRoom = LiveKitService().roomName;
-        if (existingRoom != null &&
-            existingRoom.isNotEmpty &&
-            existingRoom.startsWith('mt-')) {
-          room = existingRoom;
-          _persistentRoomName = existingRoom;
-        } else if (_persistentRoomName == null ||
-            _persistentRoomName!.isEmpty) {
-          // 2. Ansonsten: vorab generierten Room verwenden
-          _persistentRoomName = roomCandidate;
-          room = _persistentRoomName!;
-        } else {
-          // 3. Fallback: persistentRoomName aus dieser Widget-Instanz
-          room = _persistentRoomName!;
-        }
-      }
-      if (token == null || token.isEmpty) {
-        debugPrint('⚠️ TOKEN NULL/EMPTY - trying GET fallback');
-        // Versuch: GET-Fallback wenn POST ok, aber ohne Token
-        try {
-          final getUri = Uri.parse(
-            tokenUri.toString(),
-          ).replace(queryParameters: {'room': room ?? roomCandidate});
-          final getRes = await http
-              .get(getUri)
-              .timeout(const Duration(seconds: 6));
-          if (getRes.statusCode >= 200 && getRes.statusCode < 300) {
-            final d2 = jsonDecode(getRes.body) as Map<String, dynamic>;
-            final t2 = (d2['token'] as String?)?.trim();
-            final u2 = (d2['url'] as String?)?.trim();
-            final r2 = (d2['room'] as String?)?.trim();
-            if (t2 != null && t2.isNotEmpty && u2 != null && u2.isNotEmpty) {
-              await LiveKitService().join(
-                room: r2 ?? room ?? roomCandidate,
-                token: t2,
-                urlOverride: u2,
-              );
-              return;
-            }
-          }
-        } catch (_) {}
-
-        // Fallback: Env-Test‑Join
-        final testToken = (dotenv.env['LIVEKIT_TEST_TOKEN'] ?? '').trim();
-        final url = (dotenv.env['LIVEKIT_URL'] ?? '').trim();
-        final fallbackRoom = (dotenv.env['LIVEKIT_TEST_ROOM'] ?? 'sunriza')
-            .trim();
-        if (testToken.isNotEmpty && url.isNotEmpty) {
-          debugPrint('⚠️ Token missing – fallback to TEST env');
-          await LiveKitService().join(
-            room: fallbackRoom,
-            token: testToken,
-            urlOverride: url,
-          );
-        }
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode != 200 ||
+          !mounted ||
+          FirebaseAuth.instance.currentUser?.uid != user.uid)
         return;
-      }
-      // Token für möglichen Reconnect hinterlegen (nur im Flutter-Prozess)
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final token = data['token'] as String?,
+          room = data['room'] as String?,
+          lkUrl = data['url'] as String?;
+      if (token == null ||
+          token.isEmpty ||
+          room == null ||
+          room.isEmpty ||
+          lkUrl == null)
+        return;
+      // Token für möglichen Reconnect hinterlegen
       try {
         // Achtung: .env ist nur für Boot-Config; hier nur in-memory speichern wäre sauberer.
         // Wir verwenden dotenv hier nicht zum Schreiben; daher nur Service-intern.
@@ -872,9 +795,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
       _stopImageTimer();
       if (_avatarData != null) {
         unawaited(_player.stop());
-        _timelineScheduleTicker?.cancel();
-        _timelineHideTimer?.cancel();
-        _pauseTimeline();
+        _playlistView = null;
         unawaited(_lipsync.stop());
         if (LiveKitService().roomName != null) {
           unawaited(LiveKitService().leave());
@@ -964,7 +885,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     final route = ModalRoute.of(context);
     if (_leavingPrivate || route?.isCurrent != true) return;
     _leavingPrivate = true;
-    if (widget.visit != null && navigator.canPop()) {
+    if (navigator.canPop()) {
       navigator.pop();
     } else {
       navigator.pushReplacementNamed(publicFeedPath(widget.avatarId!));
@@ -1339,7 +1260,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
           return;
         }
 
-        if (restoredConversation) {
+        if (restoredConversation || widget.restoreHistory) {
           setState(() => _isGreetingInProgress = false);
           return;
         }
@@ -1795,7 +1716,11 @@ class _AvatarChatScreenState extends State<_AccountChat>
                             ),
 
                             // Input-Bereich
-                            _buildInputArea(),
+                            Text(
+                              '${widget.answers}/5',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                            if (widget.answers < 5) _buildInputArea(),
 
                             if (_gravityAd case final ad?)
                               ChatAdBanner(
@@ -1821,7 +1746,13 @@ class _AvatarChatScreenState extends State<_AccountChat>
                       ),
                     ),
 
-                    // Slider wird nun via OverlayEntry gerendert (immer ganz oben)
+                    if (_playlistView case final view?)
+                      AvatarTimelinePlayer(
+                        key: ObjectKey(view),
+                        view: view,
+                        active: _heroRouteVisible,
+                        onOffer: _openPlaylistOffer,
+                      ),
                   ],
                 ),
               ),
@@ -2008,14 +1939,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
             onTap: _openHeroChat,
           ),
 
-          // Timeline Media Slider (links am Bildrand, alle Media-Typen)
-          if (_timelineSliderVisible && _activeTimelineItem != null)
-            TimelineMediaSlider(
-              media: _activeTimelineItem!,
-              slidingDuration: const Duration(minutes: 2),
-              isBlurred: false,
-              onTap: _onTimelineItemTap,
-            ),
           const SizedBox(width: 8),
         ],
       ),
@@ -3458,6 +3381,7 @@ class _AvatarChatScreenState extends State<_AccountChat>
     if (text.isEmpty ||
         uid == null ||
         avatar == null ||
+        widget.answers >= 5 ||
         (widget.fromFeed && !_avatarData!.offersPrivateChat) ||
         _sendingTurn ||
         _isGreetingInProgress) {
@@ -3481,61 +3405,9 @@ class _AvatarChatScreenState extends State<_AccountChat>
           _avatarData?.id != avatar) {
         return;
       }
-      // text ist bereits getrimmt/normalisiert
-      // Direkte Beantwortung: "Weißt du, wer ich bin?"
-      final whoAmI = RegExp(
-        r'(wei[ßs]t\s+du\s+wer\s+ich\s+bin\??|wer\s+bin\s+ich\??|kennst\s+du\s+mich\??)',
-        caseSensitive: false,
-      );
-      if (whoAmI.hasMatch(text) &&
-          (_partnerName != null && _partnerName!.isNotEmpty)) {
-        final first = _shortFirstName(_partnerName ?? '');
-        final suffix = _affectionateSuffix();
-        await _addMessage(text, true);
-        await _botSay('Klar – du bist $first${suffix.replaceFirst(',', '')}');
-        return;
-      }
-
-      // Falls wir gerade auf Bestätigung warten
-      if (_awaitingNameConfirm) {
-        final useFull = _isAffirmative(text);
-        final nameToSave = useFull
-            ? (_pendingFullName ?? _pendingLooseName)
-            : _pendingLooseName;
-        if (nameToSave != null && nameToSave.isNotEmpty) {
-          await _addMessage(text, true);
-          _isKnownPartner = _pendingIsKnownPartner;
-          _savePartnerName(nameToSave);
-          await _botSay(_friendlyGreet(_shortFirstName(nameToSave)));
-          _pendingFullName = null;
-          _pendingLooseName = null;
-          _awaitingNameConfirm = false;
-          return;
-        }
-      }
-
-      // Only an explicit introduction changes a known name. Single-word
-      // topics such as "Tennis" are ordinary chat messages.
-      if ((_partnerName != null && _partnerName!.isNotEmpty)) {
-        final candidate = _extractNameExplicit(text);
-        if (candidate != null &&
-            candidate.isNotEmpty &&
-            candidate.toLowerCase() != (_partnerName ?? '').toLowerCase()) {
-          await _addMessage(text, true);
-          _isKnownPartner = true;
-          _savePartnerName(candidate);
-          final first = _shortFirstName(candidate);
-          final tail = (_partnerPetName != null && _partnerPetName!.isNotEmpty)
-              ? ', mein ${_partnerPetName ?? ''}!'
-              : '!';
-          await _botSay('Alles klar – du bist $first$tail');
-          return;
-        }
-      }
-
       final db = FirebaseFirestore.instance;
       final key =
-          'hauau.pendingChatTurn.${jsonEncode([db.app.options.projectId, uid, avatar])}';
+          'hauau.pendingChatTurn.${jsonEncode([db.app.options.projectId, uid, avatar, widget.circleId, widget.revision])}';
       final digest = sha256.convert(utf8.encode(text)).toString();
       final previous = _retryTurn;
       var id =
@@ -3937,6 +3809,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
                     'user_id': uid,
                     'avatar_id': avatarId,
                     'turn_id': turnId,
+                    'circle_id': widget.circleId,
+                    'revision': widget.revision,
                     'message': userText,
                     'target_language': replyLang,
                   }
@@ -3944,6 +3818,8 @@ class _AvatarChatScreenState extends State<_AccountChat>
                     'userId': uid,
                     'avatarId': avatarId,
                     'turnId': turnId,
+                    'circleId': widget.circleId,
+                    'revision': widget.revision,
                     'message': userText,
                     if (_isTtsEnabled() && _lipsync.visemeStream == null)
                       'room': LiveKitService().roomName,
@@ -4855,13 +4731,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
     _chatTicker?.cancel();
     // Image Timeline aufräumen
     _imageTimer?.cancel();
-    // Timeline sofort beenden/aufräumen
-    _timelineScheduleTicker?.cancel();
-    _timelineHideTimer?.cancel();
-    _timelineTimer?.cancel();
-    _removeTimelineOverlay();
-    _timelineSliderVisible = false;
-    _activeTimelineItem = null;
     // Audio/Player stoppen (ohne setState!)
     try {
       _player.stop();
@@ -4884,8 +4753,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
     }
     _deleteTimers.clear();
 
-    // Timeline Timer aufräumen
-    _timelineTimer?.cancel();
     _chatStopwatch.stop();
 
     // Persist-Flag: Wenn LIVEKIT_PERSIST=1, dann NICHT automatisch stoppen/entkoppeln
@@ -4931,336 +4798,33 @@ class _AvatarChatScreenState extends State<_AccountChat>
   // TIMELINE INTEGRATION (PLAYLIST-BASIERT)
   // ═══════════════════════════════════════════════════════════════════════
 
-  /// Lädt Timeline Items aus AKTIVER Playlist basierend auf Zeit
-  Future<void> _initTimeline() async {
-    if (_avatarData == null) return;
-
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
-
-    // Starte Chat-Timer (00:00)
+  void _initTimeline() {
+    final avatar = _avatarData;
+    if (avatar == null || !mounted) return;
     if (!_sharedBackdrop || _heroRouteVisible) _chatStopwatch.start();
-
-    // Lade Timeline Items aus aktiver Playlist
-    await _loadPlaylistTimelineItems();
+    setState(() => _playlistView = AvatarTimelineView(avatar.id));
   }
 
-  /// Lädt Timeline Items aus ALLEN Playlists mit Scheduler
-  Future<void> _loadPlaylistTimelineItems() async {
-    if (_avatarData == null) return;
-
-    try {
-      final avatar = _avatarData!.id;
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      final offers = await MediaPurchaseService().timeline(avatar);
-      if (!mounted ||
-          _avatarData?.id != avatar ||
-          FirebaseAuth.instance.currentUser?.uid != uid)
-        return;
-      final mediaItems = offers.map((o) => o.media).toList();
-      final itemMetadata = offers.map((o) => o.occurrence).toList();
-      final activePlaylistConfig = itemMetadata.firstOrNull;
-
-      if (mediaItems.isNotEmpty && mounted) {
-        debugPrint('📅 Loaded ${mediaItems.length} timeline items');
-
-        // Check Loop & ShowAsDuration aus aktiver Playlist-Config
-        bool loopEnabled = false;
-        bool showAsDuration = false;
-        if (activePlaylistConfig != null) {
-          loopEnabled = activePlaylistConfig['timelineLoop'] as bool? ?? false;
-          showAsDuration =
-              activePlaylistConfig['timelineShowAsDuration'] as bool? ?? false;
-          debugPrint(
-            '📅 Timeline Config from activePlaylist: LOOP=$loopEnabled, ShowAsDuration=$showAsDuration',
-          );
-        } else {
-          debugPrint('⚠️ No activePlaylistConfig found, using defaults');
-        }
-
-        setState(() {
-          _timelineItems = mediaItems;
-          _timelineItemsMetadata = itemMetadata;
-          _timelineCurrentIndex = 0;
-          _timelineLoop = loopEnabled;
-          _timelineShowAsDuration = showAsDuration;
-          debugPrint(
-            '📅 setState: _timelineLoop=$_timelineLoop, _timelineShowAsDuration=$_timelineShowAsDuration',
-          );
-          // Startzeiten: abhängig vom Modus
-          _timelineStartAtSec = [];
-          if (_timelineShowAsDuration) {
-            // Anzeige: Dauer → Startzeiten kumulativ (00:00, dann jeweils +minDropdown)
-            int accMin = 0;
-            for (final m in _timelineItemsMetadata) {
-              _timelineStartAtSec.add(accMin * 60);
-              final minutes = (m['minDropdown'] as int?) ?? 1;
-              accMin += minutes;
-            }
-          } else {
-            // Anzeige: Position (bisherige Logik: Start = kumulierte Wartezeit VOR diesem Item)
-            int accMin = 0;
-            for (final m in _timelineItemsMetadata) {
-              final minutes = (m['minDropdown'] as int?) ?? 1;
-              accMin += minutes; // Startzeit = Ende der vorherigen Wartezeit
-              _timelineStartAtSec.add(accMin * 60);
-            }
-          }
-          _timelineShown = List<bool>.filled(_timelineItems.length, false);
-        });
-        // Absolut geplante Startzeiten ab jetzigem Zeitpunkt berechnen
-        final baseSec = _chatStopwatch.elapsed.inSeconds;
-        _timelineItemsScheduledStartSeconds = List.generate(
-          _timelineStartAtSec.length,
-          (i) => baseSec + _timelineStartAtSec[i],
-        );
-        // Polling jede Sekunde: zeige fällige Items exakt am Startzeitpunkt
-        _timelineScheduleTicker?.cancel();
-        _timelineScheduleTicker = Timer.periodic(const Duration(seconds: 1), (
-          _,
-        ) {
-          if (!mounted || !_heroRouteVisible) return;
-          final t = _chatStopwatch.elapsed.inSeconds;
-          for (int i = 0; i < _timelineItems.length; i++) {
-            if (_timelineShown[i]) continue;
-            final startAbs = (i < _timelineItemsScheduledStartSeconds.length)
-                ? _timelineItemsScheduledStartSeconds[i]
-                : baseSec + _timelineStartAtSec[i];
-            if (t >= startAbs) {
-              _activeTimelineIndex = i;
-              _showCurrentTimelineItem();
-              break;
-            }
-          }
-        });
-      }
-    } catch (e) {
-      debugPrint('❌ Error loading timeline: ${e.runtimeType}');
-    }
-  }
-
-  // Altes Scheduling entfernt – ersetzt durch Sekundenticker
-
-  /// Zeigt das aktuelle Timeline Item
-  void _showCurrentTimelineItem() {
-    if (_timelineItems.isEmpty || _timelineItemsMetadata.isEmpty) return;
-    final idx = _activeTimelineIndex ?? _timelineCurrentIndex;
-    if (idx < 0 || idx >= _timelineItems.length) return;
-
-    final item = _timelineItems[idx];
-
-    // Berechne Anzeigedauer
-    int displayMinutes = 3; // Default: 3 Minuten
-
-    if (idx + 1 < _timelineItemsMetadata.length) {
-      // Es gibt ein nächstes Item
-      final nextMetadata = _timelineItemsMetadata[idx + 1];
-      final nextMinutes = nextMetadata['minDropdown'] as int? ?? 1;
-
-      // Anzeigedauer = min(3, nextMinutes)
-      displayMinutes = nextMinutes < 3 ? nextMinutes : 3;
-    }
-    // Sonst: Letztes Item = 3 Minuten
-
-    final displayDuration = Duration(minutes: displayMinutes);
-
-    debugPrint(
-      'Timeline item ${idx + 1}/${_timelineItems.length} (${displayMinutes}min display)',
-    );
-
-    _showTimelineItemWithAnimation(item, displayDuration);
-    _timelineShown[idx] = true;
-  }
-
-  /// Zeigt Timeline Item mit Slider-Animation
-  void _showTimelineItemWithAnimation(
-    AvatarMedia media,
-    Duration displayDuration,
-  ) {
-    if (!mounted) return;
-
-    _activeTimelineItem = media;
-
-    _timelineSliderVisible = true;
-    _showTimelineOverlay(media, displayDuration);
-
-    // Nach displayDuration ausblenden (eigener Hide-Timer, unabhängig vom Schedule-Ticker)
-    _timelineHideTimer?.cancel();
-    _timelineHideTimer = Timer(displayDuration, () {
-      if (!mounted) return;
-      _timelineSliderVisible = false;
-      _activeTimelineItem = null;
-      _removeTimelineOverlay();
-      // Nächstes Item oder Loop/Ende
-      final nextIndex = (_activeTimelineIndex ?? _timelineCurrentIndex) + 1;
-      if (nextIndex >= _timelineItems.length) {
-        if (_timelineLoop) {
-          debugPrint('🔄 Timeline LOOP: Restart from item 1');
-          _timelineCurrentIndex = 0;
-          _activeTimelineIndex = 0;
-          // Startzeiten bei Anzeige: Dauer sofort neu ausrollen ab jetzt
-          if (_timelineShowAsDuration) {
-            final nowSec = _chatStopwatch.elapsed.inSeconds;
-            _timelineItemsScheduledStartSeconds = [];
-            int acc = 0;
-            for (final m in _timelineItemsMetadata) {
-              _timelineItemsScheduledStartSeconds.add(nowSec + acc);
-              final minutes = (m['minDropdown'] as int?) ?? 1;
-              acc += minutes * 60;
-            }
-          } else {
-            // Position-Modus: relative Startzeiten ab jetzt
-            final nowSec = _chatStopwatch.elapsed.inSeconds;
-            _timelineItemsScheduledStartSeconds = List.generate(
-              _timelineItems.length,
-              (i) => nowSec + _timelineStartAtSec[i],
-            );
-          }
-          // Sichtbarkeitsstatus zurücksetzen, damit Items wieder gezeigt werden
-          _timelineShown = List<bool>.filled(_timelineItems.length, false);
-        } else {
-          debugPrint('⏹️ Timeline ENDE: Kein Loop');
-          _timelineCurrentIndex = _timelineItems.length; // Ende markieren
-        }
-      } else {
-        _timelineCurrentIndex = nextIndex;
-      }
-    });
-  }
-
-  /// Pausiert Timeline (bei Overlay/Purchase)
-  void _pauseTimeline() {
-    _timelineTimer?.cancel();
-    _removeTimelineOverlay();
-    debugPrint('⏸️ Timeline paused');
-  }
-
-  /// Resume Timeline (nach Overlay/Purchase)
-  void _resumeTimeline() {
-    if (_activeTimelineItem != null && _timelineSliderVisible) {
-      // Timeline war aktiv - zeige aktuelles Item weiter
-      // Vereinfacht: Lasse Timer weiterlaufen
-      debugPrint('▶️ Timeline resumed (item continues)');
-    } else {
-      // Timeline war in Wartezeit – Sekundenticker übernimmt Scheduling
-      debugPrint('▶️ Timeline resumed (ticker scheduling)');
-    }
-  }
-
-  /// Öffnet Fullsize Overlay für Timeline Item
-  void _onTimelineItemTap() {
-    if (_activeTimelineItem == null) return;
-    final media = _activeTimelineItem!;
-    final index = _timelineItems.indexOf(media);
-    // Slider während Popup ausblenden, Timeline läuft weiter
-    final bool wasVisible = _timelineSliderVisible;
-    if (wasVisible) {
-      _timelineSliderVisible = false;
-      _removeTimelineOverlay();
-    }
-    // Timeline anhalten: Hide-Timer abbrechen, Stopwatch & Schedule-Ticker pausieren
-    _timelineHideTimer?.cancel();
-    _timelineScheduleTicker?.cancel();
-    _chatStopwatch.stop();
-    _showChatOfferDialog<bool>(
+  Future<void> _openPlaylistOffer(TimelineMediaOffer offer) async {
+    final purchase = await _showChatOfferDialog<bool>(
       builder: (ctx) => TimelineMediaOverlay(
-        media: media,
-        occurrence: index >= 0
-            ? _timelineItemsMetadata.elementAtOrNull(index)
-            : null,
+        media: offer.media,
+        occurrence: offer.occurrence,
         isPurchased: false,
-        avatarId: _avatarData?.id,
+        avatarId: offer.avatarId,
         onPurchase: () => Navigator.pop(ctx, true),
       ),
-    ).then((openPurchase) async {
-      if (!mounted) return;
-      if (openPurchase == true) {
-        await _showTimelinePurchaseDialog(media);
-        if (!mounted) return;
-      }
-
-      // 1. Stopwatch wieder starten
-      _chatStopwatch.start();
-      final nowSec = _chatStopwatch.elapsed.inSeconds;
-
-      // 2. Nächsten Index ermitteln
-      int currentIdx = _activeTimelineIndex ?? _timelineCurrentIndex;
-      if (currentIdx < 0) currentIdx = 0;
-      int nextIdx = currentIdx + 1;
-
-      // 3. Check: Ende erreicht?
-      debugPrint(
-        '📅 Popup whenComplete: nextIdx=$nextIdx, _timelineItems.length=${_timelineItems.length}, _timelineLoop=$_timelineLoop',
+    );
+    if (purchase == true && mounted) {
+      await _showChatOfferDialog<void>(
+        builder: (ctx) => _TimelinePurchaseDialog(
+          media: offer.media,
+          occurrence: offer.occurrence,
+          price: offer.price,
+          isFree: offer.price == 0,
+        ),
       );
-      if (nextIdx >= _timelineItems.length) {
-        if (_timelineLoop) {
-          // LOOP → zurück zu 0
-          debugPrint('🔄 Timeline LOOP nach Popup: zurück zu Item 1');
-          nextIdx = 0;
-          _timelineShown = List<bool>.filled(_timelineItems.length, false);
-        } else {
-          // ENDE → nichts mehr zeigen
-          debugPrint('⏹️ Timeline ENDE nach Popup (LOOP=false)');
-          _timelineCurrentIndex = _timelineItems.length;
-          _activeTimelineIndex = null;
-          return;
-        }
-      } else {
-        // Normaler Fortschritt: vorherige Items als gezeigt markieren
-        for (int i = 0; i <= currentIdx; i++) {
-          _timelineShown[i] = true;
-        }
-      }
-
-      // 4. Setze Indizes und zeige nächstes Item sofort
-      _timelineCurrentIndex = nextIdx;
-      _activeTimelineIndex = nextIdx;
-      debugPrint(
-        '📅 Nach Popup: zeige Item ${nextIdx + 1}/${_timelineItems.length}',
-      );
-      _showCurrentTimelineItem();
-
-      // 5. Startzeiten neu berechnen ab jetzt (für alle restlichen Items)
-      _timelineItemsScheduledStartSeconds = [];
-      if (_timelineShowAsDuration) {
-        int acc = 0;
-        for (int i = 0; i < _timelineItems.length; i++) {
-          _timelineItemsScheduledStartSeconds.add(nowSec + acc);
-          final minutes =
-              (_timelineItemsMetadata[i]['minDropdown'] as int?) ?? 1;
-          acc += minutes * 60;
-        }
-      } else {
-        // Position-Modus: relative Differenzen ab nextIdx
-        final baseStart = (nextIdx < _timelineStartAtSec.length)
-            ? _timelineStartAtSec[nextIdx]
-            : 0;
-        for (int i = 0; i < _timelineItems.length; i++) {
-          final rel =
-              (i < _timelineStartAtSec.length ? _timelineStartAtSec[i] : 0) -
-              baseStart;
-          _timelineItemsScheduledStartSeconds.add(nowSec + (rel < 0 ? 0 : rel));
-        }
-      }
-
-      // 6. Ticker neu starten
-      _timelineScheduleTicker?.cancel();
-      _timelineScheduleTicker = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!mounted) return;
-        final t = _chatStopwatch.elapsed.inSeconds;
-        for (int i = 0; i < _timelineItems.length; i++) {
-          if (_timelineShown[i]) continue;
-          final startAbs = (i < _timelineItemsScheduledStartSeconds.length)
-              ? _timelineItemsScheduledStartSeconds[i]
-              : t;
-          if (t >= startAbs) {
-            _activeTimelineIndex = i;
-            _showCurrentTimelineItem();
-            break;
-          }
-        }
-      });
-    });
+    }
   }
 
   Future<T?> _showChatOfferDialog<T>({required WidgetBuilder builder}) {
@@ -5300,27 +4864,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
     );
   }
 
-  /// Zeigt Kauf/Annahme Dialog
-  Future<void> _showTimelinePurchaseDialog(AvatarMedia media) async {
-    final price = media.price ?? 0.0;
-    final isFree = price == 0.0;
-    final index = _timelineItems.indexOf(media);
-
-    await _showChatOfferDialog<void>(
-      builder: (ctx) => _TimelinePurchaseDialog(
-        media: media,
-        occurrence: index >= 0
-            ? _timelineItemsMetadata.elementAtOrNull(index)
-            : null,
-        price: price,
-        isFree: isFree,
-      ),
-    );
-
-    // Timeline fortsetzen
-    _resumeTimeline();
-  }
-
   @override
   bool get wantKeepAlive => true;
 
@@ -5343,39 +4886,6 @@ class _AvatarChatScreenState extends State<_AccountChat>
     // restliche Initialisierung (bestehend)
     await _initLiveAvatar(data.id);
     await _loadAndStartImageTimeline(data.id);
-  }
-
-  void _removeTimelineOverlay() {
-    try {
-      _timelineOverlay?.remove();
-    } catch (_) {}
-    _timelineOverlay = null;
-  }
-
-  void _showTimelineOverlay(AvatarMedia media, Duration displayDuration) {
-    _removeTimelineOverlay();
-    if (!_heroRouteVisible) return;
-    final entry = OverlayEntry(
-      builder: (ctx) => Positioned.fill(
-        child: Stack(
-          children: [
-            // Slider-Layer (unter Popup)
-            IgnorePointer(
-              ignoring: false,
-              child: TimelineMediaSlider(
-                media: media,
-                slidingDuration: displayDuration,
-                isBlurred: false,
-                onTap: _onTimelineItemTap,
-                avatarId: _avatarData?.id,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    Overlay.of(context).insert(entry);
-    _timelineOverlay = entry;
   }
 }
 
@@ -5408,7 +4918,7 @@ class _TimelinePurchaseDialogState extends State<_TimelinePurchaseDialog> {
   String _paymentMethod = 'credits'; // 'credits' oder 'stripe'
   bool get _sellerReady =>
       widget.isFree || widget.occurrence?['sellerReady'] == true;
-  bool get _licensedMusic => widget.occurrence?['musicTdmReserved'] == true;
+  bool get _licensedMusic => requiresLicensedCardPayment(widget.occurrence);
 
   @override
   void initState() {

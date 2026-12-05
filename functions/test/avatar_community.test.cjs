@@ -1,7 +1,7 @@
 const {test,after} = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
-const project = 'demo-hauau-feed';
+const project = process.env.GCLOUD_PROJECT || 'demo-hauau-feed';
 process.env.FIREBASE_CONFIG = JSON.stringify({projectId:project,storageBucket:project+'.appspot.com'});
 const {changeCommunity, avatarCommunity} = require('../lib/avatarCommunity');
 const host = process.env.FIRESTORE_EMULATOR_HOST;
@@ -37,7 +37,7 @@ test('two visitors can comment, reply and heart independently of private chats a
   assert.equal((await rows.doc(nested).get()).get('replyToName'),'Sam');
   assert.equal((await rows.doc(root).get()).get('displayName'),'Alex');
   assert.equal((await read(feed)).status,200);
-  assert.equal((await read(rows.doc(root))).status,200);
+  assert.equal((await read(rows.doc(root))).status,403);
   assert.equal((await read(rows.doc(root),'PATCH')).status,403);
   assert.equal((await read(feed.collection('viewers').doc('visitorA').collection('hearts').doc('entry'))).status,403);
   await write('visitorA',{action:'heart',liked:false});
@@ -46,7 +46,7 @@ test('two visitors can comment, reply and heart independently of private chats a
   await assert.rejects(write('visitorB',{action:'settings',setting:'visible',value:false}));
   await write(owner,{action:'settings',setting:'compose',value:false});
   await assert.rejects(write('visitorA',{...comment,requestId:rows.doc().id}),e=>e.code==='permission-denied');
-  assert.equal((await read(rows.doc(root))).status,200);
+  assert.equal((await read(rows.doc(root))).status,403);
   await write(owner,{action:'settings',setting:'visible',value:false});
   assert.equal((await read(rows.doc(root))).status,403);
   await assert.rejects(write('visitorA',{action:'heart',liked:true,rootId:root}));
@@ -57,7 +57,38 @@ test('two visitors can comment, reply and heart independently of private chats a
   await assert.rejects(write('visitorA',{action:'heart',liked:true}));
   await avatar.update({isPublic:true});
   await lease.set({plan:'month',paidUntil:Date.now()-1});
-  assert.equal((await read(rows.doc(root))).status,200);
+  assert.equal((await read(rows.doc(root))).status,403);
   await write('visitorA',{action:'heart',liked:true});
   assert.equal((await feed.get()).get('hearts'),2);
+});
+
+test('discussion text is visible to registered members of the app', {
+  skip:!process.env.FIREBASE_AUTH_EMULATOR_HOST,
+}, async () => {
+  const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+  assert.match(authHost, /^127\.0\.0\.1:\d+$/);
+  const avatar = db.collection('avatars').doc();
+  const feed = avatar.collection('community').doc('feed');
+  const comment = feed.collection('threads').doc();
+  await avatar.set({userId:'owner-'+avatar.id,isPublic:true});
+  await comment.set({text:'Visible to members'});
+  async function reader(details) {
+    const response = await fetch('http://'+authHost+'/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({returnSecureToken:true,...details}),
+    });
+    assert.equal(response.status,200);
+    const {idToken} = await response.json();
+    return async () => (await fetch('http://'+host+'/v1/projects/'+project+'/databases/(default)/documents/'+comment.path,{
+      headers:{Authorization:'Bearer '+idToken},
+    })).status;
+  }
+  const guest = await reader({});
+  const member = await reader({email:avatar.id+'@example.invalid',password:'local-'+avatar.id});
+  assert.equal(await guest(),403);
+  assert.equal(await member(),200);
+  await feed.set({visible:false});
+  assert.equal(await member(),403);
+  await feed.set({visible:true});
+  await avatar.update({isPublic:false});
+  assert.equal(await member(),403);
 });

@@ -122,8 +122,9 @@ async function renderStyledInvoice(doc, args) {
     doc.font('Helvetica').text('Kunde', left, buyerY);
     doc.font('Helvetica-Bold').text(args.buyer.name);
     doc.font('Helvetica');
-    if (args.buyer.email)
-        doc.text(args.buyer.email);
+    for (const value of [args.buyer.street, [args.buyer.postalCode, args.buyer.city].filter(Boolean).join(' '), args.buyer.country, args.buyer.email])
+        if (value)
+            doc.text(value);
     // Optionales Media-Thumb rechts
     if (args.mediaThumb) {
         try {

@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../theme/app_theme.dart';
 import '../models/earnings_model.dart';
+import 'circles_screen.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
@@ -64,6 +65,11 @@ class _SellerSalesScreenState extends State<SellerSalesScreen> {
           style: const TextStyle(color: Colors.white, fontSize: 20),
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.trip_origin),
+            tooltip: context.read<LocalizationService>().t('circles.credits'),
+            onPressed: () => showGhostJournal(context, userId, seller: true),
+          ),
           // Avatar Filter
           if (_avatars.isNotEmpty)
             PopupMenuButton<String?>(
@@ -278,6 +284,11 @@ class SellerSaleCard extends StatelessWidget {
                 locale.t('wallet.reversal'),
                 -sale.reversedGrossCents / 100,
               ),
+            if ((sale.merchantTaxCents ?? 0) > 0)
+              amountRow(
+                locale.t('wallet.merchantVat'),
+                -sale.merchantTaxCents! / 100,
+              ),
             amountRow('hauau', -platformFee / 100),
             if (reserve != null && reserve != 0)
               amountRow(locale.t('wallet.musicLicenseRounded'), -reserve / 100),
@@ -288,13 +299,20 @@ class SellerSaleCard extends StatelessWidget {
                 locale.t('wallet.currencyAdjustment'),
                 -sale.feeCurrencyAdjustmentCents! / 100,
               ),
-            if (direct) amountRow(locale.t('wallet.net'), sale.sellerEarnings),
+            if (direct || sale.availableAt != null)
+              amountRow(locale.t('wallet.net'), sale.sellerEarnings),
             if (connect) ...[
               amountRow(
-                locale.t('wallet.net'),
+                locale.t(
+                  sale.availableAt == null ? 'wallet.net' : 'wallet.sent',
+                ),
                 (sale.transferredCents ?? 0) / 100,
               ),
-              if (sale.transferStatus != 'no_transfer')
+              if (sale.availableAt != null && sale.transferStatus == 'pending')
+                Text(
+                  '${locale.t(transferLabel)} · ${_dateFormat.format(DateTime.fromMillisecondsSinceEpoch(sale.availableAt!))}',
+                )
+              else if (sale.transferStatus != 'no_transfer')
                 Text(locale.t(transferLabel)),
               if (sale.uncoveredCents > 0)
                 amountRow(
@@ -322,12 +340,12 @@ class SellerSaleCard extends StatelessWidget {
                   ),
                   if ((sale.licenseLiabilityMicros ?? 0) > 0) ...[
                     amountRow(
-                      'GEMA',
+                      sale.licenseSocieties?.join(', ') ?? 'GEMA',
                       sale.licenseLiabilityMicros! / 1000000,
                       exact: true,
                     ),
                     amountRow(
-                      '${locale.t('wallet.roundingRevenue')} (GEMA)',
+                      '${locale.t('wallet.roundingRevenue')} (${sale.licenseSocieties?.join(', ') ?? 'GEMA'})',
                       (sale.licenseRoundingMicros ?? 0) / 1000000,
                       exact: true,
                     ),

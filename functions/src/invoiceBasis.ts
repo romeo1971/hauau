@@ -6,7 +6,7 @@ export type InvoiceBasis = {
   confirmationOnly?: boolean; confirmationId?:string; deliveryConsent?: {text:string; acceptedMs:number}; previewStoragePath?: string; netCents: number; vatCents: number; totalCents: number; vatPercent: number;
 };
 
-function company(): Party {
+export function company(): Party {
   return {
     name: (process.env.INVOICE_COMPANY_NAME || 'Cloudriza UG (haftungsbeschränkt)').trim(),
     street: (process.env.INVOICE_COMPANY_STREET || 'Wasserturmstraße 23').trim(),

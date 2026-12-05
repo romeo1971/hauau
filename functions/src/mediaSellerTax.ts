@@ -2,7 +2,7 @@ import * as admin from 'firebase-admin';
 import {HttpsError} from 'firebase-functions/v1/https';
 import * as functions from 'firebase-functions/v1';
 import Stripe from 'stripe';
-import {MusicLicenseQuote,MusicLicenseTerms,musicQuoteFromTaxAmounts} from './mediaMusicLicense';
+import {MusicLicenseQuote,MusicLicenseTerms,musicQuoteFromTaxAmounts,musicTermsForCountry} from './mediaMusicLicense';
 import {stripeKey} from './stripeEnvironment';
 
 type CartLine={unit:number;issuer?:string;musicLicense?:MusicLicenseTerms|null};
@@ -12,25 +12,27 @@ const taxRecords=()=>admin.firestore().collection('mediaSellerTaxTransactions');
 /** One seller's registration and product tax code determine the tax included in their own works. */
 export async function calculateCartMusicTax(stripe:Stripe,session:Stripe.Checkout.Session,lines:CartLine[],paidAt:number) {
   const groups=new Map<string,Map<string,MusicLicenseTerms>>();
+  const address=session.customer_details?.address;
   lines.forEach((line,index)=>{
     const terms=line.musicLicense;
     if(!terms)return;
-    if(!line.issuer||terms.taxAccount!==line.issuer||terms.territory!=='DE'||line.unit!==terms.grossCents)throw review();
+    if(!line.issuer||terms.taxAccount!==line.issuer||line.unit!==terms.grossCents||!address?.country)throw review();
     const group=groups.get(line.issuer)??new Map<string,MusicLicenseTerms>();
-    group.set(String(index),terms);groups.set(line.issuer,group);
+    group.set(String(index),musicTermsForCountry(terms,address.country,paidAt));groups.set(line.issuer,group);
   });
   const result:Record<string,MusicLicenseQuote>={};
   if(!groups.size)return result;
-  const address=session.customer_details?.address;
-  if(session.status!=='complete'||session.currency!=='eur'||address?.country!=='DE'||
+  if(session.status!=='complete'||session.currency!=='eur'||!address?.country||
      session.amount_total!==lines.reduce((sum,line)=>sum+line.unit,0)||
      session.total_details?.amount_discount!==0||(session.total_details?.amount_shipping??0)!==0)throw review();
+  const country=address.country;
   await Promise.all(Array.from(groups,async ([account,group])=>{
     const options={stripeAccount:account,idempotencyKey:'media-tax-'+session.id+'-'+account};
     let calc:Stripe.Tax.Calculation;
     try {
       calc=await stripe.tax.calculations.create({currency:'eur',tax_date:Math.floor(paidAt/1000),
-        customer_details:{address_source:'billing',address:{country:'DE',...(address.postal_code&&{postal_code:address.postal_code})}},
+        customer_details:{address_source:'billing',address:{country,...(address.postal_code&&{postal_code:address.postal_code}),...(address.state&&{state:address.state}),
+          ...(address.city&&{city:address.city}),...(address.line1&&{line1:address.line1}),...(address.line2&&{line2:address.line2})}},
         line_items:Array.from(group,([reference,t])=>({reference,quantity:1,amount:t.grossCents,tax_behavior:'inclusive',tax_code:t.taxCode})),
         expand:['line_items.data.tax_breakdown']},options);
     }catch(error){
@@ -38,7 +40,7 @@ export async function calculateCartMusicTax(stripe:Stripe,session:Stripe.Checkou
       if(statusCode===400||statusCode===403||statusCode===404)throw review();
       throw error;
     }
-    if(!calc.id||calc.currency!=='eur'||calc.customer_details.address?.country!=='DE'||calc.tax_amount_exclusive!==0||
+    if(!calc.id||calc.currency!=='eur'||calc.customer_details.address?.country!==country||calc.tax_amount_exclusive!==0||
        calc.amount_total!==Array.from(group.values()).reduce((sum,t)=>sum+t.grossCents,0))throw review();
     const items=calc.line_items&&!calc.line_items.has_more?calc.line_items.data:
       await stripe.tax.calculations.listLineItems(calc.id,{limit:100,expand:['data.tax_breakdown']},{stripeAccount:account}).autoPagingToArray({limit:group.size+1});

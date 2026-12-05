@@ -75,13 +75,16 @@ test('Live stays public while private playback and visitor chat follow the owner
   const visitor={uid:fan,token:{firebase:{sign_in_provider:'password'}}};
   const {beginChatTurn}=require('../lib/chatTurn');
   const chat=uid=>beginChatTurn(db.doc('avatarUserChats/'+uid+'_'+avatar.id),uid,avatar.id,
-    'term-test-question-001','Hi');
+    'term-test-question-001','Hi','circle','v1');
   await avatar.set({userId:owner,isPublic:true,training:{heroVideoUrl:'example.mp4'},publicationEpoch:7});
   assert.equal((await read())[0].privateChatForMs,0);
   assert.deepEqual(await read({playback:true},visitor),[]);
   assert.deepEqual(await read({feedVideo:true}),[{id:avatar.id,feedVideoUrl:'example.mp4'}]);
-  await assert.rejects(chat(fan),{status:403});
-  const draft=await chat(owner); await draft.finish('Hi',[],0);
+  const circle=avatar.collection('circles').doc('circle');
+  await circle.set({ownerId:owner,active:true,title:'Circle',revision:'v1',posts:[{title:'Post',caption:''}]});
+  await circle.collection('members').doc(fan).set({revision:'v1',answers:0,next:1});
+  await assert.rejects(chat(fan),{code:'permission-denied'});
+  await assert.rejects(chat(owner),{code:'permission-denied'});
   await term.set({plan:'year',paidUntil:Date.now()+60000});
   assert.ok((await read())[0].privateChatForMs>0);
   assert.ok((await read({playback:true},visitor))[0].playback);
@@ -94,15 +97,16 @@ test('Live stays public while private playback and visitor chat follow the owner
   await term.update({paidUntil:Date.now()-1});
   assert.equal((await read())[0].privateChatForMs,0);
   assert.deepEqual(await read({playback:true},visitor),[]);
-  await assert.rejects(turn.finish('Old result',[],0),{status:403});
+  await assert.rejects(turn.finish('Old result',[],0),{code:'permission-denied'});
+  await turn.release();
   await term.update({paidUntil:Date.now()+60000,publicationEpoch:1234});
   assert.ok((await read())[0].privateChatForMs>0);
-  const next=await beginChatTurn(db.doc('avatarUserChats/'+fan+'_'+avatar.id),fan,avatar.id,'renewed-question-0001','Hello');
+  const next=await beginChatTurn(db.doc('avatarUserChats/'+fan+'_'+avatar.id),fan,avatar.id,'renewed-question-0001','Hello','circle','v1');
   await next.finish('Hello',[],0);
   await avatar.update({isPublic:false});
   assert.deepEqual(await read(),[]);
   assert.deepEqual(await read({feedVideo:true}),[]);
-  await assert.rejects(chat(fan),{status:403});
+  await assert.rejects(chat(fan),{code:'permission-denied'});
 });
 
 test('seller contact uses the verified account email and is snapshotted at checkout',async t => {
@@ -120,7 +124,7 @@ test('seller contact uses the verified account email and is snapshotted at check
     text:require('../../assets/lang/de.json')['seller.professionalDeclaration']};
   const save=(party,previousRevision=null,confirm=false)=>setSellerDisclosure.run({auth:{uid:profile.id},
     data:{party,publish:true,previousRevision,...(confirm&&{declaration,fees:{accepted:true,
-      version:'seller-fees-v4',locale:'de',text:['seller.feeConsent','seller.gemaRate','seller.feeExample'].map(key=>require('../../assets/lang/de.json')[key]).join('\n')}})}});
+      version:'seller-fees-v5',locale:'de',text:['seller.feeConsent','seller.gemaRate','seller.feeExample'].map(key=>require('../../assets/lang/de.json')[key]).join('\n')}})}});
   const privateParty={kind:'private',name:'Privat',phone:'+49000',street:'Private Address',email:'private@example.invalid'};
   await assert.rejects(save(privateParty,null,true),{code:'invalid-argument'});
   assert.equal(publicSeller(privateParty).street,undefined);

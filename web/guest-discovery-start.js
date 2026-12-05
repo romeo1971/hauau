@@ -3,8 +3,14 @@
   const binding = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
   if (!binding) return;
   const project = binding.options.projectId;
+  const panelUrl = 'assets/assets/community/avatar_panel_v3.html?release=' + encodeURIComponent(binding.build);
+  let panelRequest;
+  window.hauauCommunityDocument = () => panelRequest ??= fetch(panelUrl).then(response =>
+    response.ok ? response.text() : null).catch(() => null);
   const visits = new Map();
-  const visibleScope = () => typeof publicAvatarVisit === 'function' ? publicAvatarVisit() : '';
+  const visibleScope = () => typeof avatarStartupScope === 'function' ? avatarStartupScope() :
+    (typeof publicAvatarVisit === 'function' ? publicAvatarVisit() : '');
+  const initialScope = visibleScope();
   function visit(scope = '') {
     if (visits.has(scope)) return visits.get(scope);
     const api = {};
@@ -13,7 +19,10 @@
     return api;
   }
   function start(api, scope) {
-  const key = 'hauau.guest.discovery.v1.' + project + (scope ? '.' + binding.build + '.' + scope : '');
+  const memberHome = scope === '/home';
+  const selectedId = () => memberHome ? state?.selected : scope;
+  const owner = account();
+  const key = scope ? avatarPlayback.key(project,scope,owner) : 'hauau.guest.discovery.v1.' + project;
   const lastAvatar = 'hauau.publicAvatar.last.' + project;
   function account() {
     try {
@@ -25,7 +34,7 @@
   const avatarRoute = () => foreground() && (!!scope || location.hash.split('?')[0] === '#/explore');
   const events = scope ? new AbortController() : null;
   const listeners = new Map(), requests = new Map();
-  let port, worker, state, media, resume, failed = false, number = 0, poster, localPoster, startupTimer;
+  let port, worker, successor, state, media, resume, failed = false, number = 0, poster, localPoster, startupTimer;
   let thumb, earlyImage, reloadPlayer, mediaOwner, shareReturn, previousClip;
   const isFrame = value => typeof value === 'string' && /^data:image\/(?:webp|jpeg);base64,/.test(value);
   const allowed = () => !['hauau.de', 'www.hauau.de'].includes(location.hostname) ||
@@ -33,13 +42,15 @@
   function store(value) {
     try {
       if (value) {
-        sessionStorage.setItem(key, JSON.stringify(value));
-        if (scope && value.active?.page?.items?.some(row => row.id === scope)) {
-          localStorage.setItem(lastAvatar, JSON.stringify({id:scope, build:binding.build,
+        if (owner !== account()) return;
+        avatarPlayback.write(project,scope,owner,value);
+        if (!scope) sessionStorage.setItem(key, JSON.stringify({...value, account:owner, until:Date.now()+avatarPlayback.lifetime}));
+        if (scope && !memberHome && value.active?.page?.items?.some(row => row.id === scope)) {
+          localStorage.setItem(lastAvatar, JSON.stringify({id:scope, build:binding.build, migrated:true,
             revision:value.revision, active:value.active, selected:scope, thumb:value.thumb, media:value.media && {...value.media,frame:undefined}}));
         }
       }
-      else sessionStorage.removeItem(key);
+      else if (!scope) sessionStorage.removeItem(key);
     } catch (_) {}
   }
   function shell() {
@@ -51,6 +62,10 @@
       (state.revision || (resume.video && resume.video === row.feedVideoUrl)) ? resume : null;
   }
   const navType = performance.getEntriesByType('navigation')[0]?.type;
+  const guestReload = !scope && navType === 'reload' && avatarRoute() && !account();
+  const movingReload = (!!scope && scope === initialScope && navType === 'reload') || guestReload;
+  const guestLanding = () => !scope &&
+    ['', '#', '#/'].includes(location.hash) && !returningOwnerShell;
   const backToFeed = navType === 'back_forward' && location.hash.split('?')[0] === '#/explore';
   const restoring = navType === 'reload' || backToFeed;
   function resumeVideo(row) {
@@ -58,13 +73,14 @@
     const saved = restoredMedia(row);
     if (typeof saved?.photos === 'boolean') return !saved.photos;
     if (saved?.video) return true;
+    if (memberHome) return true;
     try {
       return localStorage.getItem('flutter.hauau.guestHeroPhotos.' + JSON.stringify([project, row.id])) !== 'true';
     } catch (_) { return false; }
   }
   function remember(savedMedia) {
     if (!state?.active) return store(null);
-    store({revision:state.revision, pivot:state.pivot, selected:state.selected,
+    store({revision:state.revision, pivot:state.pivot, selected:state.selected, ...(memberHome && {account:account()}),
       active:state.active, thumb, media:savedMedia});
   }
   async function prepareThumb(blob, url, revision) {
@@ -92,6 +108,17 @@
       return canvas.toDataURL('image/webp',.8);
     } catch (_) { return null; }
   }
+  function takeHomeClip(row) {
+    if (!foreground() || typeof warmHomeClip === 'undefined' || !warmHomeClip) return null;
+    const warm = warmHomeClip;
+    warmHomeClip = null;
+    if (row && warm.login === account() && warm.id === row.id && warm.url === row.feedVideoUrl && !warm.video.error &&
+        warm.revision === state.revision && warm.objectUrl === state.clipObjectUrl) return warm;
+    warm.video.pause();
+    warm.video.removeAttribute('src');
+    warm.video.load();
+    return null;
+  }
   function releasePlayer() {
     if (!reloadPlayer) return;
     const video = reloadPlayer;
@@ -112,7 +139,8 @@
     let video = playerFor(row.id, row.feedVideoUrl);
     if (!video) {
       releasePlayer();
-      video = reloadPlayer = document.createElement('video');
+      const warm = takeHomeClip(row);
+      video = reloadPlayer = warm?.video || document.createElement('video');
       video.dataset.avatar = row.id;
       video.dataset.source = row.feedVideoUrl;
       if (scope || navType === 'reload') video.dataset.feedReload = 'true';
@@ -120,22 +148,28 @@
       video.loop = video.playsInline = true;
       video.preload = 'auto';
       // Keep using anonymous Storage requests for the public streaming source.
-      if (new URL(row.feedVideoUrl).hostname === 'firebasestorage.googleapis.com') {
+      if (!warm && new URL(row.feedVideoUrl).hostname === 'firebasestorage.googleapis.com') {
         video.crossOrigin = 'anonymous';
       }
-      if (state.clipBytes) video.dataset.objectUrl = URL.createObjectURL(state.clipBytes);
-      const source = new URL(video.dataset.objectUrl || row.feedVideoUrl);
+      if (!warm && state.clipBytes) video.dataset.objectUrl = URL.createObjectURL(state.clipBytes);
+      const source = new URL(warm?.objectUrl || video.dataset.objectUrl || row.feedVideoUrl);
       const saved = restoredMedia(row);
-      const seconds = saved?.video === row.feedVideoUrl && Number.isFinite(saved.seconds) ? saved.seconds : 0;
+      let seconds = saved?.video === row.feedVideoUrl && Number.isFinite(saved.seconds) ? saved.seconds : 0;
+      if (warm) seconds = warm.seconds;
+      else if (movingReload && saved?.video === row.feedVideoUrl && saved.playingAt) seconds = homePlaybackSeconds(saved);
+      if (scope && !movingReload && saved?.account === account() && saved.video === row.feedVideoUrl && isFrame(saved.frame)) {
+        video.poster = saved.frame;
+      }
       // Some HTTP media responses ignore a time fragment. Seek the actual
       // decoder as soon as its metadata is available, also on a URL retry.
       if (seconds > 0 && !backToFeed) source.hash = 't=' + seconds;
-      if ((scope || backToFeed) && seconds > 0) video.onloadedmetadata = () => {
+      if (!warm && (scope || backToFeed || guestReload) && seconds > 0) video.onloadedmetadata = () => {
         if (reloadPlayer === video && seconds < video.duration &&
             Math.abs(video.currentTime - seconds) > .035) video.currentTime = seconds;
       };
-      video.onloadeddata = video.onplaying = () => {
+      video.onloadeddata = video.onplaying = video.onseeked = () => {
         if (reloadPlayer !== video) return;
+        if (movingReload && (video.seeking || video.paused || video.readyState < 2)) return;
         const preview = video.closest('[data-guest-preview]');
         if (preview) {
           const previous = preview.querySelector('img[data-video-frame]');
@@ -144,10 +178,13 @@
           window.hauauHeroMedia?.reveal();
         }
       };
+      let workerSource = !!warm;
       video.onerror = () => {
         if (video.dataset.objectUrl) {
           URL.revokeObjectURL(video.dataset.objectUrl);
           delete video.dataset.objectUrl;
+        } else if (workerSource) {
+          workerSource = false;
         } else if (video.crossOrigin === 'anonymous') {
           video.removeAttribute('crossorigin');
         } else { window.hauauHeroMedia?.reveal(); return; }
@@ -156,7 +193,7 @@
         video.src = retry.href;
         if (backToFeed && seconds > 0) video.currentTime = seconds;
       };
-      video.src = source.href;
+      if (!warm) video.src = source.href;
       if (backToFeed && seconds > 0) video.currentTime = seconds;
     }
     if (panel && !video.isConnected) {
@@ -166,9 +203,7 @@
     }
     return video;
   }
-  const panelUrl = 'assets/assets/community/avatar_panel_v3.html?release=' + encodeURIComponent(binding.build);
-  const panelDocument = scope && fetch(panelUrl).then(response =>
-    response.ok ? response.text() : null).catch(() => null);
+  const panelDocument = (scope || guestReload) && window.hauauCommunityDocument();
   function loadPanel(frame) {
     panelDocument.then(html => {
       if (html) frame.srcdoc = html;
@@ -179,12 +214,13 @@
   function drawCaption(panel, row) {
     const heading = row.nickname || row.firstName;
     const bio = row.shortBio?.trim() || '';
-    if (!scope) {
+    if (!scope && !guestReload) {
       panel.querySelector('strong').textContent = heading;
       panel.querySelector('span').textContent = bio;
       return;
     }
     const footer = panel.querySelector('footer');
+    footer.dataset.avatarCaptionHost = '';
     footer.hidden = !bio;
     if (!bio) return;
     let labels;
@@ -193,13 +229,17 @@
       rtl:panel.closest('[dir]')?.dir === 'rtl', compactType:window.innerWidth > 600,
       labels:{captionMore:labels?.labels?.captionMore || ''}};
     if (caption) {
-      if (footer.contains(caption)) caption.contentWindow?.postMessage(JSON.stringify(captionState), '*');
+      if (footer.contains(caption)) {
+        caption.dataset.avatarCaption = row.id;
+        caption.title = heading;
+        caption.contentWindow?.postMessage(JSON.stringify(captionState), '*');
+      }
       return;
     }
     // Render the same caption document that Flutter uses, with its own typography and line fitting.
     caption = document.createElement('iframe');
     caption.title = heading;
-    caption.dataset.avatarCaption = scope;
+    caption.dataset.avatarCaption = row.id;
     caption.setAttribute('sandbox','allow-scripts');
     loadPanel(caption);
     caption.addEventListener('load', () => {
@@ -210,7 +250,7 @@
       try {
         if (JSON.parse(event.data).action === 'caption') caption.dataset.openCaption = 'true';
       } catch (_) {}
-    }, {signal:events.signal});
+    }, {signal:events?.signal});
     footer.replaceChildren(caption);
   }
   // Only the confirmed, collapsed controls may cross a reload. The account's
@@ -221,7 +261,7 @@
     if (!login || !state?.revision) return null;
     try {
       const saved = JSON.parse(sessionStorage.getItem(railKey));
-      if (saved?.login === login && saved.id === scope && saved.build === binding.build &&
+      if (saved?.login === login && saved.id === selectedId() && saved.build === binding.build &&
           saved.revision === state.revision && saved.date > Date.now() - 5000) return saved.value;
     } catch (_) {}
     return null;
@@ -239,7 +279,7 @@
       const {signedIn,visible,hearts,count,liked,favoriteSelected,favoriteStart,favoriteEnd,lang,rtl} = live;
       const labels = Object.fromEntries(['likeListing','unlikeListing','commentsTitle','favorite','shareListing']
         .map(k => [k,live.labels?.[k] || '']));
-      confirmedRail = {login, id:scope, revision:state.revision, build:binding.build,
+      confirmedRail = {login, id:selectedId(), revision:state.revision, build:binding.build,
         value:{signedIn,visible,hearts,count,liked,favoriteSelected,favoriteStart,favoriteEnd,lang,rtl,labels}};
       return raw;
     }
@@ -264,8 +304,9 @@
     railFrame.dataset.intentLogin = account() || '';
   }
   function drawRail(panel, row) {
-    if (!scope) return;
-    const login = window.hauauAvatarViewer?.();
+    if (!scope && !guestReload) return;
+    const id = selectedId() || row.id;
+    const login = scope ? window.hauauAvatarViewer?.() : null;
     const member = login === undefined ? returningAvatarMember() : !!login;
     let saved = recentRail(login);
     if (!saved && login === undefined && navType === 'reload' && member) {
@@ -278,7 +319,6 @@
       const controls = document.getElementById('avatar-rail-start');
       rail.append(controls.content.cloneNode(true));
       railFrame = rail.querySelector('iframe');
-      railFrame.dataset.avatarRail = scope;
       const sync = () => railFrame.contentWindow?.postMessage(JSON.stringify(railState),'*');
       railFrame.addEventListener('load', () => { if (rail.contains(railFrame)) sync(); });
       window.addEventListener('message', e => {
@@ -287,7 +327,7 @@
         try { msg = JSON.parse(e.data); } catch (_) { return; }
         if (msg.action === 'ready') { sync(); return; }
         if (['open','share','heart','favorite','login'].includes(msg.action)) railIntent(msg);
-      }, {signal:events.signal});
+      }, {signal:events?.signal});
       rail.addEventListener('click', e => {
         const button = e.target.closest('button[data-shortcut]');
         if (button) railIntent({action:button.dataset.shortcut,request:-1});
@@ -296,28 +336,79 @@
       panel.append(rail);
     }
     if (!rail.contains(railFrame)) return;
+    if (railFrame.dataset.avatarRail !== id) {
+      delete railFrame.dataset.railIntent;
+      railFrame.dataset.avatarRail = id;
+    }
     const lang = document.documentElement.lang || 'de';
     railState = {signedIn:member, visible:member, ready:true, previewOnly:!saved,
       favoriteEnabled:true, favoriteStart:'#e91e63', favoriteEnd:'#8ab4f8', lang,
       rtl:panel.closest('[dir]')?.dir === 'rtl', ...saved};
-    railFrame.height = member ? 178 : 52;
+    railFrame.height = 178;
     railFrame.contentWindow?.postMessage(JSON.stringify(railState),'*');
     const image = rail.querySelector('img');
     if (image) {
-      const url = row.avatarImageUrl || row.imageUrls?.[0];
-      const source = url && thumb?.url === url && thumb.revision === state?.revision && isFrame(thumb.frame)
-        ? thumb.frame : url;
-      if (source && image.getAttribute('src') !== source) image.src = source;
-      if (!source) image.removeAttribute('src');
-      image.dataset.avatarPortrait = scope;
+      const url = row.avatarImageUrl || row.imageUrls?.find(Boolean);
+      image.dataset.avatarPortrait = id;
       image.dataset.photoUrl = url || '';
+      if (guestReload) {
+        guestPortrait = image;
+        updateGuestPortrait();
+      } else {
+        const source = cachedPortrait(url) || url;
+        if (source && image.getAttribute('src') !== source) image.src = source;
+        if (!source) image.removeAttribute('src');
+      }
       if (row.nickname || row.firstName) image.parentElement.setAttribute('aria-label', row.nickname || row.firstName);
     }
+  }
+  let guestPortrait;
+  function cachedPortrait(url) {
+    return url && thumb?.url === url && thumb.revision === state?.revision && isFrame(thumb.frame)
+      ? thumb.frame : null;
+  }
+  function updateGuestPortrait() {
+    if (!guestPortrait || guestPortrait.dataset.avatarPortrait !== state?.selected) return;
+    const url = guestPortrait.dataset.photoUrl;
+    const source = cachedPortrait(url) || (url === poster && localPoster);
+    if (source && guestPortrait.getAttribute('src') !== source) guestPortrait.src = source;
+    if (!source) guestPortrait.removeAttribute('src');
   }
   if (scope) window.addEventListener('hauau-avatar-viewer', () => {
     if (confirmedRail?.login !== window.hauauAvatarViewer?.()) confirmedRail = null;
     redraw();
   }, {signal:events.signal});
+  let toolbarIntent;
+  function drawToolbar(host, row, videoMode) {
+    if (!scope || row.id !== selectedId()) return;
+    const tools = host.querySelector('[data-avatar-tools]');
+    if (!tools) return;
+    tools.hidden = false;
+    tools.querySelector('[data-tool=mode]').hidden = true;
+    tools.toggleAttribute('data-photos', !videoMode);
+    tools.querySelector('[data-tool=media]').hidden = !(row.hasFeedVideo && row.feedVideoUrl &&
+      (row.avatarImageUrl || row.imageUrls?.some(Boolean)));
+    // A document reload starts a new, empty Dart TimelineCart. Flutter owns
+    // the count and all three actions once the startup cover has gone.
+    tools.onclick = event => {
+      const button = event.target.closest('button[data-tool]');
+      if (!button || button.hidden || toolbarIntent) return;
+      const tool = button.dataset.tool;
+      toolbarIntent = {action:tool === 'media' ? (videoMode ? 'photos' : 'video') : tool,
+        login:account(), revision:state?.revision};
+    };
+  }
+  api.TakeToolbarAction = mediaReady => {
+    if (!toolbarIntent) return '';
+    const {action, login, revision} = toolbarIntent;
+    if (!foreground() || login !== account() || revision !== state?.revision) {
+      toolbarIntent = null;
+      return '';
+    }
+    if (!mediaReady && (action === 'photos' || action === 'video')) return '';
+    toolbarIntent = null;
+    return action;
+  };
   function redraw() {
     const host = shell();
     if (!host) return;
@@ -335,7 +426,9 @@
     }
     let img = panel.querySelector('img');
     const saved = restoredMedia(row);
+    if (memberHome) host.dataset.publicAvatar = row.id;
     const videoMode = resumeVideo(row);
+    drawToolbar(host, row, videoMode);
     drawCaption(panel, row);
     drawRail(panel, row);
     if (videoMode) {
@@ -343,7 +436,8 @@
       img.onload = null;
       if (!row.feedVideoUrl) { panel.hidden = true; return; }
       const player = preparePlayer(row, panel);
-      const poster = saved?.video === row.feedVideoUrl && isFrame(saved?.frame) ? saved.frame : null;
+      // A favorite can reuse its poster on navigation. Refresh reveals the running decoder.
+      const poster = scope && !movingReload && saved?.video === row.feedVideoUrl && isFrame(saved?.frame) ? saved.frame : null;
       if (poster && player.readyState < 2) {
         player.poster = poster;
         img.dataset.videoFrame = '';
@@ -356,10 +450,12 @@
           }
         };
       }
-      panel.hidden = player.readyState < 2 && !(poster && img.complete && img.naturalWidth);
+      panel.hidden = (player.readyState < 2 || (movingReload && (player.seeking || player.paused))) &&
+        !(poster && img.complete && img.naturalWidth);
       if (!panel.hidden) window.hauauHeroMedia?.reveal();
       return;
     }
+    takeHomeClip(null);
     if (row.feedVideoUrl) {
       const prepared = preparePlayer(row);
       if (panel.contains(prepared)) prepared.remove();
@@ -395,21 +491,34 @@
     const saved = restoredMedia(row);
     window.hauauHeroMedia?.watch(mediaOwner, url, blob => {
       port?.postMessage({type:'clipBytes', version, id, url, blob});
-    }, !!(scope || backToFeed) && saved?.video === url && saved.seconds > 0,
-      !!scope && previousClip?.revision === state.revision && previousClip.url === url);
+      if (successor?.revision === state?.revision && successor.id === id) {
+        successor.port.postMessage({type:'clipBytes',version:successor.version,id,url,blob});
+      }
+    }, !!(scope || backToFeed || guestReload) && saved?.video === url && saved.seconds > 0,
+      !!scope && previousClip?.revision === state.revision && previousClip.url === url,
+      movingReload && saved?.video === url && saved.seconds > 0);
   }
   function disconnect(returningFromShare = false) {
+    toolbarIntent = null;
+    takeHomeClip(null);
     if (mediaOwner) window.hauauHeroMedia?.watch(mediaOwner, null);
     mediaOwner = null;
     releasePlayer();
     clearTimeout(startupTimer);
     if (port) { port.postMessage({type:'close', returningFromShare}); port.close(); }
+    releaseSuccessor();
     port = worker = null;
     clearPoster();
     for (const wait of requests.values()) wait.reject(Error('Guest visit ended'));
     requests.clear();
     state = media = null;
     redraw();
+  }
+  function releaseSuccessor() {
+    if (!successor) return;
+    successor.port.postMessage({type:'close'});
+    successor.port.close();
+    successor = null;
   }
   function fallback() {
     window.hauauHeroMedia?.reveal();
@@ -425,19 +534,20 @@
       return false;
     }
     try {
-      let saved, name;
+      let saved, name, upgrade;
       try {
-        saved = JSON.parse(sessionStorage.getItem(key));
-        if (scope && !saved) {
-          const recent = JSON.parse(localStorage.getItem(lastAvatar));
-          if (recent?.id === scope && recent.build === binding.build) saved = recent;
-        }
-        const previousRow = scope && saved?.active?.page?.items?.find(row => row.id === scope);
+        saved = (scope || restoring) ? avatarPlayback.read(binding,scope,account()) : undefined;
+        const previousRow = scope && saved?.active?.page?.items?.find(row => row.id === (memberHome ? saved.selected : scope));
         if (previousRow?.feedVideoUrl && saved.revision) {
           previousClip = {url:previousRow.feedVideoUrl, revision:saved.revision};
         }
         resume = saved?.media;
-        if (scope && resume?.account !== account()) resume = null;
+        if ((scope || resume?.frame) && resume?.account !== account()) resume = null;
+        // A new app build invalidates the cached picture. The media position
+        // still belongs to the same confirmed public revision and clip.
+        if (!scope && resume?.frame && resume.build !== binding.build) {
+          resume = {...resume, frame:undefined};
+        }
         thumb = saved?.thumb;
         // Decode while the worker confirms publication. The panel stays hidden until confirmed.
         const early = !resume?.video && thumb?.frame;
@@ -448,16 +558,29 @@
           earlyImage.src = early;
           earlyImage.decode().catch(() => {});
         }
-        name = scope ? 'public-avatar-' + project + '-' + binding.build + '-' + scope :
-          sessionStorage.getItem(key + '.tab') || crypto.randomUUID();
-        sessionStorage.setItem(key + '.tab', name);
+        const tabKey = key + '.tab' + (memberHome ? '.' + account() : '');
+        name = sessionStorage.getItem(tabKey) || crypto.randomUUID();
+        sessionStorage.setItem(tabKey, name);
+        if (scope && restoring) upgrade = JSON.parse(sessionStorage.getItem(key+'.upgradeWorker') || 'null');
+        if (scope) sessionStorage.removeItem(key+'.upgradeWorker');
       } catch (_) {}
       const script = new URL('guest-discovery-worker.js', document.baseURI);
       script.searchParams.set('sdk', binding.sdk);
-      script.searchParams.set('build', binding.build);
-      if (scope) script.searchParams.set('avatar', scope);
+      script.searchParams.set('protocol', 'playback-v1');
+      if (memberHome) script.searchParams.set('home', '2');
+      else if (scope) script.searchParams.set('avatar', scope);
       if (typeof SharedWorker === 'function') {
-        worker = new SharedWorker(script, {name:name || crypto.randomUUID(), extendedLifetime:true});
+        const startupScript = new URL(script);
+        if (upgrade) {
+          // Reconnect to the outgoing release's still-live publication listener and clip.
+          // SharedWorker identity includes both the complete URL and the name.
+          startupScript.search = '';
+          startupScript.searchParams.set('sdk',binding.sdk);
+          startupScript.searchParams.set('build',upgrade.build);
+          if (memberHome) startupScript.searchParams.set('home','2');
+          else startupScript.searchParams.set('avatar',scope);
+        }
+        worker = new SharedWorker(startupScript, {name:upgrade?.worker || name || crypto.randomUUID(), extendedLifetime:true});
         port = worker.port;
       } else {
         worker = new Worker(script);
@@ -469,6 +592,12 @@
       port.onmessageerror = fallback;
       port.onmessage = ({data}) => {
         if (data.type === 'fallback' || data.type === 'unavailable') return fallback();
+        if (data.type === 'warmClip') {
+          const row = state?.active?.page.items.find(row => row.id === state.selected);
+          if (state?.version === data.version && row?.id === data.id &&
+              row.feedVideoUrl === data.url) state.clipObjectUrl = data.objectUrl;
+          return;
+        }
         if (data.type === 'page') {
           const wait = requests.get(data.request);
           if (!wait) return;
@@ -491,9 +620,33 @@
         }
         state = data;
         const selected = data.active?.page.items.find(row => row.id === data.selected);
-        if (selected?.feedVideoUrl && foreground() && (scope || ['', '#', '#/', '#/explore'].includes(location.hash.split('?')[0]))) {
+        if (upgrade && !successor && selected?.feedVideoUrl && data.revision) {
+          // Prime the build-independent owner after the old one confirms publication.
+          // It accepts bytes only for its own confirmed edition and selected row.
+          successor = new SharedWorker(script,{name,extendedLifetime:true});
+          const next = successor.port;
+          next.onmessage = ({data:current}) => {
+            if (successor?.port !== next) return;
+            if (current.type === 'warmClip' && successor.revision === state?.revision &&
+                current.id === state.selected && current.url === selected.feedVideoUrl) {
+              state.clipObjectUrl = current.objectUrl;
+              return;
+            }
+            if (current.type !== 'state' || !current.active || state?.revision !== current.revision ||
+                state?.selected !== current.selected) return;
+            Object.assign(successor,{revision:current.revision,version:current.version,id:current.selected});
+            if (current.clipObjectUrl) state.clipObjectUrl = current.clipObjectUrl;
+            else if (state.clipBytes) next.postMessage({type:'clipBytes',version:current.version,
+              id:current.selected,url:selected.feedVideoUrl,blob:state.clipBytes});
+          };
+          next.start();
+          next.postMessage({type:'open',binding,account:owner,saved:data,explore:true,
+            reloadClip:{id:selected.id,url:selected.feedVideoUrl}});
+        }
+        if (selected?.feedVideoUrl && foreground() && (scope || guestLanding() || avatarRoute())) {
           watchClip(selected.id, selected.feedVideoUrl, data.version);
-          if (!scope && ['', '#', '#/'].includes(location.hash) && !returningOwnerShell) {
+          if ((movingReload && resumeVideo(selected)) ||
+              (scope && selectedId() === selected.id && !shell()) || guestLanding()) {
             preparePlayer(selected);
           }
         } else if (mediaOwner) {
@@ -505,6 +658,7 @@
           prepareThumb(data.blob, poster, data.revision);
         }
         remember(resume);
+        updateGuestPortrait();
         redraw();
         if (data.active || (changed && hadResult)) {
           for (const [fn, seen] of listeners) {
@@ -516,7 +670,8 @@
       };
       port.start();
       const reloadClip = (scope || restoring) && resume?.video ? {id:resume.id, url:resume.video} : null;
-      port.postMessage({type:'open', binding, saved, reloadClip, explore:avatarRoute()});
+      port.postMessage({type:'open', binding, account:owner, saved, reloadClip, explore:avatarRoute(),
+        portraitCached:(guestReload || memberHome) && isFrame(thumb?.frame) ? {url:thumb.url, revision:thumb.revision} : null});
       startupTimer = setTimeout(fallback, 9000);
       return true;
     } catch (_) { fallback(); return false; }
@@ -526,7 +681,7 @@
     const panel = host && host.querySelector('[data-guest-preview]');
     // Start the authentic controls in parallel with the publication check.
     // The media shell stays hidden until the worker confirms its row.
-    if (scope && panel && !rail) drawRail(panel, {});
+    if (scope && !memberHome && panel && !rail) drawRail(panel, {});
     redraw();
   };
   // The plug-in attaches its platform view after Flutter paints the card.
@@ -535,7 +690,8 @@
   api.WaitForVideo = (url, done) => {
     const host = shell();
     if (!host) { done(); return; }
-    if (pendingPlayer?.url === url) return;
+    const expected = guestReload ? playerFor(state?.selected, url) : null;
+    if (pendingPlayer?.url === url && pendingPlayer.expected === expected) return;
     pendingPlayer?.stop();
     let player, frameId;
     const observer = new MutationObserver(attach);
@@ -558,13 +714,14 @@
       if (!host.isConnected) { stop(); return; }
       if (player?.isConnected) return;
       player = [...document.querySelectorAll('video')].find(v =>
-        !host.contains(v) && (v.dataset.source === url || v.currentSrc === url || v.src === url) && v.getBoundingClientRect().height);
+        !host.contains(v) && (!expected || v === expected) &&
+        (v.dataset.source === url || v.currentSrc === url || v.src === url) && v.getBoundingClientRect().height);
       if (!player) return;
       if (player.requestVideoFrameCallback) frameId = player.requestVideoFrameCallback(presented);
       else if (!player.paused && player.readyState >= 2) requestAnimationFrame(presented);
       else player.addEventListener('playing', presented);
     }
-    pendingPlayer = {url, stop};
+    pendingPlayer = {url, expected, stop};
     observer.observe(document.body, {subtree:true, childList:true});
     attach();
   };
@@ -582,13 +739,17 @@
   };
   api.Initial = () => state?.active ? JSON.stringify(state.active.page) : '';
   api.Selected = () => state?.selected || '';
-  api.Poster = url => url === poster && localPoster || url;
-  api.Select = id => { if (state?.selected !== id) port?.postMessage({type:'select',id}); };
+  api.Poster = (url, portraitOnly) => ((movingReload || memberHome) && portraitOnly && cachedPortrait(url)) ||
+    (url === poster && localPoster) || url;
+  api.Select = id => {
+    if ((!scope || memberHome) && resume && resume.id !== id) resume = null;
+    if (state?.selected !== id) port?.postMessage({type:'select',id});
+  };
   api.Clip = (id,url) => {
     if (id === state?.selected && url) {
       watchClip(id, url, state.version);
       const row = state.active?.page.items.find(item => item.id === id);
-      if (row && ['', '#', '#/'].includes(location.hash) && !returningOwnerShell) {
+      if (row && guestLanding()) {
         preparePlayer({...row, feedVideoUrl:url});
       }
     }
@@ -623,8 +784,7 @@
       store(null);
       sessionStorage.removeItem(key + '.tab');
     }
-    const route = location.hash.split('?')[0];
-    if (avatarRoute() || (!scope && foreground() && ['', '#', '#/'].includes(route) && !returningOwnerShell)) open();
+    if (avatarRoute() || (foreground() && guestLanding())) open();
   } catch (_) {}
   api.OpenShare = (id, url, returned) => {
     if (location.hash.split('?')[0] !== '#/explore' || !listeners.size ||
@@ -636,21 +796,32 @@
     catch (error) { shareReturn = null; throw error; }
     return true;
   };
-  function saveVisibleMedia() {
+  function saveVisibleMedia(leavingDocument = false) {
     const activeMedia = media || (reloadPlayer?.isConnected ?
       {id:reloadPlayer.dataset.avatar, video:reloadPlayer.dataset.source} : null);
     if (state?.active && activeMedia && activeMedia.id === state.selected && avatarRoute()) {
       const row = state.active.page.items.find(item => item.id === activeMedia.id);
       if (row) {
-        const saved = {...activeMedia, revision:state.revision, ...(scope && {account:account(), memberNav:!!document.querySelector('.hauau-start-nav:not([hidden])')})};
+        const saved = {...activeMedia, revision:state.revision, account:owner, ...(scope && {memberNav:!!document.querySelector('.hauau-start-nav:not([hidden])')})};
         if (saved.photos === false) saved.video ||= row.feedVideoUrl;
         if (row.feedVideoUrl && saved.video === row.feedVideoUrl) {
           const previous = restoredMedia(row);
-          const element = playerFor(row.id, saved.video) || [...document.querySelectorAll('video')].find(v =>
-            (v.currentSrc === saved.video || v.src === saved.video) && v.getBoundingClientRect().height);
+          const prepared = playerFor(row.id, saved.video);
+          const element = (scope || prepared?.isConnected ? prepared : null) || [...document.querySelectorAll('video')].find(v =>
+            (!v.dataset.avatar || v.dataset.avatar === row.id) &&
+            (v.dataset.source === saved.video || v.currentSrc === saved.video || v.src === saved.video) &&
+            v.getBoundingClientRect().height);
           if (element?.readyState >= 2) {
             saved.seconds = element.currentTime;
-            if (scope && !saved.photos) saved.frame = visibleFrame(element);
+            if (!saved.photos && leavingDocument && !element.paused && !element.seeking &&
+                Number.isFinite(element.duration) && element.duration > 0 && element.playbackRate > 0) {
+              saved.decoderUrl = state.clipObjectUrl;
+              saved.playingAt = Date.now();
+              saved.duration = element.duration;
+              saved.rate = element.playbackRate;
+            } else if (!leavingDocument && !document.hidden && !saved.photos && scope && !memberHome) {
+              saved.frame = visibleFrame(element);
+            }
           }
           else if (previous?.video === saved.video) saved.seconds = previous.seconds;
         }
@@ -663,9 +834,16 @@
     if (document.hidden) saveVisibleMedia();
   }, {signal:events.signal});
   window.addEventListener('pagehide', event => {
-    saveVisibleMedia();
+    saveVisibleMedia(!event.persisted);
     if (scope) handoffRail();
-    if (!(event.persisted && shareReturn)) disconnect(!!shareReturn);
+    if ((scope || guestReload) && !event.persisted) {
+      events?.abort(); // visibilitychange can fire after pagehide.
+      // The browser releases the outgoing document. Tearing down its visible
+      // decoder here would blank the last frame before the new document paints.
+      port?.postMessage({type:'close'});
+      port?.close();
+      releaseSuccessor();
+    } else if (!(event.persisted && shareReturn)) disconnect(!!shareReturn);
   }, {capture:!scope, signal:events?.signal});
   window.addEventListener('offline', fallback, {signal:events?.signal});
   window.addEventListener('storage', event => { if (!allowed()) fallback(); }, {signal:events?.signal});
@@ -682,19 +860,29 @@
     } else if (listeners.size) fallback();
   }, {signal:events?.signal});
   }
-  window.hauauPresentAvatarRail = (id, login, value) => visits.get(id)?.PresentRail(login, value) || value;
-  window.hauauGuestReloadPlayer = (id,url) => {
-    const active = visits.get(visibleScope())?.ReloadPlayer(id,url);
+  const currentVisit = id => {
+    const scope = visibleScope();
+    return scope === '/home' && visits.get(scope)?.Selected() === id ? visits.get(scope) : visits.get(id);
+  };
+  window.hauauPresentAvatarRail = (id, login, value) => currentVisit(id)?.PresentRail(login, value) || value;
+  window.hauauTakeAvatarToolbarAction = (id, ready) => currentVisit(id)?.TakeToolbarAction(ready) || '';
+  window.hauauGuestReloadPlayer = (id,url,scope) => {
+    if (scope && scope !== visibleScope()) return null;
+    const active = visits.get(scope || visibleScope())?.ReloadPlayer(id,url);
     if (active) return active;
     const publicPlayer = visits.get(id)?.ReloadPlayer(id,url);
     return publicPlayer?.isConnected ? publicPlayer : null;
   };
-  for (const method of ['ShellReady','WaitForVideo','Media','Poster','OpenShare']) {
+  for (const method of ['ShellReady','WaitForVideo','OpenShare']) {
     window['hauauGuest' + method] = (...args) => visit(visibleScope())[method](...args);
   }
-  for (const method of ['Resume','Select','Clip']) {
-    window['hauauGuest' + method] = (id,...args) =>
-      visit(id === visibleScope() ? id : '')[method](id,...args);
+  for (const [method, count] of Object.entries({Media:4, Poster:2, Resume:1, Select:1, Clip:2})) {
+    window['hauauGuest' + method] = (...args) => {
+      const visible = visibleScope(), explicit = args[count];
+      if (explicit && explicit !== visible) return method === 'Poster' ? args[0] : undefined;
+      const scope = explicit || (method === 'Media' || method === 'Poster' || visible === '/home' || args[0] === visible ? visible : '');
+      return visit(scope)[method](...args.slice(0,count));
+    };
   }
   for (const [method, count] of Object.entries({Initial:0,Selected:0,Watch:2,Read:1})) {
     window['hauauGuest' + method] = (...args) => visit(args[count] || '')[method](...args.slice(0, count));

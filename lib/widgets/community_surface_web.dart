@@ -1,7 +1,9 @@
 import 'dart:convert';
+import '../web/avatar_start_slot_web.dart';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'package:web/web.dart' as web;
+import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/widgets.dart';
 
 @JS('hauauPresentAvatarRail')
@@ -27,7 +29,7 @@ class CommunitySurface extends StatefulWidget {
 class _SurfaceState extends State<CommunitySurface> {
   web.HTMLIFrameElement? _frame;
   bool _interactive = true;
-  web.ResizeObserver? _layout;
+  VoidCallback? _cancelAdoption;
   late final web.HTMLIFrameElement? _startupFrame = _findStart();
   String? _pending;
 
@@ -118,7 +120,7 @@ class _SurfaceState extends State<CommunitySurface> {
 
   @override
   void dispose() {
-    _layout?.disconnect();
+    _cancelAdoption?.call();
     web.window.removeEventListener('message', _messages);
     _frame = null;
     super.dispose();
@@ -141,30 +143,25 @@ class _SurfaceState extends State<CommunitySurface> {
         tagName: 'div',
         onElementCreated: (node) {
           final slot = node as web.HTMLElement;
-          _layout = web.ResizeObserver(
-            (() {
-              if (!mounted || !slot.isConnected || slot.clientHeight == 0) {
-                return;
-              }
-              _layout?.disconnect();
-              if (startup.isConnected && slot.has('moveBefore')) {
-                slot.callMethodVarArgs<JSAny?>('moveBefore'.toJS, [
-                  startup,
-                  null,
-                ]);
-              } else {
-                slot.appendChild(startup);
-              }
-              _bind(startup);
-              _pending = startup.dataset['railIntent'];
-              startup.removeAttribute('data-rail-intent');
-              _send(widget.state);
-              if (startup.dataset['openCaption'] == 'true') {
-                startup.removeAttribute('data-open-caption');
-                _handle('{"action":"caption","request":-1}');
-              }
-            }).toJS,
-          )..observe(slot);
+          _cancelAdoption = onAvatarSlotReady(slot, startup, () {
+            if (!mounted) return;
+            if (startup.isConnected && slot.has('moveBefore')) {
+              slot.callMethodVarArgs<JSAny?>('moveBefore'.toJS, [
+                startup,
+                null,
+              ]);
+            } else {
+              slot.appendChild(startup);
+            }
+            _bind(startup);
+            _pending = startup.dataset['railIntent'];
+            startup.removeAttribute('data-rail-intent');
+            _send(widget.state);
+            if (startup.dataset['openCaption'] == 'true') {
+              startup.removeAttribute('data-open-caption');
+              _handle('{"action":"caption","request":-1}');
+            }
+          });
         },
       );
     }
@@ -198,24 +195,43 @@ Widget? startupFanclubPortrait(String? id, String? url, double diameter) {
   );
 }
 
-class _FanclubImage extends StatelessWidget {
+class _FanclubImage extends StatefulWidget {
   const _FanclubImage({super.key, required this.image, required this.diameter});
   final web.HTMLImageElement image;
   final double diameter;
 
   @override
+  State<_FanclubImage> createState() => _FanclubImageState();
+}
+
+class _FanclubImageState extends State<_FanclubImage> {
+  VoidCallback? _cancel;
+  @override
+  void dispose() {
+    _cancel?.call();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) => SizedBox.square(
-    dimension: diameter,
+    dimension: widget.diameter,
     child: HtmlElementView.fromTagName(
       tagName: 'div',
+      hitTestBehavior: PlatformViewHitTestBehavior.transparent,
       onElementCreated: (node) {
         final host = node as web.HTMLElement;
         host.inert = true;
         host.style.pointerEvents = 'none';
         host.setAttribute('aria-hidden', 'true');
-        image.style.cssText =
-            'display:block;width:100%;height:100%;box-sizing:border-box;border:1.5px solid white;border-radius:50%;object-fit:cover';
-        host.appendChild(image);
+        final image = widget.image;
+        _cancel = onAvatarSlotReady(host, image, () {
+          // The surrounding IconButton owns taps, including the image centre.
+          final view = host.closest('flt-platform-view') as web.HTMLElement?;
+          view?.style.pointerEvents = 'none';
+          image.style.cssText =
+              'display:block;width:100%;height:100%;box-sizing:border-box;border:1.5px solid white;border-radius:50%;object-fit:cover';
+          host.appendChild(image);
+        });
       },
     ),
   );

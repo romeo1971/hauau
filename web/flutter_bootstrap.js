@@ -10,4 +10,8 @@ if (/^\d+$/.test(release) && _flutter.buildConfig.builds.some(build =>
 for (const build of _flutter.buildConfig.builds) {
   if (build.mainJsPath) build.mainJsPath += '?v=' + encodeURIComponent(release);
 }
-_flutter.loader.load();
+if (typeof homeVideoStarting !== 'undefined' && homeVideoStarting) {
+  homeVideoStarting.then(() => _flutter.loader.load());
+} else {
+  _flutter.loader.load();
+}

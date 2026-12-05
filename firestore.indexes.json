@@ -1,5 +1,7 @@
 {
   "indexes": [
+    {"collectionGroup":"entries","queryScope":"COLLECTION","fields":[{"fieldPath":"avatarId","order":"ASCENDING"},{"fieldPath":"at","order":"DESCENDING"}]},
+    {"collectionGroup":"ghostRedemptions","queryScope":"COLLECTION","fields":[{"fieldPath":"trackVersion","order":"ASCENDING"},{"fieldPath":"at","order":"ASCENDING"}]},
     {"collectionGroup":"adminCreditGifts","queryScope":"COLLECTION","fields":[{"fieldPath":"action","order":"ASCENDING"},{"fieldPath":"createdAt","order":"DESCENDING"}]},
     {"collectionGroup":"adminCreditGifts","queryScope":"COLLECTION","fields":[{"fieldPath":"createdAt","order":"DESCENDING"},{"fieldPath":"credits","order":"DESCENDING"}]},
     {"collectionGroup":"campaignArtistDirectory","queryScope":"COLLECTION","fields":[{"fieldPath":"nameKey","order":"DESCENDING"},{"fieldPath":"first","order":"DESCENDING"},{"fieldPath":"last","order":"DESCENDING"},{"fieldPath":"nick","order":"DESCENDING"},{"fieldPath":"email","order":"DESCENDING"},{"fieldPath":"login","order":"DESCENDING"},{"fieldPath":"hearts","order":"DESCENDING"}]},
@@ -86,6 +88,10 @@
     }
   ],
   "fieldOverrides": [
+    {"collectionGroup":"audios","fieldPath":"musicRights.kind","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"videos","fieldPath":"musicRights.kind","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"images","fieldPath":"musicRights.kind","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"documents","fieldPath":"musicRights.kind","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"campaignArtistDirectory","fieldPath":"avatar","indexes":[]},
     {"collectionGroup":"campaignArtistFavoriteState","fieldPath":"ids","indexes":[]},
     {"collectionGroup":"galleryUploads","fieldPath":"state","indexes":[

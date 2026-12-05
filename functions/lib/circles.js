@@ -1,0 +1,351 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.circleAction = void 0;
+exports.checkedCircle = checkedCircle;
+exports.chatMembership = chatMembership;
+exports.requireCircleChat = requireCircleChat;
+exports.ghostOffer = ghostOffer;
+const admin = __importStar(require("firebase-admin"));
+const node_crypto_1 = require("node:crypto");
+const https_1 = require("firebase-functions/v2/https");
+const avatarPublication_1 = require("./avatarPublication");
+const mediaPricing_1 = require("./mediaPricing");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
+const ghostWallet_1 = require("./ghostWallet");
+const mediaOfferPreview_1 = require("./mediaOfferPreview");
+const mediaMoment_1 = require("./mediaMoment");
+const denied = () => new https_1.HttpsError('permission-denied', 'Circle unavailable.');
+const changed = () => new https_1.HttpsError('failed-precondition', 'Circle changed. Open it again.');
+const invalid = () => new https_1.HttpsError('invalid-argument', 'Invalid Circle.');
+const points = (v, min, max) => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
+function draftPosts(data) {
+    if (!Array.isArray(data.posts) || !data.posts.length || data.posts.length > 5)
+        throw invalid();
+    const seen = new Set();
+    return data.posts.map((p) => {
+        var _a, _b;
+        if (!p || !['video', 'audio', 'image', 'document'].includes(p.type) || !(0, mediaPricing_1.validMediaId)(p.documentId) ||
+            !points(p.points, 5, 10) || !points((_a = p.redeemPoints) !== null && _a !== void 0 ? _a : 0, 0, Number.MAX_SAFE_INTEGER) ||
+            typeof p.title !== 'string' || !p.title.trim() || p.title.length > 180 ||
+            typeof p.caption !== 'string' || p.caption.length > 1600)
+            throw invalid();
+        const key = (0, mediaPricing_1.mediaKey)([p.type, p.documentId]);
+        if (seen.has(key))
+            throw invalid();
+        seen.add(key);
+        return { type: p.type, documentId: p.documentId, title: p.title.trim(), caption: p.caption.trim(),
+            points: p.points, redeemPoints: (_b = p.redeemPoints) !== null && _b !== void 0 ? _b : 0 };
+    });
+}
+async function source(tx, avatar, post) {
+    var _a;
+    const doc = await tx.get(avatar.ref.collection(mediaPricing_1.mediaFolders[post.type]).doc(post.documentId));
+    if (!doc.exists)
+        throw changed();
+    const offer = (0, mediaPricing_1.storedMediaOffer)(avatar, doc, post.type);
+    if (!offer.releaseRights || offer.bundleOnly || !await (0, mediaMusicLicense_1.permitsMusicSample)(offer))
+        throw denied();
+    let generation = (_a = offer.musicRights) === null || _a === void 0 ? void 0 : _a.sourceGeneration;
+    if (!generation && post.type === 'image') {
+        const path = (0, mediaMoment_1.sourcePath)(offer, offer.mediaUrl);
+        if (!path)
+            throw changed();
+        generation = String((await admin.storage().bucket().file(path).getMetadata())[0].generation);
+        if (!await (0, mediaMusicLicense_1.permitsMusicSample)(offer, generation))
+            throw changed();
+    }
+    const version = (0, mediaPricing_1.mediaKey)([offer.key, offer.mediaUrl, String(offer.sourceCreatedAt.seconds),
+        String(offer.sourceCreatedAt.nanoseconds), generation !== null && generation !== void 0 ? generation : '', doc.get('rightsReceipt')]);
+    return { offer, version, generation };
+}
+// A large file can take longer to probe than Firestore permits an idle transaction.
+async function publicationDurations(avatar, circle, uid, data) {
+    var _a;
+    const posts = draftPosts(data);
+    const files = await avatar.firestore.runTransaction(async (tx) => {
+        var _a;
+        const [owner, draft, live] = await tx.getAll(avatar, avatar.collection('circleDrafts').doc(circle.id), circle);
+        if (owner.get('userId') !== uid || owner.get('deleting'))
+            throw denied();
+        if (((_a = draft.get('edit')) !== null && _a !== void 0 ? _a : 0) !== data.edit)
+            throw changed();
+        return Promise.all(posts.map(async (p) => {
+            var _a;
+            const { offer, version, generation } = await source(tx, owner, p);
+            const path = (0, mediaMoment_1.sourcePath)(offer, offer.mediaUrl);
+            if (!path || !generation)
+                throw new https_1.HttpsError('failed-precondition', 'Verified gallery file required.');
+            const prior = (_a = live.get('posts')) === null || _a === void 0 ? void 0 : _a.find(x => x.version === version);
+            return { path, generation, version, type: p.type, duration: prior === null || prior === void 0 ? void 0 : prior.duration };
+        }));
+    }, { readOnly: true });
+    const durations = new Map();
+    for (const file of files) {
+        if (file.type === 'image' || file.type === 'document') {
+            durations.set(file.version, 0);
+            continue;
+        }
+        const duration = (_a = file.duration) !== null && _a !== void 0 ? _a : await (0, mediaOfferPreview_1.circleMediaDuration)(admin.storage().bucket().file(file.path, { generation: file.generation }), file.type);
+        if (!points(duration, 1, Number.MAX_SAFE_INTEGER))
+            throw changed();
+        durations.set(file.version, duration);
+    }
+    return durations;
+}
+async function manage(tx, avatar, circle, uid, data, durations) {
+    var _a;
+    if (!avatar.exists || avatar.get('deleting') || avatar.get('userId') !== uid)
+        throw denied();
+    const ref = avatar.ref.collection('circleDrafts').doc(circle.id);
+    const [draft, live] = await tx.getAll(ref, circle);
+    if (((_a = draft.get('edit')) !== null && _a !== void 0 ? _a : 0) !== data.edit)
+        throw changed();
+    const active = live.get('active') === true;
+    const edit = data.edit + 1;
+    if (data.action === 'withdraw') {
+        if (!active)
+            throw changed();
+        tx.update(circle, { active: false });
+        tx.update(ref, { active: false, edit });
+        tx.update(avatar.ref, { publishedCircleCount: admin.firestore.FieldValue.increment(-1) });
+        return { id: circle.id, edit };
+    }
+    const posts = draftPosts(data);
+    if (typeof data.title !== 'string' || !data.title.trim() || data.title.length > 180)
+        throw invalid();
+    const title = data.title.trim();
+    const publish = data.action === 'publish';
+    if (publish) {
+        const published = [];
+        for (const p of posts) {
+            const { offer, version } = await source(tx, avatar, p);
+            const duration = durations === null || durations === void 0 ? void 0 : durations.get(version);
+            if (duration === undefined)
+                throw changed();
+            published.push({ ...p, key: offer.key, version, mediaId: offer.mediaId, duration });
+        }
+        const revision = (0, mediaPricing_1.mediaKey)([title, JSON.stringify(published)]);
+        tx.set(circle, { title, posts: published, revision, ownerId: uid, active: true });
+        if (!active)
+            tx.update(avatar.ref, { publishedCircleCount: admin.firestore.FieldValue.increment(1) });
+    }
+    tx.set(ref, { title, posts, edit, active: publish || active });
+    return { id: circle.id, edit };
+}
+function membership(circle, uid) { return circle.collection('members').doc(uid); }
+function checkedCircle(avatar, circle, revision) {
+    if (!(0, avatarPublication_1.isLiveAvatar)(avatar) || circle.get('active') !== true || circle.get('ownerId') !== avatar.get('userId'))
+        throw denied();
+    if (circle.get('revision') !== revision)
+        throw changed();
+    return circle.get('posts');
+}
+async function chatMembership(tx, avatar, uid, id, revision) {
+    if (!(0, mediaPricing_1.validMediaId)(id))
+        throw denied();
+    const ref = avatar.ref.collection('circles').doc(id);
+    const [circle, member] = await tx.getAll(ref, membership(ref, uid));
+    const posts = checkedCircle(avatar, circle, revision);
+    if (member.get('revision') !== revision || member.get('next') !== posts.length ||
+        !(await (0, avatarPublication_1.privateChatDeadline)(avatar, tx)))
+        throw denied();
+    return { member, context: JSON.stringify({ circle: circle.get('title'), posts: posts.map(p => ({ title: p.title, caption: p.caption })) }) };
+}
+async function requireCircleChat(tx, avatar, uid) {
+    const chat = await tx.get(avatar.ref.firestore.collection('avatarUserChats').doc(uid + '_' + avatar.id));
+    const id = chat.get('circleId');
+    if (!(0, mediaPricing_1.validMediaId)(id))
+        throw denied();
+    const circle = await tx.get(avatar.ref.collection('circles').doc(id));
+    return chatMembership(tx, avatar, uid, id, circle.get('revision'));
+}
+async function playbackUrl(offer, duration, generation) {
+    var _a, _b;
+    const path = (0, mediaMoment_1.sourcePath)(offer, offer.mediaUrl);
+    if (!path || !generation)
+        throw changed();
+    const file = admin.storage().bucket().file(path, { generation });
+    const emulator = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
+    if (emulator && /^(localhost|127\.0\.0\.1):\d+$/.test(emulator)) {
+        const [metadata] = await file.getMetadata();
+        const token = String((_b = (_a = metadata.metadata) === null || _a === void 0 ? void 0 : _a.firebaseStorageDownloadTokens) !== null && _b !== void 0 ? _b : '').split(',')[0];
+        if (!token)
+            throw changed();
+        return { url: 'http://' + emulator + '/v0/b/' + file.bucket.name + '/o/' + encodeURIComponent(path) + '?alt=media&token=' + encodeURIComponent(token), validForMs: duration + 600000 };
+    }
+    const validForMs = Math.min(duration + 600000, 6 * 86400000);
+    const [url] = await file.getSignedUrl({ version: 'v4', action: 'read', expires: Date.now() + validForMs, queryParams: { generation } });
+    return { url, validForMs };
+}
+async function participate(tx, avatar, circle, uid, data) {
+    var _a, _b;
+    const posts = checkedCircle(avatar, circle, data.revision);
+    const ref = membership(circle.ref, uid);
+    const member = await tx.get(ref);
+    const current = member.get('revision') === data.revision;
+    const next = current ? member.get('next') : 0;
+    const count = (_a = member.get('answers')) !== null && _a !== void 0 ? _a : 0;
+    const index = Math.min(next, posts.length - 1);
+    const post = posts[index];
+    const priorPosition = current ? (_b = member.get('position')) !== null && _b !== void 0 ? _b : 0 : 0;
+    const staticPost = post.type === 'image' || post.type === 'document';
+    const presented = current && member.get('presentedVersion') === post.version;
+    const rewardId = 'post_' + (0, mediaPricing_1.mediaKey)([avatar.id, post.key]);
+    const media = data.action === 'progress' ? null : await source(tx, avatar, post);
+    if (media && media.version !== post.version)
+        throw changed();
+    if (data.action === 'open' && media) {
+        const offer = media.offer;
+        let owned = false;
+        if (post.redeemPoints > 0) {
+            const purchases = avatar.ref.firestore.collection('users').doc(uid).collection('purchased_media');
+            const receipt = await (0, mediaPricing_1.scopedReceipt)(tx, purchases, offer.key, offer.documentId, offer.sourceCreated, [offer.mediaUrl, ...offer.historicalUrls], offer.sourceCreatedAt);
+            owned = receipt.exists || await (0, mediaPricing_1.legacyOwnership)(tx, await tx.get(purchases.doc(offer.mediaId)), offer, true);
+        }
+        const earned = next >= posts.length || (await tx.get((0, ghostWallet_1.ghostWallet)(uid).collection('entries').doc(rewardId))).exists;
+        const info = { index, next, total: posts.length, title: post.title, caption: post.caption, type: post.type, explicitContent: offer.explicitContent === true,
+            duration: post.duration, position: priorPosition, points: earned ? 0 : post.points, answers: count, mediaId: post.mediaId,
+            documentId: post.documentId, redeemPoints: offer.sellerId === uid ? 0 : post.redeemPoints, revision: data.revision, owned,
+            chatReady: next === posts.length && !!await (0, avatarPublication_1.privateChatDeadline)(avatar, tx) };
+        if (info.chatReady)
+            tx.set(avatar.ref.firestore.collection('avatarUserChats').doc(uid + '_' + avatar.id), { userId: uid, avatarId: avatar.id, circleId: circle.id }, { merge: true });
+        if (!current)
+            tx.set(ref, { revision: data.revision, next: 0, position: 0, answers: count, lease: '', leaseUntil: 0, play: '', presentedVersion: null }, { merge: true });
+        return { ...info, readyAt: presented ? member.get('presentedAt') + 10000 : null, serverNow: Date.now(), version: post.version, ...(data.knownVersion === post.version ? {} : await playbackUrl(offer, post.duration, media.generation)) };
+    }
+    if (!current || data.index !== next || next >= posts.length)
+        throw changed();
+    if (data.action === 'claim') {
+        if (staticPost ? !presented || !Number.isSafeInteger(member.get('presentedAt')) || Date.now() - member.get('presentedAt') < 10000 : priorPosition !== post.duration)
+            throw denied();
+        const record = await (0, ghostWallet_1.prepareGhostEntry)(tx, uid, rewardId, post.points, 'post', { avatarId: avatar.id, circleId: circle.id, postId: post.key });
+        record();
+        tx.update(ref, { next: next + 1, position: 0, play: '', lastAt: 0, presentedVersion: null, presentedAt: null });
+        return { next: next + 1 };
+    }
+    if (staticPost) {
+        if (data.action !== 'presented' || data.version !== post.version)
+            throw denied();
+        const at = presented ? member.get('presentedAt') : Date.now();
+        if (!presented)
+            tx.update(ref, { presentedVersion: post.version, presentedAt: at });
+        return { readyAt: at + 10000, serverNow: Date.now() };
+    }
+    const now = Date.now();
+    if (data.action === 'start') {
+        const play = (0, node_crypto_1.randomUUID)();
+        tx.update(ref, { play, lastAt: now, startedAt: now, startedPosition: priorPosition });
+        return { play, position: priorPosition };
+    }
+    if (data.action !== 'progress' || !data.play || data.play !== member.get('play'))
+        throw changed();
+    const delta = data.position - priorPosition;
+    if (now - member.get('lastAt') > 30000 || !Number.isSafeInteger(data.position) || data.position > post.duration || delta < 0 ||
+        delta > 15000 || delta > now - member.get('lastAt') + 1000 ||
+        data.position - member.get('startedPosition') > now - member.get('startedAt') + 1000)
+        throw changed();
+    if (data.position - member.get('startedPosition') > now - member.get('startedAt'))
+        return { position: priorPosition };
+    if (delta > 0)
+        tx.update(ref, { position: data.position, lastAt: now });
+    return { position: data.position };
+}
+exports.circleAction = (0, https_1.onCall)({ region: 'us-central1', memory: '1GiB', timeoutSeconds: 300, concurrency: 2 }, async ({ auth, data }) => {
+    var _a, _b;
+    if (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.avatarId))
+        throw invalid();
+    const avatar = admin.firestore().collection('avatars').doc(data.avatarId);
+    const uid = ((_b = (_a = auth === null || auth === void 0 ? void 0 : auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) !== 'anonymous' ? auth === null || auth === void 0 ? void 0 : auth.uid : undefined;
+    if (!uid)
+        throw new https_1.HttpsError('unauthenticated', 'Sign in.');
+    if (data.action === 'list' || data.action === 'manageList') {
+        const owner = data.action === 'manageList';
+        return avatar.firestore.runTransaction(async (tx) => {
+            const row = await tx.get(avatar);
+            if (owner ? !uid || !row.exists || row.get('userId') !== uid || row.get('deleting') : !(0, avatarPublication_1.isLiveAvatar)(row))
+                throw denied();
+            let q = avatar.collection(owner ? 'circleDrafts' : 'circles');
+            if (!owner)
+                q = q.where('active', '==', true);
+            q = q.orderBy(admin.firestore.FieldPath.documentId());
+            if (data.after != null) {
+                if (!(0, mediaPricing_1.validMediaId)(data.after))
+                    throw invalid();
+                q = q.startAfter(data.after);
+            }
+            const page = await tx.get(q.limit(21));
+            const rows = page.docs.slice(0, 20);
+            return { items: rows.map(c => owner ? { id: c.id, ...c.data() } :
+                    { id: c.id, title: c.get('title'), total: c.get('posts').length, revision: c.get('revision') }),
+                after: page.size > 20 ? rows[19].id : null };
+        });
+    }
+    if (!(0, mediaPricing_1.validMediaId)(data.circleId))
+        throw invalid();
+    const circle = avatar.collection('circles').doc(data.circleId);
+    const durations = data.action === 'publish' ? await publicationDurations(avatar, circle, uid, data) : undefined;
+    return avatar.firestore.runTransaction(async (tx) => {
+        const owner = await tx.get(avatar);
+        if (data.action === 'voice') {
+            const { member } = await chatMembership(tx, owner, uid, circle.id, data.revision);
+            if (uid !== data.userId || member.get('answers') >= 5)
+                throw denied();
+            return { uid, avatarId: owner.id };
+        }
+        if (['draft', 'publish', 'withdraw'].includes(data.action))
+            return manage(tx, owner, circle, uid, data, durations);
+        if (!['open', 'start', 'progress', 'claim', 'presented'].includes(data.action))
+            throw invalid();
+        return participate(tx, owner, await tx.get(circle), uid, data);
+    });
+});
+async function ghostOffer(tx, uid, offer, data) {
+    if (!(0, mediaPricing_1.validMediaId)(data.circleId))
+        throw denied();
+    const circle = await tx.get(offer.avatar.ref.collection('circles').doc(data.circleId));
+    const posts = checkedCircle(offer.avatar, circle, data.revision);
+    const index = posts.findIndex(p => p.key === offer.key), post = posts[index];
+    if (!post || !post.redeemPoints || post.redeemPoints !== data.expectedGhostPoints)
+        throw changed();
+    const member = await tx.get(membership(circle.ref, uid));
+    if (member.get('revision') !== data.revision || !(member.get('next') >= index))
+        throw denied();
+    const { version } = await source(tx, offer.avatar, post);
+    if (version !== post.version || offer.sellerId === uid)
+        throw denied();
+    return post.redeemPoints;
+}
+//# sourceMappingURL=circles.js.map

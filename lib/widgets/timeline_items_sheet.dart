@@ -13,6 +13,7 @@ import '../services/timeline_cart.dart';
 import '../theme/app_theme.dart';
 import '../web/web_helpers.dart' as web;
 import 'timeline_product_row.dart';
+import 'timeline_ad_slot.dart';
 import 'timeline_cart_sheet.dart';
 
 /// Kept by the avatar view, so closing the sheet does not discard its result.
@@ -413,7 +414,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
     };
     final count = '${loc.t('campaignShop.cart')} (${_cart.count})';
     final selectableRows = rows.where(
-      (item) => !item.bundleOnly && !_cart.coveredByBundle(item),
+      (item) => item.selectable && !_cart.coveredByBundle(item),
     );
     final selectedCount = selectableRows
         .where((item) => _cart.contains(item.key))
@@ -439,6 +440,8 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                   Expanded(
                     child: Text(
                       loc.t('timeline.current'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                   ),
@@ -452,10 +455,33 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                     onPressed: () =>
                         setState(() => _view.listMode = !_view.listMode),
                   ),
-                  TextButton.icon(
-                    icon: const Icon(Icons.shopping_cart_outlined),
-                    label: Text(count),
-                    onPressed: _openCart,
+                  if (_offersUser != null &&
+                      FirebaseAuth.instance.currentUser?.isAnonymous == false)
+                    IconButton(
+                      icon: const Icon(Icons.tune),
+                      tooltip: loc.t('timelineAd.personalize'),
+                      onPressed: () async {
+                        final login = _offersUser!;
+                        await showTimelineAdPreference(context, login);
+                      },
+                    ),
+                  if (FirebaseAuth.instance.currentUser?.isAnonymous != false)
+                    IconButton(
+                      icon: const Icon(Icons.tune),
+                      tooltip: loc.t('campaignShop.privacy'),
+                      onPressed: () => showGuestMeasurement(context),
+                    ),
+                  Flexible(
+                    flex: 2,
+                    child: TextButton.icon(
+                      icon: const Icon(Icons.shopping_cart_outlined),
+                      label: Text(
+                        count,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      onPressed: _openCart,
+                    ),
                   ),
                 ],
               ),
@@ -599,7 +625,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                                 showBothPrices: true,
                                 selected: _cart.contains(single.key),
                                 onSelect:
-                                    single.bundleOnly ||
+                                    !single.selectable ||
                                         _cart.coveredByBundle(single)
                                     ? null
                                     : (value) => _cart.select([single], value),
@@ -610,7 +636,7 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                             showBothPrices: true,
                             selected: selected,
                             onSelect:
-                                item.bundleOnly || _cart.coveredByBundle(item)
+                                !item.selectable || _cart.coveredByBundle(item)
                                 ? null
                                 : (value) => _cart.select([item], value),
                             onRemove: !selected

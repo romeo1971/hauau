@@ -160,6 +160,24 @@ async function scenario(){
   const ad=el('ownerAds').querySelector('form');const amounts=ad.querySelectorAll('input[type=number]');
   check(amounts.length===3&&Math.round([...amounts].reduce((n,i)=>n+i.valueAsNumber,0)*100)===50000,'Drei Plattformbudgets');
   check(!ad.querySelector('input[type=checkbox]').checked&&!ad.checkValidity(),'Buchung ohne Einwilligung gesperrt');
+  const timeline=el('ownerAds').querySelectorAll('details')[1];
+  timeline.querySelector('summary').click();
+  await wait(()=>timeline.querySelector('form'),'Timeline-Werbung öffnen');
+  const form=timeline.querySelector('form');
+  form.requestSubmit();
+  await wait(()=>timeline.querySelector('section h3')?.textContent==='Testtrack'&&!timeline.querySelector('fieldset').disabled,'Werbeentwurf gespeichert');
+  const blocked=Array.from(timeline.querySelectorAll('section')).find(section=>section.querySelector('h3').textContent==='Alter Track');
+  const replacement=blocked.querySelector('select');replacement.value='1';
+  const resume=Array.from(blocked.querySelectorAll('button')).find(b=>b.textContent==='Fortsetzen');
+  resume.click();resume.click();
+  await wait(()=>Array.from(timeline.querySelectorAll('section')).some(section=>section.querySelector('h3').textContent==='Ersatztrack'&&section.textContent.includes('125 / 1.000')),'Bezahltes Paket mit Ersatztrack fortgesetzt');
+  const draftSection=Array.from(timeline.querySelectorAll('section')).find(section=>section.querySelector('h3').textContent==='Testtrack');
+  [...draftSection.querySelectorAll('button')].find(b=>b.textContent==='Auswertung').click();
+  await wait(()=>timeline.querySelector('meter')?.value===2,'Tagesdiagramm öffnen');
+  check(timeline.textContent.includes('0,00')&&timeline.textContent.includes('Zuordnung von Geldkäufen ist offen'),'Ghost-Betrag und offene Kaufzuordnung');
+  const editAd=[...timeline.querySelectorAll('button')].find(b=>b.textContent==='Entwurf bearbeiten');
+  editAd.click();
+  await wait(()=>timeline.querySelector('form select').value==='0','Gespeicherte Werbedatei wieder öffnen');
   check(el('saveDraft').hidden,'Gespeicherter Entwurf blendet Sichern aus');
   const savedTitle = el('pageTitle').value;
   set('pageTitle','Vorübergehende Änderung');set('pageTitle',savedTitle);
@@ -692,6 +710,9 @@ function fixture(mode){
     drafts.set('other-server-page',{id:'other-server-page',revision:1,publishedRevision:0,avatarId:'a',
       design:{title:'Server hat Vorrang',language:'de',look:{scene:'coast'}},items:[null],includeQuestions:false});
   }
+  let timelineDraft;
+  const booked={id:'paid',item:'Alter Track',state:'blocked',packageSize:1000,remaining:875,quote:{cents:1500},
+    spent:1500,metrics:{view:125},start:Date.UTC(2030,0,10),slot:0,creativeRevision:0};
   function request({name,input}){
     calls.push({name,input});
     if(mode==='admin'&&name==='getMediaOfferPreview')return {url:'/campaign-art/theme-3.png'};
@@ -703,6 +724,22 @@ function fixture(mode){
     if(name==='avatarPreparedContent'&&input.action==='list')return {items:input.scope?rows(input.avatarId)[0].questions:[]};
     if(name==='getPublicAvatars')return {items:[{id:input.id,firstName:'Privater Kontoname',firstNamePublic:false,nicknamePublic:true,nickname:'Küstenfreund'}]};
     if(name==='paidPromotion'&&input.action==='creatorAdStatus')return {price:{count:2,budget:50000,fee:3800,net:53800,revision:'1'},publishedRevision:1,booking:null};
+    if(name==='timelineAdAction'){
+      if(input.action==='list')return {revision:1,tracks:[{name:'Testtrack',slot:0,version:'v1'},{name:'Ersatztrack',slot:1,version:'v2'}],
+        rows:timelineDraft?[timelineDraft,booked]:[booked],quote:{cents:1500},next:null};
+      if(input.action==='reactivate'){
+        assert.equal(booked.state,'blocked');
+        assert.deepEqual([input.id,input.revision,input.previous,input.version,input.slot],['paid',1,0,'v2',1]);
+        Object.assign(booked,{state:'active',creativeRevision:1,item:'Ersatztrack',slot:1});return {state:'active'};
+      }
+      if(input.action==='report'){
+        assert.match(input.from,/^\d{4}-\d{2}-\d{2}$/);assert.match(input.to,/^\d{4}-\d{2}-\d{2}$/);
+        return {days:[{date:'2030-01-10',view:2,reach:1}],ghostCount:1,ghostRevenueCents:0,next:null};
+      }
+      assert.equal(input.action,'save');assert.equal(input.packageSize,1000);assert.equal(input.slot,0);
+      timelineDraft={...input,item:'Testtrack',start:Date.now(),signature:'saved',state:'draft',metrics:{},spent:0,returned:0};
+      return {id:input.id,signature:'saved'};
+    }
     assert.equal(name,'promotionAction');
     if(['creatorPreviewTranslation','previewTranslation'].includes(input.action)){
       if(input.action==='creatorPreviewTranslation')assert.equal(drafts.get(input.id)?.revision,input.revision);

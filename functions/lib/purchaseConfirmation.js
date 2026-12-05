@@ -39,6 +39,7 @@ exports.purchaseContract = purchaseContract;
 exports.confirmedTerms = confirmedTerms;
 exports.queueCartConfirmation = queueCartConfirmation;
 exports.queueSingleConfirmation = queueSingleConfirmation;
+exports.queueTimelineBookingConfirmation = queueTimelineBookingConfirmation;
 exports.confirmationMessage = confirmationMessage;
 exports.deliverConfirmation = deliverConfirmation;
 const admin = __importStar(require("firebase-admin"));
@@ -48,11 +49,14 @@ const node_path_1 = require("node:path");
 const firestore_1 = require("firebase-functions/v2/firestore");
 const scheduler_1 = require("firebase-functions/v2/scheduler");
 const params_1 = require("firebase-functions/params");
-const config_1 = require("./config");
+const logger_1 = require("firebase-functions/logger");
+const invoiceBasis_1 = require("./invoiceBasis");
 const queue = 'purchaseConfirmationMail';
-const mailSecret = (0, params_1.defineSecret)('HAUAU_TRANSACTIONAL_MAIL');
+const mailSecret = (0, params_1.defineSecret)('BREVO_API_KEY');
+const senderEmail = 'struppihauau@gmail.com';
 const leaseMs = 120000;
-const retryWindow = 23 * 3600000;
+// Allow time for the network request inside Brevo's deduplication window.
+const retryWindow = 14 * 60000;
 const hash = (value) => (0, node_crypto_1.createHash)('sha256').update(value).digest('hex');
 const clean = (value) => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]+/g, ' ').trim() : '';
 const address = (v) => typeof v === 'string' && v.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v) ? v : undefined;
@@ -108,15 +112,22 @@ function queueCartConfirmation(tx, ref, cart, paidAt, checkoutEmail) {
     const email = address(checkoutEmail);
     const orderedAt = (_k = (_j = cart.createdAt) === null || _j === void 0 ? void 0 : _j.toMillis) === null || _k === void 0 ? void 0 : _k.call(_j);
     enqueue(tx, ref, { order: ref.id, paidAt, ...(Number.isSafeInteger(orderedAt) && { orderedAt }), method: cart.method, currency: cart.currency, total: cart.total, entries, uid: (_l = cart.uid) !== null && _l !== void 0 ? _l : null,
-        ...(cart.contractSnapshot && { contract: cart.contractSnapshot }), ...(!cart.uid && email && { checkoutEmail: email }) });
+        ...(cart.contractSnapshot && { contract: cart.contractSnapshot }), ...(email && { checkoutEmail: email }) });
 }
-function queueSingleConfirmation(tx, ref, uid, invoice, method, title, contract) {
+function queueSingleConfirmation(tx, ref, uid, invoice, method, title, contract, delivery, checkoutEmail) {
     if (!invoice.totalCents)
         return;
     const consent = invoice.deliveryConsent;
     const total = method === 'stripe' && invoice.currency === 'JPY' ? invoice.totalCents / 100 : invoice.totalCents;
     const item = { seller: invoice.seller, title, amount: total, ...(consent && { consent: { text: consent.text, at: consent.acceptedMs } }) };
-    enqueue(tx, ref, { order: invoice.invoiceNumber, uid, paidAt: invoice.dateMs, method, currency: invoice.currency, total, entries: [item], ...(contract && { contract }) });
+    const email = address(checkoutEmail);
+    enqueue(tx, ref, { order: invoice.invoiceNumber, uid, paidAt: invoice.dateMs, method, currency: invoice.currency, total, entries: [item], ...(contract && { contract }), ...(delivery && { delivery }), ...(email && { checkoutEmail: email }) });
+}
+function queueTimelineBookingConfirmation(tx, ref, uid, total, track, paidAt, contract) {
+    const title = 'Timeline-Werbung · 1.000 Einblendungen · ' + track + ' · Paketpreis ' + (total / 100).toFixed(2) + ' EUR';
+    const consent = { text: 'Ich akzeptiere die AGB und beauftrage den sofortigen Start der Werbung.', at: paidAt };
+    enqueue(tx, ref, { order: ref.id, uid, orderedAt: paidAt, paidAt, method: 'credits', currency: 'EUR', total, contract,
+        entries: [{ seller: (0, invoiceBasis_1.company)(), title, amount: total, consent }] });
 }
 function confirmationMessage(c, to, from) {
     var _a, _b, _c;
@@ -146,43 +157,59 @@ function confirmationMessage(c, to, from) {
         const declarations = new Set(entries.filter(e => e.consent).map(e => 'Am ' + date(e.consent.at) + ' (UTC) bestätigt: ' + clean(e.consent.text)));
         lines.push(...declarations, '');
     }
+    if (c.delivery)
+        lines.push('Dein White Label: ' + c.delivery.download, 'Deine Rechnung findest du im Anhang. Titel, Künstler und offizieller Download stehen ab dem VÖ-Termin unter Momente → GHOST REVEAL bereit.', '');
     if (c.contract)
         lines.push('Vertragsbedingungen bei der Bestellung', c.contract.terms);
     return { from, to, subject: 'hauau – Kaufbestätigung ' + c.order, text: lines.join('\n') };
 }
 function provider() {
-    if (process.env.FUNCTIONS_EMULATOR === 'true' || process.env.FIRESTORE_EMULATOR_HOST || (0, config_1.activeProjectId)() === 'hauau-dev') {
+    if (process.env.FUNCTIONS_EMULATOR === 'true' || process.env.FIRESTORE_EMULATOR_HOST) {
         return { from: 'simulation@hauau.invalid', simulation: true, async send(id) { return 'simulation_' + id; } };
     }
-    const config = JSON.parse(mailSecret.value());
-    if (!address(config.from) || typeof config.apiKey !== 'string' || !config.apiKey.startsWith('re_'))
-        throw Error('Mailversand nicht konfiguriert.');
-    return { from: config.from, async send(id, message) {
-            const response = await fetch('https://api.resend.com/emails', { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
-                headers: { 'Authorization': 'Bearer ' + config.apiKey, 'Content-Type': 'application/json', 'Idempotency-Key': (0, config_1.activeProjectId)() + '/order/' + id },
-                body: JSON.stringify(message) });
-            if (!response.ok)
+    const apiKey = mailSecret.value();
+    if (!apiKey)
+        throw Error('Brevo-Schlüssel fehlt.');
+    return { from: senderEmail, async send(_id, message, idempotencyKey, attachment) {
+            const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+                method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20000),
+                headers: { 'api-key': apiKey, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({
+                    sender: { name: 'hauau', email: message.from }, replyTo: { email: message.from }, to: [{ email: message.to }],
+                    subject: message.subject, textContent: message.text, headers: { IdempotencyKey: idempotencyKey }, ...(attachment && { attachment: [attachment] }),
+                }),
+            });
+            if (!response.ok) {
+                (0, logger_1.warn)('Brevo hat die Kaufbestätigung abgelehnt.', { httpStatus: response.status });
                 throw Error('Mailprovider HTTP ' + response.status);
+            }
             const data = await response.json();
-            if (!data.id)
-                throw Error('Mailprovider ohne Beleg.');
-            return data.id;
+            if (typeof data.messageId !== 'string' || !data.messageId)
+                throw Error('Brevo ohne Versandbeleg.');
+            return data.messageId;
         } };
 }
 async function deliverConfirmation(ref, transport) {
-    var _a;
+    var _a, _b;
     const db = ref.firestore, now = Date.now();
     const claimed = await db.runTransaction(async (tx) => {
+        var _a;
         const doc = await tx.get(ref), job = doc.data();
         if (!job || !['pending', 'sending'].includes(job.state) || job.nextAttemptAt > now)
             return;
+        if ((job.firstDispatchAt || job.message) && !job.brevoIdempotencyKey) {
+            // An earlier transport may already have accepted this order.
+            tx.update(ref, { state: 'review', reason: 'previous_provider_dispatch', nextAttemptAt: admin.firestore.FieldValue.delete() });
+            return;
+        }
         if (job.firstDispatchAt && job.firstDispatchAt + retryWindow <= now) {
             tx.update(ref, { state: 'review', reason: 'provider_idempotency_window', nextAttemptAt: admin.firestore.FieldValue.delete() });
             return;
         }
         const attempts = job.attempts + 1;
-        tx.update(ref, { state: 'sending', attempts, nextAttemptAt: now + leaseMs });
-        return { confirmation: job.confirmation, message: job.message, attempts };
+        const idempotencyKey = (_a = job.brevoIdempotencyKey) !== null && _a !== void 0 ? _a : (0, node_crypto_1.randomUUID)();
+        tx.update(ref, { state: 'sending', attempts, brevoIdempotencyKey: idempotencyKey, nextAttemptAt: now + leaseMs });
+        return { confirmation: job.confirmation, message: job.message, attempts, idempotencyKey, firstDispatchAt: job.firstDispatchAt };
     });
     if (!claimed)
         return;
@@ -191,27 +218,45 @@ async function deliverConfirmation(ref, transport) {
         let message = claimed.message;
         if (!message) {
             const { confirmation } = claimed;
-            const verified = confirmation.uid ? address((_a = confirmation.contract) === null || _a === void 0 ? void 0 : _a.orderEmail) : undefined;
-            const user = confirmation.uid && !verified ? await admin.auth().getUser(confirmation.uid) : null;
-            const email = confirmation.uid ? (verified !== null && verified !== void 0 ? verified : ((user === null || user === void 0 ? void 0 : user.emailVerified) && !user.disabled ? address(user.email) : undefined)) : address(confirmation.checkoutEmail);
+            const recipient = (_b = (confirmation.uid ? address((_a = confirmation.contract) === null || _a === void 0 ? void 0 : _a.orderEmail) : undefined)) !== null && _b !== void 0 ? _b : address(confirmation.checkoutEmail);
+            const user = confirmation.uid && !recipient ? await admin.auth().getUser(confirmation.uid) : null;
+            const email = recipient !== null && recipient !== void 0 ? recipient : ((user === null || user === void 0 ? void 0 : user.emailVerified) && !user.disabled ? address(user.email) : undefined);
             if (!email)
                 throw Error('Verifizierte Bestelladresse fehlt.');
             message = confirmationMessage(confirmation, email, adapter.from);
-            const frozen = message;
-            const saved = await db.runTransaction(async (tx) => {
-                const job = (await tx.get(ref)).data();
-                if ((job === null || job === void 0 ? void 0 : job.state) !== 'sending' || job.attempts !== claimed.attempts)
-                    return false;
-                tx.update(ref, { message: frozen, firstDispatchAt: Date.now() });
-                return true;
-            });
-            if (!saved)
-                return;
         }
-        const id = await adapter.send(ref.id, message);
-        await ref.update({ state: adapter.simulation ? 'simulated' : 'accepted', providerId: id, acceptedAt: admin.firestore.FieldValue.serverTimestamp(), nextAttemptAt: admin.firestore.FieldValue.delete() });
+        let attachment;
+        const order = claimed.confirmation;
+        if (order.delivery && order.uid) {
+            const { ensurePurchaseInvoice } = await Promise.resolve().then(() => __importStar(require('./invoiceGenerator')));
+            const invoice = await ensurePurchaseInvoice(order.uid, order.delivery.invoiceTransaction);
+            const [pdf] = await admin.storage().bucket().file(invoice.invoicePdfPath).download();
+            attachment = { name: invoice.invoiceNumber + '.pdf', content: pdf.toString('base64') };
+        }
+        const frozen = message;
+        const ready = await db.runTransaction(async (tx) => {
+            var _a;
+            const job = (await tx.get(ref)).data();
+            if ((job === null || job === void 0 ? void 0 : job.state) !== 'sending' || job.attempts !== claimed.attempts)
+                return false;
+            if (job.firstDispatchAt && Date.now() >= job.firstDispatchAt + retryWindow) {
+                tx.update(ref, { state: 'review', reason: 'provider_idempotency_window', nextAttemptAt: admin.firestore.FieldValue.delete() });
+                return false;
+            }
+            tx.update(ref, { message: frozen, firstDispatchAt: (_a = job.firstDispatchAt) !== null && _a !== void 0 ? _a : Date.now() });
+            return true;
+        });
+        if (!ready)
+            return;
+        const id = await adapter.send(ref.id, message, claimed.idempotencyKey, attachment);
+        await db.runTransaction(async (tx) => {
+            const job = (await tx.get(ref)).data();
+            if ((job === null || job === void 0 ? void 0 : job.state) !== 'sending' || job.attempts !== claimed.attempts)
+                return;
+            tx.update(ref, { state: adapter.simulation ? 'simulated' : 'accepted', providerId: id, acceptedAt: admin.firestore.FieldValue.serverTimestamp(), nextAttemptAt: admin.firestore.FieldValue.delete() });
+        });
     }
-    catch (_b) {
+    catch (_c) {
         await db.runTransaction(async (tx) => {
             const job = (await tx.get(ref)).data();
             if ((job === null || job === void 0 ? void 0 : job.state) !== 'sending' || job.attempts !== claimed.attempts)

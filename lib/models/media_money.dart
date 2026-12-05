@@ -49,6 +49,10 @@ double? parseMediaPrice(String text) {
   return (amount * 100).roundToDouble() <= maxSafeCents ? amount : null;
 }
 
+bool requiresLicensedCardPayment(Map<String, dynamic>? occurrence) =>
+    occurrence?['licensedDownload'] == true ||
+    occurrence?['musicTdmReserved'] == true;
+
 bool mediaCardAvailable(
   num price,
   String? currency, {

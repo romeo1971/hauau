@@ -43,7 +43,7 @@ const libraryDelivery_1 = require("./libraryDelivery");
 const chunkSize = 1024 * 1024;
 const invalid = () => new functions.https.HttpsError('permission-denied', 'Download für dieses Konto nicht verfügbar.');
 async function campaignFile(uid, data, reserveTdm) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d, _e;
     if (data.action === 'resolve')
         return { page: await (0, libraryDelivery_1.resolveLibraryFile)(uid, data) };
     if (!/^[a-f0-9]{64}$/.test(data.order) || !Number.isSafeInteger(data.index) || data.index < 0)
@@ -57,6 +57,7 @@ async function campaignFile(uid, data, reserveTdm) {
             throw invalid();
     };
     let saleId = order.id + '_' + data.index, momentId = saleId;
+    let licenseCountry = stored.get('licenseCountry'), licensePaidAt = stored.get('paidAt');
     let line = (_b = (_a = stored.data()) === null || _a === void 0 ? void 0 : _a.lines) === null || _b === void 0 ? void 0 : _b[data.index], source;
     if (stored.exists) {
         checkClaim(stored);
@@ -72,8 +73,8 @@ async function campaignFile(uid, data, reserveTdm) {
             if (!source || source.uid !== uid || data.index !== 0)
                 throw invalid();
             momentId = source.momentId;
-            saleId = order.id;
-            line = { mediaName: source.name };
+            saleId = (_c = source.saleId) !== null && _c !== void 0 ? _c : order.id;
+            line = { mediaName: source.name, musicLicense: source.musicLicense };
         }
         else {
             if (data.index !== 0 || single.userId !== uid || single.fulfilled !== true || single.staged !== true ||
@@ -86,13 +87,17 @@ async function campaignFile(uid, data, reserveTdm) {
                 throw invalid();
             saleId = single.sessionId;
             momentId = single.sessionId;
+            licenseCountry = single.licenseCountry;
+            licensePaidAt = single.licensePaidAt;
             line = { stage: order.id, mediaName: single.mediaName, musicLicense: single.musicLicense };
         }
     }
-    if (line.musicLicense)
+    const license = !source && ((_d = line.musicLicense) === null || _d === void 0 ? void 0 : _d.schema) === 'society-download-v1'
+        ? (0, mediaMusicLicense_1.musicTermsForCountry)(line.musicLicense, licenseCountry, licensePaidAt) : line.musicLicense;
+    if ((0, mediaMusicLicense_1.isGemaReservation)(license))
         reserveTdm === null || reserveTdm === void 0 ? void 0 : reserveTdm();
     const delivery = order.collection('downloads').doc(String(data.index));
-    const file = admin.storage().bucket().file((_c = source === null || source === void 0 ? void 0 : source.path) !== null && _c !== void 0 ? _c : 'protectedMediaCheckout/' + line.stage + '/original');
+    const file = admin.storage().bucket().file((_e = source === null || source === void 0 ? void 0 : source.path) !== null && _e !== void 0 ? _e : 'protectedMediaCheckout/' + line.stage + '/original');
     if (data.action === 'begin') {
         const [meta] = await file.getMetadata();
         const size = Number(meta.size), generation = String(meta.generation);
@@ -150,8 +155,8 @@ async function campaignFile(uid, data, reserveTdm) {
             if (!state.completed) {
                 const moment = db.doc('users/' + uid + '/moments/' + momentId), exists = await tx.get(moment);
                 const receipt = (source === null || source === void 0 ? void 0 : source.receiptId) ? await tx.get(db.doc('users/' + uid + '/purchased_media/' + source.receiptId)) : null;
-                if (line.musicLicense)
-                    (0, mediaMusicLicense_1.recordMusicDownload)(tx, line.musicLicense, saleId, state.attempt, state.size, (_a = state.issuedAt) !== null && _a !== void 0 ? _a : Date.now(), true);
+                if (license)
+                    (0, mediaMusicLicense_1.recordMusicDownload)(tx, license, saleId, state.attempt, state.size, (_a = state.issuedAt) !== null && _a !== void 0 ? _a : Date.now(), true);
                 tx.update(delivery, { completed: true, count: state.count + 1 });
                 tx.create(completed, { uid, order: order.id, index: data.index, saleId, momentId, name: line.mediaName,
                     path: file.name, bytes: state.size, generation: state.generation, basis: (_b = source === null || source === void 0 ? void 0 : source.basis) !== null && _b !== void 0 ? _b : 'checkout_original',
@@ -181,9 +186,9 @@ async function campaignFile(uid, data, reserveTdm) {
             throw invalid();
         if (state.next === offset) {
             const now = Date.now();
-            const issued = !!line.musicLicense && end === state.size;
+            const issued = !!license && end === state.size;
             if (issued)
-                (0, mediaMusicLicense_1.recordMusicDownload)(tx, line.musicLicense, saleId, state.attempt, state.size, now, false);
+                (0, mediaMusicLicense_1.recordMusicDownload)(tx, license, saleId, state.attempt, state.size, now, false);
             tx.update(delivery, { next: end, expires: now + 3600000, ...(issued && { issuedAt: now }) });
         }
     });

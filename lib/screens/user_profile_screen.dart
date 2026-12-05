@@ -1267,8 +1267,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       if (profile == null || _profile?.uid != user.uid) return;
       final alreadyDeclared =
           profile['sellerDeclaration']?['version'] == 'seller-professional-v1';
-      if (!alreadyDeclared ||
-          profile['sellerDeclaration']?['feeVersion'] != sellerFeeVersion) {
+      if (!alreadyDeclared || !hasStandardSellerFeeConsent(profile)) {
         final saved = await editSellerInformation(
           context,
           user.uid,

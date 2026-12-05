@@ -33,6 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.libraryRef = void 0;
 exports.libraryPage = libraryPage;
 exports.savedLibraryOriginal = savedLibraryOriginal;
 exports.registerLibraryOriginal = registerLibraryOriginal;
@@ -44,12 +45,13 @@ const mediaPricing_1 = require("./mediaPricing");
 const collection = 'mediaLibraryDeliveries';
 const libraryRef = (uid, moment) => admin.firestore().collection(collection)
     .doc((0, mediaPricing_1.mediaKey)(['library-original', uid, moment]));
+exports.libraryRef = libraryRef;
 function libraryPage(id) { return '/promotion.html?order=' + id + '&file=0'; }
-async function savedLibraryOriginal(uid, moment) { return (await libraryRef(uid, moment).get()).data(); }
+async function savedLibraryOriginal(uid, moment) { return (await (0, exports.libraryRef)(uid, moment).get()).data(); }
 async function registerLibraryOriginal(uid, momentId, path, meta, name, basis, priorCount = 0, maxDownloads = 5, receiptId) {
     if (!meta.generation || !meta.crc32c || !Number.isSafeInteger(Number(meta.size)))
         throw Error('Unvollständige Dateiinformationen.');
-    const ref = libraryRef(uid, momentId);
+    const ref = (0, exports.libraryRef)(uid, momentId);
     await ref.firestore.runTransaction(async (tx) => {
         const saved = await tx.get(ref);
         if (saved.exists) {
@@ -68,7 +70,7 @@ async function registerLibraryOriginal(uid, momentId, path, meta, name, basis, p
 }
 async function libraryClaim(uid, id) {
     const row = await admin.firestore().collection(collection).doc(id).get();
-    return row.get('uid') === uid ? { order: id, items: [{ index: 0, name: row.get('name') }] } : null;
+    return row.get('uid') === uid ? { order: id, items: [{ index: 0, name: row.get('name'), ...(row.get('musicLicense.schema') === 'gema-single-v1' && { musicTdmReserved: true }) }] } : null;
 }
 async function resolveLibraryFile(uid, data) {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j;
@@ -99,7 +101,7 @@ async function resolveLibraryFile(uid, data) {
     const r = receipt.data(), momentId = (_d = r.momentId) !== null && _d !== void 0 ? _d : (data.collection === 'moments' ? data.id : (_e = r.stripeSessionId) !== null && _e !== void 0 ? _e : receipt.id);
     if (!(0, mediaPricing_1.validMediaId)(momentId))
         return null;
-    const existing = await libraryRef(uid, momentId).get();
+    const existing = await (0, exports.libraryRef)(uid, momentId).get();
     if (existing.exists)
         return libraryPage(existing.id);
     if (r.deliveryEvidenceVersion === 1)

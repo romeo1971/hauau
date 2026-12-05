@@ -20,6 +20,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
   <!-- hauau-firebase-release -->
+  <script src="avatar-playback-v1.js"></script>
   <script>
     const initialRoute = location.hash.split('?')[0];
     const sectionLabels = {
@@ -85,7 +86,69 @@
         return id && !id.includes('/') ? id : '';
       } catch (_) { return ''; }
     }
-    const avatarStartup = publicAvatarVisit() || initialRoute === '#/avatar-chat';
+    function memberHomeLogin() {
+      if (!['', '#', '#/', '#/home'].includes(location.hash.split('?')[0]) || !returningAvatarMember()) return '';
+      try {
+        const project = JSON.parse(document.getElementById('hauau-firebase-release').textContent).options.projectId;
+        const {uid,login} = JSON.parse(localStorage.getItem('hauau.profile.login.' + project));
+        return JSON.stringify({project,uid,login});
+      } catch (_) { return ''; }
+    }
+    function avatarStartupScope() { return publicAvatarVisit() || (memberHomeLogin() ? '/home' : ''); }
+    // Warm only the existing local clip. Publication must still be confirmed
+    // by the feed worker before this detached decoder can enter the page.
+    function homePlaybackSeconds(media) {
+      const elapsed = (Date.now() - media.playingAt) / 1000;
+      if (elapsed >= 0 && elapsed < 1 && Number.isFinite(media.duration) && media.duration > 0 && media.rate > 0) {
+        return (media.seconds + elapsed * media.rate) % media.duration;
+      }
+      return media.seconds;
+    }
+    function preloadHomeClip() {
+      if (performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
+      try {
+        const binding = JSON.parse(document.getElementById('hauau-firebase-release').textContent);
+        const scope = avatarStartupScope();
+        if (!scope && initialRoute !== '#/explore') return;
+        const login = avatarPlayback.login(binding.options.projectId);
+        const saved = avatarPlayback.read(binding,scope,login);
+        const media = saved?.media;
+        if (!media || (media.account ?? null) !== login || media.photos || !media.video || !Number.isFinite(media.seconds) ||
+            (scope && scope !== '/home' && media.id !== scope) ||
+            media.id !== saved.selected || !saved.revision || media.revision !== saved.revision ||
+            !media.decoderUrl?.startsWith('blob:' + location.origin + '/')) return;
+        const elapsed = (Date.now() - media.playingAt) / 1000;
+        if (!(elapsed >= 0 && elapsed < 1 && media.duration > 0 && media.rate > 0)) return;
+        const video = document.createElement('video');
+        video.muted = video.defaultMuted = video.playsInline = video.loop = true;
+        video.preload = 'auto';
+        const warm = {video, login, id:media.id, url:media.video, revision:media.revision,
+          objectUrl:media.decoderUrl, seconds:media.seconds};
+        video.addEventListener('loadedmetadata', () => {
+          warm.seconds = homePlaybackSeconds(media);
+          video.currentTime = warm.seconds;
+          video.play().catch(() => {});
+        }, {once:true});
+        video.src = media.decoderUrl;
+        return warm;
+      } catch (_) { return; }
+    }
+    let warmHomeClip = preloadHomeClip();
+    // Let the warm local decoder present the first frame before Dart starts
+    // on the main thread. A slow or revoked clip must never hold up the app.
+    const homeVideoStarting = warmHomeClip && new Promise(resolve => {
+      const video = warmHomeClip.video;
+      const timer = setTimeout(done, 180);
+      function done() {
+        clearTimeout(timer);
+        video.removeEventListener('playing', done);
+        video.removeEventListener('error', done);
+        resolve();
+      }
+      video.addEventListener('playing', done, {once:true});
+      video.addEventListener('error', done, {once:true});
+    });
+    const avatarStartup = avatarStartupScope() || initialRoute === '#/avatar-chat';
     if (avatarStartup) {
       const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
       if (config) {
@@ -108,12 +171,22 @@
         }
       }
     }
-    if (publicAvatarVisit() || sectionLabels[initialRoute] || ['#/media-gallery', '#/avatar-list', '#/home', '#/explore'].includes(initialRoute)) {
+    if (avatarStartupScope()) {
+      document.documentElement.classList.add('hauau-public-avatar-start');
+    } else if (sectionLabels[initialRoute] || ['#/media-gallery', '#/avatar-list', '#/home', '#/explore'].includes(initialRoute)) {
       document.documentElement.style.backgroundColor = '#000';
     }
   </script>
-  <script src="hero-media-start.js?v=10"></script>
-  <script src="guest-discovery-start.js?v=22"></script>
+  <style>
+      /* Initial frame of ResponsiveContentWrapper's corner-to-corner app gradient. */
+      html.hauau-public-avatar-start:not(:has(flutter-view)), html.hauau-public-avatar-start:has(#home-start[data-public-avatar]),
+      #home-start[data-public-avatar][data-handoff]::before, body:has(> #home-start[data-public-avatar]), #section-start, #home-start, .hauau-avatar-list {
+        background:linear-gradient(to bottom right,#c571e0,#ff2ec8 33%,#10dffe 66%,#b69ff1);
+        background:linear-gradient(atan2(100vw,-100vh) in srgb,#c571e0,#ff2ec8 33%,#10dffe 66%,#b69ff1);
+      }
+  </style>
+  <script src="hero-media-start.js?v=14"></script>
+  <script src="guest-discovery-start.js?v=35"></script>
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
   <meta name="description" content="hauau - HOW•ARE•U - Your AI Assistant.">
 
@@ -129,11 +202,6 @@
 
   <style>
       html.hauau-image-scroll { overscroll-behavior-x: none; }
-      /* Initial frame of ResponsiveContentWrapper's corner-to-corner app gradient. */
-      #section-start, #home-start, .hauau-avatar-list {
-        background:linear-gradient(to bottom right,#c571e0,#ff2ec8 33%,#10dffe 66%,#b69ff1);
-        background:linear-gradient(atan2(100vw,-100vh) in srgb,#c571e0,#ff2ec8 33%,#10dffe 66%,#b69ff1);
-      }
       #section-start { position:fixed; inset:0; z-index:10; color:white; font:16px 'Plus Jakarta Sans',sans-serif; }
       #section-start main { max-width:430px; height:100%; background:black; margin:auto; }
       #section-start header { height:56px; display:grid; grid-template-columns:56px 1fr 56px; align-items:center; text-align:center; font-size:20px; }
@@ -184,23 +252,42 @@
       #home-start [data-guest-preview] img:not([src]) { visibility:hidden; }
       #home-start [data-guest-preview] footer { position:absolute; inset:auto 0 0; padding:24px 60px 10px 12px; background:linear-gradient(transparent,#000b); }
       #home-start [data-guest-preview] span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
-      #home-start [data-home-menu] { z-index:1; }
+      #home-start [data-home-menu] { z-index:2; }
+      [data-avatar-tools] { --tool-width:40px; position:absolute; inset-block-start:0; inset-inline-end:0; height:56px; display:grid; grid-template-columns:repeat(3,var(--tool-width)) 58px; align-items:center; pointer-events:none; }
+      #home-start [data-avatar-tools] { z-index:2; inset-block-start:env(safe-area-inset-top,0px); }
+      [data-avatar-tools][hidden], [data-avatar-tools] [hidden], [data-avatar-tools]:not([data-photos]) [data-video-tool], [data-avatar-tools][data-photos] [data-photo-tool] { display:none; }
+      [data-avatar-tools] button { display:flex; align-items:center; justify-content:center; box-sizing:border-box; width:100%; height:var(--tool-width); padding:0; border:0; border-radius:24px; background:transparent; color:white; font:500 14px/20px 'Plus Jakarta Sans',sans-serif; font-variant-numeric:tabular-nums; cursor:pointer; pointer-events:auto; }
+      [data-avatar-tools] button[hidden] { display:none; }
+      [data-avatar-tools] [data-tool=mode] { grid-column:1; }
+      [data-avatar-tools] [data-tool=media] { grid-column:2; }
+      [data-avatar-tools] [data-tool=search] { grid-column:3; }
+      [data-avatar-tools] [data-tool=cart] { grid-column:4; justify-content:flex-start; padding-inline-start:8px; }
+      [data-avatar-tools] button:active { background:#ffffff29; }
+      [data-avatar-tools] svg { width:24px; height:24px; flex:none; fill:currentColor; }
+      [data-avatar-tools] [data-label] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+      @media (pointer:coarse) { [data-avatar-tools] { --tool-width:48px; } }
+      #home-start[data-public-avatar] [data-guest-preview]::before { content:""; position:absolute; inset:0 0 auto; height:80px; z-index:1; pointer-events:none; background:linear-gradient(#000000eb,#000000c7 50%,transparent); }
+      #home-start[data-public-avatar][data-handoff] { background:transparent; pointer-events:none; }
+      #home-start[data-public-avatar][data-handoff]::before { content:""; position:absolute; inset:0; mask-image:linear-gradient(to right,#000 max(0px,calc(50% - 215px)),transparent 0 calc(50% + 215px),#000 0); }
+      #home-start[data-public-avatar][data-handoff] main { visibility:hidden; }
+
       #home-start[data-public-avatar], #home-start[data-public-avatar] main { overflow:clip; }
       #home-start[data-public-avatar] main { height:100%; min-height:0; }
       #home-start[data-public-avatar] [data-guest-preview] :is(video,img:not([hidden])) { display:block; }
       #home-start[data-public-avatar] [data-guest-preview]::after { content:""; position:absolute; inset:34% 0 0; pointer-events:none; background:linear-gradient(to top,#000000f0, #0006 52%, transparent); }
-      #home-start[data-public-avatar] [data-guest-preview] footer { z-index:2; inset:auto 0 0; height:78px; padding:0; background:none; }
-      #home-start[data-public-avatar] footer iframe { position:absolute; inset-block:0; inset-inline:0 60px; width:calc(100% - 60px); height:100%; border:0; pointer-events:auto; }
-      #home-start [data-start-rail] { position:absolute; inset-inline-end:8px; bottom:78px; width:48px; display:flex; flex-direction:column; align-items:center; z-index:2; pointer-events:auto; }
-      #home-start [data-start-rail] iframe { display:block; width:48px; border:0; }
-      #home-start [data-start-rail] button { display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; background:transparent; color:white; cursor:pointer; }
-      #home-start [data-start-rail] button[data-shortcut=fanclub] { position:relative; margin-top:10px; }
+      #home-start [data-guest-preview] footer[data-avatar-caption-host] { z-index:2; inset:auto 0 0; height:78px; padding:0; background:none; }
+      #home-start footer[data-avatar-caption-host] iframe { position:absolute; inset-block:0; inset-inline:0 60px; width:calc(100% - 60px); height:100%; border:0; pointer-events:auto; }
+      #home-start [data-start-rail] { position:absolute; inset-inline-end:8px; bottom:78px; width:48px; display:grid; grid-template:48px 40px 178px 10px 48px / 48px; justify-items:center; z-index:2; pointer-events:none; }
+      #home-start [data-start-rail] iframe { grid-row:3; display:block; width:48px; height:178px; border:0; pointer-events:auto; }
+      #home-start [data-start-rail] button { grid-row:1; pointer-events:auto; display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; background:transparent; color:white; cursor:pointer; }
+      #home-start [data-start-rail] button[data-shortcut=fanclub] { grid-row:5; position:relative; }
       #home-start [data-start-rail] svg { width:24px; height:24px; fill:currentColor; }
       #home-start [data-start-rail] img { position:absolute; width:28px; height:28px; box-sizing:border-box; border:1.5px solid white; border-radius:50%; object-fit:cover; }
       #home-start[data-discovery] main { padding-bottom:0; }
-      body:has(> .hauau-start-nav:not([hidden])) #home-start[data-public-avatar] { bottom:calc(64px + env(safe-area-inset-bottom,0px)); }
+      body:has(.hauau-start-nav:not([hidden])) #home-start[data-public-avatar] main { height:calc(100% - 64px - env(safe-area-inset-bottom,0px)); }
       #home-start[data-discovery] [data-directory-content]:empty::after { content:none; }
-      #home-start[data-discovery]:has([data-guest-preview][hidden]) { visibility:hidden; }
+      #home-start[data-discovery]:not([data-public-avatar]):has([data-guest-preview][hidden]),
+      #home-start[data-public-avatar]:has([data-guest-preview][hidden]) main { visibility:hidden; }
       #home-start h1 { color:rgba(255,255,255,.9); font-size:24px; line-height:1.4; letter-spacing:.25px; margin:32px 0 16px; }
       #home-start p { padding-inline:48px; letter-spacing:.25px; line-height:1.5; margin:0; color:#999; }
       #home-start small { margin-top:24px; font-size:14px; line-height:1.4; letter-spacing:.25px; font-style:italic; color:#666; }
@@ -299,7 +386,7 @@
   
   </style>
   <title>hauau - HOW•ARE•U</title>
-  <link rel="preload" href="avatar-list-start.js?navigation=27" as="script">
+  <link rel="preload" href="avatar-list-start.js?navigation=29" as="script">
   <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="manifest" href="manifest.json">
@@ -334,6 +421,17 @@
     <main><button data-home-menu type="button" aria-haspopup="menu" aria-label="Menü"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
       <div data-directory-content></div>
       <div hidden data-guest-preview><img alt=""><footer><strong></strong><span></span></footer></div>
+      <div hidden data-avatar-tools>
+        <button type="button" data-tool="mode" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 4v12H5.17L4 17.17V4h16m0-2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z"/></svg><span data-label="feed.private">Privater Chat</span></button>
+        <button type="button" data-tool="media" hidden>
+          <svg data-photo-tool aria-hidden="true" viewBox="0 0 24 24"><path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zM8 4h12v12H8zm-4 2H2v14c0 1.1.9 2 2 2h14v-2H4zm7.96 6.76-1.57-2.02L8.5 14h11l-3.54-4.54z"/></svg>
+          <span data-photo-tool data-label="campaignShop.photos">Fotos</span>
+          <svg data-video-tool aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11zM15 16H5V8h10z"/></svg>
+          <span data-video-tool data-label="gallery.menu.video">Video</span>
+        </button>
+        <button type="button" data-tool="search"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5a6.5 6.5 0 1 0-6.5 6.5c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9"/></svg><span data-label="avatars.searchHint">Avatare suchen…</span></button>
+        <button type="button" data-tool="cart"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M15.55 13c.75 0 1.41-.41 1.75-1.03l3.58-6.49A1 1 0 0 0 20 4H5.21l-.94-2H1v2h2l3.6 7.59-1.35 2.44A2 2 0 0 0 7 17h12v-2H7l1.1-2zM6.16 6h12.15l-2.76 5H8.53zM7 18a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm10 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg><span data-label="campaignShop.cart">Warenkorb</span><span data-cart-count>(0)</span></button>
+      </div>
     </main>
   </template>
   <template id="home-empty">
@@ -371,36 +469,21 @@
       const nav = document.querySelector('.hauau-start-nav');
       const tab = [...nav.children].find(link => link.hash === initialRoute);
       const avatar = publicAvatarVisit();
-      const home = !!avatar || initialRoute === '#/home' || initialRoute === '#/explore';
-      const params = new URLSearchParams(location.hash.split('?')[1]);
-      const chat = initialRoute === '#/avatar-chat' && params.get('mode') === 'private' && params.get('avatarId');
-      if (!(tab || home || chat || sectionLabels[initialRoute])) return;
+      const homeLogin = memberHomeLogin();
+      const home = !!avatar || !!homeLogin || initialRoute === '#/home' || initialRoute === '#/explore';
+      if (!(tab || home || sectionLabels[initialRoute])) return;
       if (['www.hauau.de', 'hauau.de'].includes(location.hostname)) {
         try { if (localStorage.getItem('flutter.web_password_verified') !== 'true') return; }
         catch { return; }
       }
       const host = document.createElement('div');
-      if (chat) {
-        host.id = 'private-chat-start';
-        host.dataset.avatar = chat;
-        host.innerHTML = '<img alt="" crossorigin="anonymous"><div id="private-start-messages"></div><input type="text" autocomplete="off" aria-label="Nachricht eingeben" placeholder="Nachricht eingeben...">';
-        document.body.append(host);
-        nav.hidden = false;
-        try {
-          const cached = JSON.parse(sessionStorage.getItem('hauau.start.labels.v2'));
-          if (cached?.code === sessionStorage.getItem('hauau.avatarListLocale')) {
-            host.dir = nav.dir = ['ar','he','fa'].includes(cached.code) ? 'rtl' : 'ltr';
-            for (const label of nav.querySelectorAll('[data-label]')) {
-              if (cached.labels?.[label.dataset.label]) label.textContent = cached.labels[label.dataset.label];
-            }
-          }
-        } catch (_) {}
-        nav.firstElementChild.setAttribute('aria-current','page');
-        return;
-      }
       host.id = home ? 'home-start' : initialRoute === '#/avatar-list' ? 'avatar-list-start' : 'section-start';
       if (home) {
-        if (avatar || initialRoute === '#/explore') host.dataset.discovery = '';
+        if (avatar || homeLogin || initialRoute === '#/explore') host.dataset.discovery = '';
+        if (homeLogin) {
+          host.dataset.homeLogin = homeLogin;
+          host.dataset.publicAvatar = '';
+        }
         if (avatar) host.dataset.publicAvatar = avatar;
         host.append(document.querySelector('#home-intro').content.cloneNode(true));
         syncHomeIntro(host);
@@ -430,8 +513,8 @@
           host.dir = nav.dir = ['ar', 'he', 'fa'].includes(saved.code) ? 'rtl' : 'ltr';
         }
       } catch { /* A new tab uses the labels in the document. */ }
-      if (tab || avatar) (tab || nav.firstElementChild).setAttribute('aria-current', 'page');
-      nav.hidden = initialRoute === '#/explore' || initialRoute === '#/seller-onboarding' || !(avatar ? returningAvatarMember() : returningOwnerShell);
+      if (tab || avatar || homeLogin) (tab || nav.firstElementChild).setAttribute('aria-current', 'page');
+      nav.hidden = initialRoute === '#/explore' || initialRoute === '#/seller-onboarding' || !(homeLogin || (avatar ? returningAvatarMember() : returningOwnerShell));
       // Flutter checks the active account before opening the queued destination.
       nav.onclick = event => {
         const link = event.target.closest('a');
@@ -444,7 +527,7 @@
   <script>window.hauauGuestShellReady?.();</script>
   <script src="owner-avatar-connection.js?v=2" defer></script>
   <script src="private-chat-start.js?v=9" defer></script>
-  <script src="avatar-list-start.js?navigation=27" defer></script>
+  <script src="avatar-list-start.js?navigation=29" defer></script>
   <script>
     function loadOnDemand(url, configure) {
       let pending;

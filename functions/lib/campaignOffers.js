@@ -270,15 +270,20 @@ async function inviteMore(uid, data) {
         return { added: candidates.length };
     });
 }
-async function currentItems(tx, c, publicRelease = true, items = c.get('items'), checkSeller = false, displayPublished = false) {
+async function currentItems(tx, c, publicRelease = true, items = c.get('items'), checkSeller = false, displayPublished = false, publicLicenses) {
     const offers = await Promise.all(items.map(i => (0, mediaPricing_1.readMediaOffer)(tx, i, displayPublished ? 'historical' : 'offer')));
     const available = offers.filter(o => (0, mediaPricing_1.currentMediaCurrency)(o.currency));
     if (offers.some((o, i) => (0, mediaPricing_1.currentMediaCurrency)(o.currency) && ((0, campaignSeats_1.sourceVersion)(o) !== items[i].version || o.avatar.get('deleting'))))
         throw (0, exports.problem)('Selected media changed.');
     if (publicRelease && available.some(o => !(0, avatarPublication_1.isLiveAvatar)(o.avatar)))
         throw (0, exports.problem)('Die ausgewählten Avatare müssen live sein.');
-    if (publicRelease && (await Promise.all(available.map(o => (0, mediaMusicLicense_1.publicMusicOffer)(tx, o)))).some(rights => !rights))
-        throw (0, exports.problem)('Die Musikrechte eines ausgewählten Angebots sind noch nicht für die Veröffentlichung geklärt.');
+    if (publicRelease) {
+        const rights = await Promise.all(available.map(o => (0, mediaMusicLicense_1.publicMusicOffer)(tx, o)));
+        if (publicLicenses)
+            available.forEach((offer, i) => publicLicenses.set(offer.key, rights[i]));
+        else if (rights.some(r => !r))
+            throw (0, exports.problem)('Die Musikrechte eines ausgewählten Angebots sind noch nicht für die Veröffentlichung geklärt.');
+    }
     if (checkSeller) {
         for (const offer of offers.filter(o => o.cents > 0)) {
             const profile = (await tx.get(c.ref.firestore.doc('users/' + offer.sellerId))).data();

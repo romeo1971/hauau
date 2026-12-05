@@ -46,6 +46,7 @@ exports.foreignSaleFees = foreignSaleFees;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const campaignCartAmounts_1 = require("./campaignCartAmounts");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const mediaReferenceRates_1 = require("./mediaReferenceRates");
 const mediaBasketAmounts_1 = require("./mediaBasketAmounts");
 const ref = (key) => admin.firestore().collection('mediaDirectFeeReservations').doc(key);
@@ -112,7 +113,7 @@ async function reserveDirectFees(tx, input) {
         if (musicLicense && (currency !== 'eur' || musicLicense.grossCents !== amountMinor || musicLicense.sellerId !== sellerId))
             throw Error('Music terms do not match fee quote');
         // Tax-inclusive gross gives the upper limit before Checkout learns the billing address.
-        const maxRoyaltyMicros = musicLicense ? Math.max(musicLicense.minimumMicros, amountMinor * musicLicense.rateBps) : 0;
+        const maxRoyaltyMicros = musicLicense ? (0, mediaMusicLicense_1.maxMusicRoyaltyMicros)(musicLicense, amountMinor) : 0;
         const fee = roundedSaleFees(amountMinor, maxRoyaltyMicros);
         return { id, amountMinor, maxRoyaltyMicros, licenseMinor: fee.licenseCents, commissionMinor: rate ? (0, mediaReferenceRates_1.fxFeeBasis)(amountMinor, rate).minor : fee.commissionCents,
             ...(musicLicense && { declarationId: musicLicense.declarationId, sourceVersion: musicLicense.sourceVersion }) };
@@ -236,7 +237,7 @@ async function settleDirectFees(stripe, quote, charge, balance, evidence) {
     const feeMinorPerEuroCent = fee.currency === 'eur' ? 1 : fee.currency === charge.currency ? total / euroCharge :
         fee.currency === balance.currency ? balance.amount / euroCharge : fee.amount / (quote.applicationFeeAmount * euroCharge / total);
     const royalties = quote.lines.map(l => {
-        const music = evidence && ('schema' in evidence && evidence.schema === 'gema-single-v1' ? evidence :
+        const music = evidence && ('schema' in evidence && (0, mediaMusicLicense_1.isMusicLicenseSchema)(evidence.schema) ? evidence :
             evidence[l.id]);
         if (l.maxRoyaltyMicros > 0 && (!music || music.sellerId !== quote.sellerId || music.grossCents !== l.amountMinor ||
             music.declarationId !== l.declarationId || music.sourceVersion !== l.sourceVersion || music.royaltyMicros > l.maxRoyaltyMicros))

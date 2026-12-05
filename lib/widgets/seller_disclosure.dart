@@ -3,7 +3,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
-import '../services/media_rights.dart' show sellerFeeVersion;
+import '../models/user_profile.dart'
+    show hasStandardSellerFeeConsent, sellerFeeVersion;
 import '../theme/app_theme.dart';
 import 'media_price_amount.dart' show SellerFeeExample;
 import 'profile_contact_fields.dart';
@@ -13,21 +14,27 @@ Future<bool?> editSellerInformation(
   String uid,
   Map<String, dynamic> profile, {
   bool onboarding = false,
+  bool negotiatedRates = false,
 }) => showDialog<bool>(
   context: context,
   builder: (context) => TextSelectionTheme(
     data: TextSelectionTheme.of(
       context,
     ).copyWith(selectionColor: const Color(0xFF355F82)),
-    child: _IdentityEditor(uid, profile, onboarding),
+    child: _IdentityEditor(uid, profile, onboarding, negotiatedRates),
   ),
 );
 
 class _IdentityEditor extends StatefulWidget {
   final String uid;
   final Map<String, dynamic> profile;
-  final bool onboarding;
-  const _IdentityEditor(this.uid, this.profile, this.onboarding);
+  final bool onboarding, negotiatedRates;
+  const _IdentityEditor(
+    this.uid,
+    this.profile,
+    this.onboarding,
+    this.negotiatedRates,
+  );
   @override
   State<_IdentityEditor> createState() => _IdentityEditorState();
 }
@@ -42,8 +49,11 @@ class _IdentityEditorState extends State<_IdentityEditor> {
 
   bool confirmed = false, saving = false, failed = false;
   bool feesAccepted = false;
-  bool get requiresFees =>
+  bool get pendingFeeVersion =>
       widget.profile['sellerDeclaration']?['feeVersion'] != sellerFeeVersion;
+  bool get requiresFees =>
+      !hasStandardSellerFeeConsent(widget.profile) ||
+      widget.negotiatedRates && pendingFeeVersion;
   String? accountEmail;
   String? phoneRegion;
   bool _phoneEdited = false;
@@ -153,7 +163,7 @@ class _IdentityEditorState extends State<_IdentityEditor> {
       ).httpsCallable('setSellerDisclosure').call({
         'publish': true,
         'previousRevision': previous['revision'],
-        if (requiresFees)
+        if (pendingFeeVersion && feesAccepted)
           'fees': {
             'version': sellerFeeVersion,
             'accepted': feesAccepted,
@@ -433,7 +443,7 @@ class _IdentityEditorState extends State<_IdentityEditor> {
                               declared,
                               (v) => declared = v,
                             ),
-                          if (requiresFees)
+                          if (pendingFeeVersion)
                             _confirmation(
                               feeTerms.first,
                               feesAccepted,

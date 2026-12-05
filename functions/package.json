@@ -7,7 +7,9 @@
     "serve": "npm run build && firebase emulators:start --only functions",
     "shell": "npm run build && firebase functions:shell",
     "start": "npm run shell",
+    "predeploy:dev": "python3 ../scripts/provision_provider_secret.py hauau-dev BREVO_API_KEY --if-missing",
     "deploy:dev": "firebase deploy --only functions --project hauau-dev",
+    "predeploy:prod": "python3 ../scripts/provision_provider_secret.py hauau-prod BREVO_API_KEY --if-missing",
     "deploy:prod": "firebase deploy --only functions --project hauau-prod",
     "logs": "firebase functions:log"
   },

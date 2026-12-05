@@ -1,24 +1,26 @@
 import * as admin from 'firebase-admin';
-import {createHash} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {onDocumentCreated} from 'firebase-functions/v2/firestore';
 import {onSchedule} from 'firebase-functions/v2/scheduler';
 import {defineSecret} from 'firebase-functions/params';
-import type {InvoiceBasis} from './invoiceBasis';
-import {activeProjectId} from './config';
+import {warn} from 'firebase-functions/logger';
+import {company, type InvoiceBasis} from './invoiceBasis';
 
 type Data=FirebaseFirestore.DocumentData;
 type Party={name:string;street?:string;postalCode?:string;city?:string;country?:string;email?:string;phone?:string;register?:string};
 type Entry={seller:Party;sellerId?:string;title:string;amount:number;consent?:{text:string;at:number};members?:string[]};
 type Contract={terms:string;sha256:string;orderEmail?:string};
-type Confirmation={order:string;orderedAt?:number;paidAt:number;method:'stripe'|'credits';currency:string;total:number;entries:Entry[];uid:string|null;checkoutEmail?:string;contract?:Contract};
+type Confirmation={order:string;delivery?:{download:string;invoiceTransaction:string};orderedAt?:number;paidAt:number;method:'stripe'|'credits';currency:string;total:number;entries:Entry[];uid:string|null;checkoutEmail?:string;contract?:Contract};
 type Message={from:string;to:string;subject:string;text:string};
-type Transport={from:string;simulation?:true;send:(id:string,message:Message)=>Promise<string>};
+type Transport={from:string;simulation?:true;send:(id:string,message:Message,idempotencyKey:string,attachment?:{name:string;content:string})=>Promise<string>};
 const queue='purchaseConfirmationMail';
-const mailSecret=defineSecret('HAUAU_TRANSACTIONAL_MAIL');
+const mailSecret=defineSecret('BREVO_API_KEY');
+const senderEmail='struppihauau@gmail.com';
 const leaseMs=120000;
-const retryWindow=23*3600000;
+// Allow time for the network request inside Brevo's deduplication window.
+const retryWindow=14*60000;
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const clean=(value:unknown)=>typeof value==='string'?value.replace(/[\x00-\x1f\x7f]+/g,' ').trim():'';
 const address=(v:unknown)=>typeof v==='string'&&v.length<=254&&/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v)?v:undefined;
@@ -63,15 +65,24 @@ export function queueCartConfirmation(tx:FirebaseFirestore.Transaction,ref:Fireb
   const email=address(checkoutEmail);
   const orderedAt=cart.createdAt?.toMillis?.();
   enqueue(tx,ref,{order:ref.id,paidAt,...(Number.isSafeInteger(orderedAt)&&{orderedAt}),method:cart.method,currency:cart.currency,total:cart.total,entries,uid:cart.uid??null,
-    ...(cart.contractSnapshot&&{contract:cart.contractSnapshot}),...(!cart.uid&&email&&{checkoutEmail:email})});
+    ...(cart.contractSnapshot&&{contract:cart.contractSnapshot}),...(email&&{checkoutEmail:email})});
 }
 
-export function queueSingleConfirmation(tx:FirebaseFirestore.Transaction,ref:FirebaseFirestore.DocumentReference,uid:string,invoice:InvoiceBasis,method:'stripe'|'credits',title:string,contract?:Contract){
+export function queueSingleConfirmation(tx:FirebaseFirestore.Transaction,ref:FirebaseFirestore.DocumentReference,uid:string,invoice:InvoiceBasis,method:'stripe'|'credits',title:string,contract?:Contract,delivery?:Confirmation['delivery'],checkoutEmail?:string|null){
   if(!invoice.totalCents)return;
   const consent=invoice.deliveryConsent;
   const total=method==='stripe'&&invoice.currency==='JPY'?invoice.totalCents/100:invoice.totalCents;
   const item:Entry={seller:invoice.seller,title,amount:total,...(consent&&{consent:{text:consent.text,at:consent.acceptedMs}})};
-  enqueue(tx,ref,{order:invoice.invoiceNumber,uid,paidAt:invoice.dateMs,method,currency:invoice.currency,total,entries:[item],...(contract&&{contract})});
+  const email=address(checkoutEmail);
+  enqueue(tx,ref,{order:invoice.invoiceNumber,uid,paidAt:invoice.dateMs,method,currency:invoice.currency,total,entries:[item],...(contract&&{contract}),...(delivery&&{delivery}),...(email&&{checkoutEmail:email})});
+}
+
+export function queueTimelineBookingConfirmation(tx:FirebaseFirestore.Transaction,ref:FirebaseFirestore.DocumentReference,uid:string,
+  total:number,track:string,paidAt:number,contract:Contract){
+  const title='Timeline-Werbung · 1.000 Einblendungen · '+track+' · Paketpreis '+(total/100).toFixed(2)+' EUR';
+  const consent={text:'Ich akzeptiere die AGB und beauftrage den sofortigen Start der Werbung.',at:paidAt};
+  enqueue(tx,ref,{order:ref.id,uid,orderedAt:paidAt,paidAt,method:'credits',currency:'EUR',total,contract,
+    entries:[{seller:company(),title,amount:total,consent}]});
 }
 
 export function confirmationMessage(c:Confirmation,to:string,from:string):Message{
@@ -94,24 +105,33 @@ export function confirmationMessage(c:Confirmation,to:string,from:string):Messag
     const declarations=new Set(entries.filter(e=>e.consent).map(e=>'Am '+date(e.consent!.at)+' (UTC) bestätigt: '+clean(e.consent!.text)));
     lines.push(...declarations,'');
   }
+  if(c.delivery)lines.push('Dein White Label: '+c.delivery.download,'Deine Rechnung findest du im Anhang. Titel, Künstler und offizieller Download stehen ab dem VÖ-Termin unter Momente → GHOST REVEAL bereit.','');
   if(c.contract)lines.push('Vertragsbedingungen bei der Bestellung',c.contract.terms);
   return {from,to,subject:'hauau – Kaufbestätigung '+c.order,text:lines.join('\n')};
 }
 
 function provider():Transport{
-  if(process.env.FUNCTIONS_EMULATOR==='true'||process.env.FIRESTORE_EMULATOR_HOST||activeProjectId()==='hauau-dev'){
+  if(process.env.FUNCTIONS_EMULATOR==='true'||process.env.FIRESTORE_EMULATOR_HOST){
     return {from:'simulation@hauau.invalid',simulation:true,async send(id){return 'simulation_'+id;}};
   }
-  const config=JSON.parse(mailSecret.value());
-  if(!address(config.from)||typeof config.apiKey!=='string'||!config.apiKey.startsWith('re_'))throw Error('Mailversand nicht konfiguriert.');
-  return {from:config.from,async send(id,message){
-    const response=await fetch('https://api.resend.com/emails',{method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),
-      headers:{'Authorization':'Bearer '+config.apiKey,'Content-Type':'application/json','Idempotency-Key':activeProjectId()+'/order/'+id},
-      body:JSON.stringify(message)});
-    if(!response.ok)throw Error('Mailprovider HTTP '+response.status);
-    const data=await response.json() as {id?:string};
-    if(!data.id)throw Error('Mailprovider ohne Beleg.');
-    return data.id;
+  const apiKey=mailSecret.value();
+  if(!apiKey)throw Error('Brevo-Schlüssel fehlt.');
+  return {from:senderEmail,async send(_id,message,idempotencyKey,attachment){
+    const response=await fetch('https://api.brevo.com/v3/smtp/email',{
+      method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),
+      headers:{'api-key':apiKey,'Content-Type':'application/json','Accept':'application/json'},
+      body:JSON.stringify({
+        sender:{name:'hauau',email:message.from},replyTo:{email:message.from},to:[{email:message.to}],
+        subject:message.subject,textContent:message.text,headers:{IdempotencyKey:idempotencyKey},...(attachment&&{attachment:[attachment]}),
+      }),
+    });
+    if(!response.ok){
+      warn('Brevo hat die Kaufbestätigung abgelehnt.',{httpStatus:response.status});
+      throw Error('Mailprovider HTTP '+response.status);
+    }
+    const data=await response.json() as {messageId?:string};
+    if(typeof data.messageId!=='string'||!data.messageId)throw Error('Brevo ohne Versandbeleg.');
+    return data.messageId;
   }};
 }
 
@@ -120,12 +140,17 @@ export async function deliverConfirmation(ref:FirebaseFirestore.DocumentReferenc
   const claimed=await db.runTransaction(async tx=>{
     const doc=await tx.get(ref),job=doc.data();
     if(!job||!['pending','sending'].includes(job.state)||job.nextAttemptAt>now)return;
+    if((job.firstDispatchAt||job.message)&&!job.brevoIdempotencyKey){
+      // An earlier transport may already have accepted this order.
+      tx.update(ref,{state:'review',reason:'previous_provider_dispatch',nextAttemptAt:admin.firestore.FieldValue.delete()});return;
+    }
     if(job.firstDispatchAt&&job.firstDispatchAt+retryWindow<=now){
       tx.update(ref,{state:'review',reason:'provider_idempotency_window',nextAttemptAt:admin.firestore.FieldValue.delete()});return;
     }
     const attempts=job.attempts+1;
-    tx.update(ref,{state:'sending',attempts,nextAttemptAt:now+leaseMs});
-    return {confirmation:job.confirmation as Confirmation,message:job.message as Message|undefined,attempts};
+    const idempotencyKey=job.brevoIdempotencyKey??randomUUID();
+    tx.update(ref,{state:'sending',attempts,brevoIdempotencyKey:idempotencyKey,nextAttemptAt:now+leaseMs});
+    return {confirmation:job.confirmation as Confirmation,message:job.message as Message|undefined,attempts,idempotencyKey,firstDispatchAt:job.firstDispatchAt as number|undefined};
   });
   if(!claimed)return;
   try{
@@ -133,21 +158,36 @@ export async function deliverConfirmation(ref:FirebaseFirestore.DocumentReferenc
     let message=claimed.message;
     if(!message){
       const {confirmation}=claimed;
-      const verified=confirmation.uid?address(confirmation.contract?.orderEmail):undefined;
-      const user=confirmation.uid&&!verified?await admin.auth().getUser(confirmation.uid):null;
-      const email=confirmation.uid?(verified??(user?.emailVerified&&!user.disabled?address(user.email):undefined)):address(confirmation.checkoutEmail);
+      const recipient=(confirmation.uid?address(confirmation.contract?.orderEmail):undefined)??address(confirmation.checkoutEmail);
+      const user=confirmation.uid&&!recipient?await admin.auth().getUser(confirmation.uid):null;
+      const email=recipient??(user?.emailVerified&&!user.disabled?address(user.email):undefined);
       if(!email)throw Error('Verifizierte Bestelladresse fehlt.');
       message=confirmationMessage(confirmation,email,adapter.from);
-      const frozen=message;
-      const saved=await db.runTransaction(async tx=>{
-        const job=(await tx.get(ref)).data();
-        if(job?.state!=='sending'||job.attempts!==claimed.attempts)return false;
-        tx.update(ref,{message:frozen,firstDispatchAt:Date.now()});return true;
-      });
-      if(!saved)return;
     }
-    const id=await adapter.send(ref.id,message);
-    await ref.update({state:adapter.simulation?'simulated':'accepted',providerId:id,acceptedAt:admin.firestore.FieldValue.serverTimestamp(),nextAttemptAt:admin.firestore.FieldValue.delete()});
+    let attachment;
+    const order=claimed.confirmation;
+    if(order.delivery && order.uid){
+      const {ensurePurchaseInvoice}=await import('./invoiceGenerator');
+      const invoice=await ensurePurchaseInvoice(order.uid,order.delivery.invoiceTransaction);
+      const [pdf]=await admin.storage().bucket().file(invoice.invoicePdfPath).download();
+      attachment={name:invoice.invoiceNumber+'.pdf',content:pdf.toString('base64')};
+    }
+    const frozen=message;
+    const ready=await db.runTransaction(async tx=>{
+      const job=(await tx.get(ref)).data();
+      if(job?.state!=='sending'||job.attempts!==claimed.attempts)return false;
+      if(job.firstDispatchAt && Date.now()>=job.firstDispatchAt+retryWindow){
+        tx.update(ref,{state:'review',reason:'provider_idempotency_window',nextAttemptAt:admin.firestore.FieldValue.delete()});return false;
+      }
+      tx.update(ref,{message:frozen,firstDispatchAt:job.firstDispatchAt??Date.now()});return true;
+    });
+    if(!ready)return;
+    const id=await adapter.send(ref.id,message,claimed.idempotencyKey,attachment);
+    await db.runTransaction(async tx=>{
+      const job=(await tx.get(ref)).data();
+      if(job?.state!=='sending'||job.attempts!==claimed.attempts)return;
+      tx.update(ref,{state:adapter.simulation?'simulated':'accepted',providerId:id,acceptedAt:admin.firestore.FieldValue.serverTimestamp(),nextAttemptAt:admin.firestore.FieldValue.delete()});
+    });
   }catch{
     await db.runTransaction(async tx=>{
       const job=(await tx.get(ref)).data();

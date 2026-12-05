@@ -638,7 +638,11 @@ void main() {
       expect(backend.disclosures, hasLength(1));
       final saved = backend.disclosures.single;
       expect(saved['publish'], true);
-      expect(saved['fees']['version'], 'seller-fees-v4');
+      expect(saved['fees']['version'], 'seller-fees-v5');
+      expect(
+        saved['fees']['text'],
+        contains('je Verwertungsgesellschaft, Downloadart und Rechnungsland'),
+      );
       expect(saved['fees']['accepted'], true);
       expect(saved['declaration']['accepted'], true);
       expect(saved['party']['name'], 'Studio Nord');
@@ -708,13 +712,15 @@ void main() {
       );
       expect(find.text('+44'), findsOneWidget);
       await tester.enterText(find.byKey(const ValueKey('city')), 'Hamburg');
-      await tester.ensureVisible(find.byType(Checkbox));
-      await tester.tap(find.byType(Checkbox));
+      final publishContact = find.byType(Checkbox).first;
+      await tester.ensureVisible(publishContact);
+      await tester.tap(publishContact);
       await tester.pump();
       await tester.tap(find.widgetWithText(FilledButton, 'Speichern'));
       await tester.pumpAndSettle();
       final saved = backend.disclosures.single;
       expect(saved['previousRevision'], 'r1');
+      expect(saved.containsKey('fees'), isFalse);
       expect(saved.containsKey('declaration'), isFalse);
       expect(saved['party']['name'], 'Studio Nord');
       expect(saved['party']['city'], 'Hamburg');

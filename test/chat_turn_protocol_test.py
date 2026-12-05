@@ -37,6 +37,10 @@ class Store:
     def set(self, ref, data, merge=False):
         self.rows[ref.path] = {**(self.rows.get(ref.path, {}) if merge else {}), **data}
 
+    def create(self, ref, data):
+        assert ref.path not in self.rows
+        self.set(ref, data)
+
     def update(self, ref, data):
         self.rows[ref.path].update(data)
 
@@ -52,7 +56,7 @@ class Ref:
     document = collection
 
     def get(self, transaction):
-        return SimpleNamespace(to_dict=lambda: self.db.rows.get(self.path))
+        return SimpleNamespace(exists=self.path in self.db.rows, to_dict=lambda: self.db.rows.get(self.path))
 
 
 class ChatTurnTest(unittest.TestCase):
@@ -61,16 +65,35 @@ class ChatTurnTest(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         modules = {
             "fastapi": SimpleNamespace(HTTPException=HttpError),
-            "firebase_admin": SimpleNamespace(firestore=SimpleNamespace(transactional=lambda fn: fn)),
+            "firebase_admin": SimpleNamespace(firestore=SimpleNamespace(transactional=lambda fn: fn, SERVER_TIMESTAMP=1)),
         }
         with patch.dict(sys.modules, modules):
             spec.loader.exec_module(module)
         self.module = module
         self.db = Store()
-        self.db.rows["avatars/test"] = {"userId": "tester"}
+        self.db.rows["avatars/test"] = {"userId": "owner", "isPublic": True}
+        self.db.rows["ownerStorage/owner"] = {"plan": "month", "paidUntil": 9999999999999}
+        self.db.rows["avatars/test/circles/circle"] = {"ownerId": "owner", "active": True,
+            "revision": "v1", "title": "Circle", "posts": [{"title": "Post", "caption": ""}]}
+        self.db.rows["avatars/test/circles/circle/members/tester"] = {"revision": "v1", "next": 1, "answers": 0}
 
-    def turn(self):
-        return self.module.ChatTurn(self.db, "tester", "test", "synthetic-turn-0001", "Grüße")
+    def turn(self, key="synthetic-turn-0001"):
+        return self.module.ChatTurn(self.db, "tester", "test", key, "Grüße", "circle", "v1")
+
+    def test_fifth_answer_pays_once_and_sixth_is_blocked(self):
+        for i in range(5):
+            key = f"synthetic-turn-{i:04}"
+            turn = self.turn(key)
+            self.assertIsNone(turn.begin())
+            turn.finish("Antwort")
+            self.assertEqual(self.turn(key).begin(), "Antwort")
+        with self.assertRaises(HttpError):
+            self.turn("synthetic-turn-0006").begin()
+        self.assertEqual(self.db.rows["ghostWallets/tester/avatars/test"]["balance"], 25)
+        self.assertNotIn("ghostWallets/tester",self.db.rows)
+        entries = [v for k,v in self.db.rows.items() if k.startswith("ghostWallets/tester/entries/")]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual([entries[0][k] for k in ("grossCents","sellerNetCents","platformFeeCents")], [0,0,0])
 
     def test_python_claims_match_cloud_receipts_and_preserve_user_question(self):
         winner, standby = self.turn(), self.turn()
@@ -110,7 +133,7 @@ class ChatTurnTest(unittest.TestCase):
         endpoint = next(n for n in source.body if getattr(n, "name", None) == "chat_with_avatar")
         endpoint.decorator_list = []
         scope = {"__name__":"fixture.main","__package__":"fixture", "db":self.db,
-                 "ChatRequest":object,"ChatResponse":lambda **v:v,"Request":object}
+                 "ChatRequest":object,"ChatResponse":lambda **v:v,"Request":object,"HTTPException":HttpError}
         calls = []
         def generate(payload, request, turn, source_message_id):
             calls.append(source_message_id)
@@ -118,7 +141,7 @@ class ChatTurnTest(unittest.TestCase):
             return {"answer":"Antwort"}
         scope["_generate_chat_answer"] = generate
         exec(compile(ast.Module(body=[endpoint], type_ignores=[]), "chat-handler", "exec"),scope)
-        payload = SimpleNamespace(user_id="tester",avatar_id="test",turn_id="synthetic-turn-0001",message="Grüße")
+        payload = SimpleNamespace(user_id="tester",avatar_id="test",turn_id="synthetic-turn-0001",message="Grüße",circle_id="circle",revision="v1")
         with patch.dict(sys.modules, {"fixture.chat_turn":self.module}):
             for _ in range(2):
                 self.assertEqual(scope["chat_with_avatar"](payload,None)["answer"],"Antwort")

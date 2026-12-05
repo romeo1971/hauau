@@ -111,7 +111,8 @@ async function listAvatarBundles(data, uid) {
             try {
                 const bundle = await readAvatarBundle(tx, doc, avatar);
                 const { bundleId, avatarId, title, revision, price, files } = bundle;
-                if (!(await Promise.all(files.map(o => (0, mediaMusicLicense_1.permitsMusicSample)(o)))).every(Boolean))
+                if (!files.every(o => { var _a; return ((_a = o.musicRights) === null || _a === void 0 ? void 0 : _a.societyRegistered) === false; }) ||
+                    !(await Promise.all(files.map(o => (0, mediaMusicLicense_1.permitsMusicSample)(o)))).every(Boolean))
                     return null;
                 return { bundleId, avatarId, title, revision, sellerKey: (0, mediaPricing_1.mediaKey)(['storefront', bundle.sellerId]), ...(0, mediaPricing_1.releaseDetails)(doc.data()), explicitContent: files.some(o => o.explicitContent),
                     cents: price.cents, currency: price.currency, creditPriceEurCents: price.credits,

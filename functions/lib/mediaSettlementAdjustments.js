@@ -89,7 +89,7 @@ async function applyMovements(route, amounts, refund) {
         throw Error('Non-EUR or invalid seller settlement');
     }
     await route.firestore.runTransaction(async (tx) => {
-        var _a, _b, _c, _d;
+        var _a, _b, _c, _d, _e;
         const original = (await tx.get(route)).data();
         if (!original)
             throw Error('Sale settlement not recorded');
@@ -113,15 +113,17 @@ async function applyMovements(route, amounts, refund) {
                 amount: row.amount, stripeFee: row.fee, kind: row.type, createdAt: now });
         }
         const retained = Math.max(0, Math.min(original.gross, original.gross + grossChange));
-        const platformFee = (0, marketWallet_1.mediaCommission)(retained, (_b = original.minimumFeeCents) !== null && _b !== void 0 ? _b : 0, original.commissionBps);
+        const platformFee = original.notBefore && retained ? Math.ceil(Math.max(((_b = original.minimumFeeCents) !== null && _b !== void 0 ? _b : 0) * 10000, retained * original.commissionBps) / 10000) : (0, marketWallet_1.mediaCommission)(retained, (_c = original.minimumFeeCents) !== null && _c !== void 0 ? _c : 0, original.commissionBps);
         // Payment reversals alone are not a licensor credit note.
-        const reserve = (_c = original.licenseReserveCents) !== null && _c !== void 0 ? _c : 0;
-        const net = retained - platformFee - original.saleFee - refundFee - reserve;
+        const reserve = (_d = original.licenseReserveCents) !== null && _d !== void 0 ? _d : 0;
+        const tax = original.merchantTaxCents ? Math.round(original.merchantTaxCents * retained / original.gross) : 0;
+        const net = retained - platformFee - original.saleFee - refundFee - reserve - tax;
         const correction = net - original.net;
         tx.update(route, { grossChange, refundFee, net });
         const reversedGross = original.gross - retained;
         tx.update(sale, { settlementStatus: !retained ? 'reversed' : reversedGross ? 'adjusted' : 'settled',
             reversedGrossCents: reversedGross, adjustedPlatformFeeCents: platformFee, adjustedStripeFeeCents: original.saleFee + refundFee,
+            ...(original.merchantTaxCents != null && { adjustedMerchantTaxCents: tax }),
             adjustedLicenseReserveCents: reserve, netCents: net, sellerEarnings: net / 100, updatedAt: now });
         if (correction) {
             if (connect) {
@@ -131,7 +133,7 @@ async function applyMovements(route, amounts, refund) {
             const funds = connect ? null : (0, marketWallet_1.postSellerFunds)(account.data(), correction);
             tx.update(seller, { ...funds === null || funds === void 0 ? void 0 : funds.changes, totalEarnings: admin.firestore.FieldValue.increment(correction / 100) });
             tx.create(seller.collection('transactions').doc('adj_' + fresh[0].id + (route.parent.id === 'lines' ? '_' + route.id : '')), { type: connect ? 'media_connect_adjustment' : 'wallet_adjustment',
-                action: correction < 0 ? 'sale_reversal' : 'sale_reinstated', credits: (_d = funds === null || funds === void 0 ? void 0 : funds.walletDelta) !== null && _d !== void 0 ? _d : 0, creditUnit: 'cent',
+                action: correction < 0 ? 'sale_reversal' : 'sale_reinstated', credits: (_e = funds === null || funds === void 0 ? void 0 : funds.walletDelta) !== null && _e !== void 0 ? _e : 0, creditUnit: 'cent',
                 sellerAdjustmentCents: correction, saleId: original.saleId, userId: seller.id, status: 'completed', createdAt: now });
         }
     });
@@ -162,7 +164,7 @@ async function applyDispute(stripe, route, id) {
 /** Both supported signed webhook endpoints share the same immutable movement IDs.
  * A reversal may arrive before its checkout webhook, in which case Stripe retries. */
 async function reconcileSaleEvent(event, stripe) {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     const object = event.data.object;
     const account = event.account;
     if (object.object === 'refund' && ((_a = object.metadata) === null || _a === void 0 ? void 0 : _a.musicSessionId)) {
@@ -221,7 +223,13 @@ async function reconcileSaleEvent(event, stripe) {
                 return;
             throw Error('Awaiting cart settlement');
         }
-        if (((_d = session === null || session === void 0 ? void 0 : session.metadata) === null || _d === void 0 ? void 0 : _d.type) !== 'media_purchase' || !orderKey)
+        if (((_d = session === null || session === void 0 ? void 0 : session.metadata) === null || _d === void 0 ? void 0 : _d.type) === 'ghost_cash' && orderKey) {
+            const order = await db.collection('ghostCashOrders').doc(orderKey).get();
+            if (order.exists && order.get('state') === 'pending')
+                throw Error('Awaiting GHOST settlement');
+            return;
+        }
+        if (((_e = session === null || session === void 0 ? void 0 : session.metadata) === null || _e === void 0 ? void 0 : _e.type) !== 'media_purchase' || !orderKey)
             return;
         const order = await db.collection('mediaCheckoutOrders').doc(orderKey).get();
         if (!order.exists || order.get('stripeAccount') !== account || account && order.get('sessionId') !== session.id ||

@@ -114,7 +114,8 @@ export class RAGService {
         : 'Gib zuerst die Kernaussage. Bei einem Vergleich folgt pro gefragtem Kriterium ein kurzer Satz mit dem entscheidenden Unterschied. Bei einer Anleitung erkläre die nötigen Schritte. Verzichte auf eine abschließende Wiederholung.';
       response = await complete(systemPrompt + '\n' + instruction, userPrompt,
         brief ? Math.min(80, detailBudget) : detailBudget, request.temperature ?? 0.3)
-        || 'Entschuldigung, ich konnte keine Antwort generieren.';
+        || '';
+      if (!response) throw new Error('No avatar answer');
 
       // Quellen aus Kontext extrahieren
       const sources = this.extractSources(context);

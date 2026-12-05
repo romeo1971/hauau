@@ -96,12 +96,20 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
       clickUrl:'https://example.invalid/', trackingId:turnId}});
   });
   const chat = db.collection('avatarUserChats').doc(uid + '_' + avatarId);
-  await db.collection('avatars').doc(avatarId).set({userId:uid, chatAdTopics:{sport:'Tennis'}});
+  const avatar=db.collection('avatars').doc(avatarId);
+  await avatar.set({userId:uid,isPublic:true,chatAdTopics:{sport:'Tennis'}});
+  await db.doc('ownerStorage/'+uid).set({plan:'month',paidUntil:Date.now()+86400000});
+  async function completeCircle(id){
+    const circle=avatar.collection('circles').doc(id);
+    await circle.set({active:true,revision:'v1',title:'Circle',ownerId:uid,posts:[{title:'Post',caption:''}]});
+    await circle.collection('members').doc(uid).set({revision:'v1',next:1,answers:0});
+  }
+  await completeCircle('first');
   await db.collection('avatars').doc(randomUUID()).set({userId:uid, chatAdTopics:{sport:'Volleyball'}});
   assert.deepEqual(await run(), {});
   const question = 'Welche Golfschläger kaufen?';
   const answer = 'Für den Einstieg empfehle ich ein **Eisen-Set** und einen Putter.';
-  const turn = await beginChatTurn(chat, uid, avatarId, turnId, question);
+  const turn = await beginChatTurn(chat, uid, avatarId, turnId, question,'first','v1');
   assert.deepEqual(await run(), {});
   await turn.finish(answer, [], 1, false);
   assert.deepEqual(await run({}, {uid:'different-user'}), {});
@@ -127,7 +135,7 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
     [new Response('', {status:401}), 'unconfirmed', {bidError:'http', providerHttpStatus:401}],
   ]) {
     const nextId = randomUUID();
-    const nextTurn = await beginChatTurn(chat, uid, avatarId, nextId, 'Hallo');
+    const nextTurn = await beginChatTurn(chat, uid, avatarId, nextId, 'Hallo','first','v1');
     await nextTurn.finish('Hallo', [], 1, false);
     nextBid = response;
     assert.deepEqual(await run({turnId:nextId}), {});
@@ -142,9 +150,10 @@ test('real-turn gate, duplicate callbacks and monthly statement reconciliation',
   }
   const requestsBefore = (await chatAdReport(period)).requests;
   const bidCount = bids.length;
+  await completeCircle('second');
   for (const change of ['editReply','removeReply','revokeAvatar']) {
     const id = randomUUID();
-    const turn = await beginChatTurn(chat,uid,avatarId,id,question);
+    const turn = await beginChatTurn(chat,uid,avatarId,id,question,'second','v1');
     await turn.finish(answer,[],1,false);
     const reply = chat.collection('messages').doc('a-' + id);
     if (change === 'editReply') await reply.update({content:'Manually edited answer'});

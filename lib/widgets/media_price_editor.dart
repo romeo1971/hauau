@@ -10,6 +10,7 @@ import 'custom_currency_select.dart';
 import 'custom_price_field.dart';
 import 'media_price_amount.dart';
 import 'media_music_rights.dart';
+import 'media/parental_advisory.dart';
 
 const _priceGradient = AppColors.brandAccentGradient;
 
@@ -280,6 +281,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
                 context,
                 widget.media,
                 widget.sellerUid,
+                paid: price.amount > 0,
               );
               return;
             }
@@ -325,7 +327,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
             CheckedPopupMenuItem(
               value: 'explicit',
               checked: widget.media.explicitContent,
-              child: Text(loc.t('release.explicit')),
+              child: Text(loc.t('release.advisory')),
             ),
           ],
         ),
@@ -341,6 +343,7 @@ class _MediaPriceEditorState extends State<MediaPriceEditor> {
             return Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (widget.media.explicitContent) const ParentalAdvisory(),
                 SizedBox(
                   height: 40,
                   child: Row(

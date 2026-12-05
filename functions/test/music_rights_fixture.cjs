@@ -8,7 +8,8 @@ async function declareFixtureMusicRights({avatarId, documentId, mediaType, expec
   const current = await manageMediaMusicRights.run({auth, data: {...target, action: 'get'}});
   return manageMediaMusicRights.run({auth, data: {
     ...target, action: 'set', sourceVersion: current.sourceVersion, sourcePath: current.sourcePath, sourceGeneration:current.sourceGeneration,
-    previousReceiptId: current.declaration?.receiptId ?? null, declaration,
+    previousReceiptId: current.declaration?.receiptId ?? null,
+    declaration:{...declaration,...(['noMusic','direct'].includes(declaration.kind)&&{societyRegistered:false})},
   }});
 }
 

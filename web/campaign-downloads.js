@@ -66,7 +66,7 @@ export async function downloadPage(user,q,stillHere,labels){
         }else if(result.state==='review'){
           out.append(node('p',t('paymentReview')),button(t('checkStatus'),()=>refresh(false)));
         }else if(result.state==='expired'){
-          out.append(node('p',result.reason==='card_authorization_declined'?t('cardAuthorizationDeclined'):labels['creatorAd.expired']||t('unavailable')));
+          out.append(node('p',result.reason==='seller_tax_review'?labels['mediaTariff.saleUnavailable']:result.reason==='card_authorization_declined'?t('cardAuthorizationDeclined'):labels['creatorAd.expired']||t('unavailable')));
           if(campaign)out.append(actionLink(t('checkoutTitle'),'/kasse.html?campaign='+encodeURIComponent(campaign)));
         }else if(result.state!=='paid')throw Error(t('unavailable'));
         for(const [index,orderId] of result.paidOrders.entries()){
@@ -121,7 +121,7 @@ export async function downloadPage(user,q,stillHere,labels){
     if(r.expired){
       releaseCartAttempt(order);
       el('heading').textContent=t('checkoutTitle');
-      out.replaceChildren(node('p',r.reason==='card_authorization_declined'?t('cardAuthorizationDeclined'):labels['creatorAd.expired']||t('unavailable')));
+      out.replaceChildren(node('p',r.reason==='seller_tax_review'?labels['mediaTariff.saleUnavailable']:r.reason==='card_authorization_declined'?t('cardAuthorizationDeclined'):labels['creatorAd.expired']||t('unavailable')));
       remainingCart();return;
     }
     if(!r.paid){out.replaceChildren(node('p',t('paymentPending')),button(t('checkStatus'),()=>downloadPage(user,q,stillHere,labels)));return;}

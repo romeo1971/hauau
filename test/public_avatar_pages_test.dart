@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/avatar_data.dart';
 import 'package:sunriza26/screens/deferred_avatar_chat.dart';
 import 'package:sunriza26/screens/explore_screen.dart';
+import 'package:sunriza26/screens/favorites_screen.dart';
 import 'package:sunriza26/services/public_avatar_service.dart';
 import 'package:sunriza26/widgets/chat_hero_video.dart';
 
@@ -55,6 +56,178 @@ void main() {
     errors = [];
   });
   tearDown(() => changes.close());
+
+  testWidgets(
+    'favorites show current feed rows on first paint and after returning, fetching only missing IDs',
+    (tester) async {
+      var feedReads = 0;
+      var feedIds = ['a', 'b'];
+      final directory = PublicAvatarPages(() => changes.stream, (_) async {
+        feedReads++;
+        return page(feedIds);
+      });
+      final home = directory.results.listen((_) {});
+      addTearDown(home.cancel);
+      await tester.pump();
+      changes.add(true);
+      await tester.pump();
+      final requests = <List<String>>[];
+      final results = <Completer<PublicAvatarPage>>[];
+      PublicAvatarPages lookup(Iterable<String> ids) =>
+          PublicAvatarPages(() => Stream.value(true), (_) {
+            requests.add(ids.toList());
+            results.add(Completer<PublicAvatarPage>());
+            return results.last.future;
+          });
+      Widget favorites(List<String> ids) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: FavoriteAvatarProfiles(
+          ids: ids,
+          directory: directory,
+          lookup: lookup,
+          builder: (_, state, _) =>
+              Text(state.data?.map((row) => row.id).join(',') ?? 'loading'),
+        ),
+      );
+      for (var visit = 0; visit < 3; visit++) {
+        await tester.pumpWidget(favorites(['b', 'a']));
+        expect(find.text('a,b'), findsOneWidget);
+        expect(requests, isEmpty);
+        await tester.pumpWidget(const SizedBox());
+      }
+      await tester.pumpWidget(favorites(['a', 'c']));
+      expect(find.text('a'), findsOneWidget);
+      await tester.pump();
+      expect(requests, [
+        ['c'],
+      ]);
+      results.single.complete(page(['c']));
+      await tester.pumpAndSettle();
+      expect(find.text('a,c'), findsOneWidget);
+      await tester.pumpWidget(favorites(['c', 'b']));
+      expect(find.text('b,c'), findsOneWidget);
+      expect(requests, hasLength(1));
+      await tester.pumpWidget(favorites(['b']));
+      expect(find.text('b'), findsOneWidget);
+      feedIds = [];
+      changes.add(true);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('b'), findsNothing);
+      expect(requests.last, ['b']);
+      results.last.complete(page([]));
+      await tester.pumpAndSettle();
+      expect(find.text(''), findsOneWidget);
+      expect(feedReads, 2);
+    },
+  );
+
+  test(
+    'favorite detail can uncover the existing list without waiting for a reverse transition',
+    () {
+      final settings = RouteSettings(name: publicFeedPath('a'));
+      final route = publicFeedRoute(settings, 'a') as PageRoute<void>;
+      expect(route.settings, same(settings));
+      expect(route.transitionDuration, Duration.zero);
+      expect(route.reverseTransitionDuration, Duration.zero);
+    },
+  );
+
+  testWidgets(
+    'direct avatar after refresh hands its live public row to Favorites on the first frame',
+    (tester) async {
+      const owner = (project: 'local', uid: 'reader', login: 1);
+      var reads = 0;
+      var favoriteReads = 0;
+      var sourceRows = ['shown'];
+      final direct = PublicAvatarPages(() => changes.stream, (_) async {
+        reads++;
+        return page(sourceRows);
+      });
+      final outgoing = direct.results.listen((_) {});
+      await tester.pump();
+      changes.add(true);
+      await tester.pump();
+      final source = FavoriteAvatarReturn(owner, 'shown', direct);
+      unawaited(outgoing.cancel());
+      await tester.pump();
+      Widget list({int login = 1, List<String> ids = const ['shown']}) =>
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: FavoriteAvatarProfiles(
+              ids: ids,
+              directory: null,
+              returningAvatar: source,
+              owner: (project: 'local', uid: 'reader', login: login),
+              lookup: (ids) =>
+                  PublicAvatarPages(() => Stream.value(true), (_) async {
+                    favoriteReads++;
+                    return page([]);
+                  }),
+              builder: (_, state, _) =>
+                  Text(state.data?.map((row) => row.id).join(',') ?? 'loading'),
+            ),
+          );
+      await tester.pumpWidget(list());
+      expect(find.text('shown'), findsOneWidget);
+      source.release();
+      expect(reads, 1);
+      expect(favoriteReads, 0);
+      sourceRows = [];
+      changes.add(true);
+      await tester.pumpAndSettle();
+      expect(find.text('shown'), findsNothing);
+      expect(favoriteReads, 0);
+      sourceRows = ['shown'];
+      changes.add(true);
+      await tester.pumpAndSettle();
+      expect(find.text('shown'), findsOneWidget);
+      await tester.pumpWidget(list(ids: []));
+      expect(find.text('shown'), findsNothing);
+      await tester.pumpWidget(list(login: 2));
+      expect(find.text('shown'), findsNothing);
+      await tester.pumpAndSettle();
+      expect(favoriteReads, 1);
+    },
+  );
+
+  testWidgets(
+    'early Favorites tap shares the outstanding direct avatar request',
+    (tester) async {
+      const owner = (project: 'local', uid: 'reader', login: 1);
+      final response = Completer<PublicAvatarPage>();
+      var reads = 0;
+      final pages = PublicAvatarPages(() => changes.stream, (_) {
+        reads++;
+        return response.future;
+      });
+      final detail = pages.results.listen((_) {});
+      await tester.pump();
+      changes.add(true);
+      await tester.pump();
+      final handoff = FavoriteAvatarReturn(owner, 'shown', pages);
+      unawaited(detail.cancel());
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: FavoriteAvatarProfiles(
+            owner: owner,
+            ids: ['shown'],
+            directory: null,
+            returningAvatar: handoff,
+            lookup: (_) => throw StateError('duplicated the active request'),
+            builder: (_, state, _) =>
+                Text(state.data?.firstOrNull?.id ?? 'loading'),
+          ),
+        ),
+      );
+      handoff.release();
+      response.complete(page(['shown']));
+      await tester.pumpAndSettle();
+      expect(find.text('shown'), findsOneWidget);
+      expect(reads, 1);
+    },
+  );
 
   testWidgets(
     'confirmed owner card renders on first frame and reopens without a directory read',

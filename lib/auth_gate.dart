@@ -6,8 +6,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'screens/auth_screen.dart';
 import 'services/auth_service.dart';
-import 'services/owner_start_session.dart';
 import 'screens/home_navigation_screen.dart';
+import 'web/web_helpers.dart' as web;
 
 class FeedSignInScreen extends StatefulWidget {
   const FeedSignInScreen({super.key});
@@ -31,8 +31,14 @@ class _FeedSignInState extends State<FeedSignInScreen> {
   Widget build(BuildContext context) => StreamBuilder<User?>(
     stream: _auth,
     builder: (context, state) {
-      if (state.data == null || state.data!.isAnonymous)
-        return const AuthScreen(fromFeed: true);
+      if (state.data == null || state.data!.isAnonymous) {
+        final entry = ModalRoute.settingsOf(context)?.arguments;
+        return AuthScreen(
+          fromFeed: true,
+          showForm: true,
+          fromGuestLike: entry == AuthScreen.votePrompt,
+        );
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
         final nav = Navigator.of(context);
@@ -95,17 +101,14 @@ class _AuthGateState extends State<AuthGate> {
         }
 
         final user = snapshot.data;
-        // A returning member can resolve the home destination while reading
-        // a direct avatar link. Guests and first visits do no hidden work.
+        // Signed-in readers can open Favorites before creating their first avatar.
         if (widget.prepareAvatarReturn &&
             ModalRoute.isCurrentOf(context) == false &&
-            (user == null ||
-                user.isAnonymous ||
-                OwnerStartSession.forOwner(user.uid)?.profile?.onboarded !=
-                    true)) {
+            (user == null || user.isAnonymous)) {
           return const SizedBox.shrink();
         }
         if (user == null || user.isAnonymous) {
+          if (web.homeStartLogin != null) web.finishHomeStart();
           return AuthScreen(
             fromFeed: widget.publicLanding || user?.isAnonymous == true,
           );

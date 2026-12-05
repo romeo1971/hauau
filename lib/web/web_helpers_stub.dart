@@ -7,6 +7,10 @@ import 'package:url_launcher/url_launcher.dart';
 
 void openOwnerMenuPage(Uri destination) {}
 
+class BrowserTextSelection {
+  void update(String? text) {}
+}
+
 Future<String?> releaseLocaleCatalog(String path) async => null;
 
 Widget profileImageScrollRegion(Widget child) => child;
@@ -195,27 +199,56 @@ class BrowserAvatarList extends StatelessWidget {
 
 String? get avatarListStartGuide => null;
 String? get avatarListStartAction => null;
-void rememberGuestMedia(String id, String? photo, String? video, bool photos) {}
-Map<String, dynamic>? guestFeedResume(String id) => null;
+void rememberGuestMedia(
+  String id,
+  String? photo,
+  String? video,
+  bool photos, {
+  String? scope,
+}) {}
+Map<String, dynamic>? guestFeedResume(String id, {String? scope}) => null;
 String? guestFeedInitial([String? avatar]) => null;
 String? guestFeedSelected([String? avatar]) => null;
 bool openGuestShare(String id, Uri url, VoidCallback returned) => false;
 void reattachComposerVideo(String avatarId, String? url) {}
-String guestFeedPoster(String url) => url;
-void selectGuestFeedAvatar(String id) {}
-void rememberGuestClip(String id, String url) {}
+String guestFeedPoster(
+  String url, {
+  bool portraitOnly = false,
+  String? scope,
+}) => url;
+void selectGuestFeedAvatar(String id, {String? scope}) {}
+void rememberGuestClip(String id, String url, {String? scope}) {}
 Stream<bool>? watchGuestFeed(String project, [String? avatar]) => null;
 Future<Map<String, dynamic>> readGuestFeed(String? after, [String? avatar]) =>
     throw UnsupportedError('Browser feed');
 
+Future<String?> publicCommunityDocument() async => null;
+
+class BrowserAvatarTools extends StatelessWidget {
+  const BrowserAvatarTools({
+    super.key,
+    required String avatar,
+    required Map<String, String> labels,
+    required bool photos,
+    required bool mediaReady,
+    required int count,
+    required ValueChanged<String> onAction,
+  });
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+}
+
 bool get hasHomeStart => false;
+String? get homeStartLogin => null;
+String takeAvatarToolbarAction(String id, bool mediaReady) => '';
 bool finishHomeStart() => false;
 void onGuestVideoFrame(String url, void Function() callback) => callback();
-bool hasGuestReloadVideo(String id, String url) => false;
+bool hasGuestReloadVideo(String id, String url, {String? scope}) => false;
 Widget? reloadHeroVideo(
   String id,
   String url, {
   required bool privateChat,
+  String? scope,
   required bool active,
   required bool paused,
   required bool modeReady,

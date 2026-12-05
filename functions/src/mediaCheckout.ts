@@ -16,7 +16,7 @@ import {campaignAccess,campaignRef} from './campaignOffers';
 import { storageObjectPath } from './mediaDeletion';
 import { refundDuplicate,refundMusicCheckout } from './mediaDuplicatePayment';
 import {reconcileSaleEvent} from './mediaSettlementAdjustments';
-import {permitsMusicSample,quoteMusicLicense,settleMusicLicense} from './mediaMusicLicense';
+import {checkDirectSaleCountry,directSaleTerritories,needsMusicTariff,permitsMusicSample,quoteMusicLicense,settleMusicLicense} from './mediaMusicLicense';
 import {checkoutScope,matchesCheckoutScope,sellerCheckoutAccount} from './mediaCheckoutScope';
 import {settleDirectFees,consumeDirectFees,releaseDirectFees,DirectFeeSettlement} from './mediaDirectFees';
 import {ownsStripeSession, stripeKey, stripeModeMatches} from './stripeEnvironment';
@@ -89,7 +89,7 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
       const seller=(await tx.get(db.collection('users').doc(offer.sellerId))).data();
       requireReadySeller(seller,offer);
       const consent=digitalConsent(data,quotedSeller(seller,data.sellerRevision));
-      const amount = stripeUnitAmount(offer, offer.currency==='eur'&&(promoted||offer.musicRights?.kind==='gemaFull') ? 50 : 200);
+      const amount = stripeUnitAmount(offer, offer.currency==='eur'&&(promoted||needsMusicTariff(offer.musicRights?.kind)||directSaleTerritories(offer.musicRights)) ? 50 : 200);
       if (!isLiveAvatar(offer.avatar)) throw new functions.https.HttpsError('permission-denied','Avatar is private');
       const campaignEndsAt = promoted ? (await tx.get(campaignRef(data.campaignId))).get('end') as number : undefined;
       const active = await currentOrder(tx, uid, offer);
@@ -127,6 +127,8 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
     if (session.payment_status === 'paid' || order.requireCardChallenge && session.status==='complete') {
       await handleMediaPurchaseWebhook(session, admin, client,order.stripeAccount);
       const completed=await orderRef(order.orderKey).get();
+      if(completed.get('expired')&&completed.get('reason')==='seller_tax_review')throw new functions.https.HttpsError('failed-precondition',
+        'Für dieses Rechnungsland oder diese Steuerangaben ist der Download nicht verfügbar.',{reason:'seller_tax_review'});
       if(completed.get('expired'))throw new functions.https.HttpsError('failed-precondition',
         'Für diesen Kauf ist eine interaktive Kartenfreigabe deiner Bank erforderlich.',{reason:'card_authentication'});
       const refundState=completed.get('musicRefundState');
@@ -156,7 +158,7 @@ export async function cancelReservedCheckout(uid: string, data: any, client: Str
   await closeOrder(order.id, client, (session,account) => handleMediaPurchaseWebhook(session, admin, client,account));
   const final = (await order.get()).data()!;
   return {paid:final.fulfilled === true && final.duplicate !== true && !final.musicRefundState,
-    ...(final.expired && final.reason === 'card_authorization_declined' && {reason:final.reason})};
+    ...(final.expired && ['card_authorization_declined','seller_tax_review'].includes(final.reason) && {reason:final.reason})};
 }
 
 export const cancelMediaCheckout = functions.region('us-central1').https.onCall((data, context) => {
@@ -189,6 +191,10 @@ export const mediaCheckoutWebhook = functions
     if (event.account || !stripeModeMatches(event.livemode) ||
         (event.data.object.object === 'checkout.session' && !(await ownsStripeSession(event.data.object,stripe)))) {
       res.json({received:true}); return;
+    }
+    if ((event.type==='checkout.session.completed'||event.type==='checkout.session.expired')&&event.data.object.metadata?.type==='ghost_cash'){
+      try {const {settleGhostCash}=await import('./ghostCash');await settleGhostCash(stripe,event.data.object);res.json({received:true});}
+      catch {res.status(500).send('GHOST settlement pending');}return;
     }
     if ((event.type==='checkout.session.completed'||event.type==='checkout.session.expired')&&event.data.object.metadata?.type==='campaign_cart'){
       try {await settleCampaignCart(event.data.object,stripe);res.json({received:true});}
@@ -237,9 +243,17 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
   if(snapshot?.get('requireCardChallenge') && !snapshot.get('fulfilled')){
     if(snapshot.get('sessionId')!==session.id || snapshot.get('userId')!==md.userId ||
         snapshot.get('avatarId')!==md.avatarId || snapshot.get('mediaId')!==md.mediaId)throw Error('Mismatched media authorization');
+    const license=snapshot.get('musicLicense'),directCountries=directSaleTerritories(snapshot.get('musicRights'));
+    let reason:'card_authorization_declined'|'seller_tax_review'='card_authorization_declined';
     const result=await authenticateMediaCheckout(client(),session,{orderKey:snapshot.id,amount:snapshot.get('amount'),
-      currency:snapshot.get('currency'),account});
-    if(result==='declined'){await markExpired(snapshot.id,session.id,'card_authorization_declined');return;}
+      currency:snapshot.get('currency'),account},license?.schema==='society-download-v1'||directCountries?async at=>{
+        try{
+          checkDirectSaleCountry(directCountries,session.customer_details?.address?.country);
+          settleMusicLicense(license,{...session,payment_status:'paid'},at,account);
+        }
+        catch(error){reason='seller_tax_review';throw error;}
+      }:undefined);
+    if(result==='declined'){await markExpired(snapshot.id,session.id,reason);return;}
     if(result!=='paid')throw Error('Pending bank authorization');
     if(session.payment_status!=='paid')session=await client().checkout.sessions.retrieve(session.id,{},scope);
     if(session.payment_status!=='paid')throw Error('Awaiting paid checkout after capture');
@@ -277,7 +291,7 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
     const asset = {avatarId:md.avatarId, mediaId:md.mediaId, mediaType:md.mediaType, documentId,
       mediaUrl:saved?.mediaUrl ?? md.mediaUrl ?? '', mediaName:saved?.mediaName ?? md.mediaName ?? 'Media',
       ...(saved?.sourceCreatedAt && {sourceCreatedAt:saved.sourceCreatedAt}),
-      thumbUrl:saved?.thumbUrl ?? null, tags:saved?.tags ?? [], sellerId:saved?.sellerId ?? null,
+      thumbUrl:saved?.thumbUrl ?? null, tags:saved?.tags ?? [], sellerId:saved?.sellerId ?? null,explicitContent:saved?.explicitContent===true,
       price:amount / 100, currency};
     const staged = saved?.staged ? md.orderKey : undefined;
     const gateway=saved?.musicLicense?new URL('/promotion.html',saved.returnBase).toString()+'?order='+md.orderKey+'&file=0':null;
@@ -362,15 +376,16 @@ export async function handleMediaPurchaseWebhook(session: Stripe.Checkout.Sessio
     if(saved?.campaignId) tx.create(campaignRef(saved.campaignId).collection('sales').doc(session.id),{ownerId:asset.sellerId,cents:amount,currency,at:timestamp});
     tx.create(txRef, {...ledger, type:'media_purchase', status:'completed',
       invoiceNumber:number, invoiceBasis:invoice, ...(saved?.deliveryConsent && {deliveryConsent:saved.deliveryConsent})});
-    queueSingleConfirmation(tx,txRef,md.userId,invoice,'stripe',asset.mediaName,saved?.contractSnapshot);
+    queueSingleConfirmation(tx,txRef,md.userId,invoice,'stripe',asset.mediaName,saved?.contractSnapshot,undefined,session.customer_details?.email);
     if (!owned.exists) tx.create(ref, {avatarId:md.avatarId, mediaId:md.mediaId, documentId, type:md.mediaType,
-      price:asset.price, currency, mediaUrl:delivery.mediaUrl, mediaName:asset.mediaName, purchasedAt:timestamp,
+      price:asset.price, currency, mediaUrl:delivery.mediaUrl, mediaName:asset.mediaName, purchasedAt:timestamp,explicitContent:asset.explicitContent,
       paymentMethod:'stripe', stripeSessionId:session.id, paymentIntent:intent ?? null, momentId:moment.id,
       ...(saved?.sourceCreated != null && {sourceCreated:saved.sourceCreated}),
       ...(gateway?{cartOrder:md.orderKey,storedUrl:gateway}:{stagedOrderKey:staged??null,...(staged&&{deliveryEvidenceVersion:1})}), delivery});
     if (!savedMoment.exists) tx.create(moment, {...purchasedMoment(md.userId, moment.id, delivery, 'stripe'),
       ...(gateway&&{copyPending:false,cartOrder:md.orderKey}),receiptId:ref.id});
-    if (order) tx.update(order, {fulfilled:true, sessionId:session.id});
+    if (order) tx.update(order, {fulfilled:true, sessionId:session.id,...(musicLicense&&saved?.musicLicense?.schema==='society-download-v1'&&
+      {licenseCountry:musicLicense.territory,licensePaidAt:musicLicense.paidAt})});
     return gateway?{}:{asset,staged} as const;
   });
   if(result.musicRefund&&intent){

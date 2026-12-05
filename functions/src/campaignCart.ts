@@ -7,7 +7,7 @@ import {sourceVersion} from './campaignSeats';
 import {currentMediaCurrency,mediaCurrency,mediaKey,readMediaOffer,MediaOffer,checkMediaQuote,checkedCreditPrice,stripeUnitAmount,scopedReceipt,legacyOwnership,requireSingleOffer,validMediaId} from './mediaPricing';
 import {bundleReceipt,listAvatarBundles,readAvatarBundle} from './avatarBundleOffers';
 import {maxBundleFiles} from './avatarBundleLimits';
-import {MusicLicenseTerms,MusicLicenseQuote,musicCheckoutOptions,musicPriceOptions,musicProductOptions,permitsMusicSample,quoteMusicLicense,settleMusicLicense} from './mediaMusicLicense';
+import {checkDirectSaleCountry,directSaleTerritories,isGemaReservation,isMusicLicenseSchema,needsMusicTariff,musicTermsForCountry,MusicLicenseTerms,MusicLicenseQuote,musicCheckoutOptions,musicPriceOptions,musicProductOptions,permitsMusicSample,quoteMusicLicense,settleMusicLicense} from './mediaMusicLicense';
 import {TaxLineBinding,bindCartTaxLines,cartMusicQuotes} from './campaignCartMediaTax';
 import {refundMusicCheckout} from './mediaDuplicatePayment';
 import {digitalConsent,bookMediaSale,debitWallet,mediaMinimumFeeCents,mediaCommissionBps} from './marketWallet';
@@ -25,7 +25,7 @@ import {DirectFeeReservation,DirectFeeSettlement,allocateCreditCartFees,reserveD
 import {checkoutBasket} from './mediaCheckoutBasket';
 import {CartPriceQuote,makeCartPriceQuote} from './mediaCartQuote';
 import {assertTransferRecipient,connectDestination,queueConnectSale,TransferAmounts} from './mediaConnectSettlement';
-import {authenticateMediaCheckout,mediaCardOptions} from './mediaCardAuthentication';
+import {authenticateMediaCheckout,declinedMediaReason,mediaCardOptions} from './mediaCardAuthentication';
 import {calculateCartMusicTax,recordCartMusicTax} from './mediaSellerTax';
 import {confirmationId,confirmedOrderAddress,purchaseContract,queueCartConfirmation} from './purchaseConfirmation';
 import {checkSellerFeeCoverage,nativeSellerPayouts,sellerCartFees,splitSellerAmount} from './mediaPlatformCartAmounts';
@@ -53,7 +53,7 @@ type BundleLine={id:string;title:string;revision:number;index:number;inputIndex:
 type Line=Omit<MediaOffer,'avatar'>&{bundle?:BundleLine;inputIndex?:number;position?:number;issuer?:string;campaignSource?:string;externalOriginal?:true;stage:string;generation:string;unit:number;
   musicLicense?:MusicLicenseTerms;consent:ReturnType<typeof digitalConsent>|null};
 type Cart={lines:Line[];minimumFeeCents?:number;musicRightsChecked?:true;connectSettlementVersion?:1;commissionBps?:number;uid:string|null;campaign:string|null;returnBase?:string;method:Method;signature:string;base:string;expires:number;total:number;currency:string;
-  stripeAccount?:string;directFees?:DirectFeeReservation;taxLines?:TaxLineBinding[];basketId?:string;creditCartFeePolicy?:'basket-ceil-v2';
+  licenseCountry?:string;challengeDirectCart?:true;stripeAccount?:string;directFees?:DirectFeeReservation;taxLines?:TaxLineBinding[];basketId?:string;creditCartFeePolicy?:'basket-ceil-v2';
   platformPrice?:CartPriceQuote;sellerMusicQuotes?:Record<string,MusicLicenseQuote>;sellerCreditFeePolicy?:true;usdValuation?:ReferenceRate;revokedFileIndexes?:number[];contractSnapshot?:ReturnType<typeof purchaseContract>;
   state:'open'|'paid'|'expired'|'review';session?:string;intent?:string;emailKey?:string;paidAt?:number;claimedBy?:string;claimedIndexes?:number[];
   processingCents?:number;sellerInvoices?:{id:string;seller:string}[];reason?:string;refundStatus?:string;musicRefundFilesReleased?:boolean};
@@ -113,8 +113,8 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
   const campaign=avatarCheckout?null:campaignRef(data.campaignId);
   const ref=cartRef(mediaKey(['cart',uid||'guest',data.requestId]));
   const positioned=data.items.some((i:any)=>i?.position!==undefined);
-  if(avatarCheckout&&(positioned||data.items.some((i:any)=>!i||(i.campaignId&&(!signedCart||i.bundleId||!validMediaId(i.campaignId)))||
-      (i.bundleId!=null?!validMediaId(i.bundleId)||!validMediaId(i.avatarId):!signedCart&&(!i.playlistId||!i.itemId)))))throw fail('Veröffentlichter Titel fehlt.');
+  if(avatarCheckout&&(positioned||data.items.some((i:any)=>!i||(i.campaignId&&(i.bundleId||!validMediaId(i.campaignId)))||
+      (i.bundleId!=null?!validMediaId(i.bundleId)||!validMediaId(i.avatarId):!signedCart&&!i.campaignId&&(!i.playlistId||!i.itemId)))))throw fail('Veröffentlichter Titel fehlt.');
   if(!avatarCheckout&&data.items.some((i:any)=>i?.bundleId!=null))throw fail('Bundles sind nur im Avatar-Angebot erhältlich.');
   if(data.items.some((i:any)=>!i||typeof i!=='object'||(positioned&&
     (!Number.isInteger(i.position)||i.position<1||i.position>4||!validKey(i.version)))))throw fail('Ungültige Platzzuordnung.');
@@ -122,7 +122,7 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
   const inputs=[...data.items].sort((a,b)=>positioned?a.position-b.position:String(a.bundleId??a.documentId).localeCompare(String(b.bundleId??b.documentId)));
   // Keep the original signature for clients resuming an existing checkout without positions.
   const signature=mediaKey([campaign?.id??'avatar-guest',method,...inputs.map(i=>i.bundleId?JSON.stringify(['bundle',i.avatarId,i.bundleId,i.revision,i.amount,i.currency,i.expectedCredits,i.sellerRevision,i.deliveryConsent]):JSON.stringify([i.avatarId,i.documentId,i.mediaType,i.mediaId,
-    i.amount,i.currency,i.expectedCredits,i.sellerRevision,i.deliveryConsent,...(positioned?[i.position,i.version]:[]),...(avatarCheckout?[i.playlistId,i.itemId]:[]),...(i.campaignId?[i.campaignId]:[])]))]);
+    i.amount,i.currency,i.expectedCredits,i.sellerRevision,i.deliveryConsent,...(positioned?[i.position,i.version]:[]),...(avatarCheckout?[i.playlistId,i.itemId]:[]),...(i.campaignId?[i.campaignId]:[]),...(i.timelineVersion?[i.timelineVersion]:[])]))]);
   const cart=await db().runTransaction(async tx=>{
     const old=(await tx.get(ref)).data() as Cart|undefined;
     if(old){
@@ -183,7 +183,8 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
       if(positioned?input.version!==sourceVersion(offer):!bundle&&(keys.has(offer.key)||bundleFiles.has(offer.key)))throw fail('Medium geändert oder mehrfach ausgewählt.');
       if(campaign){
         if(!await campaignAccess(tx,campaign.id,offer,undefined,input.position))throw fail('Angebot an diesem Platz nicht verfügbar.');
-      }else if(signedCart&&input.campaignId){
+      }else if(avatarCheckout&&input.campaignId){
+        if(input.timelineVersion && input.timelineVersion!==sourceVersion(offer))throw fail('Angebot geändert.');
         if(!await campaignAccess(tx,input.campaignId,offer))throw fail('Kampagnenangebot nicht verfügbar.');
         deadline=Math.min(deadline,(await tx.get(campaignRef(input.campaignId))).get('end')??expiresTomorrow);
       }else if(!bundle&&!(await publishedItems(tx,signedCart?uid!:null,offer.avatar,input,offer)).length){
@@ -196,7 +197,7 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
       const profile=sellerProfiles.get(offer.sellerId)!.data();
       if(offer.cents)requireReadySeller(profile,offer);
       const consent=offer.cents?digitalConsent(input,quotedSeller(profile,input.sellerRevision)):null;
-      const licensedSingle=!bundle&&offer.currency==='eur'&&offer.musicRights?.kind==='gemaFull';
+      const licensedSingle=!bundle&&offer.currency==='eur'&&(needsMusicTariff(offer.musicRights?.kind)||!!directSaleTerritories(offer.musicRights));
       const minimum=newPlatform||(campaign||input.campaignId)&&offer.currency==='eur'?1:licensedSingle?50:200;
       const unit=method==='credits'?checkedCreditPrice(offer,bundle&&bundle.index>0?0:input.expectedCredits):offer.cents?stripeUnitAmount(offer,minimum):0;
       const original=creditSourcePath(offer);
@@ -210,7 +211,7 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
       const price=control?.price?.items[data.items.indexOf(input)];
       if(price&&(!bundle||!bundle.index)&&(price.amountMinor!==unit||price.currency!==offer.currency||musicLicense&&control?.price?.chargeCurrency!=='eur'))throw fail('Der bestätigte Produktpreis hat sich geändert.');
       const line={...rest,...(bundle&&{bundle}),...(method==='credits'&&{inputIndex}),...(musicLicense&&{musicLicense}),...(positioned&&{position:input.position}),
-        ...(signedCart&&input.campaignId&&{campaignSource:input.campaignId}),
+        ...(avatarCheckout&&input.campaignId&&{campaignSource:input.campaignId}),
         ...(method==='stripe'&&unit>0&&{issuer:newPlatform?connectDestination(profile?.stripeConnectAccountId):sellerCheckoutAccount(profile)}),
         ...(externalOriginal&&{externalOriginal:true as const}),stage:mediaKey([ref.id,offer.key]),generation,unit:price&&unit?price.chargeMinor:unit,consent};
       if(uid&&!existing){
@@ -240,7 +241,8 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     const usdValuation=price?await mediaReferenceRate('usd'):undefined;
     if(newPlatform)checkSellerFeeCoverage(lines.map(l=>({sellerId:l.sellerId,gross:l.unit,royaltyMicros:l.musicLicense?.minimumMicros??0})),
       price?.chargeCurrency==='usd'&&usdValuation?usdValuation.unitsPerEuroMicros/1000000:1);
-    const result:Cart={musicRightsChecked:true,minimumFeeCents:mediaMinimumFeeCents,...(account&&{stripeAccount:account,commissionBps:mediaCommissionBps}),
+    const challengeDirectCart=!!account&&lines.some(l=>l.musicLicense?.schema==='society-download-v1'||directSaleTerritories(l.musicRights));
+    const result:Cart={musicRightsChecked:true,...(challengeDirectCart&&{challengeDirectCart:true}),minimumFeeCents:mediaMinimumFeeCents,...(account&&{stripeAccount:account,commissionBps:mediaCommissionBps}),
       ...(control&&{basketId:control.id}),...(price&&{platformPrice:price,connectSettlementVersion:1,commissionBps:mediaCommissionBps}),
       ...(usdValuation&&{usdValuation}),
       ...(method==='credits'&&{sellerCreditFeePolicy:true}),uid:uid||null,method,campaign:campaign?.id??null,signature,lines,total,currency,base:checkoutBase(),
@@ -384,7 +386,10 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     ...(cart.directFees?{invoice_creation:{enabled:true},adaptive_pricing:{enabled:false},
       ...(cart.directFees.applicationFeeAmount>0&&{payment_intent_data:{application_fee_amount:cart.directFees.applicationFeeAmount}})}:invoiceOptions(cart.lines,Boolean(cart.platformPrice&&music))),
     ...(cart.platformPrice?(music?{billing_address_collection:'required' as const}:{}):musicCheckoutOptions(music,account)),
+    ...(cart.lines.some(l=>directSaleTerritories(l.musicRights))&&{billing_address_collection:'required' as const}),
     mode:'payment',payment_method_types:['card'],expires_at:cart.expires,
+    ...(cart.challengeDirectCart&&{...mediaCardOptions,payment_intent_data:{...mediaCardOptions.payment_intent_data,
+      application_fee_amount:cart.directFees!.applicationFeeAmount}}),
     ...(cart.platformPrice&&{...mediaCardOptions,payment_intent_data:{...mediaCardOptions.payment_intent_data,transfer_group:ref.id}}),
     line_items:[...checkoutLines.map(({line:l,index})=>({quantity:1,price_data:{...musicPriceOptions(music),currency:cart.currency,unit_amount:l.unit,
       product_data:{...musicProductOptions(l.musicLicense),...(separateTaxes&&{metadata:{hauau_order:ref.id,hauau_line:String(index)}}),
@@ -404,7 +409,7 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
       if(!stored.get('session'))tx.update(ref,{session:session.id,...(taxLines&&{taxLines})});
     });
   }
-  if(session.payment_status==='paid'||cart.platformPrice&&session.status==='complete'){
+  if(session.payment_status==='paid'||(cart.platformPrice||cart.challengeDirectCart)&&session.status==='complete'){
     await settleCampaignCart(session,stripe,true,account);
     const saved=(await ref.get()).data() as Cart;
     if(saved.state==='expired')throw expiredCheckout();
@@ -428,7 +433,7 @@ function grant(tx:FirebaseFirestore.Transaction,ref:FirebaseFirestore.DocumentRe
   const l=cart.lines[i],id=ref.id+'_'+i, u=userRef(uid),amount=cart.method==='credits'||cart.platformPrice?l.unit:l.cents;
   const gateway=l.externalOriginal?l.mediaUrl:cart.base+'/promotion.html?order='+ref.id+'&file='+i;
   const method=l.bundle&&l.bundle.index>0?'bundle':l.unit?cart.method:'free', date=cart.paidAt??Date.now();
-  const fields={mediaId:l.mediaId,mediaType:l.mediaType,avatarId:l.avatarId,documentId:l.documentId,mediaName:l.mediaName,
+  const fields={explicitContent:l.explicitContent===true,mediaId:l.mediaId,mediaType:l.mediaType,avatarId:l.avatarId,documentId:l.documentId,mediaName:l.mediaName,
     ...(l.position&&{position:l.position}),...(l.bundle&&{bundleId:l.bundle.id,bundleTitle:l.bundle.title,bundleRevision:l.bundle.revision}),
     currency:cart.currency,amount,price:amount/100,sourceCreatedAt:l.sourceCreatedAt,...(l.consent&&{deliveryConsent:l.consent})};
   // The first purchase of a file populates its canonical receipt. Other copies
@@ -498,7 +503,7 @@ export async function settleCampaignCart(session:Stripe.Checkout.Session,stripe:
   const order=(await ref.get()).data() as Cart;
   if(!order||!matchesCheckoutScope(order,account)||(account||order.platformPrice)&&order.session&&order.session!==session.id)return;
   if((account||order.platformPrice)&&!order.session)throw Error('Awaiting session binding');
-  if(order.platformPrice&&order.state==='expired'){
+  if((order.platformPrice||order.challengeDirectCart)&&order.state==='expired'){
     if(session.payment_status!=='paid')return;
     const intent=typeof session.payment_intent==='string'?session.payment_intent:session.payment_intent?.id;
     if(!intent||session.amount_total!==order.total||session.currency!==order.currency)throw fail('Ungültige Zahlung für eine abgelaufene Bestellung.');
@@ -518,15 +523,21 @@ export async function settleCampaignCart(session:Stripe.Checkout.Session,stripe:
     }catch(error){if((error as {code?:string}).code!=='auth/user-not-found')throw error;}
     checkedBuyer=true;
   }
-  if(order.platformPrice&&order.state==='open'){
+  if((order.platformPrice||order.challengeDirectCart)&&order.state==='open'){
     let declinedReason='card_authorization_declined';
-    const outcome=await authenticateMediaCheckout(stripe,session,{orderKey:key,amount:order.total,currency:order.currency},async at=>{
+    const outcome=await authenticateMediaCheckout(stripe,session,{orderKey:key,amount:order.total,currency:order.currency,account},async at=>{
       await resolveBuyer();
       if(buyerId&&order.lines.some(l=>l.unit&&l.sellerId===buyerId)){
         declinedReason='seller_purchase';
         throw new functions.https.HttpsError('failed-precondition','Keine Eigenkäufe.',{reason:'music_review'});
       }
-      if(sellerMusicQuotes||!order.lines.some(l=>l.musicLicense))return;
+      try{
+        for(const line of order.lines){
+          checkDirectSaleCountry(directSaleTerritories(line.musicRights),session.customer_details?.address?.country);
+          if(order.challengeDirectCart&&line.musicLicense)musicTermsForCountry(line.musicLicense,session.customer_details?.address?.country,at);
+        }
+      }catch(error){declinedReason='seller_tax_review';throw error;}
+      if(order.challengeDirectCart||sellerMusicQuotes||!order.lines.some(l=>l.musicLicense))return;
       let result:Record<string,MusicLicenseQuote>;
       try{result=await calculateCartMusicTax(stripe,session,order.lines,at);}
       catch(error){if((error as {details?:{reason?:string}}).details?.reason==='music_review')declinedReason='seller_tax_review';throw error;}
@@ -549,13 +560,14 @@ export async function settleCampaignCart(session:Stripe.Checkout.Session,stripe:
       const expired=await db().runTransaction(async tx=>{
         const row=await tx.get(ref);
         if(row.get('session')!==session.id||row.get('state')!=='open')return false;
+        if(order.directFees)await releaseDirectFees(tx,key);
         tx.update(ref,{state:'expired',reason:declinedReason});return true;
       });
       if(expired)await Promise.all([...new Set(order.lines.filter(l=>!l.externalOriginal).map(l=>l.stage))].map(releaseCheckoutFiles));
       return;
     }
     if(session.payment_status!=='paid'){
-      session=await stripe.checkout.sessions.retrieve(session.id);
+      session=await stripe.checkout.sessions.retrieve(session.id,{},checkoutScope(account));
       if(session.payment_status!=='paid')throw Error('Awaiting paid checkout after capture');
     }
   }
@@ -680,7 +692,8 @@ export async function settleCampaignCart(session:Stripe.Checkout.Session,stripe:
       balanceCurrency:bal.currency,balanceAmount:bal.amount,balanceFee:bal.fee,unitsPerEuro,minimumUnitsPerEuro}),
       ...(account&&{stripeAccount:account,payoutMethod:'stripe_direct'}),...(c.connectSettlementVersion&&{connectSettlementVersion:c.connectSettlementVersion}),...(c.processingCents&&{processingCents:c.processingCents,actualStripeFeeCents:bal.fee})});
     queueCartConfirmation(tx,ref,c,charge.created*1000,session.customer_details?.email);
-    tx.update(ref,{state:'paid',session:session.id,intent,paidAt:charge.created*1000,...(buyerId&&{claimedBy:buyerId}),...(session.customer_details?.email&&{emailKey:mailHash(session.customer_details.email)})});
+    tx.update(ref,{state:'paid',session:session.id,intent,paidAt:charge.created*1000,
+      ...(musicIndex>=0&&session.customer_details?.address?.country&&{licenseCountry:session.customer_details.address.country}),...(buyerId&&{claimedBy:buyerId}),...(session.customer_details?.email&&{emailKey:mailHash(session.customer_details.email)})});
     return false;
   });
   if(requiresRefund)await updateCartMusicRefund(session,stripe,account);
@@ -697,10 +710,12 @@ export async function claimCart(uid:string,key:string,email?:string){
       const owned=await libraryClaim(uid,key);
       if(owned)return owned;
       const single=await tx.get(db().collection('mediaCheckoutOrders').doc(key));
-      if(single.get('userId')!==uid||single.get('fulfilled')!==true||single.get('musicLicense.schema')!=='gema-single-v1'||
+      if(single.get('userId')!==uid||single.get('fulfilled')!==true||!isMusicLicenseSchema(single.get('musicLicense.schema'))||
           !single.get('staged')||single.get('duplicate')||single.get('settlementReview')||!single.get('sessionId'))
         throw new functions.https.HttpsError('permission-denied','Für den Abruf ist das zugehörige hauau-Konto erforderlich.');
-      return {order:key,items:[{index:0,name:single.get('mediaName'),musicTdmReserved:true}]};
+      const license=single.get('musicLicense');
+      const resolved=license.schema==='society-download-v1'?musicTermsForCountry(license,single.get('licenseCountry'),single.get('licensePaidAt')):license;
+      return {order:key,items:[{index:0,name:single.get('mediaName'),...(isGemaReservation(resolved)&&{musicTdmReserved:true})}]};
     }
     const bound=cart?.claimedBy||cart?.uid;
     if(!cart||cart.state!=='paid'||(bound?bound!==uid:!email||cart.emailKey!==mailHash(email)))
@@ -716,7 +731,7 @@ export async function claimCart(uid:string,key:string,email?:string){
       }
       tx.update(ref,{claimedBy:uid,claimedIndexes:[...granted]});
     }
-    return {order:key,...(cart.method==='stripe'&&{stripeDocuments:true}),items:cart.lines.flatMap((l,i)=>cart.revokedFileIndexes?.includes(i)?[]:[{index:i,name:l.mediaName,...(l.position&&{position:l.position}),...(l.musicLicense&&{musicTdmReserved:true}),...(l.externalOriginal&&{externalUrl:l.mediaUrl})}])};
+    return {order:key,...(cart.method==='stripe'&&{stripeDocuments:true}),items:cart.lines.flatMap((l,i)=>cart.revokedFileIndexes?.includes(i)?[]:[{index:i,name:l.mediaName,...(l.position&&{position:l.position}),...(isGemaReservation(l.musicLicense?.schema==='society-download-v1'?musicTermsForCountry(l.musicLicense,cart.licenseCountry,cart.paidAt!):l.musicLicense)&&{musicTdmReserved:true}),...(l.externalOriginal&&{externalUrl:l.mediaUrl})}])};
   });
 }
 async function reconcileKnownCartSession(key:string,order:Cart,stripe:Stripe){
@@ -727,7 +742,7 @@ async function reconcileKnownCartSession(key:string,order:Cart,stripe:Stripe){
     try {session=await stripe.checkout.sessions.expire(id,{},scope);}
     catch(error){session=await stripe.checkout.sessions.retrieve(id,{},scope);if(session.status==='open')throw error;}
   }
-  if(session.status==='expired'||session.payment_status==='paid'||order.platformPrice&&session.status==='complete')await settleCampaignCart(session,stripe,false,order.stripeAccount);
+  if(session.status==='expired'||session.payment_status==='paid'||(order.platformPrice||order.challengeDirectCart)&&session.status==='complete')await settleCampaignCart(session,stripe,false,order.stripeAccount);
 }
 export const campaignMediaCheckout=functions.runWith({timeoutSeconds:240}).https.onCall(async(data,ctx)=>{
   if(data?.action==='basketQuote'||data?.action==='basketStart'||data?.action==='basketNext'){
@@ -744,7 +759,7 @@ export const campaignMediaCheckout=functions.runWith({timeoutSeconds:240}).https
       throw new functions.https.HttpsError('permission-denied','Kein Zugriff auf diese Bestellung.');
     if(order.state==='open'&&order.method==='stripe'&&order.session)await reconcileKnownCartSession(ref.id,order,getMediaStripe());
     const saved=await ref.get(),state=saved.get('state');
-    return {paid:state==='paid',expired:state==='expired',review:state==='review',...(state==='expired'&&saved.get('reason')==='card_authorization_declined'&&{reason:'card_authorization_declined'}),
+    return {paid:state==='paid',expired:state==='expired',review:state==='review',...(state==='expired'&&declinedMediaReason(saved.get('reason'))),
       ...(state==='paid'&&{purchasePage:(order.returnBase||order.base)+'/promotion.html?order='+ref.id})};
   }
   if(data?.action==='documents'){
@@ -818,7 +833,7 @@ export const campaignMediaCheckout=functions.runWith({timeoutSeconds:240}).https
     if(!order||order.session!==data.session)throw fail('Ungültiger Checkout.');
     await reconcileKnownCartSession(data.order,order,getMediaStripe());
     const saved=await cartRef(data.order).get(),status=saved.get('state');
-    return {paid:status==='paid',expired:status==='expired',review:status==='review',...(status==='expired'&&saved.get('reason')==='card_authorization_declined'&&{reason:'card_authorization_declined'}),...(saved.get('reason')==='music_review'&&{refundStatus:saved.get('refundStatus')||'pending'})};
+    return {paid:status==='paid',expired:status==='expired',review:status==='review',...(status==='expired'&&declinedMediaReason(saved.get('reason'))),...(saved.get('reason')==='music_review'&&{refundStatus:saved.get('refundStatus')||'pending'})};
   }
   if(!['start','startAvatarGuest','startAvatarBundle','startAvatarCart'].includes(data?.action))throw fail('Unbekannte Aktion.');
   const anonymous=ctx.auth?.token?.firebase?.sign_in_provider==='anonymous';

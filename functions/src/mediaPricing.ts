@@ -76,6 +76,10 @@ export function sourceVersion(o:{key:string;sellerId:string;mediaUrl:string;sour
   return mediaKey([o.key,o.sellerId,o.mediaUrl,o.sourceCreatedAt.seconds.toString(),o.sourceCreatedAt.nanoseconds.toString()]);
 }
 
+export function campaignSampleVersion(path:string,generation:string,version:string){
+  return mediaKey(['campaign-audio-20-v1',path,generation,version]);
+}
+
 export function offerPreviewVersion(path: string, generation: string | number, created: number, type?: MediaType) {
   return mediaKey([type === 'video' ? 'fragmented-video-v2' : 'v1', path, String(generation), String(created)]);
 }

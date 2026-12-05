@@ -19,16 +19,22 @@ test('simultaneous chat claims, replay, highlights, expired lease and access rev
   const receipt = chat.collection('turns').doc(id);
   const question = chat.collection('messages').doc('u-' + id);
   const answer = chat.collection('messages').doc('a-' + id);
-  const start = (message = 'synthetische Frage') => beginChatTurn(chat, uid, aid, id, message);
+  const circle=avatar.collection('circles').doc('circle'), member=circle.collection('members').doc(uid);
+  const term=db.doc('ownerStorage/'+uid);
+  const start = (message = 'synthetische Frage') => beginChatTurn(chat, uid, aid, id, message,circle.id,'v1');
   try {
-    await avatar.set({userId:uid});
+    await avatar.set({userId:uid,isPublic:true});
+    await term.set({plan:'month',paidUntil:Date.now()+86400000});
+    await circle.set({ownerId:uid,active:true,revision:'v1',title:'Circle',posts:[{title:'Post',caption:''}]});
+    await assert.rejects(start(),{code:'permission-denied'});
+    await member.set({revision:'v1',next:1,answers:0});
     const claims = await Promise.allSettled([start(), start()]);
     const winner = claims.find(result => result.status === 'fulfilled').value;
     assert.equal(claims.filter(result => result.status === 'fulfilled').length, 1);
     assert.equal(claims.find(result => result.status === 'rejected').reason.status, 202);
     await assert.rejects(start('andere Frage'), {status:409});
     await question.update({icon:'heart'});
-    await receipt.update({leaseUntil:0});
+    await Promise.all([receipt.update({leaseUntil:0}),member.update({leaseUntil:0})]);
     const recovered = await start();
     await assert.rejects(winner.finish('stale', [], 0), {status:409});
     await winner.release();
@@ -47,12 +53,12 @@ test('simultaneous chat claims, replay, highlights, expired lease and access rev
     assert.equal((await question.get()).get('icon'),'heart');
     assert.equal((await chat.collection('messages').get()).size, 2);
     await avatar.update({deleting:true});
-    await assert.rejects(start(), {status:403});
+    await assert.rejects(start(), {code:'permission-denied'});
     await avatar.update({deleting:false});
     await answer.delete();
     await assert.rejects(start(), {status:410});
   } finally {
-    await Promise.all([avatar, chat, receipt, question, answer].map(ref => ref.delete()));
+    await Promise.all([avatar, chat, receipt, question, answer, term, circle, member].map(ref => ref.delete()));
     await db.terminate();
   }
 });
@@ -192,12 +198,13 @@ test('the HTTP chat authorizes the avatar and reads the current owner profile on
   const db = admin.firestore(), owner = randomUUID(), guest = randomUUID(), aid = randomUUID();
   const term = db.doc('ownerStorage/' + owner), avatar = db.doc('avatars/' + aid);
   const chat = db.doc('avatarUserChats/' + guest + '_' + aid);
+  const circle=avatar.collection('circles').doc('circle'), member=circle.collection('members').doc(guest);
   const key = process.env.PINECONE_API_KEY;
   process.env.PINECONE_API_KEY = 'local-fixture';
   t.after(async () => {
     if (key === undefined) delete process.env.PINECONE_API_KEY;
     else process.env.PINECONE_API_KEY = key;
-    await Promise.all([term.delete(), avatar.delete(), db.recursiveDelete(chat)]);
+    await Promise.all([term.delete(), db.recursiveDelete(avatar), db.recursiveDelete(chat)]);
     await admin.app().delete();
   });
   t.mock.method(admin.auth(), 'verifyIdToken', async () => ({uid:guest}));
@@ -209,7 +216,7 @@ test('the HTTP chat authorizes the avatar and reads the current owner profile on
   });
   async function ask() {
     const req = {method:'POST', headers:{}, get:() => 'Bearer synthetic',
-      body:{message:'Dein Sport?', turnId:randomUUID(), userId:guest, avatarId:aid,
+      body:{message:'Dein Sport?', turnId:randomUUID(), userId:guest, avatarId:aid,circleId:circle.id,revision:'v1',
         avatarProfile:'client value', shortBio:'client biography', chatAdTopics:{sport:'client topic'}}};
     const res = {on(){}, getHeader(){}, setHeader(){}, json(){}, status(n){this.code=n; return this;},
       sendStatus(n){this.code=n;}};
@@ -218,6 +225,9 @@ test('the HTTP chat authorizes the avatar and reads the current owner profile on
   }
   await term.set({plan:'month', paidUntil:Date.now()+60000});
   await avatar.set({userId:owner, isPublic:true, shortBio:'Profil A', chatAdTopics:{sport:'Tennis'}});
+  await circle.set({ownerId:owner,active:true,revision:'v1',title:'Circle',posts:[{title:'Post',caption:''}]});
+  assert.equal(await ask(),403);
+  await member.set({revision:'v1',next:1,answers:0});
   assert.equal(await ask(), 200);
   await avatar.update({shortBio:'Profil B', 'chatAdTopics.sport':'Klettern'});
   assert.equal(await ask(), 200);

@@ -1,3 +1,4 @@
+import {needsMusicTariff,publicMusicOffer} from './mediaMusicLicense';
 import * as admin from 'firebase-admin';
 import {onCall,HttpsError} from 'firebase-functions/v2/https';
 import {appointAdmin,campaignRole,catalogPage,clean} from './campaignCatalog';
@@ -10,6 +11,7 @@ import {baseUrl,chatSponsor,promotionCheckout,sponsors,sponsorOffer,confirmPromo
 import {currentMediaCurrency,mediaKey,validMediaId,readMediaOffer} from './mediaPricing';
 import {adminMusicLicensing} from './mediaMusicLicense';
 import {payoutTariff,setPayoutTariff} from './sellerWithdrawal';
+import {timelinePackagePrice} from './timelineAds';
 import {projectPublicAvatar,releasedAvatarName} from './publicAvatarDirectory';
 import {publicSeller} from './sellerDisclosure';
 import {sellerReadyForSales,separatePreviewUrl} from './mediaTimeline';
@@ -63,23 +65,24 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
     }
     if(!live&&!invited) throw new HttpsError('not-found','Diese Kampagne ist zurzeit nicht öffentlich.');
     const lineup=isRound(c)&&c.get('status')==='recruiting'?candidatesOf(c).filter(i=>i.ownerId===auth?.uid):c.get('items');
-    const {offers,questions}=await c.ref.firestore.runTransaction(async tx=>{
+    const {offers,questions,publicLicenses}=await c.ref.firestore.runTransaction(async tx=>{
       if(c.get('pageKind')==='creator'){
         const current=await tx.get(c.ref);
         if(!isLandingLive(current)||current.get('signature')!==c.get('signature'))throw problem('Die Seite wurde geändert. Bitte erneut öffnen.');
       }
-      const offers=await currentItems(tx,c,!invited,lineup,false,true);
+      const publicLicenses=new Map<string,Awaited<ReturnType<typeof publicMusicOffer>>>();
+      const offers=await currentItems(tx,c,live||!invited,lineup,false,true,publicLicenses);
       const questions=new Map<string,Awaited<ReturnType<typeof productQuestions>>>();
       const consents=new Map<string,FirebaseFirestore.DocumentSnapshot>();
       for(const offer of offers){
-        if(!currentMediaCurrency(offer.currency)||questions.has(offer.key))continue;
+        if(!currentMediaCurrency(offer.currency)||publicLicenses.get(offer.key)===null||questions.has(offer.key))continue;
         let receipt=consents.get(offer.sellerId);
         if(!receipt){receipt=await tx.get(c.ref.collection('consents').doc(offer.sellerId));consents.set(offer.sellerId,receipt);}
         const ownPreview=!live && invited && auth?.uid===offer.sellerId;
         const approved=receipt.get('includeQuestions')===true && receipt.get('acceptedAt');
         questions.set(offer.key,approved||ownPreview?await productQuestions(tx,offer,ownPreview?undefined:approved):[]);
       }
-      return {offers,questions};
+      return {offers,questions,publicLicenses};
     },{readOnly:true});
     if(action==='landingTranslation'){
       const page=c.get('page'),allowed=new Set<string>([page.look?.lead,page.look?.accentText,page.description,page.title].filter(Boolean));
@@ -89,14 +92,16 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
     const sellers=[...new Set(offers.filter(o=>currentMediaCurrency(o.currency)).map(o=>o.sellerId))];
     const profiles=new Map((sellers.length?await c.ref.firestore.getAll(...sellers.map(uid=>c.ref.firestore.collection('users').doc(uid))):[]).map(doc=>[doc.id,doc.data()]));
     const items=lineup.map((stored:any,i:number)=>{
-      if(!currentMediaCurrency(offers[i].currency))return null;
+      const rights=publicLicenses.get(offers[i].key);
+      if(!currentMediaCurrency(offers[i].currency)||rights===null)return null;
+      const licensed=rights?.licensedDownload??needsMusicTariff(offers[i].musicRights?.kind);
       const {version,ownerId,picture,tags,...item}=stored;
       const profile=profiles.get(offers[i].sellerId),sellerDisclosure=publicSeller(profile?.sellerDisclosure);
       const avatar=offers[i].avatar;
       const publicName=projectPublicAvatar(avatar.id,avatar.data());
       const thumb=separatePreviewUrl(offers[i].thumbUrl,offers[i].mediaUrl);
-      return {...item,...(live&&{position:i+1,version}),questions:questions.get(offers[i].key),...(thumb?.startsWith('https://') && {thumbnail:thumb}),owner:releasedAvatarName(publicName),publicName:releasedAvatarName(publicName),cents:offers[i].cents,currency:offers[i].currency,creditPriceEurCents:offers[i].credits,
-        sellerKey:mediaKey(['storefront',offers[i].sellerId]),...(offers[i].musicRights?.kind==='gemaFull'&&{musicTdmReserved:true}),...(offers[i].bundleOnly&&{bundleOnly:true}),sellerReady:!offers[i].bundleOnly && (offers[i].cents===0 || (sellerReadyForSales(profile)&&!!sellerDisclosure&&offers[i].saleRights)),
+      return {...item,explicitContent:offers[i].explicitContent===true,...(live&&{position:i+1,version}),questions:questions.get(offers[i].key),...(thumb?.startsWith('https://') && {thumbnail:thumb}),owner:releasedAvatarName(publicName),publicName:releasedAvatarName(publicName),cents:offers[i].cents,currency:offers[i].currency,creditPriceEurCents:licensed?null:offers[i].credits,
+        sellerKey:mediaKey(['storefront',offers[i].sellerId]),...(licensed&&{licensedDownload:true}),...(rights?.musicTdmReserved&&{musicTdmReserved:true}),...(offers[i].bundleOnly&&{bundleOnly:true}),sellerReady:!offers[i].bundleOnly && (offers[i].cents===0 || (sellerReadyForSales(profile)&&!!sellerDisclosure&&offers[i].saleRights)),
         cardSellerReady:!offers[i].bundleOnly&&offers[i].saleRights&&sellerReadyForSales(profile)&&isDirectChargeProfile(profile)&&profile?.stripeConnectStatus==='active',...(offers[i].cents>0&&sellerDisclosure&&{sellerDisclosure})};
     });
     let preview=items.filter(Boolean);
@@ -222,12 +227,16 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
       return db.runTransaction(async tx=>Promise.all(data.items.map(async(input:unknown)=>{
         const offer=await readMediaOffer(tx,input);
         const permitted=await readableScope(tx,offer.avatar,uid,offer);
-        return {questions:permitted?await productQuestions(tx,offer):[],publicName:releasedAvatarName(projectPublicAvatar(offer.avatarId,offer.avatar.data())),avatarId:offer.avatarId,documentId:offer.documentId,mediaType:offer.mediaType,cents:offer.cents,currency:offer.currency,creditPriceEurCents:offer.credits,bundleOnly:offer.bundleOnly===true};
+        return {explicitContent:permitted&&offer.explicitContent===true,questions:permitted?await productQuestions(tx,offer):[],publicName:releasedAvatarName(projectPublicAvatar(offer.avatarId,offer.avatar.data())),avatarId:offer.avatarId,documentId:offer.documentId,mediaType:offer.mediaType,cents:offer.cents,currency:offer.currency,creditPriceEurCents:offer.credits,bundleOnly:offer.bundleOnly===true};
       })),{readOnly:true});
     }
     case 'musicLicensing':
       if(role!=='principal')throw new HttpsError('permission-denied','Hauptadmin erforderlich.');
       return adminMusicLicensing(uid,data);
+    case 'timelinePackagePrice':
+    case 'setTimelinePackagePrice':
+      if (role !== 'principal') throw new HttpsError('permission-denied','Hauptadmin erforderlich.');
+      return timelinePackagePrice(uid, data);
     case 'payoutTariff':
     case 'setPayoutTariff':
       if(role!=='principal')throw new HttpsError('permission-denied','Hauptadmin erforderlich.');

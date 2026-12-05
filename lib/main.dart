@@ -28,6 +28,7 @@ import 'web/web_helpers.dart' as web;
 import 'screens/avatar_upload_memories_screen.dart';
 import 'screens/avatar_details_screen.dart' deferred as details;
 import 'screens/deferred_avatar_chat.dart';
+import 'screens/favorites_screen.dart' show FavoriteAvatarReturn;
 import 'screens/media_gallery_screen.dart' deferred as gallery;
 import 'screens/playlist_list_screen.dart' deferred as playlists;
 import 'screens/playlist_scheduler_screen.dart' deferred as scheduler;
@@ -82,10 +83,6 @@ Future<void> bootstrapHauauApp({
   if (kIsWeb) {
     final uri = Uri.tryParse(Uri.base.fragment);
     if (uri != null) {
-      if (uri.path == '/avatar-chat' &&
-          uri.queryParameters['mode'] == 'private') {
-        preparePrivateChat();
-      }
       final page =
           PlaylistPage.match(uri.pathSegments) ??
           (_legacyPlaylists.containsKey(uri.path) ? PlaylistPage.list : null);
@@ -583,6 +580,29 @@ class HauauApp extends StatelessWidget {
             // Public Avatar Route: /avatar/<slug>
             try {
               final uri = Uri.parse(name);
+              if (name == '/sign-in') {
+                const signIn = PasswordGate(child: FeedSignInScreen());
+                if (settings.arguments == AuthScreen.votePrompt ||
+                    settings.arguments == AuthScreen.avatarMenuEntry) {
+                  // Keep the avatar mounted behind the existing form in both directions.
+                  return PageRouteBuilder<void>(
+                    settings: settings,
+                    opaque: false,
+                    transitionDuration: Duration.zero,
+                    reverseTransitionDuration: Duration.zero,
+                    pageBuilder: (_, _, _) => const ScaffoldMessenger(
+                      child: Scaffold(
+                        backgroundColor: Colors.transparent,
+                        body: signIn,
+                      ),
+                    ),
+                  );
+                }
+                return MaterialPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => signIn,
+                );
+              }
               if (uri.path == '/explore') {
                 final visit = settings.arguments;
                 final screen = ExploreScreen(
@@ -640,16 +660,7 @@ class HauauApp extends StatelessWidget {
                 'feed',
                 final id,
               ] when id.isNotEmpty && !id.contains('/')) {
-                return MaterialPageRoute(
-                  settings: settings,
-                  builder: (_) => ExploreScreen(
-                    initialAvatarId: id,
-                    publicEntry: true,
-                    resumePrivate: settings.arguments is PrivateChatVisit
-                        ? settings.arguments as PrivateChatVisit
-                        : null,
-                  ),
-                );
+                return publicFeedRoute(settings, id);
               }
               if (uri.path == '/avatar-chat') {
                 if (settings.arguments is OwnerCardVisit) {
@@ -713,7 +724,6 @@ class HauauApp extends StatelessWidget {
                 entry.key: entry.value.build,
             for (final entry in _legacyPlaylists.entries)
               entry.key: (context) => _playlistPage(context, entry.value),
-            '/sign-in': (_) => const PasswordGate(child: FeedSignInScreen()),
             '/payment-overview': (_) => const PaymentOverviewScreen(),
             '/home': (context) =>
                 const PasswordGate(child: HomeNavigationScreen()),
@@ -751,9 +761,17 @@ class HauauApp extends StatelessWidget {
             ),
             // Embed-Route: erwartet avatarId via Query (?avatarId=...) oder Route-Args
             '/embed': (context) => const _EmbedAvatarPage(),
-            '/favorites': (context) => const PasswordGate(
-              child: HomeNavigationScreen(initialIndex: 2),
-            ),
+            '/favorites': (context) {
+              final source = ModalRoute.settingsOf(context)?.arguments;
+              return PasswordGate(
+                child: HomeNavigationScreen(
+                  initialIndex: 2,
+                  initialFavoriteAvatar: source is FavoriteAvatarReturn
+                      ? source
+                      : null,
+                ),
+              );
+            },
             '/profile': (context) => const UserProfilePublicScreen(),
             '/avatar-upload': (context) => const AvatarUploadMemoriesScreen(),
             '/avatar-list': (context) => const PasswordGate(

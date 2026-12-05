@@ -179,14 +179,18 @@ export async function inviteMore(uid:string,data:any){
   });
 }
 
-export async function currentItems(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.DocumentSnapshot, publicRelease=true,items:any[]=c.get('items'),checkSeller=false,displayPublished=false) {
+export async function currentItems(tx:FirebaseFirestore.Transaction,c:FirebaseFirestore.DocumentSnapshot, publicRelease=true,items:any[]=c.get('items'),checkSeller=false,displayPublished=false,
+  publicLicenses?:Map<string,Awaited<ReturnType<typeof publicMusicOffer>>>) {
   const offers=await Promise.all(items.map(i=>readMediaOffer(tx,i,displayPublished?'historical':'offer')));
   const available=offers.filter(o=>currentMediaCurrency(o.currency));
   if(offers.some((o,i)=>currentMediaCurrency(o.currency)&&(sourceVersion(o)!==items[i].version || o.avatar.get('deleting')))) throw problem('Selected media changed.');
   if(publicRelease && available.some(o=>!isLiveAvatar(o.avatar)))
     throw problem('Die ausgewählten Avatare müssen live sein.');
-  if(publicRelease && (await Promise.all(available.map(o=>publicMusicOffer(tx,o)))).some(rights=>!rights))
-    throw problem('Die Musikrechte eines ausgewählten Angebots sind noch nicht für die Veröffentlichung geklärt.');
+  if(publicRelease){
+    const rights=await Promise.all(available.map(o=>publicMusicOffer(tx,o)));
+    if(publicLicenses)available.forEach((offer,i)=>publicLicenses.set(offer.key,rights[i]));
+    else if(rights.some(r=>!r))throw problem('Die Musikrechte eines ausgewählten Angebots sind noch nicht für die Veröffentlichung geklärt.');
+  }
   if(checkSeller){
     for(const offer of offers.filter(o=>o.cents>0)){
       const profile=(await tx.get(c.ref.firestore.doc('users/'+offer.sellerId))).data();

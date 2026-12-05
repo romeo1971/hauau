@@ -42,7 +42,7 @@ exports.auditionRef = auditionRef;
 exports.approvedRecording = approvedRecording;
 exports.readableScope = readableScope;
 exports.productQuestions = productQuestions;
-const avatarPublication_1 = require("./avatarPublication");
+const circles_1 = require("./circles");
 const campaignSeats_1 = require("./campaignSeats");
 const ownerStorage_1 = require("./ownerStorage");
 const admin = __importStar(require("firebase-admin"));
@@ -98,8 +98,11 @@ async function approvedRecording(tx, avatar, answerId, text) {
 // The media document's creation time distinguishes a replacement with a reused ID.
 async function readableScope(tx, avatar, uid, s, offset = 0, expectedFile) {
     const owner = avatar.get('userId') === uid;
-    if (!s)
-        return owner || await (0, avatarPublication_1.privateChatDeadline)(avatar, tx) ? { version: 'avatar', name: null } : null;
+    if (!s) {
+        if (!owner)
+            await (0, circles_1.requireCircleChat)(tx, avatar, uid);
+        return { version: 'avatar', name: null };
+    }
     const offer = await (0, mediaPricing_1.readMediaOffer)(tx, { avatarId: avatar.id, ...s }, 'historical');
     if (expectedFile != null && (0, campaignSeats_1.sourceVersion)(offer) !== expectedFile)
         throw new https_1.HttpsError('aborted', 'File changed.');

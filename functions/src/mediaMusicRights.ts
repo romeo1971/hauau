@@ -26,7 +26,7 @@ export const manageMediaMusicRights = onCall({region:'us-central1',memory:'512Mi
   const avatar = db.doc('avatars/' + avatarId);
   const media = avatar.collection(mediaFolders[mediaType]).doc(documentId);
   const receipts = db.collection('users').doc(auth.uid).collection('musicRightsDeclarations');
-  const claim = action === 'set' ? musicClaim(data.declaration, mediaType) : null;
+  const requested = action === 'set' ? musicClaim(data.declaration, mediaType) : null;
   let inspected: {path:string; generation:string} | undefined;
   return runMediaTransaction(db, async tx => {
     const [owner, snapshot] = await tx.getAll(avatar, media);
@@ -60,7 +60,11 @@ export const manageMediaMusicRights = onCall({region:'us-central1',memory:'512Mi
     const existing = currentMusicRights(raw.musicRights, auth.uid, version, mediaType, path);
     const current = existing && (existing.sourceGeneration ?? null) === generation ? existing : null;
     const source = {sourceVersion: version, sourcePath: path, sourceGeneration: generation};
-    if (!claim) return {...source, declaration: current};
+    if (!requested) return {...source, declaration: current};
+    // Older editors did not submit society names when editing the rest of the same declaration.
+    const claim={...requested,...(requested.kind===current?.kind&&current.societies&&data.declaration.societies===undefined&&{societies:current.societies}),
+      ...(requested.kind===current?.kind&&current.societyRegistered!==undefined&&requested.societyRegistered===undefined&&{societyRegistered:current.societyRegistered}),
+      ...(requested.kind==='noMusic'&&current?.kind==='noMusic'&&current.territories&&data.declaration.territories===undefined&&{territories:current.territories})};
     if (data.sourceVersion !== version || data.sourcePath !== path || (data.sourceGeneration ?? null) !== generation) {
       throw new HttpsError('aborted', 'The source file changed.');
     }
@@ -72,7 +76,7 @@ export const manageMediaMusicRights = onCall({region:'us-central1',memory:'512Mi
         inspected = {path:managedPath,generation};
       }
     }
-    if (current && JSON.stringify(musicClaim(current, mediaType)) === JSON.stringify(claim)) {
+    if (current && JSON.stringify(musicClaim(current, mediaType)) === JSON.stringify(musicClaim(claim,mediaType))) {
       return {...source, declaration: current};
     }
     if ((data.previousReceiptId ?? null) !== (current?.receiptId ?? null)) {

@@ -4,7 +4,7 @@ import {storageObjectPath} from './mediaDeletion';
 import {mediaKey,validMediaId} from './mediaPricing';
 
 const collection='mediaLibraryDeliveries';
-const libraryRef=(uid:string,moment:string)=>admin.firestore().collection(collection)
+export const libraryRef=(uid:string,moment:string)=>admin.firestore().collection(collection)
   .doc(mediaKey(['library-original',uid,moment]));
 export function libraryPage(id:string){return '/promotion.html?order='+id+'&file=0';}
 export async function savedLibraryOriginal(uid:string,moment:string){return (await libraryRef(uid,moment).get()).data();}
@@ -31,7 +31,7 @@ export async function registerLibraryOriginal(uid:string,momentId:string,path:st
 
 export async function libraryClaim(uid:string,id:string){
   const row=await admin.firestore().collection(collection).doc(id).get();
-  return row.get('uid')===uid?{order:id,items:[{index:0,name:row.get('name')}]}:null;
+  return row.get('uid')===uid?{order:id,items:[{index:0,name:row.get('name'),...(row.get('musicLicense.schema')==='gema-single-v1'&&{musicTdmReserved:true})}]}:null;
 }
 export async function resolveLibraryFile(uid:string,data:{id?:unknown;collection?:unknown}){
   if(!validMediaId(data.id)||!['moments','purchased_media'].includes(String(data.collection)))return null;

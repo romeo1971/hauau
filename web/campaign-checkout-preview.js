@@ -26,7 +26,7 @@ export function openPreviewCheckout({scope,items,locale,signedIn,edition,basket,
   const id=crypto.randomUUID(),returnUrl=editorUrl(),key=returnKey(scope);
   const lines=items.map(item=>{
     const {name,position,cents,currency,creditPriceEurCents}=item;
-    const result={name,position,cents,currency,creditPriceEurCents,thumbnail:thumbnail(item,edition)};
+    const result={name,position,cents,currency,creditPriceEurCents,explicitContent:item.explicitContent===true,thumbnail:thumbnail(item,edition)};
     if(item.sellerDisclosure){const {revision,kind,name,street,postalCode,city,country,email,phone,register}=item.sellerDisclosure;
       result.sellerDisclosure={revision,kind,name,street,postalCode,city,country,email,phone,register};}
     return result;

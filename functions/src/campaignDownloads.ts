@@ -1,6 +1,6 @@
 import * as admin from 'firebase-admin';
 import * as functions from 'firebase-functions/v1';
-import {recordMusicDownload} from './mediaMusicLicense';
+import {isGemaReservation,musicTermsForCountry,recordMusicDownload} from './mediaMusicLicense';
 import {randomUUID} from 'crypto';
 import {resolveLibraryFile} from './libraryDelivery';
 
@@ -17,6 +17,7 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
     if(cart.get('state')!=='paid'||cart.get('claimedBy')!==uid||cart.get('revokedFileIndexes')?.includes(data.index))throw invalid();
   };
   let saleId=order.id+'_'+data.index, momentId=saleId;
+  let licenseCountry=stored.get('licenseCountry'),licensePaidAt=stored.get('paidAt');
   let line=stored.data()?.lines?.[data.index],source:FirebaseFirestore.DocumentData|undefined;
   if(stored.exists){
     checkClaim(stored);
@@ -28,8 +29,8 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
       order=db.collection('mediaLibraryDeliveries').doc(data.order);
       source=(await order.get()).data();
       if(!source||source.uid!==uid||data.index!==0)throw invalid();
-      momentId=source.momentId;saleId=order.id;
-      line={mediaName:source.name};
+      momentId=source.momentId;saleId=source.saleId??order.id;
+      line={mediaName:source.name,musicLicense:source.musicLicense};
     }else{
       if(data.index!==0||single.userId!==uid||single.fulfilled!==true||single.staged!==true||
           single.managed!==true||!single.musicLicense||single.duplicate||single.settlementReview||single.musicRefundState||
@@ -38,10 +39,13 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
       if(payment.get('type')!=='media_purchase'||payment.get('status')!=='completed'||
          payment.get('stripeSessionId')!==single.sessionId)throw invalid();
       saleId=single.sessionId; momentId=single.sessionId;
+      licenseCountry=single.licenseCountry;licensePaidAt=single.licensePaidAt;
       line={stage:order.id,mediaName:single.mediaName,musicLicense:single.musicLicense};
     }
   }
-  if(line.musicLicense)reserveTdm?.();
+  const license=!source&&line.musicLicense?.schema==='society-download-v1'
+    ? musicTermsForCountry(line.musicLicense,licenseCountry,licensePaidAt) : line.musicLicense;
+  if(isGemaReservation(license))reserveTdm?.();
   const delivery=order.collection('downloads').doc(String(data.index));
   const file=admin.storage().bucket().file(source?.path??'protectedMediaCheckout/'+line.stage+'/original');
   if(data.action==='begin'){
@@ -84,7 +88,7 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
       if(!state.completed){
         const moment=db.doc('users/'+uid+'/moments/'+momentId),exists=await tx.get(moment);
         const receipt=source?.receiptId?await tx.get(db.doc('users/'+uid+'/purchased_media/'+source.receiptId)):null;
-        if(line.musicLicense)recordMusicDownload(tx,line.musicLicense,saleId,state.attempt,state.size,state.issuedAt??Date.now(),true);
+        if(license)recordMusicDownload(tx,license,saleId,state.attempt,state.size,state.issuedAt??Date.now(),true);
         tx.update(delivery,{completed:true,count:state.count+1});
         tx.create(completed,{uid,order:order.id,index:data.index,saleId,momentId,name:line.mediaName,
           path:file.name,bytes:state.size,generation:state.generation,basis:source?.basis??'checkout_original',
@@ -108,8 +112,8 @@ export async function campaignFile(uid:string,data:any, reserveTdm?:()=>void){
     if(state.completed||state.next!==offset&&state.next!==end)throw invalid();
     if(state.next===offset){
       const now=Date.now();
-      const issued=!!line.musicLicense&&end===state.size;
-      if(issued)recordMusicDownload(tx,line.musicLicense,saleId,state.attempt,state.size,now,false);
+      const issued=!!license&&end===state.size;
+      if(issued)recordMusicDownload(tx,license,saleId,state.attempt,state.size,now,false);
       tx.update(delivery,{next:end,expires:now+3600000,...(issued&&{issuedAt:now})});
     }
   });

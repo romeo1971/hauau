@@ -49,6 +49,8 @@ test('one transactional email per order, frozen recipient, retried transport, an
   assert.equal((await job.get()).get('state'),'accepted');
   const guest=await queue({...cart,uid:null},'checkout@example.invalid');
   await deliverConfirmation(guest,transport);assert.equal(sent.get(guest.id).to,'checkout@example.invalid');
+  const cardAddress=await queue({...cart,contractSnapshot:purchaseContract()},'card-buyer@example.invalid');
+  await deliverConfirmation(cardAddress,transport);assert.equal(sent.get(cardAddress.id).to,'card-buyer@example.invalid');
   const uncertain=await queue(cart);await uncertain.update({firstDispatchAt:paidAt-86400000});
   await deliverConfirmation(uncertain,transport);assert.equal((await uncertain.get()).get('state'),'review');assert.equal(sent.has(uncertain.id),false);
   const unpaid=await queue({...cart,total:0});assert.equal((await unpaid.get()).exists,false);

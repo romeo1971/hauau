@@ -1,4 +1,4 @@
-import {privateChatDeadline} from './avatarPublication';
+import {requireCircleChat} from './circles';
 import {sourceVersion} from './campaignSeats';
 import {ownerHasPremium} from './ownerStorage';
 import * as admin from 'firebase-admin';
@@ -53,7 +53,10 @@ export async function approvedRecording(tx:Tx,avatar:Doc,answerId:string|null,te
 // The media document's creation time distinguishes a replacement with a reused ID.
 export async function readableScope(tx: Tx, avatar: Doc, uid: string, s: AnswerScope | null, offset = 0, expectedFile?:string) {
   const owner = avatar.get('userId') === uid;
-  if (!s) return owner || await privateChatDeadline(avatar,tx) ? {version:'avatar', name:null} : null;
+  if (!s) {
+    if (!owner) await requireCircleChat(tx,avatar,uid);
+    return {version:'avatar',name:null};
+  }
   const offer = await readMediaOffer(tx, {avatarId:avatar.id, ...s},'historical');
   if (expectedFile != null && sourceVersion(offer)!==expectedFile) throw new HttpsError('aborted','File changed.');
   const source = {version:offer.sourceCreatedAt.seconds+'.'+offer.sourceCreatedAt.nanoseconds, name:offer.mediaName};

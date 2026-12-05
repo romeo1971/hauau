@@ -25,6 +25,9 @@ import '../widgets/custom_currency_select.dart';
 import '../widgets/media_price_editor.dart';
 import '../services/avatar_bundle_service.dart';
 import 'avatar_bundle_editor.dart';
+import 'circles_screen.dart';
+import 'ghost_labels_screen.dart';
+import '../widgets/account_session_view.dart';
 import 'dart:ui' as ui;
 import '../services/media_service.dart';
 import '../services/gallery_media_upload.dart';
@@ -2377,6 +2380,35 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.album_outlined),
+            tooltip: loc.t('ghost.submit'),
+            onPressed: _filteredItems.isEmpty
+                ? null
+                : () => openGhostSubmission(
+                    context,
+                    _effectiveAvatarId,
+                    _filteredItems.toList(),
+                  ),
+          ),
+          IconButton(
+            tooltip: loc.t('circles.name'),
+            icon: const Icon(Icons.trip_origin),
+            onPressed: _effectiveAvatarId.isEmpty
+                ? null
+                : () {
+                    final id = _effectiveAvatarId;
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => AccountSessionView(
+                          ownerAvatarId: id,
+                          child: CirclesScreen(avatarId: id, manage: true),
+                        ),
+                      ),
+                    );
+                  },
+          ),
+          IconButton(
             tooltip: loc.t('gallery.bundle.bundles'),
             icon: const Icon(Icons.library_music_outlined),
             onPressed: _loading || _effectiveAvatarId.isEmpty
@@ -3251,6 +3283,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       context,
       name,
       paid: _priceFor(draft).amount > 0,
+      forUpload: true,
     );
     if (rights == null || !_currentLoad(generation)) return null;
     String? sourceChecksum;
@@ -3332,6 +3365,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           downloadUrl: ref.getDownloadURL,
           describe: (url) async => AvatarMedia.fromMap({
             ...draft.toMap(),
+            'explicitContent': rights.explicitContent,
             'url': url,
           }, documentId: upload.id),
           commit: (media) => recovery.publish(upload, media),

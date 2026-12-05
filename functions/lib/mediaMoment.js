@@ -45,13 +45,14 @@ exports.copyPurchasedAsset = copyPurchasedAsset;
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
 const crypto_1 = require("crypto");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const mediaDeletion_1 = require("./mediaDeletion");
 const libraryDelivery_1 = require("./libraryDelivery");
 function purchasedMoment(uid, id, asset, method) {
     var _a, _b, _c, _d;
     return {
         id, userId: uid, avatarId: asset.avatarId, type: asset.mediaType, mediaId: asset.mediaId,
-        ...(asset.sourceCreatedAt && { sourceCreatedAt: asset.sourceCreatedAt }),
+        ...(asset.sourceCreatedAt && { sourceCreatedAt: asset.sourceCreatedAt }), ...(asset.explicitContent && { explicitContent: true }),
         documentId: (_a = asset.documentId) !== null && _a !== void 0 ? _a : asset.mediaId, originalUrl: asset.mediaUrl, storedUrl: asset.mediaUrl, originalFileName: asset.mediaName,
         sellerId: (_b = asset.sellerId) !== null && _b !== void 0 ? _b : null, copyPending: true, price: asset.price, currency: asset.currency, paymentMethod: method, tags: (_c = asset.tags) !== null && _c !== void 0 ? _c : [],
         thumbUrl: (_d = asset.thumbUrl) !== null && _d !== void 0 ? _d : null, acquiredAt: Date.now(), downloadCount: 0, maxDownloads: 5,
@@ -74,7 +75,7 @@ function creditSourcePath(asset) {
 const managedOriginal = (asset) => sourcePath(asset, asset.mediaUrl) != null;
 exports.managedOriginal = managedOriginal;
 exports.missingPaidOriginal = 'Die Originaldatei fehlt. Der Verkäufer kann sie in der Mediengalerie des Avatars hochladen und danach zum Verkauf anbieten.';
-async function copyOnce(source, destination, filename, sourceMetadata, reserveTdm = false) {
+async function copyOnce(source, destination, filename, sourceMetadata, licenseSchema) {
     var _a;
     const bucket = admin.storage().bucket();
     const file = bucket.file(destination);
@@ -87,10 +88,12 @@ async function copyOnce(source, destination, filename, sourceMetadata, reserveTd
             const token = typeof stagingToken === 'string' && stagingToken
                 ? (0, crypto_1.createHmac)('sha256', stagingToken).update(destination).digest('hex') : (0, crypto_1.randomUUID)();
             const metadata = { ...meta.metadata };
-            if (reserveTdm) {
+            if ((0, mediaMusicLicense_1.isMusicLicenseSchema)(licenseSchema)) {
                 delete metadata.firebaseStorageDownloadTokens;
-                metadata['TDM-Reservation'] = '1';
-                metadata['TDM-Policy'] = 'https://www.gema.de/de/w/text-and-data-mining-vorbehalt-ki';
+                if (licenseSchema === 'gema-single-v1') {
+                    metadata['TDM-Reservation'] = '1';
+                    metadata['TDM-Policy'] = 'https://www.gema.de/de/w/text-and-data-mining-vorbehalt-ki';
+                }
             }
             else
                 metadata.firebaseStorageDownloadTokens = token;
@@ -129,7 +132,7 @@ async function stageCheckoutOriginal(asset, orderKey, metadata) {
         if (!await isVerifiedStillImage(image, String(metadata.generation)))
             throw new v1_1.https.HttpsError('failed-precondition', 'Rechte dieser Bilddatei müssen bestätigt werden.');
     }
-    await copyOnce(source, stagedPath(orderKey, 'original'), 'original', metadata, ((_c = asset.musicLicense) === null || _c === void 0 ? void 0 : _c.schema) === 'gema-single-v1');
+    await copyOnce(source, stagedPath(orderKey, 'original'), 'original', metadata, (_c = asset.musicLicense) === null || _c === void 0 ? void 0 : _c.schema);
     const thumb = asset.thumbUrl && sourcePath(asset, asset.thumbUrl);
     if (thumb)
         await copyOnce(thumb, stagedPath(orderKey, 'thumbnail'), 'thumbnail').catch(() => undefined);
@@ -191,7 +194,7 @@ async function copyPurchasedAsset(ref, uid, asset, stagedOrder) {
             file = await copyOnce(path, destinationPath, safeName, current);
         }
         const [destination] = await file.getMetadata();
-        if (slot === 'original' && stagedOrder && asset.price > 0) {
+        if (slot === 'original' && stagedOrder && (asset.price > 0 || asset.paymentMethod === 'ghost')) {
             const original = await file.bucket.file(source).getMetadata().then(([m]) => m).catch(async (error) => {
                 if (Number(error.code) !== 404)
                     throw error;

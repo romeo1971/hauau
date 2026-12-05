@@ -63,7 +63,7 @@ exports.manageMediaMusicRights = (0, https_1.onCall)({ region: 'us-central1', me
     const avatar = db.doc('avatars/' + avatarId);
     const media = avatar.collection(mediaPricing_1.mediaFolders[mediaType]).doc(documentId);
     const receipts = db.collection('users').doc(auth.uid).collection('musicRightsDeclarations');
-    const claim = action === 'set' ? (0, musicRightsDeclaration_1.musicClaim)(data.declaration, mediaType) : null;
+    const requested = action === 'set' ? (0, musicRightsDeclaration_1.musicClaim)(data.declaration, mediaType) : null;
     let inspected;
     return (0, mediaPricing_1.runMediaTransaction)(db, async (tx) => {
         var _a, _b, _c, _d, _e, _f;
@@ -103,8 +103,12 @@ exports.manageMediaMusicRights = (0, https_1.onCall)({ region: 'us-central1', me
         const existing = (0, musicRightsDeclaration_1.currentMusicRights)(raw.musicRights, auth.uid, version, mediaType, path);
         const current = existing && ((_a = existing.sourceGeneration) !== null && _a !== void 0 ? _a : null) === generation ? existing : null;
         const source = { sourceVersion: version, sourcePath: path, sourceGeneration: generation };
-        if (!claim)
+        if (!requested)
             return { ...source, declaration: current };
+        // Older editors did not submit society names when editing the rest of the same declaration.
+        const claim = { ...requested, ...(requested.kind === (current === null || current === void 0 ? void 0 : current.kind) && current.societies && data.declaration.societies === undefined && { societies: current.societies }),
+            ...(requested.kind === (current === null || current === void 0 ? void 0 : current.kind) && current.societyRegistered !== undefined && requested.societyRegistered === undefined && { societyRegistered: current.societyRegistered }),
+            ...(requested.kind === 'noMusic' && (current === null || current === void 0 ? void 0 : current.kind) === 'noMusic' && current.territories && data.declaration.territories === undefined && { territories: current.territories }) };
         if (data.sourceVersion !== version || data.sourcePath !== path || ((_b = data.sourceGeneration) !== null && _b !== void 0 ? _b : null) !== generation) {
             throw new https_1.HttpsError('aborted', 'The source file changed.');
         }
@@ -118,7 +122,7 @@ exports.manageMediaMusicRights = (0, https_1.onCall)({ region: 'us-central1', me
                 inspected = { path: managedPath, generation };
             }
         }
-        if (current && JSON.stringify((0, musicRightsDeclaration_1.musicClaim)(current, mediaType)) === JSON.stringify(claim)) {
+        if (current && JSON.stringify((0, musicRightsDeclaration_1.musicClaim)(current, mediaType)) === JSON.stringify((0, musicRightsDeclaration_1.musicClaim)(claim, mediaType))) {
             return { ...source, declaration: current };
         }
         if (((_d = data.previousReceiptId) !== null && _d !== void 0 ? _d : null) !== ((_e = current === null || current === void 0 ? void 0 : current.receiptId) !== null && _e !== void 0 ? _e : null)) {

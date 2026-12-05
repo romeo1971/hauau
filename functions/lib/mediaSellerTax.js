@@ -53,32 +53,34 @@ const taxRecords = () => admin.firestore().collection('mediaSellerTaxTransaction
 async function calculateCartMusicTax(stripe, session, lines, paidAt) {
     var _a, _b, _c, _d;
     const groups = new Map();
+    const address = (_a = session.customer_details) === null || _a === void 0 ? void 0 : _a.address;
     lines.forEach((line, index) => {
         var _a;
         const terms = line.musicLicense;
         if (!terms)
             return;
-        if (!line.issuer || terms.taxAccount !== line.issuer || terms.territory !== 'DE' || line.unit !== terms.grossCents)
+        if (!line.issuer || terms.taxAccount !== line.issuer || line.unit !== terms.grossCents || !(address === null || address === void 0 ? void 0 : address.country))
             throw review();
         const group = (_a = groups.get(line.issuer)) !== null && _a !== void 0 ? _a : new Map();
-        group.set(String(index), terms);
+        group.set(String(index), (0, mediaMusicLicense_1.musicTermsForCountry)(terms, address.country, paidAt));
         groups.set(line.issuer, group);
     });
     const result = {};
     if (!groups.size)
         return result;
-    const address = (_a = session.customer_details) === null || _a === void 0 ? void 0 : _a.address;
-    if (session.status !== 'complete' || session.currency !== 'eur' || (address === null || address === void 0 ? void 0 : address.country) !== 'DE' ||
+    if (session.status !== 'complete' || session.currency !== 'eur' || !(address === null || address === void 0 ? void 0 : address.country) ||
         session.amount_total !== lines.reduce((sum, line) => sum + line.unit, 0) ||
         ((_b = session.total_details) === null || _b === void 0 ? void 0 : _b.amount_discount) !== 0 || ((_d = (_c = session.total_details) === null || _c === void 0 ? void 0 : _c.amount_shipping) !== null && _d !== void 0 ? _d : 0) !== 0)
         throw review();
+    const country = address.country;
     await Promise.all(Array.from(groups, async ([account, group]) => {
         var _a, _b;
         const options = { stripeAccount: account, idempotencyKey: 'media-tax-' + session.id + '-' + account };
         let calc;
         try {
             calc = await stripe.tax.calculations.create({ currency: 'eur', tax_date: Math.floor(paidAt / 1000),
-                customer_details: { address_source: 'billing', address: { country: 'DE', ...(address.postal_code && { postal_code: address.postal_code }) } },
+                customer_details: { address_source: 'billing', address: { country, ...(address.postal_code && { postal_code: address.postal_code }), ...(address.state && { state: address.state }),
+                        ...(address.city && { city: address.city }), ...(address.line1 && { line1: address.line1 }), ...(address.line2 && { line2: address.line2 }) } },
                 line_items: Array.from(group, ([reference, t]) => ({ reference, quantity: 1, amount: t.grossCents, tax_behavior: 'inclusive', tax_code: t.taxCode })),
                 expand: ['line_items.data.tax_breakdown'] }, options);
         }
@@ -88,7 +90,7 @@ async function calculateCartMusicTax(stripe, session, lines, paidAt) {
                 throw review();
             throw error;
         }
-        if (!calc.id || calc.currency !== 'eur' || ((_a = calc.customer_details.address) === null || _a === void 0 ? void 0 : _a.country) !== 'DE' || calc.tax_amount_exclusive !== 0 ||
+        if (!calc.id || calc.currency !== 'eur' || ((_a = calc.customer_details.address) === null || _a === void 0 ? void 0 : _a.country) !== country || calc.tax_amount_exclusive !== 0 ||
             calc.amount_total !== Array.from(group.values()).reduce((sum, t) => sum + t.grossCents, 0))
             throw review();
         const items = calc.line_items && !calc.line_items.has_more ? calc.line_items.data :

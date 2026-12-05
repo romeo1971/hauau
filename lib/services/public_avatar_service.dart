@@ -448,12 +448,18 @@ class PublicAvatarService {
 
   static final _directories = <String, PublicAvatarPages>{};
 
-  static PublicAvatarPages discovery({String? id}) {
+  static PublicAvatarPages discovery({String? id, bool memberHome = false}) {
     final db = FirebaseFirestore.instance;
-    final start = db.collection('avatars').doc().id;
+    final scope = memberHome ? '/home' : id;
+    final start = !memberHome && id == null
+        ? db.collection('avatars').doc().id
+        : null;
     var browser = false;
     Stream<bool> changes() async* {
-      final stream = web_helpers.watchGuestFeed(db.app.options.projectId, id);
+      final stream = web_helpers.watchGuestFeed(
+        db.app.options.projectId,
+        scope,
+      );
       browser = stream != null;
       if (stream != null) yield* stream;
       browser = false;
@@ -475,24 +481,21 @@ class PublicAvatarService {
       changes,
       (after) async {
         if (browser) {
-          final page = await web_helpers.readGuestFeed(after, id);
+          final page = await web_helpers.readGuestFeed(after, scope);
           return (items: browserCards(page), next: page['next'] as String?);
         }
-        final page = await _readPage(
-          id: id,
-          discoverFrom: id == null ? start : null,
-          after: after,
-        );
+        final page = await _readPage(id: id, discoverFrom: start, after: after);
         final cards = page.items.map(card).toList();
-        if (id == null) cards.shuffle();
+        if (start != null) cards.shuffle();
         return (items: cards, next: page.next);
       },
       startupPage: () {
-        final raw = web_helpers.guestFeedInitial(id);
+        final raw = web_helpers.guestFeedInitial(scope);
         return raw == null || raw.isEmpty
             ? null
             : browserCards(jsonDecode(raw) as Map<String, dynamic>);
       },
+      emptyHint: memberHome ? _emptyHint(db.app.options.projectId) : null,
     );
   }
 
@@ -554,10 +557,7 @@ class PublicAvatarService {
         return (items: items, next: null);
       });
 
-  static Future<List<AvatarData>> favoriteProfiles(
-    Iterable<String> favorites,
-    Future<Map<String, dynamic>?> Function(String id) lookup,
-  ) async {
+  static List<String> orderedFavoriteIds(Iterable<String> favorites) {
     final ids = favorites.take(10).where(_validId).toSet().toList();
     // Firestore document ID ordering compares UTF-8, including non-BMP IDs.
     ids.sort((a, b) {
@@ -569,6 +569,14 @@ class PublicAvatarService {
       }
       return right.moveNext() ? -1 : 0;
     });
+    return ids;
+  }
+
+  static Future<List<AvatarData>> favoriteProfiles(
+    Iterable<String> favorites,
+    Future<Map<String, dynamic>?> Function(String id) lookup,
+  ) async {
+    final ids = orderedFavoriteIds(favorites);
     final rows = await Future.wait(ids.map(lookup));
     return rows
         .whereType<Map<String, dynamic>>()

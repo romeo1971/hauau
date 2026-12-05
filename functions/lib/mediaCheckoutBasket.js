@@ -39,6 +39,8 @@ const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v1/https");
 const mediaPricing_1 = require("./mediaPricing");
 const avatarBundleOffers_1 = require("./avatarBundleOffers");
+const mediaCardAuthentication_1 = require("./mediaCardAuthentication");
+const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const avatarBundleLimits_1 = require("./avatarBundleLimits");
 const mediaTimeline_1 = require("./mediaTimeline");
 const campaignOffers_1 = require("./campaignOffers");
@@ -53,7 +55,7 @@ const changed = () => new https_1.HttpsError('failed-precondition', 'Warenkorb o
 const key = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const digest = (token) => (0, node_crypto_1.createHash)('sha256').update(token).digest('hex');
 const itemKeys = ['avatarId', 'documentId', 'mediaId', 'mediaType', 'bundleId', 'revision', 'position', 'version', 'playlistId',
-    'itemId', 'amount', 'currency', 'expectedCredits', 'sellerRevision', 'deliveryConsent', 'campaignId', 'utcOffsetMinutes'];
+    'itemId', 'amount', 'currency', 'expectedCredits', 'sellerRevision', 'deliveryConsent', 'campaignId', 'timelineVersion', 'utcOffsetMinutes'];
 const identifierKeys = new Set(['avatarId', 'documentId', 'mediaId', 'bundleId', 'playlistId', 'itemId', 'campaignId']);
 function cleanItems(value, limit) {
     if (!Array.isArray(value) || !value.length || value.length > limit)
@@ -108,7 +110,9 @@ async function groupItems(items, uid, campaignId) {
             }
             else {
                 const offer = await (0, mediaPricing_1.readMediaOffer)(tx, item);
-                if (offer.cents && ((_a = offer.musicRights) === null || _a === void 0 ? void 0 : _a.kind) === 'gemaFull')
+                if (item.timelineVersion && item.timelineVersion !== (0, mediaPricing_1.sourceVersion)(offer))
+                    throw changed();
+                if (offer.cents && (0, mediaMusicLicense_1.needsMusicTariff)((_a = offer.musicRights) === null || _a === void 0 ? void 0 : _a.kind))
                     requiresEuro = true;
                 const campaign = campaignId || item.campaignId;
                 const visible = campaign ? await (0, campaignOffers_1.campaignAccess)(tx, campaign, offer, undefined, typeof item.position === 'number' ? item.position : undefined) :
@@ -247,7 +251,7 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
         const order = db().collection('campaignMediaOrders').doc(g.order);
         const saved = await order.get(), state = saved.get('state');
         if (state === 'expired' || state === 'review')
-            return { ...result, state, ...(state === 'expired' && saved.get('reason') === 'card_authorization_declined' && { reason: 'card_authorization_declined' }) };
+            return { ...result, state, ...(state === 'expired' && (0, mediaCardAuthentication_1.declinedMediaReason)(saved.get('reason'))) };
         if (basket.expiredGroup === g.order && !state)
             return { ...result, state: 'expired' };
         if (state !== 'paid') {
@@ -263,7 +267,7 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
             catch (error) {
                 const e = error;
                 if (((_e = e.details) === null || _e === void 0 ? void 0 : _e.reason) === 'checkout_expired')
-                    return { ...result, state: 'expired', ...((await order.get()).get('reason') === 'card_authorization_declined' && { reason: 'card_authorization_declined' }) };
+                    return { ...result, state: 'expired', ...(0, mediaCardAuthentication_1.declinedMediaReason)((await order.get()).get('reason')) };
                 if (((_f = e.details) === null || _f === void 0 ? void 0 : _f.reason) === 'music_refund' || (await order.get()).get('state') === 'review')
                     return { ...result, state: 'review' };
                 // Previous purchases are durable even when a remaining offer has changed.

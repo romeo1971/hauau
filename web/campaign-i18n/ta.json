@@ -1,4 +1,6 @@
 {
+  "mediaTariff.saleUnavailable": "கொடுக்கப்பட்ட பில்லிங் நாடு அல்லது வரி விவரங்களுக்கு இந்தப் பதிவிறக்கம் கிடைக்கவில்லை. கட்டணம் ரத்து செய்யப்பட்டது.",
+  "release.advisory": "Parental Advisory – Explicit Content",
   "campaignShop.cardAuthorizationDeclined": "கட்டணம் ரத்து செய்யப்பட்டது. இந்தக் கொள்முதலுக்கு உங்கள் கார்டை நீங்களே உறுதிப்படுத்த வேண்டும் (3-D Secure). தற்காலிகமாக நிறுத்தி வைக்கப்பட்ட தொகையை உங்கள் வங்கி விடுவிக்கும்.",
   "campaignShop.paidSteps": "உறுதிப்படுத்தப்பட்ட கட்டணங்கள்: {total} இல் {paid}",
   "campaignShop.sellerPayments": "உங்கள் கூடையில் விற்பனையாளர்களுக்கு {count} தனித்தனி கட்டணங்கள் உள்ளன.",

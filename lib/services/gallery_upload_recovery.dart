@@ -257,6 +257,8 @@ class GalleryUploadRecovery {
       }
       tx.set(target, {
         ...upload.creationFields(media),
+        if (pending.containsKey('explicitContent'))
+          'explicitContent': pending['explicitContent'] == true,
         if (upload.type == AvatarMediaType.audio)
           'durationMs': pending['verifiedTrack']['durationMs'],
         if (pending['rightsMode'] == 'free') 'isFree': true,

@@ -26,6 +26,8 @@ class AvatarData {
   final String? greetingText;
   final String? shortBio;
   final bool hasFeedVideo;
+  final bool hasCircles;
+  final bool ghostGallery;
   // Present only on owner-list rows from a confirmed snapshot. Never serialized.
   final ({bool deleting, Map? visibleImages})? ownerFeedSource;
   // Visitor entitlement from the public directory. Never written to an avatar.
@@ -70,6 +72,8 @@ class AvatarData {
     this.greetingText,
     this.shortBio,
     this.hasFeedVideo = false,
+    this.hasCircles = false,
+    this.ghostGallery = false,
     this.ownerFeedSource,
     this.privateChatUntilMs = 0,
     this.role,
@@ -130,6 +134,10 @@ class AvatarData {
           : null,
       role: map['role'],
       hasFeedVideo: map['hasFeedVideo'] == true,
+      ghostGallery: map['ghostGallery'] == true,
+      hasCircles:
+          map['hasCircles'] == true ||
+          (confirmedOwnerRow && (map['publishedCircleCount'] as int? ?? 0) > 0),
       ownerFeedSource: confirmedOwnerRow
           ? (
               deleting: map['deleting'] == true,
@@ -268,6 +276,8 @@ class AvatarData {
       greetingText: greetingText ?? this.greetingText,
       shortBio: shortBio ?? this.shortBio,
       hasFeedVideo: hasFeedVideo,
+      hasCircles: hasCircles,
+      ghostGallery: ghostGallery,
       privateChatUntilMs: privateChatUntilMs,
       role: role ?? this.role,
       isPublic: isPublic ?? this.isPublic,
@@ -363,6 +373,8 @@ class AvatarData {
           ),
         }.toList(),
         hasFeedVideo: hasClip,
+        hasCircles: hasCircles,
+        ghostGallery: ghostGallery,
         training: hasClip ? {'heroVideoUrl': clip} : null,
         privateChatUntilMs: paidUntil,
       ),

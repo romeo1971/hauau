@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'package:firebase_core/firebase_core.dart';
+// ignore: depend_on_referenced_packages
+import 'package:firebase_core_platform_interface/test.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
@@ -6,33 +9,44 @@ import 'package:video_player/video_player.dart' show VideoPlayer;
 import 'package:sunriza26/services/hero_media_preference.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/widgets/chat_hero_video.dart';
+import 'package:sunriza26/models/avatar_data.dart';
+import 'package:sunriza26/widgets/guest_avatar_discovery.dart';
 // The player platform is replaced locally to count prepares, plays and disposals.
 // ignore: depend_on_referenced_packages
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 class _Clip extends VideoPlayerPlatform {
   int creates = 0, disposals = 0;
+  final sources = <String?>[];
+  final played = <int>{};
   bool playing = false;
   Duration position = Duration.zero;
   @override
   Future<void> init() async {}
   @override
-  Future<int?> createWithOptions(VideoCreationOptions options) async =>
-      ++creates;
+  Future<int?> createWithOptions(VideoCreationOptions options) async {
+    sources.add(options.dataSource.uri);
+    return ++creates;
+  }
+
   @override
-  Stream<VideoEvent> videoEventsFor(int playerId) => events.stream;
-  final events = StreamController<VideoEvent>(onCancel: () async {})
-    ..add(
-      VideoEvent(
-        eventType: VideoEventType.initialized,
-        duration: const Duration(seconds: 10),
-        size: const Size(640, 480),
-      ),
-    );
+  Stream<VideoEvent> videoEventsFor(int playerId) =>
+      _eventsFor(playerId).stream;
+  static final initialized = VideoEvent(
+    eventType: VideoEventType.initialized,
+    duration: const Duration(seconds: 10),
+    size: const Size(640, 480),
+  );
+  final _events = <int, StreamController<VideoEvent>>{};
+  StreamController<VideoEvent> _eventsFor(int playerId) => _events.putIfAbsent(
+    playerId,
+    () => StreamController<VideoEvent>(onCancel: () async {})..add(initialized),
+  );
+  StreamController<VideoEvent> get events => _eventsFor(1);
   @override
   Future<void> dispose(int playerId) async {
     disposals++;
-    await events.close();
+    await _events.remove(playerId)?.close();
   }
 
   @override
@@ -52,6 +66,7 @@ class _Clip extends VideoPlayerPlatform {
 
   @override
   Future<void> play(int playerId) async {
+    played.add(playerId);
     playing = true;
   }
 
@@ -62,6 +77,72 @@ class _Clip extends VideoPlayerPlatform {
 }
 
 void main() {
+  testWidgets(
+    'guest swipe plays the preloaded neighbor and prepares the next clip',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      final old = VideoPlayerPlatform.instance;
+      final platform = _Clip();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = old);
+      final visit = GuestAvatarDiscovery();
+      final cards = [
+        for (final id in ['a', 'b', 'c'])
+          AvatarData(
+            id: id,
+            userId: id,
+            firstName: id,
+            createdAt: DateTime(2026),
+            updatedAt: DateTime(2026),
+            hasFeedVideo: true,
+            training: {'heroVideoUrl': 'https://example.invalid/$id.mp4'},
+          ),
+      ];
+      final urls = cards
+          .map((c) => c.training!['heroVideoUrl'] as String)
+          .toList();
+      var selected = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (context, update) {
+              visit.select(cards[selected].id);
+              visit.prepare(context, cards);
+              return PageView.builder(
+                scrollDirection: Axis.vertical,
+                itemCount: cards.length,
+                onPageChanged: (index) => update(() => selected = index),
+                itemBuilder: (_, i) => selected != i
+                    ? const SizedBox()
+                    : ChatHeroVideo(
+                        avatarId: cards[i].id,
+                        url: urls[i],
+                        active: true,
+                        videos: visit.videos,
+                        fallback: const SizedBox(),
+                        resume: visit.position,
+                      ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(platform.sources, urls.take(2).toList());
+      expect(platform.played, {1});
+      await tester.fling(find.byType(PageView), const Offset(0, -460), 1200);
+      await tester.pumpAndSettle();
+      expect(selected, 1);
+      expect(platform.sources, urls);
+      expect(platform.played, {1, 2});
+      await tester.pumpWidget(const SizedBox());
+      visit.dispose();
+      await tester.pump();
+      expect(platform.disposals, 3);
+    },
+  );
+
   testWidgets(
     'the visible avatar prepares one paused player and keeps its full-size photo across taps',
     (tester) async {

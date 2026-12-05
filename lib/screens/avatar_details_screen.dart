@@ -5139,6 +5139,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       id: upload.id,
       avatarId: avatarId,
       type: type,
+      explicitContent: rights.explicitContent,
       url: '',
       createdAt: upload.createdAt,
       originalFileName: name,
@@ -5322,7 +5323,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         );
         final cropped = await _cropPreparedPortrait(cropSource);
         if (cropped == null || !mounted) continue;
-        final rights = await MediaRights.ask(context, file.name, paid: false);
+        final rights = await MediaRights.ask(
+          context,
+          file.name,
+          paid: false,
+          forUpload: true,
+        );
         if (rights == null || !mounted) continue;
         Future<String> save(ValueChanged<double> onProgress) =>
             _saveProfileUpload(
@@ -5394,7 +5400,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         if (clip == null || !await _canContinueProfileAction() || !mounted) {
           return;
         }
-        final rights = await MediaRights.ask(context, clip.name!, paid: false);
+        final rights = await MediaRights.ask(
+          context,
+          clip.name!,
+          paid: false,
+          forUpload: true,
+        );
         if (rights == null || !mounted) return;
         final url = await _showBlockingProgress<String>(
           showInGuide: true,
@@ -5425,7 +5436,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         final file = accepted[i];
         try {
           if (!mounted) break;
-          final rights = await MediaRights.ask(context, file.name, paid: false);
+          final rights = await MediaRights.ask(
+            context,
+            file.name,
+            paid: false,
+            forUpload: true,
+          );
           if (rights == null || !mounted) continue;
           Uint8List? bytes;
           if (kIsWeb) {

@@ -1,7 +1,7 @@
 import { authorizeAvatar } from './avatarHttpAccess';
 import {avatarProfileFacts} from './avatarProfileFacts';
 import { projectChatPlayback } from './publicAvatarDirectory';
-import { onRequest } from 'firebase-functions/v2/https';
+import { HttpsError,onRequest } from 'firebase-functions/v2/https';
 import { RAGService } from './rag_service';
 import * as admin from 'firebase-admin';
 import {beginChatTurn, SpeechStatus, TurnError} from './chatTurn';
@@ -65,6 +65,8 @@ export const avatarChat = onRequest({
 
     const access = await authorizeAvatar(req, res, userId, avatarId, true);
     if (!access) return;
+    const {circleId,revision}=req.body;
+    if (!turnId || typeof circleId!=='string' || typeof revision!=='string' || message.length>16000) {res.sendStatus(403);return;}
     const avatar = access.avatar.data()!;
     const playback = projectChatPlayback(avatar);
     const voiceId = playback.lipsyncEnabled ? playback.voiceId : null;
@@ -72,28 +74,19 @@ export const avatarChat = onRequest({
     // Persistiere Chat serverseitig in Firestore
     const db = admin.firestore();
     const chatId = `${userId}_${avatarId}`;
-    const now = Date.now();
     const chatRef = db.collection('avatarUserChats').doc(chatId);
-    const messagesRef = chatRef.collection('messages');
-
-    if (turnId !== undefined) {
-      turn = await beginChatTurn(chatRef, userId, avatarId, turnId, message);
-      if (turn.replay) {
-        res.status(200).json({...turn.replay, avatarId, turnId});
-        return;
-      }
-    } else {
-      // Legacy API clients have no stable key. Preserve their existing history format.
-      await chatRef.set({userId, avatarId, updatedAt:now}, {merge:true});
-      await messagesRef.add({sender:'user', content:message, text:message, timestamp:now});
+    turn = await beginChatTurn(chatRef,userId,avatarId,turnId,message,circleId,revision);
+    if (turn.replay) {
+      res.status(200).json({...turn.replay,avatarId,turnId});
+      return;
     }
-
     const rag = new RAGService();
     const response = await rag.generateAvatarResponse({
       query: message,
       userId,
       avatarId,
       avatarProfile: avatarProfileFacts(avatar),
+      context:turn.context,
     });
 
     // Avatar-Antwort speichern
@@ -101,14 +94,7 @@ export const avatarChat = onRequest({
     const speech = voiceId && typeof room === 'string' && (room === ('user_' + userId + '_avatar_' + avatarId).slice(0,128)
         || (room.startsWith('mt-' + userId + '-') && /^\d+$/.test(room.slice(userId.length + 4))))
       ? {text:answerText,room,voice_id:voiceId,...(turnId ? {turn_id:turnId} : {})} : null;
-    if (turn) {
-      await turn.finish(answerText, response.sources, response.confidence, !!speech);
-    } else {
-      await messagesRef.add({sender:'avatar', content:answerText, text:answerText, timestamp:Date.now(),
-        confidence:response.confidence, sources:response.sources});
-    }
-
-    // Orchestrator-Hook (serverseitiges Lipsync): nur wenn voiceId & room vorhanden
+    await turn.finish(answerText,response.sources,response.confidence,!!speech);
     let speechStatus:SpeechStatus = 'notRequested';
     if (speech) {
       const base = (process.env.ORCHESTRATOR_HTTP_BASE || 'https://romeo1971--lipsync-orchestrator-asgi.modal.run').replace(/\/$/,'');
@@ -128,11 +114,12 @@ export const avatarChat = onRequest({
       speakTriggered:speechStatus === 'accepted',
     });
   } catch (e: any) {
+    if (turn) await turn.release().catch(() => {});
+    if(e instanceof HttpsError){res.status(e.httpErrorCode.status).json({error:e.message});return;}
     if (e instanceof TurnError) {
       res.status(e.status).json({error:e.message});
       return;
     }
-    if (turn) await turn.release().catch(() => {});
     console.warn('Chat generation failed');
     res.status(500).json({ error: 'Chat-Verarbeitung fehlgeschlagen' });
   }

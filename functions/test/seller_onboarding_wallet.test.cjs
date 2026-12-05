@@ -53,12 +53,12 @@ test('Standard onboarding only sends the verified email, retries once and preser
   const party={kind:'trader',name:'Jane Example',street:'Street 1',postalCode:'10001',city:'Berlin',country:'DE',
     email:'seller@example.test',phone:'+49 123456'};
   const declare=(uid,extra={})=>require('../lib/sellerDisclosure').setSellerDisclosure.run({
-    auth:{uid},data:{party,publish:true,fees:{accepted:true,version:'seller-fees-v4',locale:'de',
+    auth:{uid},data:{party,publish:true,fees:{accepted:true,version:'seller-fees-v5',locale:'de',
       text:['seller.feeConsent','seller.gemaRate','seller.feeExample'].map(key=>require('../../assets/lang/de.json')[key]).join('\n')},declaration:{accepted:true,version:'seller-professional-v1',
       text:require('../../assets/lang/en.json')['seller.professionalDeclaration'],locale:'en'},...extra}});
   await assert.rejects(declare(user.id,{fees:undefined}),/Verkaufsgebühren/);
-  const {sellerFeeTextLocale}=require('../lib/sellerFees');
-  for(const locale of Object.keys(require('../src/sellerFeeTextHashes.json'))){
+  const {sellerFeeTextLocale,hasSellerFeeConsent,hasNegotiatedFeeConsent}=require('../lib/sellerFees');
+  for(const locale of Object.keys(require('../src/negotiatedSellerFeeHashes.json'))){
     const catalog=require('../../assets/lang/'+locale+'.json');
     const displayed=['seller.feeConsent','seller.gemaRate','seller.feeExample'].map(key=>catalog[key]).join('\n');
     assert.equal(sellerFeeTextLocale(locale,displayed),locale);
@@ -67,13 +67,13 @@ test('Standard onboarding only sends the verified email, retries once and preser
   const german=require('../../assets/lang/de.json');
   const previousExample='Rechenbeispiel in Euro bei 1,21 € Nettopreis und angenommenen Stripe-Gebühren · 1,44 − 0,15 Hauau − 0,25 Stripe − 0,13 (0,124025 GEMA + 0,005975 Hauau) = 0,91 €\n2 × 1,44 € = 2,88 € · Hauau 0,288 → 0,29 € · Musiklizenz (inkl. Rundung): 0,248050 € GEMA + 0,001950 € Hauau = 0,25 €';
   assert.equal(sellerFeeTextLocale('de',[german['seller.feeConsent'],german['seller.gemaRate'],previousExample].join('\n')),undefined);
-  await assert.rejects(declare(user.id,{fees:{accepted:true,version:'seller-fees-v4',locale:'de',
+  await assert.rejects(declare(user.id,{fees:{accepted:true,version:'seller-fees-v5',locale:'de',
     text:'Ich akzeptiere einen Verkauf ohne Gebühren.'}}),/Verkaufsgebühren/);
   assert.equal((await user.collection('sellerFeeDeclarations').get()).empty,true);
   await declare(user.id);
   await declare(user.id);
   assert.equal((await user.collection('sellerDeclarations').get()).size,1);
-  const feeReceipt=user.collection('sellerFeeDeclarations').doc('seller-fees-v4');
+  const feeReceipt=user.collection('sellerFeeDeclarations').doc('seller-fees-v5');
   const confirmedFees=await feeReceipt.get();
   assert.equal(confirmedFees.get('uid'),user.id);
   assert.equal(confirmedFees.get('at').toMillis()>0,true);
@@ -82,6 +82,25 @@ test('Standard onboarding only sends the verified email, retries once and preser
   assert.equal(confirmedFees.get('licenseRounding'),'sum_exact_work_royalties_then_ceil_per_seller');
   assert.match(confirmedFees.get('text'),/2 × 1,19 € = 2,38 €/);
   assert.match(confirmedFees.get('text'),/0,205 € GEMA \+ 0,005 € hauau = 0,21 €/);
+  // An older client can still accept the old terms. The same text never authorizes a negotiated rate.
+  const legacy=db.collection('users').doc();
+  await legacy.set({});
+  const oldConsent=german['seller.feeConsent'].split('\n').slice(0,-1).join('\n')
+    .replace('Jeder zuständigen Verwertungsgesellschaft wird ihr vertraglicher Lizenzbetrag zugeordnet','Die GEMA erhält den exakten Lizenzbetrag');
+  const oldText=[oldConsent,german['seller.gemaRate'],german['seller.feeExample']].join('\n');
+  const oldFees={accepted:true,version:'seller-fees-v4',locale:'de',text:oldText};
+  const {revision}=await declare(legacy.id,{fees:oldFees});
+  const legacyReceipt=legacy.collection('sellerFeeDeclarations').doc('seller-fees-v4');
+  const historical=(await legacyReceipt.get()).data();
+  assert.equal(historical.text,oldText);
+  await declare(legacy.id,{fees:undefined,previousRevision:revision});
+  assert.equal(hasSellerFeeConsent((await legacy.get()).data()),true);
+  assert.equal(hasNegotiatedFeeConsent((await legacy.get()).data()),false);
+  await assert.rejects(declare(legacy.id,{fees:{...oldFees,version:'seller-fees-v5'},previousRevision:revision}),/Verkaufsgebühren/);
+  await declare(legacy.id,{previousRevision:revision});
+  assert.equal(hasNegotiatedFeeConsent((await legacy.get()).data()),true);
+  assert.deepEqual((await legacyReceipt.get()).data(),historical);
+  assert.equal((await legacy.collection('sellerFeeDeclarations').get()).size,2);
   const existing=db.collection('users').doc();
   const existingProfile=(await user.get()).data();
   existingProfile.sellerDeclaration.feeVersion='seller-fees-v3';

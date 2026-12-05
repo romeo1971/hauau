@@ -45,7 +45,7 @@ const admin = __importStar(require("firebase-admin"));
 const firestore_1 = require("firebase-functions/v2/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const region = 'us-central1';
-const displayFields = ['userId', 'deleting', 'isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
+const displayFields = ['ghostGallery', 'publishedCircleCount', 'userId', 'deleting', 'isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
     'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline', 'training.heroVideoUrl'];
 /** This is the complete public schema, including for avatars created before the projection existed. */
 function projectPublicAvatar(id, data, includeHeroDurations = false) {
@@ -66,6 +66,8 @@ function projectPublicAvatar(id, data, includeHeroDurations = false) {
     }
     return {
         id, isPublic: true, firstNamePublic: data.firstNamePublic === true,
+        ...(data.publishedCircleCount > 0 && { hasCircles: true }),
+        ...(data.ghostGallery === true && { ghostGallery: true }),
         firstName: data.firstNamePublic === true && typeof data.firstName === 'string' && data.firstName ? data.firstName : 'Avatar',
         nicknamePublic: data.nicknamePublic === true,
         nickname: data.nicknamePublic === true && typeof data.nickname === 'string' ? data.nickname : null,

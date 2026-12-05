@@ -1,5 +1,7 @@
 # hauau · Wächterprüfung vom 4. Dezember 2026
 
+Die spätere Sichtabnahme des öffentlichen Avatar-Refreshs ist separat festgehalten. [100% Avatar OK refresh](2026-12-04_avatar_ok_refresh.md)
+
 Elf Fachwächter haben den lokalen Repository-Stand in getrennten, lesenden Reviews untersucht. Der zwölfte Agent hat ihre Ergebnisse als Meta-Wächter abgeglichen. Die praktische Prüfung konzentrierte sich auf Avatar, privaten Avatar-Chat, Mein Profil und Als Verkäufer verbinden. Gefundene Fehler und offene Laufzeitszenarien schließen eine Gesamtfreigabe aus.
 
 ## Was im Browser geprüft wurde

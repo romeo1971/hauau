@@ -4,15 +4,17 @@ import type Stripe from 'stripe';
 import type {MediaOffer} from './mediaPricing';
 import {isVerifiedStillImage} from './verifiedStillImage';
 import {sourcePath} from './mediaMoment';
+import {hasNegotiatedFeeConsent} from './sellerFees';
 import {storageObjectPath} from './mediaDeletion';
 import {maxSingleMs} from './trackDuration';
+import {createHash} from 'node:crypto';
+import {adminTariffs,CountryRates,downloadUsage,isLicenseDate,licenseDay,negotiatedCountries,tariffAmounts,TariffVersion} from './negotiatedTariffs';
 
 // Published single-download terms. Enabling them requires the operator's contract.
 export const musicTariffSource = 'https://www.gema.de/de/musiknutzer/tarifuebersicht/tarif-vr-od-7';
 const microsPerCent = 10000;
 const singleMinimumMicros = 91000;
 const singleRateBps = 1025;
-const dayFormat = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Berlin',year:'numeric',month:'2-digit',day:'2-digit'});
 const validId = (id:unknown):id is string => typeof id==='string' && id.length>0 && id.length<=512 && !id.includes('/');
 const denied = (text:string) => new HttpsError('failed-precondition',text,{reason:'music_license'});
 const review = () => new HttpsError('failed-precondition','Gebiet, Zahlungs- oder Steuernachweis der Musiklizenz prüfen.',{reason:'music_review'});
@@ -22,11 +24,7 @@ type Contract = {active:true;tariff:'VR-OD7';territory:'DE';contractReference:st
   taxLiability:'seller';audioTaxCode:string;musicVideoTaxCode:string;priceOnlyBasisConfirmed:true;
   territoryControlConfirmed:true;standardSingleRatesConfirmed:true};
 
-function isDay(value:unknown):value is string {
-  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;
-  const date = new Date(value+'T00:00:00Z');
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0,10)===value;
-}
+const isDay=isLicenseDate;
 
 export function validatedMusicContract(input:any):Contract|{active:false} {
   if(input?.active===false)return {active:false};
@@ -42,15 +40,26 @@ export function validatedMusicContract(input:any):Contract|{active:false} {
     musicVideoTaxCode:input.musicVideoTaxCode,priceOnlyBasisConfirmed:true,territoryControlConfirmed:true,standardSingleRatesConfirmed:true};
 }
 
-export type MusicLicenseTerms = {schema:'gema-single-v1';contractRevision:string;contractReference:string;tariff:'VR-OD7';
-  territory:'DE';validFrom:string;validUntil:string;avatarId:string;mediaType:string;documentId:string;sellerId:string;mediaName:string;
-  declarationId:string;sourceVersion:string;workReference:string;durationMs:number;grossCents:number;taxAccount:string|null;taxCode:string;
-  rateBps:number;minimumMicros:number};
+export type MusicLicenseTerms = {schema:'gema-single-v1'|'society-download-v1';contractRevision:string;contractReference:string;tariff:string;
+  territory:string;validFrom:string;validUntil:string;avatarId:string;mediaType:string;documentId:string;sellerId:string;mediaName:string;
+  declarationId:string;sourceVersion:string;workReference:string;societies?:string[];durationMs:number;grossCents:number;taxAccount:string|null;taxCode:string;
+  rateBps:number;minimumMicros:number;countryRates?:CountryRates;rates?:TariffVersion[];legacyGermany?:MusicLicenseTerms};
 export type MusicLicenseQuote = MusicLicenseTerms & {paidAt:number;sessionId:string;taxCents:number;netBasisCents:number;taxCalculationId?:string;
-  invoiceTaxAmounts?:Stripe.InvoiceAddLinesParams.Line.TaxAmount[];
+  invoiceTaxAmounts?:Stripe.InvoiceAddLinesParams.Line.TaxAmount[];allocations?:ReturnType<typeof tariffAmounts>;
   royaltyMicros:number;reserveCents:number;surplusMicros:number;previousSurplusMicros:number;allocationPolicy?:'ceil-v1'|'basket-ceil-v2'|'seller-basket-ceil-v1';stripeLineId?:string};
+export const isMusicLicenseSchema=(schema:unknown)=>schema==='gema-single-v1'||schema==='society-download-v1';
+export const needsMusicTariff=(kind:unknown)=>kind==='gemaFull'||kind==='gemaPartial'||kind==='collective';
+export function directSaleTerritories(rights?:{kind?:string;societyRegistered?:boolean;territories?:string[]}|null){
+  if((rights?.kind==='direct'||rights?.kind==='noMusic')&&rights.societyRegistered===false&&rights.territories?.length&&
+    !rights.territories.includes('WORLD'))return rights.territories;
+  return undefined;
+}
+export function checkDirectSaleCountry(territories:string[]|undefined,country:unknown){
+  if(territories&&(typeof country!=='string'||!territories.includes(country)))throw review();
+}
+export const isGemaReservation=(t?:MusicLicenseTerms|null)=>t?.schema==='gema-single-v1'||!!t?.legacyGermany;
 type Context = {buyerId:string|null;grossCents:number;currency:string;method:'stripe'|'credits'|'free';bundle:boolean;
-  sellerAccount?:string;generation?:string};
+  sellerAccount?:string;sellerProfile?:FirebaseFirestore.DocumentData;generation?:string;platformMerchant?:boolean};
 
 async function currentMusicSource(offer:MediaOffer,generation?:string) {
   const expected=offer.musicRights?.sourceGeneration;
@@ -74,19 +83,23 @@ async function currentMusicSource(offer:MediaOffer,generation?:string) {
 export async function permitsMusicSample(offer:MediaOffer,generation?:string) {
   const rights=offer.musicRights;
   if(!rights)return offer.mediaType==='image'&&!!admin.app().options.storageBucket&&isVerifiedStillImage(offer,generation);
-  return (rights.kind==='noMusic'||rights.kind==='direct'&&rights.territories?.includes('WORLD')===true)
+  return (rights.kind==='noMusic'&&(!rights.territories?.length||rights.territories.includes('WORLD'))||
+    rights.kind==='direct'&&rights.territories?.includes('WORLD')===true)
     && await currentMusicSource(offer,generation);
 }
 
 export async function publicMusicOffer(tx:FirebaseFirestore.Transaction,offer:MediaOffer,bundle=false) {
-  if(await permitsMusicSample(offer))return {musicTdmReserved:false};
-  if(offer.musicRights?.kind!=='gemaFull')return null;
+  if(offer.musicRights?.societyRegistered===false&&await permitsMusicSample(offer))return {musicTdmReserved:false,licensedDownload:false};
+  if(directSaleTerritories(offer.musicRights)){
+    return !bundle&&offer.saleRights&&offer.cents>0&&await currentMusicSource(offer)?{musicTdmReserved:false,licensedDownload:true}:null;
+  }
+  if(!needsMusicTariff(offer.musicRights?.kind))return null;
   // Only test whether an offer can be advertised as available. Checkout freezes the actual seller / tax account.
   try {
     const profile=await tx.get(offer.avatar.ref.firestore.collection('users').doc(offer.sellerId));
     const license=await quoteMusicLicense(tx,[offer],{buyerId:null,method:'stripe',currency:offer.currency,
-      grossCents:offer.cents,bundle,sellerAccount:profile.get('stripeConnectAccountId')});
-    return {musicTdmReserved:!!license};
+      grossCents:offer.cents,bundle,sellerAccount:profile.get('stripeConnectAccountId'),sellerProfile:profile.data()});
+    return {musicTdmReserved:isGemaReservation(license),licensedDownload:!!license};
   } catch(error) {
     if((error as {details?:{reason?:string}}).details?.reason==='music_license')return null;
     throw error;
@@ -98,14 +111,11 @@ export async function quoteMusicLicense(tx:FirebaseFirestore.Transaction,offers:
   let music:MediaOffer|undefined;
   for(const offer of offers){
     const r=offer.musicRights;
-    if(await permitsMusicSample(offer,context.generation))continue;
-    if(!r||r.kind==='unknown')throw denied('Der Anbieter muss die Musikrechte dieser Datei angeben.');
+    if(r?.societyRegistered===false&&await permitsMusicSample(offer,context.generation))continue;
+    if(!r||r.kind==='unknown')throw denied('Der Anbieter muss die Rechte dieser Datei angeben.');
     if(!await currentMusicSource(offer,context.generation))throw denied('Die Erklärung muss zur aktuellen Originaldatei gehören.');
-    if(r.kind==='direct')throw denied('Die räumlich eingeschränkten Direktrechte sind für diesen Download noch nicht eingerichtet.');
-    if(r.kind!=='gemaFull'||!offer.saleRights||!r.territories?.some(t=>t==='DE'||t==='WORLD')||r.workCount!==1||
-       !r.workReference||!r.durationMs||r.durationMs>maxSingleMs||
-       !(offer.mediaType==='audio'&&r.usage==='musicTrack'||offer.mediaType==='video'&&r.usage==='musicVideo'))
-      throw denied('Für diese Rechtenutzung ist die Musiklizenz noch nicht eingerichtet.');
+    if(directSaleTerritories(r)&&offer.saleRights&&offers.length===1&&!context.bundle&&context.method==='stripe'&&context.grossCents>0)continue;
+    if(!needsMusicTariff(r.kind)||!offer.saleRights)throw denied('Für diese Rechteerklärung ist der Download nicht freigegeben.');
     music=offer;
   }
   if(!music)return null;
@@ -113,20 +123,77 @@ export async function quoteMusicLicense(tx:FirebaseFirestore.Transaction,offers:
     throw denied('Für Musikpakete ist noch kein Tarif eingerichtet.');
   if(context.method!=='stripe'||context.currency!=='eur'||!Number.isSafeInteger(context.grossCents)||context.grossCents<=0)
     throw denied('Für diesen Titel ist eine Euro-Kartenzahlung mit Gebietsnachweis erforderlich.');
-  const config=await tx.get(contracts());
-  if(!config.exists||config.get('terms.active')!==true)throw denied('Für diesen Titel ist kein aktiver GEMA-Vertrag hinterlegt.');
-  const terms=validatedMusicContract(config.get('terms')), today=dayFormat.format(Date.now());
-  if(!terms.active||today<terms.validFrom||today>terms.validUntil||!validId(config.get('revision')))
-    throw denied('Der hinterlegte Musiklizenzvertrag ist derzeit nicht gültig.');
-  const taxAccount=terms.taxLiability==='seller'?context.sellerAccount:null;
-  if(terms.taxLiability==='seller'&&(typeof taxAccount!=='string'||!/^acct_[a-zA-Z0-9_]+$/.test(taxAccount)))
-    throw denied('Für die Steuerberechnung fehlt das bestätigte Verkäuferkonto.');
   const r=music.musicRights!;
-  return {schema:'gema-single-v1',tariff:'VR-OD7',contractRevision:config.get('revision'),contractReference:terms.contractReference,
-    territory:terms.territory,validFrom:terms.validFrom,validUntil:terms.validUntil,rateBps:singleRateBps,minimumMicros:singleMinimumMicros,
-    avatarId:music.avatarId,documentId:music.documentId,mediaType:music.mediaType,sellerId:music.sellerId,mediaName:music.mediaName,
-    sourceVersion:r.sourceVersion,declarationId:r.receiptId,workReference:r.workReference!,durationMs:r.durationMs!,
-    grossCents:context.grossCents,taxCode:music.mediaType==='audio'?terms.audioTaxCode:terms.musicVideoTaxCode,taxAccount:taxAccount??null};
+  const today=licenseDay(Date.now());
+  const taxAccount=context.platformMerchant?null:context.sellerAccount;
+  if(!context.platformMerchant&&(typeof taxAccount!=='string'||!/^acct_[a-zA-Z0-9_]+$/.test(taxAccount)))
+    throw denied('Für die Steuerberechnung fehlt das bestätigte Verkäuferkonto.');
+  const common={avatarId:music.avatarId,documentId:music.documentId,mediaType:music.mediaType,sellerId:music.sellerId,mediaName:music.mediaName,
+    sourceVersion:r.sourceVersion,declarationId:r.receiptId,workReference:r.workReference??'',societies:r.societies??['GEMA'],
+    durationMs:r.durationMs??0,grossCents:context.grossCents,taxAccount:taxAccount??null};
+  const required=r.kind==='gemaFull'?['GEMA']:[...new Set(r.societies??['GEMA'])].sort();
+  if(!required.length||r.kind==='gemaPartial'&&required.length===1)throw denied('Für die übrigen Werkrechte fehlt die Zuordnung.');
+  let countries=await negotiatedCountries(tx,required,downloadUsage[music.mediaType],r.territories??[],today);
+  if(Object.keys(countries).length){
+    const profile=context.sellerProfile??(await tx.get(admin.firestore().collection('users').doc(music.sellerId))).data();
+    if(!hasNegotiatedFeeConsent(profile))countries={};
+  }
+  let legacy:MusicLicenseTerms|undefined;
+  if(r.kind==='gemaFull'&&!countries.DE&&r.territories?.some(t=>t==='WORLD'||t==='DE')&&r.workCount===1&&
+    r.workReference&&r.durationMs&&r.durationMs<=maxSingleMs&&
+    (music.mediaType==='audio'&&r.usage==='musicTrack'||music.mediaType==='video'&&r.usage==='musicVideo')){
+    const config=await tx.get(contracts());
+    if(config.get('terms.active')===true&&validId(config.get('revision'))){
+      const terms=validatedMusicContract(config.get('terms'));
+      if(terms.active&&terms.validFrom<=today&&today<=terms.validUntil)legacy={...common,schema:'gema-single-v1',tariff:'VR-OD7',
+        contractRevision:config.get('revision'),contractReference:terms.contractReference,territory:'DE',
+        validFrom:terms.validFrom,validUntil:terms.validUntil,rateBps:singleRateBps,minimumMicros:singleMinimumMicros,
+        taxCode:music.mediaType==='audio'?terms.audioTaxCode:terms.musicVideoTaxCode};
+    }
+  }
+  const eligible=Object.keys(countries).sort();
+  if(!eligible.length){
+    if(legacy)return legacy;
+    throw denied('Für diese Downloadart und die angegebenen Gesellschaften ist im Lizenzgebiet kein vollständiger Tarif aktiv.');
+  }
+  const first=countries[eligible[0]][0].terms;
+  if(legacy&&legacy.taxCode!==first.taxCode)throw denied('Die hinterlegten Produktsteuercodes für denselben Download widersprechen sich.');
+  const revisions=eligible.flatMap(c=>countries[c].map(v=>[c,v.revision]));
+  if(legacy)revisions.push(['DE',legacy.contractRevision]);
+  const contractRevision=createHash('sha256').update(JSON.stringify(revisions)).digest('hex');
+  const windows=Object.values(countries).map(rates=>({
+    from:rates.map(r=>r.terms.validFrom).sort()[rates.length-1],until:rates.map(r=>r.terms.validUntil).sort()[0]
+  }));
+  if(legacy)windows.push({from:legacy.validFrom,until:legacy.validUntil});
+  return {...common,schema:'society-download-v1',tariff:'negotiated',contractRevision,contractReference:first.contractReference,
+    territory:eligible.length===1&&!legacy?eligible[0]:'MULTI',validFrom:windows.map(w=>w.from).sort()[0],
+    validUntil:windows.map(w=>w.until).sort()[windows.length-1],rateBps:0,minimumMicros:0,
+    taxCode:first.taxCode,countryRates:countries,...(legacy&&{legacyGermany:legacy})};
+}
+
+// Work from the immutable quote captured when the buyer entered checkout.
+export function musicTermsForCountry(t:MusicLicenseTerms,country:unknown,paidAt:number):MusicLicenseTerms{
+  if(typeof country!=='string'||!Number.isSafeInteger(paidAt)||paidAt<=0||!isMusicLicenseSchema(t.schema))throw review();
+  const day=licenseDay(paidAt);
+  if(t.schema==='society-download-v1'&&t.countryRates){
+    const rates=t.countryRates[country];
+    if((!Array.isArray(rates)||!rates.length)&&country==='DE'&&t.legacyGermany)return musicTermsForCountry(t.legacyGermany,country,paidAt);
+    if(!Array.isArray(rates)||!rates.length||rates.some(r=>r.terms.country!==country||day<r.terms.validFrom||day>r.terms.validUntil))throw review();
+    const {countryRates,legacyGermany,...common}=t;
+    return {...common,territory:country,contractReference:rates.map(r=>r.terms.contractReference).join(' / '),
+      taxCode:rates[0].terms.taxCode,validFrom:rates.map(r=>r.terms.validFrom).sort()[rates.length-1],
+      validUntil:rates.map(r=>r.terms.validUntil).sort()[0],rates};
+  }
+  if(country!==t.territory||day<t.validFrom||day>t.validUntil||t.schema==='society-download-v1'&&!t.rates?.length)throw review();
+  return t;
+}
+
+export function maxMusicRoyaltyMicros(t:MusicLicenseTerms,gross:number):number{
+  const maximum=(rates:TariffVersion[])=>tariffAmounts(rates,gross,0).reduce((s,v)=>s+v.royaltyMicros,0);
+  const value=t.countryRates?Math.max(0,...Object.values(t.countryRates).map(maximum),t.legacyGermany?maxMusicRoyaltyMicros(t.legacyGermany,gross):0):
+    t.rates?maximum(t.rates):Math.max(t.minimumMicros,gross*t.rateBps);
+  if(!Number.isSafeInteger(value))throw review();
+  return value;
 }
 
 export function musicCheckoutOptions(t?:MusicLicenseTerms|null,account?:string):Stripe.Checkout.SessionCreateParams {
@@ -152,10 +219,11 @@ export function settleMusicLicenseLine(t:MusicLicenseTerms,session:Stripe.Checko
 }
 
 function settleEvidence(t:MusicLicenseTerms,session:Stripe.Checkout.Session,gross:number|null,tax:number|null|undefined,paidAt?:number,account?:string):MusicLicenseQuote {
+  t=musicTermsForCountry(t,session.customer_details?.address?.country,paidAt??0);
   const liability=session.automatic_tax?.liability;
   const liableAccount=typeof liability?.account==='string'?liability.account:liability?.account?.id;
-  if(t.schema!=='gema-single-v1'||typeof paidAt!=='number'||!Number.isSafeInteger(paidAt)||paidAt<=0||
-     dayFormat.format(paidAt)<t.validFrom||dayFormat.format(paidAt)>t.validUntil||
+  if(!isMusicLicenseSchema(t.schema)||typeof paidAt!=='number'||!Number.isSafeInteger(paidAt)||paidAt<=0||
+     licenseDay(paidAt)<t.validFrom||licenseDay(paidAt)>t.validUntil||
      session.payment_status!=='paid'||session.status!=='complete'||session.currency!=='eur'||gross!==t.grossCents||
      !Number.isSafeInteger(gross)||gross<=0||session.customer_details?.address?.country!==t.territory||
      session.automatic_tax?.enabled!==true||session.automatic_tax.status!=='complete'||
@@ -168,13 +236,15 @@ function settleEvidence(t:MusicLicenseTerms,session:Stripe.Checkout.Session,gros
 }
 
 export function musicQuoteFromTaxAmounts(t:MusicLicenseTerms,gross:number,tax:number,sessionId:string,paidAt:number):MusicLicenseQuote {
-  if(t.schema!=='gema-single-v1'||!Number.isSafeInteger(paidAt)||paidAt<=0||dayFormat.format(paidAt)<t.validFrom||
-     dayFormat.format(paidAt)>t.validUntil||gross!==t.grossCents||!Number.isSafeInteger(gross)||gross<=0||
+  if(!isMusicLicenseSchema(t.schema)||t.schema==='society-download-v1'&&(!t.rates?.length||t.countryRates)||
+     !Number.isSafeInteger(paidAt)||paidAt<=0||licenseDay(paidAt)<t.validFrom||
+     licenseDay(paidAt)>t.validUntil||gross!==t.grossCents||!Number.isSafeInteger(gross)||gross<=0||
      !Number.isSafeInteger(tax)||tax<0||tax>gross)throw review();
   const netBasisCents=gross-tax;
-  const royaltyMicros=Math.max(t.minimumMicros,netBasisCents*t.rateBps);
+  const allocations=t.rates?tariffAmounts(t.rates,gross,tax):undefined;
+  const royaltyMicros=allocations?allocations.reduce((sum,row)=>sum+row.royaltyMicros,0):Math.max(t.minimumMicros,netBasisCents*t.rateBps);
   if(!Number.isSafeInteger(royaltyMicros))throw review();
-  return {...t,paidAt,sessionId,taxCents:tax,netBasisCents,royaltyMicros,
+  return {...t,paidAt,sessionId,taxCents:tax,netBasisCents,royaltyMicros,...(allocations&&{allocations}),
     reserveCents:0,previousSurplusMicros:0,surplusMicros:0};
 }
 
@@ -197,7 +267,7 @@ export function allocateMusicReserve(q:MusicLicenseQuote,previous:unknown):Music
 
 export function bookMusicLicense(tx:FirebaseFirestore.Transaction,saleId:string,sellerId:string,q:MusicLicenseQuote) {
   if(sellerId!==q.sellerId)throw Error('Invalid music reserve owner');
-  const period=dayFormat.format(q.paidAt).slice(0,7);
+  const period=licenseDay(q.paidAt).slice(0,7);
   tx.create(sales(period).doc(saleId),{...q,saleId,kind:'download_sale_reserve',period,currency:'eur',
     ...(q.allocationPolicy&&{licenseRoundingRevenueMicros:q.surplusMicros})});
   if(!q.allocationPolicy)tx.update(admin.firestore().collection('users').doc(sellerId),{musicReserveSurplusMicros:q.surplusMicros});
@@ -205,18 +275,20 @@ export function bookMusicLicense(tx:FirebaseFirestore.Transaction,saleId:string,
 
 export function recordMusicDownload(tx:FirebaseFirestore.Transaction,terms:MusicLicenseTerms,saleId:string,
   attempt:string,bytes:number,issuedAt:number,confirmed:boolean) {
-  const period=dayFormat.format(issuedAt).slice(0,7);
+  const period=licenseDay(issuedAt).slice(0,7);
   if(!validId(saleId)||!validId(attempt)||!Number.isSafeInteger(bytes)||bytes<0)throw Error('Invalid music download receipt');
   const receipt=admin.firestore().collection('musicLicenseReports').doc(period).collection('downloads').doc(attempt);
   tx.set(receipt,{
     attempt,saleId,bytes,issuedAt,period,kind:confirmed?'completed_download':'download_issued',
     ...(confirmed&&{completedAt:Date.now()}),territory:terms.territory,tariff:terms.tariff,
-    contractRevision:terms.contractRevision,workReference:terms.workReference,mediaName:terms.mediaName,sellerId:terms.sellerId,
+    contractRevision:terms.contractRevision,workReference:terms.workReference,societies:terms.societies??['GEMA'],mediaName:terms.mediaName,sellerId:terms.sellerId,
+    ...(terms.rates&&{tariffRevisions:terms.rates.map(r=>({society:r.terms.society,revision:r.revision,usage:r.terms.usage}))}),
     avatarId:terms.avatarId,documentId:terms.documentId,sourceVersion:terms.sourceVersion,declarationId:terms.declarationId});
 }
 
 // Called only by the authenticated operator route. Historical versions and the accounting entries are private.
 export async function adminMusicLicensing(uid:string,input:any) {
+  if(input?.operation==='tariffSave'||input?.operation==='tariffList')return adminTariffs(uid,input);
   const ref=contracts();
   const view=(data:FirebaseFirestore.DocumentData|undefined)=>({terms:data?.terms??null,revision:data?.revision??null,
     updatedBy:data?.updatedBy??null,updatedAt:data?.updatedAt??null});
@@ -230,6 +302,26 @@ export async function adminMusicLicensing(uid:string,input:any) {
       const record={terms,revision:rev.id,updatedAt:Date.now(),updatedBy:uid};
       tx.create(rev,record);tx.set(ref,record);return record;
     });
+  }
+  if(input?.operation==='societies'){
+    const db=admin.firestore(),folders=['audios','videos','images','documents'];
+    const cursor=typeof input.after==='string'?/^avatars\/([^/]+)\/(audios|videos|images|documents)\/([^/]+)$/.exec(input.after):null;
+    if(input.after!=null&&!cursor)throw new HttpsError('invalid-argument','Ungültige Berichtsseite.');
+    const rows=[];
+    for(const folder of folders.slice(cursor?folders.indexOf(cursor[2]):0)){
+      let q=db.collectionGroup(folder).where('musicRights.kind','in',['gemaFull','gemaPartial','collective'])
+        .orderBy(admin.firestore.FieldPath.documentId()).select('musicRights','originalFileName');
+      if(cursor && folder===cursor[2])q=q.startAfter(db.doc(input.after));
+      const page=await q.limit(101-rows.length).get();
+      for(const doc of page.docs){
+        if(doc.ref.parent.parent?.parent.path!=='avatars')continue;
+        if(rows.length===100)return {rows,next:rows[99].mediaPath};
+        const rights=doc.get('musicRights');
+        rows.push({mediaPath:doc.ref.path,mediaName:doc.get('originalFileName')||doc.id,sellerId:rights.uid,
+          societies:rights.societies??['GEMA'],workReference:rights.workReference??'',evidenceReference:rights.evidenceReference??'',territories:rights.territories});
+      }
+    }
+    return {rows,next:null};
   }
   if(['usage','report'].includes(input?.operation)&&typeof input.month==='string'&&/^\d{4}-(0[1-9]|1[0-2])$/.test(input.month)&&
       (input.after==null||validId(input.after))){

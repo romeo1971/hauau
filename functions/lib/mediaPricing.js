@@ -44,6 +44,7 @@ exports.mediaPrice = mediaPrice;
 exports.validMediaId = validMediaId;
 exports.mediaKey = mediaKey;
 exports.sourceVersion = sourceVersion;
+exports.campaignSampleVersion = campaignSampleVersion;
 exports.offerPreviewVersion = offerPreviewVersion;
 exports.offerPreviewPath = offerPreviewPath;
 exports.runMediaTransaction = runMediaTransaction;
@@ -138,6 +139,9 @@ function mediaKey(parts) {
 }
 function sourceVersion(o) {
     return mediaKey([o.key, o.sellerId, o.mediaUrl, o.sourceCreatedAt.seconds.toString(), o.sourceCreatedAt.nanoseconds.toString()]);
+}
+function campaignSampleVersion(path, generation, version) {
+    return mediaKey(['campaign-audio-20-v1', path, generation, version]);
 }
 function offerPreviewVersion(path, generation, created, type) {
     return mediaKey([type === 'video' ? 'fragmented-video-v2' : 'v1', path, String(generation), String(created)]);

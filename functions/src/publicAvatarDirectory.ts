@@ -5,7 +5,7 @@ import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 
 const region = 'us-central1';
-const displayFields = ['userId','deleting','isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
+const displayFields = ['ghostGallery','publishedCircleCount','userId','deleting','isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
   'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline', 'training.heroVideoUrl'];
 
 /** This is the complete public schema, including for avatars created before the projection existed. */
@@ -25,6 +25,8 @@ export function projectPublicAvatar(id: string, data?: FirebaseFirestore.Documen
   }
   return {
     id, isPublic: true, firstNamePublic: data.firstNamePublic === true,
+    ...(data.publishedCircleCount > 0 && {hasCircles:true}),
+    ...(data.ghostGallery === true && {ghostGallery:true}),
     firstName: data.firstNamePublic === true && typeof data.firstName === 'string' && data.firstName ? data.firstName : 'Avatar',
     nicknamePublic: data.nicknamePublic === true,
     nickname: data.nicknamePublic === true && typeof data.nickname === 'string' ? data.nickname : null,

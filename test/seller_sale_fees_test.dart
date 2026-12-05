@@ -69,6 +69,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('0,144'), findsOneWidget);
       expect(find.textContaining('0,124025'), findsOneWidget);
+      expect(find.text('GEMA'), findsOneWidget);
+      fixture['licenseSocieties'] = ['ASCAP', 'AKM'];
+      await show();
+      await tester.pumpAndSettle();
+      expect(find.text('ASCAP, AKM'), findsOneWidget);
+      expect(find.text('GEMA'), findsNothing);
       expect(find.textContaining('0,006'), findsOneWidget);
       expect(find.textContaining('0,005975'), findsOneWidget);
       await tester.tap(find.text(locale.t('wallet.feeDetails')));
@@ -87,6 +93,21 @@ void main() {
       checkRow(locale.t('wallet.reversal'), euro.format(-1.44));
       checkRow(locale.t('wallet.musicLicenseRounded'), euro.format(-0.13));
       checkRow(locale.t('wallet.net'), euro.format(-0.44));
+      fixture.addAll({
+        'payoutMethod': 'stripe_connect',
+        'transferStatus': 'pending',
+        'availableAt': DateTime(2026, 12, 19, 12).millisecondsSinceEpoch,
+        'merchantTaxCents': 64,
+        'transferredCents': 0,
+        'sellerEarnings': 2.65,
+        'reversedGrossCents': 0,
+      });
+      await show();
+      await tester.pumpAndSettle();
+      checkRow(locale.t('wallet.net'), euro.format(2.65));
+      checkRow(locale.t('wallet.sent'), euro.format(0));
+      checkRow(locale.t('wallet.merchantVat'), euro.format(-0.64));
+      expect(find.textContaining('19.12.2026 12:00'), findsOneWidget);
     },
   );
 }

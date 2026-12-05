@@ -1,0 +1,713 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
+
+import '../models/media_models.dart';
+import '../widgets/media/parental_advisory.dart';
+import '../models/media_money.dart';
+import '../services/localization_service.dart';
+import '../services/media_purchase_service.dart';
+import '../services/moments_service.dart';
+import '../widgets/account_session_view.dart';
+import '../web/web_helpers.dart' as web;
+
+typedef _Row = Map<String, dynamic>;
+String _t(BuildContext c, String key) => c.read<LocalizationService>().t(key);
+String _date(BuildContext c, int time) => DateFormat.yMMMd(
+  Localizations.localeOf(c).toLanguageTag(),
+).add_Hm().format(DateTime.fromMillisecondsSinceEpoch(time));
+String _zero(BuildContext c) => NumberFormat.currency(
+  locale: Localizations.localeOf(c).toLanguageTag(),
+  name: 'EUR',
+  symbol: '€',
+).format(0);
+Future<_Row> _call(String action, _Row data, {bool purchase = false}) async {
+  final auth = FirebaseAuth.instance, uid = auth.currentUser?.uid;
+  final result = await FirebaseFunctions.instanceFor(region: 'us-central1')
+      .httpsCallable(
+        purchase ? 'purchaseMediaWithCredits' : 'ghostLabelAction',
+        options: HttpsCallableOptions(timeout: const Duration(minutes: 5)),
+      )
+      .call({if (!purchase) 'action': action, ...data});
+  if (auth.currentUser?.uid != uid) throw StateError('Account changed');
+  return Map<String, dynamic>.from(result.data as Map);
+}
+
+void _open(BuildContext c, Widget child, {String? owner}) =>
+    Navigator.of(c).push(
+      MaterialPageRoute<void>(
+        builder: (_) => AccountSessionView(ownerAvatarId: owner, child: child),
+      ),
+    );
+void openGhostGallery(BuildContext c, String avatarId) =>
+    _open(c, _GhostGallery(avatarId));
+void openGhostSubmission(
+  BuildContext c,
+  String avatarId,
+  List<AvatarMedia> files,
+) => _open(c, _GhostSubmission(files), owner: avatarId);
+void openGhostInbox(BuildContext c) => _open(c, const _GhostInbox());
+void _error(BuildContext c, Object error) =>
+    ScaffoldMessenger.of(c).showSnackBar(
+      SnackBar(
+        content: Text(
+          error is FirebaseFunctionsException
+              ? error.message ?? error.code
+              : error.toString(),
+        ),
+      ),
+    );
+
+class _GhostGallery extends StatefulWidget {
+  const _GhostGallery(this.avatar);
+  final String avatar;
+  @override
+  State<_GhostGallery> createState() => _GhostGalleryState();
+}
+
+class _GhostGalleryState extends State<_GhostGallery>
+    with WidgetsBindingObserver {
+  final rows = <_Row>[], pending = <String>{};
+  Map? next;
+  bool loading = true;
+  Object? failure;
+  Timer? release;
+  int revision = 0;
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    release?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  Future<void> _load({bool more = false}) async {
+    if (more && (loading || next == null)) return;
+    final rev = ++revision;
+    setState(() {
+      loading = true;
+      failure = null;
+    });
+    try {
+      final r = await _call('list', {
+        'avatarId': widget.avatar,
+        if (more) 'after': next,
+      });
+      if (!mounted || revision != rev) return;
+      setState(() {
+        if (!more) rows.clear();
+        rows.addAll((r['rows'] as List).map((v) => _Row.from(v as Map)));
+        next = r['next'] as Map?;
+        loading = false;
+      });
+      final times =
+          rows
+              .where((v) => v['revealed'] == false)
+              .map((v) => v['releaseAt'] as int)
+              .toList()
+            ..sort();
+      release?.cancel();
+      if (times.isNotEmpty) {
+        release = Timer(
+          Duration(milliseconds: max(50, times.first - (r['now'] as int) + 50)),
+          _load,
+        );
+      }
+    } catch (e) {
+      if (mounted && rev == revision) {
+        setState(() {
+          failure = e;
+          loading = false;
+          rows.clear();
+          next = null;
+        });
+      }
+    }
+  }
+
+  final checkouts = <String, ({String order, String uid})>{};
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      for (final entry in checkouts.entries.toList()) {
+        unawaited(refreshOrder(entry.key, entry.value));
+      }
+    }
+  }
+
+  Future<void> refreshOrder(
+    String id,
+    ({String order, String uid}) attempt,
+  ) async {
+    if (FirebaseAuth.instance.currentUser?.uid != attempt.uid) {
+      checkouts.remove(id);
+      return;
+    }
+    try {
+      final response =
+          await FirebaseFunctions.instanceFor(region: 'us-central1')
+              .httpsCallable('ghostCashCheckout')
+              .call({'action': 'status', 'order': attempt.order});
+      if (!mounted ||
+          checkouts[id] != attempt ||
+          FirebaseAuth.instance.currentUser?.uid != attempt.uid)
+        return;
+      if (response.data['state'] == 'pending') return;
+      checkouts.remove(id);
+      final page = response.data['page'];
+      if (response.data['state'] == 'paid' && page is String) {
+        setState(() {
+          for (final row in rows.where((r) => r['id'] == id)) {
+            row['page'] = page;
+          }
+        });
+      }
+    } on FirebaseFunctionsException {
+      // The next return or an explicit purchase retry can recover the same order.
+    }
+  }
+
+  Future<void> _pay(_Row row) async {
+    final id = row['id'] as String;
+    if (!pending.add(id)) return;
+    setState(() {});
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user == null || user.isAnonymous) {
+        await Navigator.pushNamed(context, '/sign-in');
+        return;
+      }
+      bool consent = false;
+      Future<bool>? pendingLaunch;
+      final price = NumberFormat.simpleCurrency(
+        locale: Localizations.localeOf(context).toLanguageTag(),
+        name: 'EUR',
+      ).format(row['cashCents'] / 100);
+      await showDialog<void>(
+        context: context,
+        builder: (dialog) => StatefulBuilder(
+          builder: (ctx, refresh) => AlertDialog(
+            title: Text(row['name']),
+            scrollable: true,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (row['explicitContent'] == true) const ParentalAdvisory(),
+                Text('Cloudriza UG (haftungsbeschränkt) · $price'),
+                Text(
+                  '${_t(ctx, 'release.date')} · ${_date(ctx, row['releaseAt'])}',
+                ),
+                TextButton(
+                  onPressed: () =>
+                      web.openEditorCheckout(() async => webLegalTerms()),
+                  child: Text(_t(ctx, 'campaignShop.terms')),
+                ),
+                CheckboxListTile(
+                  value: consent,
+                  onChanged: (v) => refresh(() => consent = v == true),
+                  title: Text(_t(ctx, 'media.immediateDelivery')),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(_t(ctx, 'buttons.cancel')),
+              ),
+              FilledButton(
+                onPressed: !consent
+                    ? null
+                    : () {
+                        if (!consent) return;
+                        consent = false;
+                        Navigator.pop(ctx);
+                        final launch = web.openEditorCheckout(() async {
+                          if (FirebaseAuth.instance.currentUser?.uid !=
+                              user.uid)
+                            return null;
+                          final result =
+                              await FirebaseFunctions.instanceFor(
+                                region: 'us-central1',
+                              ).httpsCallable('ghostCashCheckout').call({
+                                'action': 'start',
+                                'id': id,
+                                'expectedCents': row['cashCents'],
+                                'deliveryConsent': 'digital-media-v1',
+                                'origin': Uri.base.toString(),
+                              });
+                          if (!mounted ||
+                              FirebaseAuth.instance.currentUser?.uid !=
+                                  user.uid)
+                            return null;
+                          final page = result.data['page'];
+                          if (page is String) {
+                            setState(() => row['page'] = page);
+                            return mediaOrderDownloadPage(page);
+                          }
+                          checkouts[id] = (
+                            order: result.data['order'] as String,
+                            uid: user.uid,
+                          );
+                          return Uri.parse(result.data['url'] as String);
+                        });
+                        pendingLaunch = launch;
+                      },
+                child: Text('${_t(ctx, 'campaignShop.buyNow')} · $price'),
+              ),
+            ],
+          ),
+        ),
+      );
+      await pendingLaunch;
+    } catch (e) {
+      if (mounted) _error(context, e);
+    } finally {
+      if (mounted) setState(() => pending.remove(id));
+    }
+  }
+
+  Uri webLegalTerms() => Uri.https(
+    '${FirebaseAuth.instance.app.options.projectId}.web.app',
+    '/terms.html',
+  );
+
+  Future<void> _action(_Row row, {bool preview = false}) async {
+    final key = row['id'] as String;
+    if (!pending.add(key)) return;
+    setState(() {});
+    try {
+      if (preview) {
+        await web.openEditorCheckout(() async {
+          final r = await _call('preview', {'id': key});
+          return mounted ? Uri.parse(r['url'] as String) : null;
+        });
+      } else if (row['page'] != null) {
+        await web.openEditorCheckout(
+          () async => mediaOrderDownloadPage(row['page']),
+        );
+      } else {
+        final user = FirebaseAuth.instance.currentUser;
+        if (user == null || user.isAnonymous) {
+          await Navigator.of(context).pushNamed('/sign-in');
+          return;
+        }
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (c) => AlertDialog(
+            title: Text(row['name']),
+            content: Text(
+              '${row['points']} ${_t(c, 'circles.credits')} · ${_zero(c)}',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(c, false),
+                child: Text(_t(c, 'buttons.cancel')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(c, true),
+                child: Text(_t(c, 'circles.redeem')),
+              ),
+            ],
+          ),
+        );
+        if (ok != true ||
+            !mounted ||
+            FirebaseAuth.instance.currentUser?.uid != user.uid) {
+          return;
+        }
+        final result = await _call('', {
+          'whiteLabelId': key,
+          'expectedPoints': row['points'],
+          'paymentMethod': 'ghost',
+        }, purchase: true);
+        if (result['created'] == true) MomentsService.refreshTicker.value++;
+        if (mounted) {
+          setState(() {
+            for (final current in rows) {
+              if (current['id'] == key) current['page'] = result['page'];
+            }
+          });
+        }
+      }
+    } catch (e) {
+      if (mounted) _error(context, e);
+    } finally {
+      if (mounted) setState(() => pending.remove(key));
+    }
+  }
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    appBar: AppBar(
+      title: const Text('GHOST · White Labels'),
+      actions: [
+        IconButton(
+          onPressed: loading ? null : _load,
+          tooltip: _t(c, 'creatorLanding.retry'),
+          icon: const Icon(Icons.refresh),
+        ),
+      ],
+    ),
+    body: ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        if (loading) const LinearProgressIndicator(),
+        if (failure != null)
+          TextButton(
+            onPressed: _load,
+            child: Text(_t(c, 'creatorLanding.retry')),
+          ),
+        if (!loading && failure == null && rows.isEmpty)
+          Text(_t(c, 'circles.empty')),
+        for (final row in rows)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    row['revealed'] == true
+                        ? '${row['artist']} – ${row['title']}'
+                        : row['name'],
+                    style: Theme.of(c).textTheme.titleMedium,
+                  ),
+                  if (row['explicitContent'] == true) const ParentalAdvisory(),
+                  if (row['revealed'] == true) Text(row['name']),
+                  Text(
+                    '${_t(c, 'release.date')} · ${_date(c, row['releaseAt'])}',
+                  ),
+                  Wrap(
+                    children: [
+                      if (row['previewAllowed'] != false)
+                        TextButton(
+                          onPressed: pending.contains(row['id'])
+                              ? null
+                              : () => _action(row, preview: true),
+                          child: Text(_t(c, 'campaignAdmin.files.preview')),
+                        ),
+                      if (row['page'] == null &&
+                          row['revealed'] == false &&
+                          row['cashCents'] is int)
+                        OutlinedButton(
+                          onPressed: pending.contains(row['id'])
+                              ? null
+                              : () => _pay(row),
+                          child: Text(
+                            '${_t(c, "campaignShop.buyNow")} · ${NumberFormat.simpleCurrency(locale: Localizations.localeOf(c).toLanguageTag(), name: "EUR").format(row["cashCents"] / 100)}',
+                          ),
+                        ),
+                      if (row['page'] != null ||
+                          row['revealed'] == false &&
+                              row['creditEligible'] != false)
+                        FilledButton(
+                          onPressed: pending.contains(row['id'])
+                              ? null
+                              : () => _action(row),
+                          child: Text(
+                            row['page'] != null
+                                ? _t(c, 'campaignShop.downloadFile')
+                                : '${_t(c, 'circles.redeem')} · ${row['points']} ${_t(c, 'circles.credits')} · ${_zero(c)}',
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (next != null)
+          TextButton(
+            onPressed: loading ? null : () => _load(more: true),
+            child: Text(_t(c, 'campaignAdmin.files.more')),
+          ),
+      ],
+    ),
+  );
+}
+
+class _GhostSubmission extends StatefulWidget {
+  const _GhostSubmission(this.files);
+  final List<AvatarMedia> files;
+  @override
+  State<_GhostSubmission> createState() => _GhostSubmissionState();
+}
+
+class _GhostSubmissionState extends State<_GhostSubmission> {
+  late AvatarMedia file = widget.files.first;
+  final artist = TextEditingController(),
+      title = TextEditingController(),
+      points = TextEditingController(text: '1'),
+      edition = TextEditingController();
+  final requestId = List.generate(
+    24,
+    (_) => Random.secure().nextInt(16).toRadixString(16),
+  ).join();
+  DateTime? release;
+  int weeks = 1;
+  bool rights = false, cash = false, busy = false;
+  int get cents => mediaPriceCents(file.price ?? 0);
+  bool get canSell => mediaCurrencyCode(file.currency) == 'eur' && cents >= 50;
+  @override
+  void dispose() {
+    for (final x in [artist, title, points, edition]) {
+      x.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> submit() async {
+    final date = release, n = int.tryParse(points.text);
+    if (busy ||
+        !rights ||
+        date == null ||
+        n == null ||
+        n < 1 ||
+        artist.text.trim().isEmpty ||
+        title.text.trim().isEmpty) {
+      return;
+    }
+    setState(() => busy = true);
+    try {
+      await _call('submit', {
+        'requestId': requestId,
+        'avatarId': file.avatarId,
+        'mediaType': file.type.name,
+        'mediaId': file.id,
+        'documentId': file.documentId,
+        'artist': artist.text,
+        'title': title.text,
+        'releaseAt': date.millisecondsSinceEpoch,
+        'offset': date.timeZoneOffset.inMinutes,
+        'weeks': weeks,
+        'points': n,
+        'rights': rights,
+        if (cash) ...{'cashRights': true, 'expectedCents': cents},
+        if (file.type == AvatarMediaType.document) 'neutralText': edition.text,
+      });
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(_t(context, 'avatars.details.dataSavedSuccessfully')),
+          ),
+        );
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      if (mounted) _error(context, e);
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    appBar: AppBar(title: Text(_t(c, 'ghost.submit'))),
+    body: ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        DropdownButton<AvatarMedia>(
+          value: file,
+          isExpanded: true,
+          items: widget.files
+              .map(
+                (v) => DropdownMenuItem(
+                  value: v,
+                  child: Text(
+                    v.originalFileName ?? v.id,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              )
+              .toList(),
+          onChanged: busy
+              ? null
+              : (v) {
+                  if (v != null)
+                    setState(() {
+                      file = v;
+                      cash = false;
+                      rights = false;
+                    });
+                },
+        ),
+        for (final entry in [
+          (artist, 'ghost.artist'),
+          (title, 'circles.title'),
+          (points, 'circles.credits'),
+        ])
+          TextField(
+            controller: entry.$1,
+            enabled: !busy,
+            onChanged: (_) => setState(() {}),
+            keyboardType: entry.$1 == points ? TextInputType.number : null,
+            decoration: InputDecoration(labelText: _t(c, entry.$2)),
+          ),
+        if (file.type == AvatarMediaType.document)
+          TextField(
+            controller: edition,
+            enabled: !busy,
+            maxLines: 5,
+            decoration: InputDecoration(labelText: _t(c, 'ghost.neutralText')),
+          ),
+        ListTile(
+          title: Text(_t(c, 'release.date')),
+          subtitle: release == null
+              ? null
+              : Text(
+                  '${_date(c, release!.millisecondsSinceEpoch)} ${release!.timeZoneName}',
+                ),
+          trailing: const Icon(Icons.calendar_month),
+          onTap: busy
+              ? null
+              : () async {
+                  final now = DateTime.now(),
+                      tomorrow = DateTime(now.year, now.month, now.day + 1);
+                  final date = await showDatePicker(
+                    context: c,
+                    initialDate: release ?? tomorrow,
+                    firstDate: tomorrow,
+                    lastDate: DateTime(9999),
+                  );
+                  if (mounted && date != null) setState(() => release = date);
+                },
+        ),
+        DropdownButton<int>(
+          value: weeks,
+          items: [
+            for (final v in [1, 2, 3, 4])
+              DropdownMenuItem(
+                value: v,
+                child: Text('$v ${_t(c, 'adminGifts.weeks')}'),
+              ),
+          ],
+          onChanged: busy ? null : (v) => setState(() => weeks = v!),
+        ),
+        if (canSell)
+          SwitchListTile(
+            value: cash,
+            onChanged: busy
+                ? null
+                : (v) => setState(() {
+                    cash = v;
+                    rights = false;
+                  }),
+            title: Text(
+              '${_t(c, "campaignShop.paymentMethod")} · ${NumberFormat.simpleCurrency(locale: Localizations.localeOf(c).toLanguageTag(), name: "EUR").format(cents / 100)}',
+            ),
+          ),
+        CheckboxListTile(
+          value: rights,
+          onChanged: busy ? null : (v) => setState(() => rights = v == true),
+          title: Text(_t(c, cash ? 'ghost.cashRights' : 'ghost.rights')),
+        ),
+        FilledButton(
+          onPressed:
+              busy ||
+                  !rights ||
+                  release == null ||
+                  (int.tryParse(points.text) ?? 0) < 1 ||
+                  artist.text.trim().isEmpty ||
+                  title.text.trim().isEmpty
+              ? null
+              : submit,
+          child: Text(_t(c, 'ghost.submit')),
+        ),
+      ],
+    ),
+  );
+}
+
+class _GhostInbox extends StatefulWidget {
+  const _GhostInbox();
+  @override
+  State<_GhostInbox> createState() => _GhostInboxState();
+}
+
+class _GhostInboxState extends State<_GhostInbox> {
+  int limit = 30;
+  late Stream<QuerySnapshot<_Row>> stream = _messages();
+  Stream<QuerySnapshot<_Row>> _messages() => FirebaseFirestore.instance
+      .collection('users')
+      .doc(FirebaseAuth.instance.currentUser!.uid)
+      .collection('ghostReveals')
+      .orderBy('releaseAt', descending: true)
+      .limit(limit + 1)
+      .snapshots();
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    appBar: AppBar(title: const Text('GHOST REVEAL')),
+    body: FirebaseAuth.instance.currentUser == null
+        ? const SizedBox()
+        : StreamBuilder<QuerySnapshot<_Row>>(
+            stream: stream,
+            builder: (c, s) {
+              if (s.hasError) {
+                return Center(
+                  child: TextButton(
+                    onPressed: () => setState(() => stream = _messages()),
+                    child: Text(_t(c, 'creatorLanding.retry')),
+                  ),
+                );
+              }
+              if (!s.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              final rows = s.requireData.docs;
+              if (rows.isEmpty) {
+                return Center(child: Text(_t(c, 'circles.empty')));
+              }
+              return ListView(
+                children: [
+                  for (final x in rows.take(limit))
+                    ListTile(
+                      title: Text("${x.get('artist')} – ${x.get('title')}"),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(x.get('name')),
+                          if (x.data()['explicitContent'] == true)
+                            const ParentalAdvisory(),
+                        ],
+                      ),
+                      trailing: IconButton(
+                        tooltip: _t(c, 'campaignShop.downloadFile'),
+                        icon: const Icon(Icons.download),
+                        onPressed: () async {
+                          try {
+                            await web.openEditorCheckout(
+                              () async =>
+                                  mediaOrderDownloadPage(x.get('officialPage')),
+                            );
+                          } catch (e) {
+                            if (c.mounted) _error(c, e);
+                          }
+                        },
+                      ),
+                    ),
+                  if (rows.length > limit)
+                    TextButton(
+                      onPressed: () => setState(() {
+                        limit += 30;
+                        stream = _messages();
+                      }),
+                      child: Text(_t(c, 'campaignAdmin.files.more')),
+                    ),
+                ],
+              );
+            },
+          ),
+  );
+}

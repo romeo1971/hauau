@@ -32,8 +32,8 @@ test('only covered use can leave checkout, based on a real configured contract a
     await assert.rejects(quote(unlicensed));
     assert.equal(await permitsMusicSample(unlicensed,'7'),false);
   }
-  for(const r of [{kind:'noMusic'},{kind:'direct',territories:['WORLD']}]){
-    const o={...offer,musicRights:{...rights,...r}};
+  for(const r of [{kind:'noMusic',territories:['WORLD']},{kind:'direct',territories:['WORLD']}]){
+    const o={...offer,musicRights:{...rights,...r,societyRegistered:false}};
     assert.equal(await quote(o,{...ctx,method:'credits',bundle:true}),null);
     assert.equal(await permitsMusicSample(o,'7'),true);
     await assert.rejects(quote(o,{...ctx,generation:'8'}));

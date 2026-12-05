@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import '../models/media_models.dart';
 import '../services/gallery_media_upload.dart';
 import '../services/localization_service.dart';
+import '../services/media_rights.dart';
 import 'profile_contact_fields.dart' show sellerContactDecoration;
 
 typedef MusicRightsRequest = Future<Map> Function(Map<String, dynamic> data);
@@ -15,7 +16,9 @@ Future<void> showMediaMusicRights(
   BuildContext context,
   AvatarMedia media,
   String? sellerUid, {
+  required bool paid,
   MusicRightsRequest? request,
+  Future<bool> Function(BuildContext)? confirmSellerFees,
 }) {
   Future<Map> call(Map<String, dynamic> data) async {
     if (sellerUid == null ||
@@ -28,17 +31,30 @@ Future<void> showMediaMusicRights(
     return response.data as Map;
   }
 
+  Future<bool> confirmFees(BuildContext context) async {
+    if (sellerUid == null ||
+        FirebaseAuth.instance.currentUser?.uid != sellerUid) {
+      return false;
+    }
+    return MediaRights.ensureSeller(context, negotiatedRates: true);
+  }
+
   return showDialog<void>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => _MusicRightsDialog(media, request ?? call),
+    builder: (_) => _MusicRightsDialog(
+      media,
+      request ?? call,
+      paid ? confirmSellerFees ?? confirmFees : null,
+    ),
   );
 }
 
 class _MusicRightsDialog extends StatefulWidget {
-  const _MusicRightsDialog(this.media, this.request);
+  const _MusicRightsDialog(this.media, this.request, this.confirmSellerFees);
   final AvatarMedia media;
   final MusicRightsRequest request;
+  final Future<bool> Function(BuildContext)? confirmSellerFees;
   @override
   State<_MusicRightsDialog> createState() => _MusicRightsDialogState();
 }
@@ -47,10 +63,14 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
   final form = GlobalKey<FormState>();
   final countries = <String>{};
   final evidence = TextEditingController();
+  final societies = TextEditingController();
   final count = TextEditingController(),
       reference = TextEditingController(),
       seconds = TextEditingController();
-  bool loading = true, saving = false, conflict = false;
+  bool loading = true,
+      saving = false,
+      conflict = false,
+      declarationSaved = false;
   String? errorKey, version, path, generation, previous, kind, usage;
 
   Map<String, dynamic> get target => {
@@ -70,7 +90,7 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
 
   @override
   void dispose() {
-    for (final field in [evidence, count, reference, seconds]) {
+    for (final field in [evidence, count, reference, seconds, societies]) {
       field.dispose();
     }
     super.dispose();
@@ -91,10 +111,22 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
         generation = response['sourceGeneration'] as String?;
         previous = claim?['receiptId'] as String?;
         kind = claim?['kind'] as String?;
+        // Earlier declarations recorded direct rights or the absence of music,
+        // but did not ask whether a collecting society manages this work.
+        if ((kind == 'direct' || kind == 'noMusic') &&
+            claim?['societyRegistered'] != false) {
+          kind = null;
+        }
         usage = claim?['usage'] as String?;
+        societies.text =
+            (claim?['societies'] as List? ?? (gema ? ['GEMA'] : [])).join(', ');
         countries
           ..clear()
-          ..addAll((claim?['territories'] as List? ?? []).cast<String>());
+          ..addAll(
+            (claim?['territories'] as List? ??
+                    (kind == 'noMusic' ? ['WORLD'] : []))
+                .cast<String>(),
+          );
         evidence.text = claim?['evidenceReference'] as String? ?? '';
         count.text = claim?['workCount']?.toString() ?? '';
         reference.text = claim?['workReference'] as String? ?? '';
@@ -116,6 +148,11 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
       errorKey = null;
     });
     final ms = double.tryParse(seconds.text.trim().replaceAll(',', '.'));
+    final names = societies.text
+        .split(RegExp('[,;]'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
     try {
       await widget.request({
         ...target,
@@ -126,9 +163,14 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
         'previousReceiptId': previous,
         'declaration': {
           'kind': kind,
-          if (gema || kind == 'direct')
-            'territories': countries.toList()..sort(),
-          if (kind == 'direct' && evidence.text.trim().isNotEmpty)
+          if (kind != 'unknown')
+            'societyRegistered': gema || kind == 'collective',
+          if (gema || kind == 'collective') 'societies': names,
+          if (kind != 'unknown') 'territories': countries.toList()..sort(),
+          if (kind == 'collective' && reference.text.trim().isNotEmpty)
+            'workReference': reference.text.trim(),
+          if ((kind == 'direct' || kind == 'collective') &&
+              evidence.text.trim().isNotEmpty)
             'evidenceReference': evidence.text.trim(),
           if (gema) ...{
             'usage': usage,
@@ -139,7 +181,16 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
           },
         },
       });
-      if (mounted) Navigator.pop(context);
+      if (!mounted) return;
+      if (widget.confirmSellerFees != null && (gema || kind == 'collective')) {
+        setState(() {
+          declarationSaved = true;
+          saving = false;
+        });
+        await confirmFees();
+      } else {
+        Navigator.pop(context);
+      }
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -153,6 +204,22 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
               : 'avatars.details.saveFailed';
         });
       }
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  Future<void> confirmFees() async {
+    if (saving || !declarationSaved) return;
+    setState(() {
+      saving = true;
+      errorKey = null;
+    });
+    try {
+      final accepted = await widget.confirmSellerFees!(context);
+      if (accepted && mounted) Navigator.pop(context);
+    } catch (_) {
+      if (mounted) setState(() => errorKey = 'auth.errorNetworkFailed');
     } finally {
       if (mounted) setState(() => saving = false);
     }
@@ -212,15 +279,56 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
                 spacing: 12,
                 children: [
                   if (loading) const LinearProgressIndicator(),
-                  if (!waiting) ...[
-                    select(kind, label('declaration'), {
-                      'unknown': loc.t('campaignAdmin.artist.unknown'),
-                      'noMusic': label('none'),
-                      'direct': label('direct'),
-                      'gemaFull': label('full'),
-                      'gemaPartial': label('partial'),
-                    }, (v) => setState(() => kind = v)),
-                    if (gema || kind == 'direct')
+                  if (declarationSaved)
+                    Text(loc.t('avatars.details.dataSavedSuccessfully')),
+                  if (!waiting && !declarationSaved) ...[
+                    Text(
+                      label('registeredQuestion'),
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    select(
+                      kind,
+                      label('declaration'),
+                      {
+                        'unknown': loc.t('campaignAdmin.artist.unknown'),
+                        'noMusic': '${label('no')} · ${label('none')}',
+                        'direct': '${label('no')} · ${label('direct')}',
+                        'gemaFull': '${label('yes')} · ${label('full')}',
+                        'gemaPartial': '${label('yes')} · ${label('partial')}',
+                        'collective':
+                            '${label('yes')} · ${label('collective')}',
+                      },
+                      (v) => setState(() {
+                        if (v == 'noMusic' && kind != v) countries.clear();
+                        kind = v;
+                        if (gema && societies.text.trim().isEmpty) {
+                          societies.text = 'GEMA';
+                        }
+                      }),
+                    ),
+                    if (kind == 'direct' || kind == 'noMusic')
+                      Text(label('noSocietyFee')),
+                    if (gema || kind == 'collective')
+                      TextFormField(
+                        controller: societies,
+                        enabled: !saving,
+                        decoration: sellerContactDecoration(
+                          context,
+                          label('societies'),
+                        ).copyWith(hintText: 'GEMA, ASCAP, BIEM, …'),
+                        validator: (v) {
+                          final names = (v ?? '')
+                              .split(RegExp('[,;]'))
+                              .map((s) => s.trim())
+                              .where((s) => s.isNotEmpty);
+                          return invalid(
+                            (kind == 'collective' && names.isEmpty) ||
+                                names.length > 32 ||
+                                names.any((s) => s.length > 120),
+                          );
+                        },
+                      ),
+                    if (kind != null && kind != 'unknown')
                       FormField<void>(
                         validator: (_) => invalid(countries.isEmpty),
                         builder: (state) => Column(
@@ -290,7 +398,9 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
                           ],
                         ),
                       ),
-                    if (kind == 'direct') field(evidence, 'evidence'),
+                    if (kind == 'collective') field(reference, 'reference'),
+                    if (kind == 'direct' || kind == 'collective')
+                      field(evidence, 'evidence'),
                     if (gema) ...[
                       select(usage, label('use'), {
                         if (widget.media.type == AvatarMediaType.audio)
@@ -355,9 +465,18 @@ class _MusicRightsDialogState extends State<_MusicRightsDialog> {
         actions: [
           TextButton(
             onPressed: saving ? null : () => Navigator.pop(context),
-            child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
+            child: Text(
+              declarationSaved
+                  ? loc.t('campaignShop.close')
+                  : MaterialLocalizations.of(context).cancelButtonLabel,
+            ),
           ),
-          if (!loading && (conflict || version == null))
+          if (declarationSaved)
+            FilledButton(
+              onPressed: saving ? null : confirmFees,
+              child: Text(loc.t('seller.confirmFees')),
+            )
+          else if (!loading && (conflict || version == null))
             TextButton(
               onPressed: load,
               child: Text(loc.t('campaignAdmin.files.retry')),

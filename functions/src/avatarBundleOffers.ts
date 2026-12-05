@@ -62,7 +62,8 @@ export async function listAvatarBundles(data:{avatarId?:unknown;after?:unknown},
       try{
         const bundle=await readAvatarBundle(tx,doc,avatar);
         const {bundleId,avatarId,title,revision,price,files}=bundle;
-        if(!(await Promise.all(files.map(o=>permitsMusicSample(o)))).every(Boolean))return null;
+        if(!files.every(o=>o.musicRights?.societyRegistered===false)||
+          !(await Promise.all(files.map(o=>permitsMusicSample(o)))).every(Boolean))return null;
         return {bundleId,avatarId,title,revision,sellerKey:mediaKey(['storefront',bundle.sellerId]),...releaseDetails(doc.data()),explicitContent:files.some(o=>o.explicitContent),
           cents:price.cents,currency:price.currency,creditPriceEurCents:price.credits,
           sellerReady:price.cents===0||!!sellerDisclosure&&sellerReadyForSales(seller),

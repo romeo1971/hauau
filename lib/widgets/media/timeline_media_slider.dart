@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models/media_models.dart';
 import '../../theme/app_theme.dart';
 import 'audio_cover_rotation_widget.dart';
+import 'parental_advisory.dart';
 import '../../services/audio_cover_service.dart';
 
 /// Universal Timeline Media Slider - zeigt alle Media-Typen slidend von unten nach oben
@@ -43,15 +44,16 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
   @override
   void initState() {
     super.initState();
-    
+
     // Schnelles Slide-In (600ms), dann stehen bleiben bis Overlay entfernt wird
     _slideController = AnimationController(
       duration: const Duration(milliseconds: 600),
       vsync: this,
     );
-    _slideAnimation = Tween<double>(begin: 0.0, end: 1.0).animate(
-      CurvedAnimation(parent: _slideController, curve: Curves.easeOut),
-    );
+    _slideAnimation = Tween<double>(
+      begin: 0.0,
+      end: 1.0,
+    ).animate(CurvedAnimation(parent: _slideController, curve: Curves.easeOut));
     _slideController.forward();
 
     // Oszillation: Mitte → +100px (oben) → Mitte → -100px (unten) → Mitte (loop)
@@ -60,16 +62,42 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
       vsync: this,
     )..repeat();
     _oscAnimation = TweenSequence<double>([
-      TweenSequenceItem(tween: Tween(begin: 0.0, end: -100.0).chain(CurveTween(curve: Curves.easeInOut)), weight: 1), // Mitte → oben
-      TweenSequenceItem(tween: Tween(begin: -100.0, end: 0.0).chain(CurveTween(curve: Curves.easeInOut)), weight: 1),  // oben → Mitte
-      TweenSequenceItem(tween: Tween(begin: 0.0, end: 100.0).chain(CurveTween(curve: Curves.easeInOut)), weight: 1),   // Mitte → unten
-      TweenSequenceItem(tween: Tween(begin: 100.0, end: 0.0).chain(CurveTween(curve: Curves.easeInOut)), weight: 1),   // unten → Mitte
+      TweenSequenceItem(
+        tween: Tween(
+          begin: 0.0,
+          end: -100.0,
+        ).chain(CurveTween(curve: Curves.easeInOut)),
+        weight: 1,
+      ), // Mitte → oben
+      TweenSequenceItem(
+        tween: Tween(
+          begin: -100.0,
+          end: 0.0,
+        ).chain(CurveTween(curve: Curves.easeInOut)),
+        weight: 1,
+      ), // oben → Mitte
+      TweenSequenceItem(
+        tween: Tween(
+          begin: 0.0,
+          end: 100.0,
+        ).chain(CurveTween(curve: Curves.easeInOut)),
+        weight: 1,
+      ), // Mitte → unten
+      TweenSequenceItem(
+        tween: Tween(
+          begin: 100.0,
+          end: 0.0,
+        ).chain(CurveTween(curve: Curves.easeInOut)),
+        weight: 1,
+      ), // unten → Mitte
     ]).animate(_oscController);
 
     // Audio-Cover ggf. lazy laden
     if (widget.media.type == AvatarMediaType.audio) {
       _covers = widget.media.coverImages;
-      if (_covers == null && widget.avatarId != null && widget.media.url.isNotEmpty) {
+      if (_covers == null &&
+          widget.avatarId != null &&
+          widget.media.url.isNotEmpty) {
         _loadCovers();
       }
     }
@@ -78,7 +106,9 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
   @override
   void dispose() {
     _slideController.dispose();
-    try { _driftController.dispose(); } catch (_) {}
+    try {
+      _driftController.dispose();
+    } catch (_) {}
     _oscController.dispose();
     super.dispose();
   }
@@ -87,30 +117,38 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
   Widget build(BuildContext context) {
     final screenWidth = MediaQuery.of(context).size.width;
     final screenHeight = MediaQuery.of(context).size.height;
-    
+
     // Feste Breite: 80px
     final double panelWidth = 80.0;
-    
+
     // Ziel-Aspect je Typ bestimmen
     double targetAspectRatio;
     switch (widget.media.type) {
       case AvatarMediaType.image:
       case AvatarMediaType.video:
-        targetAspectRatio = (widget.media.aspectRatio ?? (9 / 16)).clamp(0.25, 4.0);
+        targetAspectRatio = (widget.media.aspectRatio ?? (9 / 16)).clamp(
+          0.25,
+          4.0,
+        );
         break;
       case AvatarMediaType.audio:
-        final coverAR = (widget.media.coverImages != null && widget.media.coverImages!.isNotEmpty)
+        final coverAR =
+            (widget.media.coverImages != null &&
+                widget.media.coverImages!.isNotEmpty)
             ? widget.media.coverImages!.first.aspectRatio
             : (9 / 16);
         targetAspectRatio = coverAR.clamp(0.25, 4.0);
         break;
       case AvatarMediaType.document:
-        targetAspectRatio = (widget.media.aspectRatio ?? (9 / 16)).clamp(0.25, 4.0);
+        targetAspectRatio = (widget.media.aspectRatio ?? (9 / 16)).clamp(
+          0.25,
+          4.0,
+        );
         break;
     }
     // Panelhöhe ausschließlich aus Breite/AR
     final double panelHeight = panelWidth / targetAspectRatio;
-    
+
     return AnimatedBuilder(
       animation: Listenable.merge([_slideController, _oscController]),
       builder: (context, child) {
@@ -149,14 +187,31 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
         break;
     }
 
-    // Kein Blur/Schloss mehr anzeigen
-    final filteredContent = content;
+    final filteredContent = widget.media.explicitContent
+        ? Stack(
+            fit: StackFit.expand,
+            children: [
+              content,
+              const PositionedDirectional(
+                start: 4,
+                end: 4,
+                top: 4,
+                child: Align(
+                  alignment: AlignmentDirectional.topStart,
+                  child: ParentalAdvisory(),
+                ),
+              ),
+            ],
+          )
+        : content;
 
     // Wrap mit GestureDetector für Tap
     return GestureDetector(
       onTap: widget.onTap,
       child: MouseRegion(
-        cursor: widget.onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        cursor: widget.onTap != null
+            ? SystemMouseCursors.click
+            : SystemMouseCursors.basic,
         child: Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(12),
@@ -185,20 +240,21 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
         Image.network(
           widget.media.thumbUrl ?? widget.media.url,
           fit: BoxFit.cover,
-          errorBuilder: (context, error, stack) => _buildFallbackIcon(Icons.image),
+          errorBuilder: (context, error, stack) =>
+              _buildFallbackIcon(Icons.image),
           loadingBuilder: (context, child, progress) {
             if (progress == null) return child;
             return Center(
               child: CircularProgressIndicator(
                 value: progress.expectedTotalBytes != null
-                    ? progress.cumulativeBytesLoaded / progress.expectedTotalBytes!
+                    ? progress.cumulativeBytesLoaded /
+                          progress.expectedTotalBytes!
                     : null,
                 color: AppColors.lightBlue,
               ),
             );
           },
         ),
-        
       ],
     );
   }
@@ -211,9 +267,10 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
         Image.network(
           widget.media.thumbUrl ?? widget.media.url,
           fit: BoxFit.cover,
-          errorBuilder: (context, error, stack) => _buildFallbackIcon(Icons.videocam),
+          errorBuilder: (context, error, stack) =>
+              _buildFallbackIcon(Icons.videocam),
         ),
-        
+
         // Play Icon Overlay
         Center(
           child: Container(
@@ -222,14 +279,9 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
               color: Colors.black.withValues(alpha: 0.7),
               shape: BoxShape.circle,
             ),
-            child: const Icon(
-              Icons.play_arrow,
-              size: 40,
-              color: Colors.white,
-            ),
+            child: const Icon(Icons.play_arrow, size: 40, color: Colors.white),
           ),
         ),
-        
       ],
     );
   }
@@ -253,9 +305,7 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
     // Fallback: Default Audio Icon
     return Stack(
       fit: StackFit.expand,
-      children: [
-        _buildFallbackIcon(Icons.music_note),
-      ],
+      children: [_buildFallbackIcon(Icons.music_note)],
     );
   }
 
@@ -268,11 +318,11 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
           Image.network(
             widget.media.thumbUrl!,
             fit: BoxFit.cover,
-            errorBuilder: (context, error, stack) => _buildFallbackIcon(Icons.description),
+            errorBuilder: (context, error, stack) =>
+                _buildFallbackIcon(Icons.description),
           )
         else
           _buildFallbackIcon(Icons.description),
-        
       ],
     );
   }
@@ -289,13 +339,7 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
           ],
         ),
       ),
-      child: Center(
-        child: Icon(
-          icon,
-          size: 64,
-          color: Colors.white54,
-        ),
-      ),
+      child: Center(child: Icon(icon, size: 64, color: Colors.white54)),
     );
   }
 
@@ -309,7 +353,7 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         decoration: BoxDecoration(
-          color: isFree 
+          color: isFree
               ? AppColors.lightBlue.withValues(alpha: 0.9)
               : AppColors.magenta.withValues(alpha: 0.9),
           borderRadius: BorderRadius.circular(6),
@@ -352,14 +396,14 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
                   const SizedBox(width: 2),
                   Text(
                     widget.media.priceInCredits?.toString() ?? '—',
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 10,
-            fontWeight: FontWeight.bold,
-          ),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                 ],
-        ),
+              ),
       ),
     );
   }
@@ -369,7 +413,10 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
     _loadingCovers = true;
     try {
       final svc = AudioCoverService();
-      final list = await svc.getCoverImages(widget.media, avatarId: widget.avatarId);
+      final list = await svc.getCoverImages(
+        widget.media,
+        avatarId: widget.avatarId,
+      );
       if (list.isNotEmpty && mounted) {
         setState(() => _covers = list);
       }
@@ -377,4 +424,3 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
     _loadingCovers = false;
   }
 }
-

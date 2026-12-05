@@ -21,7 +21,7 @@ if(query.has('template')&&!query.has('campaign')&&!query.has('offer')&&!query.ha
   }else document.getElementById('heading').textContent='Vorlage nicht gefunden';
 }else{
   const visitor = query.has('campaign') || query.has('basket') || query.has('order') || query.has('purchases');
-  const page = visitor ? './promotion-page.js?shop=scene-9' : './promotion-page.js?owner=8';
+  const page = visitor ? './promotion-page.js?shop=scene-10' : './promotion-page.js?owner=8';
   import(page).catch(()=>{
     document.getElementById('status').textContent='hauau konnte nicht geladen werden. Bitte erneut öffnen.';
   });

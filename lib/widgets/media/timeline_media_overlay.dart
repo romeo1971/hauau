@@ -14,6 +14,7 @@ import '../../services/audio_cover_service.dart';
 import '../../services/doc_thumb_service.dart';
 import '../../services/media_purchase_service.dart';
 import 'timeline_preview_source.dart';
+import 'parental_advisory.dart';
 
 class MediaOfferPreviewButton extends StatelessWidget {
   const MediaOfferPreviewButton({
@@ -68,7 +69,10 @@ class TimelineMediaOverlay extends StatefulWidget {
 class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
   bool get _bundleOnly => widget.occurrence?['bundleOnly'] == true;
   bool get _limitedPreview =>
-      !widget.isPurchased && (_bundleOnly || (widget.media.price ?? 0) > 0);
+      !widget.isPurchased &&
+      (_bundleOnly ||
+          widget.occurrence?['previewOnly'] == true ||
+          (widget.media.price ?? 0) > 0);
   AudioPlayer? _audioPlayer;
   Duration _duration = Duration.zero;
   Duration _position = Duration.zero;
@@ -208,6 +212,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
           children: [
             // Header mit Close Button
             _buildHeader(),
+            if (widget.media.explicitContent) const ParentalAdvisory(),
 
             // Media Content
             Expanded(child: _buildMediaContent()),

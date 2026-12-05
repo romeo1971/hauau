@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.mediaCardOptions = void 0;
+exports.declinedMediaReason = declinedMediaReason;
 exports.authenticateMediaCheckout = authenticateMediaCheckout;
 const mediaCheckoutScope_1 = require("./mediaCheckoutScope");
 exports.mediaCardOptions = {
@@ -10,6 +11,9 @@ exports.mediaCardOptions = {
     payment_method_options: { card: { request_three_d_secure: 'challenge' } },
     payment_intent_data: { capture_method: 'manual' },
 };
+function declinedMediaReason(reason) {
+    return reason === 'card_authorization_declined' || reason === 'seller_tax_review' ? { reason } : {};
+}
 /** Checkout can authorize even when the issuer declines to show a challenge.
  * Inspect the issuing bank's result before capturing or granting any files. */
 async function authenticateMediaCheckout(stripe, session, expected, beforeCapture) {

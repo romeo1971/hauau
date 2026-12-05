@@ -8,7 +8,7 @@ import subprocess
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", choices=("hauau-dev", "hauau-prod"))
-    parser.add_argument("name", choices=("BITHUMAN_API_SECRET", "GOOGLE_CLOUD_VISION_API_KEY", "AGENTADS_PUBLISHER_KEY", "GRAVITY_API_KEY"))
+    parser.add_argument("name", choices=("BITHUMAN_API_SECRET", "GOOGLE_CLOUD_VISION_API_KEY", "AGENTADS_PUBLISHER_KEY", "GRAVITY_API_KEY", "BREVO_API_KEY"))
     parser.add_argument("--if-missing", action="store_true")
     args = parser.parse_args()
     if args.if_missing:

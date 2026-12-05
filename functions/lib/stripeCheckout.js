@@ -284,7 +284,7 @@ exports.stripeWebhook = functions
     .runWith({ secrets: ['HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET'] })
     .region('us-central1')
     .https.onRequest(async (req, res) => {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const sig = req.headers['stripe-signature'];
     const webhookSecret = (0, stripeEnvironment_1.signingSecret)(process.env.HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET, () => { var _a; return process.env.STRIPE_WEBHOOK_SECRET || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.webhook_secret); });
     if (!webhookSecret) {
@@ -307,12 +307,23 @@ exports.stripeWebhook = functions
         res.json({ received: true });
         return;
     }
-    if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired') && ((_a = event.data.object.metadata) === null || _a === void 0 ? void 0 : _a.type) === 'campaign_cart') {
+    if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired') && ((_a = event.data.object.metadata) === null || _a === void 0 ? void 0 : _a.type) === 'ghost_cash') {
+        try {
+            const { settleGhostCash } = await Promise.resolve().then(() => __importStar(require('./ghostCash')));
+            await settleGhostCash(stripe, event.data.object);
+            res.json({ received: true });
+        }
+        catch (_e) {
+            res.status(500).send('GHOST settlement pending');
+        }
+        return;
+    }
+    if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.expired') && ((_b = event.data.object.metadata) === null || _b === void 0 ? void 0 : _b.type) === 'campaign_cart') {
         try {
             await (0, campaignCart_1.settleCampaignCart)(event.data.object, stripe);
             res.json({ received: true });
         }
-        catch (_d) {
+        catch (_f) {
             res.status(500).send('Cart settlement pending');
         }
         return;
@@ -321,7 +332,7 @@ exports.stripeWebhook = functions
         await (0, mediaSettlementAdjustments_1.reconcileSaleEvent)(event, stripe);
         await (0, storageSubscription_1.reconcileStorageEnd)(stripe, event);
     }
-    catch (_e) {
+    catch (_g) {
         res.status(500).send('Seller settlement pending');
         return;
     }
@@ -330,29 +341,29 @@ exports.stripeWebhook = functions
             await (0, creditSubscriptions_1.settleCreditSubscriptionInvoice)(stripe, event.data.object);
             await (0, storageSubscription_1.settleStorageInvoice)(stripe, event.data.object);
         }
-        catch (_f) {
+        catch (_h) {
             res.status(500).send('Subscription invoice pending');
             return;
         }
     }
-    if (event.type === 'checkout.session.expired' && ((_b = event.data.object.metadata) === null || _b === void 0 ? void 0 : _b.type) === 'media_purchase') {
+    if (event.type === 'checkout.session.expired' && ((_c = event.data.object.metadata) === null || _c === void 0 ? void 0 : _c.type) === 'media_purchase') {
         try {
             await (0, mediaCheckout_1.expireMediaCheckout)(event.data.object);
         }
-        catch (_g) {
+        catch (_j) {
             res.status(500).send('Media checkout cleanup pending');
             return;
         }
     }
     if (event.type === 'checkout.session.completed' ||
-        (event.type === 'checkout.session.async_payment_succeeded' && ((_c = event.data.object.metadata) === null || _c === void 0 ? void 0 : _c.type) === 'credits_purchase')) {
+        (event.type === 'checkout.session.async_payment_succeeded' && ((_d = event.data.object.metadata) === null || _d === void 0 ? void 0 : _d.type) === 'credits_purchase')) {
         const session = event.data.object;
         const md = session.metadata || {};
         if (md.type === 'storage_subscription' && md.plan === 'year') {
             try {
                 await (0, storageSubscription_1.settleStorageYear)(stripe, session);
             }
-            catch (_h) {
+            catch (_k) {
                 res.status(500).send('Yearly storage payment pending');
                 return;
             }
@@ -363,7 +374,7 @@ exports.stripeWebhook = functions
             try {
                 await (0, campaignPayments_1.settlePromotion)(session);
             }
-            catch (_j) {
+            catch (_l) {
                 res.status(500).send('Promotion payment pending');
                 return;
             }
@@ -374,7 +385,7 @@ exports.stripeWebhook = functions
             try {
                 await (0, mediaCheckout_1.handleMediaPurchaseWebhook)(session);
             }
-            catch (_k) {
+            catch (_m) {
                 res.status(500).send('Media fulfillment pending');
                 return;
             }

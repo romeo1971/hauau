@@ -2,21 +2,23 @@ import * as admin from 'firebase-admin';
 import { FileMetadata } from '@google-cloud/storage';
 import { https } from 'firebase-functions/v1';
 import { createHmac, randomUUID } from 'crypto';
+import {isMusicLicenseSchema} from './mediaMusicLicense';
 import { storageObjectPath } from './mediaDeletion';
 import {libraryPage,registerLibraryOriginal,savedLibraryOriginal} from './libraryDelivery';
 
 export interface PurchasedAsset {
-  avatarId: string; mediaId: string; mediaType: string; mediaUrl: string; mediaName: string;
+  avatarId: string; mediaId: string; mediaType: string; mediaUrl: string; mediaName: string; explicitContent?:boolean;
   price: number; currency: string; documentId?: string; thumbUrl?: string | null; tags?: string[]; sellerId?: string;
   sourceGeneration?: string; sourceCreatedAt?: FirebaseFirestore.Timestamp;
   musicRights?:{sourceGeneration?:string};
   musicLicense?:{schema:string}|null;
+  paymentMethod?: string;
 }
 
-export function purchasedMoment(uid: string, id: string, asset: PurchasedAsset, method: 'credits' | 'stripe' | 'free') {
+export function purchasedMoment(uid: string, id: string, asset: PurchasedAsset, method: 'credits' | 'stripe' | 'free' | 'ghost') {
   return {
     id, userId: uid, avatarId: asset.avatarId, type: asset.mediaType, mediaId: asset.mediaId,
-    ...(asset.sourceCreatedAt && {sourceCreatedAt:asset.sourceCreatedAt}),
+    ...(asset.sourceCreatedAt && {sourceCreatedAt:asset.sourceCreatedAt}),...(asset.explicitContent&&{explicitContent:true}),
     documentId: asset.documentId ?? asset.mediaId, originalUrl: asset.mediaUrl, storedUrl: asset.mediaUrl, originalFileName: asset.mediaName,
     sellerId: asset.sellerId ?? null, copyPending: true, price: asset.price, currency: asset.currency, paymentMethod: method, tags: asset.tags ?? [],
     thumbUrl: asset.thumbUrl ?? null, acquiredAt: Date.now(), downloadCount: 0, maxDownloads: 5,
@@ -41,7 +43,7 @@ export function creditSourcePath(asset: PurchasedAsset) {
 export const managedOriginal = (asset: PurchasedAsset) => sourcePath(asset, asset.mediaUrl) != null;
 export const missingPaidOriginal='Die Originaldatei fehlt. Der Verkäufer kann sie in der Mediengalerie des Avatars hochladen und danach zum Verkauf anbieten.';
 
-async function copyOnce(source: string, destination: string, filename: string, sourceMetadata?: FileMetadata, reserveTdm=false) {
+async function copyOnce(source: string, destination: string, filename: string, sourceMetadata?: FileMetadata, licenseSchema?:string) {
   const bucket = admin.storage().bucket();
   const file = bucket.file(destination);
   if (!(await file.exists())[0]) {
@@ -53,10 +55,12 @@ async function copyOnce(source: string, destination: string, filename: string, s
       const token = typeof stagingToken === 'string' && stagingToken
         ? createHmac('sha256', stagingToken).update(destination).digest('hex') : randomUUID();
       const metadata:NonNullable<FileMetadata['metadata']>={...meta.metadata};
-      if(reserveTdm){
+      if(isMusicLicenseSchema(licenseSchema)){
         delete metadata.firebaseStorageDownloadTokens;
-        metadata['TDM-Reservation']='1';
-        metadata['TDM-Policy']='https://www.gema.de/de/w/text-and-data-mining-vorbehalt-ki';
+        if(licenseSchema==='gema-single-v1'){
+          metadata['TDM-Reservation']='1';
+          metadata['TDM-Policy']='https://www.gema.de/de/w/text-and-data-mining-vorbehalt-ki';
+        }
       }else metadata.firebaseStorageDownloadTokens=token;
       await bucket.file(source, {generation: meta.generation}).copy(file, {
         preconditionOpts: {ifGenerationMatch: 0}, contentType: meta.contentType,
@@ -89,7 +93,7 @@ export async function stageCheckoutOriginal(asset: PurchasedAsset, orderKey: str
     if(!await isVerifiedStillImage(image,String(metadata.generation)))
       throw new https.HttpsError('failed-precondition','Rechte dieser Bilddatei müssen bestätigt werden.');
   }
-  await copyOnce(source, stagedPath(orderKey, 'original'), 'original', metadata,asset.musicLicense?.schema==='gema-single-v1');
+  await copyOnce(source, stagedPath(orderKey, 'original'), 'original', metadata,asset.musicLicense?.schema);
   const thumb = asset.thumbUrl && sourcePath(asset, asset.thumbUrl);
   if (thumb) await copyOnce(thumb, stagedPath(orderKey, 'thumbnail'), 'thumbnail').catch(() => undefined);
   return true;
@@ -146,7 +150,7 @@ export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReferenc
       file = await copyOnce(path, destinationPath, safeName, current);
     }
     const [destination] = await file.getMetadata();
-    if(slot==='original'&&stagedOrder&&asset.price>0){
+    if(slot==='original'&&stagedOrder&&(asset.price>0 || asset.paymentMethod==='ghost')){
       const original=await file.bucket.file(source).getMetadata().then(([m])=>m).catch(async error=>{
         if(Number((error as {code?:number}).code)!==404)throw error;
         const saved=await savedLibraryOriginal(uid,ref.id);

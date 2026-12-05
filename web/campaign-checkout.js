@@ -22,6 +22,7 @@ export function showCheckout(host,items,labels,{signedIn=false,onSignIn,onQuote,
     const name=element('span','checkout-line-name');
     if(item.position)name.append(element('small','',t('position')+' '+item.position));
     name.append(element('span','',item.name));
+    if(item.explicitContent)name.append(element('small','',labels['release.advisory']||'Parental Advisory – Explicit Content'));
     line.append(name,element('strong','',priceLabel(item,labels)));list.append(line);
   }
   const mixed=new Set(items.filter(i=>i.cents>0).map(i=>i.currency)).size>1;

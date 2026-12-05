@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.company = company;
 exports.invoiceBasis = invoiceBasis;
 exports.invoiceXml = invoiceXml;
 const sellerDisclosure_1 = require("./sellerDisclosure");

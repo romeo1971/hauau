@@ -8,6 +8,7 @@ import {campaignCart} from './campaign-cart.js';
 import {openPreviewCheckout,previewReturn,forgetPreviewReturn} from './campaign-checkout-preview.js';
 import {bindLandingMedia,campaignPreviews,landingMedia} from './campaign-storefront.js';
 import {creatorAdvertising} from './creator-advertising.js?owner=2';
+import {creatorTimelineAds} from './creator-timeline-ads.js';
 import {editableDraft,mergeDraft,refOf,same} from './creator-draft-merge.js?rev=2';
 
 const locale=supportedLandingLocale(new URLSearchParams(location.search).get('lang'))||navigator.languages.map(supportedLandingLocale).find(Boolean)||'de';
@@ -140,7 +141,7 @@ function drawPublic(){
   const shared=el('publicActions');shared.hidden=!publishedRevision;
   const key=publishedRevision?id+'@'+publishedRevision:null;
   if(key!==adsKey){
-    el('ownerAds').replaceChildren(...(key?[creatorAdvertising({id,labels,uid:userId})]:[]));adsKey=key;
+    el('ownerAds').replaceChildren(...(key?[creatorAdvertising({id,labels,uid:userId}),creatorTimelineAds({id,labels,uid:userId})]:[]));adsKey=key;
   }
   if(publishedRevision)el('publicPage').href=new URL('/promotion.html?campaign='+encodeURIComponent(id),shareOrigin);
 }

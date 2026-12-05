@@ -7,6 +7,7 @@ import '../services/timeline_cart.dart';
 import '../services/media_purchase_service.dart';
 import '../theme/app_theme.dart';
 import 'media/timeline_media_overlay.dart';
+import 'media/song_preview_button.dart';
 
 IconData mediaTypeIcon(AvatarMediaType? type) => switch (type) {
   AvatarMediaType.image => Icons.image_outlined,
@@ -15,6 +16,40 @@ IconData mediaTypeIcon(AvatarMediaType? type) => switch (type) {
   AvatarMediaType.audio => Icons.audiotrack_outlined,
   null => Icons.apps,
 };
+
+String timelineReleaseInfo(BuildContext context, TimelineCartItem item) {
+  final offer = item.offer;
+  final loc = context.read<LocalizationService>();
+  final date = switch (offer) {
+    TimelineMediaOffer(:final media) => DateTime.tryParse(
+      media.releaseDate ?? '',
+    ),
+    TimelineBundleOffer(:final occurrence) =>
+      occurrence['releaseDate'] is String
+          ? DateTime.tryParse(occurrence['releaseDate'])
+          : occurrence['publishedAt'] is int
+          ? DateTime.fromMillisecondsSinceEpoch(occurrence['publishedAt'])
+          : null,
+  };
+  final explicit = switch (offer) {
+    TimelineMediaOffer(:final media) => media.explicitContent,
+    TimelineBundleOffer(:final members) => members.any(
+      (m) => m['explicitContent'] == true,
+    ),
+  };
+  return [
+    if (explicit) loc.t('release.advisory'),
+    if (offer.occurrence['musicTdmReserved'] == true)
+      "${loc.t('campaignShop.musicTdm')} · kontakt@gema.de",
+    if (date != null)
+      '${loc.t('release.date')} ${MaterialLocalizations.of(context).formatCompactDate(date)}',
+    if (!item.free && item.seller?['kind'] == 'trader')
+      [
+        loc.t('seller.commercialTrader'),
+        if (item.seller?['name'] case String name) name,
+      ].join(' · '),
+  ].join(' · ');
+}
 
 class _TimelineMediaThumb extends StatelessWidget {
   final AvatarMedia media;
@@ -170,35 +205,7 @@ class TimelineProductRow extends StatelessWidget {
             ? item.cardAvailable
             : credits != null);
     final small = Theme.of(context).textTheme.bodySmall;
-    final date = switch (offer) {
-      TimelineMediaOffer(:final media) => DateTime.tryParse(
-        media.releaseDate ?? '',
-      ),
-      TimelineBundleOffer(:final occurrence) =>
-        occurrence['releaseDate'] is String
-            ? DateTime.tryParse(occurrence['releaseDate'])
-            : occurrence['publishedAt'] is int
-            ? DateTime.fromMillisecondsSinceEpoch(occurrence['publishedAt'])
-            : null,
-    };
-    final explicit = switch (offer) {
-      TimelineMediaOffer(:final media) => media.explicitContent,
-      TimelineBundleOffer(:final members) => members.any(
-        (m) => m['explicitContent'] == true,
-      ),
-    };
-    final releaseInfo = [
-      if (explicit) loc.t('release.explicit'),
-      if (offer.occurrence['musicTdmReserved'] == true)
-        "${loc.t('campaignShop.musicTdm')} · kontakt@gema.de",
-      if (date != null)
-        '${loc.t('release.date')} ${MaterialLocalizations.of(context).formatCompactDate(date)}',
-      if (!item.free && item.seller?['kind'] == 'trader')
-        [
-          loc.t('seller.commercialTrader'),
-          if (item.seller?['name'] case String name) name,
-        ].join(' · '),
-    ].join(' · ');
+    final releaseInfo = timelineReleaseInfo(context, item);
     if (offer is TimelineBundleOffer) {
       return ExpansionTile(
         key: PageStorageKey(offer.key),
@@ -254,7 +261,7 @@ class TimelineProductRow extends StatelessWidget {
                       loc.t('campaignShop.${m['mediaType']}'),
                       if (m['bundleOnly'] == true) loc.t('gallery.bundle.only'),
                       if (m['explicitContent'] == true)
-                        loc.t('release.explicit'),
+                        loc.t('release.advisory'),
                     ].join(' · '),
                     style: small,
                   ),
@@ -274,6 +281,30 @@ class TimelineProductRow extends StatelessWidget {
       );
     }
     final media = item.media, photo = item.avatarPhoto;
+    final hasPreview = offer.occurrence['metadataOnly'] != true;
+    final unavailableLabel = loc.t(
+      item.previewOnly && hasPreview
+          ? 'campaignShop.unavailable'
+          : 'timeline.unavailable',
+    );
+    Widget previewButton() => media.type == AvatarMediaType.audio
+        ? SongPreviewButton(
+            key: ValueKey((
+              media.avatarId,
+              media.documentId,
+              media.priceSourceVersion,
+              offer.occurrence['playlistId'],
+              offer.occurrence['itemId'],
+              offer.occurrence['campaignId'],
+              offer.occurrence['timelineVersion'],
+              offer.occurrence['timelineGeneration'],
+              offer.price,
+              item.bundleOnly,
+              item.previewOnly,
+            )),
+            offer: offer as TimelineMediaOffer,
+          )
+        : MediaOfferPreviewButton(media: media, occurrence: offer.occurrence);
     if (listPosition != null) {
       final duration = Duration(milliseconds: media.durationMs ?? 0);
       final details = [
@@ -287,10 +318,10 @@ class TimelineProductRow extends StatelessWidget {
       final compact = Row(
         children: [
           SizedBox(width: 24, child: Text('$listPosition', style: small)),
-          MediaOfferPreviewButton(
-            media: media,
-            occurrence: item.offer.occurrence,
-          ),
+          if (hasPreview)
+            previewButton()
+          else
+            _TimelineMediaThumb(media, size: 32),
           const SizedBox(width: 6),
           Expanded(
             child: Column(
@@ -307,7 +338,7 @@ class TimelineProductRow extends StatelessWidget {
                 ),
                 if (details.isNotEmpty) Text(details, style: small),
                 if (!available && !item.bundleOnly)
-                  Text(loc.t('timeline.unavailable'), style: small),
+                  Text(unavailableLabel, style: small),
               ],
             ),
           ),
@@ -374,17 +405,14 @@ class TimelineProductRow extends StatelessWidget {
             fit: StackFit.expand,
             children: [
               _TimelineMediaThumb(media, size: 48),
-              if (showBothPrices)
+              if (showBothPrices && hasPreview)
                 Center(
                   child: DecoratedBox(
                     decoration: const BoxDecoration(
                       color: Colors.black54,
                       shape: BoxShape.circle,
                     ),
-                    child: MediaOfferPreviewButton(
-                      media: media,
-                      occurrence: item.offer.occurrence,
-                    ),
+                    child: previewButton(),
                   ),
                 ),
             ],
@@ -471,13 +499,15 @@ class TimelineProductRow extends StatelessWidget {
                               const SizedBox(width: 5),
                               Flexible(
                                 child: Tooltip(
-                                  message: loc.t(
-                                    item.sellerReady
-                                        ? 'campaignShop.noMethod'
-                                        : 'seller.identityUnavailable',
-                                  ),
+                                  message: item.previewOnly
+                                      ? unavailableLabel
+                                      : loc.t(
+                                          item.sellerReady
+                                              ? 'campaignShop.noMethod'
+                                              : 'seller.identityUnavailable',
+                                        ),
                                   child: Text(
-                                    loc.t('timeline.unavailable'),
+                                    unavailableLabel,
                                     style: small?.copyWith(
                                       color: Colors.white60,
                                     ),

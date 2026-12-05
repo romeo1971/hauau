@@ -1,3 +1,4 @@
+import 'avatar_start_slot_web.dart';
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
@@ -6,21 +7,27 @@ import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as web;
 
 @JS('hauauGuestReloadPlayer')
-external web.HTMLVideoElement? _find(JSString avatar, JSString url);
+external web.HTMLVideoElement? _find(
+  JSString avatar,
+  JSString url,
+  JSString? scope,
+);
 @JS('hauauPrivateReloadPlayer')
 external web.HTMLVideoElement? _findPrivate(JSString avatar, JSString url);
 
-web.HTMLVideoElement? _player(String id, String url) =>
+web.HTMLVideoElement? _player(String id, String url, String? scope) =>
     globalContext.has('hauauGuestReloadPlayer')
-    ? _find(id.toJS, url.toJS)
+    ? _find(id.toJS, url.toJS, scope?.toJS)
     : null;
 
-bool hasGuestReloadVideo(String id, String url) => _player(id, url) != null;
+bool hasGuestReloadVideo(String id, String url, {String? scope}) =>
+    _player(id, url, scope) != null;
 
 Widget? reloadHeroVideo(
   String id,
   String url, {
   required bool privateChat,
+  String? scope,
   required bool active,
   required bool paused,
   required bool modeReady,
@@ -31,7 +38,7 @@ Widget? reloadHeroVideo(
       ? (globalContext.has('hauauPrivateReloadPlayer')
             ? _findPrivate(id.toJS, url.toJS)
             : null)
-      : _player(id, url);
+      : _player(id, url, scope);
   return video == null
       ? null
       : _GuestReloadVideo(
@@ -161,7 +168,11 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     } else if (_play &&
         _playable == true &&
         shell?.querySelector('img[data-video-frame]:not([hidden])') == null) {
-      shell?.style.visibility = 'hidden';
+      if (shell != null && shell.hasAttribute('data-public-avatar')) {
+        handoffAvatarStart(shell);
+      } else {
+        shell?.style.visibility = 'hidden';
+      }
     }
     _sync();
     setState(() {});

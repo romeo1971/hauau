@@ -23,7 +23,12 @@ void main() {
       final requests = <Map<String, dynamic>>[];
       final completing = Completer<Map>();
       var failedOnce = false;
-      Map? stored;
+      Map? stored = {
+        'kind': 'direct',
+        'territories': ['DE'],
+        'evidenceReference': 'Alte Rechtefreigabe',
+        'receiptId': 'earlier',
+      };
       Future<Map> request(Map<String, dynamic> data) async {
         requests.add(data);
         if (data['action'] == 'get') {
@@ -59,7 +64,10 @@ void main() {
                     context,
                     media,
                     'owner',
+                    paid: true,
                     request: request,
+                    confirmSellerFees: (_) =>
+                        throw StateError('unexpected consent check'),
                   ),
                   child: const Text('edit'),
                 ),
@@ -75,8 +83,11 @@ void main() {
       expect(saveButton().onPressed, isNull);
       await tester.tap(find.byType(DropdownButton<String>));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('music.direct').last);
+      await tester.tap(find.text('music.no · music.direct').last);
       await tester.pumpAndSettle();
+      expect(find.text('DE'), findsOneWidget);
+      expect(find.text('Alte Rechtefreigabe'), findsOneWidget);
+      expect(find.text('music.noSocietyFee'), findsOneWidget);
       await tester.tap(find.text('music.world'));
       await tester.pumpAndSettle();
       await tester.tap(find.byType(FilledButton));
@@ -91,8 +102,11 @@ void main() {
       expect(saveButton().onPressed, isNull);
       expect(requests.last['declaration'], {
         'kind': 'direct',
+        'societyRegistered': false,
         'territories': ['WORLD'],
+        'evidenceReference': 'Alte Rechtefreigabe',
       });
+      expect(requests.last['previousReceiptId'], 'earlier');
       expect(requests.last['sourceVersion'], 'v');
       expect(requests.last['sourcePath'], 'p');
       expect(requests.last['sourceGeneration'], '123');
@@ -105,7 +119,40 @@ void main() {
         tester.widget<FilterChip>(find.byType(FilterChip)).selected,
         isTrue,
       );
+      expect(find.text('DE'), findsNothing);
+      expect(requests.last['action'], 'get');
       expect(requests.where((r) => r['action'] == 'set').length, 2);
+      await tester.tap(find.byType(DropdownButton<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('music.no · music.none').last);
+      await tester.pumpAndSettle();
+      expect(find.text('music.noSocietyFee'), findsOneWidget);
+      expect(
+        tester.widget<FilterChip>(find.byType(FilterChip)).selected,
+        isFalse,
+      );
+      await tester.tap(find.byType(FilledButton));
+      await tester.pumpAndSettle();
+      expect(find.text('music.check'), findsOneWidget);
+      await tester.tap(find.text('music.world'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(FilledButton));
+      await tester.pumpAndSettle();
+      expect(requests.last['declaration'], {
+        'kind': 'noMusic',
+        'societyRegistered': false,
+        'territories': ['WORLD'],
+      });
+      // A previously confirmed no-music declaration without a territory
+      // already granted worldwide use.
+      stored!.remove('territories');
+      await tester.tap(find.text('edit'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<FilterChip>(find.byType(FilterChip)).selected,
+        isTrue,
+      );
+      expect(find.text('DE'), findsNothing);
     },
   );
   testWidgets(
@@ -128,6 +175,8 @@ void main() {
         'url': 'video.mp4',
       });
       Map? saved;
+      var writes = 0, feeChecks = 0;
+      final feeConfirmed = Completer<bool>();
       await tester.pumpWidget(
         ChangeNotifierProvider<LocalizationService>.value(
           value: labels,
@@ -139,6 +188,13 @@ void main() {
                     context,
                     media,
                     'owner',
+                    paid: true,
+                    confirmSellerFees: (_) async {
+                      feeChecks++;
+                      if (feeChecks == 1) return false;
+                      if (feeChecks == 2) throw StateError('offline');
+                      return feeConfirmed.future;
+                    },
                     request: (data) async {
                       if (data['action'] == 'get') {
                         return {
@@ -156,6 +212,7 @@ void main() {
                           },
                         };
                       }
+                      writes++;
                       saved = data;
                       return {};
                     },
@@ -170,7 +227,21 @@ void main() {
       await tester.tap(find.text('edit'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+      expect(find.text(labels.t('music.registeredQuestion')), findsOneWidget);
+      await tester.tap(find.byType(DropdownButton<String>).first);
+      await tester.pumpAndSettle();
+      final selectedGema = find.text('Ja · ${labels.t('music.full')}').last;
+      await tester.ensureVisible(selectedGema);
+      await tester.tap(selectedGema);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
       expect(find.text('DE'), findsOneWidget);
+      final societies = find.widgetWithText(
+        TextFormField,
+        labels.t('music.societies'),
+      );
+      await tester.ensureVisible(societies);
+      await tester.enterText(societies, 'GEMA, BIEM');
       final seconds = find.widgetWithText(
         TextFormField,
         labels.t('music.duration'),
@@ -180,8 +251,31 @@ void main() {
       await tester.tap(find.byType(FilledButton));
       await tester.pumpAndSettle();
       expect(saved?['previousReceiptId'], 'old');
+      expect(saved?['declaration']['societyRegistered'], true);
+      expect(saved?['declaration']['societies'], ['GEMA', 'BIEM']);
       expect(saved?['declaration']['durationMs'], 124500);
       expect(saved?['declaration']['territories'], ['DE']);
+      expect(
+        find.text(labels.t('avatars.details.dataSavedSuccessfully')),
+        findsOneWidget,
+      );
+      final confirmFees = find.widgetWithText(
+        FilledButton,
+        labels.t('seller.confirmFees'),
+      );
+      expect(writes, 1);
+      expect(feeChecks, 1);
+      await tester.tap(confirmFees);
+      await tester.pumpAndSettle();
+      expect(find.text(labels.t('auth.errorNetworkFailed')), findsOneWidget);
+      await tester.tap(confirmFees);
+      await tester.pump();
+      expect(tester.widget<FilledButton>(confirmFees).onPressed, isNull);
+      feeConfirmed.complete(true);
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(writes, 1);
+      expect(feeChecks, 3);
       expect(tester.takeException(), isNull);
     },
   );

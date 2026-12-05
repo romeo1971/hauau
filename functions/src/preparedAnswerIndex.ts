@@ -1,4 +1,4 @@
-import {privateChatDeadline} from './avatarPublication';
+import {requireCircleChat} from './circles';
 import * as admin from 'firebase-admin';
 import {onDocumentWritten} from 'firebase-functions/v2/firestore';
 import {onCall, HttpsError} from 'firebase-functions/v2/https';
@@ -38,9 +38,7 @@ export const preparedChatContext = onCall({region:'us-central1',secrets:['PINECO
     throw new HttpsError('invalid-argument','Invalid question.');
   const scope = parseScope(data.scope);
   const avatar = await admin.firestore().collection('avatars').doc(data.avatarId).get();
-  if (!avatar.exists || avatar.get('deleting') || (avatar.get('userId') !== auth.uid && (auth.token?.firebase?.sign_in_provider === 'anonymous' || !(await privateChatDeadline(avatar))))) {
-    throw new HttpsError('permission-denied','Avatar unavailable.');
-  }
+  await avatar.ref.firestore.runTransaction(async tx=>requireCircleChat(tx,await tx.get(avatar.ref),auth.uid));
   if ((await avatar.ref.collection('preparedAnswers').limit(1).select().get()).empty) return {texts:[]};
   const service = new PineconeService();
   const docs = await service.preparedMatches(data.avatarId,auth.uid,await service.generateTextEmbedding(data.query),scope,data.utcOffsetMinutes);

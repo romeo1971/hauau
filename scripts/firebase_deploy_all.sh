@@ -47,6 +47,7 @@ echo "📦 Functions: install + build..."
 (cd functions && npm ci && npm run build)
 
 python3 scripts/provision_provider_secret.py "${PROJECT}" GRAVITY_API_KEY --if-missing
+python3 scripts/provision_provider_secret.py "${PROJECT}" BREVO_API_KEY --if-missing
 
 DEPLOY_ARGS=(deploy --only hosting,functions,firestore:rules,firestore:indexes,storage)
 DEPLOY_ARGS+=(--project "${PROJECT}")

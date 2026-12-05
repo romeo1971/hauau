@@ -29,14 +29,19 @@ class TimelineCartItem {
     ],
   };
   bool get free => offer.price <= 0;
+  bool get previewOnly => offer.occurrence['previewOnly'] == true;
+  bool get selectable => !bundleOnly && !previewOnly;
   bool get cardAvailable =>
+      !previewOnly &&
       supportedMediaCurrency(offer.currency) &&
       (free ||
           offer.occurrence['cardSellerReady'] != false &&
               mediaPriceCents(offer.price) >= 1);
   bool get sellerReady =>
-      free ||
-      (offer.occurrence['sellerReady'] == true && seller?['revision'] != null);
+      !previewOnly &&
+      (free ||
+          (offer.occurrence['sellerReady'] == true &&
+              seller?['revision'] != null));
   Map? get seller => offer.occurrence['sellerDisclosure'] as Map?;
   String get sellerKey =>
       offer.occurrence['sellerKey'] as String? ?? offer.avatarId;
@@ -49,6 +54,8 @@ class TimelineCartItem {
       bundleOnly == other.bundleOnly &&
       sellerKey == other.sellerKey &&
       offer.occurrence['revision'] == other.offer.occurrence['revision'] &&
+      offer.occurrence['timelineVersion'] ==
+          other.offer.occurrence['timelineVersion'] &&
       sellerReady == other.sellerReady &&
       cardAvailable == other.cardAvailable &&
       seller?['revision'] == other.seller?['revision'] &&
@@ -111,7 +118,7 @@ class TimelineCart extends ChangeNotifier {
     for (final item in items) {
       if (selected) {
         if (!supportedMediaCurrency(item.offer.currency) ||
-            item.bundleOnly ||
+            !item.selectable ||
             coveredByBundle(item)) {
           continue;
         }
@@ -165,6 +172,9 @@ class TimelineCart extends ChangeNotifier {
     var termsChanged = false;
     for (final entry in _items.entries.toList()) {
       if (entry.value.offer.avatarId != avatarId) continue;
+      if (entry.value.offer.occurrence['timelineAdId'] != null &&
+          reviewing?.contains(entry.key) != true)
+        continue;
       final fresh = latest[entry.key];
       if (fresh == null && !complete) continue;
       if ((reviewing == null || reviewing.contains(entry.key)) &&
@@ -172,7 +182,7 @@ class TimelineCart extends ChangeNotifier {
         termsChanged = true;
       }
       if (fresh == null ||
-          fresh.bundleOnly ||
+          !fresh.selectable ||
           !supportedMediaCurrency(fresh.offer.currency)) {
         _items.remove(entry.key);
         _unchecked.remove(entry.key);

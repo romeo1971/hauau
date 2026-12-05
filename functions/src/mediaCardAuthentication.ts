@@ -9,6 +9,10 @@ export const mediaCardOptions = {
   payment_intent_data:{capture_method:'manual'},
 } satisfies Stripe.Checkout.SessionCreateParams;
 
+export function declinedMediaReason(reason:unknown){
+  return reason==='card_authorization_declined'||reason==='seller_tax_review'?{reason}:{};
+}
+
 type Expected = {orderKey:string; amount:number; currency:string; account?:string};
 
 /** Checkout can authorize even when the issuer declines to show a challenge.

@@ -12,7 +12,7 @@ type Tx=FirebaseFirestore.Transaction;
 export type TransferAmounts={grossCents:number;platformFeeCents:number;stripeFeeCents:number;licenseReserveCents:number;originalNetCents:number;platformBasket?:true;payout?:PlatformPayout};
 type Operation={sequence:number;amount:number;kind:'sale'|'adjustment'|'reversal';startedAt:number;dispatched?:boolean;transferId?:string};
 type Job={sellerId:string; saleId:string; destination:string; chargeId:string; chargeCurrency:string;liveMode:boolean;
-  amounts:TransferAmounts;members?:{id:string;target:number;weight:number}[];targetNet:number; transferredCents:number; sequence:number; operation?:Operation; lastTransferId?:string; manualReview?:boolean};
+  amounts:TransferAmounts;notBefore?:number;members?:{id:string;target:number;weight:number}[];targetNet:number; transferredCents:number; sequence:number; operation?:Operation; lastTransferId?:string; manualReview?:boolean};
 const jobs=()=>admin.firestore().collection('mediaSellerTransfers');
 const saleRef=(job:Job)=>admin.firestore().collection('users').doc(job.sellerId).collection('sales').doc(job.saleId);
 const remove=()=>admin.firestore.FieldValue.delete();
@@ -30,13 +30,13 @@ export async function assertTransferRecipient(stripe:Stripe,id:string,sellerId:s
   if(account.id!==id||!account.payouts_enabled||account.capabilities?.transfers!=='active')
     throw new functions.https.HttpsError('failed-precondition','Das Auszahlungskonto kann derzeit keine Überweisungen empfangen.');
 }
-export function queueConnectSale(tx:Tx,sellerId:string,saleId:string,destination:string,chargeId:string,chargeCurrency:string,amounts:TransferAmounts,liveMode:boolean,members?:Job['members']){
+export function queueConnectSale(tx:Tx,sellerId:string,saleId:string,destination:string,chargeId:string,chargeCurrency:string,amounts:TransferAmounts,liveMode:boolean,members?:Job['members'],notBefore?:number){
   connectDestination(destination);
   const net=amounts.payout?.net??amounts.originalNetCents;
   if(!chargeId||!Number.isSafeInteger(net))throw Error('Invalid Connect settlement');
   tx.create(connectTransferRef(sellerId,saleId),{sellerId,saleId,destination,chargeId,chargeCurrency,liveMode,
     amounts,targetNet:net,transferredCents:0,sequence:0,...(amounts.payout&&{transferCurrency:amounts.payout.currency}),
-    ...(members&&{members}),...((members||net>0)&&{nextAttemptAt:Date.now()})});
+    ...(members&&{members}),...(notBefore&&{notBefore}),...((members||net>0)&&{nextAttemptAt:notBefore??Date.now()})});
 }
 
 function updateSaleStatuses(tx:Tx,job:Job,status:string,transferred:number,transferId?:string){
@@ -65,6 +65,7 @@ async function reserve(ref:Ref){
   return ref.firestore.runTransaction(async tx=>{
     const row=(await tx.get(ref)).data() as Job|undefined;
     if(!row)return;
+    if(row.notBefore && Date.now()<row.notBefore){tx.update(ref,{nextAttemptAt:row.notBefore});return;}
     if(row.manualReview){tx.update(ref,{nextAttemptAt:remove()});updateSaleStatuses(tx,row,'review',row.transferredCents);return;}
     if(row.operation)return {row,op:row.operation};
     let amount=Math.max(0,row.targetNet)-row.transferredCents;
@@ -122,7 +123,10 @@ async function issue(stripe:Stripe,ref:Ref,row:Job,op:Operation){
             seller.get('stripeConnectAccountId')!==row.destination&&!await isHistoricalSellerAccount(tx,row.sellerId,row.destination))
           throw Error('Frozen or changed Connect recipient');
       });
-      if(row.amounts.platformBasket)await assertTransferRecipient(stripe,row.destination,row.sellerId);
+      if(row.notBefore){
+        const account=await ownedStripeAccount(stripe,row.destination,row.sellerId);
+        if(!account.payouts_enabled || account.capabilities?.transfers!=='active' || account.settings?.payouts?.schedule?.interval==='manual')throw Error('Automatic bank payouts unavailable');
+      }else if(row.amounts.platformBasket)await assertTransferRecipient(stripe,row.destination,row.sellerId);
       else{
         const account=await ownedStripeAccount(stripe,row.destination,row.sellerId);
         if(account.type!=='express'&&account.controller?.stripe_dashboard?.type!=='express')

@@ -5,9 +5,17 @@ import {projectPublicAvatar} from './publicAvatarDirectory';
 import {isLiveAvatar} from './avatarPublication';
 import * as admin from 'firebase-admin';
 import { https } from 'firebase-functions/v1';
-import { hasSaleRights,historicalMatch, isBundleOnly, mediaCandidates, mediaFolders, mediaKey, mediaPrice, MediaType, releaseDetails,storedMediaOffer, validMediaId as validKey } from './mediaPricing';
-import {publicMusicOffer} from './mediaMusicLicense';
+import { hasSaleRights,historicalMatch, isBundleOnly, mediaCandidates, mediaFolders, mediaKey, mediaPrice, MediaOffer, MediaType, releaseDetails,storedMediaOffer, validMediaId as validKey } from './mediaPricing';
+import {permitsMusicSample, publicMusicOffer} from './mediaMusicLicense';
 import { storageObjectPath } from './mediaDeletion';
+import {sourcePath} from './mediaMoment';
+
+// The avatar publishes a bounded audio sample by scheduling this exact file.
+// Sale and campaign permissions are evaluated independently.
+export function hasTimelineAudioSource(offer: MediaOffer): boolean {
+  return offer.mediaType === 'audio' && !!admin.app().options.storageBucket &&
+    !!sourcePath(offer, offer.mediaUrl);
+}
 
 export function separatePreviewUrl(value: unknown, original: string): string | null {
   if (typeof value !== 'string' || !value || value === original) return null;
@@ -18,6 +26,16 @@ export function separatePreviewUrl(value: unknown, original: string): string | n
     const a = new URL(original), b = new URL(value);
     return a.origin === b.origin && a.pathname === b.pathname ? null : value;
   } catch { return null; }
+}
+
+export function timelineCoverImages(covers: unknown, original: string, restricted: boolean) {
+  if (!Array.isArray(covers)) return [];
+  return covers.flatMap(c => {
+    if (!c) return [];
+    if (!restricted) return [c];
+    const url = separatePreviewUrl(c.url, original), thumbUrl = separatePreviewUrl(c.thumbUrl, original);
+    return url || thumbUrl ? [{url:url ?? thumbUrl, thumbUrl:thumbUrl ?? url, aspectRatio:c.aspectRatio ?? 1, index:c.index ?? 0}] : [];
+  });
 }
 
 function epoch(value: any): number {
@@ -282,29 +300,41 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
         throw error;
       }
       const bundleOnly=isBundleOnly(m);
-      const rights=owner?{musicTdmReserved:false}:await publicMusicOffer(tx,storedMediaOffer(avatar,found.doc,found.type,price),bundleOnly);
-      if(!rights)continue;
-      const restricted = !owner && (price.cents > 0 || bundleOnly);
-      const thumb = restricted ? separatePreviewUrl(m.thumbUrl, m.url) : m.thumbUrl ?? null;
-      const covers = (Array.isArray(m.coverImages) ? m.coverImages : []).flatMap(c => {
-        if (!c) return [];
-        if (!restricted) return [c];
-        const url = separatePreviewUrl(c.url, m.url), thumbUrl = separatePreviewUrl(c.thumbUrl, m.url);
-        return url || thumbUrl ? [{url:url ?? thumbUrl, thumbUrl:thumbUrl ?? url, aspectRatio:c.aspectRatio ?? 1, index:c.index ?? 0}] : [];
-      });
+      let rights = {musicTdmReserved:false, licensedDownload:false};
+      let previewOnly = false;
+      let metadataOnly = false;
+      if (!owner) {
+        if (typeof m.url !== 'string' || !m.url) continue;
+        const offer = storedMediaOffer(avatar, found.doc, found.type, price);
+        const publicRights = await publicMusicOffer(tx, offer, bundleOnly);
+        if (publicRights) {
+          rights = publicRights;
+        } else {
+          const sample = hasTimelineAudioSource(offer) ||
+            (found.type !== 'document' && !!admin.app().options.storageBucket && !!sourcePath(offer, offer.mediaUrl) &&
+             (m.musicRights == null || !!offer.musicRights) && await permitsMusicSample(offer));
+          if (!sample && !page) continue;
+          metadataOnly = !sample;
+          previewOnly = true;
+        }
+      }
+      const restricted = !owner && (price.cents > 0 || bundleOnly || previewOnly);
+      const thumb = metadataOnly ? null : restricted ? separatePreviewUrl(m.thumbUrl, m.url) : m.thumbUrl ?? null;
+      const covers = metadataOnly ? [] : timelineCoverImages(m.coverImages, m.url, restricted);
       const url = !restricted ? m.url : found.type === 'image' ? thumb : '';
       result.push({playlistId: playlist.id, itemId: snap.id, order: item.order ?? 0,
-        avatarName,sellerKey:mediaKey(['storefront',sellerId]),...(rights.musicTdmReserved&&{musicTdmReserved:true}),
-        ...(bundleOnly&&{bundleOnly}),sellerReady:!bundleOnly && (!price.cents || (sellerReady && hasSaleRights(m,sellerId))),
-        cardSellerReady:!bundleOnly && sellerReady && directReady && hasSaleRights(m,sellerId),...(price.cents>0 && sellerDisclosure && {sellerDisclosure}),
+        avatarName,sellerKey:mediaKey(['storefront',sellerId]),...(rights.licensedDownload&&{licensedDownload:true}),...(rights.musicTdmReserved&&{musicTdmReserved:true}),
+        ...(metadataOnly && {metadataOnly:true}),
+        ...(bundleOnly&&{bundleOnly}),...(previewOnly&&{previewOnly}),sellerReady:!previewOnly && !bundleOnly && (!price.cents || (sellerReady && hasSaleRights(m,sellerId))),
+        cardSellerReady:!previewOnly && !bundleOnly && sellerReady && directReady && hasSaleRights(m,sellerId),...(price.cents>0 && sellerDisclosure && {sellerDisclosure}),
         minDropdown: (typeof item.delaySec === 'number' && item.delaySec > 0
-          ? Math.max(1, Math.round(item.delaySec / 60)) : item.minDropdown ?? item.minutes ?? 1), timelineLoop: p.timelineLoop === true,
+          ? Math.max(1, Math.round(item.delaySec / 60)) : item.minDropdown ?? item.minutes ?? 1), timelineLoop: p.timelineLoop !== false,
         timelineShowAsDuration: p.timelineShowAsDuration === true, documentId: found.doc.id,
         media: {id: m.id || found.doc.id, avatarId: avatar.id, type: found.type,
           ...releaseDetails(m),...(bundleOnly&&{bundleOnly}),...(rights.musicTdmReserved&&{musicTdmReserved:true}),
           url: url || '', thumbUrl: thumb, originalFileName: m.originalFileName ?? null,
           aspectRatio: m.aspectRatio ?? null, durationMs: m.durationMs ?? null,
-          coverImages: covers, price: price.price, currency: price.currency, creditPriceEurCents:price.credits,
+          coverImages: covers, price: price.price, currency: price.currency, creditPriceEurCents:rights.licensedDownload?null:price.credits,
           isFree: price.cents === 0}});
     }
   }

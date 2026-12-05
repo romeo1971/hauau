@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:ui' as ui;
 // FlutterFire's platform interface provides the wallet snapshot test double.
 // ignore: depend_on_referenced_packages
 import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart';
@@ -22,8 +23,12 @@ import 'package:sunriza26/services/media_purchase_service.dart';
 import 'package:sunriza26/services/timeline_cart.dart';
 import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/widgets/timeline_items_sheet.dart';
+import 'package:sunriza26/widgets/avatar_timeline_player.dart';
+import 'package:sunriza26/widgets/media/timeline_media_slider.dart';
 import 'package:sunriza26/widgets/timeline_cart_sheet.dart';
 import 'package:sunriza26/widgets/timeline_product_row.dart';
+import 'package:sunriza26/widgets/timeline_ad_slot.dart';
+import 'package:sunriza26/widgets/timeline_offer_dialog.dart';
 
 class _Buyer extends Fake
     with MockPlatformInterfaceMixin
@@ -105,6 +110,10 @@ class _Offers extends FirebaseFunctionsPlatform {
   _Offers() : super(null, 'us-central1');
   final reads = <String>[];
   final bundleReads = <String>[];
+  final adEvents = <String>[];
+  Completer<dynamic>? preview;
+  int previewReads = 0;
+  bool showAd = false;
   final purchases = <String>[];
   final orders = <Map<String, dynamic>>[];
   bool declineNextBasket = false;
@@ -130,6 +139,53 @@ class _TimelineCall extends HttpsCallablePlatform {
   @override
   Future<dynamic> call([dynamic parameters]) async {
     final artist = parameters['avatarId'];
+    if (name == 'getMediaOfferPreview') {
+      backend.previewReads++;
+      if (backend.preview != null) return backend.preview!.future;
+      throw StateError('Preview not configured');
+    }
+    if (name == 'timelineAdAction') {
+      if (!backend.showAd) return {'next': null};
+      backend.adEvents.add(parameters['event'] ?? parameters['action']);
+      if (parameters['action'] == 'deliver') {
+        return {
+          'ad': {
+            'id': 'fixture-ad',
+            'name': 'Sponsored track',
+            'artist': 'Another artist',
+            'end': DateTime.now()
+                .add(const Duration(days: 1))
+                .millisecondsSinceEpoch,
+            'visibleMs': 1000,
+          },
+        };
+      }
+      if (parameters['event'] == 'click') {
+        return {
+          'available': true,
+          'item': {'avatarId': 'sponsor'},
+          'page': 'published-owner-page',
+          'version': 'pinned-track',
+          'slot': 1,
+          'occurrence': {
+            'documentId': 'track-ad',
+            'campaignId': 'sponsor-page',
+            'avatarName': 'Another artist',
+            'sellerReady': true,
+            'media': {
+              'id': 'track-ad',
+              'avatarId': 'sponsor',
+              'url': '',
+              'type': 'audio',
+              'originalFileName': 'Track des Werbenden',
+              'currency': 'EUR',
+              'price': 2,
+            },
+          },
+        };
+      }
+      return {'available': true};
+    }
     if (name == 'campaignMediaCheckout') {
       switch (parameters['action']) {
         case 'listAvatarBundles':
@@ -277,6 +333,11 @@ class _TimelineCall extends HttpsCallablePlatform {
         'documentId': 'same-id',
         'playlistId': 'pl',
         'itemId': 'one',
+        if (backend.showAd) ...{
+          'minDropdown': 1,
+          'timelineShowAsDuration': true,
+          'timelineLoop': true,
+        },
         if (artist.toString().startsWith('Label')) ...{
           'sellerKey': artist == 'LabelB' ? 'b' : 'a',
           'musicTdmReserved': artist != 'LabelB',
@@ -292,6 +353,8 @@ class _TimelineCall extends HttpsCallablePlatform {
           'id': 'same-id',
           'type': 'audio',
           'url': '',
+          if (artist == 'Guest')
+            'thumbUrl': 'https://example.invalid/waveform.png',
           'originalFileName': artist == 'Packages'
               ? 'Paket-Ton'
               : 'Track $artist',
@@ -373,6 +436,345 @@ void main() {
       'MaterialIcons',
     )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
   });
+
+  test('a free preview-only song cannot be selected for checkout', () {
+    final media = AvatarMedia(
+      id: 'sample',
+      avatarId: 'artist',
+      type: AvatarMediaType.audio,
+      url: '',
+      createdAt: 0,
+      price: 0,
+      currency: 'EUR',
+    );
+    final item = TimelineCartItem(
+      TimelineMediaOffer(media, {'previewOnly': true}),
+      avatarName: 'Artist',
+    );
+    final cart = TimelineCart()..select([item], true);
+    expect(item.sellerReady, isFalse);
+    expect(item.cardAvailable, isFalse);
+    expect(cart.items, isEmpty);
+  });
+
+  testWidgets('a guest sees the configured moving tile at its start time', (
+    tester,
+  ) async {
+    auth.currentUser = null;
+    final view = AvatarTimelineView('Guest');
+    TimelineMediaOffer? opened;
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: loc,
+        child: MaterialApp(
+          home: Scaffold(
+            body: AvatarTimelinePlayer(
+              view: view,
+              active: true,
+              onOffer: (offer) async {
+                opened = offer;
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(seconds: 59));
+    expect(find.byType(TimelineMediaSlider), findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    final tile = find.byType(TimelineMediaSlider);
+    expect(tile, findsOneWidget);
+    expect(
+      find.descendant(of: tile, matching: find.byType(Image)),
+      findsNothing,
+    );
+    final icon = find.descendant(
+      of: tile,
+      matching: find.byIcon(Icons.music_note),
+    );
+    final before = tester.getCenter(icon);
+    await tester.pump(const Duration(seconds: 10));
+    expect(tester.getCenter(icon).dy, lessThan(before.dy));
+    await tester.tap(icon);
+    await tester.pump();
+    expect(opened?.media.avatarId, 'Guest');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final covers in [0, 5]) {
+    testWidgets('guest offer shows its hero or loops $covers covers in place', (
+      tester,
+    ) async {
+      tester.view.physicalSize = covers == 0
+          ? const Size(320, 568)
+          : const Size(430, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      auth.currentUser = null;
+      const hero = 'https://artist.invalid/portrait';
+      final pendingPreview = backend.preview = Completer<dynamic>();
+      final beforeReads = backend.previewReads;
+      addTearDown(() {
+        backend.preview = null;
+      });
+      final artwork = List.generate(
+        covers,
+        (i) => AudioCoverImage(
+          url: 'https://artist.invalid/cover-$i',
+          thumbUrl: '',
+          aspectRatio: 3020 / 1695,
+          index: i,
+        ),
+      );
+      final offer = TimelineMediaOffer(
+        AvatarMedia(
+          id: 'test-track',
+          avatarId: 'test-artist',
+          type: AvatarMediaType.audio,
+          originalFileName: 'Lichter über der Stadt',
+          url: '',
+          thumbUrl: 'https://artist.invalid/waveform',
+          price: 12,
+          currency: 'EUR',
+          creditPriceEurCents: 30,
+          createdAt: 0,
+          coverImages: artwork,
+        ),
+        {
+          'avatarName': 'Nora Winter',
+          'previewOnly': true,
+          'sellerDisclosure': {'kind': 'trader', 'name': 'Testverlag'},
+        },
+      );
+      final decoded = (await tester.runAsync(() async {
+        final bytes = await rootBundle.load(
+          'assets/universalVideo/kling_hauau1.png',
+        );
+        final codec = await ui.instantiateImageCodec(
+          bytes.buffer.asUint8List(),
+          targetWidth: 360,
+        );
+        final image = (await codec.getNextFrame()).image;
+        codec.dispose();
+        return image;
+      }))!;
+      addTearDown(decoded.dispose);
+      final firstUrl = covers == 0 ? hero : artwork.first.url;
+      const thumbnail = 'https://artist.invalid/portrait-small';
+      final firstFrame = Completer<ImageInfo>();
+      for (final url in [hero, thumbnail, ...artwork.map((c) => c.url)]) {
+        PaintingBinding.instance.imageCache.evict(NetworkImage(url));
+        PaintingBinding.instance.imageCache.putIfAbsent(
+          NetworkImage(url),
+          () => OneFrameImageStreamCompleter(
+            url == firstUrl
+                ? firstFrame.future
+                : Future.value(ImageInfo(image: decoded.clone())),
+          ),
+        );
+      }
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: MaterialApp(
+            locale: const Locale('de'),
+            supportedLocales: const [Locale('de')],
+            localizationsDelegates: GlobalMaterialLocalizations.delegates,
+            theme: ThemeData(
+              brightness: Brightness.dark,
+              fontFamily: 'Plus Jakarta Sans',
+              dialogTheme: DialogThemeData(
+                backgroundColor: const Color(0xff1a1a1a),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: const BorderSide(color: Color(0xffef24b4), width: 3),
+                ),
+              ),
+            ),
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => TextButton(
+                  onPressed: () => showTimelineOfferPopup(
+                    context,
+                    offer,
+                    heroImageUrl: hero,
+                    heroThumbnail: thumbnail,
+                  ),
+                  child: const Text('Angebot öffnen'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Angebot öffnen'));
+      await tester.pump();
+      final dialog = find.byType(TimelineOfferDialog);
+      final card = find.descendant(
+        of: dialog,
+        matching: find.byType(SingleChildScrollView),
+      );
+      final play = find.widgetWithIcon(IconButton, Icons.play_arrow_rounded);
+      final initialCard = tester.getRect(card);
+      final initialPlay = tester.getRect(play);
+      final thumb = find.image(const NetworkImage(thumbnail));
+      await tester.pumpAndSettle();
+      if (covers == 0) expect(thumb, findsOneWidget);
+      firstFrame.complete(ImageInfo(image: decoded.clone()));
+      await tester.pumpAndSettle();
+      expect(thumb, findsNothing);
+      expect(tester.getRect(card), initialCard);
+      expect(tester.getRect(play), initialPlay);
+      final picture = find.descendant(of: dialog, matching: find.byType(Image));
+      String url() => (tester.widget<Image>(picture).image as NetworkImage).url;
+      expect(url(), covers == 0 ? hero : artwork.first.url);
+      expect(tester.widget<Image>(picture).fit, BoxFit.contain);
+      expect(
+        tester.getBottomLeft(picture).dy,
+        lessThan(tester.getTopLeft(find.text('Nora Winter')).dy),
+      );
+      expect(
+        tester.getBottomLeft(find.text(offer.title)).dy,
+        lessThan(tester.getTopLeft(find.text('Derzeit nicht kaufbar')).dy),
+      );
+      expect(find.text('30'), findsOneWidget);
+      expect(find.byIcon(Icons.diamond_outlined), findsOneWidget);
+      expect(find.text('30 Credits'), findsNothing);
+      expect(find.text('Schließen'), findsNothing);
+      final close = find.widgetWithIcon(IconButton, Icons.close);
+      expect(tester.widget<IconButton>(close).tooltip, 'Schließen');
+      final art = tester.getRect(picture);
+      final closeRect = tester.getRect(close);
+      final playRect = tester.getRect(
+        find.byTooltip(loc.t('avatars.details.previewListenButton')),
+      );
+      expect(closeRect.top, closeTo(art.top + 6, 1));
+      expect(closeRect.right, closeTo(art.right - 6, 1));
+      expect(playRect.center.dx, closeTo(art.center.dx, 1));
+      expect(playRect.bottom, closeTo(art.bottom - 10, 1));
+      final cart = tester.getRect(find.byTooltip(loc.t('campaignShop.cart')));
+      final status = tester.getRect(find.text('Derzeit nicht kaufbar'));
+      final seller = tester.getRect(
+        find.text('Gewerblicher Verkauf · Testverlag'),
+      );
+      expect(status.right, lessThanOrEqualTo(cart.left));
+      expect(seller.right, lessThanOrEqualTo(cart.left));
+      expect(cart.center.dy, closeTo((status.top + seller.bottom) / 2, 1));
+      expect(
+        tester
+            .widget<IconButton>(
+              find.widgetWithIcon(IconButton, Icons.add_shopping_cart),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<IconButton>(
+              find.widgetWithIcon(IconButton, Icons.play_arrow_rounded),
+            )
+            .onPressed,
+        isNotNull,
+      );
+      const output = String.fromEnvironment('HAUAU_OFFER_PREVIEW_DIR');
+      if (output.isNotEmpty) {
+        await expectLater(
+          dialog,
+          matchesGoldenFile(Uri.file('$output/offer-$covers.png')),
+        );
+      }
+      for (var step = 1; step <= covers; step++) {
+        await tester.pump(const Duration(seconds: 4));
+        expect(url(), artwork[step % covers].url);
+      }
+      expect(backend.previewReads, beforeReads + 1);
+      final button = find.widgetWithIcon(IconButton, Icons.play_arrow_rounded);
+      final bounds = tester.getRect(button);
+      final artworkBounds = tester.getRect(picture);
+      expect(tester.getSize(button), const Size.square(64));
+      await tester.tap(button);
+      await tester.pump();
+      expect(tester.getRect(picture), artworkBounds);
+      expect(
+        tester.getCenter(find.byType(CircularProgressIndicator)),
+        bounds.center,
+      );
+      expect(backend.previewReads, beforeReads + 1);
+      await tester.tap(close);
+      await tester.pumpAndSettle();
+      pendingPreview.complete({
+        'version': 'v1',
+        'url': 'data:audio/mpeg;base64,SUQz',
+      });
+      await tester.pump();
+      expect(dialog, findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets(
+    'a foreign ad follows the organic item, waits for visibility and opens the original offer in place',
+    (tester) async {
+      auth.currentUser = _Buyer();
+      backend.showAd = true;
+      backend.adEvents.clear();
+      addTearDown(() {
+        backend.showAd = false;
+        auth.currentUser = null;
+      });
+      final view = AvatarTimelineView('B');
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: loc,
+          child: MaterialApp(
+            home: Scaffold(
+              body: AvatarTimelinePlayer(
+                view: view,
+                active: true,
+                onOffer: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+      expect(find.byType(TimelineMediaSlider), findsOneWidget);
+      expect(find.text('Sponsored track'), findsNothing);
+      expect(backend.adEvents, ['deliver']);
+      await tester.pump(const Duration(minutes: 1));
+      await tester.pump();
+      expect(find.text('Sponsored track'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 600));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump(const Duration(seconds: 2));
+      expect(backend.adEvents, ['deliver']);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 999));
+      expect(backend.adEvents, ['deliver']);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(backend.adEvents, ['deliver', 'view']);
+      await tester.tap(find.text('Sponsored track'));
+      await tester.pumpAndSettle();
+      expect(backend.adEvents, ['deliver', 'view', 'click']);
+      expect(
+        find.descendant(
+          of: find.byType(TimelineOfferDialog),
+          matching: find.text('Track des Werbenden'),
+        ),
+        findsOneWidget,
+      );
+      Navigator.of(tester.element(find.byType(TimelineOfferDialog))).pop();
+      await tester.pumpAndSettle();
+      expect(find.text('Sponsored track'), findsOneWidget);
+      expect(backend.adEvents, ['deliver', 'view', 'click']);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   test(
     'a signed card checkout resolves the verified decline without waiting for a purchased file',
@@ -536,7 +938,7 @@ void main() {
       expect(
         find.descendant(
           of: track,
-          matching: find.textContaining(loc.t('release.explicit')),
+          matching: find.textContaining(loc.t('release.advisory')),
         ),
         findsOneWidget,
       );
@@ -824,44 +1226,46 @@ void main() {
     },
   );
 
-  test(
-    'the €1.44 licensed single enters the guest card checkout without a credit price',
-    () async {
-      final page = TimelineOfferPage.decode([
-        {
-          'documentId': 'licensed-song',
-          'playlistId': 'public',
-          'itemId': 'song',
-          'musicTdmReserved': true,
-          'sellerReady': true,
-          'sellerDisclosure': {'revision': 's1', 'kind': 'trader'},
-          'media': {
-            'avatarId': 'Artist',
-            'id': 'licensed-song',
-            'type': 'audio',
-            'url': '',
-            'price': 1.44,
-            'currency': 'EUR',
-            'creditPriceEurCents': 144,
+  for (final flag in ['musicTdmReserved', 'licensedDownload']) {
+    test(
+      'the €1.44 single with $flag enters the guest card checkout without a credit price',
+      () async {
+        final page = TimelineOfferPage.decode([
+          {
+            'documentId': 'licensed-song',
+            'playlistId': 'public',
+            'itemId': 'song',
+            flag: true,
+            'sellerReady': true,
+            'sellerDisclosure': {'revision': 's1', 'kind': 'trader'},
+            'media': {
+              'avatarId': 'Artist',
+              'id': 'licensed-song',
+              'type': 'audio',
+              'url': '',
+              'price': 1.44,
+              'currency': 'EUR',
+              'creditPriceEurCents': 144,
+            },
           },
-        },
-      ]);
-      final row = TimelineCartItem(page.items.single, avatarName: 'Artist');
-      expect(row.sellerReady, isTrue);
-      expect(row.cardAvailable, isTrue);
-      expect(row.offer.credits, isNull);
-      final cart = TimelineCart()..select([row], true);
-      final service = MediaPurchaseService(),
-          offers = [cart.checkedItems.single.offer];
-      await service.startAvatarBasket(
-        offers,
-        null,
-        await service.quoteAvatarBasket(offers),
-      );
-      expect(backend.orders.last['expectedTotals'], {'eur': 144});
-      expect(backend.orders.last['quoteId'], 'cart-quote');
-    },
-  );
+        ]);
+        final row = TimelineCartItem(page.items.single, avatarName: 'Artist');
+        expect(row.sellerReady, isTrue);
+        expect(row.cardAvailable, isTrue);
+        expect(row.offer.credits, isNull);
+        final cart = TimelineCart()..select([row], true);
+        final service = MediaPurchaseService(),
+            offers = [cart.checkedItems.single.offer];
+        await service.startAvatarBasket(
+          offers,
+          null,
+          await service.quoteAvatarBasket(offers),
+        );
+        expect(backend.orders.last['expectedTotals'], {'eur': 144});
+        expect(backend.orders.last['quoteId'], 'cart-quote');
+      },
+    );
+  }
 
   test(
     'an obsolete currency cannot enter the basket as a free, credit or card sale',
@@ -968,7 +1372,10 @@ void main() {
       expect(find.text('1'), findsOneWidget);
       expect(find.text('3:05'), findsOneWidget);
       expect(find.textContaining('Veröffentlicht am'), findsOneWidget);
-      expect(find.textContaining('Explizite Inhalte'), findsOneWidget);
+      expect(
+        find.textContaining('Parental Advisory – Explicit Content'),
+        findsOneWidget,
+      );
       expect(find.textContaining('Label B'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
       await tester.pumpWidget(sheet());
@@ -976,7 +1383,10 @@ void main() {
       await tester.tap(find.byTooltip('Detailansicht'));
       await tester.pumpAndSettle();
       expect(find.text('3:05'), findsNothing);
-      expect(find.textContaining('Explizite Inhalte'), findsOneWidget);
+      expect(
+        find.textContaining('Parental Advisory – Explicit Content'),
+        findsOneWidget,
+      );
       expect(backend.reads, ['B']);
       await tester.pumpWidget(const SizedBox());
       view.invalidate();

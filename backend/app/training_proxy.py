@@ -11,8 +11,7 @@ async def forward_voice_order(request: Request):
     return await forward_training_order(request, "voiceClone")
 
 
-async def forward_training_order(request: Request, service: str):
-    """Keep the old HTTP entry points on the same authenticated booking path."""
+def firebase_target(request: Request):
     bearer = request.headers.get("Authorization", "")
     if not bearer.startswith("Bearer "):
         raise HTTPException(401, "Firebase sign-in required")
@@ -25,6 +24,12 @@ async def forward_training_order(request: Request, service: str):
     # destination verifies the bearer, ownership, media and quoted charge.
     if project not in ("hauau-dev", "hauau-prod"):
         raise HTTPException(403, "Invalid project")
+    return bearer, project
+
+
+async def forward_training_order(request: Request, service: str):
+    """Keep the old HTTP entry points on the same authenticated booking path."""
+    bearer, project = firebase_target(request)
     body = await request.json()
     request_id = body.get("request_id") or request.headers.get("Idempotency-Key")
     if not request_id or not body.get("avatar_id"):

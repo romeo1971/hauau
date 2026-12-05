@@ -66,7 +66,7 @@ async function assertTransferRecipient(stripe, id, sellerId) {
     if (account.id !== id || !account.payouts_enabled || ((_a = account.capabilities) === null || _a === void 0 ? void 0 : _a.transfers) !== 'active')
         throw new functions.https.HttpsError('failed-precondition', 'Das Auszahlungskonto kann derzeit keine Überweisungen empfangen.');
 }
-function queueConnectSale(tx, sellerId, saleId, destination, chargeId, chargeCurrency, amounts, liveMode, members) {
+function queueConnectSale(tx, sellerId, saleId, destination, chargeId, chargeCurrency, amounts, liveMode, members, notBefore) {
     var _a, _b;
     connectDestination(destination);
     const net = (_b = (_a = amounts.payout) === null || _a === void 0 ? void 0 : _a.net) !== null && _b !== void 0 ? _b : amounts.originalNetCents;
@@ -74,7 +74,7 @@ function queueConnectSale(tx, sellerId, saleId, destination, chargeId, chargeCur
         throw Error('Invalid Connect settlement');
     tx.create(connectTransferRef(sellerId, saleId), { sellerId, saleId, destination, chargeId, chargeCurrency, liveMode,
         amounts, targetNet: net, transferredCents: 0, sequence: 0, ...(amounts.payout && { transferCurrency: amounts.payout.currency }),
-        ...(members && { members }), ...((members || net > 0) && { nextAttemptAt: Date.now() }) });
+        ...(members && { members }), ...(notBefore && { notBefore }), ...((members || net > 0) && { nextAttemptAt: notBefore !== null && notBefore !== void 0 ? notBefore : Date.now() }) });
 }
 function updateSaleStatuses(tx, job, status, transferred, transferId) {
     var _a, _b, _c;
@@ -108,6 +108,10 @@ async function reserve(ref) {
         const row = (await tx.get(ref)).data();
         if (!row)
             return;
+        if (row.notBefore && Date.now() < row.notBefore) {
+            tx.update(ref, { nextAttemptAt: row.notBefore });
+            return;
+        }
         if (row.manualReview) {
             tx.update(ref, { nextAttemptAt: remove() });
             updateSaleStatuses(tx, row, 'review', row.transferredCents);
@@ -148,7 +152,7 @@ async function reserve(ref) {
     });
 }
 async function issue(stripe, ref, row, op) {
-    var _a, _b, _c, _d, _e, _f, _g, _h;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
     const key = 'media-' + ref.id + '-' + op.sequence;
     const late = Date.now() - op.startedAt >= 23 * 3600000;
     const amounts = row.amounts;
@@ -174,11 +178,16 @@ async function issue(stripe, ref, row, op) {
                     seller.get('stripeConnectAccountId') !== row.destination && !await (0, stripeAccountOwner_1.isHistoricalSellerAccount)(tx, row.sellerId, row.destination))
                     throw Error('Frozen or changed Connect recipient');
             });
-            if (row.amounts.platformBasket)
+            if (row.notBefore) {
+                const account = await (0, stripeAccountOwner_1.ownedStripeAccount)(stripe, row.destination, row.sellerId);
+                if (!account.payouts_enabled || ((_c = account.capabilities) === null || _c === void 0 ? void 0 : _c.transfers) !== 'active' || ((_f = (_e = (_d = account.settings) === null || _d === void 0 ? void 0 : _d.payouts) === null || _e === void 0 ? void 0 : _e.schedule) === null || _f === void 0 ? void 0 : _f.interval) === 'manual')
+                    throw Error('Automatic bank payouts unavailable');
+            }
+            else if (row.amounts.platformBasket)
                 await assertTransferRecipient(stripe, row.destination, row.sellerId);
             else {
                 const account = await (0, stripeAccountOwner_1.ownedStripeAccount)(stripe, row.destination, row.sellerId);
-                if (account.type !== 'express' && ((_d = (_c = account.controller) === null || _c === void 0 ? void 0 : _c.stripe_dashboard) === null || _d === void 0 ? void 0 : _d.type) !== 'express')
+                if (account.type !== 'express' && ((_h = (_g = account.controller) === null || _g === void 0 ? void 0 : _g.stripe_dashboard) === null || _h === void 0 ? void 0 : _h.type) !== 'express')
                     throw new AmbiguousMovement('Recipient is not the expected Express account');
             }
             transfer = await stripe.transfers.create({ amount: op.amount, currency, destination: row.destination, transfer_group: key,
@@ -186,9 +195,9 @@ async function issue(stripe, ref, row, op) {
                 ...(op.sequence === 1 && (amounts.payout || row.chargeCurrency === 'eur') && { source_transaction: row.chargeId }),
                 metadata: { settlementId: ref.id, saleId: row.saleId, sellerId: row.sellerId, operation: key, ...breakdown } }, { idempotencyKey: key });
         }
-        const destination = typeof transfer.destination === 'string' ? transfer.destination : (_e = transfer.destination) === null || _e === void 0 ? void 0 : _e.id;
+        const destination = typeof transfer.destination === 'string' ? transfer.destination : (_j = transfer.destination) === null || _j === void 0 ? void 0 : _j.id;
         if (transfer.transfer_group !== key || destination !== row.destination || transfer.amount !== op.amount ||
-            transfer.currency !== currency || ((_f = transfer.metadata) === null || _f === void 0 ? void 0 : _f.operation) !== key)
+            transfer.currency !== currency || ((_k = transfer.metadata) === null || _k === void 0 ? void 0 : _k.operation) !== key)
             throw new AmbiguousMovement('Unexpected Connect transfer');
         return { transferId: transfer.id, movementId: transfer.id };
     }
@@ -196,7 +205,7 @@ async function issue(stripe, ref, row, op) {
     let reversal;
     if (late) {
         for await (const previous of stripe.transfers.listReversals(id, { limit: 100 })) {
-            if (((_g = previous.metadata) === null || _g === void 0 ? void 0 : _g.operation) === key) {
+            if (((_l = previous.metadata) === null || _l === void 0 ? void 0 : _l.operation) === key) {
                 reversal = previous;
                 break;
             }
@@ -207,7 +216,7 @@ async function issue(stripe, ref, row, op) {
     else {
         reversal = await stripe.transfers.createReversal(id, { amount: -op.amount, metadata: { settlementId: ref.id, operation: key, ...breakdown } }, { idempotencyKey: key });
     }
-    if (reversal.amount !== -op.amount || reversal.currency !== currency || ((_h = reversal.metadata) === null || _h === void 0 ? void 0 : _h.operation) !== key ||
+    if (reversal.amount !== -op.amount || reversal.currency !== currency || ((_m = reversal.metadata) === null || _m === void 0 ? void 0 : _m.operation) !== key ||
         (typeof reversal.transfer === 'string' ? reversal.transfer : reversal.transfer.id) !== id)
         throw new AmbiguousMovement('Unexpected Connect reversal');
     return { transferId: id, movementId: reversal.id };
