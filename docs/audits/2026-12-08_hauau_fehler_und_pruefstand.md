@@ -396,6 +396,8 @@ Die Bildfolge vor der Korrektur zeigt oben das öffentliche Video, in der Mitte 
 
 #### Korrektur und Browserabnahme am 10. Dezember 2026
 
+**Einordnung für GO LIVE 0.1.** Die Bildfolge und die Tabelle unten zeigen Build `587079466`. Den privaten Favoritenstern als alleinige Aktion löste noch am selben Tag die gemeinsame Aktionsleiste für freigeschaltete Mitglieder ab. Der abschließende Stand mit Timeline und Zählern ist im [Bedienkatalog zum Release](../../brain/docs/APP_AKTIONEN_EINSTIEG.md#go-live-01) festgehalten.
+
 Die öffentliche Aktionsleiste zeichnet die vorhandenen Symbole direkt mit der Karte. Bisher musste nach dem Avatarwechsel ein neues eingebettetes HTML-Dokument laden. Das Fanclub-Porträt liegt jetzt auch bei gewähltem Video im Medienvorlauf. Für den privaten Stern übernimmt der Feed die bereits bestätigte Favoritenauswahl des aktuellen Kontos.
 
 Öffentliche Videos behalten beim Übergang zum aktiven Player ihr bereits dekodiertes Bild, bis der Player den nächsten Frame zeichnet. Beim Wischen zu „passwort“ übergibt die Favoritenansicht das bereits sichtbare, freigegebene Medium an die neue Route. Diese prüft Sitzung, Avatar, Freigabe und Datei. Sobald nach einem Refresh die benachbarten Favoriten bereitstehen, übernimmt der Pager die aktive Karte samt Player. Damit entfällt der zwischenzeitliche Neuaufbau des laufenden Videos.

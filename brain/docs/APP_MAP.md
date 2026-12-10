@@ -1,5 +1,7 @@
 # Hauau · App-Karte und Bedienkatalog
 
+**GO LIVE 0.1 · 10. Dezember 2026.** Für Home, Avatar-Hero, Aktionssymbole, Wischen und Favoriten gilt der aktualisierte [Bedienkatalog mit Release-Commit](APP_AKTIONEN_EINSTIEG.md#go-live-01). Die folgende Bestandsaufnahme beschreibt den damaligen Stand vom November.
+
 **Quellstand der Prüfung: 23. November 2026.** Die App hat vier Haupttabs. Eine Avatar-Seite, das persönliche Konto, die Verkaufsmedien und die persönliche Sammlung haben jeweils eigene Daten und Bedienwege. Die vier verlinkten Kapitel beschreiben die Ansichten bis zu ihren Formularen, Dialogen, Overlays und Hintergrundaktionen. Sie geben an, wer die Aktion auslösen kann, was sie liest oder schreibt, welcher Zustand danach sichtbar wird und wo der Code Grenzen setzt.
 
 | Was wir diskutieren wollen | Wo der entsprechende Bedienweg steht |

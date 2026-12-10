@@ -1,4 +1,12 @@
-# Hauau - Live AI Assistant
+# hauau
+
+## GO LIVE 0.1
+
+Der am 10. Dezember 2026 vom Betreiber als veröffentlicht bestätigte Code-Stand ist [Commit `f14ea42120d0e4b17d83164c6cedc242bd705a0a`](https://github.com/romeo1971/hauau/tree/f14ea42120d0e4b17d83164c6cedc242bd705a0a). Der Link öffnet den vollständigen Quellstand auch nach weiteren Änderungen an `main`.
+
+Der Bedienkatalog beschreibt, welcher Avatar beim Wischen folgt, welches Foto oder Video nach der Rückkehr erscheint und welche Symbole für Gäste, Mitglieder und Besitzer sichtbar sind. Dort stehen auch die Codepfade und die lokalen Prüfbelege. [Avatar-Feed, Icons und Wischgesten bei GO LIVE 0.1](brain/docs/APP_AKTIONEN_EINSTIEG.md#go-live-01)
+
+## Frühere Projektbeschreibung vom 4. September 2025
 
 Eine revolutionäre Flutter-App mit Live AI-Assistenten, geklonter Stimme und Echtzeit-Video-Lippensynchronisation.
 
