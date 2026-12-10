@@ -40,7 +40,9 @@ class AvatarService {
         .map((doc) => doc.data()?[_guideField] as String?)
         .distinct()
         .handleError((Object error, StackTrace stack) {
-          if (session?.isCurrent == true) session!.clear();
+          session?.clear(
+            keepListPortraits: AccountProfileDocuments.isTransientError(error),
+          );
           Error.throwWithStackTrace(error, stack);
         });
   }
@@ -347,8 +349,10 @@ class AvatarService {
           await profile.set({'isOnboarded': true}, SetOptions(merge: true));
         }
       }
-    } catch (_) {
-      if (session?.isCurrent == true) session!.clear();
+    } catch (error) {
+      session?.clear(
+        keepListPortraits: AccountProfileDocuments.isTransientError(error),
+      );
       rethrow;
     }
   }
@@ -539,7 +543,7 @@ class AvatarService {
         }
       } catch (_) {}
 
-      session?.invalidateList();
+      session?.invalidateList(keepPortraits: true);
       await _avatarsCollection
           .doc(avatar.id)
           .set(payload, SetOptions(merge: true));
@@ -654,6 +658,113 @@ class AvatarService {
     }
   }
 
+  Stream<int> watchOwnerPaidUntil(String uid) => _fs
+      .collection('ownerStorage')
+      .doc(uid)
+      .snapshots(includeMetadataChanges: true)
+      .where(
+        (doc) => !doc.metadata.isFromCache && !doc.metadata.hasPendingWrites,
+      )
+      .map((doc) {
+        final data = doc.data();
+        return ['month', 'year'].contains(data?['plan'])
+            ? (data?['paidUntil'] as int? ?? 0)
+            : 0;
+      })
+      .distinct();
+
+  /// A copied or reloaded owner link has no list card. Only the server-confirmed
+  /// row belonging to this sign-in may supply a private Home preview.
+  Stream<List<AvatarData>?> watchPrivateOwnerFeed(String id, String uid) {
+    final login = currentOwnerLogin();
+    if (login == null ||
+        login.uid != uid ||
+        _auth.currentUser?.isAnonymous != false) {
+      return Stream.value(const []);
+    }
+    Stream<List<AvatarData>?> watch() => Stream.multi((sink) {
+      AvatarData? avatar;
+      var paidUntil = 0;
+      void publish() {
+        sink.addSync(
+          avatar == null || currentOwnerLogin() != login
+              ? null
+              : avatar!.ownerFeed(uid, paidUntil, includePrivate: true),
+        );
+      }
+
+      final term = watchOwnerPaidUntil(uid).listen(
+        (until) {
+          paidUntil = until;
+          if (avatar != null) publish();
+        },
+        onError: (Object _) {
+          paidUntil = 0;
+          if (avatar != null) publish();
+        },
+      );
+      Stream<Map<String, dynamic>?> documents() async* {
+        if (kIsWeb && login.login != null) {
+          final shared = web.subscribeAvatarRows(
+            login.project,
+            uid,
+            login.login!,
+            privateFeedId: id,
+          );
+          if (shared != null) {
+            yield* shared.map(
+              (rows) =>
+                  rows == null ? null : rows.firstOrNull ?? <String, dynamic>{},
+            );
+            if (currentOwnerLogin() != login) return;
+          }
+        }
+        await for (final doc
+            in _avatarsCollection
+                .doc(id)
+                .snapshots(includeMetadataChanges: true)) {
+          yield doc.metadata.isFromCache || doc.metadata.hasPendingWrites
+              ? null
+              : doc.data() ?? <String, dynamic>{};
+        }
+      }
+
+      final rows = documents().listen(
+        (data) {
+          avatar = null;
+          if (currentOwnerLogin() != login || data == null) {
+            sink.addSync(null);
+            return;
+          }
+          if (data['userId'] != uid || data['isPublic'] == true) {
+            sink.addSync(const []);
+            return;
+          }
+          avatar = AvatarData.fromMap({
+            ...data,
+            'id': id,
+          }, confirmedOwnerRow: true);
+          publish();
+        },
+        onError: (Object error, StackTrace stack) {
+          avatar = null;
+          if (error is FirebaseException && error.code == 'permission-denied') {
+            // A shared owner URL uses the normal visitor access check.
+            sink.addSync(const []);
+          } else {
+            sink.addErrorSync(error, stack);
+          }
+        },
+      );
+      sink.onCancel = () async {
+        await Future.wait([rows.cancel(), term.cancel()]);
+      };
+    });
+    return kIsWeb
+        ? watchOnlineOwnerList(web.browserConnectivity, watch)
+        : watch();
+  }
+
   /// Stream für Echtzeit-Updates der Avatare
   Stream<List<AvatarData>?> getUserAvatarsStream() {
     final user = _auth.currentUser;
@@ -706,8 +817,10 @@ class AvatarService {
           session?.saveList(avatars);
           yield avatars;
         }
-      } catch (_) {
-        if (session?.isCurrent == true) session!.clear();
+      } catch (error) {
+        session?.clear(
+          keepListPortraits: AccountProfileDocuments.isTransientError(error),
+        );
         rethrow;
       }
     }

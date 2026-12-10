@@ -32,6 +32,10 @@ import * as functionsStorage from 'firebase-functions/v2/storage';
 import { onRequest } from 'firebase-functions/v2/https';
 
 // Exports
+export {indexAvatarFavoriteMembers} from './avatarFavoriteMembers';
+export {avatarAccess, indexPrivateAvatarNames} from './avatarAccess';
+export {moderateAvatar, resolveReportedAuthor} from './avatarModeration';
+export {manageAccountErasure, onHauauAccountDeleted, processAccountErasure} from './accountErasure';
 export * from './avatarChat';
 export {artistIndex} from './campaignArtistIndex';
 export {getPublicAvatars, notifyPublicAvatarChange} from './publicAvatarDirectory';
@@ -57,6 +61,7 @@ export {reconcileMediaSellerTaxRefund} from './mediaSellerTax';
 export * from './paymentMethods';
 export * from './mediaPurchase';
 export {circleAction} from './circles';
+export {fanVideoAction,expireFanVideos} from './fanVideos';
 export {ghostLabelAction,ghostRelease} from './ghostLabels';
 export {ghostCashCheckout} from './ghostCash';
 export {ghostCreditOverview} from './ghostWallet';

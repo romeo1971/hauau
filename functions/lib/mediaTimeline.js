@@ -44,7 +44,7 @@ const sellerDisclosure_1 = require("./sellerDisclosure");
 const directChargeAccount_1 = require("./directChargeAccount");
 const sellerFees_1 = require("./sellerFees");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
-const avatarPublication_1 = require("./avatarPublication");
+const avatarAccess_1 = require("./avatarAccess");
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
 const mediaPricing_1 = require("./mediaPricing");
@@ -199,9 +199,8 @@ async function firstOccurrences(tx, lists, page) {
 async function publishedItems(tx, uid, avatar, input, wanted, page) {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q;
     const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
-    if (avatar.get('deleting') || (!owner && !(0, avatarPublication_1.isLiveAvatar)(avatar)))
-        throw new v1_1.https.HttpsError('permission-denied', 'Avatar is private');
-    const named = owner ? avatar.data() : (0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, avatar.data());
+    await (0, avatarAccess_1.assertAvatarViewer)(tx, avatar, uid);
+    const named = owner || avatar.get('isPublic') !== true ? avatar.data() : (0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, avatar.data());
     const avatarName = (named === null || named === void 0 ? void 0 : named.nickname) || (named === null || named === void 0 ? void 0 : named.firstName) || 'Avatar';
     const offset = (_a = input.utcOffsetMinutes) !== null && _a !== void 0 ? _a : 0;
     if (!Number.isInteger(offset) || Math.abs(offset) > 14 * 60)

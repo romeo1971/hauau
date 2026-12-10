@@ -6,6 +6,7 @@ import '../services/avatar_section_session.dart';
 import '../services/circle_service.dart';
 import '../services/localization_service.dart';
 import '../services/media_service.dart';
+import '../widgets/account_session_view.dart';
 
 class CircleEditor extends StatefulWidget {
   const CircleEditor({super.key, required this.service, this.draft});
@@ -25,62 +26,28 @@ class _CircleEditorState extends State<CircleEditor> {
   final form = GlobalKey<FormState>();
   bool busy = false;
   Object? error;
-  Future<List<AvatarMedia>>? available;
+  final pageCursors = <AvatarMediaType, List<String?>>{};
+  AvatarMediaType? lastType;
+
   Future<void> addPost() async {
     if (busy || posts.length >= 5) return;
-    final service = MediaService(), aid = widget.service.avatarId;
-    final visit = AvatarSectionSession.lookup(aid);
-    available ??= Future.wait(
-      [
-        AvatarMediaType.video,
-        AvatarMediaType.audio,
-        AvatarMediaType.image,
-        AvatarMediaType.document,
-      ].map((type) => service.listByType(aid, type, visit: visit)),
-    ).then((groups) => groups.expand((g) => g).toList());
     final choice = await showModalBottomSheet<AvatarMedia>(
       context: context,
-      builder: (ctx) => FutureBuilder<List<AvatarMedia>>(
-        future: available,
-        builder: (ctx, s) {
-          if (s.hasError) return Center(child: Text('${s.error}'));
-          if (!s.hasData)
-            return const Center(child: CircularProgressIndicator());
-          final choices = s.data!.where(
-            (m) => !posts.any(
-              (p) =>
-                  p['documentId'] == m.documentId && p['type'] == m.type.name,
-            ),
-          );
-          return ListView(
-            children: [
-              if (choices.isEmpty)
-                ListTile(
-                  title: Text(
-                    ctx.watch<LocalizationService>().t('circles.empty'),
-                  ),
-                ),
-              for (final m in choices)
-                ListTile(
-                  leading: Icon(switch (m.type) {
-                    AvatarMediaType.video => Icons.movie,
-                    AvatarMediaType.audio => Icons.music_note,
-                    AvatarMediaType.image => Icons.image,
-                    AvatarMediaType.document => Icons.description,
-                  }),
-                  title: Text(m.fileName),
-                  onTap: () => Navigator.pop(ctx, m),
-                ),
-            ],
-          );
-        },
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (context) => AccountSessionView(
+        ownerAvatarId: widget.service.avatarId,
+        child: _PostMediaPicker(
+          avatarId: widget.service.avatarId,
+          posts: posts,
+          initialType: lastType,
+          cursors: pageCursors,
+          onTypeChanged: (type) => lastType = type,
+        ),
       ),
     );
-    if (!mounted) return;
-    if (choice == null) {
-      available = null;
-      return;
-    }
+    if (!mounted || choice == null) return;
     setState(
       () => posts.add({
         'documentId': choice.documentId,
@@ -96,25 +63,8 @@ class _CircleEditorState extends State<CircleEditor> {
   Future<void> save(String action) async {
     if (busy) return;
     final loc = context.read<LocalizationService>();
-    if (action == 'withdraw') {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(loc.t('circles.withdraw')),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(loc.t('buttons.cancel')),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(loc.t('circles.withdraw')),
-            ),
-          ],
-        ),
-      );
-      if (ok != true || !mounted) return;
-    } else if (posts.isEmpty || !(form.currentState?.validate() ?? false)) {
+    if (action != 'withdraw' &&
+        (posts.isEmpty || !(form.currentState?.validate() ?? false))) {
       return;
     }
     setState(() {
@@ -122,19 +72,42 @@ class _CircleEditorState extends State<CircleEditor> {
       error = null;
     });
     try {
+      if (action == 'withdraw' || action == 'publish') {
+        final publishing = action == 'publish';
+        final label = loc.t(
+          publishing ? 'creatorLanding.publish' : 'circles.withdraw',
+        );
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(label),
+            content: publishing ? Text(loc.t('circles.postRights')) : null,
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(loc.t('buttons.cancel')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(label),
+              ),
+            ],
+          ),
+        );
+        if (ok != true || !mounted) return;
+      }
       await widget.service.call(action, {
         'circleId': id,
         'edit': widget.draft?['edit'] ?? 0,
         'title': title,
         'posts': posts,
+        if (action == 'publish') 'rightsTerms': 'circle-post-rights-v1',
       });
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
-      if (mounted)
-        setState(() {
-          busy = false;
-          error = e;
-        });
+      if (mounted) setState(() => error = e);
+    } finally {
+      if (mounted) setState(() => busy = false);
     }
   }
 
@@ -266,6 +239,7 @@ class _CircleEditorState extends State<CircleEditor> {
                   icon: const Icon(Icons.add),
                   label: Text(loc.t('circles.posts')),
                 ),
+              const SizedBox(height: 12),
               if (error != null) Text('$error'),
               if (busy) const LinearProgressIndicator(),
               Wrap(
@@ -286,6 +260,197 @@ class _CircleEditorState extends State<CircleEditor> {
                     ),
                 ],
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PostMediaPicker extends StatefulWidget {
+  const _PostMediaPicker({
+    required this.avatarId,
+    required this.posts,
+    required this.initialType,
+    required this.cursors,
+    required this.onTypeChanged,
+  });
+  final String avatarId;
+  final List<CircleRow> posts;
+  final AvatarMediaType? initialType;
+  final Map<AvatarMediaType, List<String?>> cursors;
+  final ValueChanged<AvatarMediaType> onTypeChanged;
+  @override
+  State<_PostMediaPicker> createState() => _PostMediaPickerState();
+}
+
+class _PostMediaPickerState extends State<_PostMediaPicker> {
+  static const kinds = {
+    AvatarMediaType.image: ('campaignShop.image', Icons.image_outlined),
+    AvatarMediaType.video: ('campaignShop.video', Icons.movie_outlined),
+    AvatarMediaType.document: (
+      'campaignShop.document',
+      Icons.description_outlined,
+    ),
+  };
+  final media = MediaService();
+  late AvatarMediaType? type = widget.initialType;
+  Future<List<AvatarMedia>>? page;
+  List<String?> get cursors => widget.cursors.putIfAbsent(type!, () => [null]);
+
+  @override
+  void initState() {
+    super.initState();
+    if (type != null) loadPage();
+  }
+
+  void loadPage() {
+    page = media.pickerPage(
+      widget.avatarId,
+      type!,
+      after: cursors.last,
+      visit: AvatarSectionSession.lookup(widget.avatarId),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final loc = context.watch<LocalizationService>();
+    final material = MaterialLocalizations.of(context);
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * .68,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                loc.t('campaignAdmin.files.kind'),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final entry in kinds.entries)
+                    ChoiceChip(
+                      showCheckmark: false,
+                      avatar: Icon(entry.value.$2, size: 18),
+                      label: Text(loc.t(entry.value.$1)),
+                      selected: type == entry.key,
+                      onSelected: (_) {
+                        if (type == entry.key) return;
+                        setState(() {
+                          type = entry.key;
+                          widget.onTypeChanged(entry.key);
+                          loadPage();
+                        });
+                      },
+                    ),
+                ],
+              ),
+              if (type != null)
+                Flexible(
+                  child: FutureBuilder<List<AvatarMedia>>(
+                    key: ValueKey((type, cursors.last)),
+                    future: page,
+                    builder: (context, snapshot) {
+                      if (snapshot.hasError) {
+                        return TextButton.icon(
+                          onPressed: () => setState(loadPage),
+                          icon: const Icon(Icons.refresh),
+                          label: Text(loc.t('creatorLanding.retry')),
+                        );
+                      }
+                      if (!snapshot.hasData) {
+                        return const LinearProgressIndicator();
+                      }
+                      final rows = snapshot.requireData;
+                      final count = rows.length.clamp(
+                        0,
+                        MediaService.pickerPageSize,
+                      );
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Divider(),
+                          if (rows.isEmpty)
+                            Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Text(loc.t('circles.empty')),
+                            ),
+                          if (rows.isNotEmpty)
+                            Flexible(
+                              child: ListView.builder(
+                                shrinkWrap: true,
+                                itemCount: count,
+                                itemBuilder: (_, i) {
+                                  final file = rows[i];
+                                  final used = widget.posts.any(
+                                    (p) =>
+                                        p['type'] == file.type.name &&
+                                        p['documentId'] == file.documentId,
+                                  );
+                                  return ListTile(
+                                    contentPadding: EdgeInsets.zero,
+                                    leading: Icon(kinds[type]!.$2),
+                                    title: Text(
+                                      file.fileName,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    enabled: !used,
+                                    trailing: used
+                                        ? const Icon(Icons.check)
+                                        : null,
+                                    onTap: used
+                                        ? null
+                                        : () => Navigator.pop(context, file),
+                                  );
+                                },
+                              ),
+                            ),
+                          if (cursors.length > 1 || rows.length > count)
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                IconButton(
+                                  tooltip: material.previousPageTooltip,
+                                  icon: const Icon(Icons.chevron_left),
+                                  onPressed: cursors.length <= 1
+                                      ? null
+                                      : () => setState(() {
+                                          cursors.removeLast();
+                                          loadPage();
+                                        }),
+                                ),
+                                Text('${cursors.length}'),
+                                IconButton(
+                                  tooltip: material.nextPageTooltip,
+                                  icon: const Icon(Icons.chevron_right),
+                                  onPressed: rows.length <= count
+                                      ? null
+                                      : () => setState(() {
+                                          cursors.add(
+                                            rows[count - 1].documentId,
+                                          );
+                                          loadPage();
+                                        }),
+                                ),
+                              ],
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
             ],
           ),
         ),

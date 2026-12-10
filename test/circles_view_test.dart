@@ -24,6 +24,15 @@ class _Posts implements CircleService {
   @override
   void forgetPlayback() {}
   @override
+  int replayPosition(String id, String revision, String version) => 0;
+  @override
+  void rememberReplay(
+    String id,
+    String revision,
+    String version,
+    int position,
+  ) {}
+  @override
   final currentUid = 'viewer';
   @override
   final avatarId = 'avatar-a';
@@ -273,7 +282,7 @@ void main() {
       await t.pump();
       expect(service.next, 1);
       expect(button, findsNothing);
-      expect(find.byIcon(Icons.chat_bubble_outline), findsNothing);
+      expect(find.widgetWithText(FilledButton, 'feed.private'), findsNothing);
     },
   );
   testWidgets(
@@ -316,7 +325,7 @@ void main() {
         await t.pumpAndSettle();
       }
 
-      final chat = find.byIcon(Icons.chat_bubble_outline);
+      final chat = find.widgetWithText(FilledButton, 'feed.private');
       await enter();
       for (var i = 0; i < 2; i++) {
         expect(find.text('${i + 1}/2 · Post $i'), findsOneWidget);

@@ -1,0 +1,44 @@
+.hauau-guest-page {
+  position:absolute; inset:0; overflow:hidden; background:center / cover no-repeat var(--hauau-landing-poster,none); color:#fff; text-align:center;
+  font:400 14px/1.5 Roboto, Arial, sans-serif; -webkit-text-size-adjust:100%; text-size-adjust:100%;
+}
+#guest-landing-start { position:fixed; z-index:13; }
+.hauau-guest-page *, .hauau-guest-page *::before { box-sizing:border-box; }
+.hauau-guest-page video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+.hauau-guest-page .guest-column {
+  position:relative; margin:auto; width:min(430px,100%); height:100%; display:flex;
+  flex-direction:column; background:rgba(0,0,0,.3);
+}
+.hauau-guest-page button {
+  color:inherit; font:600 16px/1.25 system-ui,sans-serif; border:0; background:none;
+  padding:0; cursor:pointer; text-decoration:none;
+}
+.hauau-guest-page :focus-visible { outline:2px solid white; outline-offset:-2px; }
+.hauau-guest-page header {
+  flex:none; display:flex; align-items:center; justify-content:flex-end; gap:0;
+  padding:calc(12px + env(safe-area-inset-top,0px)) 16px 12px; min-height:78px;
+}
+.hauau-guest-page header button { min-height:44px; padding:6px 12px; }
+.hauau-guest-page header button[data-action=language] { min-width:48px; margin-inline-end:12px; padding:8px; }
+.hauau-guest-page .guest-flag { display:block; width:32px; height:24px; margin:auto; background-image:url('guest-landing-flags.webp'); background-size:32px auto; background-repeat:no-repeat; }
+.hauau-guest-page header span[aria-hidden] { color:#444; }
+.hauau-guest-page .guest-scroll { flex:1; min-height:0; overflow:auto; display:flex; flex-direction:column; scrollbar-width:none; }
+.hauau-guest-page .guest-copy { container-type:inline-size; flex:none; margin-block:auto; padding:20px 24px; }
+.hauau-guest-page .guest-logo { display:block; width:min(70vw,100%); height:auto; aspect-ratio:1077/339; margin:0 auto 20px; }
+.hauau-guest-page [data-action=discover] {
+  display:flex; align-items:center; justify-content:center; gap:8px; min-height:44px;
+  width:100%; border-radius:32px; background:#95b4f7; color:#000; font-size:14px;
+}
+.hauau-guest-page h1 { font-size:min(24px,5.7cqw); line-height:1.1; font-weight:300; letter-spacing:.4px; margin:24px 0 8px; }
+.hauau-guest-page p { margin:0; }
+.hauau-guest-page .guest-hint { color:#bbb; font-size:clamp(14px,3.5vw,18px); line-height:1.2; }
+.hauau-guest-page .guest-description { color:#bbb; font-size:15px; line-height:1.4; margin:32px auto; }
+.hauau-guest-page h2 { margin:0 0 8px; font-size:16px; color:#f32db7; background:linear-gradient(95deg,#ff2ec8,#8ab4f8); background-clip:text; -webkit-text-fill-color:transparent; }
+.hauau-guest-page .guest-follow { margin-top:12px; }
+.hauau-guest-page .guest-note { margin-top:16px; color:#fffb; font-size:13px; font-style:italic; line-height:1.6; }
+.hauau-guest-page footer { flex:none; display:flex; align-items:center; justify-content:center; column-gap:6px; padding:0 12px env(safe-area-inset-bottom,0px); color:#fff; font:normal 400 12px/1.5 Arial,sans-serif; -webkit-font-smoothing:antialiased; }
+.hauau-guest-page footer a { display:grid; align-items:center; min-width:0; min-height:44px; overflow-wrap:anywhere; font:inherit; color:inherit; text-decoration:none; }
+.hauau-guest-page footer a:hover { text-decoration:underline; }
+.hauau-guest-page [data-action=sound] { flex:none; margin:0 24px 0 auto; display:grid; place-items:center; width:72px; height:72px; border-radius:50%; }
+.hauau-guest-page [data-action=sound] svg { width:44px; height:44px; }
+.hauau-guest-page [aria-pressed=true] .guest-muted, .hauau-guest-page [aria-pressed=false] .guest-audible { display:none; }

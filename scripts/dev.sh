@@ -20,6 +20,7 @@ Commands (häufig):
 
 Start/Build:
   run:web                  Lokales Hauau in Chrome mit automatischem Dart-Reload (Port 53722)
+  preview:web              Lokale Dev-Vorschau für den Codex-Browser (Port 8080)
   run:macos                flutter run -d macos
   run:ios                  flutter run -d ios
   build:ios                flutter build ios --release
@@ -51,6 +52,11 @@ case "$cmd" in
     (cd "$ROOT_DIR" && flutter pub outdated --no-transitive) ;;
   run:web)
     exec python3 "$ROOT_DIR/scripts/dev_web.py" ;;
+  preview:web)
+    cd "$ROOT_DIR"
+    preview_dir=build/web-preview
+    sh scripts/build_web_release.sh "$preview_dir" -t lib/main.dart --dart-define=HAUAU_GRAVITY_TEST_ADS=true
+    exec python3 -m http.server 8080 --bind 127.0.0.1 --directory "$preview_dir" ;;
   run:macos)
     (cd "$ROOT_DIR" && flutter run -d macos) ;;
   run:ios)

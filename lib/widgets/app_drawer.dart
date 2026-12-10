@@ -305,9 +305,9 @@ class AppDrawer extends StatelessWidget {
                   return;
                 }
                 if (openPage != null) {
-                  openPage!(Uri.base.resolve('/#/sign-in'));
+                  openPage!(Uri.base.resolve('/'));
                 } else if (navigator.mounted) {
-                  navigator.pushNamedAndRemoveUntil('/sign-in', (_) => false);
+                  navigator.pushNamedAndRemoveUntil('/', (_) => false);
                 }
               },
               hoverColor: Colors.white.withValues(alpha: 0.1),

@@ -8,7 +8,7 @@ const binding = {options:{projectId:'demo-guest-feed',appId:'local'}};
 const row = id => ({id,isPublic:true,avatarImageUrl:'https://example.test/' + id});
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function worker(load, query = '') {
+function worker(load, query = '', loadPoster = async () => ({size:100}), revisionFetch) {
   const calls = {pages:0, posters:0, subscriptions:0};
   let onRevision;
   const db = {
@@ -22,9 +22,10 @@ function worker(load, query = '') {
   const self = {onconnect:null, close() {}};
   vm.runInNewContext(source, {
     self, location:{href:'https://example.test/worker.js?sdk=1.2.3' + query},
-    URL, Blob, AbortSignal, setTimeout, clearTimeout, importScripts() {},
+    URL, Blob, AbortSignal, AbortController, setTimeout, clearTimeout, importScripts() {},
     firebase:{initializeApp:() => ({options:binding.options, firestore:() => db})},
     fetch:async (url, init) => {
+      if (url.includes('/publicAvatarDirectory/changes')) return revisionFetch();
       if (init.method === 'POST') {
         calls.pages++;
         const data = JSON.parse(init.body).data;
@@ -32,11 +33,12 @@ function worker(load, query = '') {
         return {ok:true, json:async () => ({result})};
       }
       calls.posters++;
-      return {ok:true, blob:async () => ({size:100})};
+      return {ok:true, blob:loadPoster};
     }
   });
   return {
     calls,
+    cached() { onRevision({metadata:{fromCache:true}}); },
     revision(id) { onRevision({metadata:{}, data:() => ({revision:{seconds:id,nanoseconds:0}})}); },
     open(saved, options = {}) {
       const events = [];
@@ -88,6 +90,23 @@ test('a guest video reload reuses its revision-matched portrait and fills a miss
   assert.equal(w.calls.posters,1);
 });
 
+test('a guest sees the confirmed photo page while the original image is still loading', async () => {
+  let finish;
+  const picture = new Promise(resolve => {finish = resolve;});
+  const card = row('A');
+  const w = worker(() => ({items:[card]}), '', () => picture);
+  const tab = w.open(null, {explore:true});
+  w.revision(12);
+  await flush();
+  assert.equal(tab.ready().selected, card.id);
+  assert.equal(tab.ready().blob, undefined);
+  w.revision(13);
+  finish({size:100});
+  await flush();
+  assert.equal(tab.ready().revision, '13:0');
+  assert.ok(!tab.events.some(event => event.revision === '12:0' && event.blob));
+});
+
 test('worker restart restores the selected page only after matching the server revision', async () => {
   const saved = {revision:'12:0',pivot:'pivot',selected:'I',active:{cursor:'E',page:{items:[row('I')],next:'J'}}};
   const w = worker(() => ({items:[row('new')],next:null}));
@@ -102,6 +121,42 @@ test('worker restart restores the selected page only after matching the server r
   await flush();
   assert.equal(tab.ready().selected,'new');
   assert.equal(w.calls.pages,1);
+});
+
+test('a direct member photo refresh receives the confirmed row before any clip lookup completes', () => {
+  const card = {...row('A'),hasFeedVideo:true,feedVideoUrl:'https://example.test/A.mp4'};
+  const saved = {revision:'12:0',selected:'A',active:{cursor:'',page:{items:[card]}}};
+  const w = worker(() => { throw Error('unexpected directory request'); },'&avatar=A');
+  const tab = w.open(saved,{account:'member',explore:true,photoAvatar:'A'});
+  assert.equal(tab.ready(),undefined);
+  w.revision(12);
+  assert.deepEqual(tab.ready().active.page.items,[card]);
+  assert.equal(w.calls.pages,0);
+});
+
+test('sign-in adopts one ordered public page while the next page is still loading', async () => {
+  let finishSecond;
+  const w = worker((after, query) => {
+    assert.equal(query.memberHome, true);
+    if (after) return new Promise(resolve => { finishSecond = resolve; });
+    return {items:[{...row('private'),isPublic:false}, ...Array.from('ABCDE',row)],next:'E'};
+  }, '&home=2');
+  const form = w.open(null,{type:'prepareLogin'});
+  w.revision(17);
+  await flush();
+  assert.deepEqual(form.ready().active.page.items.map(item => item.id), Array.from('ABCDE'));
+  assert.equal(w.calls.pages,2);
+  assert.equal(typeof finishSecond,'function');
+  await form.send({type:'open', binding, account:'new-login', explore:true});
+  const next = form.send({type:'read', cursor:'E', request:1});
+  assert.equal(form.ready().selected,'A');
+  assert.equal(w.calls.subscriptions,1);
+  assert.equal(w.calls.pages,2);
+  finishSecond({items:Array.from('FGHIJ',row),next:'J'});
+  await next;
+  assert.equal(form.events.at(-1).page.items[0].id,'F');
+  w.revision(18);
+  assert.equal(form.events.at(-1).active,null);
 });
 
 test('a late response cannot restore an avatar after its publication changed', async () => {
@@ -129,7 +184,7 @@ test('the member home resolves one clip per selected avatar and keeps the direct
   const second = w.open();
   w.revision(12);
   await flush();
-  assert.deepEqual(requests, [{},{id:'A',feedVideo:true}]);
+  assert.deepEqual(requests, [{memberHome:true},{id:'A',feedVideo:true}]);
   assert.deepEqual(second.ready().active.page.items.map(item => item.id), ['A','B']);
   await first.send({type:'select',id:'B'});
   await flush();
@@ -138,7 +193,7 @@ test('the member home resolves one clip per selected avatar and keeps the direct
   const reloaded = w.open();
   await flush();
   assert.equal(reloaded.ready().selected, 'B');
-  assert.deepEqual(requests, [{},{id:'A',feedVideo:true},{id:'B',feedVideo:true}]);
+  assert.deepEqual(requests, [{memberHome:true},{id:'A',feedVideo:true},{id:'B',feedVideo:true}]);
 });
 
 test('the home worker releases the shared decoder URL when publication changes', async () => {
@@ -159,4 +214,48 @@ test('the home worker releases the shared decoder URL when publication changes',
   await flush();
   assert.equal(resolveObjectURL(warm.objectUrl), undefined);
   assert.ok(!reopened.ready().clipObjectUrl);
+});
+
+test('a cache notification keeps the current hero and confirms a returning tab before reusing it', async () => {
+  let reply;
+  const response = new Promise(resolve => { reply = resolve; });
+  let requested;
+  const started = new Promise(resolve => { requested = resolve; });
+  const w = worker(() => ({items:[row('A'),row('B')]}), '&home=1', undefined,
+    () => { requested(); return response; });
+  const tab = w.open();
+  w.revision(12);
+  await flush();
+  await tab.send({type:'select',id:'B'});
+  w.cached();
+  const returning = w.open();
+  assert.equal(returning.ready(), undefined);
+  await started;
+  reply({ok:true,json:async () => ({fields:{revision:{timestampValue:'1970-01-01T00:00:12Z'}}})});
+  await flush();
+  assert.equal(returning.ready().selected,'B');
+  assert.equal(w.calls.pages,1);
+  assert.ok(!tab.events.some(event => event.type === 'unavailable'));
+  w.revision(13);
+  await flush();
+  assert.equal(tab.ready().selected,'B');
+});
+
+test('a denied public revision never restores the old card, and a missing revision reads a fresh page', async () => {
+  const saved = {revision:'12:0',selected:'old',active:{cursor:'',page:{items:[row('old')]}}};
+  for (const status of [403,404]) {
+    const w = worker(() => ({items:[row('current')]}), '&home=1', undefined, async () => ({status}));
+    const tab = w.open(saved);
+    const read = tab.send({type:'read',cursor:'',request:1});
+    await read;
+    await flush();
+    assert.ok(!tab.events.some(event => event.active?.page.items.some(item => item.id === 'old')));
+    if (status === 403) {
+      assert.equal(w.calls.pages,0);
+      assert.ok(tab.events.some(event => event.type === 'unavailable'));
+    } else {
+      assert.equal(w.calls.pages,1);
+      assert.equal(tab.ready().selected,'current');
+    }
+  }
 });

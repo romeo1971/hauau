@@ -1,3 +1,4 @@
+import {projectFavoriteMember} from './avatarFavoriteMembers';
 import {createHash} from 'crypto';
 import * as admin from 'firebase-admin';
 import {onDocumentWritten} from 'firebase-functions/v2/firestore';
@@ -79,25 +80,39 @@ const changed=(before:FirebaseFirestore.DocumentSnapshot,after:FirebaseFirestore
 
 // Reconcile against the current user and their last applied set in the same transaction.
 // Duplicate events, removals, account deletion and bootstrap can arrive in any order.
-export async function projectArtistFavorites(uid:string){
+export async function projectArtistFavorites(uid:string, touched: string[] = []){
   const source=db().doc('users/'+uid),state=db().doc('campaignArtistFavoriteState/'+uid);
-  let more:boolean;
-  do{
-    more=await db().runTransaction(async tx=>{
-      const [profile,old]=await tx.getAll(source,state);
+  const pending=new Set(touched.filter(validMediaId));
+  for(;;){
+    const done=await db().runTransaction(async tx=>{
+      const [profile,old,erasure]=await tx.getAll(source,state,db().doc('accountErasures/'+uid));
       const wanted=new Set(words(profile.get('favoriteAvatarIds')).filter(validMediaId));
       const applied=new Set(words(old.get('ids')));
       const changedIds=[...new Set([...wanted,...applied])].filter(id=>wanted.has(id)!==applied.has(id));
-      if(!changedIds.length)return false;
-      for(const id of changedIds.slice(0,200)){
+      const page=[...new Set([...pending,...changedIds])].slice(0,200);
+      if(!page.length)return [];
+      const refs=page.map(id=>db().collection('avatars').doc(id));
+      const members=await tx.getAll(...refs.map(ref=>ref.collection('avatarMembers').doc(uid)));
+      const additions=refs.filter(ref=>wanted.has(ref.id));
+      const roots=additions.length ? await tx.getAll(...additions,{fieldMask:['userId','deleting']}) : [];
+      const existing=new Set(roots.filter(eligible).map(doc=>doc.id));
+      let countsChanged=false;
+      for(const [index,id] of page.entries()){
         const add=wanted.has(id);
+        if(!erasure.exists) projectFavoriteMember(tx,members[index],profile,add && existing.has(id));
+        if(add===applied.has(id))continue;
+        countsChanged=true;
         tx.set(directory().doc(id),{hearts:increment(add?1:-1)},{merge:true});
         if(add)applied.add(id);else applied.delete(id);
       }
-      if(applied.size)tx.set(state,{ids:[...applied]});else tx.delete(state);
-      return changedIds.length>200;
+      if(countsChanged){
+        if(applied.size)tx.set(state,{ids:[...applied]});else tx.delete(state);
+      }
+      return page;
     });
-  }while(more);
+    for(const id of done)pending.delete(id);
+    if(done.length<200)return;
+  }
 }
 // The checkpoint is durable. Each warm instance only has to confirm it once.
 let coverageStarted:ReturnType<typeof startCampaignArtistIndex>|undefined;
@@ -121,7 +136,12 @@ const syncCampaignArtistDocuments=syncFolder(mediaFolders.document);
 const syncCampaignArtistUser=onDocumentWritten({...options,document:'users/{uid}'},async e=>{
   if(!e.data)return;
   const {before,after}=e.data;
-  if(changed(before,after,['favoriteAvatarIds']))await projectArtistFavorites(e.params.uid);
+  if(changed(before,after,['favoriteAvatarIds','displayName'])){
+    const previous=new Set(words(before.get('favoriteAvatarIds'))), next=new Set(words(after.get('favoriteAvatarIds')));
+    const renamed=before.get('displayName')!==after.get('displayName');
+    const touched=[...new Set([...previous,...next])].filter(id=>renamed || previous.has(id)!==next.has(id));
+    await projectArtistFavorites(e.params.uid,touched);
+  }
   if(!changed(before,after,['lastLoginAt','email']))return;
   const query=db().collection('avatars').where('userId','==',e.params.uid).orderBy(idField).select().limit(50);
   let afterId:string|undefined;

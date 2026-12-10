@@ -1,6 +1,7 @@
 import * as admin from 'firebase-admin';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
-import { isLiveAvatar } from './avatarPublication';
+import { assertCanParticipate } from './avatarAccess';
+import {fanPostAccess} from './circles';
 import { mediaKey, validMediaId } from './mediaPricing';
 
 function commentKey(value: unknown): value is string {
@@ -11,7 +12,13 @@ type CommunityInput = {
   avatarId?: string; action?: string; rootId?: string;
   requestId?: string; replyTo?: string; text?: string; liked?: boolean;
   setting?: string; value?: boolean;
+  circleId?:string; revision?:string; index?:number; after?:string;
 };
+export function discussionScope(input:{circleId?:string;revision?:string;index?:number}){
+  if(input.circleId===undefined)return 'feed';
+  if(!validMediaId(input.circleId)||!validMediaId(input.revision)||!Number.isInteger(input.index))throw new HttpsError('invalid-argument','Invalid post.');
+  return 'post-'+mediaKey([input.circleId,input.revision,String(input.index)]);
+}
 
 export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: string, input: CommunityInput, accountName?: string) {
   const { avatarId, action, rootId } = input;
@@ -19,7 +26,7 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
     throw new HttpsError('invalid-argument', 'Invalid feed target.');
   }
   const avatar = db.collection('avatars').doc(avatarId);
-  const feed = avatar.collection('community').doc('feed');
+  const feed = avatar.collection('community').doc(discussionScope(input));
   const threads = feed.collection('threads');
   const root = rootId ? threads.doc(rootId) : undefined;
   return db.runTransaction(async tx => {
@@ -33,10 +40,21 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
       tx.set(feed, {[input.setting]: input.value}, {merge: true});
       return;
     }
-    if (!isLiveAvatar(profile)) {
-      throw new HttpsError('permission-denied', 'Avatar unavailable.');
-    }
+    await assertCanParticipate(tx,profile,uid);
+    if(input.circleId) await fanPostAccess(tx,profile,uid,input.circleId,input.index,input.revision);
     const settings = await tx.get(feed);
+    if(action==='list' && input.circleId){
+      if(settings.get('visible')===false)throw new HttpsError('permission-denied','Comments hidden.');
+      let q=threads.orderBy('createdAt','desc');
+      if(input.after){
+        if(!commentKey(input.after))throw new HttpsError('invalid-argument','Invalid page.');
+        const cursor=await tx.get(threads.doc(input.after));
+        if(!cursor.exists)throw new HttpsError('failed-precondition','Reload the comments.');
+        q=q.startAfter(cursor);
+      }
+      const page=await tx.get(q.limit(31));
+      return {items:page.docs.slice(0,30).map(d=>({id:d.id,name:d.get('displayName'),text:d.get('comment')})),next:page.size>30?page.docs[29].id:null};
+    }
     if ((root || action === 'comment') && settings.get('visible') === false) {
       throw new HttpsError('permission-denied', 'Comments are hidden.');
     }
@@ -45,7 +63,7 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
     if (action === 'heart' && typeof input.liked === 'boolean') {
       const heart = feed.collection('viewers').doc(uid).collection('hearts').doc(rootId ?? 'entry');
       if ((await tx.get(heart)).exists === input.liked) return;
-      if (input.liked) tx.create(heart, {liked: true});
+      if (input.liked) tx.create(heart, {liked: true, uid});
       else tx.delete(heart);
       tx.set(target, {hearts: admin.firestore.FieldValue.increment(input.liked ? 1 : -1)}, {merge: true});
       return;
@@ -79,15 +97,15 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
       }
       replyToName = parentRow.get('displayName') ?? '';
     }
-    tx.create(privateReceipt, {digest: receipt});
+    tx.create(privateReceipt, {digest: receipt,uid});
     tx.create(ref, {comment: text, displayName: author, createdAt: admin.firestore.FieldValue.serverTimestamp(),
       ...(root ? {parentCommentId: root.id, replyToName} : {})});
     tx.set(feed, {comments: admin.firestore.FieldValue.increment(1)}, {merge: true});
+    return;
   });
 }
 
 export const avatarCommunity = onCall({region: 'us-central1'}, async ({auth, data}) => {
   if (!auth || auth.token.firebase?.sign_in_provider === 'anonymous') throw new HttpsError('unauthenticated', 'Sign in.');
-  await changeCommunity(admin.firestore(), auth.uid, data ?? {}, auth.token.name);
-  return {ok: true};
+  return await changeCommunity(admin.firestore(), auth.uid, data ?? {}, auth.token.name) ?? {ok: true};
 });

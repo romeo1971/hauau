@@ -177,17 +177,20 @@ void main() {
       changes.add(true);
       await tester.pumpAndSettle();
       expect(find.text('shown'), findsNothing);
-      expect(favoriteReads, 0);
+      // The public row disappeared. The authenticated favorites endpoint now
+      // checks whether this member has a private favorite under the same ID.
+      expect(favoriteReads, 1);
       sourceRows = ['shown'];
       changes.add(true);
       await tester.pumpAndSettle();
       expect(find.text('shown'), findsOneWidget);
+      expect(favoriteReads, 1);
       await tester.pumpWidget(list(ids: []));
       expect(find.text('shown'), findsNothing);
       await tester.pumpWidget(list(login: 2));
       expect(find.text('shown'), findsNothing);
       await tester.pumpAndSettle();
-      expect(favoriteReads, 1);
+      expect(favoriteReads, 2);
     },
   );
 
@@ -257,6 +260,21 @@ void main() {
         owned({...source, 'deleting': true}).ownerFeed('owner', 0),
         isEmpty,
       );
+      final private = owned({...source, 'isPublic': false});
+      expect(private.ownerFeed('owner', 0), isEmpty);
+      expect(
+        private.ownerFeed('someone-else', 0, includePrivate: true),
+        isNull,
+      );
+      final preview = private
+          .ownerFeed('owner', 4321, includePrivate: true)!
+          .single;
+      expect(preview.id, 'dog');
+      expect(preview.isPublic, isFalse);
+      expect(preview.displayName, 'Struppi');
+      expect(preview.hasFeedVideo, isTrue);
+      expect(preview.training, {'heroVideoUrl': 'clip'});
+      expect(Uri.parse(ownerFeedPath('dog')).path, publicFeedPath('dog'));
       final projected = row.ownerFeed('owner', 4321)!.single;
       expect(projected.privateChatUntilMs, 4321);
       expect(projected.firstName, 'Avatar');

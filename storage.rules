@@ -97,6 +97,19 @@ service firebase.storage {
       allow delete: if !galleryOriginal(resource.metadata) && ownsAvatar(avatarId);
     }
 
+    // Only encrypted source bytes traverse the client Storage upload. The
+    // callable owns the decryption key and all playable files and thumbnails.
+    match /fanUploads/{aid}/{id} {
+      allow create: if signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && request.resource.contentType == 'application/octet-stream'
+        && request.resource.size > 16 && request.resource.size < 50 * 1024 * 1024 + 16
+        && fanUploadMatches(aid,id);
+    }
+    function fanUploadMatches(aid,id) {
+      let row=firestore.get(/databases/(default)/documents/avatars/$(aid)/fanVideos/$(id)).data;
+      return row.sender == request.auth.uid && row.state == 'uploading'
+        && row.expires > request.time.toMillis() && row.size + 16 == request.resource.size;
+    }
     // User Profile Images (Struppi-System)
     match /users/{userId}/images/profileImage/{allPaths=**} {
       allow read: if true; // Public read

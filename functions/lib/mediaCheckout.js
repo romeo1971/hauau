@@ -41,7 +41,7 @@ exports.startMediaCheckout = startMediaCheckout;
 exports.cancelReservedCheckout = cancelReservedCheckout;
 exports.expireMediaCheckout = expireMediaCheckout;
 exports.handleMediaPurchaseWebhook = handleMediaPurchaseWebhook;
-const avatarPublication_1 = require("./avatarPublication");
+const avatarAccess_1 = require("./avatarAccess");
 const mediaCardAuthentication_1 = require("./mediaCardAuthentication");
 const marketWallet_1 = require("./marketWallet");
 const invoiceBasis_1 = require("./invoiceBasis");
@@ -141,8 +141,8 @@ async function startMediaCheckout(uid, data, client, orderEmail) {
             (0, mediaTimeline_1.requireReadySeller)(seller, offer);
             const consent = (0, marketWallet_1.digitalConsent)(data, (0, sellerDisclosure_1.quotedSeller)(seller, data.sellerRevision));
             const amount = (0, mediaPricing_1.stripeUnitAmount)(offer, offer.currency === 'eur' && (promoted || (0, mediaMusicLicense_1.needsMusicTariff)((_b = offer.musicRights) === null || _b === void 0 ? void 0 : _b.kind) || (0, mediaMusicLicense_1.directSaleTerritories)(offer.musicRights)) ? 50 : 200);
-            if (!(0, avatarPublication_1.isLiveAvatar)(offer.avatar))
-                throw new functions.https.HttpsError('permission-denied', 'Avatar is private');
+            if (promoted)
+                await (0, avatarAccess_1.assertAvatarViewer)(tx, offer.avatar, uid);
             const campaignEndsAt = promoted ? (await tx.get((0, campaignOffers_1.campaignRef)(data.campaignId))).get('end') : undefined;
             const active = await (0, mediaCheckoutReservation_1.currentOrder)(tx, uid, offer);
             if (!active) {

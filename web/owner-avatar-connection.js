@@ -23,11 +23,11 @@
       active = entry;
       // A blocked worker script or unavailable IndexedDB must not strand a reader.
       const startup = setTimeout(() => close('fallback'), 3500);
-      function close(reason) {
+      function close(reason, retainFavorites = false) {
         if (active !== entry) return;
         active = null;
         clearTimeout(startup);
-        port.postMessage('stop');
+        port.postMessage(retainFavorites ? 'retainFavorites' : 'stop');
         port.close();
         if (reason && !readers.size) failed = {scope:entry.scope, binding, reason};
         if (reason) for (const reader of readers) reader(reason);
@@ -52,16 +52,17 @@
       entry.scope.login === scope.login;
   }
   window.hauauAvatarConnection = {
-    suspend(restoring) {
+    suspend(restoring, retainFavorites = false) {
       if (!active) return;
       const readers = [...active.readers];
-      active.close();
+      active.close(null,!restoring && retainFavorites);
       if (restoring && readers.length) window.addEventListener('pageshow', () => {
         for (const reader of readers) reader('fallback');
       }, {once: true});
     },
     discardPrepared() { if (active && !active.readers.size) active.close(); },
     name(scope) { return matches(active, scope) ? active.name : undefined; },
+    rows(scope) { return matches(active, scope) ? active.latest?.rows : undefined; },
     warm(binding) { if (!active && !failed) connect(binding, null); },
     prepare(binding, scope, name) {
       if (failed && matches(failed, scope) && sameBinding(failed.binding, binding)) return;

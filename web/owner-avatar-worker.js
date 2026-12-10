@@ -6,25 +6,38 @@ const base = 'https://www.gstatic.com/firebasejs/' + sdk + '/firebase-';
 importScripts(base + 'app-compat.js', base + 'auth-compat.js');
 
 let app;
-let disconnect;
+let disconnect, reattach;
 let hasOpenedList = false;
 self.onconnect = ({ports: [port]}) => {
   let stopAuth, stopList, closed = false;
-  let initialRead;
+  let initialRead, expiry, lastRows, detached = false;
   function close(message) {
     if (closed) return;
     closed = true;
+    clearTimeout(expiry);
+    if (disconnect === close) reattach = null;
     initialRead?.abort();
     stopList?.();
     stopAuth?.();
     if (disconnect === close) disconnect = null;
-    if (message) port.postMessage(message);
+    if (message && !detached) port.postMessage(message);
     port.close();
   }
-  port.onmessage = ({data}) => {
+  const receive = ({data}) => {
+    if (data?.ownerFeedId) {
+      attachOwnerFeed(port, data);
+      return;
+    }
     if (closed) return;
     if (data === 'stop') return close();
+    if (data === 'retainFavorites' && reattach && disconnect === close) {
+      detached = true;
+      port.close();
+      expiry = setTimeout(close,5000);
+      return;
+    }
     if (stopAuth) return;
+    if (reattach?.(port,data)) return;
     if (disconnect !== close) disconnect?.('fallback');
     disconnect = close;
     try {
@@ -38,6 +51,18 @@ self.onconnect = ({ports: [port]}) => {
       if (!firebase.firestore) importScripts(base + 'firestore-compat.js');
       if (data.warm) return;
       const matches = user => user && user.uid === uid && Date.parse(user.metadata.lastSignInTime) === login;
+      reattach = (next, request) => {
+        if (!detached || !matches(auth.currentUser) || auth.currentUser.isAnonymous ||
+            request.uid !== uid || request.login !== login || request.options?.projectId !== options.projectId ||
+            request.options?.appId !== options.appId) return false;
+        clearTimeout(expiry);
+        detached = false;
+        port = next;
+        port.onmessage = receive;
+        port.postMessage('listening');
+        port.postMessage(lastRows === undefined ? null : {rows:lastRows});
+        return true;
+      };
       stopAuth = auth.onAuthStateChanged(async user => {
         if (closed) return;
         if (!matches(user)) return close('fallback');
@@ -45,11 +70,10 @@ self.onconnect = ({ports: [port]}) => {
         try {
           const db = app.firestore();
           let query = db.collection('avatars').where('userId', '==', uid).orderBy('createdAt', 'desc');
-          let lastRows;
           function deliver(snapshot) {
             const rows = snapshot.docs.map(doc => ({...doc.data(), id: doc.id}));
             const serialized = JSON.stringify(rows, transportValue);
-            if (lastRows !== serialized) port.postMessage({rows: serialized});
+            if (!detached && lastRows !== serialized) port.postMessage({rows: serialized});
             lastRows = serialized;
           }
           port.postMessage('listening');
@@ -80,7 +104,7 @@ self.onconnect = ({ports: [port]}) => {
             if (snapshot.metadata.fromCache) {
               if (!justSeeded) {
                 lastRows = undefined;
-                port.postMessage(null);
+                if (!detached) port.postMessage(null);
               }
               return;
             }
@@ -91,7 +115,115 @@ self.onconnect = ({ports: [port]}) => {
       }, () => close('fallback'));
     } catch (_) { close('fallback'); }
   };
+  port.onmessage = receive;
 };
+
+// Keep this tab's single, authenticated document watch alive across reload.
+// Only the random port name crosses documents. Rows stay in worker memory.
+let feed;
+function attachOwnerFeed(port, {ownerFeedId: id, options, uid, login}) {
+  const matches = user => user && !user.isAnonymous && user.uid === uid &&
+    Date.parse(user.metadata.lastSignInTime) === login;
+  if (typeof id !== 'string' || id.includes('/') || !uid || !Number.isSafeInteger(login)) {
+    port.postMessage('fallback');
+    return port.close();
+  }
+  app ??= firebase.initializeApp(options);
+  if (app.options.projectId !== options.projectId || app.options.appId !== options.appId) {
+    port.postMessage('fallback');
+    return port.close();
+  }
+  const auth = app.auth();
+  let visit = feed;
+  if (visit && (visit.id !== id || visit.uid !== uid || visit.login !== login || !matches(auth.currentUser))) {
+    visit.close();
+    visit = null;
+  }
+  if (!visit) {
+    visit = feed = {id, uid, login, port, row:undefined, photos:undefined, close};
+    function close() {
+      if (feed !== visit) return;
+      feed = null;
+      clearTimeout(visit.timer);
+      visit.stopRow?.();
+      visit.stopMode?.();
+      visit.stopAuth?.();
+      visit.port?.postMessage('fallback');
+      visit.port?.close();
+      clearClip();
+      visit.row = undefined;
+    }
+    if (!firebase.firestore) importScripts(base + 'firestore-compat.js');
+    visit.stopAuth = auth.onAuthStateChanged(user => {
+      if (!matches(user)) return close();
+      if (visit.stopRow) return;
+      const db = app.firestore();
+      const live = doc => !doc.metadata.fromCache && !doc.metadata.hasPendingWrites;
+      visit.stopRow = db.collection('avatars').doc(id).onSnapshot({includeMetadataChanges:true}, doc => {
+        if (!matches(auth.currentUser)) return close();
+        const row = doc.data();
+        visit.row = !live(doc) ? null : JSON.stringify(
+          row && row.userId === uid && row.isPublic !== true && row.deleting !== true ? [{...row,id}] : [], transportValue);
+        const clip = visit.row && visit.row !== '[]' ? row.training?.heroVideoUrl?.trim() : null;
+        if (clip !== visit.clip) clearClip();
+        visit.clip = clip;
+        if (visit.row === '[]' || (visit.row && visit.railRow && visit.railRow !== visit.row)) {
+          visit.rail = visit.railRow = undefined;
+        }
+        emit();
+      }, error => {
+        if (error.code === 'permission-denied') {
+          visit.row = '[]';
+          clearClip();
+          visit.clip = null;
+          visit.rail = visit.railRow = undefined;
+          emit();
+        } else close();
+      });
+      visit.stopMode = db.collection('users').doc(uid).onSnapshot({includeMetadataChanges:true}, doc => {
+        if (!matches(auth.currentUser)) return close();
+        visit.photos = live(doc) ? doc.data()?.chatHeroPhotos?.[id] === true : undefined;
+        const ids = doc.data()?.favoriteAvatarIds;
+        visit.favorite = live(doc) && Array.isArray(ids) ? ids.includes(id) : undefined;
+        emit();
+      }, () => { visit.photos = undefined; emit(); });
+    }, close);
+  }
+  function clearClip() {
+    if (visit.clipSource) URL.revokeObjectURL(visit.clipSource);
+    visit.clipSource = null;
+  }
+  function emit() {
+    if (feed === visit && matches(auth.currentUser) && visit.row !== undefined)
+      visit.port?.postMessage({rows:visit.row, photos:visit.photos,
+        rail:visit.row && visit.row !== '[]' ? visit.rail : undefined,
+        ...(visit.row && visit.row !== '[]' && typeof visit.favorite === 'boolean' && {favorite:visit.favorite}),
+        ...(visit.clipSource && visit.clip && typeof visit.photos === 'boolean' && {clipSource:visit.clipSource})});
+  }
+  clearTimeout(visit.timer);
+  visit.port = port;
+  emit();
+  port.onmessage = ({data}) => {
+    if (feed !== visit || visit.port !== port) return port.close();
+    if (data?.clip && matches(auth.currentUser) && visit.clip === data.clip && visit.photos === false &&
+        data.blob instanceof Blob && data.blob.size > 0 && data.blob.size <= 50 * 1024 * 1024) {
+      if (!visit.clipSource) visit.clipSource = URL.createObjectURL(data.blob);
+      return;
+    }
+    if (data && typeof data === 'object' && 'rail' in data) {
+      if (matches(auth.currentUser) && visit.row && visit.row !== '[]') {
+        visit.rail = data.rail;
+        visit.railRow = visit.row;
+      }
+      return;
+    }
+    if (data === 'detach') {
+      visit.port = null;
+      visit.timer = setTimeout(visit.close, 5000);
+    } else visit.close();
+    port.close();
+  };
+}
 
 // A cold Listen channel needs a handshake and a separate receiving request.
 // Read once over HTTPS, then start the same watch at Firestore's returned read time.

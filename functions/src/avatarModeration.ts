@@ -1,0 +1,141 @@
+import * as admin from 'firebase-admin';
+import {FieldValue} from 'firebase-admin/firestore';
+import {HttpsError,onCall} from 'firebase-functions/v2/https';
+import {onDocumentWritten} from 'firebase-functions/v2/firestore';
+import {assertCanParticipate,changeMemberBlock,memberRef} from './avatarAccess';
+import {fanPostAccess} from './circles';
+import {discussionScope} from './avatarCommunity';
+import {mediaKey,validMediaId} from './mediaPricing';
+
+const denied=()=>new HttpsError('permission-denied','Moderation unavailable.');
+export function legacyDigestMatches(uid:string,avatar:string,id:string,row:FirebaseFirestore.DocumentData,digest:string,replyIds:string[]) {
+  const parent=row.parentCommentId || '';
+  return (parent?['',parent,...replyIds]:['']).some(reply=>mediaKey([uid,avatar,id,row.comment,parent,reply])===digest);
+}
+async function legacyAuthor(tx:FirebaseFirestore.Transaction, avatar:FirebaseFirestore.DocumentSnapshot, comment:FirebaseFirestore.DocumentSnapshot, digest:string) {
+  const row=comment.data();
+  if (!row?.displayName || !digest) return null;
+  const people=await tx.get(avatar.ref.firestore.collection('users').where('displayName','==',row.displayName).limit(30));
+  const replies=row.parentCommentId?await tx.get(comment.ref.parent.where('parentCommentId','==',row.parentCommentId).select()):null;
+  return people.docs.find(p=>legacyDigestMatches(p.id,avatar.id,comment.id,row,digest,replies?.docs.map(r=>r.id)??[]))?.id??null;
+}
+export async function removeFanActivity(tx:FirebaseFirestore.Transaction,avatar:FirebaseFirestore.DocumentReference,row:FirebaseFirestore.DocumentSnapshot,hold:boolean){
+  if(row.get('state')==='approved'){
+    tx.set(avatar.collection('fanFeeds').doc(row.get('feed')),{sequence:FieldValue.increment(1),count:FieldValue.increment(-1)},{merge:true});
+  }
+  const access=row.ref.collection('access').doc('state');
+  if(hold)tx.set(access,{state:'held'});
+  else tx.delete(access);
+  tx.update(row.ref,{state:hold?'held':'removed',queue:FieldValue.delete(),publishedFeed:FieldValue.delete(),
+    expires:hold?FieldValue.delete():Date.now(),...(!hold&&{thumb:FieldValue.delete()})});
+}
+export const moderateAvatar=onCall({region:'us-central1'},async({auth,data})=>{
+  if(!auth || auth.token.firebase?.sign_in_provider==='anonymous')throw denied();
+  const uid=auth.uid, {avatarId,kind,id,action}=data??{};
+  if(!validMediaId(avatarId)||!validMediaId(id)||!['text','video'].includes(kind))throw denied();
+  const db=admin.firestore(),ref=db.collection('avatars').doc(avatarId);
+  const scope=kind==='text'?discussionScope(data):'feed';
+  const feed=ref.collection('community').doc(scope);
+  const target=kind==='text'?feed.collection('threads').doc(id):ref.collection('fanVideos').doc(id);
+  const ticket=ref.collection('commentReports').doc((scope==='feed'?'':scope+'-')+kind+'-'+id);
+  await db.runTransaction(async tx=>{
+    const [avatar,comment,report]=await tx.getAll(ref,target,ticket);
+    if(!avatar.exists||avatar.get('deleting'))throw denied();
+    if(action==='report'){
+      await assertCanParticipate(tx,avatar,uid);
+      if(!comment.exists)throw denied();
+      const marker=ticket.collection('reporters').doc(uid);
+      if((await tx.get(marker)).exists)return;
+      let author:string|null;
+      const circleId=kind==='text'?data.circleId:comment.get('circleId');
+      let circleTitle:string|null=null,postTitle:string|null=null;
+      if(circleId){
+        const index=kind==='text'?data.index:comment.get('index'),revision=kind==='text'?data.revision:comment.get('revision');
+        const post=await fanPostAccess(tx,avatar,uid,circleId,index,revision);
+        postTitle=post.title;
+        circleTitle=(await tx.get(ref.collection('circles').doc(circleId))).get('title')??null;
+      }
+      if(kind==='video'){
+        if(comment.get('state')!=='approved'||comment.get('owner')!==avatar.get('userId'))throw denied();
+        author=comment.get('sender');
+      }else{
+        if((await tx.get(feed)).get('visible')===false)throw denied();
+        const receipt=await tx.get(feed.collection('receipts').doc(id));
+        author=receipt.get('uid')??await legacyAuthor(tx,avatar,comment,receipt.get('digest'));
+        if(author && !receipt.get('uid'))tx.set(receipt.ref,{uid:author},{merge:true});
+        if(!author && receipt.get('digest')){
+          const check=feed.collection('authorChecks').doc(id);
+          if(!(await tx.get(check)).exists)tx.create(check,{comment:comment.get('comment'),parentCommentId:comment.get('parentCommentId')??'',cursor:null});
+        }
+      }
+      tx.create(marker,{uid,at:FieldValue.serverTimestamp()});
+      tx.set(ticket,{id,kind,author:author??null,circleTitle,postTitle,name:comment.get(kind==='text'?'displayName':'name')||'',
+        excerpt:comment.get(kind==='text'?'comment':'title')||'',circleId:kind==='text'?data.circleId??null:comment.get('circleId')??null,
+        revision:kind==='text'?data.revision??null:comment.get('revision')??null,
+        index:kind==='text'?data.index??null:comment.get('index')??null,status:report.get('status')??'open',at:FieldValue.serverTimestamp()},{merge:true});
+      return;
+    }
+    if(avatar.get('userId')!==uid||!report.exists)throw denied();
+    const archived=feed.collection('heldComments').doc(id);
+    if(action==='block'||action==='unblock'){
+      const author=report.get('author');
+      if(!validMediaId(author))throw new HttpsError('failed-precondition','Original account could not be verified.');
+      await changeMemberBlock(tx,avatar,author,action==='block',uid);
+      tx.set(memberRef(avatar,author),{moderated:true,name:report.get('name')||author},{merge:true});
+      return;
+    }
+    const status=report.get('status');
+    if(action==='restore' && status==='held'){
+      if(kind==='text'){
+        const held=await tx.get(archived);
+        if(!held.exists)throw denied();
+        tx.set(target,held.data()!);tx.delete(archived);
+        tx.set(feed,{comments:FieldValue.increment(1)},{merge:true});
+      }else{
+        if(comment.get('state')!=='held')throw denied();
+        if(comment.get('circleId')){
+          const c=await tx.get(ref.collection('circles').doc(comment.get('circleId')));
+          if(!c.get('active')||c.get('revision')!==comment.get('revision')||c.get('posts')?.[comment.get('index')]?.version!==comment.get('version'))throw denied();
+        }
+        tx.update(target,{state:'approved',publishedFeed:comment.get('feed'),queue:mediaKey([uid,'approved'])});
+        tx.set(target.collection('access').doc('state'),{state:'approved'});
+        tx.set(ref.collection('fanFeeds').doc(comment.get('feed')),{sequence:FieldValue.increment(1),count:FieldValue.increment(1)},{merge:true});
+      }
+      tx.update(ticket,{status:'restored'});return;
+    }
+    if(action!=='hold'&&action!=='delete')throw denied();
+    if(status==='deleted'||(status==='held'&&action==='hold'))return;
+    if(kind==='text'){
+      if(comment.exists){
+        if(action==='hold')tx.set(archived,comment.data()!);
+        tx.delete(target);tx.set(feed,{comments:FieldValue.increment(-1)},{merge:true});
+      }
+      if(action==='delete')tx.delete(archived);
+    }else if(comment.exists)await removeFanActivity(tx,ref,comment,action==='hold');
+    tx.update(ticket,{status:action==='hold'?'held':'deleted',...(action==='delete'&&{excerpt:FieldValue.delete()})});
+  });
+  return {ok:true};
+});
+
+// Older receipts did not carry a UID. A renamed account or duplicate display names
+// can still be resolved against the original digest without attributing another user's message to them.
+export const resolveReportedAuthor=onDocumentWritten({document:'avatars/{aid}/community/{scope}/authorChecks/{id}',region:'us-central1',retry:true},async event=>{
+  const check=event.data?.after;
+  if(!check?.exists)return;
+  const {aid,scope,id}=event.params, feed=check.ref.parent.parent!;
+  const receipt=feed.collection('receipts').doc(id);
+  const ticket=feed.parent.parent!.collection('commentReports').doc((scope==='feed'?'':scope+'-')+'text-'+id);
+  const proof=await receipt.get();
+  const replies=check.get('parentCommentId')?(await feed.collection('receipts').select().get()).docs.map(r=>r.id):[];
+  const accounts=await admin.auth().listUsers(100,check.get('cursor')??undefined);
+  const author=accounts.users.find(user=>legacyDigestMatches(user.uid,aid,id,check.data()!,proof.get('digest'),replies));
+  await check.ref.firestore.runTransaction(async tx=>{
+    const [current,report,original]=await tx.getAll(check.ref,ticket,receipt);
+    if(!current.exists || current.get('cursor')!==check.get('cursor'))return;
+    if(!report.exists || !original.exists || original.get('uid')){tx.delete(check.ref);return;}
+    if(author){tx.update(receipt,{uid:author.uid});tx.update(ticket,{author:author.uid});}
+    if(author || !accounts.pageToken)tx.delete(check.ref);
+    else tx.update(check.ref,{cursor:accounts.pageToken});
+  });
+});
+

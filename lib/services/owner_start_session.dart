@@ -4,7 +4,8 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show kIsWeb, listEquals, visibleForTesting;
 
 import '../models/avatar_data.dart';
 import '../web/web_helpers.dart' as web;
@@ -213,6 +214,87 @@ class OwnerStartSession {
   void rememberListPosition(String search, int page) =>
       _write('position', {'search': search, 'page': page});
 
+  Map<String, dynamic> favoriteProfiles(String revision) {
+    final saved = _read('favoriteProfiles');
+    return saved is Map && saved['revision'] == revision && saved['rows'] is Map
+        ? Map<String, dynamic>.from(saved['rows'] as Map)
+        : {};
+  }
+
+  void rememberFavoriteProfiles(String revision, Map<String, dynamic> rows) {
+    // Keep earlier pages when a later page resolves, including concurrent reads.
+    final previous = favoriteProfiles(revision)
+      ..removeWhere((id, _) => rows.containsKey(id));
+    final merged = {...previous, ...rows};
+    final retained = <String, dynamic>{};
+    var room =
+        96 * 1024 -
+        jsonEncode({
+          'uid': owner.uid,
+          'login': owner.login,
+          'at': _now().millisecondsSinceEpoch,
+          'data': {'revision': revision, 'rows': {}},
+        }).length;
+    for (final id in merged.keys.toList().reversed) {
+      final size = jsonEncode({id: merged[id]}).length;
+      if (size > room) continue;
+      retained[id] = merged[id];
+      room -= size;
+    }
+    _write('favoriteProfiles', {
+      'revision': revision,
+      'rows': {
+        for (final id in retained.keys.toList().reversed) id: retained[id],
+      },
+    });
+  }
+
+  List<String>? get favoriteIds => switch (_read('favoriteIds')) {
+    final List ids => ids.whereType<String>().toList(),
+    _ => null,
+  };
+
+  List<String>? get heroPhotoIds => switch (_read('heroPhotoIds')) {
+    final List ids => ids.whereType<String>().toList(),
+    _ => null,
+  };
+
+  void rememberHeroPhotoIds(List<String>? ids) {
+    if (!isCurrent) return;
+    if (ids == null) {
+      _removeStorage('${_prefix}heroPhotoIds');
+    } else if (!listEquals(ids, heroPhotoIds)) {
+      _write('heroPhotoIds', ids);
+    }
+  }
+
+  void rememberFavoriteIds(List<String>? ids) {
+    if (!isCurrent) return;
+    if (ids == null) {
+      _removeStorage('${_prefix}favoriteIds');
+    } else if (!listEquals(ids, favoriteIds)) {
+      _write('favoriteIds', ids);
+    }
+  }
+
+  int get favoritePage => switch (_read('favoritePage')) {
+    final int page when page >= 0 => page,
+    _ => 0,
+  };
+
+  void rememberFavoritePage(int page) => _write('favoritePage', page);
+
+  void retainFavoritePortraits(Set<String> ids) {
+    if (isCurrent) _dropFavoritePortraits(ids);
+  }
+
+  void _dropFavoritePortraits(Set<String> keep) {
+    final prefix = '${_prefix}favoritePortrait.';
+    for (final key in web.sessionKeys(prefix)) {
+      if (!keep.contains(key.substring(prefix.length))) _removeStorage(key);
+    }
+  }
+
   void saveProfile(bool onboarded, String? guide) =>
       _write('profile', {'onboarded': onboarded, 'guide': guide});
 
@@ -265,6 +347,21 @@ class OwnerStartSession {
     }
   }
 
+  bool? listPublication(String avatarId) {
+    final rows = _read('list');
+    if (rows is List) {
+      for (final row in rows) {
+        if (row case {
+          'id': final id,
+          'preview': {'public': final bool published},
+        } when id == avatarId) {
+          return published;
+        }
+      }
+    }
+    return null;
+  }
+
   ({String key, Uint8List bytes})? listPortrait(String avatarId) {
     final rows = _read('list');
     if (rows is! List) return null;
@@ -291,9 +388,9 @@ class OwnerStartSession {
     }
   }
 
-  void invalidateList() {
+  void invalidateList({bool keepPortraits = false}) {
     if (isCurrent) {
-      _dropOldPortraits(const {});
+      if (!keepPortraits) _dropOldPortraits(const {});
       _removeStorage('${_prefix}list');
     }
   }
@@ -330,12 +427,15 @@ class OwnerStartSession {
     }
   }
 
-  void clear() {
-    if (isCurrent) _purge();
+  void clear({bool keepListPortraits = false}) {
+    if (isCurrent) _purge(keepListPortraits: keepListPortraits);
   }
 
-  void _purge() {
-    _dropOldPortraits(const {});
+  void _purge({bool keepListPortraits = false}) {
+    // listPortrait requires a current list entry with the matching revision.
+    // A reconnect can confirm those pixels again without fetching the image.
+    if (!keepListPortraits) _dropOldPortraits(const {});
+    _dropFavoritePortraits(const {});
     if (owner.login case final login?) {
       web.bindProfileReload(owner.project, owner.uid, login, null);
     }
@@ -344,5 +444,9 @@ class OwnerStartSession {
     _removeStorage('${_prefix}profile');
     _removeStorage('${_prefix}list');
     _removeStorage('${_prefix}position');
+    _removeStorage('${_prefix}favoriteProfiles');
+    _removeStorage('${_prefix}favoritePage');
+    _removeStorage('${_prefix}favoriteIds');
+    _removeStorage('${_prefix}heroPhotoIds');
   }
 }

@@ -40,6 +40,7 @@ exports.projectChatPlayback = projectChatPlayback;
 exports.publicNameGrams = publicNameGrams;
 exports.searchPublicNames = searchPublicNames;
 const avatarPublication_1 = require("./avatarPublication");
+const avatarAccess_1 = require("./avatarAccess");
 const chatCapabilities_1 = require("./chatCapabilities");
 const admin = __importStar(require("firebase-admin"));
 const firestore_1 = require("firebase-functions/v2/firestore");
@@ -118,7 +119,7 @@ const searchCollection = 'publicAvatarNameSearch';
 const nameFields = ['isPublic', 'deleting', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic', 'nickname', 'nicknamePublic'];
 const pageSize = 50;
 const overflowGram = '<overflow>';
-async function visibleProfiles(docs, includeHeroDurations = false) {
+async function visibleProfiles(docs, includeHeroDurations = false, includeFeedVideo = false) {
     const deadlines = await (0, avatarPublication_1.privateChatDeadlines)(docs);
     return docs.flatMap(doc => {
         var _a;
@@ -126,7 +127,9 @@ async function visibleProfiles(docs, includeHeroDurations = false) {
             return [];
         const profile = projectPublicAvatar(doc.id, doc.data(), includeHeroDurations);
         const privateChatForMs = Math.max(0, ((_a = deadlines.get(doc.get('userId'))) !== null && _a !== void 0 ? _a : 0) - Date.now());
-        return profile ? [{ ...profile, privateChatForMs }] : [];
+        return profile ? [{ ...profile, privateChatForMs,
+                ...(includeFeedVideo && profile.hasFeedVideo && { feedVideoUrl: doc.get('training.heroVideoUrl') }),
+            }] : [];
     });
 }
 function searchableName(profile) {
@@ -194,7 +197,7 @@ async function searchPublicNames(db, term, after) {
     return { items, next: hits.size === pageSize ? hits.docs[pageSize - 1].id : coverage.complete ? null : coverage.through };
 }
 exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }) => {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const { id, slug, after, playback, feedVideo, search, discoverFrom } = data !== null && data !== void 0 ? data : {};
     if (playback && (!auth || ((_b = (_a = auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous'))
         throw new https_1.HttpsError('unauthenticated', 'Sign in for live playback.');
@@ -237,8 +240,21 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
         const fields = playback ? [...new Set([...displayFields, ...playbackFields])] : displayFields;
         const [doc] = await admin.firestore().getAll(avatars.doc(id), { fieldMask: fields });
         const source = doc.data();
+        if (data.favorite === true && !(0, avatarPublication_1.isLiveAvatar)(doc) && source && !source.deleting && auth && ((_c = auth.token.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) !== 'anonymous') {
+            if (source.userId === auth.uid && source.isPublic !== true) {
+                return { items: [{ id, isPublic: false, userId: auth.uid,
+                            firstName: source.nickname || source.firstName || 'Avatar',
+                            avatarImageUrl: source.avatarImageUrl || (Array.isArray(source.imageUrls) && source.imageUrls.find(Boolean)) || null }], next: null };
+            }
+            const membership = await doc.ref.collection('avatarMembers').doc(auth.uid).get();
+            if (membership.get('joined') === true) {
+                const [access] = membership.get('blocked') ? [] : await doc.ref.firestore.getAll(doc.ref.collection('privateAccess').doc('password'), { fieldMask: ['version'] });
+                const granted = access && membership.get('version') === (access.get('version') || 'initial');
+                return { items: [{ id, isPublic: false, firstName: granted ? source.nickname || source.firstName || 'Avatar' : 'Avatar' }], next: null };
+            }
+        }
         if (feedVideo) {
-            const url = (_c = source === null || source === void 0 ? void 0 : source.training) === null || _c === void 0 ? void 0 : _c.heroVideoUrl;
+            const url = (_d = source === null || source === void 0 ? void 0 : source.training) === null || _d === void 0 ? void 0 : _d.heroVideoUrl;
             return { items: (0, avatarPublication_1.isLiveAvatar)(doc) && typeof url === 'string' && url.trim() ? [{ id, feedVideoUrl: url }] : [], next: null };
         }
         const [profile] = await visibleProfiles([doc], true);
@@ -249,18 +265,35 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
     query = query.select(...displayFields).orderBy(admin.firestore.FieldPath.documentId());
     if (after)
         query = query.startAfter(after);
-    const limit = slug ? 1 : 50;
+    const memberHome = !slug && (data === null || data === void 0 ? void 0 : data.memberHome) === true;
+    const limit = slug ? 1 : memberHome ? 5 : 50;
     const page = await query.limit(limit).get();
-    return { items: await visibleProfiles(page.docs),
+    return { items: await visibleProfiles(page.docs, memberHome, memberHome),
         next: !slug && page.size === limit ? page.docs[limit - 1].id : null };
 });
 exports.notifyPublicAvatarChange = (0, firestore_1.onDocumentWritten)({
     document: 'avatars/{avatarId}', region, retry: true,
 }, async (event) => {
-    var _a, _b;
+    var _a, _b, _c, _d, _e, _f;
     const id = event.params.avatarId;
-    const before = projectPublicAvatar(id, (_a = event.data) === null || _a === void 0 ? void 0 : _a.before.data(), true);
-    const after = projectPublicAvatar(id, (_b = event.data) === null || _b === void 0 ? void 0 : _b.after.data(), true);
+    const oldNames = (0, avatarAccess_1.privateNames)((_a = event.data) === null || _a === void 0 ? void 0 : _a.before.data()), newNames = (0, avatarAccess_1.privateNames)((_b = event.data) === null || _b === void 0 ? void 0 : _b.after.data());
+    const sourceKeys = ['userId', 'isPublic', 'deleting', 'nickname', 'firstName', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline.explorerVisible', 'training.heroVideoUrl'];
+    const sourceChanged = sourceKeys.some(k => { var _a, _b; return JSON.stringify((_a = event.data) === null || _a === void 0 ? void 0 : _a.before.get(k)) !== JSON.stringify((_b = event.data) === null || _b === void 0 ? void 0 : _b.after.get(k)); });
+    if (JSON.stringify(oldNames) !== JSON.stringify(newNames) || (sourceChanged && (((_c = event.data) === null || _c === void 0 ? void 0 : _c.before.get('isPublic')) !== true || ((_d = event.data) === null || _d === void 0 ? void 0 : _d.after.get('isPublic')) !== true))) {
+        const db = admin.firestore();
+        await db.runTransaction(async (tx) => {
+            var _a;
+            const avatar = await tx.get(db.collection('avatars').doc(id));
+            const names = (0, avatarAccess_1.privateNames)(avatar.data()), index = db.collection('privateAvatarNames').doc(id);
+            if (names.length)
+                tx.set(index, { names });
+            else
+                tx.delete(index);
+            tx.set(avatar.ref.collection('accessState').doc('current'), { sourceRevision: (_a = avatar.updateTime) !== null && _a !== void 0 ? _a : null }, { merge: true });
+        });
+    }
+    const before = projectPublicAvatar(id, (_e = event.data) === null || _e === void 0 ? void 0 : _e.before.data(), true);
+    const after = projectPublicAvatar(id, (_f = event.data) === null || _f === void 0 ? void 0 : _f.after.data(), true);
     const playbackChanged = before && after && JSON.stringify(projectChatPlayback(event.data.before.data())) !==
         JSON.stringify(projectChatPlayback(event.data.after.data()));
     if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged) {

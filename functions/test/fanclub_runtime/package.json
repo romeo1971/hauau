@@ -1,0 +1,1 @@
+{"name":"hauau-fanclub-emulator-tests","private":true,"main":"index.cjs","engines":{"node":"22"},"dependencies":{"firebase-admin":"*","firebase-functions":"*"}}

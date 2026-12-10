@@ -78,7 +78,12 @@ async function authorizeAvatar(req, res, claimedUid, id, publicChat = false) {
         res.sendStatus(403);
         return null;
     }
-    const avatar = await admin.firestore().collection('avatars').doc(id).get();
+    const db = admin.firestore(), root = db.collection('avatars').doc(id);
+    const [avatar, member, erasure] = await db.getAll(root, root.collection('avatarMembers').doc(user.uid), db.doc('accountErasures/' + user.uid));
+    if (member.get('blocked') === true || erasure.exists) {
+        res.sendStatus(403);
+        return null;
+    }
     if (!avatar.exists || avatar.get('deleting') === true ||
         (avatar.get('userId') !== user.uid && !(publicChat && ((_a = user.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) !== 'anonymous' && await (0, avatarPublication_1.privateChatDeadline)(avatar)))) {
         res.sendStatus(403);

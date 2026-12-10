@@ -34,6 +34,8 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.deleteOwnedAvatar = void 0;
+exports.removeChatMemory = removeChatMemory;
+exports.eraseOwnedAvatar = eraseOwnedAvatar;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const pinecone_1 = require("@pinecone-database/pinecone");
@@ -109,12 +111,20 @@ async function removeMemory(uid, id, pinecone, indexes) {
 exports.deleteOwnedAvatar = (0, https_1.onCall)({
     region: 'us-central1', timeoutSeconds: 540, secrets: ['PINECONE_API_KEY'],
 }, async ({ auth, data }) => {
-    var _a, _b, _c;
     const id = data === null || data === void 0 ? void 0 : data.avatarId, uid = auth === null || auth === void 0 ? void 0 : auth.uid;
     if (!uid)
         throw new https_1.HttpsError('unauthenticated', 'Sign in first.');
     if (!(0, mediaPricing_1.validMediaId)(id))
         throw new https_1.HttpsError('invalid-argument', 'Invalid avatar.');
+    return eraseOwnedAvatar(uid, id);
+});
+async function removeChatMemory(uid, id) {
+    var _a;
+    const pc = new pinecone_1.Pinecone({ apiKey: process.env.PINECONE_API_KEY });
+    await removeMemory(uid, id, pc, new Set((_a = (await pc.listIndexes()).indexes) === null || _a === void 0 ? void 0 : _a.map(index => index.name)));
+}
+async function eraseOwnedAvatar(uid, id) {
+    var _a, _b, _c;
     const db = admin.firestore();
     const root = db.collection('avatars').doc(id);
     const done = await db.runTransaction(async (tx) => {
@@ -172,8 +182,9 @@ exports.deleteOwnedAvatar = (0, https_1.onCall)({
         await db.recursiveDelete(collection);
     const bucket = admin.storage().bucket();
     await bucket.deleteFiles({ prefix: 'avatars/' + id + '/' });
+    await Promise.all(['fanMedia/', 'fanUploads/'].map(prefix => bucket.deleteFiles({ prefix: prefix + id + '/' })));
     // A minimal marker prevents a late retry or legacy mapping from claiming this ID.
     await root.set({ deletionReceipt: (0, mediaPricing_1.mediaKey)([uid, id]) });
     return { deleted: true };
-});
+}
 //# sourceMappingURL=avatarDeletion.js.map

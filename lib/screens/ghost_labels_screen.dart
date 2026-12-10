@@ -512,107 +512,187 @@ class _GhostSubmissionState extends State<_GhostSubmission> {
     }
   }
 
+  InputDecoration field(String key) => InputDecoration(
+    labelText: _t(context, key),
+    enabledBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(12),
+      borderSide: const BorderSide(color: Colors.white24),
+    ),
+    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15),
+  );
+
+  Future<void> pickRelease() async {
+    final now = DateTime.now();
+    final tomorrow = DateTime(now.year, now.month, now.day + 1);
+    final date = await showDatePicker(
+      context: context,
+      initialDate: release != null && !release!.isBefore(tomorrow)
+          ? release
+          : tomorrow,
+      firstDate: tomorrow,
+      lastDate: DateTime(9999),
+    );
+    if (mounted && date != null) setState(() => release = date);
+  }
+
   @override
   Widget build(BuildContext c) => Scaffold(
     appBar: AppBar(title: Text(_t(c, 'ghost.submit'))),
     body: ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
       children: [
-        DropdownButton<AvatarMedia>(
-          value: file,
+        DropdownButtonFormField<AvatarMedia>(
+          initialValue: file,
+          decoration: field('campaignShop.oneFile'),
           isExpanded: true,
-          items: widget.files
-              .map(
-                (v) => DropdownMenuItem(
-                  value: v,
-                  child: Text(
-                    v.originalFileName ?? v.id,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+          items: [
+            for (final media in widget.files)
+              DropdownMenuItem(
+                value: media,
+                child: Text(
+                  media.originalFileName ?? media.id,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
-              )
-              .toList(),
+              ),
+          ],
           onChanged: busy
               ? null
-              : (v) {
-                  if (v != null)
-                    setState(() {
-                      file = v;
-                      cash = false;
-                      rights = false;
-                    });
+              : (value) {
+                  if (value == null || value == file) return;
+                  setState(() {
+                    file = value;
+                    cash = false;
+                    rights = false;
+                  });
                 },
         ),
         for (final entry in [
           (artist, 'ghost.artist'),
           (title, 'circles.title'),
-          (points, 'circles.credits'),
-        ])
+        ]) ...[
+          const SizedBox(height: 16),
           TextField(
             controller: entry.$1,
             enabled: !busy,
             onChanged: (_) => setState(() {}),
-            keyboardType: entry.$1 == points ? TextInputType.number : null,
-            decoration: InputDecoration(labelText: _t(c, entry.$2)),
+            textInputAction: TextInputAction.next,
+            decoration: field(entry.$2),
           ),
-        if (file.type == AvatarMediaType.document)
+        ],
+        if (file.type == AvatarMediaType.document) ...[
+          const SizedBox(height: 16),
           TextField(
             controller: edition,
             enabled: !busy,
             maxLines: 5,
-            decoration: InputDecoration(labelText: _t(c, 'ghost.neutralText')),
+            decoration: field('ghost.neutralText'),
           ),
-        ListTile(
-          title: Text(_t(c, 'release.date')),
-          subtitle: release == null
-              ? null
-              : Text(
-                  '${_date(c, release!.millisecondsSinceEpoch)} ${release!.timeZoneName}',
+        ],
+        const SizedBox(height: 20),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final paired =
+                constraints.maxWidth >= 350 &&
+                MediaQuery.textScalerOf(context).scale(16) <= 19;
+            final material = MaterialLocalizations.of(context);
+            return Wrap(
+              spacing: 12,
+              runSpacing: 16,
+              children: [
+                SizedBox(
+                  width: paired
+                      ? (constraints.maxWidth - 12) * .55
+                      : constraints.maxWidth,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: busy ? null : pickRelease,
+                    child: InputDecorator(
+                      decoration: field('ghost.releaseDate').copyWith(
+                        suffixIcon: const Icon(
+                          Icons.calendar_today_outlined,
+                          size: 19,
+                        ),
+                      ),
+                      child: Text(
+                        release == null
+                            ? material.dateHelpText
+                            : '${material.formatCompactDate(release!)} · ${release!.timeZoneName}',
+                      ),
+                    ),
+                  ),
                 ),
-          trailing: const Icon(Icons.calendar_month),
-          onTap: busy
-              ? null
-              : () async {
-                  final now = DateTime.now(),
-                      tomorrow = DateTime(now.year, now.month, now.day + 1);
-                  final date = await showDatePicker(
-                    context: c,
-                    initialDate: release ?? tomorrow,
-                    firstDate: tomorrow,
-                    lastDate: DateTime(9999),
-                  );
-                  if (mounted && date != null) setState(() => release = date);
-                },
+                SizedBox(
+                  width: paired
+                      ? (constraints.maxWidth - 12) * .45
+                      : min(200.0, constraints.maxWidth),
+                  child: DropdownButtonFormField<int>(
+                    initialValue: weeks,
+                    isExpanded: true,
+                    decoration: field('ghost.leadWeeks'),
+                    items: [
+                      for (final value in [1, 2, 3, 4])
+                        DropdownMenuItem(value: value, child: Text('$value')),
+                    ],
+                    onChanged: busy
+                        ? null
+                        : (value) {
+                            if (value != null) setState(() => weeks = value);
+                          },
+                  ),
+                ),
+              ],
+            );
+          },
         ),
-        DropdownButton<int>(
-          value: weeks,
-          items: [
-            for (final v in [1, 2, 3, 4])
-              DropdownMenuItem(
-                value: v,
-                child: Text('$v ${_t(c, 'adminGifts.weeks')}'),
-              ),
-          ],
-          onChanged: busy ? null : (v) => setState(() => weeks = v!),
+        const Divider(height: 36),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 200),
+            child: TextField(
+              controller: points,
+              enabled: !busy,
+              keyboardType: TextInputType.number,
+              onChanged: (_) => setState(() {}),
+              decoration: field('circles.credits'),
+            ),
+          ),
         ),
-        if (canSell)
+        if (canSell) ...[
+          const SizedBox(height: 12),
           SwitchListTile(
+            contentPadding: EdgeInsets.zero,
             value: cash,
             onChanged: busy
                 ? null
-                : (v) => setState(() {
-                    cash = v;
+                : (value) => setState(() {
+                    cash = value;
                     rights = false;
                   }),
-            title: Text(
-              '${_t(c, "campaignShop.paymentMethod")} · ${NumberFormat.simpleCurrency(locale: Localizations.localeOf(c).toLanguageTag(), name: "EUR").format(cents / 100)}',
+            title: Text(_t(c, 'ghost.cashSale')),
+            subtitle: Text(
+              NumberFormat.simpleCurrency(
+                locale: Localizations.localeOf(c).toLanguageTag(),
+                name: 'EUR',
+              ).format(cents / 100),
             ),
           ),
+        ],
+        const Divider(height: 28),
         CheckboxListTile(
+          controlAffinity: ListTileControlAffinity.leading,
+          contentPadding: EdgeInsets.zero,
           value: rights,
-          onChanged: busy ? null : (v) => setState(() => rights = v == true),
-          title: Text(_t(c, cash ? 'ghost.cashRights' : 'ghost.rights')),
+          onChanged: busy
+              ? null
+              : (value) => setState(() => rights = value == true),
+          title: Text(
+            _t(c, cash ? 'ghost.cashRights' : 'ghost.rights'),
+            style: Theme.of(c).textTheme.bodyMedium,
+          ),
         ),
+        const SizedBox(height: 16),
         FilledButton(
           onPressed:
               busy ||

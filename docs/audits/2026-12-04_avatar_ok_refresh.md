@@ -1,5 +1,15 @@
 # 100% Avatar OK refresh
 
+## 8. Dezember 2026 · Hero-Foto nach einer Pause
+
+Die Messung in diesem Abschnitt erfasste das richtige Galeriefoto als verkleinerte Vorschau. Die spätere Prüfung der Originalauflösung und der heutige Stand der Avatarliste stehen im [Tagesprotokoll vom 8. Dezember](2026-12-08_hauau_fehler_und_pruefstand.md).
+
+Beim angemeldeten Refresh kannte die App die URL des zuletzt sichtbaren Galeriefotos. Eine vorbereitete Vorschau für die einzelnen Galeriefotos verwendete bisher nur der Gast-Feed. Beim direkten Aufruf eines Avatars mit Video konnte außerdem die Suche nach lokalen Videodaten die Übergabe der bestätigten Fotoseite verzögern. Der gespeicherte Wiedergabestand ist für 48 Stunden gültig.
+
+Die angemeldete Galerie verwendet beim Vorladen und Anzeigen dieselbe Bildquelle. Beim Neuladen dekodiert die Startansicht das zuletzt gewählte Foto, während der Feed seine öffentliche Version bestätigt. Sobald die Bestätigung vorliegt, kann die Startansicht das Foto zeichnen. Der Test für einen Versionswechsel prüft, dass die alte Vorschau verworfen wird.
+
+**Lokaler Browsertest mit Struppi.** Der angemeldete Tab blieb 10 Minuten und 38 Sekunden ohne Bedienung. Beim anschließenden Refresh meldete der Browser den ersten Bildaufbau und die Darstellung des Hero-Fotos jeweils bei 96 ms ab Navigationsbeginn. Die Bildquelle entsprach der letzten Auswahl vor dem Refresh. Screenshots unmittelbar davor und während des Starts zeigten dasselbe Motiv. Beim direkten Wiederholen vor der Pause lag der erste Bildaufbau bei 68 ms. Die Messung gilt für den offenen Tab mit warmem Cache.
+
 ## Gültige Referenz · 4. Dezember 2026 · `release-1482872328`
 
 **Vom Nutzer im angemeldeten Browser bestätigt: „OK der refresh GEHT jetzt wieder“.** Diese Freigabe gilt für die lokale Vorschau mit Struppi. Für die Wiederherstellung des heutigen Endstands gilt diese Buildkennung. Die älteren Kennungen weiter unten beschreiben die Vorgeschichte.
@@ -120,3 +130,25 @@ Die Avatarseite setzt `CommunityActions` jetzt zusammen mit dem Avatarinhalt in 
 ### Weißer Button „Als Verkäufer verbinden“
 
 Der Bestätigungsbutton im Verkäuferdialog der Mediengalerie übernahm den dunklen Hintergrund des Button-Themes. In `MediaRights.ensureSeller` erhält dieser Button jetzt ausdrücklich eine weiße Fläche. Eine `ShaderMask` zeichnet die Beschriftung mit `AppColors.brandAccentGradient` in Pink und Türkis. Bei der lokalen Sichtprüfung wurde der Dialog über „Verkaufsrechte für diese Datei bestätigen“ geöffnet. Der weiße Button mit Verlaufsschrift war sichtbar, und „Abbrechen“ führte zurück zur Mediengalerie. [Verkäuferdialog](../../lib/services/media_rights.dart)
+
+## 7. Dezember 2026 · Direkter Refresh der Favoriten und erster Klick
+
+Für die Prüfung im angemeldeten Browser zuerst die Favoritenliste mit einem vorhandenen Eintrag öffnen. Direkt auf `/#/favorites` neu laden und die Karte antippen, sobald sie erscheint. Name, Porträt und Stern müssen beim warmen Refresh bereits sichtbar sein. Während Flutter startet, öffnet derselbe Tipp die bestätigte öffentliche Avataransicht. Mit Browser-Zurück wieder zur Liste wechseln und denselben Eintrag erneut öffnen. Der Tabwechsel aus der Startseite ist ein eigener Prüffall.
+
+Die Liste übernimmt die zuvor sichtbare Seite beim Neuladen im selben Tab und derselben Anmeldung. Öffentliche Profile werden bei passender bestätigter Verzeichnisrevision wiederverwendet. Private Einträge erhalten ihren Namen erst nach der aktuellen Zugangsprüfung. Beim Öffnen eines öffentlichen Videos übernimmt die Avataransicht den vorbereiteten Player. Die Regressionstests prüfen die Wiederverwendung des Players, den Entzug der Veröffentlichung und die Trennung nach Konto, Anmeldung und Revision. [Browserlogik](../../test/guest_share_return.cjs) · [Sitzungsdaten](../../test/owner_start_session_test.dart)
+
+**Beschriftung.** Beim direkten Favoritenstart lädt Hauau den gewählten Sprachkatalog parallel zur Initialisierung. Die erste Flutter-Ansicht verwendet diesen Katalog. Die frühe Webansicht und die interaktive Karte zeichnen den Namen mit demselben Browser-Schriftstil. Im angemeldeten Codex-Browser stand „Struppi“ vor und nach der Übergabe bei x = 119,5 und y = 87 CSS-Pixeln. Die Textbreite betrug in beiden Ansichten 51,92 CSS-Pixel bei 14 px Plus Jakarta Sans, Gewicht 600. Die beobachteten Navigationsbeschriftungen und die Überschrift waren auf Deutsch.
+
+**Früherer Zwischenstand vom 7. Dezember.** Dieser Stand verwendete beim Refresh ein gespeichertes Videobild und bei der Übergabe an Flutter eine Bildkopie. Das widersprach dem abgenommenen Stand `release-1482872328`. Die erste Aufnahme nach 194 ms erfasste den Übergang zwischen den Dokumenten nur teilweise. Die folgende Messung ersetzt diese Prüfung.
+
+**Erster Tipp während des Ladens.** Beim Verlassen der Liste räumt sie ihre HTML-Startansicht selbst weg. Zuvor konnte sie nach einem frühen Tipp über dem bereits laufenden Avatar stehen bleiben. Im abschließenden lokalen Durchlauf öffnete der erste Tipp auf „Struppi“ direkt nach dem Favoriten-Refresh die sichtbare Avataransicht mit Bild, Beschriftung und Bedienelementen. Beim anschließenden direkten Avatar-Refresh zeigte die erste Aufnahme nach 231 ms diese Elemente erneut. Die Wiedergabe lief anschließend weiter. [Favoritenansicht](../../lib/screens/favorites_screen.dart)
+
+## 7. Dezember 2026 · Bewegtes Bild beim Refresh und Auswahl unter „Meine Avatare“
+
+Beim warmen Refresh einer laufenden öffentlichen Avataransicht stellt Hauau die Videoquelle und die Wiedergabeposition wieder her. Beim Verlassen erstellt der Webstart kein Standbild. Ein älteres gespeichertes Videobild bleibt beim Refresh unbenutzt. Flutter übernimmt das laufende Videoelement direkt. Grundlage ist der [gesicherte Referenzstand](referenzen/avatar-refresh-1482872328/quellstand.zip).
+
+Im angemeldeten lokalen Codex-Browser zeigte der vorherige Stand nach 65–68 ms ein Standbild. Gemessen wurde anschließend vom letzten präsentierten Frame des alten Dokuments bis zum ersten Frame mit veränderter Medienzeit im neuen Dokument. Drei warme Wiederholungen mit der Korrektur ergaben 47, 66 und 125 ms. Beim ersten Laden über die Buildgrenze hinweg waren es 173 ms. Die drei Übergaben an Flutter lagen bei 33–34 ms. Die Frame-Callbacks messen die Präsentation im Browser. Eine lückenlose Ausgabe jedes physischen Bildschirmframes ist damit nicht belegt.
+
+Nach dem Öffnen von „Meine Avatare“ führt das Porträt eines öffentlichen Avatars zur Startseite mit dem gewählten Avatar. Beim Test mit Struppi blieben die Videoquelle und der Fotoumschalter erhalten. Das Home-Symbol war aktiv. Nach einem direkten Refresh der Liste führte der erste Klick ebenfalls zu `#/home`. Browser-Zurück führte wieder zu „Meine Avatare“. Bei einem Avatar außerhalb der geladenen Verzeichnisseite öffnet Hauau seinen gezielten Feed-Eintrag.
+
+Der private Testavatar öffnete sich über sein Porträt mit laufendem Video und aktivem Home-Symbol. Ein direkter Refresh stellte die Vorschau aus dem bestätigten eigenen Avatar wieder her. Geprüft wurde diese Variante mit lokalem Auth- und Firestore-Emulator. Ein zweites angemeldetes Testkonto öffnete dieselbe URL und sah die Passwortabfrage. Das private Video war in diesem Konto nicht sichtbar. Die Rollen- und Zugangsantworten der Cloud Functions waren simuliert. Struppis Veröffentlichung wurde für die Prüfung nicht geändert.

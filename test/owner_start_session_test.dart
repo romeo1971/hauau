@@ -87,6 +87,43 @@ void main() {
     now = DateTime.utc(2026);
   });
 
+  test('favorite rows require the same publication, account and sign-in', () {
+    final session = bind(alice);
+    final rows = {
+      'card': {'id': 'card', 'isPublic': true},
+    };
+    session.rememberFavoriteProfiles('revision-one', rows);
+    expect(bind(alice).favoriteProfiles('revision-one'), rows);
+    expect(session.favoriteProfiles('revision-two'), isEmpty);
+    for (final other in [bob, again, otherProject]) {
+      current = other;
+      expect(session.favoriteProfiles('revision-one'), isEmpty);
+      expect(bind(other).favoriteProfiles('revision-one'), isEmpty);
+    }
+  });
+
+  test('paging and returning keep confirmed favorites for this login', () {
+    final session = bind(alice);
+    final ids = List.generate(12, (i) => 'avatar-$i');
+    session.rememberFavoriteIds(ids);
+    for (final page in [ids.take(10), ids.skip(10)]) {
+      session.rememberFavoriteProfiles('v1', {
+        for (final id in page) id: {'id': id, 'isPublic': true},
+      });
+    }
+    final restored = bind(alice);
+    expect(restored.favoriteIds, ids);
+    expect(restored.favoriteProfiles('v1').keys, ids);
+    restored.rememberFavoriteProfiles('v2', {
+      ids.last: {'id': ids.last, 'isPublic': true},
+    });
+    expect(restored.favoriteProfiles('v2').keys, [ids.last]);
+    expect(restored.favoriteProfiles('v1'), isEmpty);
+    current = bob;
+    expect(restored.favoriteIds, isNull);
+    expect(bind(bob).favoriteProfiles('v2'), isEmpty);
+  });
+
   test(
     'only a missing video reopens the optional guide, regardless of the voice',
     () {
@@ -146,6 +183,34 @@ void main() {
       reloaded.saveList([]);
       expect(writes, hasLength(2));
       expect(portraitEntries(alice), isEmpty);
+    },
+  );
+
+  test(
+    'a reconnect reuses only portraits confirmed for the same login and URL',
+    () {
+      final session = bind(alice);
+      final first = avatar('alice').copyWith(imageUrls: ['photo-one']);
+      final second = first.copyWith(id: 'second', imageUrls: ['photo-two']);
+      session.saveList([first, second]);
+      for (final card in [first, second]) {
+        tab[OwnerAvatarRow.live(card).photoKey(alice)!] =
+            'data:image/webp;base64,AQID';
+      }
+
+      now = now.add(const Duration(hours: 4));
+      session.clear(keepListPortraits: true);
+      expect(session.listPortrait(first.id), isNull);
+      expect(session.listPortrait(second.id), isNull);
+      current = bob;
+      expect(bind(bob).listPortrait(first.id), isNull);
+      current = alice;
+      session.saveList([
+        first,
+        second.copyWith(imageUrls: ['new-photo']),
+      ]);
+      expect(session.listPortrait(first.id)?.bytes, [1, 2, 3]);
+      expect(session.listPortrait(second.id), isNull);
     },
   );
 

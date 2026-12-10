@@ -31,12 +31,14 @@ class DeferredRoute {
     BuildContext context, {
     WidgetBuilder? builder,
     Widget? loading,
+    bool inline = false,
     VoidCallback? onLoadError,
   }) => _DeferredPage(
     key: ObjectKey(this),
     route: this,
     builder: builder ?? _builder,
     loading: loading,
+    inline: inline,
     onLoadError: onLoadError,
   );
 }
@@ -47,12 +49,14 @@ class _DeferredPage extends StatefulWidget {
     required this.route,
     required this.builder,
     this.loading,
+    required this.inline,
     this.onLoadError,
   });
 
   final DeferredRoute route;
   final WidgetBuilder builder;
   final Widget? loading;
+  final bool inline;
   final VoidCallback? onLoadError;
 
   @override
@@ -73,25 +77,24 @@ class _DeferredPageState extends State<_DeferredPage> {
         if (snapshot.hasError) widget.onLoadError?.call();
         if (!snapshot.hasError && widget.loading != null)
           return widget.loading!;
-        return Scaffold(
-          body: Center(
-            child:
-                snapshot.connectionState == ConnectionState.done &&
-                    snapshot.hasError
-                ? IconButton(
-                    tooltip: MaterialLocalizations.of(
-                      context,
-                    ).refreshIndicatorSemanticLabel,
-                    icon: const Icon(Icons.refresh, color: AppColors.lightBlue),
-                    onPressed: () {
-                      setState(() {
-                        _loading = widget.route._ensureLoaded();
-                      });
-                    },
-                  )
-                : const CircularProgressIndicator(color: AppColors.lightBlue),
-          ),
+        final indicator = Center(
+          child:
+              snapshot.connectionState == ConnectionState.done &&
+                  snapshot.hasError
+              ? IconButton(
+                  tooltip: MaterialLocalizations.of(
+                    context,
+                  ).refreshIndicatorSemanticLabel,
+                  icon: const Icon(Icons.refresh, color: AppColors.lightBlue),
+                  onPressed: () {
+                    setState(() {
+                      _loading = widget.route._ensureLoaded();
+                    });
+                  },
+                )
+              : const CircularProgressIndicator(color: AppColors.lightBlue),
         );
+        return widget.inline ? indicator : Scaffold(body: indicator);
       },
     );
   }

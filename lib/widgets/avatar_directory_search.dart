@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../models/avatar_data.dart';
+import '../screens/private_avatar_screen.dart';
 import '../services/localization_service.dart';
 import '../services/public_avatar_service.dart';
 import 'avatar_bookmark.dart';
@@ -27,13 +28,28 @@ class _AvatarDirectorySearchState extends State<AvatarDirectorySearch> {
   final _query = TextEditingController();
   String _term = '';
   PublicAvatarPages? _pages;
+  Future<List<dynamic>>? _private;
 
   void _search(String value) {
     final term = value.trim().toLowerCase();
-    if (term == _term) return;
     setState(() {
       _term = term;
       _pages = term.isEmpty ? null : PublicAvatarService.searchNames(term);
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      _private =
+          term.isEmpty ||
+              FirebaseAuth.instance.currentUser?.isAnonymous != false
+          ? null
+          : Future.delayed(const Duration(milliseconds: 300), () async {
+              if (!mounted ||
+                  _query.text != value ||
+                  FirebaseAuth.instance.currentUser?.uid != uid)
+                return <dynamic>[];
+              final response = await avatarAccess('', 'search', {
+                'name': value.trim(),
+              });
+              return response['items'] as List;
+            });
     });
   }
 
@@ -88,6 +104,25 @@ class _AvatarDirectorySearchState extends State<AvatarDirectorySearch> {
                       ),
                   ],
                 ),
+                if (_private != null)
+                  Flexible(
+                    child: FutureBuilder<List<dynamic>>(
+                      key: ValueKey(_query.text),
+                      future: _private,
+                      builder: (context, snapshot) => ListView(
+                        shrinkWrap: true,
+                        children: [
+                          for (final hit in snapshot.data ?? const [])
+                            ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.lock_outline),
+                              title: Text(hit['name']),
+                              onTap: () => widget.onSelect(hit['id']),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
                 if (pages != null)
                   Flexible(
                     child: StreamBuilder<List<AvatarData>?>(

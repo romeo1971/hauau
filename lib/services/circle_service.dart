@@ -19,11 +19,53 @@ class CircleService {
   })?
   _playback;
 
-  void forgetPlayback() => _playback = null;
+  final _replayPositions = <(String?, String, String, String), int>{};
+
+  int replayPosition(String id, String revision, String version) =>
+      _replayPositions[(currentUid, id, revision, version)] ?? 0;
+
+  void rememberReplay(
+    String id,
+    String revision,
+    String version,
+    int position,
+  ) {
+    final key = (currentUid, id, revision, version);
+    _replayPositions.remove(key);
+    if (position <= 0) return;
+    if (_replayPositions.length >= 8)
+      _replayPositions.remove(_replayPositions.keys.first);
+    _replayPositions[key] = position;
+  }
+
+  void forgetPlayback() {
+    _playback = null;
+    _replayPositions.clear();
+  }
 
   String? get currentUid => FirebaseAuth.instance.currentUser?.uid;
+  final _progress = <String, Future<CircleRow>>{};
 
-  Future<CircleRow> call(String action, [CircleRow fields = const {}]) async {
+  Future<CircleRow> call(String action, [CircleRow fields = const {}]) {
+    final scope = '${currentUid}/${fields['circleId']}/${fields['revision']}';
+    final pending = _progress[scope];
+    if (action == 'open' && pending != null) {
+      return pending.then(
+        (_) => _request(action, fields),
+        onError: (Object _) => _request(action, fields),
+      );
+    }
+    final result = _request(action, fields);
+    if (action == 'progress') {
+      _progress[scope] = result;
+      result.whenComplete(() {
+        if (identical(_progress[scope], result)) _progress.remove(scope);
+      }).ignore();
+    }
+    return result;
+  }
+
+  Future<CircleRow> _request(String action, CircleRow fields) async {
     final user = currentUid;
     final cached = _playback;
     final now = DateTime.now();

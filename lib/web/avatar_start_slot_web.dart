@@ -8,7 +8,7 @@ void Function() onAvatarSlotReady(
   web.Element element,
   void Function() attach,
 ) {
-  final cover = element.closest('#home-start');
+  final cover = element.closest('#home-start,#private-gallery-start');
   late final web.ResizeObserver layout;
   late final JSFunction handoff;
   var finished = false;

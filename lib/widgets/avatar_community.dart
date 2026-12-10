@@ -13,6 +13,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/localization_service.dart';
+import '../services/feed_count_window.dart';
 import '../services/ghost_avatar_share.dart';
 import '../screens/auth_screen.dart' show AuthScreen;
 import '../web/web_helpers.dart' as web;
@@ -77,11 +78,19 @@ Future<void> _login(BuildContext context, {bool forHeart = false}) async {
   );
 }
 
+typedef SwipeCaption = ({String heading, String bio});
+typedef SwipeCaptionSource = ({
+  ValueListenable<String?> visibleId,
+  SwipeCaption? Function(String id) read,
+});
+
 class CommunityActions extends StatefulWidget {
   const CommunityActions({
     super.key,
     required this.avatarId,
     required this.heading,
+    this.inHomeFeed = false,
+    this.swipeCaption,
     required this.bio,
     required this.onPanel,
     required this.onComposerReturn,
@@ -91,27 +100,36 @@ class CommunityActions extends StatefulWidget {
     required this.socialButton,
     required this.fanclubButton,
     required this.privateChat,
+    this.privateVisitor = false,
     required this.openTimeline,
     required this.openFanclub,
   });
+  final bool privateVisitor;
   static const double captionHeight = 78;
   final String avatarId, heading, bio;
-  final VoidCallback openTimeline, openFanclub;
+  final bool inHomeFeed;
+  final SwipeCaptionSource? swipeCaption;
+  final VoidCallback? openTimeline, openFanclub;
   final bool privateChat;
-  final Widget timeline, socialButton, fanclubButton;
+  final Widget? timeline, socialButton, fanclubButton;
   final Widget? whiteLabels;
   final AvatarFavoriteButton favorite;
   final ValueChanged<bool> onPanel;
-  final VoidCallback onComposerReturn;
+  final VoidCallback? onComposerReturn;
   @override
   State<CommunityActions> createState() => _CommunityActionsState();
 }
 
 class _CommunityActionsState extends State<CommunityActions> {
-  static final _source = web.publicCommunityDocument().then<String>(
-    (html) =>
-        html ?? rootBundle.loadString('assets/community/avatar_panel_v3.html'),
-  );
+  static String? _loadedDocument;
+  static final _source = web
+      .publicCommunityDocument()
+      .then<String>(
+        (html) =>
+            html ??
+            rootBundle.loadString('assets/community/avatar_panel_v3.html'),
+      )
+      .then((html) => _loadedDocument = html);
   late final _ref = _feed(widget.avatarId);
   final _viewer = FirebaseAuth.instance.currentUser;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _summary, _heart;
@@ -350,7 +368,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         _composerReturn?.dispose();
         _composerReturn = null;
         if (!mounted) return;
-        if (returningFromComposer && _current) widget.onComposerReturn();
+        if (returningFromComposer && _current) widget.onComposerReturn?.call();
         widget.onPanel(false);
         if (!_visible) _stopDiscussion();
         setState(() {
@@ -426,9 +444,9 @@ class _CommunityActionsState extends State<CommunityActions> {
       if (!_current) throw StateError('Session ended');
       switch (m['action']) {
         case 'timeline':
-          if (!_expanded && !widget.privateChat) widget.openTimeline();
+          if (!_expanded && !widget.privateChat) widget.openTimeline?.call();
         case 'fanclub':
-          if (!_expanded && !widget.privateChat) widget.openFanclub();
+          if (!_expanded && !widget.privateChat) widget.openFanclub?.call();
         case 'ready':
           break;
         case 'favorite':
@@ -536,6 +554,21 @@ class _CommunityActionsState extends State<CommunityActions> {
           }
         case 'retry':
           if (_open && _visible) _readRows();
+        case 'report':
+          if (!_signed || !_open || !_visible)
+            throw StateError('Discussion closed');
+          await FirebaseFunctions.instance
+              .httpsCallable('moderateAvatar')
+              .call({
+                'avatarId': widget.avatarId,
+                'kind': 'text',
+                'id': m['row'],
+                'action': 'report',
+              });
+          if (mounted && _current)
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(_label(context, 'access.reportSent'))),
+            );
         case 'heart':
         case 'comment':
           if (!_signed || _data == null) throw StateError('Sign in');
@@ -655,6 +688,7 @@ class _CommunityActionsState extends State<CommunityActions> {
       'commentsLoading': loc.t('campaignAdmin.previewLoading'),
       'commentAnonymous': loc.t('feed.member'),
       'commentReplyAction': loc.t('feed.reply'),
+      'reportComment': loc.t('access.report'),
       'likeListing': loc.t('feed.heart'),
       'unlikeListing': loc.t('feed.heart'),
       'commentsEmpty': loc.t('sharedMoments.empty'),
@@ -681,22 +715,35 @@ class _CommunityActionsState extends State<CommunityActions> {
             'login': owner.login,
           });
     final favoriteColors = AvatarFavoriteButton.gradientOf(context).colors;
+    final swipeCounts =
+        _data == null &&
+            !widget.privateChat &&
+            (widget.inHomeFeed || widget.swipeCaption != null)
+        ? FeedCountWindow.read(widget.avatarId, private: widget.privateVisitor)
+        : null;
     String cssColor(Color color) =>
         '#${color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
     final state = {
       'ready': !_signed || _data != null,
+      'privateVisitor': widget.privateVisitor,
+      'previewOnly': _data == null,
       'panel': _panel,
       'bio': widget.bio,
       'compactType': MediaQuery.sizeOf(context).width > 600,
       'open': _open,
       'privateChat': widget.privateChat,
-      'visible': _visible,
+      'visible': _data == null || _visible,
       'signedIn': _signed,
       'compose': _data?['compose'] != false,
       'heading': widget.heading,
       'initial': _viewer?.displayName ?? '',
       'hearts': _data == null ? null : (_data!['hearts'] ?? 0),
-      'count': _data?['comments'] ?? 0,
+      'count': _data == null ? null : (_data!['comments'] ?? 0),
+      if (swipeCounts != null)
+        'swipeCounts': {
+          'hearts': swipeCounts.hearts,
+          'comments': swipeCounts.comments,
+        },
       'liked': _liked == true,
       'favoriteStart': cssColor(favoriteColors.first),
       'favoriteEnd': cssColor(favoriteColors.last),
@@ -710,33 +757,57 @@ class _CommunityActionsState extends State<CommunityActions> {
     };
     return FutureBuilder(
       future: _source,
+      initialData: _loadedDocument,
       builder: (context, snap) {
         final html = snap.data;
+        final homeCaption =
+            (widget.inHomeFeed || widget.swipeCaption != null) &&
+            supportsHomeCaption;
+        Widget caption(String? id) {
+          final preview = id != null && id != widget.avatarId
+              ? widget.swipeCaption?.read(id)
+              : null;
+          if (preview == null &&
+              widget.heading.isEmpty &&
+              widget.bio.isEmpty &&
+              !widget.privateVisitor) {
+            return const SizedBox.shrink();
+          }
+          return Offstage(
+            offstage: _expanded,
+            child: CommunitySurface(
+              htmlSource: html ?? '',
+              homeCaption: homeCaption,
+              captionAvatar: widget.avatarId,
+              state: jsonEncode({
+                'captionOnly': true,
+                'heading': preview?.heading ?? widget.heading,
+                'bio': preview?.bio ?? widget.bio,
+                'lang': loc.activeCode,
+                'rtl': Directionality.of(context) == TextDirection.rtl,
+                'compactType': MediaQuery.sizeOf(context).width > 600,
+                'labels': {'captionMore': mat.moreButtonTooltip},
+              }),
+              onMessage: preview == null ? _message : (_) async => '{}',
+            ),
+          );
+        }
+
+        final source = widget.swipeCaption;
         return Stack(
           children: [
-            if (html != null && widget.bio.isNotEmpty && !widget.privateChat)
+            if ((homeCaption || html != null) && !widget.privateChat)
               PositionedDirectional(
                 start: 0,
                 end: 60,
                 bottom: 0,
                 height: CommunityActions.captionHeight,
-                child: Offstage(
-                  offstage: _expanded,
-                  child: CommunitySurface(
-                    htmlSource: html,
-                    captionAvatar: widget.avatarId,
-                    state: jsonEncode({
-                      'captionOnly': true,
-                      'heading': widget.heading,
-                      'bio': widget.bio,
-                      'lang': loc.activeCode,
-                      'rtl': Directionality.of(context) == TextDirection.rtl,
-                      'compactType': MediaQuery.sizeOf(context).width > 600,
-                      'labels': {'captionMore': mat.moreButtonTooltip},
-                    }),
-                    onMessage: _message,
-                  ),
-                ),
+                child: source == null
+                    ? caption(null)
+                    : ValueListenableBuilder<String?>(
+                        valueListenable: source.visibleId,
+                        builder: (_, id, _) => caption(id),
+                      ),
               ),
             PositionedDirectional(
               key: const ValueKey('avatar-action-rail'),
@@ -754,9 +825,11 @@ class _CommunityActionsState extends State<CommunityActions> {
                 children: [
                   if (!_expanded && widget.whiteLabels != null)
                     SizedBox.square(dimension: 48, child: widget.whiteLabels),
-                  if (!_expanded)
+                  if (!_expanded && widget.timeline != null)
                     SizedBox.square(dimension: 48, child: widget.timeline),
-                  if (!_expanded && !widget.privateChat)
+                  if (!_expanded &&
+                      !widget.privateChat &&
+                      widget.socialButton != null)
                     SizedBox(height: 40, child: widget.socialButton),
                   Flexible(
                     key: const ValueKey('community-panel'),
@@ -790,6 +863,7 @@ class _CommunityActionsState extends State<CommunityActions> {
                           : ListenableBuilder(
                               listenable: widget.favorite.favorites,
                               builder: (_, _) => CommunitySurface(
+                                key: kIsWeb ? ValueKey(_expanded) : null,
                                 htmlSource: html,
                                 railAvatar: widget.privateChat
                                     ? null
@@ -802,6 +876,11 @@ class _CommunityActionsState extends State<CommunityActions> {
                                   'favoriteSaving': widget.favorite.favorites
                                       .saving(widget.avatarId),
                                   'favoriteEnabled': widget.favorite.enabled,
+                                  'favoriteConfirmed':
+                                      widget.favorite.favorites.ready &&
+                                      !widget.favorite.favorites.saving(
+                                        widget.avatarId,
+                                      ),
                                   'heartConfirmed': _liked != null,
                                   'railConfirmed':
                                       !_signed ||
@@ -821,7 +900,7 @@ class _CommunityActionsState extends State<CommunityActions> {
                     SizedBox(height: 40, child: widget.socialButton),
                   if (!_expanded && !widget.privateChat)
                     const SizedBox(height: 10),
-                  if (!_expanded)
+                  if (!_expanded && widget.fanclubButton != null)
                     SizedBox.square(dimension: 48, child: widget.fanclubButton),
                 ],
               ),

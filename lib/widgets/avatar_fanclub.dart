@@ -3,6 +3,8 @@ import 'package:provider/provider.dart';
 
 import '../services/localization_service.dart';
 import 'avatar_toolbar.dart';
+import '../screens/deferred_fan_videos.dart';
+import 'account_session_view.dart';
 import 'community_surface_native.dart'
     if (dart.library.html) 'community_surface_web.dart';
 
@@ -72,9 +74,10 @@ class AvatarFanclubProfile extends StatelessWidget {
     required this.name,
     required this.photo,
     required this.bio,
+    required this.avatarId,
     this.onRefresh,
   });
-  final String name, bio;
+  final String name, bio, avatarId;
   final String? photo;
   final VoidCallback? onRefresh;
 
@@ -122,6 +125,12 @@ class AvatarFanclubProfile extends StatelessWidget {
                 const SizedBox(height: 14),
                 Text(bio, style: theme.bodyMedium),
               ],
+              AccountSessionView(
+                child: FanVideoSection(
+                  key: ValueKey(avatarId),
+                  avatarId: avatarId,
+                ),
+              ),
             ],
           ),
         ),

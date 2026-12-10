@@ -194,8 +194,10 @@ async function checkHandoff() {
     const card = target.querySelector('[data-row="finished"]');
     check(card && target.querySelectorAll('[data-row]').length === 1, 'Missing finished card before first server result');
     card.querySelector('[data-list-action=chat]').click();
-    check(actions[0]?.join('/') === 'open:chat/finished' && card.querySelector('[data-list-action=set-live]').disabled &&
-      card.querySelector('[data-list-action=set-test]').disabled,
+    const restoredSwitch = card.querySelector('[role=switch]');
+    check(restoredSwitch?.textContent === 'Privat' && restoredSwitch.getAttribute('aria-checked') === 'false',
+      'Restored switch shows only the active status');
+    check(actions[0]?.join('/') === 'open:chat/finished' && restoredSwitch.disabled,
       'Cached card must allow opening while the publication action waits for confirmation');
     render({previewOwner:{...owner, login:2000}});
     check(!target.querySelector('[data-row]'), 'A different sign-in received a cached card');
@@ -203,6 +205,32 @@ async function checkHandoff() {
     render({unknown:false});
     render({});
     check(!target.querySelector('[data-row]'), 'A confirmed deletion reappeared from the startup cache');
+    const show = (isPublic, busy = false) => render({unknown:false, rows:[
+      {id:'finished', name:'Finished', public:isPublic, live:true, busy}
+    ]});
+    show(false);
+    const toggle = target.querySelector('[data-row] [role=switch]');
+    const width = toggle.getBoundingClientRect().width;
+    check(getComputedStyle(toggle).backgroundColor === 'rgb(255, 255, 255)' &&
+      getComputedStyle(toggle.firstElementChild).backgroundImage.includes('linear-gradient'),
+      'Private badge has white background and gradient text');
+    toggle.click();
+    toggle.click();
+    check(actions.filter(a=>a[0]==='set-live').length === 1 && toggle.disabled &&
+      toggle.textContent === 'Öffentlich' && toggle.getAttribute('aria-checked') === 'true',
+      'One click immediately shows public and locks a second write');
+    show(true, true);
+    show(true);
+    check(!toggle.disabled, 'Confirmed badge accepts a new click');
+    check(getComputedStyle(toggle).backgroundColor === 'rgba(0, 0, 0, 0)', 'Public badge has a transparent background');
+    check(getComputedStyle(toggle).color === 'rgb(160, 237, 179)', 'Public badge has light green text');
+    check(toggle.getBoundingClientRect().width === width,
+      'Badge width changed from ' + width + ' to ' + toggle.getBoundingClientRect().width);
+    toggle.click();
+    check(actions.at(-1)?.join('/') === 'set-test/finished' && toggle.textContent === 'Privat',
+      'The same button switches back to private');
+    show(true);
+    check(toggle.textContent === 'Öffentlich' && !toggle.disabled, 'A rejected change restores the public badge');
     target.remove();
   }
   check(document.documentElement.dataset.hauauNextTab === '/favorites', 'Queued startup click');

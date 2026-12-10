@@ -24,6 +24,7 @@ import 'package:sunriza26/services/timeline_cart.dart';
 import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/widgets/timeline_items_sheet.dart';
 import 'package:sunriza26/widgets/avatar_timeline_player.dart';
+import 'package:sunriza26/widgets/media/song_preview_button.dart';
 import 'package:sunriza26/widgets/media/timeline_media_slider.dart';
 import 'package:sunriza26/widgets/timeline_cart_sheet.dart';
 import 'package:sunriza26/widgets/timeline_product_row.dart';
@@ -549,6 +550,11 @@ void main() {
           'sellerDisclosure': {'kind': 'trader', 'name': 'Testverlag'},
         },
       );
+      // The first variant opens a cold dialog. The other starts the same
+      // pending preview when the audio tile becomes visible.
+      final prepared = covers == 0 ? null : TimelineSongPreview.warm(offer);
+      await tester.pump();
+      expect(backend.previewReads, beforeReads + (prepared == null ? 0 : 1));
       final decoded = (await tester.runAsync(() async {
         final bytes = await rootBundle.load(
           'assets/universalVideo/kling_hauau1.png',
@@ -705,6 +711,7 @@ void main() {
       expect(backend.previewReads, beforeReads + 1);
       await tester.tap(close);
       await tester.pumpAndSettle();
+      prepared?.discard();
       pendingPreview.complete({
         'version': 'v1',
         'url': 'data:audio/mpeg;base64,SUQz',

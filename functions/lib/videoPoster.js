@@ -37,6 +37,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.extractVideoFrameAtPosition = void 0;
+exports.extractFrame = extractFrame;
 const admin = __importStar(require("firebase-admin"));
 const functions = __importStar(require("firebase-functions/v1"));
 const cors_1 = __importDefault(require("cors"));
@@ -102,11 +103,12 @@ async function currentVideo(tx, avatarId, mediaId, uid, fromGallery) {
     }
     return video;
 }
-async function extractFrame(input, output, seconds) {
+async function extractFrame(input, output, seconds, localOnly = false) {
     var _a, _b;
     if (!ffmpeg_static_1.default)
         throw new Error('FFmpeg unavailable');
-    const common = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y'];
+    const common = ['-nostdin', '-hide_banner', '-loglevel', 'error', ...(localOnly ? ['-protocol_whitelist', 'file,pipe',
+            '-format_whitelist', 'mov,matroska,webm,avi,mpeg,mpegts,asf,flv'] : []), '-y'];
     await run(ffmpeg_static_1.default, [...common, '-ss', String(seconds), '-i', input, '-an', '-frames:v', '1', output]);
     if (!((_a = (await node_fs_1.promises.stat(output).catch(() => null))) === null || _a === void 0 ? void 0 : _a.size)) {
         // The slider may point beyond the last encoded frame, exactly at the file duration.

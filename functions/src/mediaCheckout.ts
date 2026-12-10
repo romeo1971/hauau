@@ -1,4 +1,4 @@
-import {isLiveAvatar} from './avatarPublication';
+import {assertAvatarViewer} from './avatarAccess';
 import {authenticateMediaCheckout} from './mediaCardAuthentication';
 import {bookMediaSale, digitalConsent} from './marketWallet';
 import {invoiceBasis} from './invoiceBasis';
@@ -90,7 +90,7 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
       requireReadySeller(seller,offer);
       const consent=digitalConsent(data,quotedSeller(seller,data.sellerRevision));
       const amount = stripeUnitAmount(offer, offer.currency==='eur'&&(promoted||needsMusicTariff(offer.musicRights?.kind)||directSaleTerritories(offer.musicRights)) ? 50 : 200);
-      if (!isLiveAvatar(offer.avatar)) throw new functions.https.HttpsError('permission-denied','Avatar is private');
+      if (promoted) await assertAvatarViewer(tx, offer.avatar, uid);
       const campaignEndsAt = promoted ? (await tx.get(campaignRef(data.campaignId))).get('end') as number : undefined;
       const active = await currentOrder(tx, uid, offer);
       if (!active) {

@@ -12,6 +12,7 @@ import {currentMediaCurrency,mediaKey,validMediaId,readMediaOffer} from './media
 import {adminMusicLicensing} from './mediaMusicLicense';
 import {payoutTariff,setPayoutTariff} from './sellerWithdrawal';
 import {timelinePackagePrice} from './timelineAds';
+import {fanVideoSettings} from './fanVideos';
 import {projectPublicAvatar,releasedAvatarName} from './publicAvatarDirectory';
 import {publicSeller} from './sellerDisclosure';
 import {sellerReadyForSales,separatePreviewUrl} from './mediaTimeline';
@@ -234,8 +235,11 @@ export const promotionAction=onCall({region:'us-central1',secrets:['HAUAU_STRIPE
       if(role!=='principal')throw new HttpsError('permission-denied','Hauptadmin erforderlich.');
       return adminMusicLicensing(uid,data);
     case 'timelinePackagePrice':
+    case 'fanVideoSettings':
+    case 'setFanVideoSettings':
     case 'setTimelinePackagePrice':
       if (role !== 'principal') throw new HttpsError('permission-denied','Hauptadmin erforderlich.');
+      if(data.action==='fanVideoSettings'||data.action==='setFanVideoSettings')return fanVideoSettings(data);
       return timelinePackagePrice(uid, data);
     case 'payoutTariff':
     case 'setPayoutTariff':

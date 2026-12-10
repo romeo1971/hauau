@@ -8,6 +8,8 @@ import '../services/ghost_credit_service.dart';
 import '../services/localization_service.dart';
 import '../widgets/account_session_view.dart';
 import 'circle_editor.dart';
+import 'deferred_fan_videos.dart';
+import '../widgets/circle_ad_booking.dart';
 import 'circle_post_screen.dart';
 
 class CircleNavigation extends StatelessWidget {
@@ -107,7 +109,7 @@ class _CirclesScreenState extends State<CirclesScreen> {
     }
   }
 
-  Future<void> open(CircleRow? row) async {
+  Future<void> open(CircleRow? row, [int? index]) async {
     if (widget.manage) {
       final saved = await Navigator.push<bool>(
         context,
@@ -132,10 +134,29 @@ class _CirclesScreenState extends State<CirclesScreen> {
       context,
       MaterialPageRoute(
         builder: (_) => AccountSessionView(
-          child: CirclePostScreen(service: service, circle: row),
+          child: CirclePostScreen(
+            service: service,
+            circle: row,
+            postIndex: index,
+          ),
         ),
       ),
     );
+    if (mounted) {
+      try {
+        final updated = await service.call('detail', {
+          'circleId': row['id'],
+          'revision': row['revision'],
+        });
+        if (mounted) setState(() => row.addAll(updated));
+      } catch (e) {
+        if (mounted)
+          setState(() {
+            rows.remove(row);
+            error = e;
+          });
+      }
+    }
   }
 
   @override
@@ -155,6 +176,29 @@ class _CirclesScreenState extends State<CirclesScreen> {
         actions: [
           if (widget.manage)
             IconButton(
+              icon: const Icon(Icons.video_library_outlined),
+              tooltip: loc.t('feed.comments'),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => AccountSessionView(
+                    ownerAvatarId: widget.avatarId,
+                    child: Scaffold(
+                      appBar: AppBar(title: Text(loc.t('feed.comments'))),
+                      body: SingleChildScrollView(
+                        padding: const EdgeInsets.all(16),
+                        child: FanVideoSection(
+                          avatarId: widget.avatarId,
+                          manage: true,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (widget.manage)
+            IconButton(
               icon: const Icon(Icons.add),
               tooltip: loc.t('circles.create'),
               onPressed: () => open(null),
@@ -169,7 +213,7 @@ class _CirclesScreenState extends State<CirclesScreen> {
               uid: uid,
               avatarId: widget.avatarId,
             ),
-          for (final row in rows)
+          for (final row in rows) ...[
             ListTile(
               title: Text(row['title'] as String),
               subtitle: widget.manage
@@ -186,6 +230,26 @@ class _CirclesScreenState extends State<CirclesScreen> {
               ),
               onTap: () => open(row),
             ),
+            if (widget.manage && row['active'] == true)
+              CircleAdBooking(
+                key: ValueKey((widget.avatarId, row['id'])),
+                avatarId: widget.avatarId,
+                circle: row,
+              ),
+            if (!widget.manage)
+              for (final p in (row['posts'] as List? ?? []).take(
+                row['seen'] as int? ?? 0,
+              ))
+                ListTile(
+                  contentPadding: const EdgeInsetsDirectional.only(
+                    start: 36,
+                    end: 16,
+                  ),
+                  leading: const Icon(Icons.history),
+                  title: Text(p['title']),
+                  onTap: () => open(row, p['index'] as int),
+                ),
+          ],
           if (busy) const Center(child: CircularProgressIndicator()),
           if (error != null)
             ListTile(

@@ -1,8 +1,10 @@
 import * as admin from 'firebase-admin';
+import {FieldValue} from 'firebase-admin/firestore';
 import {randomUUID} from 'crypto';
 import {HttpsError,onCall} from 'firebase-functions/v2/https';
 import {onSchedule} from 'firebase-functions/v2/scheduler';
 import {isLiveAvatar} from './avatarPublication';
+import {circleCreative} from './circles';
 import {campaignRef,currentItems,isLandingLive,problem,stamp} from './campaignOffers';
 import {campaignSampleVersion,legacyOwnership,mediaKey,offerPreviewPath,readMediaOffer,scopedReceipt,validMediaId} from './mediaPricing';
 import {sourcePath} from './mediaMoment';
@@ -23,8 +25,8 @@ const ads=()=>db().collection('timelineAds');
 const settings = () => db().doc('campaignSettings/timelineAdPackage');
 const impressions = 1000;
 const visibleMs = 1000;
-const inc=admin.firestore.FieldValue.increment;
-const del=admin.firestore.FieldValue.delete;
+const inc=FieldValue.increment;
+const del=FieldValue.delete;
 const positive=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0;
 const key=(n:unknown)=>{if(typeof n!=='string'||!/^[-\w]{1,100}$/.test(n))throw new HttpsError('invalid-argument','Invalid ID');return n;};
 const deny=()=>new HttpsError('permission-denied','Kein Zugriff.');
@@ -91,10 +93,22 @@ function ownerRow(ad:Doc){
     budget:d.budget,followUp:d.followUp===true,state:d.state,quote:d.quote??null,spent:d.spent??0,metrics:d.metrics??{},returned:d.returned??0};
 }
 async function manage(uid:string,data:any,orderEmail?:string){
-  const ref=ads().doc(key(data.id)),pageRef=campaignRef(data.pageId);
+  const circle=data.kind==='circle';
+  const ref=ads().doc(key(data.id)),pageRef=circle?db().collection('avatars').doc(key(data.avatarId)):campaignRef(data.pageId);
   return db().runTransaction(async tx=>{
     const [ad,page]=await tx.getAll(ref,pageRef);
-    if(ad.exists&&(ad.get('owner')!==uid||ad.get('pageId')!==page.id))throw deny();
+    if(ad.exists&&(ad.get('owner')!==uid||ad.get('pageId')!==page.id||(ad.get('kind')==='circle')!==circle))throw deny();
+    if(circle && page.get('userId')!==uid)throw deny();
+    if(circle && data.action==='save'){
+      const item=await circleCreative(tx,page,data.circleId,uid);
+      const quote=tariff(await tx.get(settings()));
+      if(!quote)throw problem('Paketpreis prüfen.');
+      const signature=mediaKey([uid,page.id,item.circle.id,item.circle.revision]);
+      if(ad.exists && (ad.get('signature')!==signature||ad.get('state')!=='draft'))throw problem('Paket bereits gebucht.');
+      if(!ad.exists)tx.create(ref,{kind:'circle',owner:uid,pageId:page.id,circleId:item.circle.id,revision:item.circle.revision,item,
+        signature,packageSize:impressions,start:Date.now(),state:'draft',target:'',followUp:false});
+      return {id:ref.id,signature,quote:{...quote,contractHash:purchaseContract().sha256}};
+    }
     if(data.action==='save'){
       if(page.get('creator')!==uid||page.get('publishedRevision')!==data.revision)throw deny();
       if (!Number.isInteger(data.slot) || data.slot < 0 || data.packageSize !== impressions) throw problem('Paket und Track prüfen.');
@@ -152,7 +166,8 @@ async function manage(uid:string,data:any,orderEmail?:string){
       return {};
     }
     if (!isPackage) throw problem('Bitte den Entwurf als Einblendungspaket neu speichern.');
-    await verify(tx,ad);
+    if(circle)await circleCreative(tx,page,ad.get('circleId'),uid,ad.get('revision'),ad.get('item.cover'));
+    else await verify(tx,ad);
     if(data.action==='resume'&&state==='paused'){tx.update(ref,{state:'active',serving:true});return {};}
     if(data.action!=='fund'||ad.get('signature')!==data.signature||data.approved!==true)throw problem('Buchung prüfen.');
     if(state!=='draft')throw problem('Kampagne geschlossen.');
@@ -236,7 +251,13 @@ async function inAudience(tx:Tx,ad:Doc,uid:string){
 }
 function knownUnavailable(e:any){return ['not-found','failed-precondition','permission-denied'].includes(e?.code);}
 async function validTrack(tx:Tx,ad:Doc,withArtwork=false){
-  try{return await verify(tx,ad,withArtwork);}
+  try{
+    if(ad.get('kind')==='circle'){
+      const avatar=await tx.get(db().collection('avatars').doc(ad.get('pageId')));
+      return await circleCreative(tx,avatar,ad.get('circleId'),ad.get('owner'),ad.get('revision'),ad.get('item.cover'));
+    }
+    return await verify(tx,ad,withArtwork);
+  }
   catch(e){if(!knownUnavailable(e))throw e;await close(tx,ad,'blocked');return null;}
 }
 function daily(ad:Doc,now:number){
@@ -271,7 +292,7 @@ async function deliver(uid:string,data:any){
         tx.update(ad.ref,{'metrics.delivered':inc(1)});
         tx.set(daily(ad,Date.now()),{delivered:inc(1)},{merge:true});
       }
-      return {id:ad.id,artist:item.artist,name:item.name,occurrence:item.occurrence,visibleMs};
+      return {id:ad.id,artist:item.artist,name:item.name,...('circle' in item?{circle:item.circle,cover:item.cover}:{occurrence:item.occurrence}),visibleMs};
     });
     if(result)return {ad:result};
   }
@@ -303,12 +324,14 @@ async function event(uid:string,data:any){
     const item=await validTrack(tx,ad,type==='click');
     if(!item)return {available:false};
     const started=seen.get('play');
+    if('circle' in item && type!=='view' && type!=='click')return {available:false};
     if(!['view','click','play','progress','complete'].includes(type)||
       type==='view' && now-seen.get('delivered')<visibleMs || type==='play'&&!seen.get('click')||
       ['progress','complete'].includes(type)&&!started)return {available:false};
     const delta:Record<string,any>={},mark:Record<string,any>={},audience:Record<string,boolean>={};
     if(!seen.get(type)&&type!=='progress'){
       if(type==='play'){
+        if('circle' in item)return {available:false};
         const sample=admin.storage().bucket().file(offerPreviewPath(item.avatarId,'audio',item.documentId,'campaign-audio'));
         try{
           const [meta]=await sample.getMetadata(),ms=Number(meta.metadata?.sampleDurationMs);
@@ -362,6 +385,7 @@ async function event(uid:string,data:any){
       if(Object.keys(day).length)tx.set(dayRef,day,{merge:true});
     }
     if(Object.keys(audience).length)tx.set(viewer,audience,{merge:true});
+    if('circle' in item)return {available:true,...(type==='click'&&{circle:item.circle})};
     return {available:true,...(type==='click'&&{item:{mediaId:item.mediaId,documentId:item.documentId,avatarId:item.avatarId,mediaType:'audio',campaignId:ad.get('pageId'),timelineVersion:item.version,timelineGeneration:item.generation},
       occurrence:{...item.occurrence,timelineAdId:ad.id,timelineVersion:item.version,timelineGeneration:item.generation},page:ad.get('pageId'),slot:item.slot,version:item.version})};
   });
@@ -416,7 +440,7 @@ export const timelineAdAction=onCall({region:'us-central1'},async req=>{
   const data=req.data;
   if(data?.action==='offer')return db().runTransaction(async tx=>{
     const ad=await tx.get(ads().doc(key(data.id)));
-    if(!ad.exists || !ad.get('approvedAt'))throw deny();
+    if(!ad.exists || !ad.get('approvedAt') || ad.get('kind')==='circle')throw deny();
     const item=await verify(tx,ad);
     return {...item.occurrence,timelineAdId:ad.id,timelineVersion:item.version,timelineGeneration:item.generation};
   },{readOnly:true});

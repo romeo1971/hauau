@@ -8,7 +8,7 @@
   const isProfileRoute = () => ['#/my-profile', '#/seller-onboarding'].includes(route());
   const profileLoginKey = project => 'hauau.profile.login.' + project;
   let firstFrame = false;
-  let host = document.querySelector('#avatar-list-start, #home-start, #section-start');
+  let host = document.querySelector('#avatar-list-start, #home-start:not([data-owner-avatar]), #section-start');
   let user = null;
   let authResolved = false;
   let disconnected = !navigator.onLine;
@@ -19,7 +19,7 @@
   let reloadOwner = null;
   let previewGlyphs, previewTitles;
   let storedToolsLocale;
-  const previewPages = new Set(['chat','facts','gallery','playlists','moments','edit']);
+  const previewPages = new Set(['chat','facts','gallery','playlists','moments','edit','members','reports']);
   let previewReceiver, pendingOpen;
   const sameScope = (a, b) => !!a && !!b && a.project === b.project && a.uid === b.uid && a.login === b.login;
   function dispatchPreviewOpen() {
@@ -94,6 +94,52 @@
   // Capture the exact FlutterFire sign-in that supplied the displayed profile.
   // The callback rechecks it synchronously as the old document is unloaded.
   let boundProfile;
+  let boundFavorites, favoriteReload, favoriteOpen, stopFavoriteRows;
+  function ownedFavorites(scope) {
+    if (!scope || !navigator.onLine || !passwordAccepted()) return [];
+    const rows = json(window.hauauAvatarConnection?.rows(scope));
+    return Array.isArray(rows) ? rows.filter(row => row.userId === scope.uid && !row.deleting && row.isPublic !== true) : [];
+  }
+  window.hauauOwnedFavoriteRows = (project,uid,login) => {
+    const scope = {project,uid,login};
+    if (!sameScope(scope,json(window.hauauAvatarViewer?.()))) return '[]';
+    return JSON.stringify(ownedFavorites(scope).map(({id,firstName,nickname,userId,avatarImageUrl}) =>
+      ({id,firstName,nickname,userId,avatarImageUrl,isPublic:false})));
+  };
+  let pressedSection, deferredSection;
+  function removeSection(section) {
+    if (!section) return;
+    const cover = section.querySelector('[data-favorite-rows] > #home-start');
+    if (cover) window.hauauAdoptFavoriteCover?.(cover.dataset.publicAvatar);
+    section.remove();
+  }
+  window.hauauFinishSection = () => {
+    const section = document.getElementById('section-start');
+    if (section && section === pressedSection) deferredSection = section;
+    else removeSection(section);
+  };
+  window.hauauBindFavoriteReload = (project, uid, login, read, notify) => {
+    const scope = {project, uid, login};
+    if (read) boundFavorites = {scope, read, notify};
+    else if (sameScope(boundFavorites?.scope, scope)) boundFavorites = null;
+  };
+  window.hauauFavoriteReload = (project, uid, login) =>
+    route() === '#/favorites' && passwordAccepted() && navigator.onLine &&
+    sameScope(favoriteReload, {project, uid, login}) &&
+    sameScope(favoriteReload, json(storage('localStorage', profileLoginKey(project))))
+      ? JSON.stringify(favoriteReload.favorites) : '';
+  window.hauauTakeFavoriteOpen = () => {
+    const intent = favoriteOpen;
+    favoriteOpen = undefined;
+    return route() === '#/favorites' && sameScope(boundFavorites?.scope, intent) ? intent.id : '';
+  };
+  window.hauauTakeFavoritePage = () => {
+    if (!Number.isInteger(favoriteOpen?.page) || route() !== '#/favorites' ||
+        !sameScope(boundFavorites?.scope, favoriteOpen)) return -1;
+    const page = favoriteOpen.page;
+    favoriteOpen = undefined;
+    return page;
+  };
   window.hauauBindProfileReload = (project, uid, login, current) => {
     const scope = {project, uid, login};
     try {
@@ -114,8 +160,23 @@
   window.addEventListener('pagehide', event => {
     try {
       sessionStorage.removeItem(reloadKey);
-      if (event.persisted || (!isProfileRoute() && route() !== '#/avatar-list') || !navigator.onLine || !passwordAccepted()) return;
+      if (event.persisted || (!isProfileRoute() && route() !== '#/avatar-list' && route() !== '#/favorites') || !navigator.onLine || !passwordAccepted()) return;
       const saved = releaseConfig || json(sessionStorage.getItem(bindingKey));
+      if (route() === '#/favorites') {
+        const scope = boundFavorites?.scope;
+        if (scope && saved?.build && saved.options.projectId === scope.project &&
+            sameScope(scope, json(storage('localStorage', profileLoginKey(scope.project))))) {
+          const favorites = json(boundFavorites.read());
+          if (favorites) {
+            const worker = favorites.rows.some(row => row.owned) ? window.hauauAvatarConnection?.name(scope) : undefined;
+            sessionStorage.setItem(reloadKey, JSON.stringify({...scope, favorites, worker, route:route(), build:saved.build, at:Date.now()}));
+          }
+        } else if (favoriteReload && Date.now() - favoriteReload.at < reloadWindowMs &&
+            sameScope(favoriteReload, activeScope())) {
+          sessionStorage.setItem(reloadKey, JSON.stringify(favoriteReload));
+        }
+        return;
+      }
       if (isProfileRoute()) {
         const scope = boundProfile?.scope;
         if (scope && boundProfile.current() && saved?.build && saved.options.projectId === scope.project &&
@@ -136,7 +197,10 @@
           worker:window.hauauAvatarConnection?.name(scope), glyphs:view.avatarGlyphs, titles:view.avatarTitles}));
       }
     } catch (_) { /* A missing tab cache falls back to the normal sign-in check. */ }
-    finally { window.hauauAvatarConnection?.suspend(event.persisted); }
+    finally {
+      const saved = json(storage('sessionStorage',reloadKey));
+      window.hauauAvatarConnection?.suspend(event.persisted, saved?.route === '#/favorites' && !!saved.worker);
+    }
   });
 
   window.hauauSubscribeAvatarRows = (projectId, uid, login, emit) => {
@@ -199,6 +263,16 @@
     project = app.options.projectId;
     unsubscribe = sdk.onAuthStateChanged(auth, current => {
       const next = current && auth.currentUser === current ? current : null;
+      const owner = accountScope(next, project);
+      const previousOwner = accountScope(user, project) || json(storage('localStorage', profileLoginKey(project)));
+      if (previousOwner && !sameScope(owner, previousOwner)) {
+        const prefix = 'owner.portrait.v1.' + JSON.stringify([project, previousOwner.uid, previousOwner.login]) + '.';
+        try {
+          for (const key of Object.keys(localStorage)) {
+            if (key.startsWith(prefix)) localStorage.removeItem(key);
+          }
+        } catch (_) {}
+      }
       if (host && ((!next && route() !== '#/explore') || (authResolved && next !== user))) {
         delete host.dataset.openMenu;
       }
@@ -209,7 +283,10 @@
       clearTimeout(reloadTimer);
       reloadOwner = null;
       user = next;
-      const owner = accountScope(next, project);
+      if (favoriteReload && !sameScope(owner, favoriteReload)) {
+        favoriteReload = favoriteOpen = null;
+        window.hauauWarmFavorite?.('');
+      }
       try {
         if (owner) localStorage.setItem(profileLoginKey(project), JSON.stringify({...owner, member:!next.isAnonymous}));
         else localStorage.removeItem(profileLoginKey(project));
@@ -244,14 +321,22 @@
       previewGlyphs = tools.glyphs;
       previewTitles = tools.titles;
     }
-    const profileReload = handoff && isProfileRoute() && handoff.route === route() &&
+    const sectionReload = handoff && (isProfileRoute() || route() === '#/favorites') && handoff.route === route() &&
       sameScope(handoff, json(storage('localStorage', profileLoginKey(handoff.project))));
     if (handoff && typeof handoff.uid === 'string' && handoff.uid && Number.isSafeInteger(handoff.login) &&
-        !authResolved && (profileReload || route() === '#/avatar-list' && !handoff.route) && handoff.build === bound.build &&
+        !authResolved && (sectionReload || route() === '#/avatar-list' && !handoff.route) && handoff.build === bound.build &&
         handoff.project === saved.options.projectId && performance.getEntriesByType('navigation')[0]?.type === 'reload' &&
         Number.isSafeInteger(handoff.at) && handoff.at <= Date.now() && Date.now() - handoff.at < reloadWindowMs) {
       reloadOwner = handoff;
-      if (!profileReload) window.hauauAvatarConnection?.prepare(saved, handoff, handoff.worker);
+      if (!sectionReload) window.hauauAvatarConnection?.prepare(saved, handoff, handoff.worker);
+      if (sectionReload && route() === '#/favorites' && Array.isArray(handoff.favorites?.rows) &&
+          handoff.favorites.rows.length <= 10) {
+        favoriteReload = handoff;
+        if (handoff.worker && handoff.favorites.rows.some(row => row.owned)) {
+          window.hauauAvatarConnection?.prepare(saved,handoff,handoff.worker);
+          stopFavoriteRows = window.hauauAvatarConnection?.listen(saved,handoff,() => renderOwner());
+        }
+      }
       previewGlyphs = handoff.glyphs || previewGlyphs;
       previewTitles = handoff.titles || previewTitles;
       reloadTimer = setTimeout(() => {
@@ -284,6 +369,8 @@
   window.addEventListener('flutter-first-frame', () => { firstFrame = true; }, {once:true});
 
   const icons = {
+    members: 'M16 11c1.66 0 3-1.34 3-3s-1.34-3-3-3c-.32 0-.63.05-.91.14a5 5 0 0 1 0 5.72c.28.09.59.14.91.14zM9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm7.32.03c1.2.86 1.68 2.01 1.68 3.47V19h4v-2.5c0-2.1-3.78-3.2-5.68-3.47z',
+    reports: 'M4 3h10l1 2h6v11h-8l-1-2H6v7H4zm2 2v7h7.24l1 2H19V7h-5.24l-1-2z',
     person: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8m0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4',
     refresh: 'M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.93 9h-2.02A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z',
     photo: 'M3 3h18v18H3zm2 2v14h14V5zm7 1a3 3 0 1 1 0 6 3 3 0 0 1 0-6m0 7c2.7 0 6 1.4 6 3.5V18H6v-1.5C6 14.4 9.3 13 12 13',
@@ -291,6 +378,48 @@
   };
   const symbol = name => '<svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="' + icons[name] + '"/></svg>';
   const portrait = '<span data-portrait aria-hidden="true">' + symbol('person') + '</span>';
+  const isPortrait = value => typeof value === 'string' && /^data:image\/(webp|png|jpeg);base64,/.test(value);
+  function cachedPortrait(key) {
+    if (!key) return null;
+    const saved = storage('localStorage', key);
+    if (isPortrait(saved)) return saved;
+    const previous = storage('sessionStorage', key);
+    if (!isPortrait(previous)) return null;
+    // Keep an existing tab's confirmed thumbnail when upgrading.
+    try { localStorage.setItem(key, previous); } catch (_) {}
+    return previous;
+  }
+  function savePortrait(key, value) {
+    try { localStorage.setItem(key, value); }
+    catch (_) { sessionStorage.setItem(key, value); }
+  }
+  // OwnerAvatarRow.photoKey uses the same account and SHA-256 of [avatar ID, URL].
+  window.hauauPrepareOwnerPortrait = async (owner, id, url, current) => {
+    if (!current() || !url) return null;
+    const revision = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([id,url])));
+    const key = 'owner.portrait.v1.' + JSON.stringify([owner.project,owner.uid,owner.login]) + '.' +
+      Array.from(new Uint8Array(revision), byte => byte.toString(16).padStart(2,'0')).join('');
+    if (!current()) return null;
+    const stored = cachedPortrait(key);
+    if (stored) return stored;
+    const response = await fetch(url,{cache:'force-cache'});
+    if (!response.ok || !current()) return null;
+    const bitmap = await createImageBitmap(await response.blob());
+    try {
+      if (!current()) return null;
+      const thumbnail = encodePortrait(bitmap,bitmap.width,bitmap.height);
+      if (isPortrait(thumbnail)) { savePortrait(key,thumbnail); return thumbnail; }
+    } finally { bitmap.close(); }
+    return null;
+  };
+  function encodePortrait(image,width,height) {
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1,384 / Math.max(width,height));
+    canvas.width = Math.max(1,Math.round(width * scale));
+    canvas.height = Math.max(1,Math.round(height * scale));
+    canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
+    return canvas.toDataURL('image/webp',0.9);
+  }
   function rememberPortrait(image) {
     const key = image.dataset.photoKey;
     if (!key || !image.naturalWidth) return;
@@ -298,25 +427,32 @@
     const list = json(storage('sessionStorage', 'owner.start.v1.' + app?.options.projectId + '.list'));
     if (!Array.isArray(list?.data) || !list.data.some(row => row.photoKey === key)) return;
     try {
-      if (image.src.startsWith('data:image/')) {
-        sessionStorage.setItem(key, image.src);
+      if (isPortrait(image.src)) {
+        if (!cachedPortrait(key)) savePortrait(key, image.src);
         return;
       }
       if (!image.crossOrigin) return;
-      const canvas = document.createElement('canvas');
-      const scale = Math.min(1, 384 / Math.max(image.naturalWidth, image.naturalHeight));
-      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-      canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-      sessionStorage.setItem(key, canvas.toDataURL('image/webp', 0.9));
+      const thumbnail = encodePortrait(image,image.naturalWidth,image.naturalHeight);
+      if (!isPortrait(thumbnail)) return;
+      // Flutter can detach a platform view when a tab goes into the background.
+      // Keep the displayed element on the local pixels as well as future cards.
+      image.decoding = 'sync';
+      image.src = thumbnail;
+      savePortrait(key, thumbnail);
     } catch (_) { /* Storage and cross-origin canvas access are optional. */ }
   }
   function showPhoto(slot, url, photoKey) {
     const key = typeof photoKey === 'string' && photoKey.startsWith('owner.portrait.v1.') ? photoKey : '';
     const previous = slot.querySelector('img');
     if (key && previous?.dataset.photoKey === key) {
-      // A list edit may have invalidated the cache while this same image was visible.
-      if (url && previous.complete && !storage('sessionStorage', key)) rememberPortrait(previous);
+      if (url && previous.complete) {
+        const saved = cachedPortrait(key);
+        if (!saved) rememberPortrait(previous);
+        else if (!isPortrait(previous.src) && isPortrait(saved)) {
+          previous.decoding = 'sync';
+          previous.src = saved;
+        }
+      }
       return;
     }
     if (url && previous?.getAttribute('src') === url) {
@@ -324,8 +460,7 @@
       if (previous.complete) rememberPortrait(previous);
       return;
     }
-    const stored = key && storage('sessionStorage', key);
-    const preview = stored && /^data:image\/(webp|png);base64,/.test(stored) ? stored : null;
+    const preview = cachedPortrait(key);
     if (!preview && (!url || !/^https?:\/\//i.test(url))) {
       previous?.remove();
       return;
@@ -367,7 +502,8 @@
       if (selected === index) link.setAttribute('aria-current','page');
       else link.removeAttribute('aria-current');
       const caption = link.lastElementChild;
-      if (labels?.[caption.dataset.label]) putText(caption, labels[caption.dataset.label]);
+      const key = caption.dataset.label;
+      if (labels?.[key] && labels[key] !== key) putText(caption, labels[key]);
     });
   }
   nav.onclick = event => {
@@ -414,7 +550,7 @@
     navObserver?.disconnect();
     const attach = () => {
       // Keep the footer above the startup surface until the Flutter content is uncovered.
-      if (navOwner !== owner || (host?.isConnected && !host.hidden) || !target.isConnected || !target.clientHeight) return;
+      if (navOwner !== owner || (host?.isConnected && !host.hidden) || document.querySelector('#home-start[data-owner-avatar]') || !target.isConnected || !target.clientHeight) return;
       attachNavAfterStart = null;
       navObserver?.disconnect();
       navObserver = null;
@@ -442,7 +578,7 @@
   let search;
   let currentLabels = null;
   const labelKeys = [...(listTemplate.innerHTML + homeTemplate.innerHTML + document.getElementById('home-empty').innerHTML + nav.innerHTML).matchAll(/data-label="([^"]+)"/g)].map(m => m[1]);
-  labelKeys.push('navigation.menu', 'avatars.setup.next', 'avatars.openChat');
+  labelKeys.push('navigation.menu', 'avatars.setup.next', 'access.openAvatar', 'feed.public', 'feed.private');
   labelKeys.push('creatorLanding.heading', 'campaign.offers', 'profile', 'avatars.setup.back',
     'profile.personalData', 'profile.edit', 'menu.paymentMethods', 'avatars.details.birthDateLabel',
     'profile.sellerDisconnected', 'profile.sellerConnected', 'seller.continue', 'seller.reconnectNotice', 'seller.confirmFees', 'seller.connect');
@@ -518,10 +654,10 @@
       const id = control.closest('[data-guide-owner]') ? view.dataset.guideId : control.closest('[data-row]')?.dataset.row;
       const publication = control.closest('[data-publication]');
       if (publication) {
-        if (!view.onAvatarAction || control.getAttribute('aria-pressed') === 'true' ||
-            publication.getAttribute('aria-busy') === 'true') return;
+        if (!view.onAvatarAction || publication.getAttribute('aria-busy') === 'true') return;
         publication.setAttribute('aria-busy', 'true');
-        for (const button of publication.children) button.disabled = true;
+        setPublicationSelection(control, action === 'set-live');
+        control.disabled = true;
       }
       if (view.onAvatarAction) view.onAvatarAction(action, id || '');
       else if (guide && id) {
@@ -634,6 +770,194 @@
       if (image.getAttribute('src') !== src) image.src = src;
     }
   }
+
+  // The reload row and the interactive Flutter row use the same browser image.
+  // Store only its 72px crop, as soon as the first successful load completes.
+  const pendingPortraits = new Map();
+  function showFavoritePortrait(slot, scope, id, url, useStored = true) {
+    slot.className = 'hauau-favorite-portrait';
+    slot.setAttribute('aria-hidden', 'true');
+    const image = new Image();
+    image.alt = '';
+    image.decoding = 'sync';
+    const part = 'favoritePortrait.' + id;
+    const saved = useStored && cachedPart(part, scope);
+    slot.replaceChildren(image);
+    if (saved?.url === url && /^data:image\/(webp|png);base64,/.test(saved.thumb)) {
+      image.onerror = () => {
+        try { sessionStorage.removeItem('owner.start.v1.' + scope.project + '.' + part); } catch (_) {}
+        if (image.parentElement === slot) showFavoritePortrait(slot, scope, id, url, false);
+      };
+      image.src = saved.thumb;
+      return;
+    }
+
+    // On the first visit from Home or the avatar, its public photo may already
+    // be available even though this favorite has never been drawn before.
+    let source = url;
+    try {
+      const owner = JSON.stringify({project:scope.project, uid:scope.uid, login:scope.login});
+      if (releaseConfig?.options?.projectId === scope.project) {
+        for (const visit of ['/home', id]) {
+          const checkpoint = avatarPlayback.key(scope.project, visit, owner);
+          const entry = json(storage('sessionStorage', checkpoint) || storage('localStorage', checkpoint));
+          if (entry?.account === owner && entry.until > Date.now() && entry.selected === id && entry.thumb?.url === url &&
+              entry.thumb.revision === entry.revision && /^data:image\/(webp|jpeg);base64,/.test(entry.thumb.frame)) {
+            source = entry.thumb.frame;
+            break;
+          }
+        }
+      }
+    } catch (_) {}
+    const key = 'owner.start.v1.' + scope.project + '.' + part;
+    pendingPortraits.set(key, image);
+    image.onload = () => {
+      if (pendingPortraits.get(key) !== image) return;
+      pendingPortraits.delete(key);
+      if (!sameScope(boundFavorites?.scope, scope) && !sameScope(activeScope(), scope)) return;
+      try {
+        const side = Math.min(image.naturalWidth, image.naturalHeight);
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 72;
+        canvas.getContext('2d').drawImage(image, (image.naturalWidth - side) / 2,
+          (image.naturalHeight - side) / 2, side, side, 0, 0, 72, 72);
+        const thumb = canvas.toDataURL('image/webp', .9);
+        sessionStorage.setItem(key, JSON.stringify({uid:scope.uid,login:scope.login,
+          at:Date.now(),data:{url,thumb}}));
+      } catch (_) { /* Display still works with a full or restricted tab store. */ }
+    };
+    image.onerror = () => {
+      if (source !== url) {
+        source = url;
+        image.crossOrigin = 'anonymous';
+        image.src = url;
+      } else if (image.crossOrigin) {
+        image.removeAttribute('crossorigin');
+        image.src = url;
+      } else {
+        if (pendingPortraits.get(key) === image) pendingPortraits.delete(key);
+        slot.innerHTML = symbol('person');
+      }
+    };
+    if (source === url) image.crossOrigin = 'anonymous';
+    image.src = source;
+  }
+  window.hauauShowFavoritePortrait = (slot, project, uid, login, id, url) =>
+    showFavoritePortrait(slot, {project, uid, login}, id, url);
+
+  function renderFavoritePreview(scope) {
+    const main = host.querySelector('main');
+    let panel = main?.querySelector('[data-favorite-rows]');
+    if (!main || disconnected || route() !== '#/favorites' || !sameScope(scope, favoriteReload)) {
+      panel?.remove();
+      return;
+    }
+    const privateRows = ownedFavorites(scope);
+    if (panel) { updateOwned(); return; }
+    panel = document.createElement('div');
+    panel.dataset.favoriteRows = '';
+    panel.onpointerdown = event => {
+      if (event.button !== 0 || !event.target.closest('a,button')) return;
+      pressedSection = host;
+      const release = new AbortController();
+      const finish = up => {
+        if (up.type !== 'blur' && up.pointerId !== event.pointerId) return;
+        release.abort();
+        pressedSection = null;
+        const section = deferredSection;
+        deferredSection = null;
+        if (section) requestAnimationFrame(() => removeSection(section));
+      };
+      for (const type of ['pointerup','pointercancel','blur']) {
+        window.addEventListener(type, finish, {capture:true, signal:release.signal});
+      }
+    };
+    const first = favoriteReload.favorites.rows[0];
+    if (first?.isPublic) window.hauauWarmFavorite?.(first.id);
+    for (const row of favoriteReload.favorites.rows) {
+      if (!row.id || typeof row.firstName !== 'string') continue;
+      const link = document.createElement('a');
+      link.href = '#/feed/' + encodeURIComponent(row.id) + (row.owned ? '?view=owner&from=favorites' : '?from=favorites');
+      if (row.owned) link.dataset.ownedFavorite = row.id;
+      const image = document.createElement('span');
+      if (row.isPublic === true && /^https?:\/\//.test(row.avatarImageUrl)) {
+        showFavoritePortrait(image, scope, row.id, row.avatarImageUrl);
+      } else {
+        image.className = 'hauau-favorite-portrait';
+        image.setAttribute('aria-hidden', 'true');
+        image.innerHTML = symbol('person');
+      }
+      const title = document.createElement('b');
+      title.className = 'hauau-favorite-name';
+      title.textContent = row.firstName;
+      const star = document.createElement('i');
+      star.setAttribute('aria-hidden', 'true');
+      link.append(image, title, star);
+      link.onclick = event => {
+        if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (sameScope(activeScope(), favoriteReload)) {
+          favoriteOpen = {project:favoriteReload.project,uid:favoriteReload.uid,login:favoriteReload.login,id:row.id};
+          if (row.isPublic) window.hauauOpenFavoriteCover?.(row.id, panel);
+          if (sameScope(boundFavorites?.scope, favoriteOpen)) boundFavorites.notify?.();
+        }
+      };
+      panel.append(link);
+    }
+    main.append(panel);
+    function updateOwned() {
+      for (const link of panel.querySelectorAll('[data-owned-favorite]')) {
+        const row = privateRows.find(item => item.id === link.dataset.ownedFavorite);
+        const image = link.querySelector('span'), title = link.querySelector('b');
+        putText(title,row?.nickname || row?.firstName || link.dataset.ownedFavorite);
+        if (!row?.avatarImageUrl) {
+          if (!image.querySelector('svg')) image.innerHTML = symbol('person');
+          delete image.dataset.url;
+        }
+        else if (image.dataset.url !== row.avatarImageUrl) {
+          image.dataset.url = row.avatarImageUrl;
+          const current = () => image.isConnected && image.dataset.url === row.avatarImageUrl &&
+            sameScope(activeScope(),scope) && navigator.onLine;
+          const photo = document.createElement('img');
+          photo.alt = '';
+          photo.decoding = 'sync';
+          image.replaceChildren(photo);
+          window.hauauPrepareOwnerPortrait(scope,row.id,row.avatarImageUrl,current).then(src => {
+            if (current()) photo.src = src || row.avatarImageUrl;
+          },() => { if (current()) photo.src = row.avatarImageUrl; });
+          photo.onload = photo.onerror = releaseWhenReady;
+        }
+      }
+      releaseWhenReady();
+    }
+    function releaseWhenReady() {
+      if (!window.hauauAvatarConnection?.rows(scope)) return;
+      const photos = [...panel.querySelectorAll('[data-owned-favorite] img')];
+      if (photos.every(img => img.hasAttribute('src') && img.complete)) window.hauauHeroMedia?.favoriteRowsReady();
+    }
+    updateOwned();
+    const {page, pages, previousLabel, nextLabel} = favoriteReload.favorites;
+    if (Number.isSafeInteger(pages) && page >= 0 && page < pages) {
+      const pager = document.createElement('div');
+      pager.className = 'hauau-favorite-pager';
+      const button = (target, label, glyph) => {
+        const control = document.createElement('button');
+        control.type = 'button';
+        control.textContent = glyph;
+        control.setAttribute('aria-label', label);
+        control.disabled = target < 0 || target >= pages;
+        control.onclick = () => {
+          if (!sameScope(activeScope(), scope)) return;
+          favoriteOpen = {...scope, page:target};
+          if (sameScope(boundFavorites?.scope, scope)) boundFavorites.notify?.();
+        };
+        return control;
+      };
+      pager.append(button(page - 1, previousLabel, '‹'), (page + 1) + ' / ' + pages,
+        button(page + 1, nextLabel, '›'));
+      panel.append(pager);
+    }
+  }
   function renderNavigation(profile) {
     const avatar = !!publicAvatarVisit() || !!host?.dataset.homeLogin;
     const visible = avatar
@@ -654,6 +978,7 @@
     if (host.id === 'section-start') {
       // The standalone seller route hands the public header to its profile or sign-in frame.
       renderProfilePreview(scope);
+      renderFavoritePreview(scope);
       if (!passwordAccepted() || (authResolved && !user && route() !== '#/seller-onboarding')) host.remove();
       return;
     }
@@ -702,28 +1027,31 @@
     if (node.textContent !== text) node.textContent = text;
   }
 
+  function setPublicationSelection(button, isPublic) {
+    button.setAttribute('aria-checked', String(isPublic));
+    button.dataset.listAction = isPublic ? 'set-test' : 'set-live';
+    const label = button.firstElementChild;
+    label.dataset.label = isPublic ? 'feed.public' : 'feed.private';
+    putText(label, isPublic ? button.dataset.publicLabel : button.dataset.privateLabel);
+  }
+
   function drawPublication(group, row, state, labels) {
-    if (!group.hasChildNodes()) {
-      group.setAttribute('role', 'group');
-      for (const mode of ['test', 'live']) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.dataset.listAction = 'set-' + mode;
-        group.append(button);
-      }
+    let button = group.firstElementChild;
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('role', 'switch');
+      button.append(document.createElement('span'));
+      group.append(button);
     }
-    group.setAttribute('aria-label', row?.nickname || row?.name || '');
+    button.dataset.publicLabel = labels['feed.public'] || 'Öffentlich';
+    button.dataset.privateLabel = labels['feed.private'] || 'Privat';
+    button.setAttribute('aria-label', [row?.nickname || row?.name, button.dataset.publicLabel].filter(Boolean).join(' · '));
+    setPublicationSelection(button, row?.public === true);
+    button.disabled = !(state.live && row?.live) || !!row?.busy;
     group.setAttribute('aria-busy', String(!!row?.busy));
     if (row?.visibilityLabel) group.title = row.visibilityLabel;
     else group.removeAttribute('title');
-    for (const button of group.children) {
-      const live = button.dataset.listAction === 'set-live';
-      const key = live ? 'avatars.modeLive' : 'avatars.modeTest';
-      button.dataset.label = key;
-      putText(button, labels[key] || (live ? 'LIVE' : 'TEST'));
-      button.setAttribute('aria-pressed', String(!!row && live === row.public));
-      button.disabled = !(state.live && row?.live) || !!row?.busy;
-    }
   }
 
   function drawCards(view, guide, rows, labels, state) {
@@ -770,7 +1098,7 @@
         embed.disabled = true;
         const chat = card.querySelector('[data-list-action=chat]');
         chat.disabled = false;
-        chat.setAttribute('aria-label', (labels['avatars.openChat'] || '{name}').replace('{name}',row.nickname || row.name));
+        chat.setAttribute('aria-label', [labels['access.openAvatar'], row.nickname || row.name].filter(Boolean).join(' · '));
       }
       const rowPortrait = card.querySelector('[data-portrait]');
       if (row.photoKey || state.photoConfirmed || state.live && row.photoUrl || row.needsSetup) {
@@ -779,17 +1107,18 @@
       if (state.glyphs) {
         putText(card.querySelector('[data-message]'), row.message || '');
         if (!card.querySelector('[data-list-action=facts]')) {
-          for (const action of ['facts','gallery','playlists','moments','edit']) {
+          for (const action of ['facts','gallery','playlists','moments','edit','members','reports']) {
             const b = document.createElement('button');
             b.type = 'button';
             b.dataset.listAction = action;
-            b.innerHTML = '<span aria-hidden="true" data-glyph></span>';
+            b.innerHTML = icons[action] ? symbol(action) : '<span aria-hidden="true" data-glyph></span>';
             card.querySelector('[data-row-tools]').append(b);
           }
         }
         for (const b of card.querySelectorAll('button:not([data-publication] > button)')) {
           const action = b.dataset.listAction;
           b.disabled = (!row.live && (state.live || !previewPages.has(action))) ||
+            (action === 'embed' && !state.embedReady) ||
             (action === 'resume' && state.guideBusy);
           b.hidden = action === 'resume' && !row.canResume;
           if (state.live) {
@@ -1004,6 +1333,7 @@
     }
   });
   function handleRouteChange() {
+    if (route() !== '#/favorites') favoriteOpen = null;
     if (route() !== '#/avatar-list') window.hauauAvatarConnection?.discardPrepared();
     if (!host?.isConnected) return;
     pendingOpen = null;
@@ -1036,6 +1366,10 @@
   window.addEventListener('storage', handlePasswordChange);
   // Release the temporary observer as soon as Flutter owns the view.
   function releaseStartup() {
+    window.hauauHeroMedia?.favoriteRowsReady();
+    stopFavoriteRows?.();
+    stopFavoriteRows = null;
+    favoriteReload = null;
     pendingOpen = previewReceiver = null;
     clearTimeout(reloadTimer);
     reloadOwner = null;
@@ -1054,7 +1388,9 @@
     window.removeEventListener('hauau-start-locale-changed', loadLabels);
   }
   const cleanup = new MutationObserver(() => {
+    if (attachNavAfterStart && !document.querySelector('#home-start')) attachNavAfterStart();
     if (host && !host.isConnected) releaseStartup();
   });
   cleanup.observe(document.body, {childList:true});
+  window.hauauOwnerPhoto?.shellReady?.();
 })();

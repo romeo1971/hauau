@@ -114,6 +114,7 @@ class _AuthGateState extends State<AuthGate> {
           );
         }
 
+        if (widget.publicLanding) web.dismissLandingStart();
         // User ist eingeloggt → direkt zur App navigieren
         return HomeNavigationScreen(
           initialIndex: widget.initialTab,

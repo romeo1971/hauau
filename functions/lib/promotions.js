@@ -48,6 +48,7 @@ const mediaPricing_1 = require("./mediaPricing");
 const mediaMusicLicense_2 = require("./mediaMusicLicense");
 const sellerWithdrawal_1 = require("./sellerWithdrawal");
 const timelineAds_1 = require("./timelineAds");
+const fanVideos_1 = require("./fanVideos");
 const publicAvatarDirectory_1 = require("./publicAvatarDirectory");
 const sellerDisclosure_1 = require("./sellerDisclosure");
 const mediaTimeline_1 = require("./mediaTimeline");
@@ -324,9 +325,13 @@ exports.promotionAction = (0, https_1.onCall)({ region: 'us-central1', secrets: 
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
             return (0, mediaMusicLicense_2.adminMusicLicensing)(uid, data);
         case 'timelinePackagePrice':
+        case 'fanVideoSettings':
+        case 'setFanVideoSettings':
         case 'setTimelinePackagePrice':
             if (role !== 'principal')
                 throw new https_1.HttpsError('permission-denied', 'Hauptadmin erforderlich.');
+            if (data.action === 'fanVideoSettings' || data.action === 'setFanVideoSettings')
+                return (0, fanVideos_1.fanVideoSettings)(data);
             return (0, timelineAds_1.timelinePackagePrice)(uid, data);
         case 'payoutTariff':
         case 'setPayoutTariff':

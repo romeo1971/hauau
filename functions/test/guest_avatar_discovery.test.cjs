@@ -21,6 +21,12 @@ test('guest discovery wraps once, respects publication and serves five cards per
     });
   }
   await seed.commit();
+  const memberPage = after => getPublicAvatars.run({data:{memberHome:true, after}});
+  const home = await memberPage();
+  assert.deepEqual(home.items.map(card => card.id), Array.from('ABCDE'));
+  assert.equal(home.next, 'E');
+  assert.ok(home.items.every(card => card.feedVideoUrl === 'https://example.org/public.mp4' && !card.training));
+  assert.deepEqual((await memberPage(home.next)).items.map(card => card.id), Array.from('FGHIJ'));
   const first = await discover('E');
   assert.deepEqual(first.items.map(card => card.id), Array.from('FGHIJ'));
   for (const pivot of ['0', 'E', 'O', 'Z']) {

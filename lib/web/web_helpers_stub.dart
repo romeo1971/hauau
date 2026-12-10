@@ -5,6 +5,60 @@ import 'package:flutter/widgets.dart';
 import 'package:video_thumbnail/video_thumbnail.dart' as vt;
 import 'package:url_launcher/url_launcher.dart';
 
+void dismissLandingStart() {}
+bool get supportsPrivateGallerySurface => false;
+
+class PrivateSwipeMedium {
+  PrivateSwipeMedium(
+    String? cached,
+    Uint8List? bytes,
+    String mime,
+    bool video, {
+    int initialMilliseconds = 0,
+  });
+  bool retainVisible() => false;
+  Widget surface() => const SizedBox.expand();
+  void dispose() {}
+}
+
+Widget privateGallerySurface(
+  String scope,
+  String key,
+  String generation,
+  String url,
+  bool video,
+  ValueChanged<String> onStartAction,
+  VoidCallback? onFrame,
+) => const SizedBox.shrink();
+void dismissPrivateGalleryStart(String id) {}
+bool hasVisiblePrivateHomeStart(String id) => false;
+Future<Map<String, dynamic>?> privateGalleryFile(
+  String scope,
+  String key, {
+  bool existingOnly = false,
+  String? generation,
+  String? mime,
+  Uint8List? bytes,
+}) async => null;
+void clearPrivateGallery(String scope) {}
+void bindPrivateGalleryVideo(String key, String? url, String generation) {}
+void homeLoginForm({required bool opened, bool signedIn = false}) {}
+
+class GuestLanding extends StatelessWidget {
+  const GuestLanding({
+    super.key,
+    required this.active,
+    required this.locale,
+    required this.onAction,
+  });
+  final bool active;
+  final String? locale;
+  final ValueChanged<String> onAction;
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+}
+
 void openOwnerMenuPage(Uri destination) {}
 
 class BrowserTextSelection {
@@ -122,6 +176,45 @@ Future<FilePickerResult?> pickGuideFile(
 );
 
 String? getSessionStorage(String key) => null;
+Widget? favoritePortrait(
+  String project,
+  String uid,
+  int login,
+  String id,
+  String url,
+) => null;
+int? takeFavoritePage() => null;
+Widget favoriteName(BuildContext context, String name) => Text(
+  name,
+  maxLines: 1,
+  overflow: TextOverflow.ellipsis,
+  style: const TextStyle(fontWeight: FontWeight.w600),
+);
+void bindFavoriteReload(
+  String project,
+  String uid,
+  int login,
+  String Function()? read, [
+  VoidCallback? notify,
+]) {}
+Map<String, dynamic>? favoriteReload(String project, String uid, int login) =>
+    null;
+List<Map<String, dynamic>> ownedFavoriteRows(
+  String project,
+  String uid,
+  int login,
+) => const [];
+String? takeFavoriteOpen() => null;
+void Function()? prepareUpcomingVideo(String id, String url) => null;
+void warmFavorite(String id) {}
+Widget? favoriteSwipePreview(String id, String login, bool? photos) => null;
+Map<String, dynamic> favoriteFeedRows(
+  String project,
+  String uid,
+  int login,
+  String revision,
+  List<String> ids,
+) => {};
 void bindProfileReload(
   String project,
   String uid,
@@ -142,6 +235,14 @@ void privateHistoryFrame(String id) {}
 void rememberPrivateHero(String id, String? photo, String? video) {}
 void rememberPrivateDraft(String id, String value) {}
 String? privateReloadPhoto(String id) => null;
+String? ownerReloadPhoto(String id, List<String> urls) => null;
+void ownerPhotoFrame(
+  String id,
+  String? url, [
+  void Function(String)? onAction,
+]) {}
+void leaveOwnerPhoto(String id) {}
+void ownerMediaPreference(String id, bool? photos) {}
 Duration privateReloadVideoPosition(String id, String url) => Duration.zero;
 ({String text, bool focused})? finishPrivateStart(
   String id,
@@ -161,8 +262,9 @@ String? takeStartupTab() => null;
 Stream<List<Map<String, dynamic>>?>? subscribeAvatarRows(
   String project,
   String uid,
-  int login,
-) => null;
+  int login, {
+  String? privateFeedId,
+}) => null;
 
 Stream<bool> get browserConnectivity => Stream.value(true);
 bool get usesBrowserProfile => false;
@@ -207,6 +309,7 @@ void rememberGuestMedia(
   String? scope,
 }) {}
 Map<String, dynamic>? guestFeedResume(String id, {String? scope}) => null;
+Future<void> prepareGuestPhoto(String id, String url) async {}
 String? guestFeedInitial([String? avatar]) => null;
 String? guestFeedSelected([String? avatar]) => null;
 bool openGuestShare(String id, Uri url, VoidCallback returned) => false;
@@ -238,8 +341,16 @@ class BrowserAvatarTools extends StatelessWidget {
   Widget build(BuildContext context) => const SizedBox.shrink();
 }
 
+void allowStartupFavoriteTaps(String id) {}
+bool get browserIsOffline => false;
 bool get hasHomeStart => false;
 String? get homeStartLogin => null;
+String avatarWheelPhase(Duration timeStamp) => '';
+
+Stream<void> get startupHomeSwipes => const Stream.empty();
+({String? avatar, List<int> steps})? takeStartupHomeSwipe({
+  String? favoriteId,
+}) => null;
 String takeAvatarToolbarAction(String id, bool mediaReady) => '';
 bool finishHomeStart() => false;
 void onGuestVideoFrame(String url, void Function() callback) => callback();
@@ -248,6 +359,7 @@ Widget? reloadHeroVideo(
   String id,
   String url, {
   required bool privateChat,
+  bool privateOwner = false,
   String? scope,
   required bool active,
   required bool paused,

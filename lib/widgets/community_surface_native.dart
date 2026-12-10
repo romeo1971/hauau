@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+bool get supportsHomeCaption => false;
+
 class CommunitySurface extends StatefulWidget {
   const CommunitySurface({
     super.key,
@@ -9,10 +11,12 @@ class CommunitySurface extends StatefulWidget {
     required this.state,
     required this.onMessage,
     this.captionAvatar,
+    this.homeCaption = false,
     this.railAvatar,
     this.railLogin,
   });
   final String htmlSource, state;
+  final bool homeCaption;
   final String? captionAvatar, railAvatar, railLogin;
   final Future<String> Function(String) onMessage;
   @override

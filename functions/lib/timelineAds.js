@@ -36,10 +36,12 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.closeTimelineAds = exports.timelineAdAction = void 0;
 exports.timelinePackagePrice = timelinePackagePrice;
 const admin = __importStar(require("firebase-admin"));
+const firestore_1 = require("firebase-admin/firestore");
 const crypto_1 = require("crypto");
 const https_1 = require("firebase-functions/v2/https");
 const scheduler_1 = require("firebase-functions/v2/scheduler");
 const avatarPublication_1 = require("./avatarPublication");
+const circles_1 = require("./circles");
 const campaignOffers_1 = require("./campaignOffers");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaMoment_1 = require("./mediaMoment");
@@ -57,8 +59,8 @@ const ads = () => db().collection('timelineAds');
 const settings = () => db().doc('campaignSettings/timelineAdPackage');
 const impressions = 1000;
 const visibleMs = 1000;
-const inc = admin.firestore.FieldValue.increment;
-const del = admin.firestore.FieldValue.delete;
+const inc = firestore_1.FieldValue.increment;
+const del = firestore_1.FieldValue.delete;
 const positive = (n) => typeof n === 'number' && Number.isSafeInteger(n) && n > 0;
 const key = (n) => { if (typeof n !== 'string' || !/^[-\w]{1,100}$/.test(n))
     throw new https_1.HttpsError('invalid-argument', 'Invalid ID'); return n; };
@@ -138,12 +140,28 @@ function ownerRow(ad) {
         budget: d.budget, followUp: d.followUp === true, state: d.state, quote: (_e = d.quote) !== null && _e !== void 0 ? _e : null, spent: (_f = d.spent) !== null && _f !== void 0 ? _f : 0, metrics: (_g = d.metrics) !== null && _g !== void 0 ? _g : {}, returned: (_h = d.returned) !== null && _h !== void 0 ? _h : 0 };
 }
 async function manage(uid, data, orderEmail) {
-    const ref = ads().doc(key(data.id)), pageRef = (0, campaignOffers_1.campaignRef)(data.pageId);
+    const circle = data.kind === 'circle';
+    const ref = ads().doc(key(data.id)), pageRef = circle ? db().collection('avatars').doc(key(data.avatarId)) : (0, campaignOffers_1.campaignRef)(data.pageId);
     return db().runTransaction(async (tx) => {
         var _a, _b, _c, _d, _e, _f;
         const [ad, page] = await tx.getAll(ref, pageRef);
-        if (ad.exists && (ad.get('owner') !== uid || ad.get('pageId') !== page.id))
+        if (ad.exists && (ad.get('owner') !== uid || ad.get('pageId') !== page.id || (ad.get('kind') === 'circle') !== circle))
             throw deny();
+        if (circle && page.get('userId') !== uid)
+            throw deny();
+        if (circle && data.action === 'save') {
+            const item = await (0, circles_1.circleCreative)(tx, page, data.circleId, uid);
+            const quote = tariff(await tx.get(settings()));
+            if (!quote)
+                throw (0, campaignOffers_1.problem)('Paketpreis prüfen.');
+            const signature = (0, mediaPricing_1.mediaKey)([uid, page.id, item.circle.id, item.circle.revision]);
+            if (ad.exists && (ad.get('signature') !== signature || ad.get('state') !== 'draft'))
+                throw (0, campaignOffers_1.problem)('Paket bereits gebucht.');
+            if (!ad.exists)
+                tx.create(ref, { kind: 'circle', owner: uid, pageId: page.id, circleId: item.circle.id, revision: item.circle.revision, item,
+                    signature, packageSize: impressions, start: Date.now(), state: 'draft', target: '', followUp: false });
+            return { id: ref.id, signature, quote: { ...quote, contractHash: (0, purchaseConfirmation_1.purchaseContract)().sha256 } };
+        }
         if (data.action === 'save') {
             if (page.get('creator') !== uid || page.get('publishedRevision') !== data.revision)
                 throw deny();
@@ -217,7 +235,10 @@ async function manage(uid, data, orderEmail) {
         }
         if (!isPackage)
             throw (0, campaignOffers_1.problem)('Bitte den Entwurf als Einblendungspaket neu speichern.');
-        await verify(tx, ad);
+        if (circle)
+            await (0, circles_1.circleCreative)(tx, page, ad.get('circleId'), uid, ad.get('revision'), ad.get('item.cover'));
+        else
+            await verify(tx, ad);
         if (data.action === 'resume' && state === 'paused') {
             tx.update(ref, { state: 'active', serving: true });
             return {};
@@ -326,6 +347,10 @@ async function inAudience(tx, ad, uid) {
 function knownUnavailable(e) { return ['not-found', 'failed-precondition', 'permission-denied'].includes(e === null || e === void 0 ? void 0 : e.code); }
 async function validTrack(tx, ad, withArtwork = false) {
     try {
+        if (ad.get('kind') === 'circle') {
+            const avatar = await tx.get(db().collection('avatars').doc(ad.get('pageId')));
+            return await (0, circles_1.circleCreative)(tx, avatar, ad.get('circleId'), ad.get('owner'), ad.get('revision'), ad.get('item.cover'));
+        }
         return await verify(tx, ad, withArtwork);
     }
     catch (e) {
@@ -376,7 +401,7 @@ async function deliver(uid, data) {
                 tx.update(ad.ref, { 'metrics.delivered': inc(1) });
                 tx.set(daily(ad, Date.now()), { delivered: inc(1) }, { merge: true });
             }
-            return { id: ad.id, artist: item.artist, name: item.name, occurrence: item.occurrence, visibleMs };
+            return { id: ad.id, artist: item.artist, name: item.name, ...('circle' in item ? { circle: item.circle, cover: item.cover } : { occurrence: item.occurrence }), visibleMs };
         });
         if (result)
             return { ad: result };
@@ -415,6 +440,8 @@ async function event(uid, data) {
         if (!item)
             return { available: false };
         const started = seen.get('play');
+        if ('circle' in item && type !== 'view' && type !== 'click')
+            return { available: false };
         if (!['view', 'click', 'play', 'progress', 'complete'].includes(type) ||
             type === 'view' && now - seen.get('delivered') < visibleMs || type === 'play' && !seen.get('click') ||
             ['progress', 'complete'].includes(type) && !started)
@@ -422,6 +449,8 @@ async function event(uid, data) {
         const delta = {}, mark = {}, audience = {};
         if (!seen.get(type) && type !== 'progress') {
             if (type === 'play') {
+                if ('circle' in item)
+                    return { available: false };
                 const sample = admin.storage().bucket().file((0, mediaPricing_1.offerPreviewPath)(item.avatarId, 'audio', item.documentId, 'campaign-audio'));
                 try {
                     const [meta] = await sample.getMetadata(), ms = Number((_c = meta.metadata) === null || _c === void 0 ? void 0 : _c.sampleDurationMs);
@@ -513,6 +542,8 @@ async function event(uid, data) {
         }
         if (Object.keys(audience).length)
             tx.set(viewer, audience, { merge: true });
+        if ('circle' in item)
+            return { available: true, ...(type === 'click' && { circle: item.circle }) };
         return { available: true, ...(type === 'click' && { item: { mediaId: item.mediaId, documentId: item.documentId, avatarId: item.avatarId, mediaType: 'audio', campaignId: ad.get('pageId'), timelineVersion: item.version, timelineGeneration: item.generation },
                 occurrence: { ...item.occurrence, timelineAdId: ad.id, timelineVersion: item.version, timelineGeneration: item.generation }, page: ad.get('pageId'), slot: item.slot, version: item.version }) };
     });
@@ -578,7 +609,7 @@ exports.timelineAdAction = (0, https_1.onCall)({ region: 'us-central1' }, async 
     if ((data === null || data === void 0 ? void 0 : data.action) === 'offer')
         return db().runTransaction(async (tx) => {
             const ad = await tx.get(ads().doc(key(data.id)));
-            if (!ad.exists || !ad.get('approvedAt'))
+            if (!ad.exists || !ad.get('approvedAt') || ad.get('kind') === 'circle')
                 throw deny();
             const item = await verify(tx, ad);
             return { ...item.occurrence, timelineAdId: ad.id, timelineVersion: item.version, timelineGeneration: item.generation };

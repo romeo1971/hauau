@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:video_player/video_player.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
+import '../services/feed_hero_lookahead.dart';
 import '../web/web_helpers.dart' as web;
 
 String? heroVideoSourceUrl(Object? source) {
@@ -67,6 +68,14 @@ class AvatarHeaderShade extends StatelessWidget {
 class HeroVideoCache {
   final _clips = <(String, String), _HeroClip>{};
 
+  bool isDisplayed(String avatar, String url) {
+    final clip = _clips[(avatar, url)];
+    return clip != null &&
+        clip.viewer != null &&
+        clip.initialized &&
+        !clip.failed;
+  }
+
   _HeroClip _clip(String avatar, String url) {
     final key = (avatar, url);
     final existing = _clips.remove(key);
@@ -94,7 +103,9 @@ class HeroVideoCache {
     final idle = _clips.keys
         .where((key) => _clips[key]!.viewer == null)
         .toList();
-    for (final key in idle.take(idle.length > 2 ? idle.length - 2 : 0)) {
+    for (final key in idle.take(
+      idle.length > feedHeroLookahead ? idle.length - feedHeroLookahead : 0,
+    )) {
       _clips.remove(key)!.evict();
     }
   }

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><base href="/">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hauau · Lokale Fanclub-Abnahme</title>
+</head><body><script>
+// Exercise the real recorder without opening a physical camera or microphone.
+if (location.hostname === '127.0.0.1' && new URLSearchParams(location.search).get('camera') === 'synthetic') {
+  Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {value: async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 90; canvas.height = 160;
+    const context = canvas.getContext('2d');
+    const stream = canvas.captureStream(25);
+    const draw = time => {
+      if (!stream.active) return;
+      context.fillStyle = 'teal';
+      context.fillRect(0, 0, 90, 160);
+      context.fillStyle = 'white';
+      context.fillRect(0, (time / 24) % 160, 90, 8);
+      requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
+    return stream;
+  }});
+  document.body.append(Object.assign(document.createElement('output'), {textContent: 'Synthetische Testkamera aktiv'}));
+}
+</script><script src="flutter_bootstrap.js" async></script></body></html>

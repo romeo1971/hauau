@@ -123,11 +123,11 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     allowPendingRole: index == 1,
   );
 
-  static Future<bool> returnToFavorites(
+  static bool returnToFavorites(
     NavigatorState navigator,
     Route<dynamic> from,
     FavoriteAvatarReturn avatar,
-  ) async {
+  ) {
     final home = _lastHome[navigator];
     if (home == null || !home.mounted || home._owner != avatar.owner) {
       return false;
@@ -136,8 +136,6 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     if (route == null || !route.isActive || route.navigator != navigator) {
       return false;
     }
-    // Keep the visible detail in place while this same home's role check finishes.
-    if (home._checkingRole) await home._entryResolution;
     if (!home.mounted ||
         !from.isCurrent ||
         avatar.owner != home._currentOwner) {
@@ -150,14 +148,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       return true;
     }
     return returnToHome(navigator, (home) {
-      if (home._visitedTabs.contains(2)) {
-        avatar.release();
-      } else {
-        home._favoriteReturn?.release();
-        home._favoriteReturn = avatar;
-      }
+      home._favoriteReturn?.release();
+      home._favoriteReturn = avatar;
       home._selectTab(2);
-    });
+    }, allowPendingRole: true);
   }
 
   static void returnToAvatars(BuildContext context) {
@@ -198,7 +192,6 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   }
 
   bool _checkingRole = false;
-  Future<void>? _entryResolution;
   FavoriteAvatarReturn? _favoriteReturn;
   bool _openedDuringRoleCheck = false;
   bool _roleCheckFailed = false;
@@ -222,6 +215,8 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
   final _toolLocations = <int, Uri>{};
   int _profileReturn = 0;
   LocalHistoryEntry? _profileHistory;
+  LocalHistoryEntry? _avatarListReturn;
+  String? _requestedHomeAvatar;
 
   @override
   void initState() {
@@ -232,22 +227,20 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       ExploreScreen(
         key: _exploreKey,
         inHomeNavigation: true,
+        takeHomeSelection: _takeHomeSelection,
         videos: _videos,
         circleAvatar: _circleAvatar,
       ),
       ScaffoldMessenger(
         child: AvatarListScreen(
           videos: _videos,
+          showOnHome: _showOwnAvatarOnHome,
           onOpenStartupCard: () => _openedDuringRoleCheck = _checkingRole,
           onOpenMoments: () => _selectTab(HomeNavigationScreen._momentsIndex),
           onSelectTab: _selectTab,
         ),
       ),
-      FavoritesScreen(
-        directory: () => _exploreKey.currentState?.memberDirectory,
-        returningAvatar: () => _favoriteReturn,
-        onHeaderReady: (open) => _finishStartupSection(2, open),
-      ),
+      _favoritesTab(),
       MomentsScreen(onHeaderReady: (open) => _finishStartupSection(3, open)),
     ];
 
@@ -290,6 +283,8 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     if (!firstAccount) _finishProvisionalNavigation(allow: false);
     final revision = ++_accountRevision;
     _profileHistory?.remove();
+    _avatarListReturn?.remove();
+    _requestedHomeAvatar = null;
     if (!firstAccount) web.takeStartupTab();
     setState(() {
       _authResolved = true;
@@ -320,7 +315,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     });
     unawaited(_resumeCheckout(null));
     if (user != null && owner != null) {
-      _entryResolution = _resolveEntry(user, owner, revision);
+      unawaited(_resolveEntry(user, owner, revision));
     }
   }
 
@@ -730,7 +725,50 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     }
   }
 
+  void _showOwnAvatarOnHome(String id) {
+    _requestedHomeAvatar = id;
+    final revision = _accountRevision;
+    _avatarListReturn = LocalHistoryEntry(
+      onRemove: () {
+        _avatarListReturn = null;
+        if (mounted &&
+            revision == _accountRevision &&
+            _currentIndex == 0 &&
+            _owner == _currentOwner) {
+          _selectTab(1);
+        }
+      },
+    );
+    ModalRoute.of(context)?.addLocalHistoryEntry(_avatarListReturn!);
+    _selectTab(0);
+  }
+
+  String? _takeHomeSelection(Iterable<String> ids) {
+    final id = _requestedHomeAvatar;
+    if (id == null || _currentIndex != 0) return null;
+    if (ids.contains(id)) {
+      _requestedHomeAvatar = null;
+    } else {
+      // The selected avatar can be outside the loaded directory page. Open
+      // its exact feed entry without reading every intervening page.
+      final revision = _accountRevision;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            revision != _accountRevision ||
+            _requestedHomeAvatar != id ||
+            _currentIndex != 0 ||
+            ModalRoute.isCurrentOf(context) != true) {
+          return;
+        }
+        _selectTab(1);
+        Navigator.of(context).pushNamed(publicFeedPath(id));
+      });
+    }
+    return id;
+  }
+
   void _selectTab(int index) {
+    if (index == 2) _screens[2] = _favoritesTab();
     if (index != 2) _favoriteReturn?.release();
     if (index != 0 && web.homeStartLogin != null) web.finishHomeStart();
     _exploreKey.currentState?.closePrivate();
@@ -740,8 +778,20 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       _currentIndex = index;
     });
     if (index != _profile) _profileHistory?.remove();
+    if (index != 0) {
+      _requestedHomeAvatar = null;
+      _avatarListReturn?.remove();
+    }
     _writeAddress();
   }
+
+  FavoritesScreen _favoritesTab({bool browseOnly = false}) => FavoritesScreen(
+    directory: () => _exploreKey.currentState?.memberDirectory,
+    returningAvatar: () => _favoriteReturn,
+    onHeaderReady: (open) => _finishStartupSection(2, open),
+    browseOnly: browseOnly,
+    onOpenAvatar: () => _openedDuringRoleCheck = _checkingRole,
+  );
 
   Future<void> _openAdmin() async {
     if (_openingAdmin || !_adminEntry || _currentOwner != _owner) return;
@@ -788,13 +838,13 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         _initialOnboarding == true &&
         _owner == _currentOwner &&
         (ModalRoute.isCurrentOf(context) == true || _openedDuringRoleCheck);
-    // Load the public feed and its first portrait while the role check runs.
-    // _buildHome keeps the tab hidden until the destination is confirmed.
+    // Keep an authenticated reader mounted while resolving the administrative destination.
     final prepareHome =
-        _currentIndex == 0 &&
+        (_currentIndex == 0 || _currentIndex == 2) &&
         _owner != null &&
         _owner == _currentOwner &&
-        ModalRoute.isCurrentOf(context) == true;
+        (ModalRoute.isCurrentOf(context) == true ||
+            (_currentIndex == 2 && _openedDuringRoleCheck));
     if (_checkingRole && !prepareAvatarList && !prepareHome) {
       if (_currentIndex == 1 && _owner != null && _owner == _currentOwner) {
         return Scaffold(
@@ -846,11 +896,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                     _roleCheckFailed = false;
                     _checkingRole = true;
                   });
-                  _entryResolution = _resolveEntry(
-                    user,
-                    owner,
-                    _accountRevision,
-                  );
+                  unawaited(_resolveEntry(user, owner, _accountRevision));
                 },
               ),
             ],
@@ -924,6 +970,17 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                 (_currentIndex == 1 ||
                     _currentIndex == HomeNavigationScreen._momentsIndex)));
     final currentRoute = ModalRoute.isCurrentOf(context) == true;
+    // Both views already read their data through the active account's readers.
+    // The administrative destination still comes exclusively from _resolveEntry.
+    final previewMemberTab =
+        (currentRoute || (_currentIndex == 2 && _openedDuringRoleCheck)) &&
+        authenticated &&
+        _checkingRole &&
+        (_currentIndex == 0 || _currentIndex == 2) &&
+        (!isPrincipalAdminEmail(_auth.currentUser?.email) ||
+            (_auth.currentUser?.emailVerified == true &&
+                (_nativeUserView == owner ||
+                    web.getSessionStorage(_viewKey(owner)) == '1')));
     if (_routeWasCurrent && !currentRoute && web.homeStartLogin != null) {
       web.finishHomeStart();
     }
@@ -987,7 +1044,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         if (queued >= 0 && (showTabs || showOwner)) _selectTab(queued);
       });
     }
-    if (((showTabs || showOwner) && currentRoute) || preparingTab) {
+    if (((showTabs || showOwner) && currentRoute) ||
+        preparingTab ||
+        previewMemberTab) {
       _visitedTabs.add(_currentIndex);
     }
     // The signed-in web home and the avatar tab share one mounted list and
@@ -1012,6 +1071,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     }
     final showFirstAvatarIntro =
         authenticated &&
+        !previewMemberTab &&
         !showTabs &&
         !showOwner &&
         !onboarding.hasError &&
@@ -1023,12 +1083,13 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
         children: [
           // Haupt-Content: IndexedStack verhindert Neuaufbau beim Tab-Wechsel
           if (showTabs ||
+              previewMemberTab ||
               showOwner ||
               preparingTab ||
               (authenticated &&
                   (_visitedTabs.contains(_profile) || _toolPages.isNotEmpty)))
             Visibility(
-              visible: showTabs || showOwner || listPreview,
+              visible: showTabs || showOwner || listPreview || previewMemberTab,
               maintainState: true,
               child: IndexedStack(
                 index: _currentIndex,
@@ -1036,13 +1097,20 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                   for (var i = 0; i < _screens.length; i++)
                     if (_visitedTabs.contains(i))
                       TickerMode(
-                        enabled: showTabs && i == _currentIndex,
-                        child: i == 1
+                        enabled:
+                            (showTabs || previewMemberTab) &&
+                            i == _currentIndex,
+                        child: i <= 2
                             ? AbsorbPointer(
-                                absorbing: !showTabs,
+                                absorbing:
+                                    !showTabs && !(i == 2 && previewMemberTab),
                                 child: ExcludeFocus(
-                                  excluding: !showTabs,
-                                  child: _screens[i],
+                                  excluding:
+                                      !showTabs &&
+                                      !(i == 2 && previewMemberTab),
+                                  child: i == 2 && previewMemberTab
+                                      ? _favoritesTab(browseOnly: true)
+                                      : _screens[i],
                                 ),
                               )
                             : _screens[i],
@@ -1116,7 +1184,7 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                     }
                   : null,
             )
-          else if (!showTabs && !showOwner && !listPreview)
+          else if (!showTabs && !showOwner && !listPreview && !previewMemberTab)
             const Center(
               child: CircularProgressIndicator(color: AppColors.lightBlue),
             ),

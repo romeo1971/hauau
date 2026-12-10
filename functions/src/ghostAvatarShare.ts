@@ -1,7 +1,7 @@
 import {randomBytes} from 'node:crypto';
 import * as admin from 'firebase-admin';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
-import {isLiveAvatar} from './avatarPublication';
+import {assertAvatarViewer,assertCanParticipate} from './avatarAccess';
 import {prepareGhostEntry} from './ghostWallet';
 import {mediaKey, runMediaTransaction, validMediaId} from './mediaPricing';
 
@@ -26,7 +26,8 @@ export const ghostAvatarShare = onCall({region: 'us-central1'}, async ({auth, da
 
   return runMediaTransaction(db, async tx => {
     const avatar = await tx.get(db.collection('avatars').doc(avatarId));
-    if (!isLiveAvatar(avatar)) throw new HttpsError('not-found', 'Avatar unavailable.');
+    if (member) await assertCanParticipate(tx,avatar,member);
+    else await assertAvatarViewer(tx,avatar,null);
 
     if (action === 'link' && member) {
       const owner = source(member);

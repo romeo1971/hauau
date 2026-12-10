@@ -8,7 +8,12 @@ const localCounts = ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(locatio
   ? {worker:performance.timeOrigin, pages:0, posters:0} : null;
 const ports = new Set(), pages = new Map(), pending = new Map();
 const homeClips = new WeakMap();
-let restore, posterUrl, poster, hotClip;
+let restore, posterUrl, poster, hotClip, revisionCheck;
+
+function finishRevisionCheck(valid) {
+  revisionCheck?.finish(valid);
+  revisionCheck = null;
+}
 let account, database, durableRead;
 function mediaDatabase() {
   if (!database) database = new Promise((resolve, reject) => {
@@ -24,7 +29,7 @@ function mediaDatabase() {
 function clipKey(row) {
   return JSON.stringify([project,account,row.id,revision,row.feedVideoUrl]);
 }
-async function readClip(key) {
+async function readMediaBlob(key) {
   const db = await mediaDatabase();
   if (!db) return null;
   return new Promise(resolve => {
@@ -33,7 +38,7 @@ async function readClip(key) {
     get.onerror = () => resolve(null);
   });
 }
-async function writeClip(key, blob) {
+async function writeMediaBlob(key, blob) {
   const db = await mediaDatabase();
   if (!db) return;
   const store = db.transaction('clips','readwrite').objectStore('clips');
@@ -60,8 +65,21 @@ function posterFor(row) {
   if (posterUrl !== url) {
     posterUrl = url;
     if (localCounts) localCounts.posters++;
-    poster = fetch(url, {cache:'force-cache', signal:AbortSignal.timeout(6000)})
-      .then(response => response.ok ? response.blob() : null).catch(() => null);
+    const key = !target && !memberHome && !account && revision && row.isPublic === true
+      ? JSON.stringify(['guest-photo',project,row.id,revision,url]) : null;
+    poster = (async () => {
+      if (key) {
+        const cached = await readMediaBlob(key).catch(() => null);
+        if (cached) return cached;
+      }
+      const response = await fetch(url, {cache:'force-cache', signal:AbortSignal.timeout(6000)});
+      if (!response.ok) return null;
+      const blob = await response.blob();
+      if (key && blob.size && !/no-store/i.test(response.headers?.get('cache-control') || '')) {
+        writeMediaBlob(key,blob).catch(() => {});
+      }
+      return blob;
+    })().catch(() => null);
   }
   return {url, bytes:poster};
 }
@@ -74,10 +92,17 @@ function activePage() {
   return pages.has('') ? {cursor:'', page:pages.get('')} : null;
 }
 
+const prefetchedAfter = new WeakSet();
 async function announce(port) {
   const active = activePage();
   const generation = version, id = selected;
   const row = active?.page.items.find(row => row.id === id) || active?.page.items[0];
+  // Keep one directory page ahead. Normal reads join the same request and
+  // can retry a failed prefetch when the viewer reaches that page.
+  if (memberHome && active?.page.next && !prefetchedAfter.has(active.page)) {
+    prefetchedAfter.add(active.page);
+    read(active.page.next).catch(() => {});
+  }
   // The ordered member directory returns only hasFeedVideo. Resolve the
   // selected source before handing the same row to the shell and Flutter.
   if (memberHome && row?.hasFeedVideo && !('feedVideoUrl' in row)) {
@@ -97,9 +122,26 @@ async function announce(port) {
       // Flutter can retry the public clip lookup with this validated page.
     }
   }
+  // The login form can prepare the ordered public directory. No viewer,
+  // playback position or account-scoped media belongs to it yet.
+  if (port.preparingLogin) {
+    port.postMessage({type:'state', version, revision, pivot, selected, active, localCounts});
+    if (row) posterFor(row);
+    return;
+  }
+  const guestPhoto = !target && !memberHome && !account && row &&
+    (port.photoAvatar === row.id || !row.feedVideoUrl);
+  // Start the first photo in parallel with the local video lookup on guest entry.
+  if (!target && !memberHome && !account && row && !port.reloadClip) posterFor(row);
+  if ((memberHome || guestPhoto || (target && port.photoAvatar === row?.id)) && active && !port.reloadClip &&
+      (port.earlyId !== id || port.earlyVersion !== version)) {
+    port.earlyId = id;
+    port.earlyVersion = version;
+    port.postMessage({type:'state', version, revision, pivot, selected, active, localCounts});
+  }
   if (!hotClip && revision && row?.feedVideoUrl) {
     const key = clipKey(row);
-    if (durableRead?.key !== key) durableRead = {key, result:readClip(key).catch(() => null)};
+    if (durableRead?.key !== key) durableRead = {key, result:readMediaBlob(key).catch(() => null)};
     const blob = await durableRead.result;
     if (generation !== version || selected !== id || !ports.has(port)) return;
     if (blob && !hotClip && key === clipKey(row)) keepClip(row,blob);
@@ -148,7 +190,7 @@ async function read(cursor) {
     if (localCounts) localCounts.pages++;
     const requestedAt = Date.now();
     const [result, clip] = await Promise.all([
-      publicPage(target ? {id:target} : {...(!memberHome && {discoverFrom:pivot}), ...(cursor && {after:cursor})}),
+      publicPage(target ? {id:target} : {...(memberHome ? {memberHome:true} : {discoverFrom:pivot}), ...(cursor && {after:cursor})}),
       target ? publicPage({id:target, feedVideo:true}).catch(() => null) : null,
     ]);
     if (generation !== version) throw Error('Directory changed');
@@ -175,7 +217,7 @@ async function read(cursor) {
   finally { if (pending.get(cursor) === request) pending.delete(cursor); }
 }
 
-async function prepare() {
+async function prepare(preferred) {
   const generation = version;
   try {
     let cursor = '';
@@ -183,7 +225,7 @@ async function prepare() {
       const page = await read(cursor);
       if (generation !== version) return;
       if (page.items.length || !page.next) {
-        if (!selected) selected = page.items[0]?.id;
+        if (!selected) selected = page.items.find(row => row.id === preferred)?.id ?? page.items[0]?.id;
         break;
       }
       cursor = page.next;
@@ -203,22 +245,16 @@ function start(binding, saved) {
   project = app.options.projectId;
   pivot = saved?.pivot || db.collection('avatars').doc().id;
   restore = saved;
-  stopWatch = db.doc('publicAvatarDirectory/changes').onSnapshot({includeMetadataChanges:true}, snapshot => {
-    if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
-      if (version && revision !== undefined) {
-        revision = undefined;
-        version++;
-        pages.clear();
-        pending.clear();
-        poster = posterUrl = null;
-        clearHotClip();
-        sendAll({type:'unavailable'});
+  function confirmed(next) {
+    retryDelay = 300;
+    finishRevisionCheck(true);
+    if (version && next === revision) {
+      for (const port of ports) {
+        if (port.awaitingRevision) { port.awaitingRevision = false; announce(port); }
       }
       return;
     }
-    const stamp = snapshot.data()?.revision;
-    const next = stamp ? stamp.seconds + ':' + stamp.nanoseconds : null;
-    if (version && next === revision) return;
+    const preferred = selected ?? restore?.selected;
     revision = next;
     version++;
     posterUrl = poster = null;
@@ -234,9 +270,84 @@ function start(binding, saved) {
     } else {
       selected = undefined;
     }
-    for (const port of ports) announce(port);
-    if (!activePage()) prepare();
-  }, () => sendAll({type:'fallback'}));
+    for (const port of ports) { port.awaitingRevision = false; announce(port); }
+    if (!activePage()) prepare(preferred);
+  }
+  // A reconnecting listener can report its cache before the server replies.
+  // Check the same public revision independently; never authorize a new page
+  // from that cache or discard the live player for a metadata-only event.
+  let probe, timer, retryDelay = 300;
+  function unavailable() {
+    version++;
+    revision = undefined;
+    restore = selected = poster = posterUrl = null;
+    pages.clear();
+    pending.clear();
+    clearHotClip();
+    finishRevisionCheck(false);
+    sendAll({type:'unavailable'});
+  }
+  function cancelProbe() {
+    clearTimeout(timer);
+    probe?.abort();
+    probe = null;
+  }
+  async function checkRevision() {
+    if (probe) return;
+    const request = probe = new AbortController();
+    const timeout = setTimeout(() => request.abort(), 4000);
+    const emulator = self.__FIREBASE_DEFAULTS__?.emulatorHosts?.firestore;
+    const base = emulator ? 'http://' + emulator : 'https://firestore.googleapis.com';
+    const path = '/v1/projects/' + encodeURIComponent(project) +
+      '/databases/(default)/documents/publicAvatarDirectory/changes';
+    try {
+      const response = await fetch(base + path, {cache:'no-store', credentials:'omit', signal:request.signal});
+      if (response.status === 401 || response.status === 403) {
+        if (probe === request) unavailable();
+        return;
+      }
+      if (response.status === 404) {
+        if (probe === request) confirmed(null);
+        return;
+      }
+      if (!response.ok) throw Error('Directory revision ' + response.status);
+      const stamp = (await response.json()).fields?.revision?.timestampValue;
+      if (typeof stamp !== 'string' || !Number.isFinite(Date.parse(stamp))) {
+        if (probe === request) unavailable();
+        return;
+      }
+      const nanos = Number((stamp.match(/\.(\d+)Z$/)?.[1] || '').padEnd(9,'0'));
+      if (probe === request) confirmed(Math.floor(Date.parse(stamp) / 1000) + ':' + nanos);
+    } catch (_) {
+      if (probe === request && ports.size) {
+        retryDelay = Math.min(retryDelay * 2, 4000);
+        timer = setTimeout(checkRevision, retryDelay);
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (probe === request) probe = null;
+    }
+  }
+  function scheduleCheck() {
+    if (!revisionCheck) {
+      let finish;
+      const ready = new Promise(resolve => { finish = resolve; });
+      revisionCheck = {ready, finish};
+    }
+    clearTimeout(timer);
+    timer = setTimeout(checkRevision, 300);
+  }
+  if (saved?.active) scheduleCheck();
+  const unsubscribe = db.doc('publicAvatarDirectory/changes').onSnapshot({includeMetadataChanges:true}, snapshot => {
+    if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
+      scheduleCheck();
+      return;
+    }
+    cancelProbe();
+    const stamp = snapshot.data()?.revision;
+    confirmed(stamp ? stamp.seconds + ':' + stamp.nanoseconds : null);
+  }, () => { cancelProbe(); unavailable(); });
+  stopWatch = () => { cancelProbe(); unsubscribe(); };
 }
 
 function connect(port) {
@@ -253,16 +364,27 @@ function connect(port) {
       return;
     }
     try {
-      if (data.type === 'open') {
+      if (data.type === 'prepareLogin' && memberHome && !project) {
+        port.preparingLogin = true;
+        start(data.binding);
+      } else if (data.type === 'open') {
+        if (port.preparingLogin && project === data.binding.options.projectId) {
+          port.preparingLogin = false;
+          account = data.account ?? null;
+        }
         port.reloadClip = data.reloadClip;
+        port.photoAvatar = data.photoAvatar;
         port.portraitCached = data.portraitCached;
         port.explore = data.explore;
         if (!project) { account = data.account ?? null; start(data.binding, data.saved); }
         if (project !== data.binding.options.projectId || account !== (data.account ?? null)) {
           ports.delete(port); port.postMessage({type:'fallback'}); port.close(); return;
         }
-        if (version && revision !== undefined) announce(port);
+        if (revisionCheck) port.awaitingRevision = true;
+        else if (version && revision !== undefined) announce(port);
       } else if (data.type === 'read') {
+        if (revisionCheck && !(await revisionCheck.ready)) throw Error('Directory unavailable');
+        if (!ports.has(port)) return;
         const generation = version;
         const page = await read(data.cursor);
         if (generation !== version) throw Error('Directory changed');
@@ -273,11 +395,13 @@ function connect(port) {
             data.blob instanceof Blob && data.blob.size > 0 && data.blob.size <= 50 * 1024 * 1024) {
           if (hotClip?.id !== row.id || hotClip.url !== data.url) {
             keepClip(row,data.blob);
-            if (revision) writeClip(clipKey(row),data.blob).catch(() => {});
+            if (revision) writeMediaBlob(clipKey(row),data.blob).catch(() => {});
           }
           if (hotClip.objectUrl) port.postMessage({type:'warmClip', id:row.id, version, url:data.url, objectUrl:hotClip.objectUrl});
         }
       } else if (data.type === 'select' || data.type === 'clip') {
+        if (revisionCheck && !(await revisionCheck.ready)) return;
+        if (!ports.has(port)) return;
         const row = [...pages.values()].flatMap(page => page.items).find(row => row.id === data.id);
         if (!row) return;
         if (data.type === 'clip') row.feedVideoUrl = data.url;

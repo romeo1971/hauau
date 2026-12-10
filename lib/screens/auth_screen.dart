@@ -5,14 +5,13 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import '../web/web_helpers.dart' show BrowserTextSelection;
-import '../widgets/legal/contract_links.dart';
+import '../web/web_helpers.dart'
+    show BrowserTextSelection, GuestLanding, homeLoginForm;
 import 'package:flutter/foundation.dart'
     show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:firebase_auth/firebase_auth.dart' hide EmailAuthProvider;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:video_player/video_player.dart';
 import '../widgets/custom_text_field.dart';
 import '../models/avatar_data.dart';
 import '../widgets/guest_avatar_discovery.dart';
@@ -40,7 +39,7 @@ class AuthScreen extends StatefulWidget {
   State<AuthScreen> createState() => _AuthScreenState();
 }
 
-class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
+class _AuthScreenState extends State<AuthScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _introSelection = BrowserTextSelection();
@@ -50,15 +49,6 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   ModalRoute<void>? _authDialog;
   var _isAuthenticating = false; // Flag: Verhindert Dialog nach Login
   bool _pwaHintScheduled = false;
-  bool _showIntro = false;
-  bool _introMuted = false;
-  bool _showContent = false;
-  late final AnimationController _contentFadeController;
-  late final Animation<double> _contentOpacity;
-  VideoPlayerController? _introVideoController;
-  late final AnimationController _logoAnimController;
-  late final Animation<Offset> _logoSlide;
-  late final Animation<double> _logoOpacity;
 
   // GoogleSignIn wird über AuthService genutzt
   final AuthService _authService = AuthService();
@@ -70,9 +60,6 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   Future<void> _openDiscovery() async {
     if (_inDiscovery) return;
     _inDiscovery = true;
-    final intro = _introVideoController;
-    final resume =
-        intro != null && (!intro.value.isInitialized || intro.value.isPlaying);
     try {
       final visit = _discovery;
       if (visit != null) {
@@ -87,16 +74,9 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
           ModalRoute.isCurrentOf(context) != true) {
         return;
       }
-      if (intro?.value.isPlaying == true) unawaited(intro!.pause());
       await Navigator.pushNamed(context, '/explore', arguments: visit);
     } finally {
       _inDiscovery = false;
-      if (mounted &&
-          resume &&
-          intro.value.isInitialized &&
-          ModalRoute.isCurrentOf(context) == true) {
-        unawaited(intro.play());
-      }
     }
   }
 
@@ -134,52 +114,8 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
-    _contentFadeController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 8), // Fade 2s → 10s
-    );
-    _contentOpacity = CurvedAnimation(
-      parent: _contentFadeController,
-      curve: Curves.linear,
-    );
-    _contentFadeController.addListener(() {
-      if (mounted) {
-        setState(() {});
-      }
-    });
-    _logoAnimController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 10000),
-    );
-    // Logo startet IM Content (richtige Breite), fährt hoch in farbige Position
-    _logoSlide =
-        Tween<Offset>(
-          begin: Offset.zero, // startet an Content-Position
-          end: const Offset(0, -0.5), // fährt nach oben
-        ).animate(
-          CurvedAnimation(
-            parent: _logoAnimController,
-            curve: const Interval(0.0, 0.3, curve: Curves.easeInOutCubic),
-          ),
-        );
-    _logoOpacity = TweenSequence<double>([
-      TweenSequenceItem(
-        tween: Tween<double>(
-          begin: 0.1,
-          end: 1.0,
-        ).chain(CurveTween(curve: Curves.easeIn)),
-        weight: 95.0, // 95% der Zeit: fade in und halten
-      ),
-      TweenSequenceItem(
-        tween: Tween<double>(
-          begin: 1.0,
-          end: 0.0,
-        ).chain(CurveTween(curve: Curves.easeOut)),
-        weight: 5.0, // 5% der Zeit: fade out (nur letzte 500ms)
-      ),
-    ]).animate(_logoAnimController);
+    if (widget.showForm) homeLoginForm(opened: true);
     _initializeLanguage();
-    if (!widget.showForm) _initIntroVideoIfNeeded();
     // Schließt jedes offene Auth-Dialog-Fenster sofort, sobald ein User eingeloggt ist
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((
       User? user,
@@ -342,130 +278,11 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
     }
   }
 
-  bool get _isDesktopWeb {
-    if (!kIsWeb) return false;
-    return defaultTargetPlatform == TargetPlatform.macOS ||
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux;
-  }
-
-  bool get _isMobileWeb => kIsWeb && !_isDesktopWeb;
-
-  void _scheduleIntroContentFade() {
-    // Content-Fade von 2s bis 10s (linear)
-    Future.delayed(const Duration(seconds: 2), () {
-      if (!mounted || _showContent) return;
-      debugPrint('[INTRO] 2s vorbei → Content-Fade starten');
-      setState(() {
-        _showContent = true;
-      });
-      _contentFadeController.forward(from: 0.0);
-    });
-  }
-
-  Future<void> _initIntroVideoIfNeeded() async {
-    // Intro-Video nur im Web (Mobile + Desktop). Native bleibt wie bisher ohne Intro-Video.
-    if (!kIsWeb) {
-      // Wichtig: Buttons/Content dürfen nicht "für immer" hidden bleiben.
-      if (mounted) {
-        setState(() {
-          _showIntro = false;
-          _showContent = true;
-        });
-      }
-      return;
-    }
-
-    _showIntro = true;
-    debugPrint(
-      '[INTRO] Start: Web(${_isMobileWeb ? "mobile" : "desktop"}), _showIntro=true',
-    );
-    _scheduleIntroContentFade();
-
-    // Logo-Animation unabhängig vom Video starten (damit Mobile bei Autoplay-Block trotzdem "gleich" wirkt)
-    _logoAnimController.forward(from: 0.0);
-    try {
-      debugPrint('[INTRO] Lade Video: assets/universalVideo/kling_hauau1.mp4');
-      final controller = VideoPlayerController.asset(
-        'assets/universalVideo/kling_hauau1.mp4',
-        videoPlayerOptions: VideoPlayerOptions(
-          mixWithOthers: false,
-          allowBackgroundPlayback: false,
-        ),
-      );
-      _introVideoController = controller;
-      debugPrint('[INTRO] Controller erstellt, initialisiere...');
-      await controller.initialize();
-      debugPrint(
-        '[INTRO] Video initialized: ${controller.value.isInitialized}, Dauer: ${controller.value.duration.inSeconds}s, Size: ${controller.value.size}',
-      );
-      await controller.setLooping(true);
-      // Lautstärke initial muted für Autoplay-Compliance
-      await controller.setVolume(0.0);
-      _introMuted = true;
-      debugPrint('[INTRO] Volume auf 0.0 (muted) gesetzt für Autoplay');
-      // Manueller Loop-Fallback: wenn Video am Ende ist, wieder von vorne starten
-      controller.addListener(() {
-        if (!mounted || _inDiscovery) return;
-        final val = controller.value;
-        if (val.isInitialized &&
-            !val.isPlaying &&
-            val.duration > Duration.zero &&
-            val.position >= val.duration) {
-          debugPrint('[INTRO] Ende erreicht → manueller Loop-Restart');
-          controller.seekTo(Duration.zero);
-          controller.play();
-        }
-      });
-      // Play starten (iOS/Safari kann Autoplay blocken → dann als "Screenshot" stehen lassen)
-      try {
-        if (!mounted || _inDiscovery) return;
-        await controller.play();
-        debugPrint(
-          '[INTRO] play() aufgerufen, isPlaying=${controller.value.isPlaying}',
-        );
-        // Fallback: wenn nach 500ms immer noch nicht playing, nochmal triggern
-        await Future.delayed(const Duration(milliseconds: 500));
-        if (mounted && !_inDiscovery && !controller.value.isPlaying) {
-          debugPrint(
-            '[INTRO] Autoplay vermutlich blockiert → lasse Video als Standbild (seekTo(0), pause)',
-          );
-          await controller.seekTo(Duration.zero);
-          await controller.pause();
-        }
-      } catch (e) {
-        debugPrint(
-          '[INTRO] play() fehlgeschlagen (Autoplay block?) → Standbild-Fallback: $e',
-        );
-        try {
-          await controller.seekTo(Duration.zero);
-          await controller.pause();
-        } catch (_) {}
-      }
-
-      if (mounted) {
-        setState(() {});
-      }
-    } catch (e, stack) {
-      debugPrint('[INTRO] FEHLER beim Video-Load: $e\n$stack');
-      if (mounted) {
-        setState(() {
-          // Video kaputt → dennoch Content anzeigen (Buttons etc.)
-          _introVideoController = null;
-          _showIntro = false;
-          _showContent = true;
-        });
-      }
-    }
-  }
-
   @override
   void dispose() {
+    if (widget.showForm) _endHomeLoginForm();
     _introSelection.update(null);
     _releaseDiscovery();
-    _contentFadeController.dispose();
-    _logoAnimController.dispose();
-    _introVideoController?.dispose();
     _authSubscription?.cancel();
     // Firebase may replace the landing screen before the popup future settles.
     final dialog = _authDialog;
@@ -534,15 +351,25 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
     if (_authDialog?.isActive == true || _isLoading) return;
     _formError = null;
     final buildForm = _authForm(isLogin: isLogin);
-    await showDialog<void>(
-      context: context,
-      useSafeArea: false,
-      builder: (dialogContext) {
-        _authDialog = ModalRoute.of<void>(dialogContext);
-        return buildForm(dialogContext);
-      },
-    );
+    homeLoginForm(opened: true);
+    try {
+      await showDialog<void>(
+        context: context,
+        useSafeArea: false,
+        builder: (dialogContext) {
+          _authDialog = ModalRoute.of<void>(dialogContext);
+          return buildForm(dialogContext);
+        },
+      );
+    } finally {
+      _endHomeLoginForm();
+    }
   }
+
+  void _endHomeLoginForm() => homeLoginForm(
+    opened: false,
+    signedIn: FirebaseAuth.instance.currentUser?.isAnonymous == false,
+  );
 
   late final _routeForm = _authForm(isLogin: true);
 
@@ -921,7 +748,14 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                         tooltip: MaterialLocalizations.of(
                           dialogContext,
                         ).closeButtonLabel,
-                        onPressed: () => Navigator.of(dialogContext).pop(),
+                        onPressed: () {
+                          final navigator = Navigator.of(dialogContext);
+                          if (navigator.canPop()) {
+                            navigator.pop();
+                          } else {
+                            navigator.pushReplacementNamed('/');
+                          }
+                        },
                         style: IconButton.styleFrom(
                           fixedSize: const Size.square(48),
                           backgroundColor: Colors.black.withValues(alpha: 0.5),
@@ -1175,85 +1009,104 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
       );
     }
 
+    if (kIsWeb) {
+      final width = MediaQuery.sizeOf(context).width;
+      return Scaffold(
+        backgroundColor: Colors.transparent,
+        body: SizedBox.expand(
+          child: OverflowBox(
+            minWidth: width,
+            maxWidth: width,
+            child: GuestLanding(
+              active: ModalRoute.isCurrentOf(context) ?? true,
+              locale: languageService.isReady
+                  ? languageService.languageCode
+                  : null,
+              onAction: _handleLandingAction,
+            ),
+          ),
+        ),
+      );
+    }
+
     final mainContent = Column(
       children: [
         // Top Navigation - Sprache + Login/Register
-        if (_showContent)
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  // Landesflagge (aktuelle Sprache) - größerer Touch-Bereich
-                  InkWell(
-                    onTap: () {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (context) => const LanguageScreen(),
-                        ),
-                      );
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.all(8.0),
-                      child: Text(
-                        currentFlag,
-                        style: const TextStyle(fontSize: 28),
+        SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                // Landesflagge (aktuelle Sprache) - größerer Touch-Bereich
+                InkWell(
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (context) => const LanguageScreen(),
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  // Textlinks für Login/Register - größere Touch-Bereiche
-                  TextButton(
-                    onPressed: _isAuthenticating
-                        ? null
-                        : () => _showAuthDialog(isLogin: true),
-                    style: TextButton.styleFrom(
-                      overlayColor: Colors.transparent,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      minimumSize: const Size(80, 44),
-                    ),
+                    );
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(8.0),
                     child: Text(
-                      loc.t('auth.login'),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 16,
-                      ),
+                      currentFlag,
+                      style: const TextStyle(fontSize: 28),
                     ),
                   ),
-                  const Text(
-                    '/',
-                    style: TextStyle(color: Color(0xFF444444), fontSize: 16),
-                  ),
-                  TextButton(
-                    onPressed: _isAuthenticating
-                        ? null
-                        : () => _showAuthDialog(isLogin: false),
-                    style: TextButton.styleFrom(
-                      overlayColor: Colors.transparent,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      minimumSize: const Size(100, 44),
+                ),
+                const SizedBox(width: 12),
+                // Textlinks für Login/Register - größere Touch-Bereiche
+                TextButton(
+                  onPressed: _isAuthenticating
+                      ? null
+                      : () => _showAuthDialog(isLogin: true),
+                  style: TextButton.styleFrom(
+                    overlayColor: Colors.transparent,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
                     ),
-                    child: Text(
-                      loc.t('auth.register'),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 16,
-                      ),
+                    minimumSize: const Size(80, 44),
+                  ),
+                  child: Text(
+                    loc.t('auth.login'),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 16,
                     ),
                   ),
-                ],
-              ),
+                ),
+                const Text(
+                  '/',
+                  style: TextStyle(color: Color(0xFF444444), fontSize: 16),
+                ),
+                TextButton(
+                  onPressed: _isAuthenticating
+                      ? null
+                      : () => _showAuthDialog(isLogin: false),
+                  style: TextButton.styleFrom(
+                    overlayColor: Colors.transparent,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    minimumSize: const Size(100, 44),
+                  ),
+                  child: Text(
+                    loc.t('auth.register'),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 16,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
+        ),
         // Main Content - scrollable
         Expanded(
           child: Center(
@@ -1264,27 +1117,17 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   const SizedBox(height: 20),
-                  // Logo - 70vw Breite (entweder weißes animiertes oder farbiges statisches)
                   Center(
-                    child: _showIntro && !_showContent
-                        ? SlideTransition(
-                            position: _logoSlide,
-                            child: FadeTransition(
-                              opacity: _logoOpacity,
-                              child: Image.asset(
-                                'assets/logo/logo_hauau.png',
-                                width: MediaQuery.of(context).size.width * 0.7,
-                                fit: BoxFit.contain,
-                                color: Colors.white,
-                                colorBlendMode: BlendMode.srcIn,
-                              ),
-                            ),
-                          )
-                        : Image.asset(
-                            'assets/logo/logo_hauau.png',
-                            width: MediaQuery.of(context).size.width * 0.7,
-                            fit: BoxFit.contain,
-                          ),
+                    child: SizedBox(
+                      width: MediaQuery.sizeOf(context).width * 0.7,
+                      child: AspectRatio(
+                        aspectRatio: 1077 / 339,
+                        child: Image.asset(
+                          'assets/logo/logo_hauau.png',
+                          fit: BoxFit.contain,
+                        ),
+                      ),
+                    ),
                   ),
                   const SizedBox(height: 20),
                   FilledButton.icon(
@@ -1454,153 +1297,98 @@ class _AuthScreenState extends State<AuthScreen> with TickerProviderStateMixin {
                       ),
                     ),
                   ),
-                  const ContractLinks(),
-                  const SizedBox(height: 60),
+                  const SizedBox(height: 20),
                 ],
               ),
             ),
           ),
         ),
+        SafeArea(
+          top: false,
+          child: Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              for (final page in const ['imprint', 'terms', 'privacy']) ...[
+                if (page != 'imprint')
+                  const ExcludeSemantics(
+                    child: Text(
+                      '|',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.normal,
+                      ),
+                    ),
+                  ),
+                TextButton(
+                  onPressed: () => Navigator.pushNamed(context, '/legal-$page'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    textStyle: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.normal,
+                      fontStyle: FontStyle.normal,
+                    ),
+                  ),
+                  child: Text(loc.t(page)),
+                ),
+              ],
+            ],
+          ),
+        ),
       ],
     );
 
-    if (!_isDesktopWeb) {
-      // Mobile/Native: mindestens Content sichtbar machen (ansonsten fehlen Sprache/Login/Register).
-      if (!_showContent) {
-        // kein setState im build; wir nutzen addPostFrameCallback
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || _showContent) return;
-          setState(() {
-            _showContent = true;
-          });
-          _contentFadeController.forward(from: 0.0);
-        });
-      }
-
-      // Mobile-Web soll das gleiche Rendering wie Desktop bekommen (Video oder Standbild-Fallback).
-      if (!kIsWeb) {
-        return Scaffold(
-          backgroundColor: const Color(0xFF000000),
-          body: Stack(
-            fit: StackFit.expand,
-            children: [
-              // Mobile Native: Poster als Fallback-Hintergrund (Landscape zentriert + cover)
-              Positioned.fill(
-                child: Image.asset(
-                  'assets/universalVideo/kling_hauau1.png',
-                  fit: BoxFit.cover,
-                  alignment: Alignment.center,
-                ),
-              ),
-              // Optional leichtes Abdunkeln für Lesbarkeit
-              const Positioned.fill(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [Color(0xAA000000), Color(0xCC111111)],
-                    ),
-                  ),
-                ),
-              ),
-              mainContent,
-            ],
-          ),
-        );
-      }
-    }
-
-    // Web (Desktop + Mobile): Intro-Video/Standbild im Hintergrund, Content blendet weich darüber ein
-    debugPrint(
-      '[INTRO] build() Web: _showIntro=$_showIntro, _showContent=$_showContent, videoController=${_introVideoController != null ? "exists" : "null"}, videoInit=${_introVideoController?.value.isInitialized}',
-    );
     return Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: const Color(0xFF000000),
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // Intro-Hintergrund: Video (wenn verfügbar) sonst schwarzer Gradient
-          if (_showIntro &&
-              _introVideoController != null &&
-              _introVideoController!.value.isInitialized)
-            Positioned.fill(
-              child: FittedBox(
-                fit: BoxFit.cover, // landscape → zentriert, cropped
-                alignment: Alignment.center,
-                child: SizedBox(
-                  width: _introVideoController!.value.size.width,
-                  height: _introVideoController!.value.size.height,
-                  child: VideoPlayer(_introVideoController!),
-                ),
-              ),
-            )
-          else
-            Positioned.fill(
-              child: Image.asset(
-                'assets/universalVideo/kling_hauau1.png',
-                fit: BoxFit.cover,
-                alignment: Alignment.center,
-              ),
+          // Mobile Native: Poster als Fallback-Hintergrund (Landscape zentriert + cover)
+          Positioned.fill(
+            child: Image.asset(
+              'assets/universalVideo/kling_hauau1.png',
+              fit: BoxFit.cover,
+              alignment: Alignment.center,
             ),
-          // Schwarzer Overlay-Hintergrund für Content (über Video, unter Text) – linear einblenden
-          if (_showContent)
-            Positioned.fill(
-              child: AnimatedBuilder(
-                animation: _contentOpacity,
-                builder: (context, _) {
-                  return Opacity(
-                    opacity: 0.3 * _contentOpacity.value,
-                    child: Container(color: Colors.black),
-                  );
-                },
-              ),
-            ),
-          // Inhalt wird von 2s bis 10s linear eingeblendet
-          if (_showContent)
-            FadeTransition(opacity: _contentOpacity, child: mainContent),
-          // Lautsprecher-Icon rechts unten während Intro (muss ÜBER mainContent liegen, sonst nicht klickbar)
-          if (_showIntro)
-            Positioned(
-              right: 24,
-              bottom: 24,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () async {
-                  setState(() {
-                    _introMuted = !_introMuted;
-                  });
-                  try {
-                    // iOS/Safari: Audio/Playback oft erst nach User-Interaktion erlaubt
-                    if (!_introMuted) {
-                      await _introVideoController?.play();
-                    }
-                    await _introVideoController?.setVolume(
-                      _introMuted ? 0.0 : 1.0,
-                    );
-                  } catch (_) {
-                    // ignorieren (Autoplay/Audio kann trotzdem geblockt sein)
-                  }
-                },
-                child: Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.transparent,
-                    borderRadius: BorderRadius.circular(40),
-                  ),
-                  child: Icon(
-                    _introMuted
-                        ? Icons.volume_off_rounded
-                        : Icons.volume_up_rounded,
-                    color: Colors.white,
-                    size: 48,
-                  ),
+          ),
+          // Optional leichtes Abdunkeln für Lesbarkeit
+          const Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xAA000000), Color(0xCC111111)],
                 ),
               ),
             ),
+          ),
+          mainContent,
         ],
       ),
     );
+  }
+
+  void _handleLandingAction(String action) {
+    if (!mounted ||
+        _isAuthenticating ||
+        ModalRoute.isCurrentOf(context) != true) {
+      return;
+    }
+    switch (action) {
+      case 'login':
+        _showAuthDialog(isLogin: true);
+      case 'register':
+        _showAuthDialog(isLogin: false);
+      case 'language':
+        Navigator.of(
+          context,
+        ).push(MaterialPageRoute(builder: (_) => const LanguageScreen()));
+      case 'discover':
+        _openDiscovery();
+    }
   }
 
   void _showPasswordResetDialog() {

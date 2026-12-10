@@ -29,7 +29,11 @@ export async function authorizeAvatar(req: Request, res: Response, claimedUid: u
   if (typeof id !== 'string' || !id || id.includes('/')) {
     res.sendStatus(403); return null;
   }
-  const avatar = await admin.firestore().collection('avatars').doc(id).get();
+  const db=admin.firestore(),root=db.collection('avatars').doc(id);
+  const [avatar,member,erasure]=await db.getAll(root,root.collection('avatarMembers').doc(user.uid),db.doc('accountErasures/'+user.uid));
+  if (member.get('blocked') === true || erasure.exists) {
+    res.sendStatus(403); return null;
+  }
   if (!avatar.exists || avatar.get('deleting') === true ||
       (avatar.get('userId') !== user.uid && !(publicChat && user.firebase?.sign_in_provider !== 'anonymous' && await privateChatDeadline(avatar)))) {
     res.sendStatus(403); return null;

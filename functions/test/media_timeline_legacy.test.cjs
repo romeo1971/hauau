@@ -61,6 +61,24 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     }
     assert.deepEqual(await canBuy('image'), []);
     assert.deepEqual(await canBuy('video'), [true]);
+    // Exactly the same scheduled occurrences after an authorized private visit.
+    await avatar.update({isPublic:false});
+    const membership=avatar.collection('avatarMembers').doc('buyer');
+    const credential=avatar.collection('privateAccess').doc('password');
+    await credential.set({version:'v1'});
+    const timeline=(uid)=>getMediaTimelineOffers.run({...input,paged:true},uid?{auth:{uid}}:{});
+    await assert.rejects(timeline(),{code:'permission-denied'});
+    await assert.rejects(timeline('buyer'),{code:'permission-denied'});
+    await membership.set({joined:true,version:'v1'});
+    assert.deepEqual((await timeline('buyer')).items,rows);
+    assert.deepEqual(await canBuy('video'),[true]);
+    await credential.set({version:'v2'});
+    await assert.rejects(timeline('buyer'),{code:'permission-denied'});
+    await assert.rejects(canBuy('video'),{code:'permission-denied'});
+    assert.ok((await timeline('owner')).items.length);
+    await membership.update({version:'v2',blocked:true});
+    await assert.rejects(timeline('buyer'),{code:'permission-denied'});
+    await avatar.update({isPublic:true});
     // Items with the same order in multiple playlists must cross pages exactly once.
     const second = avatar.collection('playlists').doc('second');
     await second.set((await playlist.get()).data());

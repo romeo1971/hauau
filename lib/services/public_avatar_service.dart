@@ -7,6 +7,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../models/avatar_data.dart';
+import 'owner_start_session.dart';
 import '../web/web_helpers.dart' as web_helpers;
 
 typedef PublicAvatarPage = ({List<AvatarData> items, String? next});
@@ -236,6 +237,7 @@ class PublicAvatarPages {
   }
 
   bool get hasMore => _next != null;
+  bool get hasLoadedPage => _loadedPages > 0;
 
   /// Refresh a single open profile while keeping its confirmed view on screen.
   void refreshProfile() {
@@ -357,6 +359,8 @@ class PublicAvatarService {
     String? discoverFrom,
     bool playback = false,
     bool feedVideo = false,
+    bool favorite = false,
+    bool memberHome = false,
   }) async {
     final call = FirebaseFunctions.instance.httpsCallable('getPublicAvatars');
     final avatars = <Map<String, dynamic>>[];
@@ -369,6 +373,8 @@ class PublicAvatarService {
       'discoverFrom': ?discoverFrom,
       if (playback) 'playback': true,
       if (feedVideo) 'feedVideo': true,
+      if (favorite) 'favorite': true,
+      if (memberHome) 'memberHome': true,
     });
     final page = Map<String, dynamic>.from(result.data as Map);
     for (final row in page['items'] as List) {
@@ -484,7 +490,12 @@ class PublicAvatarService {
           final page = await web_helpers.readGuestFeed(after, scope);
           return (items: browserCards(page), next: page['next'] as String?);
         }
-        final page = await _readPage(id: id, discoverFrom: start, after: after);
+        final page = await _readPage(
+          id: id,
+          discoverFrom: start,
+          after: after,
+          memberHome: memberHome,
+        );
         final cards = page.items.map(card).toList();
         if (start != null) cards.shuffle();
         return (items: cards, next: page.next);
@@ -548,17 +559,136 @@ class PublicAvatarService {
     );
   }
 
-  static PublicAvatarPages favorites(Iterable<String> ids) =>
-      PublicAvatarPages(_revisions, (_) async {
-        final items = await favoriteProfiles(
-          ids,
-          (id) async => (await _readPage(id: id)).items.firstOrNull,
-        );
-        return (items: items, next: null);
+  static final _pendingFavorites =
+      <(OwnerLogin?, String?, String), Future<Map<String, dynamic>?>>{};
+
+  static Future<Map<String, dynamic>?> _favoriteProfile(
+    OwnerLogin? owner,
+    String? revision,
+    String id,
+  ) {
+    final key = (owner, revision, id);
+    return _pendingFavorites.putIfAbsent(
+      key,
+      () => _readPage(id: id, favorite: true)
+          .then((page) => page.items.firstOrNull)
+          .whenComplete(() {
+            _pendingFavorites.remove(key);
+          }),
+    );
+  }
+
+  static Stream<({bool exists, String? revision})> get favoriteRevisions =>
+      Stream.multi((sink) {
+        // Flutter can mount the returning list before disposing its old
+        // listener. Each subscriber needs the current snapshot in that frame.
+        final subscription = _changes
+            .map((doc) {
+              final stamp = doc.data()?['revision'];
+              return (
+                exists: doc.exists,
+                revision: stamp is Timestamp
+                    ? '${stamp.seconds}:${stamp.nanoseconds}'
+                    : null,
+              );
+            })
+            .distinct()
+            .listen(
+              sink.addSync,
+              onError: sink.addErrorSync,
+              onDone: sink.closeSync,
+            );
+        sink.onCancel = subscription.cancel;
       });
 
+  static PublicAvatarPages favorites(
+    Iterable<String> ids, {
+    ({bool exists, String? revision})? directory,
+    bool Function()? stillCurrent,
+  }) {
+    final owner = currentOwnerLogin();
+    final session = owner == null
+        ? null
+        : OwnerStartSession.forOwner(owner.uid);
+    String? revision = directory?.revision;
+    String? restoredRevision;
+    Map<String, dynamic> cachedRows(String version) {
+      if (session == null || !session.isCurrent) return {};
+      final cached = session.favoriteProfiles(version);
+      if (restoredRevision == version) return cached;
+      restoredRevision = version;
+      final missing = ids.where((id) => !cached.containsKey(id)).toList();
+      final found = web_helpers.favoriteFeedRows(
+        session.owner.project,
+        session.owner.uid,
+        session.owner.login!,
+        version,
+        missing,
+      );
+      if (found.isNotEmpty) session.rememberFavoriteProfiles(version, found);
+      return {...cached, ...found};
+    }
+
+    return PublicAvatarPages(
+      () => directory != null
+          ? Stream.value(directory.exists)
+          : favoriteRevisions.map((entry) {
+              revision = entry.revision;
+              return entry.exists;
+            }),
+      (_) async {
+        final version = revision;
+        final cached = version == null
+            ? <String, dynamic>{}
+            : cachedRows(version);
+        final confirmed = <String, dynamic>{};
+        final items = await favoriteProfiles(ids, (id) async {
+          final saved = cached[id];
+          if (saved is Map && saved['id'] == id && saved['isPublic'] == true) {
+            return Map<String, dynamic>.from(saved);
+          }
+          final row = await _favoriteProfile(owner, version, id);
+          if (row != null && row['isPublic'] == true) {
+            confirmed[id] = Map<String, dynamic>.of(row)
+              ..remove('privateChatUntilMs');
+          }
+          return row;
+        });
+        if (currentOwnerLogin() != owner) {
+          return (items: <AvatarData>[], next: null);
+        }
+        if (version != null &&
+            revision == version &&
+            confirmed.isNotEmpty &&
+            (stillCurrent?.call() ?? true)) {
+          session?.rememberFavoriteProfiles(version, confirmed);
+        }
+        return (items: items, next: null);
+      },
+      startupPage: () {
+        if (revision == null || session == null || !session.isCurrent) {
+          return null;
+        }
+        final cached = cachedRows(revision!);
+        final rows = <AvatarData>[
+          for (final id in orderedFavoriteIds(ids))
+            if (cached[id] case final Map<String, dynamic> row
+                when row['id'] == id && row['isPublic'] == true)
+              AvatarData.fromMap(row),
+        ];
+        return rows.isEmpty ? null : rows;
+      },
+    );
+  }
+
+  static const favoritePageSize = 10;
+
   static List<String> orderedFavoriteIds(Iterable<String> favorites) {
-    final ids = favorites.take(10).where(_validId).toSet().toList();
+    final ids = favorites
+        .take(favoritePageSize)
+        .where(_validId)
+        .toSet()
+        .toList();
     // Firestore document ID ordering compares UTF-8, including non-BMP IDs.
     ids.sort((a, b) {
       final left = a.runes.iterator, right = b.runes.iterator;
@@ -587,13 +717,22 @@ class PublicAvatarService {
   static bool _validId(String id) =>
       id.isNotEmpty && id.length <= 1500 && !id.contains('/');
 
+  static Future<AvatarData?> publicHero(String id) async {
+    final row = (await _readPage(id: id)).items.firstOrNull;
+    return row?['isPublic'] == true ? AvatarData.fromMap(row!) : null;
+  }
+
   static Future<String?> feedVideo(String id) async {
     final row = (await _readPage(id: id, feedVideo: true)).items.firstOrNull;
     return row?['feedVideoUrl'] as String?;
   }
 
-  static Future<String?> resolveSlug(String slug) async =>
-      (await _readPage(slug: slug)).items.firstOrNull?['id'] as String?;
+  static Future<String?> resolveSlug(String slug) async {
+    final reply = await FirebaseFunctions.instance
+        .httpsCallable('avatarAccess')
+        .call({'action': 'resolveSlug', 'slug': slug});
+    return reply.data['id'] as String?;
+  }
 
   static Future<Map<String, dynamic>?> _owned(String id) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;

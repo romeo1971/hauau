@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'circle_comments.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -15,9 +16,13 @@ class CirclePostScreen extends StatefulWidget {
     super.key,
     required this.service,
     required this.circle,
+    this.postIndex,
+    this.fixedPost = false,
   });
   final CircleService service;
   final CircleRow circle;
+  final int? postIndex;
+  final bool fixedPost;
   @override
   State<CirclePostScreen> createState() => _CirclePostScreenState();
 }
@@ -37,6 +42,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
   bool get staticPost =>
       post?['type'] == 'image' || post?['type'] == 'document';
   bool busy = false, syncing = false, redeemed = false;
+  late int? requestedIndex = widget.postIndex;
   Object? error;
   bool get current =>
       mounted && uid != null && widget.service.currentUid == uid;
@@ -58,6 +64,19 @@ class _CirclePostScreenState extends State<CirclePostScreen>
   @override
   void dispose() {
     final token = session, row = post, controller = player;
+    if (current &&
+        row?['replay'] == true &&
+        controller != null &&
+        controller.value.isInitialized) {
+      widget.service.rememberReplay(
+        id,
+        revision,
+        row!['version'],
+        controller.value.isCompleted
+            ? 0
+            : controller.value.position.inMilliseconds,
+      );
+    }
     if (current && token != null && row != null && controller != null) {
       final end = row['duration'] as int;
       final position = controller.value.isCompleted
@@ -122,7 +141,9 @@ class _CirclePostScreenState extends State<CirclePostScreen>
       error = null;
     });
     try {
-      final result = await call('open');
+      final result = await call('open', {
+        if (requestedIndex != null) 'postIndex': requestedIndex,
+      });
       if (!current || loading != generation) return;
       access ??= widget.service.memberRevisions(id, uid!).listen((
         activeRevision,
@@ -157,7 +178,9 @@ class _CirclePostScreenState extends State<CirclePostScreen>
         }
         await controller.seekTo(
           Duration(
-            milliseconds: result['next'] == result['total']
+            milliseconds: result['replay'] == true
+                ? widget.service.replayPosition(id, revision, result['version'])
+                : result['next'] == result['total']
                 ? expected
                 : result['position'] as int,
           ),
@@ -196,7 +219,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
     if (!current ||
         !identical(row, post) ||
         presenting ||
-        !document && row['next'] == row['total'])
+        !document && (row['next'] == row['total'] || row['replay'] == true))
       return;
     if (!document &&
         (row['readyAt'] != null ||
@@ -215,6 +238,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
       if (!current ||
           !identical(row, post) ||
           row['readyAt'] != null ||
+          row['replay'] == true ||
           row['next'] == row['total'])
         return;
       final state = await call('presented', {'version': row['version']});
@@ -308,6 +332,10 @@ class _CirclePostScreenState extends State<CirclePostScreen>
       if (controller.value.isPlaying) {
         await controller.pause();
         await sync(force: true);
+      } else if (post?['replay'] == true) {
+        if (controller.value.isCompleted)
+          await controller.seekTo(Duration.zero);
+        if (current && controller == player) await controller.play();
       } else {
         final r = await call('start');
         if (!current || controller != player) return;
@@ -334,6 +362,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
     Object? failure;
     try {
       await call('claim');
+      if (!widget.fixedPost) requestedIndex = null;
     } catch (e) {
       failure = e;
     } finally {
@@ -370,14 +399,41 @@ class _CirclePostScreenState extends State<CirclePostScreen>
     final loc = context.watch<LocalizationService>(),
         row = post,
         controller = player;
-    final done = row != null && row['next'] == row['total'];
+    final replay = row?['replay'] == true;
+    final done = row != null && (row['next'] == row['total'] || replay);
     final amount = NumberFormat.simpleCurrency(
       locale: loc.activeCode,
       name: 'EUR',
     ).format(0);
     return Scaffold(
-      appBar: AppBar(title: Text(widget.circle['title'] as String)),
+      appBar: AppBar(
+        title: Text(widget.circle['title'] as String),
+        actions: [
+          if (post != null && error == null)
+            IconButton(
+              icon: const Icon(Icons.chat_bubble_outline),
+              tooltip: context.watch<LocalizationService>().t('feed.comments'),
+              onPressed: () async {
+                await player?.pause();
+                if (!current || post == null) return;
+                final scope = {
+                  'avatarId': widget.service.avatarId,
+                  'circleId': id,
+                  'revision': revision,
+                  'index': post!['index'],
+                };
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => CircleComments(scope: scope),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
       body: ListView(
+        physics: widget.fixedPost ? const NeverScrollableScrollPhysics() : null,
         padding: const EdgeInsets.all(16),
         children: [
           if (row != null && (staticPost || controller != null)) ...[
@@ -390,10 +446,19 @@ class _CirclePostScreenState extends State<CirclePostScreen>
                 alignment: AlignmentDirectional.centerStart,
                 child: ParentalAdvisory(),
               ),
-            if (row['caption'] != '') Text(row['caption'] as String),
+            if (row['caption'] != '')
+              Text(
+                row['caption'] as String,
+                maxLines: widget.fixedPost ? 2 : null,
+                overflow: widget.fixedPost ? TextOverflow.ellipsis : null,
+              ),
             if (row['type'] == 'image')
               Image.network(
                 row['url'],
+                height: widget.fixedPost
+                    ? MediaQuery.sizeOf(context).height * .48
+                    : null,
+                fit: BoxFit.contain,
                 key: ValueKey(row['version']),
                 frameBuilder: (context, child, frame, sync) {
                   if (frame != null || sync)
@@ -414,11 +479,20 @@ class _CirclePostScreenState extends State<CirclePostScreen>
                 label: Text(loc.t('avatars.details.openTooltip')),
               )
             else if (row['type'] == 'video' && controller != null)
-              AspectRatio(
-                aspectRatio: controller.value.aspectRatio > 0
-                    ? controller.value.aspectRatio
-                    : 16 / 9,
-                child: VideoPlayer(controller),
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight:
+                      MediaQuery.sizeOf(context).height *
+                      (widget.fixedPost ? 0.48 : 0.60),
+                ),
+                child: Center(
+                  child: AspectRatio(
+                    aspectRatio: controller.value.aspectRatio > 0
+                        ? controller.value.aspectRatio
+                        : 16 / 9,
+                    child: VideoPlayer(controller),
+                  ),
+                ),
               )
             else
               const Icon(Icons.music_note, size: 64),
@@ -426,7 +500,8 @@ class _CirclePostScreenState extends State<CirclePostScreen>
               LinearProgressIndicator(
                 value: done ? 1 : confirmed / (row['duration'] as int),
               ),
-            if (controller != null && !done && confirmed < row['duration'])
+            if (controller != null &&
+                (replay || !done && confirmed < row['duration']))
               ValueListenableBuilder<VideoPlayerValue>(
                 valueListenable: controller,
                 builder: (_, v, _) => IconButton(

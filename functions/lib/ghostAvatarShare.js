@@ -37,7 +37,7 @@ exports.ghostAvatarShare = void 0;
 const node_crypto_1 = require("node:crypto");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
-const avatarPublication_1 = require("./avatarPublication");
+const avatarAccess_1 = require("./avatarAccess");
 const ghostWallet_1 = require("./ghostWallet");
 const mediaPricing_1 = require("./mediaPricing");
 const tokenPattern = /^[A-Za-z0-9_-]{32}$/;
@@ -60,8 +60,10 @@ exports.ghostAvatarShare = (0, https_1.onCall)({ region: 'us-central1' }, async 
     const visits = db.collection('ghostShareVisits');
     return (0, mediaPricing_1.runMediaTransaction)(db, async (tx) => {
         const avatar = await tx.get(db.collection('avatars').doc(avatarId));
-        if (!(0, avatarPublication_1.isLiveAvatar)(avatar))
-            throw new https_1.HttpsError('not-found', 'Avatar unavailable.');
+        if (member)
+            await (0, avatarAccess_1.assertCanParticipate)(tx, avatar, member);
+        else
+            await (0, avatarAccess_1.assertAvatarViewer)(tx, avatar, null);
         if (action === 'link' && member) {
             const owner = source(member);
             const device = owner.collection('devices').doc(browserKey);

@@ -71,6 +71,15 @@ export const deleteOwnedAvatar = onCall({
   const id = data?.avatarId, uid = auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in first.');
   if (!validMediaId(id)) throw new HttpsError('invalid-argument', 'Invalid avatar.');
+  return eraseOwnedAvatar(uid,id);
+});
+
+export async function removeChatMemory(uid:string, id:string) {
+  const pc=new Pinecone({apiKey:process.env.PINECONE_API_KEY!});
+  await removeMemory(uid,id,pc,new Set((await pc.listIndexes()).indexes?.map(index=>index.name)));
+}
+
+export async function eraseOwnedAvatar(uid:string,id:string) {
   const db = admin.firestore();
   const root = db.collection('avatars').doc(id);
   const done = await db.runTransaction(async tx => {
@@ -119,7 +128,8 @@ export const deleteOwnedAvatar = onCall({
   for (const collection of await root.listCollections()) await db.recursiveDelete(collection);
   const bucket = admin.storage().bucket();
   await bucket.deleteFiles({prefix:'avatars/' + id + '/'});
+  await Promise.all(['fanMedia/','fanUploads/'].map(prefix=>bucket.deleteFiles({prefix:prefix+id+'/'})));
   // A minimal marker prevents a late retry or legacy mapping from claiming this ID.
   await root.set({deletionReceipt:mediaKey([uid, id])});
   return {deleted:true};
-});
+}

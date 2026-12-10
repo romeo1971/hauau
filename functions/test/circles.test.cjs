@@ -94,12 +94,22 @@ test('published Circle, two ordered posts, five answers, one free redemption and
     await declareFixtureMusicRights({sellerId:owner,avatarId:aid,documentId:ref.id,mediaType:type,expectedUrl:url},{kind:'direct',territories:['WORLD']});
     posts.push({type,documentId:ref.id,title:'Post '+i,caption:'Circle context',points:reward,redeemPoints:12});
   }
-  const input={posts,title:'My circle',edit:0};
+  const rightsTerms='circle-post-rights-v1';
+  const input={posts,title:'My circle',edit:0,rightsTerms};
   await assert.rejects(invoke(uid,'publish',input));
+  await assert.rejects(invoke(owner,'draft',input),{code:'invalid-argument'});
+  await assert.rejects(invoke(owner,'publish',input),{code:'invalid-argument'});
+  // An audio post from an older saved draft remains editable and playable.
+  await avatar.collection('circleDrafts').doc(cid).set({edit:0,posts});
   await invoke(owner,'draft',input);
   assert.equal(await visibleIcon(),false);
   await assert.rejects(invoke(null,'list'),{code:'unauthenticated'});
+  await assert.rejects(invoke(owner,'publish',{...input,edit:1,rightsTerms:null}),{code:'invalid-argument'});
   await invoke(owner,'publish',{...input,edit:1});
+  const accepted=(await avatar.collection('circleDrafts').doc(cid).collection('publicationRights').doc('2').get()).data();
+  assert.equal(accepted.terms,rightsTerms);
+  assert.equal(accepted.uid,owner);
+  assert.equal(accepted.revision,(await avatar.collection('circles').doc(cid).get()).get('revision'));
   assert.equal((await avatar.get()).get('publishedCircleCount'),1);
   await assert.rejects(circleAction.run({auth:{uid:'guest',token:{firebase:{sign_in_provider:'anonymous'}}},
     data:{avatarId:aid,action:'list'}}),{code:'unauthenticated'});
@@ -109,6 +119,25 @@ test('published Circle, two ordered posts, five answers, one free redemption and
   const request={paymentMethod:'ghost',avatarId:aid,mediaType:'audio',documentId:'1',mediaId:'1',circleId:cid,revision,expectedGhostPoints:12};
   const acquire=()=>buyMediaWithCredits(uid,request,localMediaStripe().client);
   const action=(name,extra)=>invoke(uid,name,{revision,...extra});
+  assert.equal(published.seen,0);
+  assert.deepEqual(published.posts.map(p=>p.index),[0]);
+  await assert.rejects(action('open',{postIndex:1}),{code:'permission-denied'});
+  // Before openedIndex existed, the member document itself recorded the first
+  // opening. A later post can be distinguished from an unopened next step by
+  // its playback checkpoint.
+  const legacy=randomUUID(),legacyMember=avatar.collection('circles').doc(cid).collection('members').doc(legacy);
+  const previous=(name, extra={})=>invoke(legacy,name,{revision,...extra});
+  await legacyMember.set({revision,next:0,position:0,play:''});
+  assert.equal((await previous('detail')).seen,1);
+  await legacyMember.update({next:1});
+  assert.equal((await previous('detail')).seen,1);
+  await legacyMember.update({position:350});
+  const history=await previous('detail');
+  assert.deepEqual(history.posts.slice(0,history.seen).map(p=>p.index),[0,1]);
+  assert.equal((await previous('open',{postIndex:1})).position,350);
+  assert.equal((await previous('open',{postIndex:0})).replay,true);
+  await assert.rejects(previous('claim',{index:0}));
+  assert.equal((await db.doc('ghostWallets/'+legacy).collection('entries').get()).size,0);
   const ask=(key)=>beginChatTurn(chat,uid,aid,key,'Circle?',cid,revision);
   await assert.rejects(ask(randomUUID()));
   for(let index=0;index<posts.length;index++){
@@ -124,12 +153,18 @@ test('published Circle, two ordered posts, five answers, one free redemption and
       assert.equal((await buyer.collection('purchased_media').get()).size,0);
     }
     const {play}=await action('start',{index});
+    assert.equal((await action('detail')).seen,index+1);
     await assert.rejects(action('progress',{index,play,position:post.duration}));
     await assert.rejects(action('claim',{index}));
     await new Promise(resolve=>setTimeout(resolve,post.duration+30));
     assert.equal((await action('progress',{index,play,position:post.duration})).position,post.duration);
     assert.equal((await action('open')).position,post.duration);
+    assert.equal((await action('open',{postIndex:index})).position,post.duration);
     await Promise.allSettled([action('claim',{index}),action('claim',{index})]);
+    assert.equal((await wallet.get()).get('balance'),index===0?6:15);
+    const replay=await action('open',{postIndex:index});
+    assert.equal(replay.index,index);assert.equal(replay.replay,true);assert.equal(replay.points,0);
+    await assert.rejects(action('claim',{index}));
     assert.equal((await wallet.get()).get('balance'),index===0?6:15);
     if(index===0) await assert.rejects(ask(randomUUID()));
   }
@@ -189,7 +224,7 @@ test('published Circle, two ordered posts, five answers, one free redemption and
     await declareFixtureMusicRights({sellerId:owner,avatarId:aid,mediaType:type,documentId:type,expectedUrl:url},{kind:'noMusic'});
     staticPosts.push({type,documentId:type,title:type,caption:'',points:5,redeemPoints:0});
   }
-  await invoke(owner,'publish',{title:'Read and view',posts:staticPosts,edit:4});
+  await invoke(owner,'publish',{title:'Read and view',posts:staticPosts,edit:4,rightsTerms});
   const nextRevision=(await invoke(uid,'list')).items[0].revision;
   const read=(action,input={})=>invoke(uid,action,{revision:nextRevision,...input});
   for(let index=0;index<2;index++){

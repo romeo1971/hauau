@@ -1153,7 +1153,6 @@ const pending = new Map(), writes = new Set();
 const overlay = document.getElementById('overlayComments');
 const body = document.getElementById('commentsSheetBody');
 const rail = document.getElementById('rail');
-const favorite = rail.querySelector('#railFavorite');
 const tr = key => state.labels?.[key] || '';
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1189,7 +1188,6 @@ function relTime(date) {
   return intl.format(0,'second');
 }
 function isEntryLikedCached() { return state.liked; }
-function commentsVisibleForEntry() { return state.visible; }
 function isCommentLikedCached(entryId,id) { return state.likes.includes(id); }
 async function heart(id,liked) {
   if (!currentUserUid) return rpc('login', {reason:'heart'});
@@ -1258,12 +1256,6 @@ var commentAllEmojis = [
   '➗', '➰', '➿', '〽️', '✳️', '✴️', '❇️', '©️', '®️', '™️', '#️⃣', '*️⃣', '0️⃣', '1️⃣', '2️⃣', '3️⃣',
   '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣'
 ];
-function formatLikeCount(n) {
-  var count = Number(n) || 0;
-  if (count < 1000) return String(count);
-  if (count < 10000) return (Math.round(count / 100) / 10).toFixed(1).replace(/\.0$/, '') + 'K';
-  return Math.round(count / 1000) + 'K';
-}
 function commentsBlockHtml(entryId, composeOnly, opts) {
   var entryHeading = String((opts && opts.heading) || '').trim();
   var composeEnabled = !opts || opts.composeEnabled !== false;
@@ -1370,6 +1362,7 @@ function renderCommentsInto(block,entryId) {
       '<span class="ig-comment-time">' + esc(relTime(created)) + '</span></span>' +
       '<span class="ig-comment-text">' + commentTextHtml(comment) + '</span>' +
       '<div class="ig-comment-actions">' +
+      '<button type="button" class="ig-comment-reply" data-report-comment="'+esc(doc.id)+'">'+esc(tr('reportComment'))+'</button>'+
       (composeEnabled
         ? '<button type="button" class="ig-comment-reply" data-reply-target="' + esc(doc.id) + '" data-reply-root="' + esc(threadRootId || doc.id) + '" data-reply-name="' + esc(name) + '">' +
           esc(tr('commentReplyAction')) +
@@ -1443,6 +1436,12 @@ function wireCommentListClicks(listEl2, entryId, onReply) {
     var t = ev.target;
     if (!t || !t.closest) return;
     var replyBtn = t.closest('[data-reply-target]');
+    var report=t.closest('[data-report-comment]');
+    if(report){
+      report.disabled=true;
+      rpc('report',{row:report.dataset.reportComment}).catch(()=>{}).finally(()=>{report.disabled=false;});
+      return;
+    }
     if (replyBtn && typeof onReply === 'function') {
       onReply(
         replyBtn.getAttribute('data-reply-target') || '',
@@ -1654,28 +1653,35 @@ function updateShare(){
 shareOverlay.onclick=ev=>{if(ev.target===shareOverlay)closeSheet();};
 window.addEventListener('resize',()=>{if(!shareOverlay.hidden)positionShareSheet(null);});
 
-const like = rail.querySelector('[data-act=like]');
-const comments = rail.querySelector('[data-act=comments]');
-const share = rail.querySelector('[data-act=share]');
-
-function describeRailButton(button, key) {
-  const label = tr(key);
-  button.title = label;
-  button.setAttribute('aria-label', label);
+// BEGIN shared feed paint
+function formatLikeCount(n) {
+  const count = Number(n) || 0;
+  if (count < 1000) return String(count);
+  if (count < 10000) return (Math.round(count / 100) / 10).toFixed(1).replace(/\.0$/, '') + 'K';
+  return Math.round(count / 1000) + 'K';
 }
-
-function drawRail() {
-  rail.classList.toggle('community-loading', !state.ready);
+function paintFeedRail(rail, state) {
+  const like = rail.querySelector('[data-act=like]');
+  const comments = rail.querySelector('[data-act=comments]');
+  const share = rail.querySelector('[data-act=share]');
+  const favorite = rail.querySelector('#railFavorite');
+  function describeRailButton(button, key) {
+    const label = state.labels?.[key] || '';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+  }
+  rail.classList.toggle('community-loading', !state.ready && !state.privateVisitor);
   rail.classList.toggle('public-feed', !state.privateChat);
   like.hidden = !state.signedIn && !!state.privateChat;
-  favorite.hidden = !state.signedIn;
-  comments.hidden = !state.signedIn || !commentsVisibleForEntry() || state.privateChat;
+  favorite.hidden = !state.signedIn && !!state.privateChat;
+  comments.hidden = (state.signedIn && !state.visible) || !!state.privateChat;
   share.hidden = !!state.privateChat;
   like.classList.toggle('is-liked', !!state.liked);
   like.setAttribute('aria-pressed', String(!!state.liked));
-  like.querySelector('.card-side-count').textContent =
-    Number.isFinite(state.hearts) && !state.previewOnly ? formatLikeCount(state.hearts) : '';
-  comments.querySelector('.card-side-count').textContent = state.previewOnly ? '' : formatLikeCount(state.count || 0);
+  const hearts = state.swipeCounts ? state.swipeCounts.hearts : !state.previewOnly ? state.hearts : null;
+  const replies = state.swipeCounts ? state.swipeCounts.comments : !state.previewOnly ? state.count : null;
+  like.querySelector('.card-side-count').textContent = Number.isFinite(hearts) ? formatLikeCount(hearts) : '';
+  comments.querySelector('.card-side-count').textContent = Number.isFinite(replies) ? formatLikeCount(replies) : '';
   describeRailButton(like, state.liked ? 'unlikeListing' : 'likeListing');
   describeRailButton(comments, 'commentsTitle');
   describeRailButton(share, 'shareListing');
@@ -1686,6 +1692,24 @@ function drawRail() {
   favorite.style.setProperty('--favorite-start', state.favoriteStart);
   favorite.style.setProperty('--favorite-end', state.favoriteEnd);
 }
+function fitFeedCaption(flow, text, tail, state) {
+  if (!state.captionOnly || !flow.clientWidth) return;
+  text.textContent = state.bio;
+  tail.hidden = true;
+  if (flow.scrollHeight <= flow.clientHeight + 1) return;
+  tail.textContent = ' … ' + (state.labels?.captionMore || '');
+  tail.hidden = false;
+  const chars = Array.from(state.bio);
+  let low = 0, high = chars.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    text.textContent = chars.slice(0, mid).join('').trimEnd();
+    if (flow.scrollHeight <= flow.clientHeight + 1) low = mid;
+    else high = mid - 1;
+  }
+  text.textContent = chars.slice(0, low).join('').trimEnd();
+}
+// END shared feed paint
 rail.onclick=ev=>{
   const button=ev.target.closest('button');
   if(!button) return;
@@ -1711,21 +1735,7 @@ const moreSheet = document.getElementById('overlayMore');
 const closeMore = document.getElementById('moreSheetCloseBtn');
 
 function fitCaption() {
-  if (!state.captionOnly || !captionFlow.clientWidth) return;
-  captionText.textContent = state.bio;
-  captionTail.hidden = true;
-  if (captionFlow.scrollHeight <= captionFlow.clientHeight + 1) return;
-  captionTail.textContent = ' … ' + tr('captionMore');
-  captionTail.hidden = false;
-  const chars = Array.from(state.bio);
-  let low = 0, high = chars.length;
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2);
-    captionText.textContent = chars.slice(0, mid).join('').trimEnd();
-    if (captionFlow.scrollHeight <= captionFlow.clientHeight + 1) low = mid;
-    else high = mid - 1;
-  }
-  captionText.textContent = chars.slice(0, low).join('').trimEnd();
+  fitFeedCaption(captionFlow, captionText, captionTail, state);
 }
 new ResizeObserver(fitCaption).observe(caption);
 captionButton.onclick = () => rpc('caption').catch(() => {});
@@ -1757,7 +1767,7 @@ function update(next) {
   document.getElementById('commentsSheetClose').ariaLabel=tr('common.close');
   rail.hidden=!!state.panel;
   updateShare();
-  if(!rail.hidden) drawRail();
+  if(!rail.hidden) paintFeedRail(rail, state);
   overlay.hidden=!state.open || !state.visible;
   overlay.setAttribute('aria-hidden',String(overlay.hidden));
   if(!state.visible){body.replaceChildren();shape='';previousRows='';return;}
@@ -1774,6 +1784,8 @@ function update(next) {
     renderCommentsInto(body.querySelector('[data-comments-entry-id]'),'entry');
   }
 }
+const initialState = document.getElementById('hauau-start-state');
+if (initialState) update(JSON.parse(initialState.textContent));
 function ready(){rpc('ready').catch(()=>{});}
 if(window.parent!==window || window.flutter_inappwebview) ready();
 else window.addEventListener('flutterInAppWebViewPlatformReady',ready,{once:true});

@@ -4,23 +4,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
-import 'package:flutter/foundation.dart' show kIsWeb, setEquals;
+import 'package:flutter/foundation.dart' show kIsWeb, listEquals, setEquals;
 import '../services/account_profile_documents.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import '../services/env_service.dart';
+import '../services/avatar_service.dart';
 import '../services/public_avatar_service.dart';
+import '../services/private_favorite_access.dart';
 import '../web/web_helpers.dart' as web;
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:font_awesome_flutter/font_awesome_flutter.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
-import 'package:http/http.dart' as http;
 import '../models/avatar_data.dart';
 import '../widgets/app_drawer.dart';
 import '../widgets/avatar_community.dart';
 import '../widgets/avatar_bookmark.dart';
 import '../widgets/avatar_directory_search.dart';
 import '../widgets/avatar_fanclub.dart';
-import '../widgets/avatar_toolbar.dart';
+import '../widgets/vertical_media_feed.dart';
+import '../widgets/avatar_feed_toolbar.dart';
 import '../services/timeline_cart.dart';
 import 'circles_screen.dart';
 import 'ghost_labels_screen.dart';
@@ -29,19 +28,29 @@ import '../widgets/chat_hero_video.dart';
 import '../widgets/guest_avatar_discovery.dart';
 import '../widgets/home_tab_bar.dart';
 import '../services/hero_media_preference.dart';
+import '../services/feed_hero_lookahead.dart';
+import '../services/feed_count_window.dart';
 import '../services/chat_capabilities.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'deferred_avatar_chat.dart';
 import 'home_navigation_screen.dart';
 import 'favorites_screen.dart' show FavoriteAvatarReturn;
-import '../services/owner_start_session.dart' show currentOwnerLogin;
-// app_theme not needed here after extraction
-// removed unused service/model/purchase imports after extracting widget
+import 'private_avatar_screen.dart';
+import '../services/owner_start_session.dart'
+    show OwnerAvatarRow, OwnerLogin, OwnerStartSession, currentOwnerLogin;
 import '../widgets/timeline_items_sheet.dart';
 import '../widgets/avatar_timeline_player.dart';
 import '../widgets/timeline_ad_slot.dart' show showTimelineOfferPopup;
 
-//
+import '../widgets/avatar_social/avatar_social_menu.dart';
+import '../widgets/avatar_social/social_feed_overlay.dart';
+import '../widgets/avatar_feed_profiles.dart';
+import '../widgets/home_directory_intro.dart';
+
+export '../widgets/avatar_feed_profiles.dart' show AvatarFeedProfiles;
+export '../widgets/home_directory_intro.dart' show HomeDirectoryIntro;
+
+part 'explore_avatar_card.dart';
 
 /// Entdecken Screen - Öffentliche Avatare im Feed-Style
 class ExploreScreen extends StatefulWidget {
@@ -56,11 +65,16 @@ class ExploreScreen extends StatefulWidget {
   /// - nur ein Avatar, kein vertikales Scrollen
   /// - Chat/Aktionen können zusätzlich gegated werden
   final bool publicEntry;
+  final bool fromFavorites;
   final bool inHomeNavigation;
+  final String? Function(Iterable<String> ids)? takeHomeSelection;
   final HeroVideoCache? videos;
   final GuestAvatarDiscovery? discovery;
   final Widget? ownerTestView;
   final OwnerCardVisit? ownerCard;
+  final bool ownerPreview;
+  final FavoriteFeedOpening? favoriteOpening;
+  final PrivateFeedPreview? favoriteSwipeFrame;
   final PrivateChatVisit? resumePrivate;
   final bool startPrivate;
   final VoidCallback? onClose;
@@ -71,11 +85,16 @@ class ExploreScreen extends StatefulWidget {
     this.circleAvatar,
     this.initialAvatarId,
     this.publicEntry = false,
+    this.fromFavorites = false,
     this.inHomeNavigation = false,
+    this.takeHomeSelection,
     this.videos,
     this.discovery,
     this.ownerTestView,
     this.ownerCard,
+    this.ownerPreview = false,
+    this.favoriteOpening,
+    this.favoriteSwipeFrame,
     this.resumePrivate,
     this.startPrivate = false,
     this.onClose,
@@ -85,304 +104,30 @@ class ExploreScreen extends StatefulWidget {
   State<ExploreScreen> createState() => ExploreScreenState();
 }
 
-/// Shown after the directory has confirmed that there are no public profiles.
-class HomeDirectoryIntro extends StatelessWidget {
-  const HomeDirectoryIntro({
-    super.key,
-    this.confirmedEmpty = false,
-    this.showSignIn = false,
-  });
-  final bool confirmedEmpty, showSignIn;
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: Colors.black,
-    body: Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Image.asset(
-            'assets/logo/logo_hauau.png',
-            width: 240,
-            height: 240,
-            fit: BoxFit.contain,
-          ),
-          const SizedBox(height: 32),
-          Text(
-            'Dein Avatar in 2 Minuten',
-            style: TextStyle(
-              color: Colors.white.withValues(alpha: 0.9),
-              fontSize: 24,
-              fontWeight: FontWeight.bold,
-            ),
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: 16),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 48),
-            child: Text(
-              context.watch<LocalizationService>().t('avatars.introHint'),
-              style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.6),
-                fontSize: 16,
-                height: 1.5,
-              ),
-              textAlign: TextAlign.center,
-            ),
-          ),
-          const SizedBox(height: 24),
-          if (showSignIn)
-            IconButton(
-              icon: const Icon(Icons.login),
-              tooltip: context.watch<LocalizationService>().t(
-                'campaignShop.signIn',
-              ),
-              onPressed: () => Navigator.pushNamed(context, '/sign-in'),
-            ),
-          Visibility(
-            visible: confirmedEmpty,
-            maintainState: true,
-            maintainSize: true,
-            maintainAnimation: true,
-            child: Text(
-              'Noch keine öffentlichen Avatare',
-              style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.4),
-                fontSize: 14,
-                fontStyle: FontStyle.italic,
-              ),
-              textAlign: TextAlign.center,
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
+// Consecutive favorite routes may overlap while one replaces the other.
+class _FavoriteVideoCache {
+  final clips = HeroVideoCache();
+  int users = 0;
 }
 
-class _InstagramOverviewOverlay extends StatefulWidget {
-  final List<String> urls;
-  final void Function(int index) onSelect;
-  const _InstagramOverviewOverlay({required this.urls, required this.onSelect});
-  @override
-  State<_InstagramOverviewOverlay> createState() =>
-      _InstagramOverviewOverlayState();
-}
-
-class _InstagramOverviewOverlayState extends State<_InstagramOverviewOverlay> {
-  static const String _ua =
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-  final Map<String, String> _thumbByUrl = <String, String>{};
-
-  @override
-  void initState() {
-    super.initState();
-    for (final url in widget.urls) {
-      _loadThumb(url);
-    }
-  }
-
-  String _normalizePermalink(String rawUrl) {
-    try {
-      final uri = Uri.parse(rawUrl.trim());
-      final host = uri.host.toLowerCase();
-      if (!host.contains('instagram.com')) return rawUrl.split('?').first;
-      final parts = uri.pathSegments;
-      final idx = parts.indexWhere((s) => s == 'reel' || s == 'p' || s == 'tv');
-      if (idx >= 0 && idx + 1 < parts.length) {
-        final kind = parts[idx];
-        final id = parts[idx + 1];
-        return 'https://www.instagram.com/$kind/$id/';
-      }
-      final base = rawUrl.split('?').first.split('#').first;
-      return base.endsWith('/') ? base : '$base/';
-    } catch (_) {
-      final base = rawUrl.split('?').first.split('#').first;
-      return base.endsWith('/') ? base : '$base/';
-    }
-  }
-
-  Future<void> _loadThumb(String url) async {
-    if (_thumbByUrl.containsKey(url)) return;
-    try {
-      final normalized = _normalizePermalink(url);
-      final o = await http.get(
-        Uri.parse(
-          'https://www.instagram.com/oembed/?url=${Uri.encodeComponent(normalized)}',
-        ),
-        headers: {
-          'User-Agent': _ua,
-          'Accept': 'application/json',
-          'Referer': 'https://www.instagram.com/',
-        },
-      );
-      if (o.statusCode == 200) {
-        final m = jsonDecode(o.body) as Map<String, dynamic>;
-        final thumb = (m['thumbnail_url'] as String?) ?? '';
-        if (thumb.isNotEmpty) {
-          if (mounted) {
-            setState(() {
-              _thumbByUrl[url] = thumb;
-            });
-          }
-          return;
-        }
-      }
-    } catch (_) {}
-    // Fallback 1: normale Seite scrapen
-    try {
-      final r = await http.get(
-        Uri.parse(url),
-        headers: {
-          'User-Agent': _ua,
-          'Accept': 'text/html',
-          'Referer': 'https://www.instagram.com/',
-        },
-      );
-      if (r.statusCode == 200) {
-        final html = r.body;
-        final regOg = RegExp(
-          r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''',
-          caseSensitive: false,
-        );
-        final regTw = RegExp(
-          r'''<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']''',
-          caseSensitive: false,
-        );
-        String img = regOg.firstMatch(html)?.group(1) ?? '';
-        if (img.isEmpty) {
-          img = regTw.firstMatch(html)?.group(1) ?? '';
-        }
-        if (img.isNotEmpty && mounted) {
-          setState(() {
-            _thumbByUrl[url] = img;
-          });
-          return;
-        }
-      }
-    } catch (_) {}
-    // Fallback 2: Embed-Seite scrapen
-    try {
-      final embedUrl = '${_normalizePermalink(url)}embed';
-      final r = await http.get(
-        Uri.parse(embedUrl),
-        headers: {
-          'User-Agent': _ua,
-          'Accept': 'text/html',
-          'Referer': 'https://www.instagram.com/',
-        },
-      );
-      if (r.statusCode == 200) {
-        final html = r.body;
-        final regOg = RegExp(
-          r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']''',
-          caseSensitive: false,
-        );
-        final regTw = RegExp(
-          r'''<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']''',
-          caseSensitive: false,
-        );
-        String img = regOg.firstMatch(html)?.group(1) ?? '';
-        if (img.isEmpty) {
-          img = regTw.firstMatch(html)?.group(1) ?? '';
-        }
-        if (img.isNotEmpty && mounted) {
-          setState(() {
-            _thumbByUrl[url] = img;
-          });
-          return;
-        }
-      }
-    } catch (_) {}
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return GridView.builder(
-      padding: const EdgeInsets.all(12),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 3,
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 12,
-        childAspectRatio: 9 / 16,
-      ),
-      itemCount: widget.urls.length,
-      itemBuilder: (context, index) {
-        final url = widget.urls[index];
-        final thumb = _thumbByUrl[url];
-        return GestureDetector(
-          onTap: () => widget.onSelect(index),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Container(
-              color: Colors.white10,
-              child: thumb == null
-                  ? const Center(
-                      child: FaIcon(
-                        FontAwesomeIcons.instagram,
-                        color: Colors.white54,
-                        size: 28,
-                      ),
-                    )
-                  : Image.network(
-                      thumb,
-                      fit: BoxFit.cover,
-                      headers: const {
-                        'User-Agent': _ua,
-                        'Referer': 'https://www.instagram.com/',
-                        'Accept':
-                            'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-                      },
-                    ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class AvatarFeedProfiles extends StatelessWidget {
-  const AvatarFeedProfiles({
-    super.key,
-    required this.pages,
-    required this.ownerCard,
-    required this.builder,
-  });
-  final PublicAvatarPages pages;
-  final OwnerCardVisit? ownerCard;
-  final AsyncWidgetBuilder<List<AvatarData>?> builder;
-
-  @override
-  Widget build(BuildContext context) {
-    Widget publicDirectory() => StreamBuilder<List<AvatarData>?>(
-      key: ObjectKey(pages),
-      stream: pages.results,
-      initialData: pages.initialData,
-      builder: builder,
-    );
-    final card = ownerCard;
-    if (card == null) return publicDirectory();
-    return ListenableBuilder(
-      listenable: card.changes,
-      builder: (context, _) {
-        final profiles = card.profiles();
-        return profiles == null
-            ? publicDirectory()
-            : builder(
-                context,
-                AsyncSnapshot.withData(ConnectionState.active, profiles),
-              );
-      },
-    );
-  }
-}
+typedef _UpcomingHero = ({
+  String id,
+  OwnerLogin? viewer,
+  bool private,
+  bool photos,
+  bool? hasVideo,
+  String? portrait,
+  String? photo,
+  String? video,
+});
 
 class ExploreScreenState extends State<ExploreScreen> {
   final _homeScaffold = GlobalKey<ScaffoldState>();
+  GlobalKey _favoriteBodyKey = GlobalKey();
   final _feedClips = Expando<Future<String?>>();
   final _resolvedClips = Expando<String>();
   (String, String?, bool)? _currentHeroPlayback;
+  (String, String?)? _videoAwaitingPhoto;
 
   Future<String?> _feedClip(AvatarData avatar) => _feedClips[avatar] ??=
       (_guestVisit?.clip(avatar) ?? PublicAvatarService.feedVideo(avatar.id))
@@ -414,7 +159,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   AvatarTimelineView? _preparedTimeline;
   Timer? _timelineTimer;
   SharedPreferences? _guestModes;
-  Set<String> _heroPhotoIds = {};
+  Set<String>? _heroPhotoIds;
   final _heroWrites = <String, HeroMediaChoice>{};
   bool _openingTab = false;
   final _searchOverlay = OverlayPortalController();
@@ -447,6 +192,182 @@ class ExploreScreenState extends State<ExploreScreen> {
   final _chatExpiry = PrivateChatExpiry();
   String? _currentAvatarId;
   List<AvatarData> _cachedAvatars = [];
+  static final _favoriteVideos = <OwnerLogin, _FavoriteVideoCache>{};
+  OwnerLogin? _videoViewer;
+
+  HeroVideoCache? get _feedVideos {
+    final session = widget.videos ?? _guestVisit?.videos;
+    if (session != null || !widget.fromFavorites) return session;
+    final owner = currentOwnerLogin();
+    if (owner != _videoViewer) {
+      _leaveFavoriteVideos();
+      if (owner != null) {
+        _favoriteVideos.putIfAbsent(owner, _FavoriteVideoCache.new).users++;
+        _videoViewer = owner;
+      }
+    }
+    return _favoriteVideos[owner]?.clips;
+  }
+
+  void _leaveFavoriteVideos() {
+    final owner = _videoViewer;
+    _videoViewer = null;
+    final cache = _favoriteVideos[owner];
+    if (cache == null || --cache.users != 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (cache.users == 0 && identical(_favoriteVideos[owner], cache)) {
+        _favoriteVideos.remove(owner);
+        cache.clips.clear();
+      }
+    });
+  }
+
+  final _heroWindow = FeedHeroWindow<_UpcomingHero>();
+  final _countWindow = FeedCountWindow();
+
+  Iterable<T> _countRows<T>(List<T> rows, int index) sync* {
+    if (index < 0 || rows.length < 2) return;
+    if (index > 0) yield rows[index - 1];
+    yield rows[index];
+    yield* upcomingFeedHeroes(rows, index);
+  }
+
+  final _privateSwipeMedia =
+      <String, ({FeedHeroLease lease, Future<PrivateFeedPreview?> medium})>{};
+  final _homePreviewKeys = <String, GlobalKey<PrivateFeedSwipePreviewState>>{};
+  PrivateFeedPreview? _selectedPreview;
+  String? _selectedPreviewId;
+
+  void _releaseSelectedPreview() {
+    _selectedPreview?.finishSwipe();
+    _selectedPreview = null;
+    _selectedPreviewId = null;
+  }
+
+  Widget? _privateSwipePreview(String id) {
+    final owner = currentOwnerLogin();
+    if (owner == null ||
+        _favoriteAccess[id] != 'granted' ||
+        !web.supportsPrivateGallerySurface) {
+      return null;
+    }
+    final entry = _privateSwipeMedia[id];
+    return PrivateFeedSwipePreview(
+      key: _homePreviewKeys.putIfAbsent(
+        id,
+        () => GlobalKey<PrivateFeedSwipePreviewState>(),
+      ),
+      id: id,
+      owner: owner,
+      prepared: entry != null && entry.lease.active ? entry.medium : null,
+    );
+  }
+
+  void _prepareUpcoming(
+    Iterable<String> ids,
+    AvatarData? Function(String) rowFor,
+  ) {
+    if (!_heroModeReady) {
+      _heroWindow.clear();
+      return;
+    }
+    final viewer = currentOwnerLogin();
+    _warmedCaptions.removeWhere((_, item) => !item.lease.active);
+    _privateSwipeMedia.removeWhere((_, item) => !item.lease.active);
+    _UpcomingHero describe(String id) {
+      final row = rowFor(id);
+      return (
+        id: id,
+        viewer: viewer,
+        private: _favoriteAccess[id] == 'granted' && row?.isPublic != true,
+        photos:
+            _heroWrites[id]?.photos ??
+            (_heroPhotoIds?.contains(id) ??
+                _guestModes?.getBool(HeroMediaPreference.guestKey(id)) ??
+                false),
+        hasVideo: row?.hasFeedVideo,
+        portrait: row?.isPublic == true ? row?.setupPhotoUrl : null,
+        photo:
+            _currentImage[id] ??
+            row?.imageUrls.firstOrNull ??
+            row?.avatarImageUrl,
+        video: heroVideoSourceUrl(row?.training?['heroVideoUrl']),
+      );
+    }
+
+    _heroWindow.update(ids.map(describe), (entry, lease) async {
+      bool current() =>
+          mounted && lease.active && currentOwnerLogin() == entry.viewer;
+      void rememberCaption(AvatarData row) {
+        if (current()) {
+          _warmedCaptions[row.id] = (lease: lease, row: row);
+        }
+      }
+
+      if (entry.private) {
+        if (entry.viewer != null) {
+          final medium = preparePrivateFeedHero(
+            entry.id,
+            entry.viewer!,
+            lease,
+            rememberCaption,
+          );
+          _privateSwipeMedia[entry.id] = (lease: lease, medium: medium);
+          await medium;
+        }
+        return;
+      }
+      var photo = entry.photo;
+      var portrait = entry.portrait;
+      var video = entry.video;
+      var hasVideo = entry.hasVideo;
+      if (hasVideo == null) {
+        final row = await PublicAvatarService.publicHero(entry.id);
+        if (!current() || row == null) return;
+        rememberCaption(row);
+        hasVideo = row.hasFeedVideo;
+        portrait = row.setupPhotoUrl;
+        photo = row.imageUrls.firstOrNull ?? row.avatarImageUrl;
+      }
+      if (kIsWeb &&
+          mounted &&
+          lease.active &&
+          currentOwnerLogin() == entry.viewer &&
+          portrait != null) {
+        final source = widget.fromFavorites
+            ? portrait
+            : web.guestFeedPoster(
+                portrait,
+                portraitOnly: true,
+                scope: _guestVisit?.browserScope,
+              );
+        unawaited(
+          precacheImage(NetworkImage(source), context, onError: (_, _) {}),
+        );
+      }
+      if (!entry.photos && !liveVoiceChat && hasVideo) {
+        video ??= await PublicAvatarService.feedVideo(entry.id);
+        if (!current()) return;
+        if (video != null) {
+          final release = web.prepareUpcomingVideo(entry.id, video);
+          if (release != null) {
+            lease.onRelease = release;
+          } else {
+            _feedVideos?.prepare(entry.id, video);
+          }
+          return;
+        }
+      }
+      if (mounted &&
+          lease.active &&
+          currentOwnerLogin() == entry.viewer &&
+          photo != null) {
+        final image = _guestVisit?.fullPhoto(photo) ?? NetworkImage(photo);
+        await precacheImage(image, context, onError: (_, _) {});
+      }
+    });
+  }
+
   GuestAvatarDiscovery? _directVisit;
   bool get _signedIn => FirebaseAuth.instance.currentUser?.isAnonymous == false;
   GuestAvatarDiscovery? get _guestVisit {
@@ -461,6 +382,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         widget.publicEntry &&
         !widget.startPrivate &&
         widget.ownerCard == null &&
+        !widget.ownerPreview &&
         id != null &&
         id.isNotEmpty &&
         !id.contains('/')) {
@@ -488,14 +410,151 @@ class ExploreScreenState extends State<ExploreScreen> {
     return _publicProfiles;
   }
 
+  Stream<List<AvatarData>?>? _restoredOwnerRows;
+  OwnerCardVisit? get _activeOwnerCard {
+    final card = widget.ownerCard;
+    return card != null && card.owner == currentOwnerLogin() ? card : null;
+  }
+
   String? _restoreAvatarId;
   StreamSubscription<User?>? _accounts;
   bool _hasBeenVisible = false;
   AvatarData? _preparedHomeAvatar;
+  bool _receivedFavoriteDetail = false;
+  List<String> _swipeFavorites = const [];
+  List<String> _homeFavoriteHints = const [];
+  final _favoriteAccessSubs = <String, StreamSubscription<String?>>{};
+  final _favoriteAccess = <String, String?>{};
+  final _homePrivateCards = <String, AvatarData>{};
+  final _homePagesKey = GlobalKey();
+  final _homeToolbarKey = GlobalKey();
+  final _warmedCaptions = <String, ({FeedHeroLease lease, AvatarData row})>{};
+  final _visibleSwipeId = ValueNotifier<String?>(null);
+
+  // Only the caption follows the visible page. Actions and playback keep their
+  // settled avatar until the gesture finishes.
+  SwipeCaption? _readSwipeCaption(String id) {
+    final opening = widget.favoriteOpening;
+    final warm = _warmedCaptions[id];
+    var row =
+        _cachedAvatars
+            .where((a) => a.id == id && a.isPublic == true)
+            .firstOrNull ??
+        (opening != null && opening.owner == currentOwnerLogin()
+            ? opening.visibleRow(id)
+            : null) ??
+        (warm != null && warm.lease.active ? warm.row : null);
+    // A favorite deep link loses the list route on refresh. Its confirmed
+    // public swipe preview already has the directory row for this avatar.
+    if (row == null &&
+        widget.fromFavorites &&
+        _favoriteAccess[id] == 'public') {
+      row = PublicAvatarService.discovery(
+        id: id,
+      ).initialData?.where((a) => a.id == id && a.isPublic == true).firstOrNull;
+    }
+    if (row == null ||
+        (row.isPublic != true && _favoriteAccess[id] != 'granted')) {
+      return null;
+    }
+    return (heading: row.displayName, bio: row.shortBio?.trim() ?? '');
+  }
+
+  void _showSwipeCaption(String id, String settled) {
+    // When the next caption still awaits its access check, leave the last
+    // visible name in place until the destination presents its own caption.
+    if (id == settled || _readSwipeCaption(id) != null) {
+      _visibleSwipeId.value = id;
+    }
+  }
+
+  SwipeCaptionSource get _swipeCaption =>
+      (visibleId: _visibleSwipeId, read: _readSwipeCaption);
+
+  ({String origin, List<int> steps, int account})? _startupPageMotion;
+  String? _restorePrivateHome;
+  Timer? _privateStartWait;
+  bool _privateStartExpired = false;
+
+  void _clearPrivateStartWait() {
+    _privateStartWait?.cancel();
+    _privateStartWait = null;
+    _privateStartExpired = false;
+  }
+
+  String? _homePrivateStorageKey;
+
+  void _watchPrivateFavorites(Iterable<String> candidates) {
+    final owner = currentOwnerLogin();
+    final needed = owner == null || !_signedIn
+        ? <String>{}
+        : candidates.toSet();
+    for (final id
+        in _favoriteAccessSubs.keys
+            .where((id) => !needed.contains(id))
+            .toList()) {
+      _favoriteAccessSubs.remove(id)?.cancel();
+      _favoriteAccess.remove(id);
+      _homePrivateCards.remove(id);
+      _homePreviewKeys.remove(id);
+      if (_selectedPreviewId == id) _releaseSelectedPreview();
+    }
+    if (owner == null) return;
+    for (final id in needed) {
+      _favoriteAccessSubs.putIfAbsent(
+        id,
+        () => PrivateFavoriteAccess.watch(owner, id).listen((state) {
+          if (!mounted ||
+              currentOwnerLogin() != owner ||
+              !_favoriteAccessSubs.containsKey(id) ||
+              (_favoriteAccess.containsKey(id) && _favoriteAccess[id] == state))
+            return;
+          setState(() {
+            _favoriteAccess[id] = state;
+            if (state == 'granted') {
+              _homePrivateCards.putIfAbsent(
+                id,
+                () => AvatarData.fromMap({'id': id, 'isPublic': false}),
+              );
+            } else {
+              if (_selectedPreviewId == id) _releaseSelectedPreview();
+              _homePreviewKeys.remove(id);
+              if (widget.inHomeNavigation &&
+                  _currentAvatarId == id &&
+                  _homePrivateCards.containsKey(id) &&
+                  (state == null || state == 'error')) {
+                _restorePrivateHome = id;
+              }
+              _homePrivateCards.remove(id);
+            }
+          });
+        }),
+      );
+    }
+  }
+
   (String?, DateTime?, bool)? _observedAccount;
 
   // PageController für persistente Scroll-Position
   late PageController _pageController;
+  String? _incomingHomeAvatar;
+
+  void _trackHomeSwipe() {
+    if (_pageController.positions.length != 1 ||
+        !_pageController.position.isScrollingNotifier.value ||
+        !_pageController.position.hasContentDimensions) {
+      return;
+    }
+    final page = _pageController.page;
+    if (page == null) return;
+    final next = page > _currentPageIndex ? page.ceil() : page.floor();
+    final id = next == _currentPageIndex
+        ? null
+        : _cachedAvatars.elementAtOrNull(next)?.id;
+    if (id != _incomingHomeAvatar) setState(() => _incomingHomeAvatar = id);
+  }
+
+  StreamSubscription<void>? _startupSwipes;
   int _currentPageIndex = 0;
 
   // Explorer Timeline State
@@ -508,6 +567,7 @@ class ExploreScreenState extends State<ExploreScreen> {
       {}; // avatarId -> current image URL
   String? _socialOverlayUrl; // aktives iFrame
   String? _panelAvatarId;
+  String? _fanclubAvatarId;
 
   // LRU Cache: Behalte letzte 5 Avatare im Speicher
   static const int _maxCachedAvatars = 5;
@@ -526,7 +586,25 @@ class ExploreScreenState extends State<ExploreScreen> {
       (card) => card.id == _restoreAvatarId,
     );
     if (restored != null && restored >= 0) _currentPageIndex = restored;
-    _pageController = PageController(initialPage: _currentPageIndex);
+    _pageController = PageController(
+      initialPage: _currentPageIndex,
+      keepPage: false,
+      onAttach: (position) {
+        // A private access check can finish before the pager first mounts.
+        // Restore the selected ID's current index before laying out its page.
+        if (!position.hasViewportDimension) {
+          _pageController.jumpToPage(_currentPageIndex);
+        }
+      },
+    );
+    if (kIsWeb && widget.inHomeNavigation) {
+      _pageController.addListener(_trackHomeSwipe);
+    }
+    if (widget.fromFavorites || widget.inHomeNavigation) {
+      _startupSwipes = web.startupHomeSwipes.listen((_) {
+        if (mounted) setState(() {});
+      });
+    }
   }
 
   @override
@@ -554,181 +632,6 @@ class ExploreScreenState extends State<ExploreScreen> {
     }
   }
 
-  Future<void> _openInstagramOverview(String avatarId) async {
-    final doc = await FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .collection('social_accounts')
-        .doc('instagram')
-        .get();
-    final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
-        .map((e) => e.toString().trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (urls.isEmpty) return;
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(onTap: () => Navigator.pop(context)),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: Container(
-                color: const Color(0xFF121212),
-                child: _InstagramOverviewOverlay(
-                  urls: urls,
-                  onSelect: (index) {
-                    _openSingleInstagramOverlay(urls[index]);
-                  },
-                ),
-              ),
-            ),
-            Positioned(
-              top: topInset + 4,
-              right: 12,
-              child: GestureDetector(
-                onTap: () => Navigator.pop(context),
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.close, color: Colors.white, size: 20),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _openSingleInstagramOverlay(String url) async {
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    final html = _buildInstagramOverlayHtml(url);
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        InAppWebViewController? controller;
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                onTap: () async {
-                  try {
-                    await controller?.loadUrl(
-                      urlRequest: URLRequest(url: WebUri('about:blank')),
-                    );
-                  } catch (_) {}
-                  if (context.mounted) Navigator.pop(context);
-                },
-              ),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: InAppWebView(
-                initialData: InAppWebViewInitialData(
-                  data: html,
-                  mimeType: 'text/html',
-                  encoding: 'utf-8',
-                ),
-                initialSettings: InAppWebViewSettings(
-                  transparentBackground: false,
-                  javaScriptEnabled: true,
-                  mediaPlaybackRequiresUserGesture: false,
-                  allowsInlineMediaPlayback: true,
-                  disableContextMenu: true,
-                  supportZoom: false,
-                  verticalScrollBarEnabled: true,
-                ),
-                onWebViewCreated: (c) {
-                  controller = c;
-                },
-                shouldOverrideUrlLoading: (c, action) async {
-                  // Nur echte User-Link-Klicks im Hauptframe blockieren (verhindert Redirect raus aus dem Overlay)
-                  final isMain = action.isForMainFrame ?? true;
-                  if (isMain &&
-                      action.navigationType == NavigationType.LINK_ACTIVATED) {
-                    return NavigationActionPolicy.CANCEL;
-                  }
-                  // Alle internen Ressourcen-Navigationsschritte des Embeds erlauben
-                  return NavigationActionPolicy.ALLOW;
-                },
-                onCreateWindow: (c, action) async {
-                  // Blockiere Popups/Neue Fenster von Instagram-Embed
-                  return false;
-                },
-                onConsoleMessage: (c, msg) {
-                  // Ignorieren
-                },
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  String _buildInstagramOverlayHtml(String postUrl) {
-    // Verwende iframe-Embed (stabiler in WKWebView), Navigation wird im WebView blockiert
-    String permalink = postUrl.trim();
-    try {
-      final uri = Uri.parse(postUrl);
-      final parts = uri.pathSegments;
-      final idx = parts.indexWhere((s) => s == 'reel' || s == 'p' || s == 'tv');
-      if (idx >= 0 && idx + 1 < parts.length) {
-        final kind = parts[idx];
-        final id = parts[idx + 1];
-        permalink = 'https://www.instagram.com/$kind/$id/';
-      } else {
-        final base = postUrl.split('?').first.split('#').first;
-        permalink = base.endsWith('/') ? base : '$base/';
-      }
-    } catch (_) {
-      final base = postUrl.split('?').first.split('#').first;
-      permalink = base.endsWith('/') ? base : '$base/';
-    }
-    final iframe = '${permalink}embed';
-    return '''
-<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-    <style>
-      html, body { margin:0; padding:0; background:#000; height:100%; overflow:hidden; }
-      .wrap { width:100%; height:100%; display:flex; align-items:center; justify-content:center; }
-      iframe { width:min(540px, 100%); height:90vh; border:none; border-radius:8px; }
-    </style>
-  </head>
-  <body>
-    <div class="wrap">
-      <iframe src="$iframe" allowfullscreen allow="autoplay; clipboard-write; encrypted-media; picture-in-picture; web-share"></iframe>
-    </div>
-  </body>
-</html>
-''';
-  }
-
   String? getCurrentAvatarId() => _currentAvatarId;
 
   bool isAvatarFavorite(String? avatarId) {
@@ -738,7 +641,20 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   @override
   void dispose() {
+    _countWindow.clear();
+    widget.favoriteSwipeFrame?.finishSwipe();
+    _releaseSelectedPreview();
+    _heroWindow.clear();
+    _leaveFavoriteVideos();
     _timelineTimer?.cancel();
+    _startupSwipes?.cancel();
+    _clearPrivateStartWait();
+    for (final sub in _favoriteAccessSubs.values) {
+      sub.cancel();
+    }
+    if (widget.ownerPreview && widget.initialAvatarId != null) {
+      web.leaveOwnerPhoto(widget.initialAvatarId!);
+    }
     _directVisit?.dispose();
     final mode = _privateHistory;
     _privateHistory = null;
@@ -753,6 +669,7 @@ class ExploreScreenState extends State<ExploreScreen> {
     _localCircleAvatar.dispose();
     _accounts?.cancel();
     _favoriteChanges?.cancel();
+    _visibleSwipeId.dispose();
     _pageController.dispose();
     _explorerTimer?.cancel();
     _imageTick.dispose();
@@ -762,6 +679,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _favoriteChanges;
+  bool _profileUnavailable = false;
   bool get _favoritesReady => _favorites.ready;
 
   void _watchFavorites(User? user) {
@@ -772,6 +690,7 @@ class ExploreScreenState extends State<ExploreScreen> {
       user?.isAnonymous == false,
     );
     if (_observedAccount == account) return;
+    _countWindow.clear();
     _prepareTimeline(null);
     _timelines.clear();
     if (_observedAccount != null &&
@@ -787,14 +706,49 @@ class ExploreScreenState extends State<ExploreScreen> {
       _publicProfiles = _entryProfiles();
     }
     _observedAccount = account;
+    _favoriteBodyKey = GlobalKey();
+    if (widget.ownerPreview) {
+      _clearProfiles();
+      _restoredOwnerRows =
+          user != null && !user.isAnonymous && _activeOwnerCard == null
+          ? AvatarService().watchPrivateOwnerFeed(
+              widget.initialAvatarId!,
+              user.uid,
+            )
+          : null;
+    }
     final version = ++_accountVersion;
+    _incomingHomeAvatar = null;
+    _visibleSwipeId.value = null;
+    _warmedCaptions.clear();
+    _privateSwipeMedia.clear();
+    _homePreviewKeys.clear();
+    _releaseSelectedPreview();
     closePrivate();
     _keptChatId = null;
     _privateDrafts.clear();
     _panelAvatarId = null;
     _favoriteChanges?.cancel();
     _favorites.reset();
-    _heroPhotoIds.clear();
+    _swipeFavorites = const [];
+    _profileUnavailable = false;
+    _clearPrivateStartWait();
+    _watchPrivateFavorites(const []);
+    final owner = currentOwnerLogin();
+    _startupPageMotion = null;
+    _homeFavoriteHints = widget.inHomeNavigation && owner != null
+        ? OwnerStartSession.forOwner(owner.uid)?.favoriteIds ?? const []
+        : const [];
+    _homePrivateStorageKey =
+        widget.inHomeNavigation && owner != null && user?.isAnonymous == false
+        ? 'hauau.home.private.${jsonEncode({'project': owner.project, 'uid': owner.uid, 'login': owner.login})}'
+        : null;
+    _restorePrivateHome = _homePrivateStorageKey == null
+        ? null
+        : web.getSessionStorage(_homePrivateStorageKey!);
+    _heroPhotoIds = user == null
+        ? null
+        : OwnerStartSession.forOwner(user.uid)?.heroPhotoIds?.toSet();
     _heroWrites.clear();
     _guestModes = null;
     setState(() {});
@@ -810,22 +764,41 @@ class ExploreScreenState extends State<ExploreScreen> {
         version == _accountVersion &&
         FirebaseAuth.instance.currentUser?.uid == user.uid;
     void accept(DocumentSnapshot<Map<String, dynamic>> doc) {
-      if (!current() ||
-          doc.metadata.isFromCache ||
-          doc.metadata.hasPendingWrites) {
+      if (!current() || doc.metadata.isFromCache) return;
+      final photoIds = AccountProfileDocuments.heroPhotoIds(doc);
+      if (doc.metadata.hasPendingWrites) {
+        if (!setEquals(_heroPhotoIds, photoIds)) {
+          setState(() => _heroPhotoIds = photoIds);
+        }
         return;
       }
-      final modes = doc.data()?['chatHeroPhotos'];
-      final photoIds = modes is Map
-          ? modes.entries
-                .where((e) => e.value == true)
-                .map((e) => e.key.toString())
-                .toSet()
-          : <String>{};
-      final firstProfile = !_favoritesReady;
+      final firstProfile = !_favoritesReady || _profileUnavailable;
+      _profileUnavailable = false;
+      final ids = doc.data()?['favoriteAvatarIds'];
+      final favoriteOrder =
+          (widget.fromFavorites || widget.inHomeNavigation) && ids is List
+          ? [
+              for (
+                var i = 0;
+                i < ids.length;
+                i += PublicAvatarService.favoritePageSize
+              )
+                ...PublicAvatarService.orderedFavoriteIds(
+                  ids
+                      .skip(i)
+                      .take(PublicAvatarService.favoritePageSize)
+                      .whereType<String>(),
+                ),
+            ]
+          : const <String>[];
       _favorites.acceptProfile(doc);
-      if (firstProfile || !setEquals(_heroPhotoIds, photoIds)) {
-        setState(() => _heroPhotoIds = photoIds);
+      if (firstProfile ||
+          !setEquals(_heroPhotoIds, photoIds) ||
+          !listEquals(_swipeFavorites, favoriteOrder)) {
+        setState(() {
+          _heroPhotoIds = photoIds;
+          _swipeFavorites = favoriteOrder;
+        });
       }
     }
 
@@ -839,7 +812,7 @@ class ExploreScreenState extends State<ExploreScreen> {
           onError: (Object _) {
             if (!current()) return;
             _favorites.reset();
-            setState(() {});
+            setState(() => _profileUnavailable = true);
           },
         );
   }
@@ -852,6 +825,9 @@ class ExploreScreenState extends State<ExploreScreen> {
     final current =
         _currentImage[avatar.id] ??
         widget.ownerCard?.mediaPosition.photoUrl ??
+        (widget.ownerPreview
+            ? web.ownerReloadPhoto(avatar.id, images)
+            : null) ??
         (_guestVisit?.avatarId == avatar.id
             ? _guestVisit?.position.photoUrl
             : null) ??
@@ -891,6 +867,12 @@ class ExploreScreenState extends State<ExploreScreen> {
     } else {}
   }
 
+  bool _ownerStorageSource(AvatarData avatar, Object? source) =>
+      widget.ownerPreview &&
+      avatar.isPublic != true &&
+      source is String &&
+      Uri.tryParse(source)?.scheme == 'gs';
+
   bool _showsPhotos(AvatarData avatar) {
     if (!avatar.hasFeedVideo ||
         liveVoiceChat ||
@@ -902,7 +884,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   bool _prefersHeroPhotos(AvatarData avatar) {
     final pending = _heroWrites[avatar.id];
     if (pending != null) return pending.photos;
-    final restored = _directVisit?.restoredPhotos;
+    final restored = _guestVisit?.restoredPhotos;
     if (!_heroModeReady && _canRestoreMode(avatar.id) && restored != null) {
       return restored;
     }
@@ -910,16 +892,19 @@ class ExploreScreenState extends State<ExploreScreen> {
       return _guestModes?.getBool(HeroMediaPreference.guestKey(avatar.id)) ??
           false;
     }
-    return _heroPhotoIds.contains(avatar.id);
+    return _heroPhotoIds?.contains(avatar.id) ?? false;
   }
 
   bool get _heroModeReady => FirebaseAuth.instance.currentUser == null
       ? _guestModes != null
-      : _favoritesReady;
+      : _heroPhotoIds != null;
 
-  bool _canRestoreMode(String id) =>
-      _directVisit?.directAvatar == id ||
-      (_directVisit?.memberHome == true && _directVisit?.avatarId == id);
+  bool _canRestoreMode(String id) {
+    final visit = _guestVisit;
+    return visit != null &&
+        (visit.directAvatar == id ||
+            (visit.directAvatar == null && visit.avatarId == id));
+  }
 
   Future<void> _toggleFeedHero(AvatarData avatar) async {
     if (!_heroModeReady) return;
@@ -928,7 +913,16 @@ class ExploreScreenState extends State<ExploreScreen> {
     setState(() {
       choice.photos = !choice.photos;
       _heroWrites[avatar.id] = choice;
+      final url = _heroUrl(avatar);
+      _videoAwaitingPhoto =
+          choice.photos &&
+              url != null &&
+              _currentHeroPlayback == (avatar.id, url, true)
+          ? (avatar.id, url)
+          : null;
     });
+    final privateOwner = widget.ownerPreview && avatar.isPublic != true;
+    if (privateOwner) web.ownerMediaPreference(avatar.id, choice.photos);
     if (!choice.photos) _explorerTimer?.cancel();
     if (pending != null) return;
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -955,16 +949,27 @@ class ExploreScreenState extends State<ExploreScreen> {
       }
     } finally {
       if (mounted && version == _accountVersion) {
+        if (privateOwner) web.ownerMediaPreference(avatar.id, null);
         setState(() {
           if (choice.confirmed) {
-            _heroPhotoIds.add(avatar.id);
+            _heroPhotoIds?.add(avatar.id);
           } else {
-            _heroPhotoIds.remove(avatar.id);
+            _heroPhotoIds?.remove(avatar.id);
           }
           _heroWrites.remove(avatar.id);
         });
       }
     }
+  }
+
+  void _presentHeroPhoto(AvatarData avatar) {
+    final clip = (avatar.id, _heroUrl(avatar));
+    if (_videoAwaitingPhoto != clip) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _videoAwaitingPhoto == clip) {
+        setState(() => _videoAwaitingPhoto = null);
+      }
+    });
   }
 
   // Explorer Timeline: Starte 2-Sekunden-Loop
@@ -974,6 +979,7 @@ class ExploreScreenState extends State<ExploreScreen> {
     final images = _explorerImages[avatarId];
     final avatar = _cachedAvatars.where((a) => a.id == avatarId).firstOrNull;
     if (avatar == null ||
+        _videoAwaitingPhoto == (avatar.id, _heroUrl(avatar)) ||
         !_showsPhotos(avatar) ||
         images == null ||
         images.length <= 1)
@@ -985,11 +991,21 @@ class ExploreScreenState extends State<ExploreScreen> {
     void prepare() {
       ready = false;
       failed = false;
-      precacheImage(
-        NetworkImage(images[next]),
-        context,
-        onError: (_, _) => failed = true,
-      ).then((_) => ready = true);
+      final visit = _guestVisit;
+      void onError(Object error, StackTrace? stack) => failed = true;
+      final preload = visit != null
+          ? visit.precacheGalleryPhoto(
+              context,
+              avatarId,
+              images[next],
+              onError: onError,
+            )
+          : precacheImage(
+              NetworkImage(images[next]),
+              context,
+              onError: onError,
+            );
+      preload.then((_) => ready = true);
     }
 
     prepare();
@@ -1038,13 +1054,10 @@ class ExploreScreenState extends State<ExploreScreen> {
           id != null &&
           widget.publicEntry &&
           !widget.startPrivate &&
-          widget.ownerCard == null) {
+          widget.ownerCard == null &&
+          !widget.ownerPreview) {
         final source = FavoriteAvatarReturn(owner, id, _publicProfiles);
-        if (await HomeNavigationScreenState.returnToFavorites(
-          nav,
-          route!,
-          source,
-        )) {
+        if (HomeNavigationScreenState.returnToFavorites(nav, route!, source)) {
           return;
         }
         try {
@@ -1114,6 +1127,9 @@ class ExploreScreenState extends State<ExploreScreen> {
   );
 
   void _clearProfiles({bool keepImagePosition = false}) {
+    _countWindow.clear();
+    _heroWindow.clear();
+    _videoAwaitingPhoto = null;
     _prepareTimeline(null);
     _timelines.clear();
     _chatExpiry.cancel();
@@ -1156,6 +1172,10 @@ class ExploreScreenState extends State<ExploreScreen> {
         TickerMode.valuesOf(context).enabled &&
         ModalRoute.isCurrentOf(context) != false;
     if (visible) _hasBeenVisible = true;
+    if (!visible) {
+      _heroWindow.clear();
+      _countWindow.clear();
+    }
     void finishStart() {
       if (visible && web.hasHomeStart) _finishGuestStart();
     }
@@ -1163,7 +1183,8 @@ class ExploreScreenState extends State<ExploreScreen> {
     if (_guestVisit == null) finishStart();
     final profiles = AvatarFeedProfiles(
       pages: _publicProfiles,
-      ownerCard: widget.ownerCard,
+      ownerCard: _activeOwnerCard,
+      restoredOwnerRows: _restoredOwnerRows,
       builder: (context, snapshot) {
         if (!visible) {
           _explorerTimer?.cancel();
@@ -1173,6 +1194,9 @@ class ExploreScreenState extends State<ExploreScreen> {
             }
             return const SizedBox.shrink();
           }
+        }
+        if (snapshot.hasData || snapshot.hasError) {
+          _receivedFavoriteDetail = true;
         }
         if (snapshot.hasError) {
           finishStart();
@@ -1208,9 +1232,26 @@ class ExploreScreenState extends State<ExploreScreen> {
           );
         }
 
-        if (!snapshot.hasData) {
+        final opening = widget.favoriteOpening;
+        final candidate =
+            !_receivedFavoriteDetail &&
+                opening != null &&
+                opening.owner == currentOwnerLogin()
+            ? opening.visibleRow(opening.id)
+            : null;
+        final openingRow = candidate?.isPublic == true ? candidate : null;
+        if (!snapshot.hasData && openingRow == null) {
           _directVisit?.prepare(context, null);
           _clearProfiles(keepImagePosition: true);
+          final id = widget.initialAvatarId;
+          if (widget.publicEntry &&
+              !widget.ownerPreview &&
+              id != null &&
+              (widget.favoriteSwipeFrame?.available == true ||
+                  PrivateAvatarScreen.hasWarmVisit(id))) {
+            finishStart();
+            return _privateEntry(id);
+          }
           if (!widget.publicEntry || widget.ownerCard != null) {
             return Center(
               child: Text(
@@ -1220,9 +1261,112 @@ class ExploreScreenState extends State<ExploreScreen> {
           }
           return SizedBox.expand(child: _openingPortrait(loading: true));
         }
-        final avatars = snapshot.data!;
-        if (!identical(avatars, _cachedAvatars)) {
+        final directoryRows =
+            snapshot.data ??
+            (_cachedAvatars.length == 1 &&
+                    identical(_cachedAvatars.first, openingRow)
+                ? _cachedAvatars
+                : [openingRow!]);
+        var avatars = directoryRows;
+        String? restoredPrivate;
+        if (widget.inHomeNavigation && _signedIn) {
+          final published = directoryRows.map((row) => row.id).toSet();
+          // Start checking known candidates while the account profile loads.
+          // Only the current server profile contributes IDs to the actual pages.
+          final candidates = _favoritesReady
+              ? _swipeFavorites
+              : _homeFavoriteHints;
+          _watchPrivateFavorites(
+            candidates.where((id) => !published.contains(id)),
+          );
+          if (_restorePrivateHome case final id?) {
+            final state = _favoriteAccess[id];
+            final pending =
+                !_favoritesReady ||
+                (_swipeFavorites.contains(id) &&
+                    !published.contains(id) &&
+                    state == null);
+            if (!pending) _clearPrivateStartWait();
+            if (pending &&
+                !_profileUnavailable &&
+                !web.browserIsOffline &&
+                (!_privateStartExpired || web.hasVisiblePrivateHomeStart(id))) {
+              _privateStartWait ??= Timer(
+                const Duration(milliseconds: 800),
+                () {
+                  if (mounted) setState(() => _privateStartExpired = true);
+                },
+              );
+              // The warm private cover owns the first paint until access is confirmed.
+              return const SizedBox.expand();
+            }
+            if ((_swipeFavorites.contains(id) &&
+                    _homePrivateCards.containsKey(id)) ||
+                published.contains(id)) {
+              restoredPrivate = id;
+              _restorePrivateHome = null;
+            } else if (pending || state == 'error') {
+              // Only public content can be shown during a connection failure.
+              // Keep the intended ID so a successful retry can restore it.
+              web.dismissPrivateGalleryStart(id);
+            } else {
+              _restorePrivateHome = null;
+              web.dismissPrivateGalleryStart(id);
+              if (_homePrivateStorageKey != null)
+                web.removeSessionStorage(_homePrivateStorageKey!);
+            }
+          }
+          if (_homePrivateCards.isNotEmpty) {
+            final combined = [
+              ...directoryRows,
+              for (final id in _swipeFavorites) ?_homePrivateCards[id],
+            ];
+            avatars = listEquals(combined, _cachedAvatars)
+                ? _cachedAvatars
+                : combined;
+          }
+        }
+        var requested = visible
+            ? widget.takeHomeSelection?.call(avatars.map((row) => row.id))
+            : null;
+        if (requested == null &&
+            visible &&
+            widget.inHomeNavigation &&
+            avatars.isNotEmpty &&
+            _guestVisit?.memberHome == true) {
+          final swipe = web.takeStartupHomeSwipe();
+          if (swipe != null) {
+            final previous = _startupPageMotion;
+            final origin =
+                previous?.origin ??
+                swipe.avatar ??
+                restoredPrivate ??
+                _restorePrivateHome ??
+                _currentAvatarId ??
+                _restoreAvatarId ??
+                avatars.first.id;
+            _startupPageMotion = (
+              origin: origin,
+              steps: [...?previous?.steps, ...swipe.steps],
+              account: _accountVersion,
+            );
+          }
+          if (_startupPageMotion case final motion?) {
+            if (avatars.any((row) => row.id == motion.origin)) {
+              requested = motion.origin;
+            } else if (motion.origin != _restorePrivateHome) {
+              // Access was declined or the origin was removed.
+              _startupPageMotion = null;
+            }
+          }
+        }
+        requested ??= restoredPrivate;
+        if (requested != null && !avatars.any((row) => row.id == requested)) {
+          return const SizedBox.expand();
+        }
+        if (!identical(avatars, _cachedAvatars) || requested != null) {
           final previousId =
+              requested ??
               _currentAvatarId ??
               _restoreAvatarId ??
               (_guestVisit == null
@@ -1239,9 +1383,6 @@ class ExploreScreenState extends State<ExploreScreen> {
           _currentIndex.removeWhere((id, _) => !ids.contains(id));
           _cachedAvatarIds.removeWhere((id) => !ids.contains(id));
           if (!ids.contains(previousId)) _socialOverlayUrl = null;
-          for (final avatar in avatars) {
-            _syncExplorerImages(avatar);
-          }
           if (avatars.isEmpty) {
             _clearProfiles();
             _restoreAvatarId = null;
@@ -1254,10 +1395,17 @@ class ExploreScreenState extends State<ExploreScreen> {
             final reposition = restoring || target != _currentPageIndex;
             _currentPageIndex = target;
             _currentAvatarId = avatars[target].id;
-            if (_guestVisit?.memberHome != true) {
-              _guestVisit?.select(avatars[target].id);
-              _guestVisit?.prepare(context, avatars);
+            final visit = _guestVisit;
+            final discovery = visit?.memberHome == true ? null : visit;
+            discovery?.select(avatars[target].id);
+            for (final avatar in avatars) {
+              _syncExplorerImages(avatar);
             }
+            discovery?.prepare(
+              context,
+              avatars,
+              feedWindow: !widget.publicEntry,
+            );
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted ||
                   !identical(_cachedAvatars, avatars) ||
@@ -1268,7 +1416,10 @@ class ExploreScreenState extends State<ExploreScreen> {
               if (reposition && _pageController.page?.round() != target) {
                 _pageController.jumpToPage(target);
               }
-              if (!widget.publicEntry && target >= avatars.length - 3) {
+              if (!widget.publicEntry &&
+                  target < directoryRows.length &&
+                  target + feedHeroLookahead >= directoryRows.length &&
+                  _publicProfiles.hasMore) {
                 _publicProfiles.loadMore();
               }
             });
@@ -1283,9 +1434,14 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
 
         if (avatars.isEmpty) {
+          _countWindow.clear();
+          _heroWindow.clear();
           finishStart();
           if (widget.startPrivate) web.dismissPrivateStart();
           if (widget.ownerTestView case final ownerTest?) return ownerTest;
+          if (widget.publicEntry && widget.initialAvatarId != null) {
+            return _privateEntry(widget.initialAvatarId!);
+          }
           return HomeDirectoryIntro(
             confirmedEmpty: true,
             showSignIn: FirebaseAuth.instance.currentUser == null,
@@ -1293,33 +1449,128 @@ class ExploreScreenState extends State<ExploreScreen> {
         }
 
         final current = avatars[_currentPageIndex];
+        if (visible && !widget.publicEntry) {
+          _countWindow.update(
+            _countRows(avatars, _currentPageIndex).map((row) => row.id),
+            private: _homePrivateCards.containsKey,
+          );
+          final next = upcomingFeedHeroes(avatars, _currentPageIndex);
+          final rows = {for (final row in next) row.id: row};
+          _prepareUpcoming(rows.keys, (id) => rows[id]);
+        }
+        if (visible &&
+            widget.ownerPreview &&
+            current.isPublic == true &&
+            widget.initialAvatarId == current.id &&
+            Uri.tryParse(
+                  ModalRoute.of(context)?.settings.name ?? '',
+                )?.queryParameters['view'] ==
+                'owner') {
+          // A published avatar on a shared owner link uses the public playback
+          // session, including its decoder and the next document's warm start.
+          final account = _accountVersion;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted ||
+                account != _accountVersion ||
+                ModalRoute.isCurrentOf(context) != true ||
+                !_cachedAvatars.any(
+                  (row) => row.id == current.id && row.isPublic == true,
+                ))
+              return;
+            Navigator.of(context).pushReplacementNamed(
+              widget.fromFavorites
+                  ? favoriteFeedPath(current.id)
+                  : publicFeedPath(current.id),
+              arguments: widget.favoriteOpening,
+            );
+          });
+        }
         _syncCircleNav(_signedIn && current.hasCircles ? current.id : null);
         final visit = _guestVisit;
+        final personalHome = widget.inHomeNavigation && _signedIn;
+        final currentPrivate =
+            personalHome && _homePrivateCards.containsKey(current.id);
         if (visible && visit != null && visit.memberHome) {
-          visit.select(current.id);
-          visit.prepare(context, avatars);
+          if (!currentPrivate) visit.select(current.id);
+          visit.prepare(
+            context,
+            currentPrivate ? null : directoryRows,
+            feedWindow: true,
+          );
         }
-        _prepareTimeline(visible ? _timelineFor(current) : null);
-        Widget pagedFeed() => PageView.builder(
+        final storageKey = _homePrivateStorageKey;
+        if (visible && storageKey != null && _restorePrivateHome == null) {
+          final previousPrivate = web.getSessionStorage(storageKey);
+          if (previousPrivate != null && previousPrivate != current.id) {
+            web.dismissPrivateGalleryStart(previousPrivate);
+          }
+          if (currentPrivate) {
+            web.setSessionStorage(storageKey, current.id);
+          } else {
+            web.removeSessionStorage(storageKey);
+          }
+        }
+        _prepareTimeline(
+          visible && !currentPrivate ? _timelineFor(current) : null,
+        );
+        Widget pagedFeed(Widget currentBody) => AvatarMediaPages(
+          key: personalHome ? _homePagesKey : null,
           controller: _pageController,
-          scrollDirection: Axis.vertical,
-          itemCount: _cachedAvatars.length,
-          physics: _privateOpen
-              ? const NeverScrollableScrollPhysics()
-              : const BouncingScrollPhysics(),
-          onPageChanged: (index) async {
+          index: _currentPageIndex,
+          itemCount: avatars.length,
+          scrollable: !_privateOpen,
+          awaitingNextPage:
+              personalHome &&
+              (!_favoritesReady ||
+                  _favoriteAccessSubs.keys.any(
+                    (id) => _favoriteAccess[id] == null,
+                  ) ||
+                  _publicProfiles.hasMore),
+          takeStartupSteps: _startupPageMotion?.origin != current.id
+              ? null
+              : () {
+                  final motion = _startupPageMotion;
+                  _startupPageMotion = null;
+                  return motion?.account == _accountVersion &&
+                          motion?.origin == current.id
+                      ? motion?.steps
+                      : null;
+                },
+          onVisiblePageChanged: (i) =>
+              _showSwipeCaption(avatars[i].id, current.id),
+          onSettled: (index) async {
             if (index >= _cachedAvatars.length) return;
             if (_guestVisit?.memberHome == true && !visible) return;
+            _restorePrivateHome = null;
+            _clearPrivateStartWait();
             _currentPageIndex = index; // Position speichern
             final avatarId = _cachedAvatars[index].id;
+            if (avatarId != _currentAvatarId) {
+              _releaseSelectedPreview();
+              if (_favoriteAccess[avatarId] == 'granted') {
+                _selectedPreview = _homePreviewKeys[avatarId]?.currentState
+                    ?.takeVisible();
+                if (_selectedPreview != null) _selectedPreviewId = avatarId;
+              }
+            }
+            if (avatarId != _currentAvatarId) _videoAwaitingPhoto = null;
             _panelAvatarId = null;
             _currentAvatarId = avatarId;
             _circleNav.value = _signedIn && _cachedAvatars[index].hasCircles
                 ? avatarId
                 : null;
-            _guestVisit?.select(avatarId);
-            _guestVisit?.prepare(context, _cachedAvatars);
-            if (!widget.publicEntry && index >= _cachedAvatars.length - 3) {
+            if (!_homePrivateCards.containsKey(avatarId)) {
+              _guestVisit?.select(avatarId);
+              _guestVisit?.prepare(
+                context,
+                directoryRows,
+                feedWindow: !widget.publicEntry,
+              );
+            }
+            if (!widget.publicEntry &&
+                index < directoryRows.length &&
+                index + feedHeroLookahead >= directoryRows.length &&
+                _publicProfiles.hasMore) {
               _publicProfiles.loadMore();
             }
             widget.onCurrentAvatarChanged?.call(avatarId);
@@ -1334,7 +1585,13 @@ class ExploreScreenState extends State<ExploreScreen> {
             if (mounted) setState(() {});
           },
           itemBuilder: (context, index) {
-            return _buildFullscreenAvatarPage(_cachedAvatars[index]);
+            final avatar = avatars[index];
+            return avatar.id == current.id
+                ? currentBody
+                : _homePrivateCards.containsKey(avatar.id)
+                ? _privateSwipePreview(avatar.id) ??
+                      const ColoredBox(color: Colors.black)
+                : _buildAvatarPage(avatar).body;
           },
         );
         Widget withCommunity(Widget content) => Stack(
@@ -1343,9 +1600,13 @@ class ExploreScreenState extends State<ExploreScreen> {
             ExcludeSemantics(excluding: _panelAvatarId != null, child: content),
             if (_socialOverlayUrl == null)
               CommunityActions(
-                key: ValueKey((current.id, _accountVersion)),
+                key: ValueKey((current.id, _accountVersion, current.isPublic)),
                 avatarId: current.id,
                 heading: current.displayName,
+                swipeCaption: widget.publicEntry && !widget.fromFavorites
+                    ? null
+                    : _swipeCaption,
+                inHomeFeed: personalHome,
                 timeline: _timelineButton(current),
                 whiteLabels: current.ghostGallery
                     ? IconButton(
@@ -1376,10 +1637,45 @@ class ExploreScreenState extends State<ExploreScreen> {
               ),
           ],
         );
+        if (currentPrivate) {
+          finishStart();
+          return _privateEntry(current.id, pages: pagedFeed);
+        }
+        final photos = _showsPhotos(current);
+        final source = photos
+            ? current.setupPhotoUrl
+            : current.training?['heroVideoUrl'];
+        if (_ownerStorageSource(current, source)) {
+          if (!_heroModeReady) return const SizedBox.expand();
+          // Storage references need the authenticated private reader. Keep the
+          // owner profile, actions and account-backed media preference here.
+          return PrivateAvatarScreen(
+            key: ValueKey((current.id, _observedAccount, current.updatedAt)),
+            id: current.id,
+            ownerPhotos: photos,
+            feedBuilder: (media) => _buildFullscreenAvatarPage(
+              current,
+              withCommunity: withCommunity,
+              grant: PrivateAvatarFeed(
+                current,
+                media.photos,
+                !liveVoiceChat &&
+                        current.setupPhotoUrl != null &&
+                        current.hasFeedVideo
+                    ? () => _toggleFeedHero(current)
+                    : null,
+                media.hero,
+                media.favorite,
+              ),
+            ),
+          );
+        }
         // The public page's drawer must cover its caption and action rail too.
-        return widget.publicEntry
-            ? _buildFullscreenAvatarPage(current, withCommunity: withCommunity)
-            : withCommunity(pagedFeed());
+        return _buildFullscreenAvatarPage(
+          current,
+          withCommunity: withCommunity,
+          pages: widget.publicEntry ? null : pagedFeed,
+        );
       },
     );
     final directory = OverlayPortal(
@@ -1417,10 +1713,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         widget.inHomeNavigation ||
             FirebaseAuth.instance.currentUser?.isAnonymous != false
         ? null
-        : HomeTabBar(
-            selected: widget.ownerCard == null ? 0 : 1,
-            onSelect: _selectPublicTab,
-          );
+        : HomeTabBar(selected: 0, onSelect: _selectPublicTab);
     final bottom = widget.inHomeNavigation
         ? null
         : CircleNavigation(avatar: _localCircleAvatar, navigation: nav);
@@ -1465,410 +1758,218 @@ class ExploreScreenState extends State<ExploreScreen> {
     return nameParts.isEmpty ? 'Avatar' : nameParts.join(' ');
   }
 
-  Widget _buildFullscreenAvatarPage(
-    AvatarData avatar, {
-    Widget Function(Widget)? withCommunity,
-  }) {
-    final hasBio = avatar.shortBio?.trim().isNotEmpty == true;
-    final panelOpen = _panelAvatarId == avatar.id;
-    final photos = _showsPhotos(avatar);
-    final current = _currentAvatarId == avatar.id;
-    final visit =
-        current && _keptChatId == avatar.id && avatar.offersPrivateChat
-        ? _privateDrafts[avatar.id]
-        : null;
-    final private =
-        _privateOpen && visit != null && visit.login == currentOwnerLogin();
-    final visible =
-        TickerMode.valuesOf(context).enabled &&
-        ModalRoute.isCurrentOf(context) != false;
-    final ownerClip = heroVideoSourceUrl(avatar.training?['heroVideoUrl']);
-    final direct =
-        _directVisit?.directAvatar == avatar.id ||
-        (current && visible && _directVisit?.memberHome == true);
-    final playable = (avatar.id, _heroUrl(avatar), true);
-    final canSwitchMedia =
-        !liveVoiceChat &&
-        avatar.setupPhotoUrl != null &&
-        (_currentHeroPlayback == playable ||
-            (direct &&
-                avatar.hasFeedVideo &&
-                ownerClip != null &&
-                _currentHeroPlayback != (avatar.id, ownerClip, false)));
-    void toolbarAction(String action) {
-      if (!mounted ||
-          _currentAvatarId != avatar.id ||
-          ModalRoute.isCurrentOf(context) != true ||
-          _privateOpen ||
-          _searchOpen ||
-          _panelAvatarId != null)
-        return;
-      switch (action) {
-        case 'search':
-          _showSearch();
-        case 'cart':
-          showTimelineCart(
-            context,
-            cart: TimelineCart.forAuth(FirebaseAuth.instance),
-          );
-        case 'photos':
-        case 'video':
-          if (canSwitchMedia &&
-              _heroModeReady &&
-              (action == 'photos') != _showsPhotos(avatar)) {
-            _toggleFeedHero(avatar);
-          }
-      }
-    }
+  Widget _privateEntry(String id, {Widget Function(Widget)? pages}) =>
+      PrivateAvatarScreen(
+        key: ValueKey((id, _observedAccount)),
+        id: id,
+        swipeFrame:
+            pages != null &&
+                id == _selectedPreviewId &&
+                _favoriteAccess[id] == 'granted'
+            ? _selectedPreview
+            : widget.fromFavorites && widget.favoriteSwipeFrame?.id == id
+            ? widget.favoriteSwipeFrame
+            : null,
+        gateWrapper:
+            pages ??
+            (widget.fromFavorites
+                ? (child) => _favoritePages(id, child)
+                : null),
+        feedBuilder: (grant) => _buildFullscreenAvatarPage(
+          grant.avatar,
+          grant: grant,
+          pages: pages,
+          withCommunity: (hero) => Stack(
+            fit: StackFit.expand,
+            children: [
+              ExcludeSemantics(excluding: _panelAvatarId == id, child: hero),
+              Builder(
+                builder: (feedContext) {
+                  void openFanclub() {
+                    Scaffold.of(feedContext).showBottomSheet(
+                      (_) => AvatarFanclubProfile(
+                        avatarId: id,
+                        name: grant.avatar.firstName,
+                        photo: null,
+                        bio: grant.avatar.shortBio ?? '',
+                      ),
+                      showDragHandle: true,
+                    );
+                  }
 
-    if (direct &&
-        current &&
-        visible &&
-        !panelOpen &&
-        !private &&
-        !_searchOpen &&
-        !web.hasHomeStart) {
-      final action = web.takeAvatarToolbarAction(avatar.id, _heroModeReady);
-      if (action.isNotEmpty) {
-        final version = _accountVersion;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (version == _accountVersion) toolbarAction(action);
-        });
-      }
-    }
-    Widget? browserActions;
-    if (kIsWeb && direct && !private && !panelOpen && !_searchOpen) {
-      final cart = TimelineCart.forAuth(FirebaseAuth.instance);
-      final loc = context.watch<LocalizationService>();
-      final search = MaterialLocalizations.of(context).searchFieldLabel;
-      browserActions = ListenableBuilder(
-        listenable: cart,
-        builder: (_, _) => web.BrowserAvatarTools(
-          key: ValueKey(avatar.id),
-          avatar: avatar.id,
-          photos: photos,
-          mediaReady: _heroModeReady,
-          count: cart.count,
-          labels: {
-            if (canSwitchMedia)
-              'media': loc.t(
-                photos ? 'gallery.menu.video' : 'campaignShop.photos',
+                  final view = _timelineFor(
+                    grant.avatar,
+                    accessScope: grant.accessScope,
+                  );
+                  void openTimeline() {
+                    Scaffold.of(feedContext).showBottomSheet(
+                      (_) => TimelineItemsSheet(
+                        avatarId: id,
+                        avatarName: grant.avatar.firstName,
+                        view: view,
+                      ),
+                      backgroundColor: const Color(0xFF121212),
+                    );
+                  }
+
+                  return CommunityActions(
+                    key: ValueKey((id, _accountVersion)),
+                    avatarId: id,
+                    privateVisitor: true,
+                    privateChat: false,
+                    timeline: _timelineButton(
+                      grant.avatar,
+                      view: view,
+                      onPressed: openTimeline,
+                    ),
+                    openTimeline: openTimeline,
+                    socialButton: _buildSocialDropupButton(id, height: 40),
+                    fanclubButton: _fanclubButton(
+                      grant.avatar,
+                      onPressed: openFanclub,
+                    ),
+                    openFanclub: openFanclub,
+                    onComposerReturn: null,
+                    heading: grant.avatar.firstName,
+                    swipeCaption: pages != null || widget.fromFavorites
+                        ? _swipeCaption
+                        : null,
+                    inHomeFeed: widget.inHomeNavigation,
+                    bio: grant.avatar.shortBio ?? '',
+                    favorite: pages != null || widget.fromFavorites
+                        ? _favoriteButton(id)
+                        : grant.favorite,
+                    onPanel: (open) {
+                      if (mounted)
+                        setState(() => _panelAvatarId = open ? id : null);
+                    },
+                  );
+                },
               ),
-            'search': search,
-            'cart': "${loc.t('campaignShop.cart')} (${cart.count})",
-          },
-          onAction: toolbarAction,
+            ],
+          ),
         ),
       );
+
+  Widget _favoritePages(String id, Widget content) {
+    // The active card is visible before its swipe neighbours are confirmed.
+    // Move that card into the pager without disposing its live player.
+    final body = KeyedSubtree(key: _favoriteBodyKey, child: content);
+    final owner = currentOwnerLogin();
+    final opening = widget.favoriteOpening;
+    final visibleRow = opening?.owner == owner ? opening?.visibleRow : null;
+    _watchPrivateFavorites(
+      _swipeFavorites.where((item) => visibleRow?.call(item)?.isPublic != true),
+    );
+    final ids = _swipeFavorites
+        .where(
+          (item) =>
+              item == id ||
+              visibleRow?.call(item)?.isPublic == true ||
+              _favoriteAccess[item] == 'granted' ||
+              _favoriteAccess[item] == 'public',
+        )
+        .toList();
+    final index = ids.indexOf(id);
+    if (owner != null &&
+        ModalRoute.isCurrentOf(context) == true &&
+        TickerMode.valuesOf(context).enabled) {
+      _prepareUpcoming(
+        upcomingFeedHeroes(ids, index),
+        (id) => visibleRow?.call(id),
+      );
+      _countWindow.update(
+        _countRows(ids, index),
+        private: (id) =>
+            visibleRow?.call(id)?.isPublic != true &&
+            _favoriteAccess[id] != 'public',
+      );
     }
-    final mediaReady =
-        _heroModeReady ||
-        (_canRestoreMode(avatar.id) && _directVisit?.restoredPhotos != null);
-    if (current &&
-        visible &&
-        !panelOpen &&
-        !liveVoiceChat &&
-        avatar.hasFeedVideo &&
-        ownerClip == null) {
-      _feedClip(avatar);
-    }
-    final clip = _feedClips[avatar];
-    final guestStart =
-        current && visible && _guestVisit != null && web.hasHomeStart;
-    final photoStart =
-        current &&
-        visible &&
-        web.hasHomeStart &&
-        (!guestStart || (mediaReady && photos));
-    if (guestStart && mediaReady && !photos) {
-      final url = _heroUrl(avatar);
-      if (url != null && _currentHeroPlayback == (avatar.id, url, true)) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted ||
-              !web.hasHomeStart ||
-              _currentAvatarId != avatar.id ||
-              _showsPhotos(avatar))
-            return;
-          web.onGuestVideoFrame(url, () {
-            if (mounted &&
-                _currentAvatarId == avatar.id &&
-                !_showsPhotos(avatar)) {
-              _finishGuestStart();
-              WidgetsBinding.instance.scheduleFrame();
-            }
-          });
-        });
+    final awaitingFavorites =
+        !_favoritesReady ||
+        _favoriteAccessSubs.keys.any((key) => _favoriteAccess[key] == null);
+    if (owner == null ||
+        index < 0 ||
+        ids.length < 2 ||
+        _privateOpen ||
+        _searchOpen ||
+        _panelAvatarId != null) {
+      if (ModalRoute.isCurrentOf(context) == true) {
+        if (awaitingFavorites &&
+            owner != null &&
+            !_privateOpen &&
+            !_searchOpen &&
+            _panelAvatarId == null) {
+          web.allowStartupFavoriteTaps(id);
+        } else {
+          web.takeStartupHomeSwipe(favoriteId: id);
+        }
       }
+      return body;
+    }
+    void select(String next) {
+      if (!mounted ||
+          currentOwnerLogin() != owner ||
+          ModalRoute.isCurrentOf(context) != true ||
+          !_swipeFavorites.contains(next) ||
+          (visibleRow?.call(next)?.isPublic != true &&
+              _favoriteAccess[next] != 'granted' &&
+              _favoriteAccess[next] != 'public')) {
+        return;
+      }
+      final row = visibleRow?.call(next);
+      if (row?.isPublic == true || _favoriteAccess[next] == 'public') {
+        web.warmFavorite(next);
+      }
+      final owned =
+          row?.isPublic != true &&
+          (row?.userId == owner.uid ||
+              OwnerStartSession.forOwner(owner.uid)?.listPublication(next) ==
+                  false);
+      final FavoriteFeedOpening? opening = visibleRow == null
+          ? null
+          : (owner: owner, id: next, visibleRow: visibleRow);
+      final frame = !owned && _favoriteAccess[next] == 'granted'
+          ? _homePreviewKeys[next]?.currentState?.takeVisible()
+          : null;
+      Navigator.of(context).pushReplacementNamed(
+        favoriteFeedPath(next, owned: owned),
+        arguments: frame == null ? opening : (opening: opening, frame: frame),
+      );
     }
 
-    final appBar = panelOpen || _searchOpen
-        ? null
-        : avatarToolbar(
-            context: context,
-            leading: widget.publicEntry && (widget.onClose == null || private)
-                ? const DrawerButton(color: Colors.white)
-                : const SizedBox.shrink(),
-            browserActions: browserActions,
-            switchMedia: canSwitchMedia
-                ? HeroMediaToggle(
-                    photos: photos,
-                    onPressed: _heroModeReady
-                        ? () => _toggleFeedHero(avatar)
-                        : null,
-                  )
-                : null,
-            onSearch: _showSearch,
-          );
-    final body = Stack(
-      fit: StackFit.expand,
-      children: [
-        // Hero-Widget für nahtlosen Übergang zum Chat!
-        Hero(
-          tag: 'avatar-${avatar.id}',
-          child: ListenableBuilder(
-            listenable: _imageTick,
-            builder: (context, _) {
-              final imageUrl =
-                  _currentImage[avatar.id] ?? avatar.avatarImageUrl;
-              if (current && visible && _guestVisit != null && _heroModeReady) {
-                final prefersPhotos = _prefersHeroPhotos(avatar);
-                web.rememberGuestMedia(
-                  avatar.id,
-                  imageUrl,
-                  prefersPhotos ? null : _heroUrl(avatar),
-                  prefersPhotos,
-                  scope: _guestVisit?.browserScope,
-                );
-              }
-              if (private && visible && _heroModeReady) {
-                web.rememberPrivateHero(
-                  avatar.id,
-                  imageUrl,
-                  _prefersHeroPhotos(avatar)
-                      ? null
-                      : ownerClip ?? _resolvedClips[avatar],
-                );
-                if (imageUrl == null) web.privateHeroFrame(avatar.id);
-              }
-              if (photoStart && imageUrl == null) {
-                _finishGuestStart();
-              }
-              final photo = imageUrl == null
-                  ? ColoredBox(color: Colors.grey.shade800)
-                  : Image.network(
-                      _guestVisit == null
-                          ? imageUrl
-                          : web.guestFeedPoster(
-                              imageUrl,
-                              scope: _guestVisit?.browserScope,
-                            ),
-                      key: _guestVisit == null ? null : ObjectKey(avatar),
-                      gaplessPlayback: _guestVisit != null,
-                      width: double.infinity,
-                      height: double.infinity,
-                      fit: BoxFit.cover,
-                      frameBuilder: (context, child, frame, synchronous) {
-                        if (frame == null && !synchronous)
-                          return _openingPortrait();
-                        if (private && visible) web.privateHeroFrame(avatar.id);
-                        if (photoStart) {
-                          _finishGuestStart();
-                        }
-                        return child;
-                      },
-                      errorBuilder: (_, _, _) {
-                        if (private && visible) web.privateHeroFrame(avatar.id);
-                        if (photoStart) {
-                          _finishGuestStart();
-                        }
-                        return _openingPortrait();
-                      },
-                    );
-              // Keep the photo gallery out of the selected video while its
-              // own player resolves the public clip or decodes the first frame.
-              final heroFallback =
-                  (widget.publicEntry || (kIsWeb && _guestVisit != null)) &&
-                      widget.ownerCard == null &&
-                      !widget.startPrivate &&
-                      !private &&
-                      !photos
-                  ? const SizedBox.expand()
-                  : photo;
-              Widget video(String url) => TickerMode(
-                enabled: visible && current,
-                child:
-                    (_guestVisit == null && !widget.startPrivate && !private
-                        ? null
-                        : web.reloadHeroVideo(
-                            avatar.id,
-                            url,
-                            privateChat: widget.startPrivate,
-                            scope: _guestVisit?.browserScope,
-                            active: !photos && current,
-                            paused: panelOpen,
-                            modeReady: mediaReady,
-                            fallback: heroFallback,
-                            onPlayableChanged: (playable) =>
-                                _heroPlaybackChanged(avatar, url, playable),
-                          )) ??
-                    ChatHeroVideo(
-                      key: ValueKey((avatar.id, url)),
-                      url: url,
-                      onPlayableChanged: (playable) =>
-                          _heroPlaybackChanged(avatar, url, playable),
-                      active: !photos && current,
-                      paused: panelOpen,
-                      modeReady: mediaReady,
-                      videos: widget.videos ?? _guestVisit?.videos,
-                      avatarId: avatar.id,
-                      fallback: heroFallback,
-                      resume:
-                          widget.ownerCard?.mediaPosition ??
-                          (_guestVisit?.avatarId == avatar.id
-                              ? _guestVisit?.position
-                              : null),
-                    ),
-              );
-              if (ownerClip != null) return video(ownerClip);
-              if (clip == null) return heroFallback;
-              return FutureBuilder<String?>(
-                key: ObjectKey(clip),
-                initialData: _resolvedClips[avatar],
-                future: clip,
-                builder: (context, data) {
-                  final url = data.data;
-                  if (url == null || url.isEmpty) {
-                    return data.connectionState == ConnectionState.done
-                        ? photo
-                        : heroFallback;
-                  }
-                  return video(url);
-                },
-              );
-            },
-          ),
-        ),
-        Stack(
-          children: [
-            const AvatarHeaderShade(),
-            // Social iFrame Overlay (zwischen Header und Footer)
-            if (_socialOverlayUrl != null)
-              Positioned(
-                top: MediaQuery.of(context).padding.top + 56,
-                left: 0,
-                right: 0,
-                // exakt über der unteren Button-Leiste verbleiben
-                bottom: MediaQuery.of(context).padding.bottom + 16 + 48,
-                child: InAppWebView(
-                  initialSettings: InAppWebViewSettings(
-                    javaScriptEnabled: true,
-                  ),
-                  initialUrlRequest: URLRequest(
-                    url: WebUri(_socialOverlayUrl!),
-                  ),
-                ),
-              ),
-            if (_socialOverlayUrl != null)
-              Positioned(
-                top: MediaQuery.of(context).padding.top + 56 + 8,
-                right: 12,
-                child: GestureDetector(
-                  onTap: () => setState(() => _socialOverlayUrl = null),
-                  child: Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.7),
-                      shape: BoxShape.circle,
-                      border: Border.all(color: Colors.white24),
-                    ),
-                    child: const Icon(
-                      Icons.close,
-                      color: Colors.white,
-                      size: 20,
-                    ),
-                  ),
-                ),
-              ),
-            if (!private && hasBio && _socialOverlayUrl == null)
-              const Positioned.fill(
-                child: IgnorePointer(
-                  child: FractionallySizedBox(
-                    alignment: Alignment.bottomCenter,
-                    heightFactor: .66,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.bottomCenter,
-                          end: Alignment.topCenter,
-                          stops: [0, .52, 1],
-                          colors: [
-                            Color(0xF0000000),
-                            Color(0x66000000),
-                            Colors.transparent,
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            if (_socialOverlayUrl != null && !panelOpen)
-              PositionedDirectional(
-                end: 8,
-                bottom: private ? 12 : CommunityActions.captionHeight,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _timelineButton(avatar),
-                    if (_signedIn) _favoriteButton(avatar.id),
-                    _buildSocialDropupButton(avatar.id, height: 40),
-                    _fanclubButton(avatar),
-                  ],
-                ),
-              ),
-          ],
-        ),
-        if (current && !private && widget.ownerCard == null)
-          AvatarTimelinePlayer(
-            key: ValueKey((
-              avatar.id,
-              avatar.publicationEpoch,
-              _accountVersion,
-              avatar.updatedAt,
-            )),
-            view: _timelineFor(avatar),
-            active:
-                visible &&
-                !panelOpen &&
-                !_searchOpen &&
-                _socialOverlayUrl == null,
-            onOffer: (offer) => showTimelineOfferPopup(
-              context,
-              offer,
-              heroImageUrl: avatar.setupPhotoUrl,
-              heroThumbnail: _feedPortrait(avatar),
-            ),
-          ),
-        if (visit != null && visit.login == currentOwnerLogin())
-          Visibility(
-            key: ObjectKey(visit),
-            visible: private && !panelOpen && !_searchOpen,
-            maintainState: true,
-            child: privateChatForeground(context, avatar.id, visit),
-          ),
-      ],
-    );
-    return Scaffold(
-      backgroundColor: Colors.black,
-      extendBodyBehindAppBar: true,
-      drawer: widget.publicEntry && (widget.onClose == null || private)
-          ? const AppDrawer()
-          : null,
-      appBar: appBar,
-      body: withCommunity?.call(body) ?? body,
+    return FavoriteMediaPages(
+      key: ValueKey((id, _accountVersion, index)),
+      index: index,
+      ids: ids,
+      takeStartupSteps: () {
+        if (ModalRoute.isCurrentOf(context) != true) return null;
+        return web.takeStartupHomeSwipe(favoriteId: id)?.steps;
+      },
+      preview: (id) {
+        if (visibleRow?.call(id)?.isPublic != true &&
+            _favoriteAccess[id] != 'public') {
+          return _privateSwipePreview(id);
+        }
+        final login = jsonEncode({
+          'project': owner.project,
+          'uid': owner.uid,
+          'login': owner.login,
+        });
+        final photos = _heroWrites[id]?.photos ?? _heroPhotoIds?.contains(id);
+        return web.favoriteSwipePreview(id, login, photos);
+      },
+      portrait: (id) {
+        final row = visibleRow?.call(id);
+        return row?.isPublic == true ? row?.setupPhotoUrl : null;
+      },
+      onVisibleChanged: (next) => _showSwipeCaption(next, id),
+      onSelected: select,
+      child: body,
     );
   }
+
+  void _closeSocialOverlay() => setState(() => _socialOverlayUrl = null);
 
   void _finishGuestStart() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1916,6 +2017,24 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   String? _feedPortrait(AvatarData avatar) {
     final url = avatar.setupPhotoUrl;
+    if (kIsWeb &&
+        avatar.isPublic == true &&
+        url != null &&
+        PaintingBinding.instance.imageCache
+            .statusForKey(NetworkImage(url))
+            .keepAlive) {
+      return url;
+    }
+    if (kIsWeb &&
+        widget.ownerPreview &&
+        avatar.isPublic != true &&
+        url != null) {
+      final key = OwnerAvatarRow.live(avatar).photoKey(currentOwnerLogin());
+      final thumbnail = key == null ? null : web.getSessionStorage(key);
+      if (thumbnail != null && thumbnail.startsWith('data:image/')) {
+        return thumbnail;
+      }
+    }
     return url != null && _guestVisit != null
         ? web.guestFeedPoster(
             url,
@@ -1925,7 +2044,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         : url;
   }
 
-  Widget _fanclubButton(AvatarData avatar) {
+  Widget _fanclubButton(AvatarData avatar, {VoidCallback? onPressed}) {
     final label = context.watch<LocalizationService>().t('feed.fanclub');
     return IconButton(
       tooltip: '$label · ${_publicName(avatar)}',
@@ -1937,44 +2056,57 @@ class ExploreScreenState extends State<ExploreScreen> {
         photo: _feedPortrait(avatar),
         diameter: 28,
       ),
-      onPressed: () => _openFanclub(avatar),
+      onPressed: onPressed ?? () => _openFanclub(avatar),
     );
   }
 
-  Future<void> _openFanclub(AvatarData avatar) => showModalBottomSheet<void>(
-    context: context,
-    showDragHandle: true,
-    useSafeArea: true,
-    isScrollControlled: true,
-    builder: (sheet) => AvatarFeedProfiles(
-      pages: _publicProfiles,
-      ownerCard: widget.ownerCard,
-      builder: (_, snapshot) {
-        final profile = snapshot.data
-            ?.where((a) => a.id == avatar.id)
-            .firstOrNull;
-        if (profile == null) {
-          if (snapshot.hasData || snapshot.hasError) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) {
-                Navigator.of(sheet).pop();
+  Future<void> _openFanclub(AvatarData avatar) async {
+    if (_fanclubAvatarId != null) return;
+    setState(() => _fanclubAvatarId = avatar.id);
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        showDragHandle: true,
+        useSafeArea: true,
+        isScrollControlled: true,
+        builder: (sheet) => AvatarFeedProfiles(
+          pages: _publicProfiles,
+          ownerCard: _activeOwnerCard,
+          restoredOwnerRows: _restoredOwnerRows,
+          builder: (_, snapshot) {
+            final profile = snapshot.data
+                ?.where((a) => a.id == avatar.id)
+                .firstOrNull;
+            if (profile == null) {
+              if (snapshot.hasData || snapshot.hasError) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) {
+                    Navigator.of(sheet).pop();
+                  }
+                });
               }
-            });
-          }
-          return const SizedBox(height: 72);
-        }
-        return AvatarFanclubProfile(
-          name: _publicName(profile),
-          photo: _feedPortrait(profile),
-          bio: profile.shortBio?.trim() ?? '',
-          onRefresh: _privateOpen ? _privateDrafts[profile.id]?.refresh : null,
-        );
-      },
-    ),
-  );
+              return const SizedBox(height: 72);
+            }
+            return AvatarFanclubProfile(
+              avatarId: profile.id,
+              name: _publicName(profile),
+              photo: _feedPortrait(profile),
+              bio: _signedIn ? profile.shortBio?.trim() ?? '' : '',
+              onRefresh: _privateOpen
+                  ? _privateDrafts[profile.id]?.refresh
+                  : null,
+            );
+          },
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _fanclubAvatarId = null);
+    }
+  }
 
-  AvatarTimelineView _timelineFor(AvatarData avatar) {
+  AvatarTimelineView _timelineFor(AvatarData avatar, {String? accessScope}) {
     final version =
+        accessScope ??
         '${avatar.publicationEpoch}.${avatar.updatedAt.millisecondsSinceEpoch}.${avatar.isPublic}';
     final existing = _timelines.remove(avatar.id);
     if (_timelines.length >= _maxCachedAvatars) {
@@ -1997,13 +2129,18 @@ class ExploreScreenState extends State<ExploreScreen> {
     });
   }
 
-  Widget _timelineButton(AvatarData avatar) => MouseRegion(
-    onEnter: (_) => _timelineFor(avatar).load().ignore(),
+  Widget _timelineButton(
+    AvatarData avatar, {
+    AvatarTimelineView? view,
+    VoidCallback? onPressed,
+  }) => MouseRegion(
+    onEnter: (_) => (view ?? _timelineFor(avatar)).load().ignore(),
     child: IconButton(
       tooltip: context.read<LocalizationService>().t('timeline.current'),
       color: Colors.white,
       icon: const Icon(Icons.timeline),
-      onPressed: () => _openTimelineOverlay(avatar, _publicName(avatar)),
+      onPressed:
+          onPressed ?? () => _openTimelineOverlay(avatar, _publicName(avatar)),
     ),
   );
 
@@ -2035,1533 +2172,15 @@ class ExploreScreenState extends State<ExploreScreen> {
     );
   }
 
-  Widget _buildSocialDropupButton(String avatarId, {double height = 48}) {
-    return _SocialMenuSource(
-      key: ValueKey((
-        avatarId,
-        _accountVersion,
-        FirebaseFirestore.instance.app.name,
-      )),
-      watch: () => _watchConnectedSocials(avatarId),
-      builder: (links, updates) {
-        if (links.isEmpty) return const SizedBox.shrink();
-        return SizedBox(
-          width: 56,
-          height: height,
-          child: ElevatedButton(
-            onPressed: () => _openSocialMenu(avatarId, updates),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.black.withValues(alpha: 0.7),
-              foregroundColor: Colors.white,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
-              padding: EdgeInsets.zero,
-            ),
-            child: const FaIcon(
-              FontAwesomeIcons.globe,
-              size: 20,
-              color: Colors.white,
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  void _openSocialMenu(
-    String avatarId,
-    Stream<List<Map<String, String>>> updates,
-  ) async {
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) => StreamBuilder<List<Map<String, String>>>(
-        stream: updates,
-        builder: (context, snapshot) {
-          final links = snapshot.connectionState == ConnectionState.done
-              ? const <Map<String, String>>[]
-              : snapshot.data ?? const [];
-          return Stack(
-            children: [
-              // Schließen bei Tap außerhalb
-              Positioned.fill(
-                child: GestureDetector(
-                  onTap: () => Navigator.of(context).pop(),
-                ),
-              ),
-              // Dropup Panel
-              Positioned(
-                right: 12,
-                bottom: 88,
-                child: Material(
-                  color: Colors.transparent,
-                  child: Container(
-                    width: 200,
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [
-                          Color(0xFFE91E63),
-                          Color(0xFF8AB4F8),
-                          Color(0xFF00E5FF),
-                        ],
-                        stops: [0.0, 0.5, 1.0],
-                      ),
-                      borderRadius: BorderRadius.circular(12),
-                      boxShadow: const [
-                        BoxShadow(color: Colors.black54, blurRadius: 12),
-                      ],
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: links.map((e) {
-                        final provider = e['provider']!;
-                        return InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: () {
-                            Navigator.of(context).pop();
-                            final p = provider.toLowerCase();
-                            if (p == 'tiktok') {
-                              _openTikTokOverview(avatarId);
-                            } else if (p == 'instagram') {
-                              _openInstagramProfile(avatarId);
-                            } else if (p == 'linkedin') {
-                              _openLinkedInOverview(avatarId);
-                            } else if (p == 'x' || p == 'twitter') {
-                              _openXOverview(avatarId);
-                            } else {
-                              final embedUrl = _buildSocialEmbedUrl(
-                                provider,
-                                avatarId,
-                              );
-                              _openAvatarIframe(embedUrl);
-                            }
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.center,
-                              children: [
-                                _whiteIcon(provider, size: 18),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Text(
-                                    provider,
-                                    textAlign: TextAlign.left,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  // (Legacy GMBC-Button entfernt – aktuell nicht genutzt)
-
-  Widget _brandBtn(Widget icon, VoidCallback onTap) {
-    return SizedBox(
-      width: 48,
-      height: 48,
-      child: ElevatedButton(
-        onPressed: onTap,
-        style: ElevatedButton.styleFrom(
-          backgroundColor: Colors.black.withValues(alpha: 0.7),
-          foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          padding: EdgeInsets.zero,
-        ),
-        child: icon,
-      ),
-    );
-  }
-
-  // (Legacy GMBC-Button entfernt – aktuell nicht genutzt)
-
-  String _buildSocialEmbedUrl(String provider, String avatarId) {
-    final p = provider.toLowerCase();
-    if (p == 'instagram') {
-      return '${EnvService.cloudFunctionsBaseUrl()}/socialEmbedPage?provider=instagram&avatarId=$avatarId';
-    }
-    if (p == 'facebook') {
-      return '${EnvService.cloudFunctionsBaseUrl()}/socialEmbedPage?provider=facebook&avatarId=$avatarId';
-    }
-    if (p == 'tiktok') {
-      return '${EnvService.cloudFunctionsBaseUrl()}/socialEmbedPage?provider=tiktok&avatarId=$avatarId';
-    }
-    return 'about:blank';
-  }
-
-  Stream<List<Map<String, String>>> _watchConnectedSocials(String avatarId) {
-    return FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .collection('social_accounts')
-        .snapshots(includeMetadataChanges: true)
-        .map((qs) {
-          final items = <Map<String, String>>[];
-          if (qs.metadata.isFromCache) return items;
-          for (final d in qs.docs) {
-            final m = d.data();
-            final id = d.id.toLowerCase();
-
-            // 1. Prüfe ON/OFF Switch (connected-Feld)
-            final isOn = (m['connected'] as bool?) ?? false;
-            if (!isOn) continue; // OFF -> nicht anzeigen
-
-            // 2. Prüfe, ob der jeweilige Provider Daten hat:
-            //    - TikTok: manualUrls vorhanden
-            //    - Instagram: profileUrl gesetzt
-            bool hasData = false;
-            if (id == 'tiktok') {
-              final manual = ((m['manualUrls'] as List?) ?? const [])
-                  .map((e) => e.toString().trim())
-                  .where((e) => e.isNotEmpty)
-                  .toList();
-              hasData = manual.isNotEmpty;
-            } else if (id == 'instagram') {
-              final profileUrl = (m['profileUrl'] as String?)?.trim() ?? '';
-              hasData = profileUrl.isNotEmpty;
-            } else {
-              final manual = ((m['manualUrls'] as List?) ?? const [])
-                  .map((e) => e.toString().trim())
-                  .where((e) => e.isNotEmpty)
-                  .toList();
-              hasData = manual.isNotEmpty;
-            }
-            if (!hasData) continue;
-
-            // Provider-Name ermitteln
-            String providerName = (m['providerName'] as String?) ?? '';
-            if (providerName.isEmpty) {
-              if (id == 'tiktok') {
-                providerName = 'TikTok';
-              } else if (id == 'instagram')
-                providerName = 'Instagram';
-              else if (id == 'facebook')
-                providerName = 'Facebook';
-              else
-                providerName = id;
-            }
-
-            items.add({'provider': providerName, 'url': ''});
-          }
-          return items;
-        });
-  }
-
-  String _detectProvider(String url) {
-    final u = url.toLowerCase();
-    if (u.contains('instagram.com')) return 'Instagram';
-    if (u.contains('facebook.com')) return 'Facebook';
-    if (u.contains('tiktok.com')) return 'TikTok';
-    if (u.contains('x.com') || u.contains('twitter.com')) return 'X';
-    if (u.contains('linkedin.com')) return 'LinkedIn';
-    return 'Website';
-  }
-
-  Widget _brandIcon(String provider, {double size = 20}) {
-    switch (provider.toLowerCase()) {
-      case 'instagram':
-        return FaIcon(
-          FontAwesomeIcons.instagram,
-          color: const Color(0xFFE4405F),
-          size: size,
-        );
-      case 'facebook':
-        return FaIcon(
-          FontAwesomeIcons.facebook,
-          color: const Color(0xFF1877F2),
-          size: size,
-        );
-      case 'x':
-        return FaIcon(
-          FontAwesomeIcons.xTwitter,
-          color: Colors.white,
-          size: size,
-        );
-      case 'tiktok':
-        return FaIcon(FontAwesomeIcons.tiktok, color: Colors.white, size: size);
-      case 'linkedin':
-        return FaIcon(
-          FontAwesomeIcons.linkedin,
-          color: const Color(0xFF0A66C2),
-          size: size,
-        );
-      default:
-        return FaIcon(FontAwesomeIcons.globe, color: Colors.white, size: size);
-    }
-  }
-
-  Widget _whiteIcon(String provider, {double size = 20}) {
-    switch (provider.toLowerCase()) {
-      case 'instagram':
-        return FaIcon(
-          FontAwesomeIcons.instagram,
-          color: Colors.white,
-          size: size,
-        );
-      case 'facebook':
-        return FaIcon(
-          FontAwesomeIcons.facebook,
-          color: Colors.white,
-          size: size,
-        );
-      case 'tiktok':
-        return FaIcon(FontAwesomeIcons.tiktok, color: Colors.white, size: size);
-      case 'linkedin':
-        return FaIcon(
-          FontAwesomeIcons.linkedin,
-          color: Colors.white,
-          size: size,
-        );
-      case 'x':
-      case 'twitter':
-        return FaIcon(
-          FontAwesomeIcons.xTwitter,
-          color: Colors.white,
-          size: size,
-        );
-      default:
-        return FaIcon(FontAwesomeIcons.globe, color: Colors.white, size: size);
-    }
-  }
-
-  void _openAvatarIframe(String url) {
-    setState(() {
-      _socialOverlayUrl = url;
-    });
-  }
-
-  Future<void> _openInstagramProfile(String avatarId) async {
-    final doc = await FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .collection('social_accounts')
-        .doc('instagram')
-        .get();
-    final url0 = (doc.data()?['profileUrl'] as String?)?.trim() ?? '';
-    if (url0.isEmpty) return;
-    final url = url0.endsWith('/') ? url0 : '$url0/';
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        InAppWebViewController? controller;
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                onTap: () async {
-                  try {
-                    await controller?.loadUrl(
-                      urlRequest: URLRequest(url: WebUri('about:blank')),
-                    );
-                  } catch (_) {}
-                  if (context.mounted) Navigator.pop(context);
-                },
-              ),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: InAppWebView(
-                initialUrlRequest: URLRequest(url: WebUri(url)),
-                initialSettings: InAppWebViewSettings(
-                  transparentBackground: false,
-                  javaScriptEnabled: true,
-                  allowsInlineMediaPlayback: true,
-                  mediaPlaybackRequiresUserGesture: true,
-                  disableContextMenu: true,
-                  supportZoom: false,
-                  verticalScrollBarEnabled: true,
-                ),
-                onWebViewCreated: (c) => controller = c,
-                shouldOverrideUrlLoading: (c, action) async {
-                  // Erlaube Navigation innerhalb IG; blockiere externe neue Fenster
-                  return NavigationActionPolicy.ALLOW;
-                },
-                onCreateWindow: (c, action) async {
-                  return false;
-                },
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _openTikTokOverview(String avatarId) async {
-    final doc = await FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .collection('social_accounts')
-        .doc('tiktok')
-        .get();
-    final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
-        .map((e) => e.toString().trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (urls.isEmpty) return;
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(onTap: () => Navigator.pop(context)),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: Container(
-                color: const Color(0xFF121212),
-                child: _TikTokOverviewOverlay(
-                  urls: urls,
-                  onSelect: (index) {
-                    _openSingleTikTokOverlay(urls[index]);
-                  },
-                ),
-              ),
-            ),
-            Positioned(
-              top: topInset + 4,
-              right: 12,
-              child: GestureDetector(
-                onTap: () => Navigator.pop(context),
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.close, color: Colors.white, size: 20),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _openSingleTikTokOverlay(String url) async {
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    final html = await _buildTikTokOverlayHtml(url);
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        InAppWebViewController? controller;
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                onTap: () async {
-                  try {
-                    await controller?.loadUrl(
-                      urlRequest: URLRequest(url: WebUri('about:blank')),
-                    );
-                  } catch (_) {}
-                  if (context.mounted) Navigator.pop(context);
-                },
-              ),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: InAppWebView(
-                initialData: InAppWebViewInitialData(
-                  data: html,
-                  mimeType: 'text/html',
-                  encoding: 'utf-8',
-                ),
-                initialSettings: InAppWebViewSettings(
-                  transparentBackground: false,
-                  javaScriptEnabled: true,
-                  mediaPlaybackRequiresUserGesture: false,
-                  disableContextMenu: true,
-                  supportZoom: false,
-                  verticalScrollBarEnabled: true,
-                ),
-                onWebViewCreated: (c) {
-                  controller = c;
-                  c.addJavaScriptHandler(
-                    handlerName: 'close',
-                    callback: (args) {
-                      () async {
-                        try {
-                          await controller?.loadUrl(
-                            urlRequest: URLRequest(url: WebUri('about:blank')),
-                          );
-                        } catch (_) {}
-                        if (context.mounted) Navigator.pop(context);
-                      }();
-                      return null;
-                    },
-                  );
-                },
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _openLinkedInOverview(String avatarId) async {
-    final doc = await FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .collection('social_accounts')
-        .doc('linkedin')
-        .get();
-    final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
-        .map((e) => e.toString().trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (urls.isEmpty || !mounted) return;
-    final thumbnails = <String, Future<String?>>{};
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(onTap: () => Navigator.pop(context)),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: Container(
-                color: const Color(0xFF121212),
-                child: GridView.builder(
-                  padding: const EdgeInsets.all(12),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
-                    childAspectRatio: 9 / 16,
-                  ),
-                  itemCount: urls.length,
-                  itemBuilder: (_, i) {
-                    final u = urls[i];
-                    return _LinkedInTileForOverview(
-                      thumbnail: thumbnails.putIfAbsent(
-                        u,
-                        () => _fetchLinkedInThumb(u),
-                      ),
-                      onTap: () => _openSingleLinkedInOverlay(u),
-                    );
-                  },
-                ),
-              ),
-            ),
-            Positioned(
-              top: topInset + 4,
-              right: 12,
-              child: GestureDetector(
-                onTap: () => Navigator.pop(context),
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.close, color: Colors.white, size: 20),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _openXOverview(String avatarId) async {
-    final doc = await FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .collection('social_accounts')
-        .doc('x')
-        .get();
-    final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
-        .map((e) => e.toString().trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (urls.isEmpty) return;
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(onTap: () => Navigator.pop(context)),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: Container(
-                color: const Color(0xFF121212),
-                child: GridView.builder(
-                  padding: const EdgeInsets.all(12),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
-                    childAspectRatio: 9 / 16,
-                  ),
-                  itemCount: urls.length,
-                  itemBuilder: (_, i) {
-                    final u = urls[i];
-                    return _XTileForOverview(
-                      url: u,
-                      onTap: () => _openSingleXOverlay(u),
-                    );
-                  },
-                ),
-              ),
-            ),
-            Positioned(
-              top: topInset + 4,
-              right: 12,
-              child: GestureDetector(
-                onTap: () => Navigator.pop(context),
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.close, color: Colors.white, size: 20),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  String _normalizeLinkedInEmbedUrl(String raw) {
-    try {
-      final t = (_extractLinkedInUrl(raw) ?? raw).trim();
-      if (t.contains('linkedin.com/') && !t.contains('/embed/')) {
-        return t.replaceFirst('linkedin.com/', 'linkedin.com/embed/');
-      }
-      return t;
-    } catch (_) {
-      return raw.trim();
-    }
-  }
-
-  Future<void> _openSingleLinkedInOverlay(String url) async {
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    final u = _normalizeLinkedInEmbedUrl(url);
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        InAppWebViewController? controller;
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                onTap: () async {
-                  try {
-                    await controller?.loadUrl(
-                      urlRequest: URLRequest(url: WebUri('about:blank')),
-                    );
-                  } catch (_) {}
-                  if (context.mounted) Navigator.pop(context);
-                },
-              ),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: InAppWebView(
-                initialUrlRequest: URLRequest(url: WebUri(u)),
-                initialSettings: InAppWebViewSettings(
-                  transparentBackground: false,
-                  javaScriptEnabled: true,
-                  allowsInlineMediaPlayback: true,
-                  mediaPlaybackRequiresUserGesture: true,
-                  disableContextMenu: true,
-                  supportZoom: false,
-                  verticalScrollBarEnabled: true,
-                ),
-                onWebViewCreated: (c) => controller = c,
-              ),
-            ),
-            Positioned(
-              top: topInset + 4,
-              right: 12,
-              child: GestureDetector(
-                onTap: () async {
-                  try {
-                    await controller?.loadUrl(
-                      urlRequest: URLRequest(url: WebUri('about:blank')),
-                    );
-                  } catch (_) {}
-                  if (context.mounted) Navigator.pop(context);
-                },
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.close, color: Colors.white, size: 20),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  Future<void> _openSingleXOverlay(String url) async {
-    final topInset = MediaQuery.of(context).padding.top + 56;
-    final bottomInset = MediaQuery.of(context).padding.bottom + 16 + 48;
-    final html = _buildTwitterOverlayHtml(url);
-    await showDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierColor: Colors.transparent,
-      builder: (_) {
-        InAppWebViewController? controller;
-        return Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                onTap: () async {
-                  try {
-                    await controller?.loadUrl(
-                      urlRequest: URLRequest(url: WebUri('about:blank')),
-                    );
-                  } catch (_) {}
-                  if (context.mounted) Navigator.pop(context);
-                },
-              ),
-            ),
-            Positioned(
-              top: topInset,
-              left: 0,
-              right: 0,
-              bottom: bottomInset,
-              child: InAppWebView(
-                initialData: InAppWebViewInitialData(
-                  data: html,
-                  mimeType: 'text/html',
-                  encoding: 'utf-8',
-                ),
-                initialSettings: InAppWebViewSettings(
-                  transparentBackground: false,
-                  javaScriptEnabled: true,
-                  allowsInlineMediaPlayback: true,
-                  mediaPlaybackRequiresUserGesture: true,
-                  disableContextMenu: true,
-                  supportZoom: false,
-                  verticalScrollBarEnabled: true,
-                ),
-                onWebViewCreated: (c) => controller = c,
-              ),
-            ),
-            Positioned(
-              top: topInset + 4,
-              right: 12,
-              child: GestureDetector(
-                onTap: () async {
-                  try {
-                    await controller?.loadUrl(
-                      urlRequest: URLRequest(url: WebUri('about:blank')),
-                    );
-                  } catch (_) {}
-                  if (context.mounted) Navigator.pop(context);
-                },
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.close, color: Colors.white, size: 20),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  String _buildTwitterOverlayHtml(String url) {
-    final u = url.trim();
-    final block =
-        '<blockquote class="twitter-tweet"><a href="$u"></a></blockquote>';
-    return '''
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<style>
-html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden;}
-.wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center;}
-.inner{width:min(600px,100%);max-height:90vh;overflow-y:auto;}
-blockquote.twitter-tweet{margin:0 !important;}
-</style></head><body>
-<div class="wrap"><div class="inner">$block</div></div>
-<script async src="https://platform.twitter.com/widgets.js"></script>
-</body></html>
-''';
-  }
-
-  // Klein-Embed für Kacheln (ohne Außenabstände, transparenter Hintergrund)
-  String _buildTwitterEmbedDoc(String url) {
-    final u = url.trim();
-    final block =
-        '<blockquote class="twitter-tweet"><a href="$u"></a></blockquote>';
-    return '''
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<style>
-html,body{margin:0 !important;padding:0 !important;background:transparent;height:100%;}
-.wrap{position:relative;width:100%;height:100%;}
-.inner{position:absolute;inset:0;overflow:auto;display:flex;align-items:flex-start;justify-content:flex-start;}
-blockquote.twitter-tweet{margin:0 !important;padding:0 !important;}
-.twitter-tweet,.twitter-tweet-rendered{margin:0 !important;padding:0 !important;}
-body>div{margin:0 !important;padding:0 !important;}
-</style></head><body>
-<div class="wrap"><div class="inner">$block</div></div>
-<script async src="https://platform.twitter.com/widgets.js"></script>
-</body></html>
-''';
-  }
-
-  String _buildLinkedInOverlayHtml(String url) {
-    final u = url.trim();
-    return '''
-<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-    <style>
-      html, body { margin:0; padding:0; background:#000; height:100%; overflow:hidden; }
-      iframe { width:100%; height:100%; border:0; }
-    </style>
-  </head>
-  <body>
-    <iframe src="$u" allow="encrypted-media;" allowfullscreen></iframe>
-  </body>
-</html>
-''';
-  }
-
-  // Tiles for overviews
-  Widget _XTileForOverview({required String url, required VoidCallback onTap}) {
-    final u = url.trim();
-    final html = _buildTwitterEmbedDoc(u);
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: Stack(
-        children: [
-          InAppWebView(
-            initialData: InAppWebViewInitialData(
-              data: html,
-              mimeType: 'text/html',
-              encoding: 'utf-8',
-            ),
-            initialSettings: InAppWebViewSettings(
-              transparentBackground: true,
-              mediaPlaybackRequiresUserGesture: true,
-              disableContextMenu: true,
-              supportZoom: false,
-              allowsInlineMediaPlayback: true,
-            ),
-          ),
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: onTap,
-              child: Container(color: Color.fromARGB(10, 255, 255, 255)),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _LinkedInTileForOverview({
-    required Future<String?> thumbnail,
-    required VoidCallback onTap,
-  }) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: FutureBuilder<String?>(
-        future: thumbnail,
-        builder: (context, snap) {
-          final thumb = snap.data;
-          return GestureDetector(
-            onTap: onTap,
-            child: Container(
-              color: Colors.white10,
-              child: thumb != null && thumb.isNotEmpty
-                  ? Image.network(
-                      thumb.replaceAll('&amp;', '&'),
-                      fit: BoxFit.cover,
-                      headers: const {
-                        'User-Agent':
-                            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-                        'Accept':
-                            'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-                        'Referer': 'https://www.linkedin.com/',
-                      },
-                      errorBuilder: (_, __, ___) => const Center(
-                        child: FaIcon(
-                          FontAwesomeIcons.linkedin,
-                          color: Color(0xFF0A66C2),
-                          size: 32,
-                        ),
-                      ),
-                    )
-                  : const Center(
-                      child: FaIcon(
-                        FontAwesomeIcons.linkedin,
-                        color: Color(0xFF0A66C2),
-                        size: 32,
-                      ),
-                    ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Future<String?> _fetchLinkedInThumb(String url) async {
-    try {
-      // URL normalisieren: /embed/ entfernen und Query-Parameter entfernen
-      final effectiveRaw = _extractLinkedInUrl(url) ?? url;
-      final effective = effectiveRaw
-          .replaceFirst('/embed/', '/')
-          .split('?')
-          .first;
-      final cf = await http.get(
-        Uri.parse(
-          '${EnvService.cloudFunctionsBaseUrl()}/linkedinThumb?url=${Uri.encodeComponent(effective)}',
-        ),
-        headers: const {'Accept': 'application/json'},
+  Widget _buildSocialDropupButton(String avatarId, {double height = 48}) =>
+      AvatarSocialMenu(
+        key: ValueKey((
+          avatarId,
+          _accountVersion,
+          FirebaseFirestore.instance.app.name,
+        )),
+        avatarId: avatarId,
+        height: height,
+        onOpenEmbed: (url) => setState(() => _socialOverlayUrl = url),
       );
-      if (cf.statusCode == 200) {
-        final m = jsonDecode(cf.body) as Map<String, dynamic>;
-        return (m['thumb'] as String?) ?? '';
-      }
-    } catch (_) {}
-    return null;
-  }
-
-  String? _extractLinkedInUrl(String input) {
-    // 1) src="https://www.linkedin.com/embed/feed/update/urn:li:..."
-    final reSrc = RegExp(
-      r'''src=["'](https?://[^"']*linkedin\.com/[^"']+)["']''',
-      caseSensitive: false,
-    );
-    final m1 = reSrc.firstMatch(input);
-    if (m1 != null) return m1.group(1);
-    // 2) href="https://www.linkedin.com/..."
-    final reHref = RegExp(
-      r'''href=["'](https?://[^"']*linkedin\.com/[^"']+)["']''',
-      caseSensitive: false,
-    );
-    final m2 = reHref.firstMatch(input);
-    if (m2 != null) return m2.group(1);
-    // 3) Plain URL im Text
-    final rePlain = RegExp(
-      r'''(https?://(?:www\.)?linkedin\.com/[^"'\s<>]+)''',
-      caseSensitive: false,
-    );
-    final m3 = rePlain.firstMatch(input);
-    if (m3 != null) return m3.group(1);
-    return null;
-  }
-
-  Future<String> _buildTikTokOverlayHtml(String postUrl) async {
-    String body = '';
-    try {
-      final resp = await http.get(
-        Uri.parse(
-          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(postUrl)}',
-        ),
-      );
-      if (resp.statusCode == 200) {
-        final m = jsonDecode(resp.body) as Map<String, dynamic>;
-        body = (m['html'] as String?) ?? '';
-      }
-    } catch (_) {}
-    if (body.isEmpty) {
-      body =
-          '<blockquote class="tiktok-embed" cite="$postUrl" style="max-width:100%;min-width:100%;"></blockquote>';
-    }
-    return '''
-<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-    <style>
-      * { overscroll-behavior: none; }
-      html, body { margin:0; padding:0; background:#000; height:100%; overflow-x:hidden; overflow-y:auto; border-radius:0 !important; }
-      body { -webkit-overflow-scrolling: touch; touch-action: pan-y; }
-      .wrap { position:relative; width:100%; height:100vh; display:flex; align-items:flex-start; justify-content:center; overflow:hidden; border-radius:0 !important; }
-      .inner { width:min(600px, 100%); max-height:100vh; overflow-y:auto; overflow-x:hidden; margin:0; padding:0; border-radius:0 !important; -webkit-overflow-scrolling: touch; }
-      ::-webkit-scrollbar { display:none; }
-      /* TikTok embed: jegliche Außenabstände/Rundungen entfernen */
-      .tiktok-embed { margin:0 !important; padding:0 !important; border-radius:0 !important; }
-      .tiktok-embed *, iframe, video, canvas { border-radius:0 !important; }
-      .close {
-        position: absolute; top: 0px; right: 12px; width: 36px; height: 36px;
-        border-radius: 18px; background: rgba(0,0,0,0.6); border: 1px solid rgba(255,255,255,0.2);
-        display:flex; align-items:center; justify-content:center; color:#fff; font-size:20px; cursor:pointer; z-index:9999;
-      }
-    </style>
-  </head>
-  <body>
-    <div class="wrap">
-      <div class="close" onclick="window.flutter_inappwebview.callHandler('close')">✕</div>
-      <div class="inner">$body</div>
-    </div>
-    <script async src="https://www.tiktok.com/embed.js"></script>
-  </body>
-</html>
-''';
-  }
-
-  Future<void> _openTikTokVerticalViewer(String avatarId) async {
-    final doc = await FirebaseFirestore.instance
-        .collection('avatars')
-        .doc(avatarId)
-        .collection('social_accounts')
-        .doc('tiktok')
-        .get();
-    final urls = ((doc.data()?['manualUrls'] as List?) ?? const [])
-        .map((e) => e.toString().trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (urls.isEmpty) return;
-
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        fullscreenDialog: true,
-        builder: (context) => _TikTokFullscreenViewer(urls: urls),
-      ),
-    );
-  }
-
-  Future<InAppWebViewInitialData> _buildTikTokOEmbed(String postUrl) async {
-    String body = '';
-    try {
-      final resp = await http.get(
-        Uri.parse(
-          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(postUrl)}',
-        ),
-      );
-      if (resp.statusCode == 200) {
-        final m = jsonDecode(resp.body) as Map<String, dynamic>;
-        final html = (m['html'] as String?) ?? '';
-        body = html;
-      }
-    } catch (_) {}
-    if (body.isEmpty) {
-      body =
-          '<blockquote class="tiktok-embed" cite="$postUrl" style="max-width:100%;min-width:100%;"></blockquote><script async src="https://www.tiktok.com/embed.js"></script>';
-    } else if (!body.contains('embed.js')) {
-      body =
-          '$body<script async src="https://www.tiktok.com/embed.js"></script>';
-    }
-    final doc =
-        '''
-<!doctype html>
-<html>
-  <head>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-    <style>html,body{height:100%;margin:0;background:#000;display:flex;align-items:center;justify-content:center} .wrap{width:100%}</style>
-  </head>
-  <body>
-    <div class="wrap">$body</div>
-  </body>
-</html>
-''';
-    return InAppWebViewInitialData(
-      data: doc,
-      mimeType: 'text/html',
-      encoding: 'utf-8',
-    );
-  }
-}
-
-/// TikTok Overview Page: Scrollbare Übersicht aller Einträge (Thumbnails)
-class _TikTokOverviewPage extends StatefulWidget {
-  final List<String> urls;
-  final void Function(int index) onSelect;
-  const _TikTokOverviewPage({required this.urls, required this.onSelect});
-  @override
-  State<_TikTokOverviewPage> createState() => _TikTokOverviewPageState();
-}
-
-class _TikTokOverviewPageState extends State<_TikTokOverviewPage> {
-  static const String _ua =
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-  final Map<String, String> _thumbByUrl = <String, String>{};
-
-  @override
-  void initState() {
-    super.initState();
-    for (final url in widget.urls) {
-      _loadThumb(url);
-    }
-  }
-
-  Future<void> _loadThumb(String url) async {
-    if (_thumbByUrl.containsKey(url)) return;
-    try {
-      final o = await http.get(
-        Uri.parse(
-          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}',
-        ),
-        headers: {'User-Agent': _ua, 'Accept': 'application/json'},
-      );
-      if (o.statusCode == 200) {
-        final m = jsonDecode(o.body) as Map<String, dynamic>;
-        final thumb = (m['thumbnail_url'] as String?) ?? '';
-        if (thumb.isNotEmpty) {
-          if (mounted) {
-            setState(() {
-              _thumbByUrl[url] = thumb;
-            });
-          }
-          return;
-        }
-      }
-    } catch (_) {}
-    // Fallback (optional): belasse Platzhalter
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: SafeArea(
-        child: Stack(
-          children: [
-            GridView.builder(
-              padding: const EdgeInsets.all(12),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 3,
-                mainAxisSpacing: 12,
-                crossAxisSpacing: 12,
-                childAspectRatio: 9 / 16,
-              ),
-              itemCount: widget.urls.length,
-              itemBuilder: (context, index) {
-                final url = widget.urls[index];
-                final thumb = _thumbByUrl[url];
-                return GestureDetector(
-                  onTap: () => widget.onSelect(index),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: Container(
-                      color: Colors.white10,
-                      child: thumb == null
-                          ? const Center(
-                              child: FaIcon(
-                                FontAwesomeIcons.tiktok,
-                                color: Colors.white54,
-                                size: 28,
-                              ),
-                            )
-                          : Image.network(
-                              thumb,
-                              fit: BoxFit.cover,
-                              headers: const {
-                                'User-Agent': _ua,
-                                'Referer': 'https://www.tiktok.com/',
-                                'Accept':
-                                    'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-                              },
-                            ),
-                    ),
-                  ),
-                );
-              },
-            ),
-            Positioned(
-              right: 12,
-              top: 12,
-              child: GestureDetector(
-                onTap: () => Navigator.pop(context),
-                child: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.close, color: Colors.white, size: 24),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Gleiches Grid wie Page-Variante, aber ohne Scaffold/SafeArea – für Dialog-Overlay
-class _TikTokOverviewOverlay extends StatefulWidget {
-  final List<String> urls;
-  final void Function(int index) onSelect;
-  const _TikTokOverviewOverlay({required this.urls, required this.onSelect});
-  @override
-  State<_TikTokOverviewOverlay> createState() => _TikTokOverviewOverlayState();
-}
-
-class _TikTokOverviewOverlayState extends State<_TikTokOverviewOverlay> {
-  static const String _ua =
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-  final Map<String, String> _thumbByUrl = <String, String>{};
-
-  @override
-  void initState() {
-    super.initState();
-    for (final url in widget.urls) {
-      _loadThumb(url);
-    }
-  }
-
-  Future<void> _loadThumb(String url) async {
-    if (_thumbByUrl.containsKey(url)) return;
-    try {
-      final o = await http.get(
-        Uri.parse(
-          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}',
-        ),
-        headers: {'User-Agent': _ua, 'Accept': 'application/json'},
-      );
-      if (o.statusCode == 200) {
-        final m = jsonDecode(o.body) as Map<String, dynamic>;
-        final thumb = (m['thumbnail_url'] as String?) ?? '';
-        if (thumb.isNotEmpty) {
-          if (mounted) {
-            setState(() {
-              _thumbByUrl[url] = thumb;
-            });
-          }
-          return;
-        }
-      }
-    } catch (_) {}
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return GridView.builder(
-      padding: const EdgeInsets.all(12),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 3,
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 12,
-        childAspectRatio: 9 / 16,
-      ),
-      itemCount: widget.urls.length,
-      itemBuilder: (context, index) {
-        final url = widget.urls[index];
-        final thumb = _thumbByUrl[url];
-        return GestureDetector(
-          onTap: () => widget.onSelect(index),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Container(
-              color: Colors.white10,
-              child: thumb == null
-                  ? const Center(
-                      child: FaIcon(
-                        FontAwesomeIcons.tiktok,
-                        color: Colors.white54,
-                        size: 28,
-                      ),
-                    )
-                  : Image.network(
-                      thumb,
-                      fit: BoxFit.cover,
-                      headers: const {
-                        'User-Agent': _ua,
-                        'Referer': 'https://www.tiktok.com/',
-                        'Accept':
-                            'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-                      },
-                    ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-/// TikTok Fullscreen Viewer mit Infinity Scroll IM iFrame
-class _TikTokFullscreenViewer extends StatefulWidget {
-  final List<String> urls;
-  final int? initialIndex;
-  const _TikTokFullscreenViewer({required this.urls}) : initialIndex = null;
-
-  @override
-  State<_TikTokFullscreenViewer> createState() =>
-      _TikTokFullscreenViewerState();
-}
-
-class _TikTokFullscreenViewerState extends State<_TikTokFullscreenViewer> {
-  // Einfacher Cache: url -> fertiges InAppWebViewInitialData
-  static final Map<String, InAppWebViewInitialData> _embedCache = {};
-
-  String get _selectedUrl {
-    final idx = (widget.initialIndex ?? 0) % widget.urls.length;
-    return widget.urls[idx];
-  }
-
-  Future<InAppWebViewInitialData> _buildSingleEmbedHtml(String url) async {
-    if (_embedCache.containsKey(url)) {
-      return _embedCache[url]!;
-    }
-
-    String embedHtml = '';
-    try {
-      final resp = await http.get(
-        Uri.parse(
-          'https://www.tiktok.com/oembed?url=${Uri.encodeComponent(url)}',
-        ),
-      );
-      if (resp.statusCode == 200) {
-        final m = jsonDecode(resp.body) as Map<String, dynamic>;
-        embedHtml = (m['html'] as String?) ?? '';
-      }
-    } catch (_) {}
-
-    if (embedHtml.isEmpty) {
-      embedHtml =
-          '<blockquote class="tiktok-embed" cite="$url" style="max-width:100%;min-width:100%;"></blockquote>';
-    }
-
-    final doc =
-        '''
-<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-    <style>
-      html, body { margin:0; padding:0; background:#000; overflow:hidden; }
-      .wrap { width:100%; height:100vh; display:flex; align-items:center; justify-content:center; }
-      .inner { width:min(600px, 100%); }
-    </style>
-  </head>
-  <body>
-    <div class="wrap">
-      <div class="inner">
-        $embedHtml
-      </div>
-    </div>
-    <script async src="https://www.tiktok.com/embed.js"></script>
-  </body>
-</html>
-''';
-    final data = InAppWebViewInitialData(
-      data: doc,
-      mimeType: 'text/html',
-      encoding: 'utf-8',
-    );
-    _embedCache[url] = data;
-    return data;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          FutureBuilder<InAppWebViewInitialData>(
-            future: _buildSingleEmbedHtml(_selectedUrl),
-            builder: (context, snap) {
-              if (!snap.hasData) {
-                return const Center(child: CircularProgressIndicator());
-              }
-              return SizedBox.expand(
-                child: InAppWebView(
-                  initialData: snap.data,
-                  initialSettings: InAppWebViewSettings(
-                    transparentBackground: false,
-                    mediaPlaybackRequiresUserGesture: false,
-                    disableContextMenu: true,
-                    supportZoom: false,
-                    verticalScrollBarEnabled: false,
-                    javaScriptEnabled: true,
-                    javaScriptCanOpenWindowsAutomatically: true,
-                  ),
-                  onConsoleMessage: (controller, consoleMessage) {
-                    // Console-Logs unterdrücken
-                  },
-                ),
-              );
-            },
-          ),
-          SafeArea(
-            child: Positioned(
-              right: 16,
-              top: 16,
-              child: GestureDetector(
-                onTap: () => Navigator.pop(context),
-                child: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.7),
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white24),
-                  ),
-                  child: const Icon(Icons.close, color: Colors.white, size: 24),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SocialMenuSource extends StatefulWidget {
-  const _SocialMenuSource({
-    required super.key,
-    required this.watch,
-    required this.builder,
-  });
-  final Stream<List<Map<String, String>>> Function() watch;
-  final Widget Function(
-    List<Map<String, String>>,
-    Stream<List<Map<String, String>>>,
-  )
-  builder;
-
-  @override
-  State<_SocialMenuSource> createState() => _SocialMenuSourceState();
-}
-
-class _SocialMenuSourceState extends State<_SocialMenuSource> {
-  final _updates = StreamController<List<Map<String, String>>>.broadcast();
-  late final StreamSubscription<List<Map<String, String>>> _subscription;
-  List<Map<String, String>> _links = const [];
-
-  @override
-  void initState() {
-    super.initState();
-    _subscription = widget.watch().listen(
-      _update,
-      onError: (Object _) => _update(const []),
-    );
-  }
-
-  void _update(List<Map<String, String>> links) {
-    if (!mounted || _updates.isClosed) return;
-    _updates.add(links);
-    setState(() => _links = links);
-  }
-
-  @override
-  void dispose() {
-    unawaited(_subscription.cancel());
-    unawaited(_updates.close());
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.builder(
-    _links,
-    Stream.multi((listener) {
-      if (_updates.isClosed) {
-        listener.close();
-        return;
-      }
-      final subscription = _updates.stream.listen(
-        listener.addSync,
-        onDone: listener.closeSync,
-      );
-      listener.onCancel = subscription.cancel;
-      listener.addSync(_links);
-    }),
-  );
 }

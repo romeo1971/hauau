@@ -77,10 +77,11 @@ test('discussion text is visible to registered members of the app', {
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({returnSecureToken:true,...details}),
     });
     assert.equal(response.status,200);
-    const {idToken} = await response.json();
-    return async () => (await fetch('http://'+host+'/v1/projects/'+project+'/databases/(default)/documents/'+comment.path,{
+    const {idToken,localId} = await response.json();
+    const read = async (target=comment) => (await fetch('http://'+host+'/v1/projects/'+project+'/databases/(default)/documents/'+target.path,{
       headers:{Authorization:'Bearer '+idToken},
     })).status;
+    return Object.assign(read,{uid:localId});
   }
   const guest = await reader({});
   const member = await reader({email:avatar.id+'@example.invalid',password:'local-'+avatar.id});
@@ -91,4 +92,23 @@ test('discussion text is visible to registered members of the app', {
   await feed.set({visible:true});
   await avatar.update({isPublic:false});
   assert.equal(await member(),403);
+  const membership=avatar.collection('avatarMembers').doc(member.uid);
+  const credential=avatar.collection('privateAccess').doc('password');
+  const heart=feed.collection('viewers').doc(member.uid).collection('hearts').doc('entry');
+  const like=()=>changeCommunity(db,member.uid,{avatarId:avatar.id,action:'heart',liked:true});
+  await credential.set({version:'v1'});
+  await membership.set({following:true});
+  await assert.rejects(like(),{code:'permission-denied'});
+  await membership.update({joined:true,version:'v1'});
+  await like();
+  await changeCommunity(db,member.uid,{avatarId:avatar.id,action:'comment',requestId:feed.collection('threads').doc().id,text:'Test'});
+  assert.deepEqual(await Promise.all([member(feed),member(heart),member(),guest()]),[200,200,200,403]);
+  await credential.set({version:'v2'});
+  await assert.rejects(like(),{code:'permission-denied'});
+  assert.deepEqual(await Promise.all([member(feed),member(heart),member()]),[403,403,403]);
+  await membership.update({version:'v2',blocked:true});
+  await assert.rejects(like(),{code:'permission-denied'});
+  assert.equal(await member(),403);
+  await membership.update({blocked:false});
+  assert.equal(await member(),200);
 });

@@ -337,10 +337,16 @@ class AvatarData {
 
   /// The owner's feed renders the same released fields as projectPublicAvatar.
   /// A missing confirmed row uses the regular public lookup.
-  List<AvatarData>? ownerFeed(String uid, int paidUntil) {
+  List<AvatarData>? ownerFeed(
+    String uid,
+    int paidUntil, {
+    bool includePrivate = false,
+  }) {
     final source = ownerFeedSource;
     if (source == null || uid != userId) return null;
-    if (source.deleting || isPublic != true) return const [];
+    if (source.deleting || (!includePrivate && isPublic != true)) {
+      return const [];
+    }
     final hero = setupPhotoUrl;
     final clip = training?['heroVideoUrl'];
     final hasClip = clip is String && clip.trim().isNotEmpty;
@@ -351,7 +357,7 @@ class AvatarData {
         createdAt: createdAt,
         updatedAt: updatedAt,
         publicationEpoch: publicationEpoch,
-        isPublic: true,
+        isPublic: isPublic == true,
         firstNamePublic: firstNamePublic,
         nicknamePublic: nicknamePublic,
         lastNamePublic: lastNamePublic,

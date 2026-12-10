@@ -72,7 +72,9 @@ class _UserProfilePublicScreenState extends State<UserProfilePublicScreen>
               onPressed: () async {
                 await FirebaseAuth.instance.signOut();
                 if (context.mounted) {
-                  Navigator.of(context).pushReplacementNamed('/');
+                  Navigator.of(
+                    context,
+                  ).pushNamedAndRemoveUntil('/', (_) => false);
                 }
               },
               icon: const Icon(Icons.logout),

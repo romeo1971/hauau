@@ -2,7 +2,7 @@ import {publicSeller} from './sellerDisclosure';
 import {isDirectChargeProfile} from './directChargeAccount';
 import {hasSellerFeeConsent} from './sellerFees';
 import {projectPublicAvatar} from './publicAvatarDirectory';
-import {isLiveAvatar} from './avatarPublication';
+import {assertAvatarViewer} from './avatarAccess';
 import * as admin from 'firebase-admin';
 import { https } from 'firebase-functions/v1';
 import { hasSaleRights,historicalMatch, isBundleOnly, mediaCandidates, mediaFolders, mediaKey, mediaPrice, MediaOffer, MediaType, releaseDetails,storedMediaOffer, validMediaId as validKey } from './mediaPricing';
@@ -146,8 +146,8 @@ async function firstOccurrences(tx:FirebaseFirestore.Transaction, lists:Firebase
 export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: string | null, avatar: FirebaseFirestore.DocumentSnapshot,
     input: any, wanted?: {documentId: string; mediaType: string}, page?:TimelinePage) {
   const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
-  if (avatar.get('deleting') || (!owner && !isLiveAvatar(avatar))) throw new https.HttpsError('permission-denied', 'Avatar is private');
-  const named=owner?avatar.data():projectPublicAvatar(avatar.id,avatar.data());
+  await assertAvatarViewer(tx, avatar, uid);
+  const named=owner || avatar.get('isPublic') !== true ? avatar.data() : projectPublicAvatar(avatar.id,avatar.data());
   const avatarName = named?.nickname || named?.firstName || 'Avatar';
   const offset = input.utcOffsetMinutes ?? 0;
   if (!Number.isInteger(offset) || Math.abs(offset) > 14 * 60) throw new https.HttpsError('invalid-argument', 'Invalid timezone offset');

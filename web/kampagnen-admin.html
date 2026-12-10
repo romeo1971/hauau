@@ -195,6 +195,9 @@
           <form id="timelinePriceForm"><label><span data-label="timelineAd.view">Einblendungen</span> × 1.000 (€)
             <input id="timelinePrice" type="number" min="0.01" step="0.01" required></label>
             <button type="submit" data-label="creatorLanding.save" disabled>Speichern</button></form>
+          <form id="fanLimits"><label><span data-label="feed.fanclub">Fanclub</span> · <span data-label="fan.seconds">Videolänge (Sekunden)</span><input name="seconds" type="number" min="1" max="600" required></label>
+            <label><span data-label="fan.days">Aufbewahrung offener Beiträge (Tage)</span><input name="days" type="number" min="1" max="365" required></label>
+            <button type="submit" data-label="creatorLanding.save" disabled>Speichern</button></form>
         </section>
       </section>
       <section id="sponsoring" class="panel" hidden><div class="block"><h2>Sponsorplatz für 100 Einblendungen</h2><label>Avatar-ID des Fan-Chats<input id="avatar"></label><label>Name des Werbepartners<input id="partner"></label><div id="sponsorActions" class="actions"></div></div></section>
@@ -298,7 +301,9 @@
         <div class="block"><h2>Verbundene Werbekonten</h2><p>Über diese Konten bucht hauau die Anzeigen für bezahlte Kampagnen in <strong id="connectionProject"></strong>. Die Verbindung wird einmal je Plattform eingerichtet.</p><div class="actions" id="refreshConnections"></div></div>
         <div id="connectionForms"></div>
       </section>
-      <section id="roles" class="panel" hidden><div class="block"><h2>Admin ernennen</h2><label>Bestätigte E-Mail-Adresse des hauau-Kontos<input id="adminEmail" type="email"></label><div id="appoint" class="actions"></div></div></section>
+      <section id="roles" class="panel" hidden><div class="block"><h2>Admin ernennen</h2><label>Bestätigte E-Mail-Adresse des hauau-Kontos<input id="adminEmail" type="email"></label><div id="appoint" class="actions"></div></div>
+        <div class="block"><h2>Konto dauerhaft löschen</h2><label>E-Mail-Adresse des Mitglieds<input type="email" id="eraseEmail" autocomplete="off"></label><div class="actions" id="accountErasure"></div></div>
+      </section>
     </div>
   </div>
 </main>

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import '../services/media_purchase_service.dart';
+import '../models/media_models.dart';
+import 'media/song_preview_button.dart';
 import 'media/timeline_media_slider.dart';
 import 'timeline_items_sheet.dart';
 import 'timeline_ad_slot.dart';
@@ -13,10 +15,12 @@ class AvatarTimelinePlayer extends StatefulWidget {
     required this.view,
     required this.active,
     required this.onOffer,
+    this.prepareSongPreview = false,
   });
   final AvatarTimelineView view;
   final bool active;
   final Future<void> Function(TimelineMediaOffer) onOffer;
+  final bool prepareSongPreview;
 
   @override
   State<AvatarTimelinePlayer> createState() => _AvatarTimelinePlayerState();
@@ -36,6 +40,7 @@ class _AvatarTimelinePlayerState extends State<AvatarTimelinePlayer>
   Map<String, dynamic>? _next;
   TimelineAdDelivery? _readyAd, _ad;
   TimelineMediaOffer? _organic;
+  TimelineSongPreview? _song;
   Duration _display = Duration.zero, _duration = Duration.zero;
   VoidCallback? _advance;
   bool get _active => widget.active && _route && _foreground && !_popup;
@@ -82,10 +87,19 @@ class _AvatarTimelinePlayerState extends State<AvatarTimelinePlayer>
     _timer?.cancel();
     _elapsed.stop();
     if (!_active) {
+      if (!_popup) _discardSong();
       _waitingForOffers = false;
       return;
     }
     if (_ended || _waitingForOffers) return;
+    final offer = _organic;
+    if (_song == null &&
+        widget.prepareSongPreview &&
+        offer != null &&
+        offer.media.type == AvatarMediaType.audio &&
+        offer.occurrence['metadataOnly'] != true) {
+      _song = TimelineSongPreview.warm(offer);
+    }
     if (_advance == null) {
       if (_items.isEmpty && !_loading) unawaited(_load(first: true));
       return;
@@ -174,6 +188,7 @@ class _AvatarTimelinePlayerState extends State<AvatarTimelinePlayer>
   }
 
   void _afterOrganic() {
+    _discardSong();
     ++_epoch;
     final nextAd = _readyAd;
     _readyAd = null;
@@ -232,8 +247,14 @@ class _AvatarTimelinePlayerState extends State<AvatarTimelinePlayer>
     }
   }
 
+  void _discardSong() {
+    _song?.discard();
+    _song = null;
+  }
+
   @override
   void dispose() {
+    _discardSong();
     ++_epoch;
     _timer?.cancel();
     WidgetsBinding.instance.removeObserver(this);

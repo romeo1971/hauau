@@ -1,4 +1,5 @@
 import {isLiveAvatar, privateChatDeadlines} from './avatarPublication';
+import {privateNames} from './avatarAccess';
 import { liveVoiceChat } from './chatCapabilities';
 import * as admin from 'firebase-admin';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
@@ -82,13 +83,15 @@ const pageSize = 50;
 const overflowGram = '<overflow>';
 type Profile = NonNullable<ReturnType<typeof projectPublicAvatar>>;
 
-async function visibleProfiles(docs:FirebaseFirestore.DocumentSnapshot[], includeHeroDurations = false) {
+async function visibleProfiles(docs:FirebaseFirestore.DocumentSnapshot[], includeHeroDurations = false, includeFeedVideo = false) {
   const deadlines = await privateChatDeadlines(docs);
   return docs.flatMap(doc => {
     if (!isLiveAvatar(doc)) return [];
     const profile = projectPublicAvatar(doc.id, doc.data(), includeHeroDurations);
     const privateChatForMs = Math.max(0, (deadlines.get(doc.get('userId')) ?? 0) - Date.now());
-    return profile ? [{...profile, privateChatForMs}] : [];
+    return profile ? [{...profile, privateChatForMs,
+      ...(includeFeedVideo && profile.hasFeedVideo && {feedVideoUrl: doc.get('training.heroVideoUrl')}),
+    }] : [];
   });
 }
 
@@ -190,6 +193,20 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
     const fields = playback ? [...new Set([...displayFields, ...playbackFields])] : displayFields;
     const [doc] = await admin.firestore().getAll(avatars.doc(id), {fieldMask: fields});
     const source = doc.data();
+    if(data.favorite===true && !isLiveAvatar(doc) && source && !source.deleting && auth && auth.token.firebase?.sign_in_provider!=='anonymous'){
+      if (source.userId === auth.uid && source.isPublic !== true) {
+        return {items:[{id, isPublic:false, userId:auth.uid,
+          firstName:source.nickname || source.firstName || 'Avatar',
+          avatarImageUrl:source.avatarImageUrl || (Array.isArray(source.imageUrls) && source.imageUrls.find(Boolean)) || null}], next:null};
+      }
+      const membership=await doc.ref.collection('avatarMembers').doc(auth.uid).get();
+      if (membership.get('joined') === true) {
+        const [access] = membership.get('blocked') ? [] : await doc.ref.firestore.getAll(
+          doc.ref.collection('privateAccess').doc('password'), {fieldMask:['version']});
+        const granted = access && membership.get('version') === (access.get('version') || 'initial');
+        return {items:[{id,isPublic:false,firstName:granted ? source.nickname || source.firstName || 'Avatar' : 'Avatar'}],next:null};
+      }
+    }
     if (feedVideo) {
       const url = source?.training?.heroVideoUrl;
       return {items: isLiveAvatar(doc) && typeof url === 'string' && url.trim() ? [{id, feedVideoUrl: url}] : [], next: null};
@@ -200,9 +217,10 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
   if (slug) query = query.where('slug', '==', slug);
   query = query.select(...displayFields).orderBy(admin.firestore.FieldPath.documentId());
   if (after) query = query.startAfter(after);
-  const limit = slug ? 1 : 50;
+  const memberHome = !slug && data?.memberHome === true;
+  const limit = slug ? 1 : memberHome ? 5 : 50;
   const page = await query.limit(limit).get();
-  return {items: await visibleProfiles(page.docs),
+  return {items: await visibleProfiles(page.docs, memberHome, memberHome),
     next: !slug && page.size === limit ? page.docs[limit - 1].id : null};
 });
 
@@ -210,6 +228,18 @@ export const notifyPublicAvatarChange = onDocumentWritten({
   document: 'avatars/{avatarId}', region, retry: true,
 }, async event => {
   const id = event.params.avatarId;
+  const oldNames=privateNames(event.data?.before.data()), newNames=privateNames(event.data?.after.data());
+  const sourceKeys=['userId','isPublic','deleting','nickname','firstName','shortBio','greetingText','avatarImageUrl','imageUrls','imageTimeline.explorerVisible','training.heroVideoUrl'];
+  const sourceChanged=sourceKeys.some(k=>JSON.stringify(event.data?.before.get(k))!==JSON.stringify(event.data?.after.get(k)));
+  if(JSON.stringify(oldNames)!==JSON.stringify(newNames) || (sourceChanged && (event.data?.before.get('isPublic')!==true || event.data?.after.get('isPublic')!==true))){
+    const db=admin.firestore();
+    await db.runTransaction(async tx=>{
+      const avatar=await tx.get(db.collection('avatars').doc(id));
+      const names=privateNames(avatar.data()), index=db.collection('privateAvatarNames').doc(id);
+      if(names.length)tx.set(index,{names});else tx.delete(index);
+      tx.set(avatar.ref.collection('accessState').doc('current'),{sourceRevision:avatar.updateTime??null},{merge:true});
+    });
+  }
   const before = projectPublicAvatar(id, event.data?.before.data(), true);
   const after = projectPublicAvatar(id, event.data?.after.data(), true);
   const playbackChanged = before && after && JSON.stringify(projectChatPlayback(event.data!.before.data()!)) !==

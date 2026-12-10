@@ -117,7 +117,7 @@ async function showRoute(){
   if(el('desk').hidden)return;
   const [requested,part]=location.hash.slice(1).split('/');
   const links=[...el('tabs').querySelectorAll('a')];
-  const id=links.some(a=>a.hash==='#'+requested)?requested:'discover';
+  const id=links.some(a=>a.hash==='#'+requested)?requested:links.some(a=>a.hash==='#discover')?'discover':'roles';
   const step=['landingpage','einladung'].includes(part)?part:'media';
   const previous=activeTab;activeTab=id;
   for(const link of links){
@@ -550,8 +550,24 @@ function packRows(){
     row.append(button('Entfernen',()=>{tariff.packages=tariff.packages.filter(x=>x!==p);packRows();}));el('packs').append(row);}
 }
 let timelinePriceVersion;
+let fanLimits;
+el('fanLimits').onsubmit=async event=>{
+  event.preventDefault();
+  const form=event.currentTarget,button=form.querySelector('button');
+  if(button.disabled||!fanLimits)return;
+  button.disabled=true;
+  try{
+    fanLimits=await call('setFanVideoSettings',{seconds:form.elements.seconds.valueAsNumber,days:form.elements.days.valueAsNumber,previous:fanLimits});
+    status(shopLabels['creatorLanding.saved']);
+  }catch(error){status(error.message);await loadTimelinePrice();}
+  finally{button.disabled=false;}
+};
 async function loadTimelinePrice(){
-  const {quote}=await call('timelinePackagePrice');
+  const [{quote},limits]=await Promise.all([call('timelinePackagePrice'),call('fanVideoSettings')]);
+  fanLimits=limits;
+  const form=el('fanLimits');
+  form.elements.seconds.value=limits.seconds;form.elements.days.value=limits.days;
+  form.querySelector('button').disabled=false;
   timelinePriceVersion=quote?.version??null;
   el('timelinePrice').value=quote?(quote.cents/100).toFixed(2):'';
   el('timelinePriceForm').querySelector('button').disabled=false;
@@ -857,8 +873,34 @@ async function declarations(more=false){
   controls.replaceChildren(button('Aktualisieren',()=>declarations()));
   if(page.more)controls.append(button('Weitere laden',()=>declarations(true)));
 }
+el('accountErasure').append(button('Konto prüfen',async()=>{
+  const owner=currentUser;
+  const email=el('eraseEmail').value.trim();
+  const target=await invoke('manageAccountErasure',{action:'lookup',email});
+  if(currentUser!==owner || el('eraseEmail').value.trim()!==email)return;
+  if(!window.confirm(`Konto ${target.email} (UID ${target.uid}) dauerhaft löschen? Eigene Avatare, Beiträge, Kommentare und weitere Aktivitäten werden gelöscht. Dieser Vorgang ist endgültig.`))return;
+  await invoke('manageAccountErasure',{action:'erase',email,confirmedUid:target.uid});
+  if(currentUser!==owner)return;
+  el('eraseEmail').value='';
+  status('Löschung beauftragt.');
+  el('accountErasure').append(button('Löschstatus prüfen',async b=>{
+    const result=await invoke('manageAccountErasure',{action:'status',uid:target.uid});
+    if(currentUser!==owner)return;
+    status(result.state==='done'?'Konto und Aktivitäten gelöscht.':'Löschung läuft.');
+    if(result.state==='done')b.remove();
+  }));
+}));
 adminSession(async (user,current)=>{
   const {role}=await call('role');if(!current())return;
+  const platformAdmin=role==='principal'||(await user.getIdTokenResult()).claims.isAdmin===true;
+  if(!current())return;
+  el('appoint').closest('.block').hidden=role!=='principal';
+  if(role==='none' && platformAdmin){
+    currentUser=user.uid;
+    el('account').hidden=false;el('adminLabel').hidden=false;
+    el('tabs').replaceChildren(actionLink('Kontoverwaltung','#roles'));
+    el('desk').hidden=false;await showRoute();return;
+  }
   if(role==='none'){location.replace('/');return;}
   if(role!=='principal' && role!=='admin')throw Error(shopLabels['auth.errorNetworkFailed']);
   currentUser=user.uid;
@@ -871,7 +913,7 @@ adminSession(async (user,current)=>{
   if(role==='principal'){enableCreditGifts(user);el('timelinePackage').hidden=false;}
   el('tabs').replaceChildren();
   for(const [id,label] of Object.entries(tabNames)){
-    if(['roles','gifts','declarations','ghost'].includes(id)&&role!=='principal')continue;
+    if((id==='roles'&&!platformAdmin)||(['gifts','declarations','ghost'].includes(id)&&role!=='principal'))continue;
     const link=actionLink(label,'#'+id);link.prepend(navIcon(id));el('tabs').append(link);
   }
   await Promise.all([loadTemplates(),loadPrices()]);

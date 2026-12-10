@@ -26,6 +26,7 @@ import 'services/language_service.dart';
 import 'services/localization_service.dart';
 import 'web/web_helpers.dart' as web;
 import 'screens/avatar_upload_memories_screen.dart';
+import 'screens/avatar_access_management.dart' deferred as community;
 import 'screens/avatar_details_screen.dart' deferred as details;
 import 'screens/deferred_avatar_chat.dart';
 import 'screens/favorites_screen.dart' show FavoriteAvatarReturn;
@@ -80,6 +81,12 @@ Future<void> bootstrapHauauApp({
   required FirebaseOptions firebaseOptions,
 }) async {
   WidgetsFlutterBinding.ensureInitialized();
+  final favoritesEntry =
+      kIsWeb && Uri.base.fragment.split('?').first == '/favorites';
+  final localization = favoritesEntry ? LocalizationService() : null;
+  final languageReady = localization?.useLanguageCode(
+    HauauApp._favoriteStartLanguage(),
+  );
   if (kIsWeb) {
     final uri = Uri.tryParse(Uri.base.fragment);
     if (uri != null) {
@@ -146,7 +153,8 @@ Future<void> bootstrapHauauApp({
   // Engineering-Anker nur im Debug registrieren (kein Boot-Log)
   // Engineering-Logs vollständig entfernt
 
-  runApp(const HauauApp());
+  if (languageReady != null) await languageReady;
+  runApp(HauauApp(startupLocalization: localization));
 }
 
 Future<void> main() async {
@@ -157,6 +165,23 @@ Future<void> main() async {
 }
 
 final _deferredRoutes = <String, DeferredRoute>{
+  for (final section in ['members', 'reports'])
+    '/avatar-$section': DeferredRoute(community.loadLibrary, (context) {
+      final args = ModalRoute.of(context)!.settings.arguments as Map?;
+      final id = args?['avatarId'] as String?;
+      if (id == null || id.isEmpty) {
+        return const Scaffold(body: Center(child: Icon(Icons.lock_outline)));
+      }
+      return AccountSessionView(
+        ownerAvatarId: id,
+        onBack: HomeNavigationScreenState.returnToAvatars,
+        child: community.AvatarAccessManagement(
+          id: id,
+          members: section == 'members',
+          onBack: HomeNavigationScreenState.returnToAvatars,
+        ),
+      );
+    }),
   '/avatar-details': DeferredRoute(
     details.loadLibrary,
     (_) => details.AvatarDetailsScreen(),
@@ -189,6 +214,8 @@ const _legacyPlaylists = {
 };
 
 final _ownerSections = <String, WidgetBuilder>{
+  for (final route in ['/avatar-members', '/avatar-reports'])
+    route: _deferredRoutes[route]!.build,
   '/media-gallery': _deferredRoutes['/media-gallery']!.build,
   '/avatar-details': _deferredRoutes['/avatar-details']!.build,
   '/bol': (context) {
@@ -300,7 +327,8 @@ Widget _selectedPlaylist(
 }
 
 class HauauApp extends StatelessWidget {
-  const HauauApp({super.key});
+  const HauauApp({super.key, this.startupLocalization});
+  final LocalizationService? startupLocalization;
 
   static const _supportedLocales = <Locale>[
     Locale('en'),
@@ -342,13 +370,24 @@ class HauauApp extends StatelessWidget {
     Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hant'),
   ];
 
+  static String get _deviceLanguage => basicLocaleListResolution(
+    WidgetsBinding.instance.platformDispatcher.locales,
+    _supportedLocales,
+  ).toLanguageTag();
+
+  static String _favoriteStartLanguage() {
+    final previous = web.getSessionStorage('hauau.avatarListLocale');
+    return previous != null &&
+            _supportedLocales.any(
+              (locale) => locale.toLanguageTag() == previous,
+            )
+        ? previous
+        : _deviceLanguage;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final initialCode = basicLocaleListResolution(
-      WidgetsBinding.instance.platformDispatcher.locales,
-      _supportedLocales,
-    ).toLanguageTag();
-
+    final initialCode = _deviceLanguage;
     final Widget app = Consumer<LanguageService>(
       builder: (context, langSvc, _) {
         Locale? forced;
@@ -825,7 +864,9 @@ class HauauApp extends StatelessWidget {
           ),
         ),
         ChangeNotifierProvider<LocalizationService>(
-          create: (_) => LocalizationService(preloadLanguageCode: initialCode),
+          create: (_) =>
+              startupLocalization ??
+              LocalizationService(preloadLanguageCode: initialCode),
         ),
       ],
       child: app,

@@ -1,4 +1,8 @@
 import 'dart:async';
+import '../screens/circle_post_screen.dart';
+import '../services/circle_service.dart';
+import 'account_session_view.dart';
+import 'circle_cover_image.dart';
 import 'dart:convert';
 import 'dart:math';
 import 'package:audioplayers/audioplayers.dart';
@@ -480,6 +484,28 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
             _remove();
             return;
           }
+          if (result['circle'] is Map) {
+            final circle = CircleRow.from(result['circle'] as Map);
+            if (FirebaseAuth.instance.currentUser?.isAnonymous != false) {
+              await Navigator.pushNamed(context, '/sign-in');
+            }
+            if (!mounted ||
+                FirebaseAuth.instance.currentUser?.isAnonymous != false)
+              return;
+            await Navigator.push(
+              context,
+              MaterialPageRoute<void>(
+                builder: (_) => AccountSessionView(
+                  child: CirclePostScreen(
+                    service: CircleService(circle['avatarId']),
+                    circle: circle,
+                    postIndex: 0,
+                  ),
+                ),
+              ),
+            );
+            return;
+          }
           final offer =
               TimelineOfferPage.decode(
                     jsonDecode(jsonEncode([result['occurrence']])),
@@ -576,7 +602,19 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncVisibility());
     return ListTile(
       dense: true,
-      leading: FirebaseAuth.instance.currentUser?.isAnonymous != false
+      leading: ad['circle'] != null
+          ? SizedBox(
+              width: 42,
+              height: 56,
+              child: ad['cover'] is String
+                  ? Image(
+                      image: circleCoverImage(ad['cover']),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const Icon(Icons.trip_origin),
+                    )
+                  : const Icon(Icons.trip_origin),
+            )
+          : FirebaseAuth.instance.currentUser?.isAnonymous != false
           ? IconButton(
               icon: const Icon(Icons.tune),
               tooltip: loc.t('campaignShop.privacy'),
@@ -594,6 +632,22 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
               onPressed: _viewed && !_busy ? () => _act('audio') : null,
               icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
             ),
+      trailing:
+          ad['circle'] != null &&
+              FirebaseAuth.instance.currentUser?.isAnonymous != false
+          ? IconButton(
+              icon: const Icon(Icons.tune),
+              tooltip: loc.t('campaignShop.privacy'),
+              onPressed: () async {
+                widget.onPopup(true);
+                try {
+                  await showGuestMeasurement(context);
+                } finally {
+                  if (mounted) widget.onPopup(false);
+                }
+              },
+            )
+          : null,
       title: Text(
         ad['name'] as String,
         maxLines: 1,

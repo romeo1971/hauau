@@ -85,7 +85,7 @@ void main() {
       FirebaseAuthPlatform.instance = auth;
       FirebaseFunctionsPlatform.instance = backend;
       final loc = LocalizationService();
-      await loc.useLanguageCode('de');
+      await tester.runAsync(() => loc.useLanguageCode('de'));
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(375, 812);
       addTearDown(tester.view.resetPhysicalSize);

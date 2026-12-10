@@ -2,7 +2,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{db}/documents {
     // Helper Functions (Struppi-System)
-    function signedIn() { return request.auth != null; }
+    function signedIn() { return request.auth != null && !exists(/databases/$(db)/documents/accountErasures/$(request.auth.uid)); }
     function registeredMember() {
       return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
@@ -50,6 +50,19 @@ service cloud.firestore {
     function liveFeed(id) {
       return publiclyAvailable(get(/databases/$(db)/documents/avatars/$(id)).data);
     }
+    function currentPrivateGrant(id) {
+      let avatar = /databases/$(db)/documents/avatars/$(id);
+      let member = /databases/$(db)/documents/avatars/$(id)/avatarMembers/$(request.auth.uid);
+      let password = /databases/$(db)/documents/avatars/$(id)/privateAccess/password;
+      return exists(avatar) && !get(avatar).data.get('deleting', false)
+        && (!exists(member) || !get(member).data.get('blocked', false))
+        && (get(avatar).data.userId == request.auth.uid ||
+          (exists(member) && get(member).data.get('joined', false)
+            && get(member).data.get('version', '') == (exists(password) ? get(password).data.get('version', 'initial') : 'initial')));
+    }
+    function accessibleFeed(id) {
+      return liveFeed(id) || (registeredMember() && currentPrivateGrant(id));
+    }
 
     function circleChatReader(chatId) {
       let chat = get(/databases/$(db)/documents/avatarUserChats/$(chatId)).data;
@@ -58,21 +71,37 @@ service cloud.firestore {
       let circle = get(/databases/$(db)/documents/avatars/$(aid)/circles/$(cid)).data;
       let member = get(/databases/$(db)/documents/avatars/$(aid)/circles/$(cid)/members/$(request.auth.uid)).data;
       return chat.userId == request.auth.uid && chatId == request.auth.uid + '_' + aid
-        && liveFeed(aid) && circle.ownerId == get(/databases/$(db)/documents/avatars/$(aid)).data.userId
+        && canParticipate(aid) && liveFeed(aid) && circle.ownerId == get(/databases/$(db)/documents/avatars/$(aid)).data.userId
         && premiumOwner(circle.ownerId) && circle.active
         && member.revision == circle.revision && member.next == circle.posts.size();
     }
 
     function readableDiscussion(id) {
       let feed = /databases/$(db)/documents/avatars/$(id)/community/feed;
-      return liveFeed(id) && (!exists(feed) || get(feed).data.get('visible', true));
+      return accessibleFeed(id) && canParticipate(id) && (!exists(feed) || get(feed).data.get('visible', true));
     }
+    function canParticipate(id) {
+      let ref = /databases/$(db)/documents/avatars/$(id)/avatarMembers/$(request.auth.uid);
+      return registeredMember() && (!exists(ref) || !get(ref).data.get('blocked',false));
+    }
+    function managesCommunity(id) {
+      let avatar = /databases/$(db)/documents/avatars/$(id);
+      return registeredMember() && get(avatar).data.userId == request.auth.uid && !get(avatar).data.get('deleting', false);
+    }
+    match /avatars/{id}/accessState/current { allow get: if registeredMember(); }
+    match /avatars/{id}/avatarMembers/{uid} {
+      allow get: if registeredMember() && (request.auth.uid == uid || managesCommunity(id));
+      allow list: if managesCommunity(id);
+      match /history/{event} { allow read: if managesCommunity(id); }
+    }
+    match /avatars/{id}/commentReports/{report} { allow read: if managesCommunity(id); }
+    match /avatars/{id}/memberIndex/favorites { allow get: if managesCommunity(id); }
 
     // The callable owns all writes, author identities, receipts and counters.
     match /avatars/{id}/community/feed {
-      allow get: if liveFeed(id) || (signedIn() && ownsAvatar(id));
+      allow get: if accessibleFeed(id);
       match /viewers/{viewer}/hearts/{target} {
-        allow read: if signedIn() && request.auth.uid == viewer && liveFeed(id);
+        allow read: if signedIn() && request.auth.uid == viewer && accessibleFeed(id);
       }
       match /threads/{thread} {
         allow read: if registeredMember() && readableDiscussion(id);
@@ -306,10 +335,32 @@ service cloud.firestore {
     match /users/{uid}/ghostRedemptions/{id} { allow read: if signedIn() && request.auth.uid == uid; }
     match /users/{uid}/ghostReveals/{id} { allow read: if signedIn() && request.auth.uid == uid; }
     match /avatars/{aid}/circles/{cid}/members/{uid} {
-      allow get: if registeredMember() && request.auth.uid == uid && liveFeed(aid)
+      allow get: if canParticipate(aid) && request.auth.uid == uid && accessibleFeed(aid)
         && get(/databases/$(db)/documents/avatars/$(aid)/circles/$(cid)).data.active == true
         && get(/databases/$(db)/documents/avatars/$(aid)/circles/$(cid)).data.ownerId == get(/databases/$(db)/documents/avatars/$(aid)).data.userId
         && resource.data.revision == get(/databases/$(db)/documents/avatars/$(aid)/circles/$(cid)).data.revision;
+    }
+    function fanPostReader(aid,row) {
+      let circle=get(/databases/$(db)/documents/avatars/$(aid)/circles/$(row.circleId)).data;
+      let member=/databases/$(db)/documents/avatars/$(aid)/circles/$(row.circleId)/members/$(request.auth.uid);
+      return circle.active && circle.ownerId==row.owner && circle.revision==row.revision
+        && circle.posts[row.index].version==row.version
+        && (row.index==0 || (exists(member) && get(member).data.revision==row.revision && get(member).data.next>=row.index));
+    }
+    match /avatars/{aid}/fanVideos/{id}/access/state {
+      function canView() {
+        let row=get(/databases/$(db)/documents/avatars/$(aid)/fanVideos/$(id)).data;
+        return row.owner==get(/databases/$(db)/documents/avatars/$(aid)).data.userId
+          && ((ownsAvatar(aid) && row.state in ['pending','approved','held'])
+          || (row.state=='approved' && accessibleFeed(aid) && (row.circleId==null || fanPostReader(aid,row))));
+      }
+      allow get: if canParticipate(aid) && canView();
+    }
+    match /avatars/{aid}/fanFeeds/{feed} {
+      allow get: if canParticipate(aid) && accessibleFeed(aid)
+        && (!exists(/databases/$(db)/documents/avatars/$(aid)/fanFeeds/$(feed))
+        || (resource.data.owner==get(/databases/$(db)/documents/avatars/$(aid)).data.userId
+        && (resource.data.circleId==null || fanPostReader(aid,resource.data))));
     }
     // Avatar-Dokumente (Struppi-System)
     match /avatars/{avatarId} {
@@ -454,10 +505,7 @@ service cloud.firestore {
 
     // Social Media Accounts je Avatar
     match /avatars/{avatarId}/social_accounts/{docId} {
-      // Lesen: erlaubt für Owner ODER wenn Avatar öffentlich ist
-      allow get, list: if (signedIn() && ownsAvatar(avatarId)) ||
-        (exists(/databases/$(db)/documents/avatars/$(avatarId)) &&
-         publiclyAvailable(get(/databases/$(db)/documents/avatars/$(avatarId)).data));
+      allow get, list: if accessibleFeed(avatarId) || ownsAvatar(avatarId);
       // Schreiben: nur Owner
       allow create, update, delete: if ownsAvatar(avatarId);
     }
@@ -577,7 +625,7 @@ service cloud.firestore {
     // Globale Slug-Index (einzigartige Avatar-URLs)
     match /slugs/{slug} {
       // Lesen für Verfügbarkeitsprüfung erlauben (kein PII)
-      allow get, list: if true;
+      allow get: if true;
       // Anlegen nur, wenn noch nicht vorhanden und der Nutzer Eigentümer des Avatars ist
       allow create: if signedIn()
         && !exists(/databases/$(db)/documents/slugs/$(slug))

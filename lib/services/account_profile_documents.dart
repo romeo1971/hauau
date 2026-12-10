@@ -71,6 +71,15 @@ class AccountProfileDocuments {
         'resource-exhausted',
       }.contains(error.code);
 
+  static Set<String> heroPhotoIds(AccountProfileDocument doc) {
+    final modes = doc.data()?['chatHeroPhotos'];
+    return {
+      if (modes is Map)
+        for (final entry in modes.entries)
+          if (entry.key is String && entry.value == true) entry.key as String,
+    };
+  }
+
   Stream<AccountProfileDocument> watch(String uid) {
     final owner = _current();
     return Stream.multi((sink) {
@@ -117,7 +126,15 @@ class AccountProfileDocuments {
                   if (data['dob'] is int) 'dob': data['dob'],
                   ...sellerConnectionLabels(data),
                 };
-          _session?.call(feed.owner.uid)?.rememberPersonal(feed.personal);
+          final session = _session?.call(feed.owner.uid);
+          session?.rememberHeroPhotoIds(heroPhotoIds(doc).toList()..sort());
+          session?.rememberPersonal(feed.personal);
+          session?.rememberFavoriteIds(
+            (data?['favoriteAvatarIds'] as List?)
+                    ?.whereType<String>()
+                    .toList() ??
+                const [],
+          );
         }
         feed.events.add(doc);
       },
@@ -133,7 +150,10 @@ class AccountProfileDocuments {
           if (feed.retrySeconds < 32) feed.retrySeconds *= 2;
         } else {
           feed.personal = null;
-          _session?.call(feed.owner.uid)?.rememberPersonal(null);
+          final session = _session?.call(feed.owner.uid);
+          session?.rememberHeroPhotoIds(null);
+          session?.rememberPersonal(null);
+          session?.rememberFavoriteIds(null);
         }
         feed.events.addError(error, stack);
       },

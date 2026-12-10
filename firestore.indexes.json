@@ -1,5 +1,9 @@
 {
   "indexes": [
+    {"collectionGroup":"avatarMembers","queryScope":"COLLECTION","fields":[{"fieldPath":"following","order":"ASCENDING"},{"fieldPath":"blocked","order":"ASCENDING"},{"fieldPath":"passwordJoined","order":"ASCENDING"}]},
+    {"collectionGroup":"avatarMembers","queryScope":"COLLECTION","fields":[{"fieldPath":"following","order":"ASCENDING"},{"fieldPath":"passwordJoined","order":"ASCENDING"}]},
+    {"collectionGroup":"avatarMembers","queryScope":"COLLECTION","fields":[{"fieldPath":"blocked","order":"ASCENDING"},{"fieldPath":"passwordJoined","order":"ASCENDING"}]},
+    {"collectionGroup":"avatarMembers","queryScope":"COLLECTION","fields":[{"fieldPath":"following","order":"ASCENDING"},{"fieldPath":"blocked","order":"ASCENDING"}]},
     {"collectionGroup":"entries","queryScope":"COLLECTION","fields":[{"fieldPath":"avatarId","order":"ASCENDING"},{"fieldPath":"at","order":"DESCENDING"}]},
     {"collectionGroup":"ghostRedemptions","queryScope":"COLLECTION","fields":[{"fieldPath":"trackVersion","order":"ASCENDING"},{"fieldPath":"at","order":"ASCENDING"}]},
     {"collectionGroup":"adminCreditGifts","queryScope":"COLLECTION","fields":[{"fieldPath":"action","order":"ASCENDING"},{"fieldPath":"createdAt","order":"DESCENDING"}]},
@@ -88,6 +92,11 @@
     }
   ],
   "fieldOverrides": [
+    {"collectionGroup":"views","fieldPath":"uid","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"messages","fieldPath":"userId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"fanVideos","fieldPath":"expires","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
+    {"collectionGroup":"fanVideos","fieldPath":"thumb","indexes":[]},
+    {"collectionGroup":"fanVideos","fieldPath":"key","indexes":[]},
     {"collectionGroup":"audios","fieldPath":"musicRights.kind","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"videos","fieldPath":"musicRights.kind","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"images","fieldPath":"musicRights.kind","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},

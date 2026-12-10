@@ -7,8 +7,90 @@ import 'package:provider/provider.dart';
 
 import '../../services/localization_service.dart';
 import '../../services/media_purchase_service.dart';
+import '../../services/owner_start_session.dart';
 import '../../theme/app_theme.dart';
 import 'timeline_preview_source.dart';
+
+/// One silent player for the visible timeline song. Opening the corresponding
+/// dialog borrows this player, including a preparation that is still in flight.
+class TimelineSongPreview {
+  TimelineSongPreview(this.offer) : owner = currentOwnerLogin();
+
+  static final _visible = Expando<TimelineSongPreview>();
+  final TimelineMediaOffer offer;
+  final OwnerLogin? owner;
+  final _created = DateTime.now();
+  final player = AudioPlayer();
+  TimelinePreviewSource? _source;
+  bool _disposed = false, _borrowed = false;
+  late final ready = _load();
+
+  static TimelineSongPreview warm(TimelineMediaOffer offer) {
+    final preview = TimelineSongPreview(offer);
+    _visible[offer] = preview;
+    preview.ready.catchError((Object _) => preview.discard());
+    return preview;
+  }
+
+  static TimelineSongPreview take(TimelineMediaOffer offer) {
+    final preview = _visible[offer];
+    if (preview != null) {
+      final now = DateTime.now();
+      if (!preview._borrowed &&
+          preview.owner == currentOwnerLogin() &&
+          now.difference(preview._created).inSeconds < 30 &&
+          now.minute == preview._created.minute) {
+        preview._borrowed = true;
+        return preview;
+      }
+      preview.discard();
+    }
+    return TimelineSongPreview(offer);
+  }
+
+  Future<void> _load() async {
+    final url =
+        offer.price > 0 ||
+            offer.occurrence['bundleOnly'] == true ||
+            offer.media.url.isEmpty
+        ? await MediaPurchaseService().preview(offer.media, offer.occurrence)
+        : offer.media.url;
+    if (_disposed || owner != currentOwnerLogin()) return;
+    final source = await TimelinePreviewSource.open(url);
+    if (_disposed || owner != currentOwnerLogin()) {
+      await source.dispose();
+      return;
+    }
+    _source = source;
+    await player.setReleaseMode(ReleaseMode.stop);
+    if (!_disposed && owner == currentOwnerLogin()) {
+      await player.setSource(source.audio);
+    }
+  }
+
+  void discard() {
+    if (identical(_visible[offer], this)) {
+      _visible[offer] = null;
+      if (!_borrowed) dispose();
+    }
+  }
+
+  void release({bool failed = false}) {
+    _borrowed = false;
+    if (failed || owner != currentOwnerLogin()) discard();
+    if (!identical(_visible[offer], this)) {
+      dispose();
+    } else if (_source != null) {
+      unawaited(player.pause());
+    }
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    unawaited(player.dispose().whenComplete(() => _source?.dispose()));
+  }
+}
 
 class SongPreviewButton extends StatefulWidget {
   const SongPreviewButton({
@@ -25,9 +107,10 @@ class SongPreviewButton extends StatefulWidget {
 
 class _SongPreviewButtonState extends State<SongPreviewButton> {
   static _SongPreviewButtonState? _active;
-  AudioPlayer? _player;
-  TimelinePreviewSource? _source;
+  TimelineSongPreview? _preview;
+  AudioPlayer? get _player => _preview?.player;
   StreamSubscription<User?>? _account;
+  StreamSubscription<PlayerState>? _states;
   late final AppLifecycleListener _lifecycle;
   bool _playing = false, _busy = false, _visible = true;
   int _intent = 0;
@@ -41,7 +124,7 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
     if (widget.inOfferDialog) {
       final pending = _prepare();
       pending.catchError((Object _) {
-        if (!_busy && identical(_preparation, pending)) _release();
+        if (!_busy && identical(_preparation, pending)) _release(failed: true);
       });
     }
   }
@@ -59,7 +142,9 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
     ++_intent;
     if (identical(_active, this)) _active = null;
     final player = _player;
-    if (player != null && _source != null) await player.pause();
+    if (player != null && _preview?._source != null) {
+      await player.pause();
+    }
     if (mounted && !identical(_active, this) && _playing) {
       setState(() => _playing = false);
     }
@@ -77,28 +162,17 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
     _account ??= auth.authStateChanges().listen((user) {
       if (user?.uid != uid) _release();
     });
-    final offer = widget.offer;
-    final url =
-        offer.price > 0 ||
-            offer.occurrence['bundleOnly'] == true ||
-            offer.media.url.isEmpty
-        ? await MediaPurchaseService().preview(offer.media, offer.occurrence)
-        : offer.media.url;
-    if (!current()) return;
-    final source = await TimelinePreviewSource.open(url);
-    if (!current()) {
-      await source.dispose();
-      return;
-    }
-    _source = source;
-    final player = _player = AudioPlayer();
-    player.onPlayerStateChanged.listen((state) {
+    final preview = _preview = TimelineSongPreview.take(widget.offer);
+    final player = preview.player;
+    _states = player.onPlayerStateChanged.listen((state) {
       if (mounted && identical(_player, player)) {
         setState(() => _playing = state == PlayerState.playing);
       }
     });
-    await player.setReleaseMode(ReleaseMode.stop);
-    if (current()) await player.setSource(source.audio);
+    await preview.ready;
+    if (current() && preview.owner != currentOwnerLogin()) {
+      throw StateError('Preview session changed');
+    }
   }
 
   Future<void> _toggle() async {
@@ -127,7 +201,7 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
       if (current()) await player.resume();
     } catch (_) {
       if (mounted && current()) {
-        _release();
+        _release(failed: true);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
@@ -143,21 +217,17 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
     }
   }
 
-  void _release() {
+  void _release({bool failed = false}) {
     ++_intent;
     ++_sourceGeneration;
     _preparation = null;
     if (identical(_active, this)) _active = null;
     _account?.cancel();
     _account = null;
-    final player = _player, source = _source;
-    _player = null;
-    _source = null;
-    if (player != null) {
-      unawaited(player.dispose().whenComplete(() => source?.dispose()));
-    } else if (source != null) {
-      unawaited(source.dispose());
-    }
+    _states?.cancel();
+    _states = null;
+    _preview?.release(failed: failed);
+    _preview = null;
     if (_playing && mounted) setState(() => _playing = false);
   }
 

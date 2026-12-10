@@ -1,0 +1,219 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.resolveReportedAuthor = exports.moderateAvatar = void 0;
+exports.legacyDigestMatches = legacyDigestMatches;
+exports.removeFanActivity = removeFanActivity;
+const admin = __importStar(require("firebase-admin"));
+const firestore_1 = require("firebase-admin/firestore");
+const https_1 = require("firebase-functions/v2/https");
+const firestore_2 = require("firebase-functions/v2/firestore");
+const avatarAccess_1 = require("./avatarAccess");
+const circles_1 = require("./circles");
+const avatarCommunity_1 = require("./avatarCommunity");
+const mediaPricing_1 = require("./mediaPricing");
+const denied = () => new https_1.HttpsError('permission-denied', 'Moderation unavailable.');
+function legacyDigestMatches(uid, avatar, id, row, digest, replyIds) {
+    const parent = row.parentCommentId || '';
+    return (parent ? ['', parent, ...replyIds] : ['']).some(reply => (0, mediaPricing_1.mediaKey)([uid, avatar, id, row.comment, parent, reply]) === digest);
+}
+async function legacyAuthor(tx, avatar, comment, digest) {
+    var _a, _b;
+    const row = comment.data();
+    if (!(row === null || row === void 0 ? void 0 : row.displayName) || !digest)
+        return null;
+    const people = await tx.get(avatar.ref.firestore.collection('users').where('displayName', '==', row.displayName).limit(30));
+    const replies = row.parentCommentId ? await tx.get(comment.ref.parent.where('parentCommentId', '==', row.parentCommentId).select()) : null;
+    return (_b = (_a = people.docs.find(p => { var _a; return legacyDigestMatches(p.id, avatar.id, comment.id, row, digest, (_a = replies === null || replies === void 0 ? void 0 : replies.docs.map(r => r.id)) !== null && _a !== void 0 ? _a : []); })) === null || _a === void 0 ? void 0 : _a.id) !== null && _b !== void 0 ? _b : null;
+}
+async function removeFanActivity(tx, avatar, row, hold) {
+    if (row.get('state') === 'approved') {
+        tx.set(avatar.collection('fanFeeds').doc(row.get('feed')), { sequence: firestore_1.FieldValue.increment(1), count: firestore_1.FieldValue.increment(-1) }, { merge: true });
+    }
+    const access = row.ref.collection('access').doc('state');
+    if (hold)
+        tx.set(access, { state: 'held' });
+    else
+        tx.delete(access);
+    tx.update(row.ref, { state: hold ? 'held' : 'removed', queue: firestore_1.FieldValue.delete(), publishedFeed: firestore_1.FieldValue.delete(),
+        expires: hold ? firestore_1.FieldValue.delete() : Date.now(), ...(!hold && { thumb: firestore_1.FieldValue.delete() }) });
+}
+exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({ auth, data }) => {
+    var _a;
+    if (!auth || ((_a = auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) === 'anonymous')
+        throw denied();
+    const uid = auth.uid, { avatarId, kind, id, action } = data !== null && data !== void 0 ? data : {};
+    if (!(0, mediaPricing_1.validMediaId)(avatarId) || !(0, mediaPricing_1.validMediaId)(id) || !['text', 'video'].includes(kind))
+        throw denied();
+    const db = admin.firestore(), ref = db.collection('avatars').doc(avatarId);
+    const scope = kind === 'text' ? (0, avatarCommunity_1.discussionScope)(data) : 'feed';
+    const feed = ref.collection('community').doc(scope);
+    const target = kind === 'text' ? feed.collection('threads').doc(id) : ref.collection('fanVideos').doc(id);
+    const ticket = ref.collection('commentReports').doc((scope === 'feed' ? '' : scope + '-') + kind + '-' + id);
+    await db.runTransaction(async (tx) => {
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
+        const [avatar, comment, report] = await tx.getAll(ref, target, ticket);
+        if (!avatar.exists || avatar.get('deleting'))
+            throw denied();
+        if (action === 'report') {
+            await (0, avatarAccess_1.assertCanParticipate)(tx, avatar, uid);
+            if (!comment.exists)
+                throw denied();
+            const marker = ticket.collection('reporters').doc(uid);
+            if ((await tx.get(marker)).exists)
+                return;
+            let author;
+            const circleId = kind === 'text' ? data.circleId : comment.get('circleId');
+            let circleTitle = null, postTitle = null;
+            if (circleId) {
+                const index = kind === 'text' ? data.index : comment.get('index'), revision = kind === 'text' ? data.revision : comment.get('revision');
+                const post = await (0, circles_1.fanPostAccess)(tx, avatar, uid, circleId, index, revision);
+                postTitle = post.title;
+                circleTitle = (_a = (await tx.get(ref.collection('circles').doc(circleId))).get('title')) !== null && _a !== void 0 ? _a : null;
+            }
+            if (kind === 'video') {
+                if (comment.get('state') !== 'approved' || comment.get('owner') !== avatar.get('userId'))
+                    throw denied();
+                author = comment.get('sender');
+            }
+            else {
+                if ((await tx.get(feed)).get('visible') === false)
+                    throw denied();
+                const receipt = await tx.get(feed.collection('receipts').doc(id));
+                author = (_b = receipt.get('uid')) !== null && _b !== void 0 ? _b : await legacyAuthor(tx, avatar, comment, receipt.get('digest'));
+                if (author && !receipt.get('uid'))
+                    tx.set(receipt.ref, { uid: author }, { merge: true });
+                if (!author && receipt.get('digest')) {
+                    const check = feed.collection('authorChecks').doc(id);
+                    if (!(await tx.get(check)).exists)
+                        tx.create(check, { comment: comment.get('comment'), parentCommentId: (_c = comment.get('parentCommentId')) !== null && _c !== void 0 ? _c : '', cursor: null });
+                }
+            }
+            tx.create(marker, { uid, at: firestore_1.FieldValue.serverTimestamp() });
+            tx.set(ticket, { id, kind, author: author !== null && author !== void 0 ? author : null, circleTitle, postTitle, name: comment.get(kind === 'text' ? 'displayName' : 'name') || '',
+                excerpt: comment.get(kind === 'text' ? 'comment' : 'title') || '', circleId: kind === 'text' ? (_d = data.circleId) !== null && _d !== void 0 ? _d : null : (_e = comment.get('circleId')) !== null && _e !== void 0 ? _e : null,
+                revision: kind === 'text' ? (_f = data.revision) !== null && _f !== void 0 ? _f : null : (_g = comment.get('revision')) !== null && _g !== void 0 ? _g : null,
+                index: kind === 'text' ? (_h = data.index) !== null && _h !== void 0 ? _h : null : (_j = comment.get('index')) !== null && _j !== void 0 ? _j : null, status: (_k = report.get('status')) !== null && _k !== void 0 ? _k : 'open', at: firestore_1.FieldValue.serverTimestamp() }, { merge: true });
+            return;
+        }
+        if (avatar.get('userId') !== uid || !report.exists)
+            throw denied();
+        const archived = feed.collection('heldComments').doc(id);
+        if (action === 'block' || action === 'unblock') {
+            const author = report.get('author');
+            if (!(0, mediaPricing_1.validMediaId)(author))
+                throw new https_1.HttpsError('failed-precondition', 'Original account could not be verified.');
+            await (0, avatarAccess_1.changeMemberBlock)(tx, avatar, author, action === 'block', uid);
+            tx.set((0, avatarAccess_1.memberRef)(avatar, author), { moderated: true, name: report.get('name') || author }, { merge: true });
+            return;
+        }
+        const status = report.get('status');
+        if (action === 'restore' && status === 'held') {
+            if (kind === 'text') {
+                const held = await tx.get(archived);
+                if (!held.exists)
+                    throw denied();
+                tx.set(target, held.data());
+                tx.delete(archived);
+                tx.set(feed, { comments: firestore_1.FieldValue.increment(1) }, { merge: true });
+            }
+            else {
+                if (comment.get('state') !== 'held')
+                    throw denied();
+                if (comment.get('circleId')) {
+                    const c = await tx.get(ref.collection('circles').doc(comment.get('circleId')));
+                    if (!c.get('active') || c.get('revision') !== comment.get('revision') || ((_m = (_l = c.get('posts')) === null || _l === void 0 ? void 0 : _l[comment.get('index')]) === null || _m === void 0 ? void 0 : _m.version) !== comment.get('version'))
+                        throw denied();
+                }
+                tx.update(target, { state: 'approved', publishedFeed: comment.get('feed'), queue: (0, mediaPricing_1.mediaKey)([uid, 'approved']) });
+                tx.set(target.collection('access').doc('state'), { state: 'approved' });
+                tx.set(ref.collection('fanFeeds').doc(comment.get('feed')), { sequence: firestore_1.FieldValue.increment(1), count: firestore_1.FieldValue.increment(1) }, { merge: true });
+            }
+            tx.update(ticket, { status: 'restored' });
+            return;
+        }
+        if (action !== 'hold' && action !== 'delete')
+            throw denied();
+        if (status === 'deleted' || (status === 'held' && action === 'hold'))
+            return;
+        if (kind === 'text') {
+            if (comment.exists) {
+                if (action === 'hold')
+                    tx.set(archived, comment.data());
+                tx.delete(target);
+                tx.set(feed, { comments: firestore_1.FieldValue.increment(-1) }, { merge: true });
+            }
+            if (action === 'delete')
+                tx.delete(archived);
+        }
+        else if (comment.exists)
+            await removeFanActivity(tx, ref, comment, action === 'hold');
+        tx.update(ticket, { status: action === 'hold' ? 'held' : 'deleted', ...(action === 'delete' && { excerpt: firestore_1.FieldValue.delete() }) });
+    });
+    return { ok: true };
+});
+// Older receipts did not carry a UID. A renamed account or duplicate display names
+// can still be resolved against the original digest without attributing another user's message to them.
+exports.resolveReportedAuthor = (0, firestore_2.onDocumentWritten)({ document: 'avatars/{aid}/community/{scope}/authorChecks/{id}', region: 'us-central1', retry: true }, async (event) => {
+    var _a, _b;
+    const check = (_a = event.data) === null || _a === void 0 ? void 0 : _a.after;
+    if (!(check === null || check === void 0 ? void 0 : check.exists))
+        return;
+    const { aid, scope, id } = event.params, feed = check.ref.parent.parent;
+    const receipt = feed.collection('receipts').doc(id);
+    const ticket = feed.parent.parent.collection('commentReports').doc((scope === 'feed' ? '' : scope + '-') + 'text-' + id);
+    const proof = await receipt.get();
+    const replies = check.get('parentCommentId') ? (await feed.collection('receipts').select().get()).docs.map(r => r.id) : [];
+    const accounts = await admin.auth().listUsers(100, (_b = check.get('cursor')) !== null && _b !== void 0 ? _b : undefined);
+    const author = accounts.users.find(user => legacyDigestMatches(user.uid, aid, id, check.data(), proof.get('digest'), replies));
+    await check.ref.firestore.runTransaction(async (tx) => {
+        const [current, report, original] = await tx.getAll(check.ref, ticket, receipt);
+        if (!current.exists || current.get('cursor') !== check.get('cursor'))
+            return;
+        if (!report.exists || !original.exists || original.get('uid')) {
+            tx.delete(check.ref);
+            return;
+        }
+        if (author) {
+            tx.update(receipt, { uid: author.uid });
+            tx.update(ticket, { author: author.uid });
+        }
+        if (author || !accounts.pageToken)
+            tx.delete(check.ref);
+        else
+            tx.update(check.ref, { cursor: accounts.pageToken });
+    });
+});
+//# sourceMappingURL=avatarModeration.js.map

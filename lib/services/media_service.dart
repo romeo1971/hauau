@@ -71,25 +71,74 @@ class MediaService {
   bool hasLiveType(AvatarSectionSession? visit, AvatarMediaType type) =>
       visit != null && visit.hasLiveRows(collection(visit.avatarId, type).path);
 
+  static const pickerPageSize = 20;
+
+  Future<List<AvatarMedia>> pickerPage(
+    String avatarId,
+    AvatarMediaType type, {
+    String? after,
+    AvatarSectionSession? visit,
+  }) async {
+    final ref = collection(avatarId, type);
+    final cached = visit?.hasLiveRows(ref.path) == true
+        ? visit!.loadedRows(ref.path)
+        : null;
+    if (cached != null) {
+      // The unfiltered gallery query is already in Firestore document-ID order.
+      final docs = cached.docs;
+      final previous = after == null
+          ? -1
+          : docs.indexWhere((d) => d.id == after);
+      if (after == null || previous >= 0) {
+        return docs
+            .skip(previous + 1)
+            .take(pickerPageSize + 1)
+            .map((d) => _decodeDoc(d, avatarId, type))
+            .toList();
+      }
+    }
+    Future<List<AvatarMedia>> fetch() async {
+      var query = ref.orderBy(FieldPath.documentId);
+      if (after != null) query = query.startAfter([after]);
+      final page = await query.limit(pickerPageSize + 1).get();
+      return page.docs.map((d) => _decodeDoc(d, avatarId, type)).toList();
+    }
+
+    return visit?.value(('circle-post-media', type, after), fetch) ?? fetch();
+  }
+
   List<AvatarMedia> _decode(
     QuerySnapshot<Map<String, dynamic>> snapshot,
     String avatarId,
     AvatarMediaType type, {
     Map? globalPricing,
   }) {
-    return snapshot.docs.map((doc) {
-      final data = doc.data();
-      return AvatarMedia.fromMap(
-        {
-          ...data,
-          'id': data['id'] ?? doc.id,
-          'type': type.name,
-          'avatarId': avatarId,
-        },
-        globalPricing: globalPricing,
-        documentId: doc.id,
-      );
-    }).toList()..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return snapshot.docs
+        .map(
+          (doc) =>
+              _decodeDoc(doc, avatarId, type, globalPricing: globalPricing),
+        )
+        .toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+  }
+
+  AvatarMedia _decodeDoc(
+    QueryDocumentSnapshot<Map<String, dynamic>> doc,
+    String avatarId,
+    AvatarMediaType type, {
+    Map? globalPricing,
+  }) {
+    final data = doc.data();
+    return AvatarMedia.fromMap(
+      {
+        ...data,
+        'id': data['id'] ?? doc.id,
+        'type': type.name,
+        'avatarId': avatarId,
+      },
+      globalPricing: globalPricing,
+      documentId: doc.id,
+    );
   }
 
   /// Owner galleries resolve historical playlist references across all applicable

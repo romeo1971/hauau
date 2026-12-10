@@ -63,9 +63,10 @@ async function currentVideo(tx: FirebaseFirestore.Transaction, avatarId: string,
   return video;
 }
 
-async function extractFrame(input: string, output: string, seconds: number) {
+export async function extractFrame(input: string, output: string, seconds: number, localOnly=false) {
   if (!ffmpegPath) throw new Error('FFmpeg unavailable');
-  const common = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y'];
+  const common = ['-nostdin', '-hide_banner', '-loglevel', 'error',...(localOnly?['-protocol_whitelist','file,pipe',
+    '-format_whitelist','mov,matroska,webm,avi,mpeg,mpegts,asf,flv']:[]), '-y'];
   await run(ffmpegPath, [...common, '-ss', String(seconds), '-i', input, '-an', '-frames:v', '1', output]);
   if (!(await fs.stat(output).catch(() => null))?.size) {
     // The slider may point beyond the last encoded frame, exactly at the file duration.

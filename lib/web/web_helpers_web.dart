@@ -2,6 +2,7 @@ import 'avatar_start_slot_web.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart' as firestore;
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
@@ -14,15 +15,66 @@ import 'package:video_trimmer/src/web/mediabunny_source.dart'
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
+import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:web/web.dart' as web;
 import 'dart:html' as html;
 // ignore: avoid_web_libraries_in_flutter
 import 'dart:ui_web' as ui;
 
+export 'landing_video_web.dart' show GuestLanding, dismissLandingStart;
 export 'avatar_toolbar_web.dart' show BrowserAvatarTools;
 export 'profile_clip_surface_web.dart' show profileClipSurface;
 export 'profile_image_scroll_region_web.dart' show profileImageScrollRegion;
-export 'guest_reload_video_web.dart' show hasGuestReloadVideo, reloadHeroVideo;
+export 'guest_reload_video_web.dart'
+    show favoriteSwipePreview, hasGuestReloadVideo, reloadHeroVideo;
+export 'private_gallery_surface_web.dart';
+
+@JS('hauauPrivateGalleryFile')
+external JSPromise<JSString> _privateGalleryFile(
+  JSString scope,
+  JSString key,
+  JSString? generation,
+  JSString? mime,
+  JSUint8Array? bytes,
+  JSBoolean existingOnly,
+);
+@JS('hauauClearPrivateGallery')
+external void _clearPrivateGallery(JSString scope);
+@JS('hauauBindGalleryVideo')
+external void _bindGalleryVideo(
+  JSString key,
+  JSString? url,
+  JSString generation,
+);
+void bindPrivateGalleryVideo(String key, String? url, String generation) {
+  if (globalContext.has('hauauBindGalleryVideo'))
+    _bindGalleryVideo(key.toJS, url?.toJS, generation.toJS);
+}
+
+Future<Map<String, dynamic>?> privateGalleryFile(
+  String scope,
+  String key, {
+  bool existingOnly = false,
+  String? generation,
+  String? mime,
+  Uint8List? bytes,
+}) async {
+  if (!globalContext.has('hauauPrivateGalleryFile')) return null;
+  final raw = (await _privateGalleryFile(
+    scope.toJS,
+    key.toJS,
+    generation?.toJS,
+    mime?.toJS,
+    bytes?.toJS,
+    existingOnly.toJS,
+  ).toDart).toDart;
+  return raw.isEmpty ? null : jsonDecode(raw) as Map<String, dynamic>;
+}
+
+void clearPrivateGallery(String scope) {
+  if (globalContext.has('hauauClearPrivateGallery'))
+    _clearPrivateGallery(scope.toJS);
+}
 
 /// Gives the browser's native Copy command the text selected on Flutter's canvas.
 class BrowserTextSelection {
@@ -600,6 +652,57 @@ external JSFunction? _subscribeAvatarRows(
   JSFunction callback,
 );
 
+@JS('hauauListenOwnerFeed')
+external JSFunction? _listenOwnerFeed(
+  JSString project,
+  JSString uid,
+  JSNumber login,
+  JSString id,
+  JSFunction callback,
+);
+@JS('hauauOwnerPhoto.restored')
+external JSString _ownerPhoto(JSString id, JSArray<JSString> urls);
+@JS('hauauOwnerPhoto.frame')
+external void _ownerFrame(JSString id, JSString? url, JSFunction? onAction);
+@JS('hauauOwnerPhoto.leave')
+external void _leaveOwnerPhoto(JSString id);
+@JS('hauauOwnerPhoto.preference')
+external void _ownerMediaPreference(JSString id, JSBoolean? photos);
+void ownerMediaPreference(String id, bool? photos) {
+  if (globalContext.has('hauauOwnerPhoto')) {
+    _ownerMediaPreference(id.toJS, photos?.toJS);
+  }
+}
+
+void leaveOwnerPhoto(String id) {
+  if (globalContext.has('hauauOwnerPhoto')) _leaveOwnerPhoto(id.toJS);
+}
+
+String? ownerReloadPhoto(String id, List<String> urls) {
+  if (!globalContext.has('hauauOwnerPhoto')) return null;
+  final url = _ownerPhoto(
+    id.toJS,
+    urls.map((url) => url.toJS).toList().toJS,
+  ).toDart;
+  return url.isEmpty ? null : url;
+}
+
+void ownerPhotoFrame(
+  String id,
+  String? url, [
+  void Function(String)? onAction,
+]) {
+  if (globalContext.has('hauauOwnerPhoto')) {
+    _ownerFrame(
+      id.toJS,
+      url?.toJS,
+      onAction == null
+          ? null
+          : ((JSString action) => onAction(action.toDart)).toJS,
+    );
+  }
+}
+
 Object? _avatarField(Object? key, Object? value) {
   if (value is! Map || value[r'$hauau.firestore'] is! List) return value;
   final fields = value[r'$hauau.firestore'] as List;
@@ -627,9 +730,14 @@ Object? _avatarField(Object? key, Object? value) {
 Stream<List<Map<String, dynamic>>?>? subscribeAvatarRows(
   String project,
   String uid,
-  int login,
-) {
-  if (!globalContext.has('hauauSubscribeAvatarRows')) return null;
+  int login, {
+  String? privateFeedId,
+}) {
+  if (!globalContext.has(
+    privateFeedId == null ? 'hauauSubscribeAvatarRows' : 'hauauListenOwnerFeed',
+  )) {
+    return null;
+  }
   final controller = StreamController<List<Map<String, dynamic>>?>();
   void receive(JSString kind, JSString payload) {
     if (controller.isClosed) return;
@@ -655,12 +763,15 @@ Stream<List<Map<String, dynamic>>?>? subscribeAvatarRows(
     }
   }
 
-  final stop = _subscribeAvatarRows(
-    project.toJS,
-    uid.toJS,
-    login.toJS,
-    receive.toJS,
-  );
+  final stop = privateFeedId == null
+      ? _subscribeAvatarRows(project.toJS, uid.toJS, login.toJS, receive.toJS)
+      : _listenOwnerFeed(
+          project.toJS,
+          uid.toJS,
+          login.toJS,
+          privateFeedId.toJS,
+          receive.toJS,
+        );
   if (stop == null) return null;
   controller.onCancel = () {
     stop.callAsFunction();
@@ -924,6 +1035,15 @@ external void _guestMedia(
 @JS('hauauGuestResume')
 external JSString _guestResume(JSString id, JSString? scope);
 
+@JS('hauauPrepareGuestPhoto')
+external JSPromise<JSAny?> _prepareGuestPhoto(JSString id, JSString url);
+
+Future<void> prepareGuestPhoto(String id, String url) async {
+  if (globalContext.has('hauauPrepareGuestPhoto')) {
+    await _prepareGuestPhoto(id.toJS, url.toJS).toDart;
+  }
+}
+
 void rememberGuestMedia(
   String id,
   String? photo,
@@ -940,6 +1060,15 @@ Map<String, dynamic>? guestFeedResume(String id, {String? scope}) {
   if (!globalContext.has('hauauGuestResume')) return null;
   final raw = _guestResume(id.toJS, scope?.toJS).toDart;
   return raw.isEmpty ? null : jsonDecode(raw) as Map<String, dynamic>;
+}
+
+@JS('hauauHomeLoginForm')
+external void _homeLoginForm(JSBoolean opened, JSBoolean signedIn);
+
+void homeLoginForm({required bool opened, bool signedIn = false}) {
+  if (globalContext.has('hauauHomeLoginForm')) {
+    _homeLoginForm(opened.toJS, signedIn.toJS);
+  }
 }
 
 @JS('hauauGuestWatch')
@@ -1056,9 +1185,57 @@ Future<String?> publicCommunityDocument() async =>
     ? (await _communityDocument().toDart)?.toDart
     : null;
 
-bool get hasHomeStart => html.document.getElementById('home-start') != null;
+void allowStartupFavoriteTaps(String id) {
+  final data = html.document.documentElement?.dataset;
+  if (data?['favoriteSwipeStart'] == id) data?['favoriteSwipeTaps'] = id;
+}
+
+bool get browserIsOffline => html.window.navigator.onLine == false;
+bool get hasHomeStart =>
+    html.document.querySelector('#home-start:not([data-owner-avatar])') != null;
 String? get homeStartLogin =>
     html.document.getElementById('home-start')?.dataset['homeLogin'];
+@JS('hauauAvatarWheelPhase')
+external JSString _avatarWheelPhase(JSNumber time);
+String avatarWheelPhase(Duration timeStamp) =>
+    globalContext.has('hauauAvatarWheelPhase')
+    ? _avatarWheelPhase((timeStamp.inMicroseconds / 1000).toJS).toDart
+    : '';
+
+Stream<void> get startupHomeSwipes =>
+    html.window.on['hauau-home-swipe'].map((_) {});
+({String? avatar, List<int> steps})? takeStartupHomeSwipe({
+  String? favoriteId,
+}) {
+  final data = html.document.documentElement?.dataset;
+  if (favoriteId == null) data?.remove('homeSwipeStart');
+  if (favoriteId != null && data?['favoriteSwipeStart'] == favoriteId) {
+    data?.remove('favoriteSwipeStart');
+    data?.remove('favoriteSwipeTaps');
+  }
+  final raw = data?['homeSwipe'];
+  if (raw == null) return null;
+  final value = jsonDecode(raw) as Map;
+  if (value['favoriteId'] != favoriteId) return null;
+  data?.remove('homeSwipe');
+  final user = FirebaseAuth.instance.currentUser;
+  if (user == null ||
+      user.isAnonymous ||
+      value['login'] !=
+          jsonEncode({
+            'project': FirebaseAuth.instance.app.options.projectId,
+            'uid': user.uid,
+            'login': user.metadata.lastSignInTime?.millisecondsSinceEpoch,
+          })) {
+    return null;
+  }
+  final steps = (value['steps'] as List? ?? [value['step']])
+      .whereType<int>()
+      .where((s) => s == 1 || s == -1)
+      .toList();
+  return (avatar: value['avatar'] as String?, steps: steps);
+}
+
 @JS('hauauTakeAvatarToolbarAction')
 external JSString _takeAvatarToolbarAction(JSString id, JSBoolean mediaReady);
 
@@ -1079,8 +1256,16 @@ void onGuestVideoFrame(String url, void Function() callback) {
 
 bool get hasSectionStart =>
     html.document.getElementById('section-start') != null;
-void finishSectionStart() =>
+@JS('hauauFinishSection')
+external void _finishSection();
+void finishSectionStart() {
+  if (globalContext.has('hauauFinishSection')) {
+    _finishSection();
+  } else {
     html.document.getElementById('section-start')?.remove();
+  }
+}
+
 String? takeStartupTab() =>
     html.document.documentElement?.dataset.remove('hauauNextTab');
 
@@ -1135,6 +1320,8 @@ void replaceHomeTabRoute(String path) {
         '#/bol',
         '#/avatar-review-facts',
         '#/avatar-details',
+        '#/avatar-members',
+        '#/avatar-reports',
       }.contains(hash.substring(0, queryStart));
   final query = queryStart < 0 || ownerTool || section
       ? ''
@@ -1220,13 +1407,20 @@ Future<Uint8List> _fileBytes(web.File file) async =>
     (await file.arrayBuffer().toDart).toDart.asUint8List();
 
 List<String> sessionKeys(String prefix) {
+  final keys = <String>{};
   try {
-    return html.window.sessionStorage.keys
-        .where((key) => key.startsWith(prefix))
-        .toList();
-  } catch (_) {
-    return [];
+    keys.addAll(
+      html.window.sessionStorage.keys.where((k) => k.startsWith(prefix)),
+    );
+  } catch (_) {}
+  if (prefix.startsWith('owner.portrait.v1.')) {
+    try {
+      keys.addAll(
+        html.window.localStorage.keys.where((k) => k.startsWith(prefix)),
+      );
+    } catch (_) {}
   }
+  return keys.toList();
 }
 
 /// Decode the profile image once and keep only the pixels needed in the card.
@@ -1270,6 +1464,12 @@ Future<Uint8List?> readProfileThumbnail(String url) async {
 }
 
 String? getSessionStorage(String key) {
+  if (key.startsWith('owner.portrait.v1.')) {
+    try {
+      final saved = html.window.localStorage[key];
+      if (saved != null) return saved;
+    } catch (_) {}
+  }
   try {
     return html.window.sessionStorage[key];
   } catch (e) {
@@ -1285,6 +1485,181 @@ external void _bindProfileReload(
   JSNumber login,
   JSFunction? current,
 );
+
+@JS('hauauBindFavoriteReload')
+external void _bindFavoriteReload(
+  JSString project,
+  JSString uid,
+  JSNumber login,
+  JSFunction? read,
+  JSFunction? notify,
+);
+
+@JS('hauauShowFavoritePortrait')
+external void _showFavoritePortrait(
+  web.HTMLElement slot,
+  JSString project,
+  JSString uid,
+  JSNumber login,
+  JSString id,
+  JSString url,
+);
+
+Widget? favoritePortrait(
+  String project,
+  String uid,
+  int login,
+  String id,
+  String url,
+) {
+  if (!globalContext.has('hauauShowFavoritePortrait')) return null;
+  return HtmlElementView.fromTagName(
+    key: ValueKey((project, uid, login, id, url)),
+    tagName: 'span',
+    hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+    onElementCreated: (node) => _showFavoritePortrait(
+      node as web.HTMLElement,
+      project.toJS,
+      uid.toJS,
+      login.toJS,
+      id.toJS,
+      url.toJS,
+    ),
+  );
+}
+
+@JS('hauauTakeFavoritePage')
+external JSNumber _takeFavoritePage();
+int? takeFavoritePage() {
+  if (!globalContext.has('hauauTakeFavoritePage')) return null;
+  final page = _takeFavoritePage().toDartInt;
+  return page < 0 ? null : page;
+}
+
+Widget favoriteName(BuildContext context, String name) {
+  final size = MediaQuery.textScalerOf(context).scale(14);
+  final direction = Directionality.of(context).name;
+  return Semantics(
+    label: name,
+    child: SizedBox(
+      height: size * (20 / 14),
+      child: HtmlElementView.fromTagName(
+        key: ValueKey((name, size, direction)),
+        tagName: 'span',
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+        onElementCreated: (node) {
+          final label = node as web.HTMLElement;
+          label.className = 'hauau-favorite-name';
+          label.dir = direction;
+          label.style.fontSize = '${size}px';
+          label.style.pointerEvents = 'none';
+          label.setAttribute('aria-hidden', 'true');
+          label.textContent = name;
+        },
+      ),
+    ),
+  );
+}
+
+void bindFavoriteReload(
+  String project,
+  String uid,
+  int login,
+  String Function()? read, [
+  VoidCallback? notify,
+]) {
+  if (globalContext.has('hauauBindFavoriteReload')) {
+    _bindFavoriteReload(
+      project.toJS,
+      uid.toJS,
+      login.toJS,
+      read == null ? null : (() => read().toJS).toJS,
+      notify?.toJS,
+    );
+  }
+}
+
+@JS('hauauOwnedFavoriteRows')
+external JSString _ownedFavoriteRows(
+  JSString project,
+  JSString uid,
+  JSNumber login,
+);
+List<Map<String, dynamic>> ownedFavoriteRows(
+  String project,
+  String uid,
+  int login,
+) {
+  if (!globalContext.has('hauauOwnedFavoriteRows')) return const [];
+  final rows =
+      jsonDecode(_ownedFavoriteRows(project.toJS, uid.toJS, login.toJS).toDart)
+          as List;
+  return rows.whereType<Map<String, dynamic>>().toList();
+}
+
+@JS('hauauFavoriteReload')
+external JSString _favoriteReload(
+  JSString project,
+  JSString uid,
+  JSNumber login,
+);
+Map<String, dynamic>? favoriteReload(String project, String uid, int login) {
+  if (!globalContext.has('hauauFavoriteReload')) return null;
+  final raw = _favoriteReload(project.toJS, uid.toJS, login.toJS).toDart;
+  return raw.isEmpty ? null : jsonDecode(raw) as Map<String, dynamic>;
+}
+
+@JS('hauauTakeFavoriteOpen')
+external JSString _takeFavoriteOpen();
+String? takeFavoriteOpen() => globalContext.has('hauauTakeFavoriteOpen')
+    ? _takeFavoriteOpen().toDart
+    : null;
+
+@JS('hauauFavoriteFeedRows')
+external JSString _favoriteFeedRows(
+  JSString project,
+  JSString uid,
+  JSNumber login,
+  JSString revision,
+  JSString ids,
+);
+Map<String, dynamic> favoriteFeedRows(
+  String project,
+  String uid,
+  int login,
+  String revision,
+  List<String> ids,
+) {
+  if (ids.isEmpty || !globalContext.has('hauauFavoriteFeedRows')) return {};
+  final raw = _favoriteFeedRows(
+    project.toJS,
+    uid.toJS,
+    login.toJS,
+    revision.toJS,
+    jsonEncode(ids).toJS,
+  ).toDart;
+  if (raw.isEmpty) return {};
+  return {
+    for (final row
+        in (jsonDecode(raw) as List).whereType<Map<String, dynamic>>())
+      if (row['id'] is String && row['isPublic'] == true)
+        row['id'] as String: row,
+  };
+}
+
+@JS('hauauPrepareUpcomingVideo')
+external JSFunction _prepareUpcomingVideo(JSString id, JSString url);
+void Function()? prepareUpcomingVideo(String id, String url) {
+  if (!globalContext.has('hauauPrepareUpcomingVideo')) return null;
+  final release = _prepareUpcomingVideo(id.toJS, url.toJS);
+  return () => release.callAsFunction();
+}
+
+@JS('hauauWarmFavorite')
+external void _warmFavorite(JSString id);
+void warmFavorite(String id) {
+  if (globalContext.has('hauauWarmFavorite')) _warmFavorite(id.toJS);
+}
 
 void bindProfileReload(
   String project,
@@ -1306,6 +1681,11 @@ void setSessionStorage(String key, String value) {
 }
 
 void removeSessionStorage(String key) {
+  if (key.startsWith('owner.portrait.v1.')) {
+    try {
+      html.window.localStorage.remove(key);
+    } catch (_) {}
+  }
   try {
     html.window.sessionStorage.remove(key);
     if (key.startsWith('owner.start.') && hasAvatarListStart) {

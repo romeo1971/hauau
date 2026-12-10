@@ -9,6 +9,29 @@ import 'package:flutter/widgets.dart';
 @JS('hauauPresentAvatarRail')
 external JSString _railState(JSString id, JSString login, JSString value);
 
+bool get supportsHomeCaption =>
+    web.window.has('hauauFirstPanel') &&
+    web.window.has('hauauMountHomeCaption');
+
+@JS('hauauMountHomeCaption')
+external _InlineControl _mountHomeCaption(
+  web.HTMLElement host,
+  JSString state,
+  JSFunction open,
+);
+
+@JS('hauauMountFeedRail')
+external _InlineControl _mountFeedRail(
+  web.HTMLElement host,
+  JSString state,
+  JSFunction act,
+);
+
+extension type _InlineControl(JSObject _) implements JSObject {
+  external void update(JSString state);
+  external void dispose();
+}
+
 class CommunitySurface extends StatefulWidget {
   const CommunitySurface({
     super.key,
@@ -16,10 +39,12 @@ class CommunitySurface extends StatefulWidget {
     required this.state,
     required this.onMessage,
     this.captionAvatar,
+    this.homeCaption = false,
     this.railAvatar,
     this.railLogin,
   });
   final String htmlSource, state;
+  final bool homeCaption;
   final String? captionAvatar, railAvatar, railLogin;
   final Future<String> Function(String) onMessage;
   @override
@@ -29,6 +54,12 @@ class CommunitySurface extends StatefulWidget {
 class _SurfaceState extends State<CommunitySurface> {
   web.HTMLIFrameElement? _frame;
   bool _interactive = true;
+  web.HTMLElement? _captionHost;
+  _InlineControl? _caption;
+  String? _pendingRailAction;
+  web.HTMLElement? _captionSlot;
+  web.HTMLElement? _firstCaptionFrame;
+  VoidCallback? _cancelCaptionLayout;
   VoidCallback? _cancelAdoption;
   late final web.HTMLIFrameElement? _startupFrame = _findStart();
   String? _pending;
@@ -39,7 +70,9 @@ class _SurfaceState extends State<CommunitySurface> {
     if (id == null) return null;
     final attr = caption ? 'data-avatar-caption' : 'data-avatar-rail';
     final frame =
-        web.document.querySelector('#home-start iframe[$attr]')
+        web.document.querySelector(
+              ':is(#home-start,#private-gallery-start) iframe[$attr]',
+            )
             as web.HTMLIFrameElement?;
     return frame?.getAttribute(attr) == id ? frame : null;
   }
@@ -52,10 +85,10 @@ class _SurfaceState extends State<CommunitySurface> {
   }
 
   void _syncInput() {
-    final frame = _frame;
-    if (frame == null) return;
-    frame.inert = !_interactive;
-    frame.style.pointerEvents = _interactive ? 'auto' : 'none';
+    final host = _captionHost ?? _frame;
+    if (host == null) return;
+    host.inert = !_interactive;
+    host.style.pointerEvents = _interactive ? 'auto' : 'none';
   }
 
   late final _messages = ((web.MessageEvent event) {
@@ -78,16 +111,26 @@ class _SurfaceState extends State<CommunitySurface> {
     }
   }
 
+  String _presentedState(String value) {
+    final id = widget.railAvatar;
+    if (id == null ||
+        value != widget.state ||
+        !web.window.has('hauauPresentAvatarRail')) {
+      return value;
+    }
+    // Keep counters confirmed for this grant out of the public discovery cache.
+    if (jsonDecode(value)['privateVisitor'] == true) return value;
+    return _railState(
+      id.toJS,
+      (widget.railLogin ?? '').toJS,
+      value.toJS,
+    ).toDart;
+  }
+
   void _send(String value) {
     final frame = _frame;
     if (frame == null) return;
-    final id = widget.railAvatar;
-    final presented =
-        id != null &&
-            value == widget.state &&
-            web.window.has('hauauPresentAvatarRail')
-        ? _railState(id.toJS, (widget.railLogin ?? '').toJS, value.toJS).toDart
-        : value;
+    final presented = _presentedState(value);
     frame.contentWindow?.postMessage(presented.toJS, '*'.toJS);
     final pending = _pending;
     if (pending != null &&
@@ -115,12 +158,24 @@ class _SurfaceState extends State<CommunitySurface> {
   @override
   void didUpdateWidget(CommunitySurface old) {
     super.didUpdateWidget(old);
-    if (old.state != widget.state) _send(widget.state);
+    if (old.state != widget.state) {
+      _caption?.update(_presentedState(widget.state).toJS);
+      _send(widget.state);
+      final action = _pendingRailAction;
+      if (action != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _pendingRailAction == action) _railAction(action);
+        });
+      }
+    }
   }
 
   @override
   void dispose() {
     _cancelAdoption?.call();
+    _cancelCaptionLayout?.call();
+    _caption?.dispose();
+    _firstCaptionFrame?.remove();
     web.window.removeEventListener('message', _messages);
     _frame = null;
     super.dispose();
@@ -135,9 +190,121 @@ class _SurfaceState extends State<CommunitySurface> {
     web.window.addEventListener('message', _messages);
   }
 
+  void _railAction(String action) {
+    if (!mounted || !_interactive) return;
+    final state = jsonDecode(widget.state) as Map;
+    final signed = state['signedIn'] == true;
+    if (signed &&
+        action != 'favorite' &&
+        (state['ready'] != true ||
+            (action == 'like' && state['heartConfirmed'] != true))) {
+      _pendingRailAction ??= action;
+      return;
+    }
+    _pendingRailAction = null;
+    if (action == 'comments' && signed && state['visible'] != true) return;
+    final message = switch (action) {
+      'like' when signed => {
+        'action': 'heart',
+        'row': 'entry',
+        'liked': state['liked'] != true,
+      },
+      'like' => {'action': 'login', 'reason': 'heart'},
+      'comments' => {'action': signed ? 'open' : 'login'},
+      'share' || 'favorite' => {'action': action},
+      _ => null,
+    };
+    if (message != null) {
+      widget.onMessage(jsonEncode({...message, 'request': -1}));
+    }
+  }
+
+  Widget _inlineControl(web.HTMLIFrameElement? startup) {
+    if (_captionHost == null) {
+      final host = _captionHost = web.HTMLDivElement();
+      void open() {
+        if (mounted && _interactive) {
+          widget.onMessage('{"action":"caption","request":-1}');
+        }
+      }
+
+      _caption = widget.homeCaption
+          ? _mountHomeCaption(host, widget.state.toJS, open.toJS)
+          : _mountFeedRail(
+              host,
+              _presentedState(widget.state).toJS,
+              ((JSString action) => _railAction(action.toDart)).toJS,
+            );
+      _syncInput();
+      // Flutter can attach the platform-view slot one browser frame after
+      // painting the card. Use its actual Flutter layout during that interval.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            !_interactive ||
+            !TickerMode.valuesOf(context).enabled) {
+          return;
+        }
+        final slot = _captionSlot;
+        if (slot != null && slot.contains(host)) return;
+        final box = context.findRenderObject();
+        if (box is! RenderBox ||
+            !box.attached ||
+            !box.hasSize ||
+            box.size.isEmpty) {
+          return;
+        }
+        final origin = box.localToGlobal(Offset.zero);
+        if (!origin.isFinite) return;
+        final frame = _firstCaptionFrame = web.HTMLDivElement();
+        frame.setAttribute(
+          widget.homeCaption
+              ? 'data-home-caption-frame'
+              : 'data-feed-rail-frame',
+          '',
+        );
+        frame.style.cssText =
+            'position:fixed;pointer-events:none;z-index:9;'
+            'left:${origin.dx}px;top:${origin.dy}px;'
+            'width:${box.size.width}px;height:${box.size.height}px';
+        frame.inert = true;
+        frame.appendChild(host);
+        web.document.body?.appendChild(frame);
+      });
+    }
+    return HtmlElementView.fromTagName(
+      tagName: 'div',
+      onElementCreated: (node) {
+        if (!mounted) return;
+        final slot = _captionSlot = node as web.HTMLElement;
+        final host = _captionHost!;
+        _cancelCaptionLayout = onAvatarSlotReady(slot, host, () {
+          slot.appendChild(host);
+          _firstCaptionFrame?.remove();
+          _firstCaptionFrame = null;
+        });
+        if (startup != null) {
+          _cancelAdoption = onAvatarSlotReady(slot, startup, () {
+            if (_interactive && startup.dataset['openCaption'] == 'true') {
+              startup.removeAttribute('data-open-caption');
+              widget.onMessage('{"action":"caption","request":-1}');
+            }
+          });
+        }
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final startup = _startupFrame;
+    if (widget.homeCaption ||
+        (startup == null &&
+            widget.railAvatar != null &&
+            supportsHomeCaption &&
+            web.window.has('hauauMountFeedRail') &&
+            jsonDecode(widget.state)['panel'] == null)) {
+      return _inlineControl(startup);
+    }
     if (startup != null) {
       return HtmlElementView.fromTagName(
         tagName: 'div',
@@ -171,7 +338,15 @@ class _SurfaceState extends State<CommunitySurface> {
         final frame = node as web.HTMLIFrameElement;
         frame.setAttribute('sandbox', 'allow-scripts allow-forms');
         _bind(frame);
-        frame.srcdoc = widget.htmlSource.toJS;
+        final initial = _presentedState(
+          widget.state,
+        ).replaceAll('<', r'\u003c');
+        frame.srcdoc = widget.htmlSource
+            .replaceFirst(
+              '</head>',
+              '<script type="application/json" id="hauau-start-state">$initial</script></head>',
+            )
+            .toJS;
       },
     );
   }

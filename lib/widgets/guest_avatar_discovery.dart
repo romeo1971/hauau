@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 
 import '../models/avatar_data.dart';
 import '../services/chat_capabilities.dart';
+import '../services/feed_hero_lookahead.dart';
 import '../services/public_avatar_service.dart';
 import '../web/web_helpers.dart' as web;
 import 'chat_hero_video.dart';
@@ -69,7 +70,35 @@ class GuestAvatarDiscovery {
         : Future.value(url);
   }
 
-  void prepare(BuildContext context, List<AvatarData>? cards) {
+  NetworkImage fullPhoto(String url) {
+    final original = NetworkImage(url);
+    // The worker can supply a blob after Flutter has already decoded the URL.
+    // Keep using that decoded image for both preloading and display.
+    if (PaintingBinding.instance.imageCache.containsKey(original)) {
+      return original;
+    }
+    return NetworkImage(web.guestFeedPoster(url, scope: browserScope));
+  }
+
+  Future<void> precacheGalleryPhoto(
+    BuildContext context,
+    String id,
+    String url, {
+    required ImageErrorListener onError,
+  }) async {
+    if (!PaintingBinding.instance.imageCache.containsKey(NetworkImage(url))) {
+      await web.prepareGuestPhoto(id, url);
+    }
+    if (context.mounted) {
+      await precacheImage(fullPhoto(url), context, onError: onError);
+    }
+  }
+
+  void prepare(
+    BuildContext context,
+    List<AvatarData>? cards, {
+    bool feedWindow = false,
+  }) {
     if (cards == null || cards.isEmpty) {
       _first = _next = null;
       _posters.clear();
@@ -78,33 +107,57 @@ class GuestAvatarDiscovery {
     }
     final selected = cards.indexWhere((card) => card.id == avatarId);
     final index = selected < 0 ? 0 : selected;
-    final next = cards.skip(index).take(5);
+    final next = cards.skip(index).take(feedWindow ? 1 : 5);
     final urls = next
         .map((card) => card.setupPhotoUrl)
         .whereType<String>()
         .toSet();
+    final restored = position.photoUrl;
+    final card = cards[index];
+    final galleryPhoto = browserScope == null
+        ? (avatarId == card.id && card.imageUrls.contains(restored)
+              ? restored
+              : card.imageUrls.firstOrNull)
+        : null;
+    if (galleryPhoto != null) urls.add(galleryPhoto);
     _posters.retainAll(urls);
     for (final url in urls) {
       if (_posters.add(url)) {
+        if (url == galleryPhoto && url != card.setupPhotoUrl) {
+          unawaited(
+            precacheGalleryPhoto(
+              context,
+              card.id,
+              url,
+              onError: (_, _) => _posters.remove(url),
+            ),
+          );
+          continue;
+        }
         unawaited(
           precacheImage(
-            NetworkImage(
-              web.guestFeedPoster(
-                url,
-                scope: browserScope,
-                portraitOnly:
-                    directAvatar == null &&
-                    restoredPhotos == false &&
-                    url == cards[index].setupPhotoUrl,
-              ),
-            ),
+            browserScope == null
+                ? fullPhoto(url)
+                : NetworkImage(
+                    web.guestFeedPoster(
+                      url,
+                      scope: browserScope,
+                      portraitOnly:
+                          directAvatar == null &&
+                          restoredPhotos == false &&
+                          url == cards[index].setupPhotoUrl,
+                    ),
+                  ),
             context,
             onError: (_, _) => _posters.remove(url),
           ),
         );
       }
     }
-    if (cards.length < 5 && pages.hasMore) pages.loadMore();
+    if (directAvatar == null &&
+        index + feedHeroLookahead >= cards.length &&
+        pages.hasMore)
+      pages.loadMore();
     final first = cards[index];
     if (!identical(_first, first)) {
       _first = first;
@@ -120,7 +173,7 @@ class GuestAvatarDiscovery {
         }).ignore();
       }
     }
-    final neighbor = directAvatar == null && !memberHome
+    final neighbor = !feedWindow && directAvatar == null && !memberHome
         ? cards.elementAtOrNull(index + 1)
         : null;
     if (!identical(_next, neighbor)) {
@@ -138,21 +191,9 @@ class GuestAvatarDiscovery {
   }
 
   Future<void> readyForEntry(BuildContext context) async {
-    // The landing page already prepares the selected card and its media.
-    // Once that page is available, a tap should navigate immediately.
+    // prepare() is already warming the images independently of navigation.
     if (pages.initialData?.isNotEmpty == true) return;
-    final cards = await pages.results.firstWhere((rows) => rows != null);
-    if (!context.mounted || cards == null || cards.isEmpty) return;
-    final first =
-        cards.where((card) => card.id == avatarId).firstOrNull ?? cards.first;
-    final url = position.photoUrl ?? first.setupPhotoUrl;
-    if (url != null) {
-      await precacheImage(
-        NetworkImage(web.guestFeedPoster(url, scope: browserScope)),
-        context,
-        onError: (_, _) {},
-      );
-    }
+    await pages.results.firstWhere((rows) => rows != null);
   }
 
   void dispose() {

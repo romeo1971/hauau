@@ -98,14 +98,20 @@ class _AvatarToolsState extends State<BrowserAvatarTools> {
           final slot = element as web.HTMLElement;
           slot.style.cssText =
               'position:relative;width:100%;height:100%;pointer-events:none';
-          _cancel = onAvatarSlotReady(slot, _tools, () {
+          void attach() {
             if (!mounted) return;
             slot.appendChild(_tools);
             _tools.onclick = null;
             _tools.addEventListener('click', _click);
             _attached = true;
             _sync();
-          });
+          }
+
+          if (_tools.isConnected) {
+            _cancel = onAvatarSlotReady(slot, _tools, attach);
+          } else {
+            attach();
+          }
         },
       ),
     );

@@ -13,10 +13,17 @@ import 'package:sunriza26/web/web_helpers.dart' as web;
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   const host = '127.0.0.1';
+  // This HTTP/1 emulator also serves long-lived startup worker listeners on
+  // 127.0.0.1. Give the app its own connection pool to the same emulator.
+  const firestoreHost = 'localhost';
   if (Uri.base.host != host) throw StateError('Loopback only');
   final email = Uri.base.queryParameters['user'];
+  final guest = email == 'guest';
   if (email == null ||
-      !RegExp(r'^owner-list-[a-z0-9]+@example\.invalid$').hasMatch(email)) {
+      (!guest &&
+          !RegExp(
+            r'^owner-list-[a-z0-9]+@example\.invalid$',
+          ).hasMatch(email))) {
     throw StateError('An isolated test login is required');
   }
   globalContext.setProperty(
@@ -24,7 +31,7 @@ Future<void> main() async {
     {
       'emulatorHosts': {
         'auth': '$host:19102',
-        'firestore': '$host:18102',
+        'firestore': '$firestoreHost:18102',
         'functions': '$host:18111',
       },
     }.jsify(),
@@ -38,10 +45,13 @@ Future<void> main() async {
     ),
   );
   await FirebaseAuth.instance.useAuthEmulator(host, 19102);
-  FirebaseFirestore.instance.useFirestoreEmulator(host, 18102);
+  FirebaseFirestore.instance.useFirestoreEmulator(firestoreHost, 18102);
   FirebaseFunctions.instance.useFunctionsEmulator(host, 18111);
   final auth = FirebaseAuth.instance;
-  if ((await auth.authStateChanges().first)?.email != email) {
+  final previous = await auth.authStateChanges().first;
+  if (guest) {
+    if (previous != null) await auth.signOut();
+  } else if (previous?.email != email) {
     await auth.signInWithEmailAndPassword(
       email: email,
       password: 'local-owner-list',
