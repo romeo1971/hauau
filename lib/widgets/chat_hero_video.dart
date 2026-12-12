@@ -62,30 +62,6 @@ class HeroMediaToggle extends StatelessWidget {
   );
 }
 
-class AvatarHeaderShade extends StatelessWidget {
-  const AvatarHeaderShade({super.key});
-  static const double height = 80;
-  @override
-  Widget build(BuildContext context) => const Positioned(
-    top: 0,
-    left: 0,
-    right: 0,
-    height: height,
-    child: IgnorePointer(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0xEB000000), Color(0xC7000000), Colors.transparent],
-            stops: [0, .5, 1],
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
 /// Scoped to one signed-in navigation session. Only idle clips are evictable.
 /// Each platform view has one visible owner even while two routes overlap.
 class HeroVideoCache {

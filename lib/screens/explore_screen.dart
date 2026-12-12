@@ -22,6 +22,7 @@ import '../widgets/avatar_directory_search.dart';
 import '../widgets/avatar_fanclub.dart';
 import '../widgets/vertical_media_feed.dart';
 import '../widgets/avatar_feed_toolbar.dart';
+import '../widgets/avatar_toolbar.dart' show AvatarHeaderShade;
 import '../services/timeline_cart.dart';
 import 'circles_screen.dart';
 import 'ghost_labels_screen.dart';

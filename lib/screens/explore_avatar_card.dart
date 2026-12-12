@@ -1,7 +1,30 @@
 part of 'explore_screen.dart';
 
-/// The header and actions stay fixed. Only photos carry a caption shade,
-/// so swiping a photo past a video never darkens the video.
+// Keep the video shade behind the fixed caption, outside the scrolling pages.
+const _videoCaptionShade = Positioned(
+  left: 0,
+  right: 0,
+  bottom: 0,
+  height: CommunityActions.captionHeight * 2,
+  child: IgnorePointer(
+    child: DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.bottomCenter,
+          end: Alignment.topCenter,
+          stops: [0, .5, .8, 1],
+          colors: [
+            Color(0xF0000000),
+            Color(0x99000000),
+            Color(0x26000000),
+            Colors.transparent,
+          ],
+        ),
+      ),
+    ),
+  ),
+);
+
 extension _ExploreAvatarCard on ExploreScreenState {
   Widget _buildFullscreenAvatarPage(
     AvatarData avatar, {
@@ -30,8 +53,10 @@ extension _ExploreAvatarCard on ExploreScreenState {
           fit: StackFit.expand,
           children: [
             pages?.call(page.body) ?? page.body,
-            if (!page.privateChat && _socialOverlayUrl == null)
+            if (!page.privateChat && _socialOverlayUrl == null) ...[
               const AvatarHeaderShade(),
+              if (page.showVideo) _videoCaptionShade,
+            ],
           ],
         ),
         avatar,
@@ -46,6 +71,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
     PreferredSizeWidget? appBar,
     bool showDrawer,
     bool privateChat,
+    bool showVideo,
   })
   _buildAvatarPage(AvatarData avatar, {PrivateAvatarFeed? grant}) {
     final panelOpen = _panelAvatarId == avatar.id;
@@ -612,6 +638,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
       appBar: appBar,
       showDrawer: showDrawer,
       privateChat: private,
+      showVideo: showVideo,
     );
   }
 }

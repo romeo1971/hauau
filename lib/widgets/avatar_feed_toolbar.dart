@@ -70,6 +70,8 @@ AppBar avatarFeedToolbar({
   }
   return avatarToolbar(
     context: context,
+    // The 80px header gradient is the only backdrop, even during a swipe.
+    transparentOnScroll: true,
     leading: showDrawer
         ? const DrawerButton(color: Colors.white)
         : const SizedBox.shrink(),
