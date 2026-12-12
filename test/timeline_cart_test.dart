@@ -426,6 +426,7 @@ void main() {
   FirebaseAuthPlatform.instance = auth;
   FirebaseFirestorePlatform.instance = wallets;
   final loc = LocalizationService();
+  setUp(backend.reads.clear);
   setUpAll(() async {
     SharedPreferences.setMockInitialValues({});
     await Firebase.initializeApp();
@@ -1340,11 +1341,31 @@ void main() {
     },
   );
 
+  test(
+    'a prepared offer expires at the earlier of the next minute and 30 seconds',
+    () async {
+      var now = DateTime.utc(2026, 12, 1, 10, 11, 59, 950);
+      final view = AvatarTimelineView('B', now: () => now);
+      final beforeMinute = view.load();
+      await beforeMinute;
+      now = now.add(const Duration(milliseconds: 49));
+      expect(view.load(), same(beforeMinute));
+      now = now.add(const Duration(milliseconds: 1));
+      final afterMinute = view.load();
+      expect(afterMinute, isNot(same(beforeMinute)));
+      await afterMinute;
+      now = now.add(const Duration(milliseconds: 29999));
+      expect(view.load(), same(afterMinute));
+      now = now.add(const Duration(milliseconds: 1));
+      await view.load();
+      expect(backend.reads, ['B', 'B', 'B']);
+    },
+  );
+
   testWidgets(
     'a prepared paid-only timeline paints its offer and selected tab in the first frame',
     (tester) async {
-      backend.reads.clear();
-      final view = AvatarTimelineView('B');
+      final view = AvatarTimelineView('B', now: tester.binding.clock.now);
       await view.load();
       Widget sheet() => ChangeNotifierProvider.value(
         value: loc,
@@ -1402,7 +1423,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Track B'), findsOneWidget);
       expect(backend.reads, ['B', 'B']);
-      backend.reads.clear();
     },
   );
 

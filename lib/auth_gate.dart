@@ -6,49 +6,78 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'screens/auth_screen.dart';
 import 'services/auth_service.dart';
+import 'services/owner_start_session.dart';
 import 'screens/home_navigation_screen.dart';
 import 'web/web_helpers.dart' as web;
 
 class FeedSignInScreen extends StatefulWidget {
-  const FeedSignInScreen({super.key});
+  const FeedSignInScreen({super.key, this.auth, this.checkAdminRole});
+  final FirebaseAuth? auth;
+  final Future<bool> Function()? checkAdminRole;
   @override
   State<FeedSignInScreen> createState() => _FeedSignInState();
 }
 
 class _FeedSignInState extends State<FeedSignInScreen> {
-  late final _auth = FirebaseAuth.instance.authStateChanges().asyncMap((
-    user,
-  ) async {
+  late final _auth = widget.auth ?? FirebaseAuth.instance;
+  late final _changes = _auth.authStateChanges().asyncMap((user) async {
     if (user == null || user.isAnonymous) return null;
     try {
-      await AuthService().pendingSignIn;
+      await AuthService.pendingSignIn;
     } catch (_) {
       return null;
     }
-    return FirebaseAuth.instance.currentUser?.uid == user.uid ? user : null;
+    return ownerLoginFor(_auth.currentUser, _auth) == ownerLoginFor(user, _auth)
+        ? user
+        : null;
   });
   @override
   Widget build(BuildContext context) => StreamBuilder<User?>(
-    stream: _auth,
+    stream: _changes,
     builder: (context, state) {
+      final entry = ModalRoute.settingsOf(context)?.arguments;
       if (state.data == null || state.data!.isAnonymous) {
-        final entry = ModalRoute.settingsOf(context)?.arguments;
         return AuthScreen(
           fromFeed: true,
           showForm: true,
           fromGuestLike: entry == AuthScreen.votePrompt,
         );
       }
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
-        final nav = Navigator.of(context);
-        if (nav.canPop()) {
-          nav.pop();
-        } else {
-          nav.pushReplacementNamed('/home');
-        }
-      });
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      final owner = ownerLoginFor(state.data, _auth);
+      if (entry == AuthScreen.discoverySignIn ||
+          !Navigator.of(context).canPop()) {
+        return HomeNavigationScreen(
+          auth: _auth,
+          checkAdminRole: widget.checkAdminRole,
+          writeMemberAddress: true,
+        );
+      }
+      return HomeNavigationScreen(
+        auth: _auth,
+        checkAdminRole: widget.checkAdminRole,
+        memberDestination: Builder(
+          builder: (context) {
+            if (ModalRoute.isCurrentOf(context) == true) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!context.mounted ||
+                    ModalRoute.isCurrentOf(context) != true ||
+                    owner != ownerLoginFor(_auth.currentUser, _auth)) {
+                  return;
+                }
+                final nav = Navigator.of(context);
+                if (nav.canPop()) {
+                  nav.pop();
+                } else {
+                  nav.pushReplacementNamed('/home');
+                }
+              });
+            }
+            return const Scaffold(
+              body: Center(child: CircularProgressIndicator()),
+            );
+          },
+        ),
+      );
     },
   );
 }
@@ -59,7 +88,13 @@ class AuthGate extends StatefulWidget {
     this.initialTab = 0,
     this.publicLanding = false,
     this.prepareAvatarReturn = false,
+    this.publicFeed,
+    this.auth,
+    this.checkAdminRole,
   });
+  final FirebaseAuth? auth;
+  final Future<bool> Function()? checkAdminRole;
+  final Widget? publicFeed;
   final bool publicLanding;
   final bool prepareAvatarReturn;
   final int initialTab;
@@ -69,8 +104,9 @@ class AuthGate extends StatefulWidget {
 }
 
 class _AuthGateState extends State<AuthGate> {
-  late final _auth = FirebaseAuth.instance;
+  late final _auth = widget.auth ?? FirebaseAuth.instance;
   late final _changes = _auth.authStateChanges();
+  OwnerLogin? _homeOwner;
 
   @override
   Widget build(BuildContext context) {
@@ -108,6 +144,8 @@ class _AuthGateState extends State<AuthGate> {
           return const SizedBox.shrink();
         }
         if (user == null || user.isAnonymous) {
+          _homeOwner = null;
+          if (widget.publicFeed case final feed?) return feed;
           if (web.homeStartLogin != null) web.finishHomeStart();
           return AuthScreen(
             fromFeed: widget.publicLanding || user?.isAnonymous == true,
@@ -115,10 +153,23 @@ class _AuthGateState extends State<AuthGate> {
         }
 
         if (widget.publicLanding) web.dismissLandingStart();
+        if (widget.publicFeed != null ||
+            widget.publicLanding && !widget.prepareAvatarReturn) {
+          final owner = ownerLoginFor(user, _auth);
+          if (owner != _homeOwner) {
+            if (ModalRoute.isCurrentOf(context) != true) {
+              return const SizedBox.shrink();
+            }
+            _homeOwner = owner;
+          }
+        }
         // User ist eingeloggt → direkt zur App navigieren
         return HomeNavigationScreen(
+          auth: _auth,
+          checkAdminRole: widget.checkAdminRole,
           initialIndex: widget.initialTab,
           prepareAvatarReturn: widget.prepareAvatarReturn,
+          writeMemberAddress: widget.publicFeed != null,
         );
 
         /* if (user == null || !user.emailVerified) {

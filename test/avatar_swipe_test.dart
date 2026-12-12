@@ -283,6 +283,128 @@ void main() {
     expect(selected, 2);
   });
 
+  testWidgets(
+    'the early backwards swipe waits for Home to restore its origin from provisional page zero',
+    (tester) async {
+      final controller = PageController();
+      addTearDown(controller.dispose);
+      final committed = <int>[];
+      var buffered = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AvatarMediaPages(
+            controller: controller,
+            index: 1,
+            itemCount: 2,
+            takeStartupSteps: () {
+              if (!buffered) return null;
+              buffered = false;
+              return [-1];
+            },
+            canReplayStartupStep: (from, to) => true,
+            onSettled: committed.add,
+            itemBuilder: (_, page) => Text('Avatar $page'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(buffered, isTrue);
+      expect(controller.page, 0);
+      controller.jumpToPage(1);
+      await tester.pumpAndSettle();
+      expect(buffered, isFalse);
+      expect(committed, [0]);
+      expect(controller.page, 0);
+    },
+  );
+
+  testWidgets(
+    'a buffered backwards drag survives inserting the predecessor before the restored Home card',
+    (tester) async {
+      final count = ValueNotifier(1);
+      final controller = PageController();
+      addTearDown(count.dispose);
+      addTearDown(controller.dispose);
+      var buffered = true;
+      final settled = <int>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ValueListenableBuilder<int>(
+            valueListenable: count,
+            builder: (_, length, _) => AvatarMediaPages(
+              controller: controller,
+              index: length - 1,
+              itemCount: length,
+              awaitingPreviousPage: length == 1,
+              takeStartupSteps: () {
+                if (!buffered) return null;
+                buffered = false;
+                return [-1];
+              },
+              canReplayStartupStep: (from, to) => true,
+              onSettled: settled.add,
+              itemBuilder: (_, page) => Text('Avatar $page'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(buffered, isFalse);
+      count.value = 2;
+      await tester.pump();
+      // The confirmed predecessor is now page zero. The visible origin moves
+      // to page one only when Home restores its controller after this layout.
+      expect(controller.page, 0);
+      controller.jumpToPage(1);
+      await tester.pumpAndSettle();
+      expect(controller.page, 0);
+      expect(settled, [0]);
+    },
+  );
+
+  for (final step in [-1, 1]) {
+    testWidgets(
+      'a recorded Home swipe ($step) keeps its origin until the target video is ready',
+      (tester) async {
+        final ready = ValueNotifier(false);
+        final controller = PageController(initialPage: 1);
+        addTearDown(ready.dispose);
+        addTearDown(controller.dispose);
+        var queued = true;
+        final visiblePages = <int>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ValueListenableBuilder<bool>(
+              valueListenable: ready,
+              builder: (_, canPlay, _) => AvatarMediaPages(
+                controller: controller,
+                index: 1,
+                itemCount: 3,
+                takeStartupSteps: () {
+                  if (!queued) return null;
+                  queued = false;
+                  return [step];
+                },
+                canReplayStartupStep: (from, to) =>
+                    from == 1 && to == 1 + step && canPlay,
+                onVisiblePageChanged: visiblePages.add,
+                onSettled: (_) {},
+                itemBuilder: (_, page) => Center(child: Text('Avatar $page')),
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(controller.page, 1);
+        expect(visiblePages, isEmpty);
+        ready.value = true;
+        await tester.pumpAndSettle();
+        expect(controller.page, 1 + step);
+        expect(visiblePages, [1 + step]);
+      },
+    );
+  }
+
   for (final input in ['startup', 'wheel', 'drag']) {
     testWidgets(
       'a $input swipe at the provisional end reaches the confirmed neighbor',
@@ -330,6 +452,119 @@ void main() {
         await tester.pumpAndSettle();
         expect(controller.page, 2);
         expect(selected, 2);
+      },
+    );
+  }
+
+  testWidgets(
+    'a first owner favorite swipe survives delayed confirmation and plays once',
+    (tester) async {
+      const current = 'private-owner';
+      const candidates = ['earlier', current, 'next', 'later'];
+      final rows = ValueNotifier<List<String>>([current]);
+      addTearDown(rows.dispose);
+      var buffered = true;
+      final selected = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ValueListenableBuilder<List<String>>(
+            valueListenable: rows,
+            builder: (_, confirmed, _) {
+              const card = Text(current);
+              if (buffered &&
+                  favoriteSwipeOrderPending(candidates, current, confirmed)) {
+                return card;
+              }
+              final index = confirmed.indexOf(current);
+              return FavoriteMediaPages(
+                key: ValueKey(index),
+                index: index,
+                ids: confirmed,
+                portrait: (_) => null,
+                takeStartupSteps: () {
+                  if (!buffered) return null;
+                  buffered = false;
+                  return [1];
+                },
+                onSelected: selected.add,
+                child: card,
+              );
+            },
+          ),
+        ),
+      );
+      // The next row arrives first. Replaying now would lose the gesture when
+      // the preceding row moves the owner's card from page zero to one.
+      rows.value = [current, 'next'];
+      await tester.pumpAndSettle();
+      expect(buffered, isTrue);
+      rows.value = ['earlier', current, 'next'];
+      await tester.pumpAndSettle();
+      expect(selected, ['next']);
+      rows.value = candidates;
+      await tester.pumpAndSettle();
+      expect(selected, ['next']);
+    },
+  );
+
+  for (final input in ['startup', 'wheel', 'drag']) {
+    testWidgets(
+      'a $input reverse swipe survives a private Home reload before its predecessor arrives',
+      (tester) async {
+        final ready = ValueNotifier(false);
+        final controller = PageController();
+        addTearDown(ready.dispose);
+        addTearDown(controller.dispose);
+        var startup = input == 'startup';
+        var selected = 0;
+        var relocated = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ValueListenableBuilder<bool>(
+              valueListenable: ready,
+              builder: (_, confirmed, _) {
+                if (confirmed && !relocated) {
+                  relocated = true;
+                  selected =
+                      1; // The same private ID now has a public predecessor.
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => controller.jumpToPage(1),
+                  );
+                }
+                return AvatarMediaPages(
+                  controller: controller,
+                  index: selected,
+                  itemCount: confirmed ? 3 : 2,
+                  awaitingPreviousPage: !confirmed,
+                  takeStartupSteps: () {
+                    if (!startup) return null;
+                    startup = false;
+                    return [-1];
+                  },
+                  onSettled: (index) => selected = index,
+                  itemBuilder: (_, i) => Text('Avatar $i'),
+                );
+              },
+            ),
+          ),
+        );
+        if (input == 'wheel') {
+          await tester.sendEventToBinding(
+            const PointerScrollEvent(
+              position: Offset(300, 250),
+              scrollDelta: Offset(0, -62),
+            ),
+          );
+        } else if (input == 'drag') {
+          await tester.dragFrom(const Offset(300, 350), const Offset(0, 90));
+        }
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pumpAndSettle();
+        expect(controller.page, 0);
+        ready.value = true;
+        await tester.pumpAndSettle();
+        expect(controller.page, 0);
+        expect(selected, 0);
       },
     );
   }

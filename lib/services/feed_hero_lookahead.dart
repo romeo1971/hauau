@@ -1,13 +1,47 @@
 import 'dart:async';
 
-/// The visible card already owns its medium. Reserve the following five slots
-/// in the order in which the user can actually swipe.
-const feedHeroLookahead = 5;
+/// The current card and the next reachable cards share one five-card window.
+const feedHeroCardCount = 5;
+const feedHeroLookahead = feedHeroCardCount - 1;
 
 Iterable<T> upcomingFeedHeroes<T>(List<T> rows, int selected) =>
     selected < 0 || selected >= rows.length
     ? Iterable<T>.empty()
     : rows.skip(selected + 1).take(feedHeroLookahead);
+
+/// Keep all neighbours of a short Home feed warm in both swipe directions.
+Iterable<T> homeFeedNeighbors<T>(List<T> rows, int selected) sync* {
+  if (selected < 0 || selected >= rows.length) return;
+  final ahead = upcomingFeedHeroes(rows, selected);
+  yield* ahead;
+  for (
+    int i = selected - 1, slots = feedHeroLookahead - ahead.length;
+    i >= 0 && slots > 0;
+    i--, slots--
+  ) {
+    yield rows[i];
+  }
+}
+
+int privateFeedMediaIndex(
+  List media,
+  String? saved, {
+  bool? photos,
+  bool home = false,
+}) {
+  final index = media.indexWhere((item) => item['key'] == saved);
+  if (index >= 0 &&
+      (photos == null ||
+          media[index]['type'] == (photos ? 'image' : 'video'))) {
+    return index;
+  }
+  if (photos != null || home) {
+    final type = photos == true ? 'image' : 'video';
+    final matching = media.indexWhere((item) => item['type'] == type);
+    if (matching >= 0) return matching;
+  }
+  return index < 0 ? 0 : index;
+}
 
 /// A changed source, viewer, or choice is a new key. Late metadata responses
 /// must consult their lease before starting a media request.
@@ -15,7 +49,7 @@ class FeedHeroWindow<K> {
   final _active = <K, FeedHeroLease>{};
 
   void update(Iterable<K> keys, Future<void> Function(K, FeedHeroLease) load) {
-    final wanted = keys.take(feedHeroLookahead).toSet();
+    final wanted = keys.take(feedHeroCardCount).toSet();
     for (final key
         in _active.keys.where((key) => !wanted.contains(key)).toList()) {
       _active.remove(key)!.release();

@@ -887,7 +887,7 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         } catch (_) {}
       }
       if (avatarId.isEmpty) {
-        final avatars = await AvatarService().getUserAvatars();
+        final avatars = await AvatarService().getUserAvatars(limit: 1);
         if (!_currentLoad(generation) || avatars.isEmpty) return;
         avatarId = avatars.first.id;
       }

@@ -434,3 +434,41 @@ Nach Rücknahme der vorherigen Home-Player-Änderung behält Home den Player der
 Vor der Korrektur zeigten beide Textfelder beim Wischen zwischen „sichtbarkeit“ und „Wischtest“ kurz leeren Text. Auf Home lagen zwischen der leeren Messung und der erneuten Anzeige je nach Wischrichtung 11 oder 16 ms. Der Feed hält jetzt serverbestätigte Zählerstände der erreichbaren Nachbarn bereit. Beim Einrasten verwendet die Anzeige die beiden Zahlen des Zielavatars, bis seine laufende Abfrage übernimmt.
 
 Im offenen lokalen Codex-Browser wurden als Testmitglied die Wechsel „sichtbarkeit“ ↔ „Wischtest“ und „Wischtest“ ↔ „passwort“ geprüft. Bei den wiederholten Wechseln blieben die beiden Nullen über das Einrasten hinweg sichtbar. Ein separater Darstellungstest prüft unterscheidbare Werte (17/3 und 2/8), eine aktuelle Änderung auf 2/9 und den Rückwechsel.
+
+#### Home-Wischen mit drei Avataren am 10. Dezember 2026
+
+Der Vergleich mit GO LIVE 0.1 (`f14ea421`) ergab dieselbe Gestenerkennung. Im lokalen Codex-Browser wurde auf `127.0.0.1:8080/#/home` der Weg zwischen zwei öffentlichen Karten und einer privaten Besitzerkarte geprüft. Die private Karte ließ sich zusätzlich über ihr Porträt in „Meine Avatare“ öffnen. Beim Rückweg über „Startseite“ war das gewählte Video sichtbar.
+
+Im lokalen Build `4065206021` spielte das Video der privaten Karte beim warmen Wischen von Struppi nach 105 ms bei der gemerkten Position von 2,37 s. Beim Wischen unmittelbar nach einem Refresh war der private Player nach 1,56 s im sichtbaren Bereich. Nach 1,71 s lief das Video. In den früheren Aufnahmen dieses Übergangs war Struppis Foto mit seinem roten Herz und dem Zählerstand 1 zu sehen. Diese Zeiten sind einzelne lokale Beobachtungen.
+
+Bei der privaten Karte blieb beim Umschalten vom Video zum Foto der pausierte Videoframe sichtbar, bis das Foto erschien. In der Gegenrichtung blieb das Foto sichtbar, bis das gewählte Video spielte. Zum Abschluss wurde die Fotoauswahl vom Beginn der Gegenprobe wiederhergestellt.
+
+Auf der öffentlichen Karte mit dem Parkvideo ließ sich das Herz entfernen und wieder setzen. Herz und Zähler zeigten danach wieder den ursprünglichen Stand von einem Like. Im getrennten Gast-Tab auf `localhost:8080/#/explore` spielte das Parkvideo beim Zurückwischen von Struppi bereits während der Bewegung.
+
+36 Flutter-Tests und 71 JavaScript-Tests für diese Abläufe bestanden. Der gesonderte Zugangstest im Firebase-Emulator brach für einen privaten Avatar ohne Passwort bei seiner früheren Erwartung `guest` ab. Der aktuelle Gastgalerie-Zugang antwortet in diesem Fall mit `granted` und dem Merkmal `guest: true`. Ein fremdes Mitgliedskonto und der Passwortwechsel während einer Geste wurden in diesem Durchlauf nicht im Browser geprüft.
+
+#### Wiederherstellung des Home-Wischens aus GO LIVE 0.1
+
+`vertical_media_feed.dart` und `guest_reload_video_web.dart` stimmen bytegenau mit `f14ea421` überein. Home übernimmt beim Einrasten wieder synchron die Zielkarte und ihren bereits sichtbaren privaten Medieninhalt. Das öffentliche Video verwendet das Galerieporträt nicht mehr als Poster. Beim Verlassen merkt sich Home die zuvor angezeigte private Datei auch dann, wenn Flutter ihre Ansicht bereits aus dem Dokument entfernt hat. Die erneute Anzeige ist an Konto, Freigabe und Dateigeneration gebunden.
+
+Im angemeldeten lokalen Browser (Build `640711177`) lief nach dem Wischen von Struppi zu „latex Omi“ das ausgewählte Parkvideo. Beim Zurückwischen zu „lümmelmann“ und sofortigen Neuladen zeigten die aufgenommenen Bilder durchgehend das ausgewählte private Foto. Der erste aufnehmbare Bildschirm nach dem Neuladen kann zeitlich nach dem ersten vom Browser gezeichneten Bild liegen. Auf der privaten Startansicht erschienen die Zähler erst beim Übergang zur interaktiven Karte. Bei Struppi war das Herz beim ersten Rückweg nach dem Neuladen kurz als Umriss zu sehen und wurde anschließend rot.
+
+30 gezielte Flutter-Tests und 72 JavaScript-Tests bestanden. Der Vergleich der beiden wiederhergestellten Dateien und die visuelle Prüfung betrafen den lokalen Build.
+
+#### Gegenprobe mit den drei vorhandenen Avataren im Build 1719268961
+
+Verglichen wurde der Arbeitsstand mit GO LIVE 0.1 vom 10. Dezember (`f14ea421`). Die vertikale Geste und der Web-Player für das wiederaufgenommene Video entsprechen dem Release. Beim Einrasten übernimmt Home die gewählte Karte. Für den privaten Besitzerzugriff kann Home die bereits bestätigte Galerie verwenden, während die Liste der eigenen Avatare noch lädt. Ältere offene Tabs mit einem noch aktiven Medien-Worker aus GO LIVE 0.1 können ihn wiederverwenden. Der private Medienzugriff bleibt an Konto, Freigabe und Dateigeneration gebunden.
+
+Im angemeldeten Browser war „lümmelmann“ unter „Meine Avatare“ als privat gekennzeichnet und über sein Porträt erreichbar. Auf Home zeigte die Aufnahme 311 ms nach Beginn des Wischens von Struppi zu „lümmelmann“ dessen ausgewähltes Video und ein weißes Herz mit 0. Auf der privaten Karte wurde neu geladen. Die erste verfügbare Aufnahme nach 758 ms zeigte wieder das Video. Eine spätere Aufnahme zeigte die fortgeschrittene Wiedergabe. Die Zeit bis zur ersten Aufnahme erlaubt keine Aussage über jeden früheren Frame. Beim anschließenden Wischen zu „latex Omi“ über Struppi war auf der ersten aufgenommenen Zielkarte das ausgewählte Parkvideo zu sehen.
+
+Beim vorangegangenen Test zeigte Struppi auf dem ersten Rückweg nach einem privaten Refresh kurz ein leeres Herz bei einem Zählerstand von 1. Das Vorladen beruhte auf dem gemeinsamen Zähler. Home lädt jetzt für die Karten im Wischbereich auch das persönliche Herz des angemeldeten Kontos aus dessen eigenem Firestore-Dokument. Bei drei Avataren umfasst dieser Bereich alle drei. In der Gegenprobe erschien Struppi mit rotem Herz und 1. Das Herz bei „latex Omi“ ließ sich entfernen und wieder setzen. Der bestätigte Zähler wechselte von 1 auf 0 und zurück auf 1. Dabei trat keine Pending-Fehlermeldung auf.
+
+62 aktuelle Flutter-Tests und 91 aktuelle JavaScript-Tests bestanden. Von 68 separat aus dem Release übernommenen JavaScript-Tests bestanden unverändert 66. Zwei isolierte Testumgebungen enthielten die inzwischen verwendete Startfreigabe bzw. den Browser-Aufruf `requestAnimationFrame` nicht. Mit diesen beiden Ergänzungen in der temporären Testumgebung bestanden alle 68 ursprünglichen Prüferwartungen. Die Abnahme erfolgte im lokalen Web-Build.
+
+#### Foto-/Videoschalter auf Home am 11. Dezember 2026
+
+Auf `/#/home` wurde im angemeldeten lokalen Browser der obere Foto-/Videoschalter mit der privaten Besitzerkarte „lümmelmann“ betätigt. Vor der Korrektur im Build `1719268961` war nach 308 ms noch das bisherige Video zu sehen. Nach 859 ms zeigte die Aufnahme das Foto. In Gegenrichtung war nach 293 ms noch das Foto zu sehen und nach 828 ms das Video. Auf der öffentlichen Karte „latex Omi“ zeigten die ersten Aufnahmen beim Wechsel in beiden Richtungen bereits das gewählte Medium.
+
+Die private Galerie hält unter derselben Freigabe neben dem gewählten Medium das Ziel des Schalters bereit. Das verborgene Video pausiert. Erst die Wahl im Vordergrund setzt die für den Refresh gemerkte Datei. Im lokalen Build `2094400729` zeigte bei „lümmelmann“ die erste Aufnahme nach dem Klick das gewählte Foto nach 310 ms bzw. das gewählte Video nach 293 ms. Eine spätere Aufnahme zeigte die laufende Wiedergabe. Die Zeiten geben die Aufnahmezeitpunkte an. Nach dem Wechsel zum Foto und Neuladen war wieder das Foto zu sehen. Anschließend wurde über denselben Schalter die ursprüngliche Videoauswahl wiederhergestellt.
+
+35 Flutter-Tests und 79 JavaScript-Tests für Medienwechsel, Freigabe und Rückkehr bestanden. Der Browsertest verwendete bereits geladene Medien. Die Dauer eines erstmaligen Downloads wurde nicht gemessen.

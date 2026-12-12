@@ -34,6 +34,7 @@ class AuthScreen extends StatefulWidget {
   final bool showForm;
   static const votePrompt = 'feed.signInToLike';
   static const avatarMenuEntry = 'avatar-menu';
+  static const discoverySignIn = 'explore-menu';
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
@@ -121,7 +122,7 @@ class _AuthScreenState extends State<AuthScreen> {
       User? user,
     ) {
       if (user != null && !user.isAnonymous) _releaseDiscovery();
-      if (!mounted || (widget.fromFeed && _authService.pendingSignIn != null)) {
+      if (!mounted || (widget.fromFeed && AuthService.pendingSignIn != null)) {
         return;
       }
       if (user != null && (!widget.fromFeed || !user.isAnonymous)) {

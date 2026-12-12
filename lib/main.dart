@@ -622,6 +622,7 @@ class HauauApp extends StatelessWidget {
               if (name == '/sign-in') {
                 const signIn = PasswordGate(child: FeedSignInScreen());
                 if (settings.arguments == AuthScreen.votePrompt ||
+                    settings.arguments == AuthScreen.discoverySignIn ||
                     settings.arguments == AuthScreen.avatarMenuEntry) {
                   // Keep the avatar mounted behind the existing form in both directions.
                   return PageRouteBuilder<void>(
@@ -652,12 +653,12 @@ class HauauApp extends StatelessWidget {
                     settings: settings,
                     transitionDuration: Duration.zero,
                     reverseTransitionDuration: Duration.zero,
-                    pageBuilder: (_, _, _) => screen,
+                    pageBuilder: (_, _, _) => AuthGate(publicFeed: screen),
                   );
                 }
                 return MaterialPageRoute(
                   settings: settings,
-                  builder: (_) => screen,
+                  builder: (_) => AuthGate(publicFeed: screen),
                 );
               }
               final section = _ownerSections[uri.path];
@@ -699,6 +700,21 @@ class HauauApp extends StatelessWidget {
                 'feed',
                 final id,
               ] when id.isNotEmpty && !id.contains('/')) {
+                if (uri.queryParameters['from'] == 'favorites' ||
+                    uri.queryParameters['view'] == 'owner') {
+                  // Previous builds bookmarked list selections as single cards.
+                  return PageRouteBuilder<void>(
+                    settings: const RouteSettings(name: '/home'),
+                    transitionDuration: Duration.zero,
+                    reverseTransitionDuration: Duration.zero,
+                    pageBuilder: (_, _, _) => PasswordGate(
+                      child: HomeNavigationScreen(
+                        initialHomeAvatarId: id,
+                        writeMemberAddress: true,
+                      ),
+                    ),
+                  );
+                }
                 return publicFeedRoute(settings, id);
               }
               if (uri.path == '/avatar-chat') {

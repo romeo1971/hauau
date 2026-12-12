@@ -8,10 +8,11 @@ const script = file => fs.readFileSync(path.join(__dirname, '../../web', file), 
 const binding = {build:'release-test', sdk:'12.19.0', options:{projectId:'test', appId:'app'}};
 const scope = {project:'test', uid:'owner', login:1000};
 
-function page() {
+function page(storage = new Map()) {
   const ports = [];
   const context = {
     URL, crypto, document:{baseURI:'https://example.invalid/'}, setTimeout, clearTimeout,
+    localStorage:{getItem:key=>storage.get(key) ?? null,setItem:(key,value)=>storage.set(key,value)},
     SharedWorker: class {
       constructor() {
         this.port = {sent:[], postMessage(m){ this.sent.push(m); }, close(){}};
@@ -57,6 +58,68 @@ test('permission errors and unsupported worker sessions before UI attachment do 
   }
 });
 
+test('Flutter adopts the confirmed favorite page after its header removes the HTML view', () => {
+  const {bridge,ports} = page();
+  const selected = {...scope,favoriteIds:['on-page']};
+  const releaseHtml = bridge.listen(binding,selected,()=>{});
+  ports[0].onmessage({data:{rows:'[{"id":"on-page"}]'}});
+  releaseHtml(1000);
+  assert.notEqual(ports[0].sent.at(-1),'stop');
+  const rows = [];
+  const releaseFlutter = bridge.listen(binding,selected,(kind,data)=>rows.push([kind,data]));
+  assert.deepEqual(rows,[['rows','[{"id":"on-page"}]']]);
+  assert.equal(ports.length,1);
+  releaseFlutter();
+  assert.equal(ports[0].sent.at(-1),'stop');
+});
+
+test('a favorite-only owner worker watches the selected IDs and resumes the same bounded page', () => {
+  const user = {uid:scope.uid,metadata:{lastSignInTime:new Date(scope.login).toISOString()}};
+  const auth = {currentUser:user,onAuthStateChanged(fn){fn(this.currentUser);return ()=>{};}};
+  const lists = [], shape = [];
+  const query = {where(field,op,value){shape.push([field,op,value]);return this;},
+    orderBy(){assert.fail('favorite pages must not start the management-list query');},
+    onSnapshot(_,deliver){lists.push(deliver);return ()=>{};}};
+  const db = {collection:()=>query,loadBundle(){assert.fail('full management bundle requested');}};
+  const context = {URL,setTimeout,clearTimeout,importScripts(){},location:{href:'https://example.invalid/worker?sdk=12.19.0'},
+    firebase:{initializeApp:options=>({options,auth:()=>auth,firestore:()=>db}),
+      firestore:{FieldPath:{documentId:()=>'__name__'}}}};
+  context.self = context;
+  vm.runInNewContext(script('owner-avatar-worker.js'),context);
+  function connect(ids, field = 'favoriteIds') {
+    const port={messages:[],postMessage(m){this.messages.push(m);},close(){}};
+    context.onconnect({ports:[port]});
+    port.onmessage({data:{...scope,options:binding.options,[field]:ids}});
+    return port;
+  }
+  const first = connect(['mine','another']);
+  assert.deepEqual(shape,[['userId','==',scope.uid],['__name__','in',['mine','another']]]);
+  lists[0]({docs:[{id:'mine',data:()=>({userId:scope.uid,firstName:'Only me'})}],metadata:{}});
+  first.onmessage({data:'retainFavorites'});
+  const reload = connect(['mine','another']);
+  assert.equal(lists.length,1);
+  assert.equal(JSON.parse(reload.messages.at(-1).rows)[0].id,'mine');
+  reload.onmessage({data:'retainFavorites'});
+  const replaced = connect(['second-page']);
+  assert.equal(lists.length,2);
+  assert.equal(replaced.messages.some(msg=>msg?.rows),false);
+  lists[1]({docs:[],metadata:{}});
+  assert.equal(replaced.messages.at(-1).rows,'[]');
+  replaced.onmessage({data:'stop'});
+  assert.deepEqual(connect(Array.from({length:11},(_,i)=>'id'+i)).messages,['fallback']);
+  assert.equal(lists.length,2);
+  assert.deepEqual(connect(['1','2','3','4','5'],'ownerPageIds').messages,['fallback']);
+  const page = connect(['3','9'],'ownerPageIds');
+  assert.equal(lists.length,3);
+  assert.deepEqual(shape.at(-1),['__name__','in',['3','9']]);
+  lists[2]({docs:[],metadata:{}});
+  page.onmessage({data:'retainFavorites'});
+  const resumed = connect(['3','9'],'ownerPageIds');
+  assert.equal(lists.length,3);
+  assert.equal(resumed.messages.at(-1).rows,'[]');
+  resumed.onmessage({data:'stop'});
+});
+
 test('worker requests a new server snapshot and rejects cache, pending writes and stale owner callbacks', () => {
   const user = {uid:scope.uid,metadata:{lastSignInTime:new Date(scope.login).toISOString()}};
   const auth = {currentUser:user,onAuthStateChanged(fn){this.notify=fn;return ()=>{};}};
@@ -64,10 +127,11 @@ test('worker requests a new server snapshot and rejects cache, pending writes an
   const query = {
     where(field,op,uid){assert.deepEqual([field,op,uid],['userId','==',scope.uid]);return this;},
     orderBy(field,dir){assert.deepEqual([field,dir],['createdAt','desc']);return this;},
+    limit(n){assert.equal(n,5);return this;},
     onSnapshot(_,fn){const item={fn,closed:false};listeners.push(item);return ()=>{item.closed=true;};}
   };
   const db = {collection(name){assert.equal(name,'avatars');return query;}};
-  const context = {URL,importScripts(){},location:{href:'https://example.invalid/worker?sdk=12.19.0'},
+  const context = {URL,setTimeout,clearTimeout,importScripts(){},location:{href:'https://example.invalid/worker?sdk=12.19.0'},
     firebase:{initializeApp:options=>({options,auth:()=>auth,firestore:()=>db})}};
   context.self=context;
   vm.runInNewContext(script('owner-avatar-worker.js'),context);
@@ -119,6 +183,87 @@ test('a different sign-in cannot receive a prepared response for the previous ow
   cancel();
 });
 
+test('only the requesting head ports receive a page of confirmed favorites from the same live profile', () => {
+  const user = {uid:scope.uid,metadata:{lastSignInTime:new Date(scope.login).toISOString()}};
+  const auth = {currentUser:user,onAuthStateChanged(fn){this.changed=fn;fn(user);return ()=>{};}};
+  let profile,rows,profileReads=0,rowReads=0,stops=0;
+  const query = {where(){return this;},orderBy(){return this;},limit(n){assert.equal(n,5);return this;},
+    onSnapshot(_,fn){rowReads++;rows=fn;return ()=>stops++;}};
+  const db = {collection:name=>name==='avatars' ? query : {doc(uid){assert.equal(uid,scope.uid);return {
+    onSnapshot(_,fn){profileReads++;profile=fn;return ()=>stops++;}
+  };}}};
+  const ctx = {URL,setTimeout,clearTimeout,importScripts(){},location:{href:'https://example.invalid/worker?sdk=12.19.0'},
+    firebase:{initializeApp:options=>({options,auth:()=>auth,firestore:()=>db}),firestore:{}}};
+  ctx.self=ctx;
+  vm.runInNewContext(script('owner-avatar-worker.js'),ctx);
+  const connect = (extra={})=>{
+    const port={messages:[],postMessage(m){this.messages.push(m);},close(){}};
+    ctx.onconnect({ports:[port]});
+    port.onmessage({data:{...scope,sharedHead:true,options:binding.options,...extra}});
+    return port;
+  };
+  const head=connect(), first=connect({includeOwnerProfile:true,favoritePage:0});
+  const selection=port=>JSON.parse(JSON.stringify(port.messages.at(-1)?.favoritePage ?? null));
+  const names=['z','a','dup','dup','/invalid','','\u{10000}','\uE000','one','two',false,'last','end'];
+  const publish=(ids,metadata={})=>profile({metadata,data:()=>({favoriteAvatarIds:ids,isOnboarded:true})});
+  publish(names);
+  assert.deepEqual(selection(first),{page:0,pages:2,ids:['a','dup','one','two','z','\uE000','\u{10000}']});
+  assert.equal(first.messages.at(-1).rows,undefined);
+  assert.equal(selection(head),null);
+  const last=connect({includeOwnerProfile:true,favoritePage:25});
+  assert.deepEqual(selection(last),{page:1,pages:2,ids:['end','last']});
+  rows({docs:[],metadata:{}});
+  assert.equal(first.messages.at(-1).rows,'[]');
+  for (const metadata of [{fromCache:true},{hasPendingWrites:true}]) {
+    publish(['unconfirmed'],metadata);
+    for (const reader of [first,last]) assert.equal(selection(reader),null);
+    assert.equal(head.messages.at(-1).rows,'[]');
+  }
+  publish(['left']);
+  assert.deepEqual(selection(last),{page:0,pages:1,ids:['left']});
+  last.onmessage({data:{needOwnerProfile:true,favoritePage:null}});
+  publish([]);
+  assert.deepEqual(selection(first),{page:0,pages:0,ids:[]});
+  assert.equal(selection(last),null);
+  assert.equal(head.messages.some(m=>m?.favoritePage),false);
+  for (const changed of [{login:2000},{uid:'other'}]) {
+    assert.deepEqual(connect({...changed,includeOwnerProfile:true,favoritePage:0}).messages,['fallback']);
+  }
+  auth.currentUser=null;
+  auth.changed(null);
+  publish(['late']);
+  for (const reader of [head,first,last]) assert.equal(reader.messages.at(-1),'fallback');
+  assert.deepEqual([profileReads,rowReads,stops],[1,1,2]);
+});
+
+test('favorite page interest upgrades the current port and is removed when its last requesting reader leaves', () => {
+  const {bridge,ports}=page();
+  const hold=bridge.listen(binding,scope,()=>{});
+  ports[0].onmessage({data:{rows:'[]',ownerProfile:{onboarded:true}}});
+  const asked={...scope,includeOwnerProfile:true,favoritePage:2}, received=[];
+  const visible=bridge.listen(binding,asked,(state)=>received.push(state));
+  const incoming=(request,selection,rows)=>ports[0].onmessage({data:{ownerProfile:{onboarded:true},rows,
+    favoritePageRequest:request,favoritePage:selection}});
+  assert.equal(ports.length,1);
+  assert.equal(ports[0].sent.at(-1).favoritePage,2);
+  const selected={page:0,pages:1,ids:['a']};
+  incoming(1,selected);
+  assert.equal(bridge.favoritePage(scope),undefined);
+  assert.equal(received.at(-1),'pending');
+  incoming(2,selected);
+  assert.equal(received.at(-1),'page');
+  assert.deepEqual(bridge.favoritePage(scope),selected);
+  assert.equal(bridge.favoritePage({...scope,login:2000}),undefined);
+  incoming(2,selected,'[]');
+  assert.equal(received.at(-1),'rows');
+  visible();
+  assert.equal(ports[0].sent.at(-1).favoritePage,null);
+  incoming(2,selected,'[]');
+  assert.equal(bridge.favoritePage(scope),undefined);
+  hold();
+  assert.equal(ports[0].sent.at(-1),'stop');
+});
+
 test('Firestore timestamps and a user field with the transport tag survive serialization', () => {
   const context={URL,importScripts(){},location:{href:'https://example.invalid/worker?sdk=12.19.0'}};
   context.self=context;
@@ -133,15 +278,61 @@ test('Firestore timestamps and a user field with the transport tag survive seria
 });
 
 test('cold authentication setup creates no query until the signed-in page supplies its owner', () => {
-  const {bridge, ports} = page();
-  bridge.warm(binding);
-  assert.equal(ports[0].sent.length,1);
-  assert.equal(ports[0].sent[0].warm,true);
-  const stop = bridge.listen(binding, scope, ()=>{});
-  assert.equal(ports.length,1);
-  assert.equal(ports[0].sent.length,2);
-  assert.equal(ports[0].sent[1].uid,scope.uid);
-  stop();
+  for (const remembered of [false,true]) {
+    const storage = new Map();
+    if (remembered) storage.set('hauau.profile.login.'+scope.project,JSON.stringify({...scope,member:true}));
+    const {bridge, ports} = page(storage);
+    bridge.warm(binding);
+    assert.equal(ports.length,remembered ? 1 : 0);
+    if (remembered) {
+      assert.equal(ports[0].sent.length,1);
+      assert.equal(ports[0].sent[0].warm,true);
+      assert.equal(ports[0].sent[0].uid,undefined);
+    }
+    const stop = bridge.listen(binding, scope, ()=>{});
+    assert.equal(ports.length,1);
+    assert.equal(ports[0].sent.filter(m=>m.uid===scope.uid).length,1);
+    stop();
+  }
+});
+
+test('pressing My Avatars after a Favorites reload shares current rows with Flutter and releases a cancelled press', () => {
+  const start = script('avatar-list-start.js');
+  for (const adopt of [true,false]) {
+    const {bridge,ports} = page();
+    const nav = {}, timers = [];
+    let viewer = null;
+    const ctx = {nav,document:{},route:()=>'#/favorites',navigator:{onLine:true},passwordAccepted:()=>true,
+      window:{hauauAvatarViewer:()=>JSON.stringify(viewer),hauauAvatarConnection:bridge},
+      releaseConfig:binding,json:JSON.parse,cachedPart:()=>({onboarded:true}),reloadWindowMs:5000,
+      setTimeout:fn=>timers.push(fn),clearTimeout(){},queueMicrotask:fn=>fn()};
+    const sameScope=start.match(/^  const sameScope = .*;$/m)[0];
+    vm.runInNewContext('let ownerTabPreview,ownerFavoriteEntry,host,liveListRequired;\n'+sameScope+'\n'+
+      start.slice(start.indexOf('  function stopOwnerTabPreview('),start.indexOf('  nav.onclick')),ctx);
+    const press = hash => nav.onpointerdown({target:{closest:()=>({hash})}});
+    press('#/avatar-list');
+    viewer=scope;
+    press('#/home');
+    assert.equal(ports.length,0);
+    press('#/avatar-list');
+    assert.equal(ports.length,1);
+    assert.equal(ports[0].sent[0].uid,scope.uid);
+    ports[0].onmessage({data:{rows:'[{"id":"current"}]'}});
+    ctx.prepareOwnerTab({hash:'#/avatar-list'});
+    assert.equal(ports[0].sent.length,1);
+    let stop;
+    if (adopt) {
+      const received=[];
+      stop=bridge.listen(binding,scope,(state,rows)=>received.push([state,rows]));
+      assert.deepEqual(received,[['rows','[{"id":"current"}]']]);
+      ports[0].onmessage({data:{rows:'[]'}});
+      assert.deepEqual(received.at(-1),['rows','[]']);
+    }
+    timers.forEach(fn=>fn());
+    assert.equal(bridge.rows(scope),adopt ? '[]' : undefined);
+    stop?.();
+    assert.equal(ports[0].sent.at(-1),'stop');
+  }
 });
 
 test('cold startup promotes the warm connection once, then Flutter adopts the same query', () => {
@@ -182,6 +373,7 @@ test('cold query seeds the live watch with the server read time and all returned
         assert.equal(options.headers.Authorization, 'Bearer fixture');
         const {structuredQuery:q} = JSON.parse(options.body);
         assert.equal(q.where.fieldFilter.value.stringValue, user.uid);
+        assert.equal(q.limit,5);
         assert.deepEqual(q.orderBy, [{field:{fieldPath:'createdAt'},direction:'DESCENDING'}]);
         return {ok:true, json:async () => result};
       }};

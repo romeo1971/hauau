@@ -6,6 +6,9 @@ import 'package:flutter/foundation.dart';
 import '../models/avatar_data.dart';
 import 'firebase_storage_service.dart';
 import 'owner_start_session.dart';
+import 'owner_avatar_pager.dart';
+export 'owner_avatar_pager.dart' show OwnerAvatarPager, OwnerAvatarPage;
+import 'public_avatar_service.dart' show PublicAvatarService;
 import 'account_profile_documents.dart';
 import 'avatar_guide_draft.dart';
 import '../web/web_helpers.dart' as web;
@@ -19,6 +22,8 @@ class AvatarService {
 
   final FirebaseAuth _auth = FirebaseAuth.instance;
   final FirebaseFirestore _fs = FirebaseFirestore.instance;
+  OwnerAvatarPager ownerListPages(OwnerLogin owner) =>
+      firestoreOwnerAvatarPager(_fs, owner);
 
   CollectionReference<Map<String, dynamic>> get _avatarsCollection =>
       _fs.collection('avatars');
@@ -40,9 +45,9 @@ class AvatarService {
         .map((doc) => doc.data()?[_guideField] as String?)
         .distinct()
         .handleError((Object error, StackTrace stack) {
-          session?.clear(
-            keepListPortraits: AccountProfileDocuments.isTransientError(error),
-          );
+          if (!AccountProfileDocuments.isTransientError(error)) {
+            session?.invalidateProfile();
+          }
           Error.throwWithStackTrace(error, stack);
         });
   }
@@ -148,10 +153,17 @@ class AvatarService {
       const server = GetOptions(source: Source.server);
       final previous =
           (await profile.get(server)).data()?[_guideField] as String?;
-      final owned = await _ownedAvatars(user.uid).get(server);
-      final avatars = owned.docs.map((doc) => AvatarData.fromMap(doc.data()));
-      if (openGuide(avatars, previous) != null) {
-        throw const AvatarGuideInProgress();
+      final owner = ownerLoginFor(user);
+      if (owner == null || owner != currentOwnerLogin()) {
+        throw StateError('Owner session changed');
+      }
+      final pager = ownerListPages(owner);
+      try {
+        if (await pager.findPendingGuide(previous) != null) {
+          throw const AvatarGuideInProgress();
+        }
+      } finally {
+        pager.dispose();
       }
 
       final now = DateTime.now();
@@ -264,7 +276,6 @@ class AvatarService {
       final created = await _fs.runTransaction((tx) async {
         final active = (await tx.get(profile)).data()?[_guideField];
         if (active != null && active != previous) return false;
-        session?.clear();
         tx.set(_avatarsCollection.doc(avatarId), payload);
         tx.set(profile, {
           _guideField: avatarId,
@@ -274,6 +285,9 @@ class AvatarService {
         return true;
       });
       if (!created) throw const AvatarGuideInProgress();
+      if (session?.profile?.activeGuideId == previous) {
+        session?.saveProfile(true, avatarId);
+      }
       return avatarData;
     } on AvatarGuideInProgress {
       rethrow;
@@ -299,9 +313,17 @@ class AvatarService {
     if (previous != null) yield previous;
     try {
       bool? previousFlag;
-      await for (final snapshot in AccountProfileDocuments.instance.watch(
-        uid,
-      )) {
+      // The shared profile stream reconnects after transport failures. An
+      // await-for would otherwise cancel this route's subscription on error.
+      final profiles = AccountProfileDocuments.instance
+          .watch(uid)
+          .handleError(
+            (Object _) {},
+            test: (error) =>
+                error is Object &&
+                AccountProfileDocuments.isTransientError(error),
+          );
+      await for (final snapshot in profiles) {
         if (currentOwnerLogin() != owner) return;
         if (snapshot.metadata.hasPendingWrites) continue;
         if (snapshot.metadata.isFromCache && (kIsWeb || previous != null)) {
@@ -350,9 +372,9 @@ class AvatarService {
         }
       }
     } catch (error) {
-      session?.clear(
-        keepListPortraits: AccountProfileDocuments.isTransientError(error),
-      );
+      if (!AccountProfileDocuments.isTransientError(error)) {
+        session?.invalidateProfile();
+      }
       rethrow;
     }
   }
@@ -375,17 +397,22 @@ class AvatarService {
     return AvatarData.fromMap({...data, 'id': doc.id});
   }
 
-  /// Lade alle Avatare des aktuellen Users
-  Future<List<AvatarData>> getUserAvatars({bool requireServer = false}) async {
+  Future<List<AvatarData>> getUserAvatars({
+    bool requireServer = false,
+    int? limit,
+  }) async {
     try {
       final user = _auth.currentUser;
       if (user == null) return [];
 
-      final querySnapshot = await _ownedAvatars(user.uid).get(
-        GetOptions(
-          source: requireServer ? Source.server : Source.serverAndCache,
-        ),
-      );
+      final owned = _ownedAvatars(user.uid);
+      final querySnapshot = await (limit == null ? owned : owned.limit(limit))
+          .get(
+            GetOptions(
+              source: requireServer ? Source.server : Source.serverAndCache,
+            ),
+          );
+      if (_auth.currentUser?.uid != user.uid) return [];
       if (requireServer &&
           (querySnapshot.metadata.isFromCache ||
               querySnapshot.metadata.hasPendingWrites)) {
@@ -761,6 +788,70 @@ class AvatarService {
       };
     });
     return kIsWeb
+        ? watchOnlineOwnerList(
+            web.browserConnectivity,
+            watch,
+            retryOnError: (error) =>
+                currentOwnerLogin() == login &&
+                AccountProfileDocuments.isTransientError(error),
+          )
+        : watch();
+  }
+
+  /// Only owner documents on the current favorites page may supply private
+  /// labels, including on the first visit before the management list exists.
+  Stream<List<AvatarData>?> watchOwnedFavoriteRows(
+    OwnerLogin owner,
+    List<String> ids, {
+    required bool retainOnReload,
+  }) {
+    if (ids.isEmpty ||
+        ids.length > PublicAvatarService.favoritePageSize ||
+        owner != currentOwnerLogin() ||
+        _auth.currentUser?.isAnonymous != false) {
+      return Stream.value(const []);
+    }
+    List<AvatarData>? project(Iterable<Map<String, dynamic>>? rows) {
+      if (rows == null || owner != currentOwnerLogin()) return null;
+      return [
+        for (final row in rows)
+          if (ids.contains(row['id']) &&
+              row['userId'] == owner.uid &&
+              row['isPublic'] != true &&
+              row['deleting'] != true)
+            AvatarData.fromMap(row, confirmedOwnerRow: true),
+      ];
+    }
+
+    Stream<List<AvatarData>?> watch() async* {
+      if (retainOnReload && kIsWeb && owner.login != null) {
+        final shared = web.subscribeAvatarRows(
+          owner.project,
+          owner.uid,
+          owner.login!,
+          favoriteIds: ids,
+        );
+        if (shared != null) {
+          yield* shared.map(project);
+          if (owner != currentOwnerLogin()) return;
+        }
+      }
+      final query = _avatarsCollection
+          .where('userId', isEqualTo: owner.uid)
+          .where(FieldPath.documentId, whereIn: ids);
+      await for (final snapshot in query.snapshots(
+        includeMetadataChanges: true,
+      )) {
+        yield snapshot.metadata.isFromCache ||
+                snapshot.metadata.hasPendingWrites
+            ? null
+            : project(
+                snapshot.docs.map((doc) => {...doc.data(), 'id': doc.id}),
+              );
+      }
+    }
+
+    return kIsWeb
         ? watchOnlineOwnerList(web.browserConnectivity, watch)
         : watch();
   }
@@ -772,21 +863,6 @@ class AvatarService {
     final session = OwnerStartSession.forOwner(user.uid);
     final owner = ownerLoginFor(user);
     Stream<List<AvatarData>?> documents() async* {
-      if (kIsWeb && owner != null && owner.login != null) {
-        final shared = web.subscribeAvatarRows(
-          owner.project,
-          owner.uid,
-          owner.login!,
-        );
-        if (shared != null) {
-          yield* shared.map(
-            (rows) => rows
-                ?.map((row) => AvatarData.fromMap(row, confirmedOwnerRow: true))
-                .toList(),
-          );
-          if (currentOwnerLogin() != owner) return;
-        }
-      }
       await for (final snapshot in _ownedAvatars(
         user.uid,
       ).snapshots(includeMetadataChanges: true)) {
@@ -818,15 +894,21 @@ class AvatarService {
           yield avatars;
         }
       } catch (error) {
-        session?.clear(
-          keepListPortraits: AccountProfileDocuments.isTransientError(error),
+        session?.invalidateList(
+          keepPortraits: AccountProfileDocuments.isTransientError(error),
         );
         rethrow;
       }
     }
 
     return kIsWeb
-        ? watchOnlineOwnerList(web.browserConnectivity, read)
+        ? watchOnlineOwnerList(
+            web.browserConnectivity,
+            read,
+            retryOnError: (error) =>
+                currentOwnerLogin() == owner &&
+                AccountProfileDocuments.isTransientError(error),
+          )
         : read();
   }
 }

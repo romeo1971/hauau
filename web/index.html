@@ -20,8 +20,72 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="preload" as="font" type="font/ttf" href="assets/assets/fonts/PlusJakartaSans.ttf" crossorigin>
   <!-- hauau-firebase-release -->
+  <script id="hauau-owner-portrait-cache">
+    // The verified gallery can draw before the deferred owner list has run.
+    // Its caller supplies the revision from the current owner grant or row.
+    const ownerPortraitCache = (() => {
+      const isPortrait = value => typeof value === 'string' && /^data:image\/(webp|png|jpeg);base64,/.test(value);
+      const portraitPrefix = owner => 'owner.portrait.v1.' + JSON.stringify([owner.project,owner.uid,owner.login]) + '.';
+      function cachedPortrait(key) {
+        if (!key) return null;
+        try {
+          const value = localStorage.getItem(key);
+          if (isPortrait(value)) return value;
+        } catch (_) {}
+        try {
+          const previous = sessionStorage.getItem(key);
+          if (isPortrait(previous)) {
+            try { localStorage.setItem(key, previous); } catch (_) {}
+            return previous;
+          }
+        } catch (_) {}
+        return null;
+      }
+      window.hauauCachedOwnerPortrait = (owner, revision) =>
+        typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) ? cachedPortrait(portraitPrefix(owner) + revision) : null;
+      return {cachedPortrait, isPortrait, portraitPrefix};
+    })();
+  </script>
   <script>
+    function isOwnerFavoriteAddress(hash) {
+      if (!hash.startsWith('#/feed/')) return false;
+      const query = new URLSearchParams(hash.split('?')[1]);
+      return query.get('view') === 'owner' && query.get('from') === 'favorites';
+    }
+    // The protected player keeps its URL until the selected list can replace
+    // it. Across a reload retain only the user's destination, never its rows.
+    const ownerTabIntentKey = 'hauau.pendingOwnerList';
+    try {
+      const raw = sessionStorage.getItem(ownerTabIntentKey);
+      if (raw) {
+        sessionStorage.removeItem(ownerTabIntentKey);
+        const intent = JSON.parse(raw);
+        const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
+        const project = config?.options?.projectId;
+        const user = project && JSON.parse(localStorage.getItem('hauau.profile.login.' + project));
+        if (performance.getEntriesByType('navigation')[0]?.type === 'reload' &&
+            intent.hash === location.hash && isOwnerFavoriteAddress(location.hash) && user?.member === true &&
+            user.project === project && user.uid && Number.isSafeInteger(user.login) &&
+            intent.login === JSON.stringify({project,uid:user.uid,login:user.login}) &&
+            Number.isSafeInteger(intent.at) && intent.at <= Date.now() && Date.now() - intent.at < 5000) {
+          history.replaceState(history.state,'',location.pathname + location.search + '#/avatar-list');
+        }
+      }
+    } catch (_) {}
+    window.addEventListener('pagehide', event => {
+      const intent = document.querySelector('.hauau-start-nav')?.pendingFeedTab;
+      if (event.persisted || intent?.index !== 1 || intent.hash !== location.hash ||
+          !isOwnerFavoriteAddress(location.hash) || !intent.login || intent.login !== startupMemberLogin()) return;
+      try { sessionStorage.setItem(ownerTabIntentKey,JSON.stringify({...intent,at:Date.now()})); } catch (_) {}
+    });
     const initialRoute = location.hash.split('?')[0];
+    // A card can already be visible while Flutter and the later startup
+    // helpers load. Start its worker now so even a quick next reload is covered.
+    const heroWorkerRegistration = (() => {
+      if (!navigator.serviceWorker || !(initialRoute.startsWith('#/feed/') ||
+          ['', '#', '#/', '#/home', '#/sign-in', '#/explore', '#/avatar-chat', '#/avatar-list', '#/favorites'].includes(initialRoute))) return null;
+      return navigator.serviceWorker.register(new URL('hero-media-worker.js',document.baseURI)).catch(() => null);
+    })();
     const sectionLabels = {
       '#/creator-landing.html': ['creatorLanding.heading', 'Meine Landingpages'],
       '#/promotion.html': ['campaign.offers', 'Kampagnenangebote'],
@@ -30,6 +94,87 @@
       '#/my-profile': ['profile', 'Mein Profil'],
       '#/seller-onboarding': ['profile', 'Mein Profil'],
     };
+    function warmFavoriteReload() {
+      const navigation = performance.getEntriesByType('navigation')[0]?.type;
+      if (initialRoute !== '#/favorites' || !navigator.onLine || !['reload','navigate'].includes(navigation)) return null;
+      try {
+        const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
+        const project = config?.options?.projectId;
+        if (!project || (['hauau.de', 'www.hauau.de'].includes(location.hostname) &&
+            localStorage.getItem('flutter.web_password_verified') !== 'true')) return null;
+        const login = JSON.parse(localStorage.getItem('hauau.profile.login.' + project));
+        if (login?.member !== true || login.project !== project || !login.uid || !Number.isSafeInteger(login.login)) return null;
+        const request = {project,uid:login.uid,login:login.login,build:config.build,route:initialRoute,at:Date.now(),requestFavoritePage:true};
+        if (navigation === 'navigate') return request;
+        const saved = JSON.parse(sessionStorage.getItem('hauau.avatarList.reload'));
+        const recent = saved?.route === initialRoute && saved.project === project &&
+          saved.uid === login.uid && saved.login === login.login && Number.isSafeInteger(saved.at) &&
+          saved.at <= Date.now() && Date.now() - saved.at < 5000 && Array.isArray(saved.favorites?.rows) &&
+          saved.favorites.rows.length > 0 && saved.favorites.rows.length <= 10;
+        if (recent && saved.build === config.build) {
+          return saved.favorites.rows.some(row => row?.isPublic !== true && !(row?.owned && saved.worker))
+            ? {...saved,requestFavoritePage:true} : saved;
+        }
+        // A tab switch can precede its first visible page, including across a new
+        // release. Membership requests the current renderer; it never exposes old rows.
+        const raw = sessionStorage.getItem('owner.start.v1.' + project + '.favoriteIds');
+        if (!raw || raw.length > 96 * 1024) return request;
+        const membership = JSON.parse(raw);
+        if (membership?.uid === login.uid && membership.login === login.login &&
+            Number.isSafeInteger(membership.at) && membership.at <= Date.now() &&
+            Array.isArray(membership.data) && membership.data.some(id => typeof id === 'string' && id && !id.includes('/'))) {
+          // The previous release may have unloaded an already confirmed public
+          // page. Carry its display fields only when the current page still agrees.
+          if (recent && saved.favorites.rows.every(row => row?.isPublic === true && !row.owned &&
+              typeof row.firstName === 'string' && typeof row.id === 'string')) {
+            const position = JSON.parse(sessionStorage.getItem('owner.start.v1.' + project + '.favoritePage'));
+            const page = position?.uid === login.uid && position.login === login.login &&
+              Number.isSafeInteger(position.at) && position.at <= Date.now() &&
+              Number.isSafeInteger(position.data) && position.data >= 0 ? position.data : 0;
+            const ids = membership.data.slice(page * 10,(page + 1) * 10);
+            const rows = saved.favorites.rows;
+            if (page === saved.favorites.page && Math.ceil(membership.data.length / 10) === saved.favorites.pages &&
+                ids.length === rows.length && new Set(rows.map(row => row.id)).size === rows.length &&
+                rows.every(row => ids.includes(row.id))) {
+              return {project,uid:login.uid,login:login.login,build:config.build,route:initialRoute,at:saved.at,
+                favorites:{...saved.favorites,rows:rows.map(({id,firstName,avatarImageUrl,publicationEpoch,hasFeedVideo}) =>
+                  ({id,isPublic:true,firstName,avatarImageUrl,publicationEpoch,hasFeedVideo}))}};
+            }
+          }
+        }
+        return request;
+      } catch (_) { return null; }
+    }
+    function warmOwnerListReload() {
+      if (initialRoute !== '#/avatar-list' || !navigator.onLine) return null;
+      const navigation = performance.getEntriesByType('navigation')[0]?.type;
+      if (!['reload','navigate'].includes(navigation)) return null;
+      try {
+        const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
+        const project = config?.options?.projectId;
+        if (!project) return null;
+        if (['hauau.de', 'www.hauau.de'].includes(location.hostname) &&
+            localStorage.getItem('flutter.web_password_verified') !== 'true') return null;
+        const login = JSON.parse(localStorage.getItem('hauau.profile.login.' + project));
+        if (login?.member !== true || login.project !== project || !login.uid || !Number.isSafeInteger(login.login)) return null;
+        const saved = JSON.parse(sessionStorage.getItem('hauau.avatarList.reload'));
+        const now = Date.now();
+        // A tab click can precede the first owner-list listener. The profile
+        // only requests a fresh bounded query. Its rows must come from the worker.
+        const profile = JSON.parse(sessionStorage.getItem('owner.start.v1.' + project + '.profile'));
+        const knownProfile = profile?.uid === login.uid && profile.login === login.login &&
+          profile.data?.onboarded === true && Number.isSafeInteger(profile.at) && profile.at <= now;
+        if (navigation === 'reload' && !saved?.route && saved?.retainList && /^[0-9a-f-]{36}$/.test(saved.worker) &&
+            saved.project === project && login.uid === saved.uid && login.login === saved.login &&
+            Number.isSafeInteger(saved.at) && saved.at <= now && now - saved.at < 5000) return {...saved,includeOwnerProfile:!knownProfile};
+        return {project, uid:login.uid, login:login.login, build:config.build, at:now,
+          requestOwnerPage:true, includeOwnerProfile:!knownProfile, retainList:true, workerOnly:true};
+      } catch (_) { return null; }
+    }
+    function finishOwnerListPaint() {
+      window.hauauHeroMedia?.ownerRowsReady?.();
+    }
+    const ownerListHandoff = warmOwnerListReload();
     // Only the checkout tab carries this marker. The FAQ stays in its original tab.
     if (location.hash === '#/payment-overview') {
       try {
@@ -76,18 +221,20 @@
           previous?.media?.memberNav === true;
       } catch (_) { return false; }
     }
-    function publicAvatarVisit() {
+    function feedAvatarId(publicOnly = false) {
       const [route, query] = location.hash.split('?');
       const params = new URLSearchParams(query);
-      if (params.get('view') === 'owner') return '';
+      if (publicOnly && params.get('view') === 'owner') return '';
       try {
         const id = route.startsWith('#/feed/') ? decodeURIComponent(route.slice(7)) :
           route === '#/avatar-chat' ? params.get('avatarId') : '';
         return id && !id.includes('/') ? id : '';
       } catch (_) { return ''; }
     }
+    function publicAvatarVisit() { return feedAvatarId(true); }
     function memberHomeLogin() {
-      return ['', '#', '#/', '#/home'].includes(location.hash.split('?')[0]) ? startupMemberLogin() : '';
+      return ['', '#', '#/', '#/home'].includes(location.hash.split('?')[0]) && !holdFeedStartup()
+        ? startupMemberLogin() : '';
     }
     function privateHomeAvatar(login = memberHomeLogin()) {
       try { return login ? sessionStorage.getItem('hauau.home.private.' + login) : null; }
@@ -101,6 +248,63 @@
         return JSON.stringify({project,uid,login});
       } catch (_) { return ''; }
     }
+    // Keep an authenticated entry neutral until Flutter resolves its role.
+    // A confirmed member or an admin who selected user view can resume Home.
+    function holdFeedStartup() {
+      const route = location.hash.split('?')[0];
+      if (!['', '#', '#/', '#/home', '#/explore'].includes(route)) return false;
+      const session = startupMemberLogin();
+      if (!session) return false;
+      if (route === '#/explore') return true;
+      try {
+        const {project, uid, login} = JSON.parse(session);
+        const view = sessionStorage.getItem('hauau.userView.' + project + '.' + uid + '.' + Math.floor(login / 1000));
+        return view !== '1' && view !== 'create' &&
+          sessionStorage.getItem('hauau.memberStart.' + project) !== uid + '.' + login;
+      } catch { return true; }
+    }
+    function feedAuth() {
+      try {
+        const project = JSON.parse(document.getElementById('hauau-firebase-release').textContent).options.projectId;
+        const app = window.firebase_core?.getApps().find(app =>
+          app.name === '[DEFAULT]' && app.options.projectId === project);
+        return app && window.firebase_auth?.getAuth(app);
+      } catch { return null; }
+    }
+    function rememberFeedLogin(auth, user) {
+      if (user !== auth.currentUser) return;
+      try {
+        const project = auth.app.options.projectId;
+        const key = 'hauau.profile.login.' + project;
+        if (!user || user.isAnonymous) {
+          localStorage.removeItem(key);
+          return;
+        }
+        const login = Date.parse(user.metadata.lastSignInTime);
+        if (Number.isSafeInteger(login)) {
+          localStorage.setItem(key, JSON.stringify({project, uid:user.uid, login, member:true}));
+        }
+      } catch { /* Without a confirmed login the regular Flutter entry resolves the session. */ }
+    }
+    // The temporary startup UI releases its listener once Flutter takes over.
+    // Keep the media's account binding current through later logins and logout.
+    let resolvedFeedAuth;
+    window.addEventListener('flutter-first-frame', () => {
+      const auth = feedAuth();
+      if (auth) window.firebase_auth.onAuthStateChanged(auth, user => {
+        if (user !== auth.currentUser) return;
+        resolvedFeedAuth = auth;
+        rememberFeedLogin(auth, user);
+      });
+    }, {once:true});
+    window.addEventListener('pagehide', () => {
+      if (!['', '#', '#/', '#/home', '#/explore'].includes(location.hash.split('?')[0])) return;
+      const auth = feedAuth();
+      if (auth && (auth.currentUser || auth === resolvedFeedAuth || window.hauauAvatarViewer?.() === null)) {
+        rememberFeedLogin(auth, auth.currentUser);
+      }
+    });
+    const holdInitialFeed = holdFeedStartup();
   </script>
   <script id="avatar-wheel-input">
     // Flutter receives the pixel delta but not the browser's momentum flag.
@@ -141,6 +345,7 @@
       return media.seconds;
     }
     function preloadHomeClip() {
+      if (holdInitialFeed) return;
       if (performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
       try {
         const binding = JSON.parse(document.getElementById('hauau-firebase-release').textContent);
@@ -170,20 +375,6 @@
       } catch (_) { return; }
     }
     let warmHomeClip = preloadHomeClip();
-    // Let the warm local decoder present the first frame before Dart starts
-    // on the main thread. A slow or revoked clip must never hold up the app.
-    const homeVideoStarting = warmHomeClip && new Promise(resolve => {
-      const video = warmHomeClip.video;
-      const timer = setTimeout(done, 180);
-      function done() {
-        clearTimeout(timer);
-        video.removeEventListener('playing', done);
-        video.removeEventListener('error', done);
-        resolve();
-      }
-      video.addEventListener('playing', done, {once:true});
-      video.addEventListener('error', done, {once:true});
-    });
     const avatarStartup = avatarStartupScope() || initialRoute === '#/avatar-chat' || initialRoute.startsWith('#/feed/');
     if (avatarStartup) {
       const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
@@ -211,7 +402,7 @@
       const discovery = document.createElement('link');
       discovery.rel = 'preload';
       discovery.as = 'script';
-      discovery.href = 'guest-discovery-start.js?v=63';
+      discovery.href = 'guest-discovery-start.js?v=108';
       document.head.append(discovery);
       if (avatarStartupScope()) document.documentElement.classList.add('hauau-public-avatar-start');
       else {
@@ -226,10 +417,34 @@
       document.documentElement.style.backgroundColor = '#000';
     }
   </script>
-  <script src="owner-hero-start.js?v=13"></script>
-  <script src="private-gallery-cache.js?v=2"></script>
-  <script src="private-gallery-start.js?v=8"></script>
-  <script src="hero-media-start.js?v=19"></script>
+  <script src="owner-hero-start.js?v=17"></script>
+  <script src="private-gallery-cache.js?v=11"></script>
+  <script src="private-gallery-start.js?v=36"></script>
+  <script id="home-media-start">
+    // Give the selected local medium a short head start over Flutter. A
+    // missing file, revoked grant or stalled decoder must let the app start.
+    const homeVideoStarting = (() => {
+      const privateFrame = window.hauauPrivateGalleryStart?.homeFrame;
+      if (!privateFrame && !warmHomeClip) return null;
+      return new Promise(resolve => {
+        const video = warmHomeClip?.video;
+        const timer = setTimeout(done,180);
+        function done() {
+          clearTimeout(timer);
+          video?.removeEventListener('playing',done);
+          video?.removeEventListener('error',done);
+          resolve();
+        }
+        if (privateFrame) privateFrame.then(done);
+        else {
+          video.addEventListener('playing',done,{once:true});
+          video.addEventListener('error',done,{once:true});
+          if (!video.paused && video.readyState >= 3) done();
+        }
+      });
+    })();
+  </script>
+  <script src="hero-media-start.js?v=31"></script>
   <script>
     // Only the public root owns the intro clip. Other URLs have their own startup UI.
     function isGuestLandingRoute() {
@@ -307,8 +522,8 @@
   </script>
   <style>
       /* Initial frame of ResponsiveContentWrapper's corner-to-corner app gradient. */
-      html.hauau-guest-photo-start:not(:has(flutter-view)), html.hauau-public-avatar-start:not(:has(flutter-view)), html.hauau-public-avatar-start:has(#home-start:is([data-public-avatar],[data-owner-avatar])),
-      #home-start:is([data-public-avatar],[data-owner-avatar])[data-handoff]::before, body:has(> #home-start:is([data-public-avatar],[data-owner-avatar])), #section-start, #home-start, .hauau-avatar-list {
+      html.hauau-guest-photo-start:not(:has(flutter-view)), html.hauau-public-avatar-start:not(:has(flutter-view)), html.hauau-public-avatar-start:has(#home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar])),
+      #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar])[data-handoff]::before, body:has(> #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar])), #section-start, #home-start, .hauau-avatar-list {
         background:linear-gradient(to bottom right,#c571e0,#ff2ec8 33%,#10dffe 66%,#b69ff1);
         background:linear-gradient(atan2(100vw,-100vh) in srgb,#c571e0,#ff2ec8 33%,#10dffe 66%,#b69ff1);
       }
@@ -378,26 +593,32 @@
       @font-face { font-family:'Plus Jakarta Sans'; src:url('assets/assets/fonts/PlusJakartaSans.ttf') format('truetype'); font-weight:200 800; font-display:swap; }
       @font-face { font-family:'Plus Jakarta Sans'; src:url('assets/assets/fonts/PlusJakartaSans-Italic.ttf') format('truetype'); font-weight:200 800; font-style:italic; font-display:block; }
       #home-start, .hauau-avatar-list { position:fixed; inset:0; z-index:10; overflow:auto; color:white; font:16px 'Plus Jakarta Sans',sans-serif; }
-      :is(#home-start,#private-gallery-start) main { position:relative; box-sizing:border-box; width:min(100%,430px); min-height:100%; margin:auto; padding:0 0 calc(64px + env(safe-area-inset-bottom,0px)); background:#000; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; }
+      #home-start main { position:relative; box-sizing:border-box; width:min(100%,430px); min-height:100%; margin:auto; padding:0 0 calc(64px + env(safe-area-inset-bottom,0px)); background:#000; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; }
       #home-start [data-directory-content] { display:contents; }
       #home-start [data-directory-content]:empty::after { content:""; width:28px; height:28px; border:3px solid #444; border-top-color:#8ab4f8; border-radius:50%; animation:hauau-refresh .8s linear infinite; }
       @media (prefers-reduced-motion:reduce) { #home-start [data-directory-content]:empty::after { animation:none; } }
-      :is(#home-start,#private-gallery-start) [data-home-menu] { position:absolute; top:4px; left:4px; display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; border-radius:50%; background:transparent; color:white; cursor:pointer; }
-      :is(#home-start,#private-gallery-start) [data-home-menu] svg { width:24px; height:24px; }
+      #home-start [data-home-menu] { position:absolute; top:4px; left:4px; display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; border-radius:50%; background:transparent; color:white; cursor:pointer; }
+      #home-start [data-home-menu] svg { width:24px; height:24px; }
       #home-start img { width:240px; height:240px; object-fit:contain; }
-      :is(#home-start,#private-gallery-start) [data-guest-preview] { position:absolute; inset:0; text-align:start; background:#151515; pointer-events:none; }
-      :is(#home-start,#private-gallery-start) [data-guest-preview] img, :is(#home-start,#private-gallery-start) [data-guest-preview] video { width:100%; height:100%; object-fit:cover; }
+      #home-start [data-guest-preview] { position:absolute; inset:0; text-align:start; background:#151515; pointer-events:none; }
+      #home-start [data-guest-preview] img, #home-start [data-guest-preview] video { width:100%; height:100%; object-fit:cover; }
       #home-start img[data-video-frame] { position:absolute; inset:0; }
-      /* Keep the public video on its own layer as a swipe settles and playback resumes. */
-      flt-platform-view video[data-avatar][data-source] { will-change:transform; transform:translateZ(0); }
+      /* Use the same native video compositing before and after Flutter takes over. */
+      #home-start [data-guest-preview] video, flt-platform-view video[data-avatar][data-source],
+      flt-platform-view [data-avatar-swipe-preview] video {
+        opacity:1; filter:none; mix-blend-mode:normal;
+      }
       #home-start [data-share-back] video { position:relative; z-index:1; display:block; }
       #home-start [data-share-back] footer { z-index:2; }
-      :is(#home-start,#private-gallery-start) [data-guest-preview] img:not([src]) { visibility:hidden; }
-      :is(#home-start,#private-gallery-start) [data-guest-preview] footer { position:absolute; inset:auto 0 0; padding:24px 60px 10px 12px; background:linear-gradient(transparent,#000b); }
-      :is(#home-start,#private-gallery-start) [data-guest-preview] span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
-      :is(#home-start,#private-gallery-start) [data-home-menu] { z-index:2; }
+      #home-start [data-guest-preview] img:not([src]) { visibility:hidden; }
+      #home-start [data-guest-preview] footer { position:absolute; inset:auto 0 0; padding:24px 60px 10px 12px; }
+      /* Only a visible gallery photo gets a caption shade. A video can retain a hidden photo or a still frame during handoff. */
+      #home-start [data-guest-preview]:has(> img[src]:not([hidden],[data-video-frame])):not(:has(> video))
+        footer:not([data-avatar-caption-host]) { background:linear-gradient(transparent,#000b); }
+      #home-start [data-guest-preview] span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+      #home-start [data-home-menu] { z-index:2; }
       [data-avatar-tools] { --tool-width:40px; position:absolute; inset-block-start:0; inset-inline-end:0; height:56px; display:grid; grid-template-columns:repeat(3,var(--tool-width)) 58px; align-items:center; pointer-events:none; }
-      :is(#home-start,#private-gallery-start) [data-avatar-tools] { z-index:2; inset-block-start:env(safe-area-inset-top,0px); }
+      #home-start [data-avatar-tools] { z-index:2; inset-block-start:env(safe-area-inset-top,0px); }
       [data-avatar-tools][hidden], [data-avatar-tools] [hidden], [data-avatar-tools]:not([data-photos]) [data-video-tool], [data-avatar-tools][data-photos] [data-photo-tool] { display:none; }
       [data-avatar-tools] button { display:flex; align-items:center; justify-content:center; box-sizing:border-box; width:100%; height:var(--tool-width); padding:0; border:0; border-radius:24px; background:transparent; color:white; font:500 14px/20px 'Plus Jakarta Sans',sans-serif; font-variant-numeric:tabular-nums; cursor:pointer; pointer-events:auto; }
       [data-avatar-tools] button[hidden] { display:none; }
@@ -409,37 +630,40 @@
       [data-avatar-tools] svg { width:24px; height:24px; flex:none; fill:currentColor; }
       [data-avatar-tools] [data-label] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
       @media (pointer:coarse) { [data-avatar-tools] { --tool-width:48px; } }
-      :is(#home-start,#private-gallery-start) [data-guest-preview]:has(footer[data-avatar-caption-host])::before { content:""; position:absolute; inset:0 0 auto; height:80px; z-index:1; pointer-events:none; background:linear-gradient(#000000eb,#000000c7 50%,transparent); }
-      #home-start:is([data-public-avatar],[data-owner-avatar])[data-handoff] { background:transparent; pointer-events:none; }
-      #home-start:is([data-public-avatar],[data-owner-avatar])[data-handoff]::before { content:""; position:absolute; inset:0; mask-image:linear-gradient(to right,#000 max(0px,calc(50% - 215px)),transparent 0 calc(50% + 215px),#000 0); }
-      #home-start:is([data-public-avatar],[data-owner-avatar])[data-handoff] main { visibility:hidden; }
+      #home-start [data-guest-preview]:has(footer[data-avatar-caption-host])::before { content:""; position:absolute; inset:0 0 auto; height:80px; z-index:1; pointer-events:none; background:linear-gradient(#000000eb,#000000c7 50%,transparent); }
+      #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar])[data-handoff] { background:transparent; pointer-events:none; }
+      #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar])[data-handoff]::before { content:""; position:absolute; inset:0; mask-image:linear-gradient(to right,#000 max(0px,calc(50% - 215px)),transparent 0 calc(50% + 215px),#000 0); }
+      #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar])[data-handoff] main { visibility:hidden; }
 
-      #home-start:is([data-public-avatar],[data-owner-avatar]), #home-start:is([data-public-avatar],[data-owner-avatar]) main { overflow:clip; }
-      #home-start:is([data-public-avatar],[data-owner-avatar]) main { height:100%; min-height:0; }
-      #home-start:is([data-public-avatar],[data-owner-avatar]) [data-guest-preview] :is(video,img:not([hidden])) { display:block; }
-      :is(#home-start,#private-gallery-start) [data-guest-preview]:has(footer[data-avatar-caption-host])::after { content:""; position:absolute; inset:34% 0 0; pointer-events:none; background:linear-gradient(to top,#000000f0, #0006 52%, transparent); }
-      :is(#home-start,#private-gallery-start) [data-guest-preview] footer[data-avatar-caption-host] { z-index:2; inset:auto 0 0; height:78px; padding:0; background:none; }
-      :is(#home-start,#private-gallery-start) footer[data-avatar-caption-host] iframe { position:absolute; inset-block:0; inset-inline:0 60px; width:calc(100% - 60px); height:100%; border:0; pointer-events:auto; }
-      :is(#home-start,#private-gallery-start) [data-start-rail] { position:absolute; inset-inline-end:8px; bottom:78px; width:48px; display:grid; grid-template:48px 40px 178px 10px 48px / 48px; justify-items:center; z-index:2; pointer-events:none; }
-      :is(#home-start,#private-gallery-start) [data-start-rail] iframe { grid-row:3; display:block; width:48px; height:178px; border:0; pointer-events:auto; }
-      :is(#home-start,#private-gallery-start) [data-panel-paint] { z-index:1; pointer-events:auto; font:16px system-ui,sans-serif; }
-      :is(#home-start,#private-gallery-start) [data-panel-paint=rail] { position:relative; grid-area:3/1; width:48px; height:178px; }
-      :is(#home-start,#private-gallery-start) [data-start-rail] iframe { grid-column:1; }
-      :is(#home-start,#private-gallery-start) [data-panel-paint=caption] { position:absolute; inset:0; inset-inline-end:60px; }
-      :is(#home-start,#private-gallery-start) iframe:has(+ [data-panel-paint]) { opacity:0; }
-      :is(#home-start,#private-gallery-start) [data-start-rail] button { grid-row:1; pointer-events:auto; display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; background:transparent; color:white; cursor:pointer; }
-      :is(#home-start,#private-gallery-start) [data-start-rail] button[data-shortcut=fanclub] { grid-row:5; position:relative; }
-      :is(#home-start,#private-gallery-start) [data-start-rail] svg { width:24px; height:24px; fill:currentColor; }
-      :is(#home-start,#private-gallery-start) [data-shortcut=fanclub] svg { width:28px; height:28px; }
-      :is(#home-start,#private-gallery-start) [data-start-rail] img { position:absolute; width:28px; height:28px; box-sizing:border-box; border:1.5px solid white; border-radius:50%; object-fit:cover; }
+      #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar]), #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar]) main { overflow:clip; }
+      #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar]) main { height:100%; min-height:0; }
+      #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar]) [data-guest-preview] :is(video,img:not([hidden])) { display:block; }
+      [data-avatar-swipe-preview] { position:relative; }
+      #home-start [data-guest-preview]:has(> img[src]:not([hidden],[data-video-frame])):not(:has(video)):has(footer[data-avatar-caption-host])::after,
+      [data-avatar-swipe-preview]:has(> img[src]:not([hidden],[data-video-frame])):not(:has(video))::after {
+        content:""; position:absolute; inset:34% 0 0; pointer-events:none;
+        background:linear-gradient(to top,#000000f0, #0006 52%, transparent);
+      }
+      #home-start [data-guest-preview] footer[data-avatar-caption-host] { z-index:2; inset:auto 0 0; height:78px; padding:0; background:none; }
+      #home-start [data-start-rail] { position:absolute; inset-inline-end:8px; bottom:78px; width:48px; display:grid; grid-template:48px 40px 178px 10px 48px / 48px; justify-items:center; z-index:2; pointer-events:none; }
+      #home-start [data-panel-paint] { z-index:1; pointer-events:auto; font:16px system-ui,sans-serif; }
+      #home-start [data-panel-paint=rail] { position:relative; grid-area:3/1; width:48px; height:178px; }
+      #home-start [data-panel-paint=caption] { position:absolute; inset:0; inset-inline-end:60px; }
+      #home-start [data-start-rail] button { grid-row:1; pointer-events:auto; display:grid; place-items:center; width:48px; height:48px; padding:0; border:0; background:transparent; color:white; cursor:pointer; }
+      #home-start [data-start-rail] button[data-shortcut=fanclub] { grid-row:5; position:relative; }
+      #home-start [data-start-rail] svg { width:24px; height:24px; fill:currentColor; }
+      #home-start [data-shortcut=fanclub] svg { width:28px; height:28px; }
+      #home-start [data-start-rail] img { position:absolute; width:28px; height:28px; box-sizing:border-box; border:1.5px solid white; border-radius:50%; object-fit:cover; }
       #home-start[data-discovery] main { padding-bottom:0; }
-      #home-start[data-home-login] main, html[data-home-swipe-start], html[data-favorite-swipe-start] :is(#home-start,#private-gallery-start) { touch-action:pan-x; }
-      #home-start[data-private-home-start] main { visibility:hidden; }
-      body:has(.hauau-start-nav:not([hidden])) #home-start:is([data-public-avatar],[data-owner-avatar]) main { height:calc(100% - 64px - env(safe-area-inset-bottom,0px)); }
+      #home-start[data-home-login] main, html[data-home-swipe-start], html[data-favorite-swipe-start] #home-start { touch-action:pan-x; }
+      body:has(.hauau-start-nav:not([hidden])) #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar]) main { height:calc(100% - 64px - env(safe-area-inset-bottom,0px)); }
       #home-start[data-discovery] [data-directory-content]:empty::after { content:none; }
-      html:not(.hauau-guest-photo-start:not(:has(flutter-view))) #home-start[data-discovery]:not([data-public-avatar]):has([data-guest-preview][hidden]),
-      #home-start:is([data-public-avatar],[data-owner-avatar]):has([data-guest-preview][hidden]) main { visibility:hidden; }
-      [data-favorite-rows] > #home-start:has([data-guest-preview][hidden]) { visibility:hidden; pointer-events:none; }
+      #home-start[data-cold-guest-video] { visibility:visible !important; }
+      #home-start[data-cold-guest-video] [data-directory-content] { position:absolute; inset:0; z-index:3; display:grid; place-items:center; background:#151515; }
+      #home-start[data-cold-guest-video] [data-directory-content]:empty::after { content:""; }
+      html:not(.hauau-guest-photo-start:not(:has(flutter-view))) #home-start[data-discovery]:not([data-public-avatar],[data-cold-guest-video]):has([data-guest-preview][hidden]),
+      #home-start:is([data-public-avatar],[data-owner-avatar],[data-gallery-avatar]):has([data-guest-preview][hidden]) main { visibility:hidden; }
+      #home-start[data-favorite-cover]:has([data-guest-preview][hidden]) { visibility:hidden; pointer-events:none; }
       #home-start h1 { color:rgba(255,255,255,.9); font-size:24px; line-height:1.4; letter-spacing:.25px; margin:32px 0 16px; }
       #home-start p { padding-inline:48px; letter-spacing:.25px; line-height:1.5; margin:0; color:#999; }
       #home-start small { margin-top:24px; font-size:14px; line-height:1.4; letter-spacing:.25px; font-style:italic; color:#666; }
@@ -448,8 +672,6 @@
       .hauau-start-nav[hidden], body:has(> #avatar-list-start[hidden]) > .hauau-start-nav { display:none; }
       .hauau-start-nav[data-live] { position:relative; inset:auto; transform:none; width:100%; height:100%; padding-bottom:0; z-index:auto; }
       #private-chat-start { position:fixed; z-index:10; inset:0 0 calc(64px + env(safe-area-inset-bottom,0px)); margin:auto; max-width:430px; background:#191919; pointer-events:none; }
-      #private-gallery-start { position:fixed; z-index:12; inset:0 0 64px; width:min(430px,100%); margin:auto; background:black; color:white; overflow:hidden; }
-      #private-gallery-start main { height:100%; padding:0; }
       #private-chat-start img, #private-chat-start video { width:100%; height:100%; object-fit:cover; }
       #private-chat-start img:not([src]) { visibility:hidden; }
       #private-start-messages { position:absolute; inset-inline:0; bottom:52px; height:min(200px,45%); overflow:auto; overflow-anchor:none; padding:0 24px; box-sizing:border-box; background:#0002; color:#2e2e2e; scrollbar-width:none; font:13px/1.35 'Plus Jakarta Sans',sans-serif; pointer-events:auto; }
@@ -554,7 +776,13 @@
   </style>
   <link rel="stylesheet" href="guest-landing.css">
   <title>hauau - HOW•ARE•U</title>
-  <link rel="preload" href="avatar-list-start.js?navigation=46" as="script">
+  <link rel="preload" href="avatar-list-start.js?navigation=76" as="script">
+  <script src="owner-avatar-connection.js?v=11" defer></script>
+  <script src="private-chat-start.js?v=9" defer></script>
+  <script src="avatar-list-start.js?navigation=76" defer blocking="render"></script>
+  <script>
+    if (!warmFavoriteReload()?.favorites && !ownerListHandoff) document.currentScript.previousElementSibling.removeAttribute('blocking');
+  </script>
   <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="manifest" href="manifest.json">
@@ -598,7 +826,8 @@
   </template>
   <script type="application/json" id="guest-landing-labels">{"ar":{"auth.login":"تسجيل الدخول","auth.register":"التسجيل","navigation.discoverAvatars":"اكتشف الصور الرمزية","avatars.introHint":"ارفع صورة ملفك الشخصي للبدء.","avatars.privateChatIntro":"في الدردشة الخاصة بين شخصين، يكون أفاتارك متاحًا دائمًا لأصدقائك وعائلتك، وكذلك لمعجبيك وزملائك مثلًا، ويردّ بطريقتك.","language.chooseTitle":"اختر اللغة","imprint":"البيانات القانونية","terms":"الشروط","privacy":"الخصوصية"},"bn":{"auth.login":"লগইন","auth.register":"নিবন্ধন","navigation.discoverAvatars":"অবতার দেখুন","avatars.introHint":"শুরু করতে আপনার প্রোফাইল ছবি আপলোড করুন।","avatars.privateChatIntro":"ব্যক্তিগত একান্ত চ্যাটে তোমার অবতার সব সময় তোমার বন্ধু ও পরিবারের জন্য, এমনকি ভক্ত আর সহকর্মীদের জন্যও উপলব্ধ থাকে এবং তোমার মতো করেই উত্তর দেয়।","language.chooseTitle":"ভাষা নির্বাচন করুন","imprint":"ইমপ্রিন্ট","terms":"শর্তাবলী","privacy":"গোপনীয়তা"},"cs":{"auth.login":"Přihlásit se","auth.register":"Registrovat","navigation.discoverAvatars":"Objevovat avatary","avatars.introHint":"Začněte nahráním profilové fotky.","avatars.privateChatIntro":"V soukromém chatu jeden na jednoho je tvůj avatar vždy k dispozici přátelům, rodině a třeba i fanouškům a kolegům. Odpovídá stejně jako ty.","language.chooseTitle":"Vyberte jazyk","imprint":"Imprint","terms":"Podmínky","privacy":"Soukromí"},"da":{"auth.login":"Log ind","auth.register":"Registrer","navigation.discoverAvatars":"Opdag avatarer","avatars.introHint":"Upload dit profilbillede for at komme i gang.","avatars.privateChatIntro":"I en privat 1:1-chat er din avatar altid tilgængelig for venner, familie og for eksempel også fans og kolleger. Den svarer, som du selv ville gøre.","language.chooseTitle":"Vælg sprog","imprint":"Impressum","terms":"Vilkår","privacy":"Privatliv"},"de":{"auth.login":"Anmelden","auth.register":"Registrieren","navigation.discoverAvatars":"Avatare entdecken","avatars.introHint":"Lade dein Profilfoto hoch, um zu starten.","avatars.privateChatIntro":"Im privaten 1:1 Chat ist Dein Avatar für Freunde, Familie und z.B. auch Fans und Kollegen immer erreichbar und antwortet wie du.","language.chooseTitle":"Sprache wählen","imprint":"Impressum","terms":"AGB","privacy":"Datenschutz"},"el":{"auth.login":"Σύνδεση","auth.register":"Εγγραφή","navigation.discoverAvatars":"Ανακάλυψε άβαταρ","avatars.introHint":"Ανέβασε τη φωτογραφία προφίλ σου για να ξεκινήσεις.","avatars.privateChatIntro":"Στην ιδιωτική συνομιλία ένας προς έναν, το άβατάρ σου είναι πάντα διαθέσιμο για φίλους και συγγενείς, αλλά και για θαυμαστές και συναδέλφους, και απαντά όπως εσύ.","language.chooseTitle":"Επιλογή γλώσσας","imprint":"Αποτύπωμα","terms":"Όροι","privacy":"Απόρρητο"},"en":{"auth.login":"Sign In","auth.register":"Register","navigation.discoverAvatars":"Discover avatars","avatars.introHint":"Upload your profile photo to get started.","avatars.privateChatIntro":"In a private one-on-one chat, your avatar is always there for friends and family, as well as fans and colleagues, and replies the way you do.","language.chooseTitle":"Choose language","imprint":"Imprint","terms":"Terms","privacy":"Privacy"},"es":{"auth.login":"Iniciar sesión","auth.register":"Registrarse","navigation.discoverAvatars":"Descubrir avatares","avatars.introHint":"Sube tu foto de perfil para empezar.","avatars.privateChatIntro":"En el chat privado individual, tu avatar siempre está disponible para tus amigos y familiares, y también, por ejemplo, para tus fans y colegas. Responde como lo harías tú.","language.chooseTitle":"Elige el idioma","imprint":"Aviso legal","terms":"Términos","privacy":"Privacidad"},"fa":{"auth.login":"ورود","auth.register":"ثبت نام","navigation.discoverAvatars":"کشف آواتارها","avatars.introHint":"برای شروع، عکس نمایه‌ات را بارگذاری کن.","avatars.privateChatIntro":"در گفت‌وگوی خصوصی دونفره، آواتارت همیشه در دسترس دوستان و خانواده‌ات و مثلاً هواداران و همکارانت هم هست و مثل خودت پاسخ می‌دهد.","language.chooseTitle":"زبان را انتخاب کنید","imprint":"اطلاعات حقوقی","terms":"شرایط","privacy":"حریم خصوصی"},"fi":{"auth.login":"Kirjaudu sisään","auth.register":"Rekisteröidy","navigation.discoverAvatars":"Tutustu avatareihin","avatars.introHint":"Aloita lataamalla profiilikuvasi.","avatars.privateChatIntro":"Yksityisessä kahdenkeskisessä chatissa avatarisi on aina ystäviesi, perheesi ja vaikkapa faniesi ja kollegoidesi tavoitettavissa ja vastaa kuten sinä.","language.chooseTitle":"Valitse kieli","imprint":"Juridiset tiedot","terms":"Ehdot","privacy":"Tietosuoja"},"fr":{"auth.login":"Se connecter","auth.register":"S'inscrire","navigation.discoverAvatars":"Découvrir les avatars","avatars.introHint":"Ajoute ta photo de profil pour commencer.","avatars.privateChatIntro":"Dans une conversation privée en tête-à-tête, ton avatar est toujours disponible pour tes amis, ta famille, mais aussi tes fans ou tes collègues, et il répond comme toi.","language.chooseTitle":"Choisir la langue","imprint":"Mentions légales","terms":"Conditions","privacy":"Confidentialité"},"he":{"auth.login":"התחבר","auth.register":"הרשמה","navigation.discoverAvatars":"גילוי אווטארים","avatars.introHint":"כדי להתחיל, יש להעלות תמונת פרופיל.","avatars.privateChatIntro":"בצ׳אט פרטי אחד על אחד, האווטאר שלך תמיד זמין לחברים, למשפחה וגם, למשל, למעריצים ולעמיתים, ועונה בדיוק כמוך.","language.chooseTitle":"בחר שפה","imprint":"חתימה/פרטי הוצאה","terms":"תנאים","privacy":"פרטיות"},"hi":{"auth.login":"लॉग इन करें","auth.register":"रजिस्टर करें","navigation.discoverAvatars":"अवतार देखें","avatars.introHint":"शुरू करने के लिए अपनी प्रोफ़ाइल फ़ोटो अपलोड करें।","avatars.privateChatIntro":"निजी वन-टू-वन चैट में आपका अवतार दोस्तों और परिवार के लिए, और आपके प्रशंसकों और सहकर्मियों के लिए भी, हमेशा उपलब्ध रहता है और आपकी तरह जवाब देता है।","language.chooseTitle":"भाषा चुनें","imprint":"इंप्रिंट","terms":"नियम","privacy":"गोपनीयता"},"hu":{"auth.login":"Bejelentkezés","auth.register":"Regisztráció","navigation.discoverAvatars":"Avatarok felfedezése","avatars.introHint":"Kezdésként töltsd fel a profilképedet.","avatars.privateChatIntro":"A négyszemközti privát beszélgetésben az avatárod mindig elérhető a barátaid, a családod, sőt például a rajongóid és a kollégáid számára is, és úgy válaszol, ahogy te.","language.chooseTitle":"Válassz nyelvet","imprint":"Impresszum","terms":"Feltételek","privacy":"Adatvédelem"},"id":{"auth.login":"Masuk","auth.register":"Daftar","navigation.discoverAvatars":"Jelajahi avatar","avatars.introHint":"Unggah foto profilmu untuk memulai.","avatars.privateChatIntro":"Dalam obrolan pribadi satu lawan satu, avatarmu selalu tersedia untuk teman dan keluarga, juga untuk penggemar dan rekan kerja, dan menjawab dengan gayamu.","language.chooseTitle":"Pilih bahasa","imprint":"Imprint","terms":"Syarat","privacy":"Privasi"},"it":{"auth.login":"Accedi","auth.register":"Registrati","navigation.discoverAvatars":"Scopri gli avatar","avatars.introHint":"Carica la tua foto del profilo per iniziare.","avatars.privateChatIntro":"Nella chat privata a tu per tu, il tuo avatar è sempre disponibile per amici e familiari, ma anche, per esempio, per fan e colleghi, e risponde come faresti tu.","language.chooseTitle":"Scegli la lingua","imprint":"Note legali","terms":"Termini","privacy":"Privacy"},"ja":{"auth.login":"ログイン","auth.register":"登録","navigation.discoverAvatars":"アバターを探す","avatars.introHint":"プロフィール写真をアップロードして始めましょう。","avatars.privateChatIntro":"1対1のプライベートチャットでは、友人や家族はもちろん、ファンや同僚もいつでもあなたのアバターと話せます。アバターはあなたらしく返事をします。","language.chooseTitle":"言語を選択","imprint":"インプリント","terms":"利用規約","privacy":"プライバシー"},"ko":{"auth.login":"로그인","auth.register":"가입","navigation.discoverAvatars":"아바타 둘러보기","avatars.introHint":"프로필 사진을 올려 시작하세요.","avatars.privateChatIntro":"비공개 1:1 채팅에서 친구와 가족은 물론 팬이나 동료도 언제든지 내 아바타에게 말을 걸 수 있어요. 아바타는 나처럼 대답해요.","language.chooseTitle":"언어 선택","imprint":"발행정보","terms":"이용약관","privacy":"개인정보"},"mr":{"auth.login":"लॉगिन","auth.register":"नोंदणी","navigation.discoverAvatars":"अवतार पाहा","avatars.introHint":"सुरुवात करण्यासाठी तुमचा प्रोफाइल फोटो अपलोड करा.","avatars.privateChatIntro":"खाजगी वैयक्तिक चॅटमध्ये तुमचा अवतार मित्र आणि कुटुंबीयांसाठी, तसेच चाहते आणि सहकाऱ्यांसाठीही नेहमी उपलब्ध असतो आणि तुमच्यासारखीच उत्तरे देतो.","language.chooseTitle":"भाषा निवडा","imprint":"इम्प्रिंट","terms":"अटी","privacy":"गोपनीयता"},"ms":{"auth.login":"Log Masuk","auth.register":"Daftar","navigation.discoverAvatars":"Terokai avatar","avatars.introHint":"Muat naik foto profil anda untuk bermula.","avatars.privateChatIntro":"Dalam sembang peribadi satu dengan satu, avatar anda sentiasa tersedia untuk rakan dan keluarga, malah untuk peminat dan rakan sekerja juga, serta membalas seperti anda.","language.chooseTitle":"Pilih bahasa","imprint":"Imprint","terms":"Terma","privacy":"Privasi"},"nl":{"auth.login":"Inloggen","auth.register":"Registreren","navigation.discoverAvatars":"Avatars ontdekken","avatars.introHint":"Upload je profielfoto om te beginnen.","avatars.privateChatIntro":"In de privéchat is je avatar altijd bereikbaar voor vrienden en familie, maar bijvoorbeeld ook voor fans en collega’s. Je avatar antwoordt zoals jij dat zou doen.","language.chooseTitle":"Taal kiezen","imprint":"Colofon","terms":"Voorwaarden","privacy":"Privacy"},"no":{"auth.login":"Logg inn","auth.register":"Registrer","navigation.discoverAvatars":"Oppdag avatarer","avatars.introHint":"Last opp profilbildet ditt for å komme i gang.","avatars.privateChatIntro":"I en privat én-til-én-chat er avataren din alltid tilgjengelig for venner, familie og for eksempel også fans og kolleger. Den svarer slik du selv ville gjort.","language.chooseTitle":"Velg språk","imprint":"Impressum","terms":"Vilkår","privacy":"Personvern"},"pa":{"auth.login":"ਲੌਗਿਨ","auth.register":"ਰਜਿਸਟਰ","navigation.discoverAvatars":"ਅਵਤਾਰ ਵੇਖੋ","avatars.introHint":"ਸ਼ੁਰੂ ਕਰਨ ਲਈ ਆਪਣੀ ਪ੍ਰੋਫਾਈਲ ਫ਼ੋਟੋ ਅੱਪਲੋਡ ਕਰੋ।","avatars.privateChatIntro":"ਨਿੱਜੀ ਇੱਕ-ਨਾਲ-ਇੱਕ ਚੈਟ ਵਿੱਚ ਤੁਹਾਡਾ ਅਵਤਾਰ ਦੋਸਤਾਂ ਅਤੇ ਪਰਿਵਾਰ ਦੇ ਨਾਲ-ਨਾਲ ਪ੍ਰਸ਼ੰਸਕਾਂ ਅਤੇ ਸਹਿਕਰਮੀਆਂ ਲਈ ਵੀ ਹਮੇਸ਼ਾ ਉਪਲਬਧ ਰਹਿੰਦਾ ਹੈ ਅਤੇ ਤੁਹਾਡੇ ਵਾਂਗ ਜਵਾਬ ਦਿੰਦਾ ਹੈ।","language.chooseTitle":"ਭਾਸ਼ਾ ਚੁਣੋ","imprint":"ਇੰਪਰਿੰਟ","terms":"ਨਿਯਮ","privacy":"ਗੋਪਨੀਯਤਾ"},"pl":{"auth.login":"Zaloguj się","auth.register":"Zarejestruj","navigation.discoverAvatars":"Odkrywaj awatary","avatars.introHint":"Na początek prześlij zdjęcie profilowe.","avatars.privateChatIntro":"Na prywatnym czacie sam na sam Twój awatar jest zawsze dostępny dla przyjaciół i rodziny, a także na przykład dla fanów i współpracowników. Odpowiada tak jak Ty.","language.chooseTitle":"Wybierz język","imprint":"Imprint","terms":"Warunki","privacy":"Prywatność"},"pt":{"auth.login":"Entrar","auth.register":"Registrar","navigation.discoverAvatars":"Descobrir avatares","avatars.introHint":"Envie sua foto de perfil para começar.","avatars.privateChatIntro":"Na conversa privada individual, seu avatar está sempre disponível para amigos e familiares e também, por exemplo, para fãs e colegas. Ele responde como você.","language.chooseTitle":"Escolher idioma","imprint":"Impressão","terms":"Termos","privacy":"Privacidade"},"ro":{"auth.login":"Conectare","auth.register":"Înregistrare","navigation.discoverAvatars":"Descoperă avatare","avatars.introHint":"Încarcă fotografia de profil pentru a începe.","avatars.privateChatIntro":"În chatul privat unu la unu, avatarul tău este mereu disponibil pentru prieteni și familie, dar și, de exemplu, pentru fani și colegi, și răspunde ca tine.","language.chooseTitle":"Alege limba","imprint":"Imprint","terms":"Termeni","privacy":"Confidențialitate"},"ru":{"auth.login":"Войти","auth.register":"Регистрация","navigation.discoverAvatars":"Смотреть аватары","avatars.introHint":"Для начала загрузите фото профиля.","avatars.privateChatIntro":"В личном чате один на один твой аватар всегда на связи с друзьями и семьёй, а также, например, с поклонниками и коллегами. Он отвечает так, как ответил бы ты.","language.chooseTitle":"Выберите язык","imprint":"Выходные данные","terms":"Условия","privacy":"Конфиденциальность"},"sv":{"auth.login":"Logga in","auth.register":"Registrera","navigation.discoverAvatars":"Upptäck avatarer","avatars.introHint":"Ladda upp din profilbild för att börja.","avatars.privateChatIntro":"I en privat enskild chatt är din avatar alltid tillgänglig för vänner, familj och till exempel även fans och kollegor, och svarar som du själv skulle göra.","language.chooseTitle":"Välj språk","imprint":"Impressum","terms":"Villkor","privacy":"Integritet"},"te":{"auth.login":"లాగిన్","auth.register":"రిజిస్టర్","navigation.discoverAvatars":"అవతార్‌లను చూడండి","avatars.introHint":"ప్రారంభించడానికి మీ ప్రొఫైల్ ఫోటోను అప్‌లోడ్ చేయండి.","avatars.privateChatIntro":"వ్యక్తిగత వన్-టు-వన్ చాట్‌లో మీ అవతార్ స్నేహితులు, కుటుంబ సభ్యులతో పాటు అభిమానులు, సహోద్యోగులకు కూడా ఎప్పుడూ అందుబాటులో ఉండి మీలాగే సమాధానమిస్తుంది.","language.chooseTitle":"భాషను ఎంచుకోండి","imprint":"ఇంప్రింట్","terms":"నిబంధనలు","privacy":"గోప్యత"},"th":{"auth.login":"เข้าสู่ระบบ","auth.register":"ลงทะเบียน","navigation.discoverAvatars":"ค้นพบอวตาร","avatars.introHint":"อัปโหลดรูปโปรไฟล์เพื่อเริ่มต้น","avatars.privateChatIntro":"ในแชตส่วนตัวแบบตัวต่อตัว เพื่อน ครอบครัว รวมถึงแฟน ๆ และเพื่อนร่วมงานสามารถคุยกับอวตารของคุณได้เสมอ และอวตารจะตอบในแบบของคุณ","language.chooseTitle":"เลือกภาษา","imprint":"ข้อมูลสำนักพิมพ์","terms":"เงื่อนไข","privacy":"ความเป็นส่วนตัว"},"tl":{"auth.login":"Mag-login","auth.register":"Magrehistro","navigation.discoverAvatars":"Tumuklas ng mga avatar","avatars.introHint":"I-upload ang larawan sa iyong profile para magsimula.","avatars.privateChatIntro":"Sa pribadong one-on-one na chat, laging makakausap ng mga kaibigan at kapamilya mo ang avatar mo, pati na rin ng mga tagahanga at katrabaho mo. Sumasagot ito gaya mo.","language.chooseTitle":"Pumili ng wika","imprint":"Imprinta","terms":"Mga tuntunin","privacy":"Privacy"},"tr":{"auth.login":"Giriş Yap","auth.register":"Kayıt Ol","navigation.discoverAvatars":"Avatarları keşfet","avatars.introHint":"Başlamak için profil fotoğrafını yükle.","avatars.privateChatIntro":"Bire bir özel sohbette avatarın arkadaşların, ailen ve örneğin hayranların ve iş arkadaşların için her zaman ulaşılabilirdir ve senin gibi yanıt verir.","language.chooseTitle":"Dil seçin","imprint":"Künye","terms":"Koşullar","privacy":"Gizlilik"},"uk":{"auth.login":"Увійти","auth.register":"Реєстрація","navigation.discoverAvatars":"Переглянути аватари","avatars.introHint":"Для початку завантажте фото профілю.","avatars.privateChatIntro":"У приватному чаті віч-на-віч твій аватар завжди на зв’язку з друзями та рідними, а також, наприклад, із шанувальниками й колегами. Він відповідає так само, як ти.","language.chooseTitle":"Виберіть мову","imprint":"Вихідні дані","terms":"Умови","privacy":"Конфіденційність"},"vi":{"auth.login":"Đăng nhập","auth.register":"Đăng ký","navigation.discoverAvatars":"Khám phá avatar","avatars.introHint":"Tải ảnh đại diện lên để bắt đầu.","avatars.privateChatIntro":"Trong cuộc trò chuyện riêng 1:1, bạn bè, gia đình và cả người hâm mộ hay đồng nghiệp luôn có thể liên hệ với avatar của bạn. Avatar sẽ trả lời theo cách của bạn.","language.chooseTitle":"Chọn ngôn ngữ","imprint":"Dấu bản quyền","terms":"Điều khoản","privacy":"Quyền riêng tư"},"zh-Hans":{"auth.login":"登录","auth.register":"注册","navigation.discoverAvatars":"发现虚拟形象","avatars.introHint":"上传头像即可开始。","avatars.privateChatIntro":"在一对一私聊中，朋友、家人，甚至粉丝和同事，都可以随时联系你的虚拟形象。它会用你的方式回复。","language.chooseTitle":"选择语言","imprint":"出版信息","terms":"条款","privacy":"隐私"},"zh-Hant":{"auth.login":"登入","auth.register":"註冊","navigation.discoverAvatars":"探索虛擬角色","avatars.introHint":"上傳個人頭像即可開始。","avatars.privateChatIntro":"在一對一私聊中，朋友、家人，甚至粉絲和同事，都可以隨時聯絡你的虛擬化身。它會用你的方式回覆。","language.chooseTitle":"選擇語言","imprint":"出版資訊","terms":"條款","privacy":"隱私"}}</script>
   <script src="guest-landing.js"></script>
-  <script src="guest-discovery-start.js?v=63"></script>
+  <!-- hauau-first-feed-controls -->
+  <script src="guest-discovery-start.js?v=108"></script>
   <template id="avatar-list-view">
     <main>
       <header><button data-list-action="menu" type="button" aria-label="Menü"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button><span data-label="avatars.title">Meine Avatare</span><div data-tools><button data-list-action="refresh" type="button" aria-label="Aktualisieren"><svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.93 9h-2.02A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg></button><button data-list-action="create" hidden type="button">+</button></div></header>
@@ -615,10 +844,9 @@
       <div hidden data-pages><button type="button" data-list-action="previous">‹</button> <span></span> <button type="button" data-list-action="next">›</button></div>
     </main>
   </template>
-  <!-- hauau-first-feed-controls -->
   <template id="avatar-rail-start">
     <button type="button" data-shortcut="timeline" aria-label="Timeline"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M23 8c0 1.1-.9 2-2 2-.18 0-.35-.02-.51-.07l-3.56 3.55A2 2 0 1 1 13 14c0-.18.02-.35.07-.51l-2.55-2.55a2 2 0 0 1-1.04 0l-4.55 4.55A2 2 0 1 1 3 14c.18 0 .35.02.51.07l4.55-4.55A2 2 0 1 1 12 9c0 .18-.02.35-.07.51l2.55 2.55a2 2 0 0 1 1.04 0l3.55-3.55A2 2 0 1 1 23 8Z"/></svg></button>
-    <iframe sandbox="allow-scripts allow-forms" title="hauau"></iframe>
+    <div data-panel-paint="rail"></div>
     <button type="button" data-shortcut="fanclub"><svg aria-hidden="true" viewBox="0 0 28 28"><circle cx="14" cy="14" r="13.25" fill="#393939" stroke="white" stroke-width="1.5"/><path transform="translate(6 6) scale(.667)" d="M12 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4m0-2a4 4 0 1 0 0 8 4 4 0 0 0 0-8m0 11c2.67 0 6 1.34 6 2v1H6v-1c0-.66 3.33-2 6-2m0-2c-2.67 0-8 1.34-8 4v3h16v-3c0-2.66-5.33-4-8-4"/></svg><img alt=""></button>
   </template>
   <template id="home-intro">
@@ -651,6 +879,38 @@
     <a href="#/moments"><svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M19 2H7c-1.1 0-2 .9-2 2h14v12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-4 4H5c-1.1 0-2 .9-2 2v14l7-3 7 3V8c0-1.1-.9-2-2-2zm0 12.97l-5-2.14-5 2.14V8h10z"/><path d="M19 2H7c-1.1 0-2 .9-2 2h12c1.1 0 2 .9 2 2v12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-4 4H5c-1.1 0-2 .9-2 2v14l7-3 7 3V8c0-1.1-.9-2-2-2z"/></svg><span data-label="navigation.moments">Momente</span></a>
   </nav>
   <script>
+    const startupTabs = ['#/home', '#/avatar-list', '#/favorites', '#/moments'];
+    function queueStartupTab(target) {
+      if (!startupTabs.includes(target)) return;
+      document.documentElement.dataset.hauauNextTab = target.slice(1);
+      const current = location.hash.split('?')[0];
+      if (!startupTabs.includes(current)) return;
+      // Flutter replaces the current entry when switching tabs. Preserve its
+      // history state and the tab query even if the user reloads in this click.
+      const address = target + location.hash.slice(current.length);
+      if (address !== location.hash) history.replaceState(history.state, '', location.pathname + location.search + address);
+    }
+    function bindStartNavigation(nav, tab, feedId, homeLogin) {
+      if (tab || feedId || homeLogin) (tab || nav.firstElementChild).setAttribute('aria-current', 'page');
+      nav.hidden = initialRoute === '#/explore' || initialRoute === '#/seller-onboarding' ||
+        !(homeLogin || (feedId ? returningAvatarMember() : returningOwnerShell));
+      nav.onclick = event => {
+        const link = event.target.closest('a');
+        if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (nav.hidden || nav.inert) return;
+        const login = feedId && startupMemberLogin();
+        const index = startupTabs.indexOf(link.hash);
+        if (login && index >= 0) nav.pendingFeedTab = {index, hash:location.hash, login};
+        else queueStartupTab(link.hash);
+      };
+    }
+    window.addEventListener('popstate', () => {
+      const pending = document.documentElement.dataset.hauauNextTab;
+      if (startupTabs.includes('#' + pending) && location.hash.split('?')[0] !== '#' + pending) {
+        delete document.documentElement.dataset.hauauNextTab;
+      }
+    });
     function mountSectionHeader(host, route) {
       const section = sectionLabels[route];
       if (!section || host.querySelector('header > strong')?.dataset.label === section[0]) return;
@@ -670,6 +930,7 @@
       };
     }
     (() => {
+      if (holdInitialFeed) return;
       const nav = document.querySelector('.hauau-start-nav');
       const tab = [...nav.children].find(link => link.hash === initialRoute);
       const avatar = publicAvatarVisit();
@@ -687,8 +948,12 @@
           if (favoriteId) root.dataset.favoriteSwipeStart = favoriteId;
         }
         const listeners = new AbortController();
+        // Flutter can replace #/home with its root alias while this wheel or
+        // pointer gesture is still in flight. Its visible Home card is unchanged.
+        const sameEntry = () => startupMemberLogin() === swipeLogin &&
+          (location.hash === startHash || (homeLogin && memberHomeLogin() === homeLogin));
         function queueSwipe(step, avatar) {
-          if (location.hash !== startHash || startupMemberLogin() !== swipeLogin) return;
+          if (!sameEntry()) return;
           const queued = JSON.parse(root.dataset.homeSwipe || 'null');
           const sameFeed = queued?.login === swipeLogin && queued.favoriteId === favoriteId;
           const steps = sameFeed ? queued.steps : [];
@@ -697,9 +962,10 @@
           window.dispatchEvent(new Event('hauau-home-swipe'));
         }
         const media = event => {
+          if (!sameEntry()) return false;
           if (event.target.closest('button,a,input,iframe,[data-panel-paint],.hauau-start-nav')) return false;
-          if (favoriteId) return event.target.closest('#home-start,#private-gallery-start') || root.dataset.favoriteSwipeStart === favoriteId;
-          if (event.target.closest('#home-start[data-home-login],#private-gallery-start[data-private-home-start]')) return true;
+          if (favoriteId) return event.target.closest('#home-start') || root.dataset.favoriteSwipeStart === favoriteId;
+          if (event.target.closest('#home-start[data-home-login]')) return true;
           // The HTML cover can hand off before the personal pager knows its private neighbours.
           const margin = Math.max(0, (innerWidth - 430) / 2);
           return root.hasAttribute('data-home-swipe-start') && event.clientY > 56 &&
@@ -707,15 +973,14 @@
         };
         const currentAvatar = () => {
           const cover = document.querySelector('#home-start');
-          return favoriteId || document.querySelector('#private-gallery-start')?.dataset.privateHomeStart ||
-            cover?.dataset.privateHomeStart || cover?.dataset.publicAvatar || null;
+          return favoriteId || cover?.dataset.privateHomeStart || cover?.dataset.publicAvatar || null;
         };
         window.addEventListener('pointerdown', event => {
           if (!event.isPrimary || event.button !== 0 || !media(event)) return;
           // While a single favorite awaits its neighbors, Flutter handles taps
           // and the startup listener can still remember a completed swipe.
           if (!favoriteId || root.dataset.favoriteSwipeTaps !== favoriteId ||
-              event.target.closest('#home-start,#private-gallery-start')) event.stopPropagation();
+              event.target.closest('#home-start')) event.stopPropagation();
           const {pointerId,clientX,clientY,timeStamp} = event, avatar = currentAvatar();
           const drag = new AbortController();
           const options = {capture:true, signal:drag.signal};
@@ -766,21 +1031,31 @@
           clearTimeout(wheelTimer);
           wheelTimer = setTimeout(finishWheel, 90);
         }, {passive:false,capture:true,signal:listeners.signal});
-        window.addEventListener('hashchange', () => {
+        function leaveEntry() {
+          if (sameEntry()) return;
           clearTimeout(wheelTimer);
           listeners.abort();
           delete root.dataset.homeSwipe;
           delete root.dataset.homeSwipeStart;
           delete root.dataset.favoriteSwipeStart;
           delete root.dataset.favoriteSwipeTaps;
-        }, {once:true});
+        }
+        window.addEventListener('hashchange',leaveEntry,{signal:listeners.signal});
+        window.navigation?.addEventListener('currententrychange',event => {
+          if (event?.navigationType === 'replace' && !location.hash) setTimeout(leaveEntry,0);
+          else leaveEntry();
+        },{signal:listeners.signal});
       }
       const home = !!avatar || !!homeLogin || initialRoute === '#/home' || initialRoute === '#/explore';
-      if (!(tab || home || sectionLabels[initialRoute])) return;
+      const feedId = feedAvatarId();
+      const hasStart = tab || home || sectionLabels[initialRoute];
+      if (!hasStart && !feedId) return;
       if (['www.hauau.de', 'hauau.de'].includes(location.hostname)) {
         try { if (localStorage.getItem('flutter.web_password_verified') !== 'true') return; }
         catch { return; }
       }
+      bindStartNavigation(nav, tab, feedId, homeLogin);
+      if (!hasStart) return;
       const host = document.createElement('div');
       host.id = home ? 'home-start' : initialRoute === '#/avatar-list' ? 'avatar-list-start' : 'section-start';
       if (home) {
@@ -820,21 +1095,9 @@
           host.dir = nav.dir = ['ar', 'he', 'fa'].includes(saved.code) ? 'rtl' : 'ltr';
         }
       } catch { /* A new tab uses the labels in the document. */ }
-      if (tab || avatar || homeLogin) (tab || nav.firstElementChild).setAttribute('aria-current', 'page');
-      nav.hidden = initialRoute === '#/explore' || initialRoute === '#/seller-onboarding' || !(homeLogin || (avatar ? returningAvatarMember() : returningOwnerShell));
-      // Flutter checks the active account before opening the queued destination.
-      nav.onclick = event => {
-        const link = event.target.closest('a');
-        if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        event.preventDefault();
-        document.documentElement.dataset.hauauNextTab = link.hash.slice(1);
-      };
     })();
   </script>
-  <script>window.hauauOwnerPhoto?.shellReady(); window.hauauGuestShellReady?.();</script>
-  <script src="owner-avatar-connection.js?v=3" defer></script>
-  <script src="private-chat-start.js?v=9" defer></script>
-  <script src="avatar-list-start.js?navigation=46" defer></script>
+  <script>window.hauauOwnerPhoto?.shellReady(); window.hauauGuestShellReady?.(); window.hauauPrivateGalleryStart?.shellReady?.();</script>
   <script>
     function loadOnDemand(url, configure) {
       let pending;

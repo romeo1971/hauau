@@ -7,6 +7,25 @@ import 'package:flutter/services.dart';
 
 import '../web/web_helpers.dart' as web;
 
+const avatarPhotoShade = Positioned.fill(
+  child: IgnorePointer(
+    child: FractionallySizedBox(
+      alignment: Alignment.bottomCenter,
+      heightFactor: .66,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.bottomCenter,
+            end: Alignment.topCenter,
+            stops: [0, .52, 1],
+            colors: [Color(0xF0000000), Color(0x66000000), Colors.transparent],
+          ),
+        ),
+      ),
+    ),
+  ),
+);
+
 class VerticalMediaFeed extends StatelessWidget {
   const VerticalMediaFeed({
     super.key,
@@ -64,9 +83,12 @@ class AvatarMediaPages extends StatefulWidget {
     required this.itemBuilder,
     required this.onSettled,
     this.onVisiblePageChanged,
+    this.onCommittedPage,
     this.scrollable = true,
     this.awaitingNextPage = false,
+    this.awaitingPreviousPage = false,
     this.takeStartupSteps,
+    this.canReplayStartupStep,
   });
 
   final PageController controller;
@@ -75,17 +97,31 @@ class AvatarMediaPages extends StatefulWidget {
   final IndexedWidgetBuilder itemBuilder;
   final ValueChanged<int> onSettled;
   final ValueChanged<int>? onVisiblePageChanged;
+  final ValueChanged<int>? onCommittedPage;
   final bool scrollable;
-  final bool awaitingNextPage;
+  final bool awaitingNextPage, awaitingPreviousPage;
   final List<int>? Function()? takeStartupSteps;
+  final bool Function(int from, int to)? canReplayStartupStep;
 
   @override
-  State<AvatarMediaPages> createState() => _AvatarMediaPagesState();
+  State<AvatarMediaPages> createState() => AvatarMediaPagesState();
 }
 
-class _AvatarMediaPagesState extends State<AvatarMediaPages>
+class AvatarMediaPagesState extends State<AvatarMediaPages>
     with SingleTickerProviderStateMixin {
-  final _swipe = _AvatarSwipe();
+  late final _swipe = _AvatarSwipe(_reportCommittedPage);
+  int? _reportedPage;
+  void _reportCommittedPage(int target) {
+    if (widget.onCommittedPage == null ||
+        _reportedPage == target ||
+        widget.controller.positions.length != 1 ||
+        widget.controller.page?.round() != target) {
+      return;
+    }
+    _reportedPage = target;
+    widget.onCommittedPage!(target);
+  }
+
   Drag? _wheelDrag;
   Timer? _wheelEnd;
   late final AnimationController _motion;
@@ -98,6 +134,30 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
   }
 
   final _startupSteps = <int>[];
+  int _alignment = 0;
+  final _pointers = <int>{};
+
+  // An explicit selection or an inserted predecessor changes the meaning
+  // of page numbers. A glide from the old order must not snap back to it.
+  void alignToPage(int index, {bool keepSteps = false}) {
+    final controller = widget.controller;
+    if (controller.positions.length != 1 ||
+        index < 0 ||
+        index >= widget.itemCount) {
+      return;
+    }
+    ++_alignment;
+    if (!keepSteps) _startupSteps.clear();
+    _reportedPage = null;
+    _clearWheel();
+    _swipe.reset();
+    if (!controller.position.hasContentDimensions ||
+        controller.position.isScrollingNotifier.value ||
+        controller.page != index.toDouble()) {
+      controller.jumpToPage(index);
+    }
+    _scheduleStartupStep();
+  }
 
   void _beginDrag(double pixels, int currentIndex) {
     var origin = _swipe.destination ?? currentIndex;
@@ -108,23 +168,35 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
     _swipe.begin(pixels, origin);
   }
 
+  bool _awaitingEdge(int step, int index) =>
+      (step > 0 && index == widget.itemCount - 1 && widget.awaitingNextPage) ||
+      (step < 0 && index == 0 && widget.awaitingPreviousPage);
+
+  void _keepEdgeStep(int step, int index) {
+    if (_awaitingEdge(step, index) && _startupSteps.isEmpty) {
+      _startupSteps.add(step);
+    }
+  }
+
   bool _playStartupStep() {
     final controller = widget.controller;
     final page = controller.page;
     if (page == null || widget.itemCount == 0) return false;
     final current = page.round();
+    if (current < 0 || current >= widget.itemCount) return false;
     while (_startupSteps.isNotEmpty) {
-      if (_startupSteps.first > 0 &&
-          current == widget.itemCount - 1 &&
-          widget.awaitingNextPage) {
-        return false;
-      }
-      final next = (current + _startupSteps.removeAt(0)).clamp(
+      if (_awaitingEdge(_startupSteps.first, current)) return false;
+      final next = (current + _startupSteps.first).clamp(
         0,
         widget.itemCount - 1,
       );
+      if (current != next &&
+          widget.canReplayStartupStep?.call(current, next) == false) {
+        return false;
+      }
+      _startupSteps.removeAt(0);
       if (current == next) continue;
-      _swipe.destination = next;
+      _swipe.commit(next);
       controller.animateToPage(
         next,
         duration: const Duration(milliseconds: 220),
@@ -172,13 +244,8 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
         ? _wheelDistance.sign.toInt()
         : 0;
     final next = (base + step).clamp(0, widget.itemCount - 1);
-    if (step > 0 &&
-        next == base &&
-        widget.awaitingNextPage &&
-        _startupSteps.isEmpty) {
-      _startupSteps.add(1);
-    }
-    _swipe.destination = next;
+    if (next == base) _keepEdgeStep(step, base);
+    _swipe.commit(next);
     _swipe.released = true;
     _swipe.wheelRelease = true;
     final speed = -_motion.velocity;
@@ -261,26 +328,48 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
     if (event is OverscrollNotification &&
         event.dragDetails != null &&
         _wheelDrag == null &&
-        widget.awaitingNextPage &&
-        event.overscroll > 0 &&
-        event.metrics.extentAfter == 0) {
-      _swipe.trailingOverscroll += event.overscroll;
+        ((widget.awaitingNextPage &&
+                event.overscroll > 0 &&
+                event.metrics.extentAfter == 0) ||
+            (widget.awaitingPreviousPage &&
+                event.overscroll < 0 &&
+                event.metrics.extentBefore == 0))) {
+      _swipe.boundaryOverscroll += event.overscroll;
     }
     if (event is ScrollEndNotification) {
       final page = (event.metrics as PageMetrics).page;
       if (page == null) return false;
-      if (widget.awaitingNextPage &&
-          _swipe.trailingOverscroll >= 32 &&
-          _startupSteps.isEmpty &&
-          page == widget.itemCount - 1) {
-        _startupSteps.add(1);
+      if (_swipe.boundaryOverscroll.abs() >= 32) {
+        _keepEdgeStep(_swipe.boundaryOverscroll.sign.toInt(), page.round());
       }
       _swipe.end(page);
       final target = page.round();
+      final alignment = _alignment;
+      final destination = _swipe.destination;
+      if (destination != null && _swipe.released) {
+        // A relayout can stop a committed glide between two pages. Only
+        // finish a genuinely idle release, never a hold or a new gesture.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || alignment != _alignment) return;
+          final controller = widget.controller;
+          if (_pointers.isNotEmpty ||
+              _wheelDrag != null ||
+              _swipe.destination != destination ||
+              controller.positions.length != 1 ||
+              !controller.position.hasContentDimensions ||
+              controller.position.isScrollingNotifier.value ||
+              controller.page != page) {
+            return;
+          }
+          alignToPage(destination, keepSteps: true);
+        });
+        WidgetsBinding.instance.ensureVisualUpdate();
+      }
       if ((page - target).abs() < 0.0001 &&
           (target != widget.index || _startupSteps.isNotEmpty)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted ||
+              alignment != _alignment ||
               widget.controller.positions.length != 1 ||
               widget.controller.position.isScrollingNotifier.value ||
               ((widget.controller.page ?? -1) - target).abs() >= 0.0001 ||
@@ -305,20 +394,37 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
     super.dispose();
   }
 
+  bool _startupScheduled = false;
+
+  void _scheduleStartupStep() {
+    if (_startupScheduled ||
+        !widget.scrollable ||
+        (widget.takeStartupSteps == null && _startupSteps.isEmpty))
+      return;
+    _startupScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _startupScheduled = false;
+      if (!mounted || widget.controller.positions.length != 1) return;
+      final position = widget.controller.position;
+      // Inserting a predecessor renumbers the visible card before Home moves
+      // the controller. Even a step already buffered at the edge needs its origin.
+      if (widget.canReplayStartupStep != null &&
+          (!position.hasContentDimensions ||
+              widget.controller.page?.round() != widget.index)) {
+        return;
+      }
+      final steps = widget.takeStartupSteps?.call();
+      if (steps != null) _startupSteps.addAll(steps);
+      if (_startupSteps.isNotEmpty && !position.isScrollingNotifier.value) {
+        _playStartupStep();
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   @override
   Widget build(BuildContext context) {
-    if ((widget.takeStartupSteps != null || _startupSteps.isNotEmpty) &&
-        widget.scrollable) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || widget.controller.positions.length != 1) return;
-        final steps = widget.takeStartupSteps?.call();
-        if (steps != null) _startupSteps.addAll(steps);
-        if (_startupSteps.isEmpty) return;
-        if (!widget.controller.position.isScrollingNotifier.value) {
-          _playStartupStep();
-        }
-      });
-    }
+    _scheduleStartupStep();
     return NotificationListener<ScrollNotification>(
       onNotification: _onScroll,
       child: Stack(
@@ -326,7 +432,13 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
         children: [
           VerticalMediaFeed(
             controller: widget.controller,
-            onPageChanged: widget.onVisiblePageChanged,
+            onPageChanged: (page) {
+              widget.onVisiblePageChanged?.call(page);
+              if (widget.canReplayStartupStep != null && page == widget.index) {
+                _scheduleStartupStep();
+              }
+              if (_swipe.destination == page) _reportCommittedPage(page);
+            },
             itemCount: widget.itemCount,
             scrollBehavior: VerticalMediaFeed.avatarScrolling(context),
             dragStartBehavior: DragStartBehavior.down,
@@ -337,11 +449,7 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
                 ? _AvatarPagePhysics(
                     swipe: _swipe,
                     isWheel: () => _wheelDrag != null,
-                    onTrailingStep: () {
-                      if (widget.awaitingNextPage && _startupSteps.isEmpty) {
-                        _startupSteps.add(1);
-                      }
-                    },
+                    onEdgeStep: _keepEdgeStep,
                     parent: const ClampingScrollPhysics(),
                   )
                 : const NeverScrollableScrollPhysics(),
@@ -351,6 +459,9 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
           // wheel momentum here, including packets arriving between two pages.
           Listener(
             behavior: HitTestBehavior.translucent,
+            onPointerDown: (event) => _pointers.add(event.pointer),
+            onPointerUp: (event) => _pointers.remove(event.pointer),
+            onPointerCancel: (event) => _pointers.remove(event.pointer),
             onPointerSignal: (event) {
               if (widget.scrollable &&
                   event is PointerScrollEvent &&
@@ -373,24 +484,43 @@ class _AvatarMediaPagesState extends State<AvatarMediaPages>
 // moved. Its distance starts at the actual pixels under the finger, while
 // its one-page step starts at the destination of the preceding release.
 class _AvatarSwipe {
+  _AvatarSwipe(this.onCommitted);
+  final ValueChanged<int> onCommitted;
   int? origin, destination;
-  double startPixels = 0, lastDelta = 0, trailingOverscroll = 0;
+  void commit(int page) {
+    destination = page;
+    onCommitted(page);
+  }
+
+  double startPixels = 0, lastDelta = 0, boundaryOverscroll = 0;
   bool released = false, wheelRelease = false;
 
   void begin(double pixels, int currentIndex) {
     origin = currentIndex;
+    destination = null;
     startPixels = pixels;
     lastDelta = 0;
-    trailingOverscroll = 0;
+    boundaryOverscroll = 0;
+    released = false;
+    wheelRelease = false;
+  }
+
+  void reset() {
+    boundaryOverscroll = 0;
+    origin = null;
+    destination = null;
     released = false;
     wheelRelease = false;
   }
 
   void end(double page) {
-    trailingOverscroll = 0;
-    origin = null;
-    if (destination != null && (page - destination!).abs() < 0.0001) {
-      destination = null;
+    // An interrupted glide can stop on a different whole page, for example
+    // after a live removal. Only a fractional stop can still need its target.
+    if ((page - page.round()).abs() < 0.0001) {
+      reset();
+    } else {
+      origin = null;
+      boundaryOverscroll = 0;
     }
   }
 
@@ -399,7 +529,7 @@ class _AvatarSwipe {
     double velocity,
     double threshold,
     double minVelocity,
-    VoidCallback onTrailingStep,
+    void Function(int, int) onEdgeStep,
   ) {
     if (origin case final base? when !released) {
       final distance = position.pixels - startPixels;
@@ -410,8 +540,10 @@ class _AvatarSwipe {
       final step = far || deliberate || flick ? distance.sign.toInt() : 0;
       final lastPage = (position.maxScrollExtent / position.viewportDimension)
           .round();
-      if (step > 0 && base == lastPage) onTrailingStep();
-      destination = (base + step).clamp(0, lastPage);
+      if ((step > 0 && base == lastPage) || (step < 0 && base == 0)) {
+        onEdgeStep(step, base);
+      }
+      commit((base + step).clamp(0, lastPage));
       released = true;
     }
     return destination;
@@ -422,18 +554,18 @@ class _AvatarPagePhysics extends PageScrollPhysics {
   const _AvatarPagePhysics({
     required this.swipe,
     required this.isWheel,
-    required this.onTrailingStep,
+    required this.onEdgeStep,
     super.parent,
   });
   final _AvatarSwipe swipe;
   final bool Function() isWheel;
-  final VoidCallback onTrailingStep;
+  final void Function(int, int) onEdgeStep;
 
   @override
   _AvatarPagePhysics applyTo(ScrollPhysics? ancestor) => _AvatarPagePhysics(
     swipe: swipe,
     isWheel: isWheel,
-    onTrailingStep: onTrailingStep,
+    onEdgeStep: onEdgeStep,
     parent: buildParent(ancestor),
   );
 
@@ -450,7 +582,7 @@ class _AvatarPagePhysics extends PageScrollPhysics {
       velocity,
       isWheel() ? 24 : 32,
       minFlingVelocity,
-      onTrailingStep,
+      onEdgeStep,
     );
     if (page == null) {
       return super.createBallisticSimulation(position, velocity);
@@ -528,6 +660,23 @@ class _AvatarGlide extends Simulation {
   bool isDone(double time) => time >= seconds;
 }
 
+/// A pending predecessor can move the selected card's page index; a pending
+/// successor can still become the destination of the first forward swipe.
+bool favoriteSwipeOrderPending(
+  List<String> candidates,
+  String current,
+  List<String> confirmed,
+) {
+  final index = candidates.indexOf(current);
+  if (index < 0) return false;
+  final end = math.min(index + 2, candidates.length);
+  if (confirmed.length < end) return true;
+  for (var i = 0; i < end; i++) {
+    if (confirmed[i] != candidates[i]) return true;
+  }
+  return false;
+}
+
 /// Keep one authorized avatar open until the swipe settles on another favorite.
 /// The swiped-in page can show its confirmed public hero during the gesture.
 class FavoriteMediaPages extends StatefulWidget {
@@ -541,6 +690,7 @@ class FavoriteMediaPages extends StatefulWidget {
     this.takeStartupSteps,
     required this.onSelected,
     this.onVisibleChanged,
+    this.onCommitted,
   });
   final List<int>? Function()? takeStartupSteps;
   final List<String> ids;
@@ -550,6 +700,7 @@ class FavoriteMediaPages extends StatefulWidget {
   final Widget? Function(String)? preview;
   final ValueChanged<String> onSelected;
   final ValueChanged<String>? onVisibleChanged;
+  final ValueChanged<String>? onCommitted;
 
   @override
   State<FavoriteMediaPages> createState() => _FavoriteMediaPagesState();
@@ -560,8 +711,17 @@ class _FavoriteMediaPagesState extends State<FavoriteMediaPages> {
     initialPage: widget.index,
     keepPage: false,
   );
+  String? _committed;
+
   @override
   void dispose() {
+    // Committing the URL can release the previous owner-profile query. Its
+    // rebuild may remove this pager before it emits a ScrollEndNotification.
+    final target = _committed;
+    if (target != null) {
+      final select = widget.onSelected;
+      WidgetsBinding.instance.addPostFrameCallback((_) => select(target));
+    }
     controller.dispose();
     super.dispose();
   }
@@ -572,7 +732,17 @@ class _FavoriteMediaPagesState extends State<FavoriteMediaPages> {
     itemCount: widget.ids.length,
     index: widget.index,
     takeStartupSteps: widget.takeStartupSteps,
-    onSettled: (index) => widget.onSelected(widget.ids[index]),
+    onSettled: (index) {
+      _committed = null;
+      widget.onSelected(widget.ids[index]);
+    },
+    onCommittedPage: widget.onCommitted == null
+        ? null
+        : (index) {
+            final target = widget.ids[index];
+            _committed = index == widget.index ? null : target;
+            widget.onCommitted!(target);
+          },
     onVisiblePageChanged: (index) =>
         widget.onVisibleChanged?.call(widget.ids[index]),
     itemBuilder: (_, i) {
@@ -584,10 +754,16 @@ class _FavoriteMediaPagesState extends State<FavoriteMediaPages> {
         color: Colors.black,
         child: url == null
             ? null
-            : Image.network(
-                url,
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => const SizedBox.expand(),
+            : Stack(
+                fit: StackFit.expand,
+                children: [
+                  Image.network(
+                    url,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const SizedBox.expand(),
+                  ),
+                  avatarPhotoShade,
+                ],
               ),
       );
     },

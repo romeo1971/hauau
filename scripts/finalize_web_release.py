@@ -19,6 +19,16 @@ release = re.search(r'^const release = "(\d+)"', loader, re.MULTILINE)[1]
 index = output / "index.html"
 html = index.read_text()
 
+# These scripts run alongside the new Flutter bundle, sometimes before it.
+# Give preloads and script tags the same URL for the bytes in this release.
+for script in ("avatar-list-start.js", "owner-avatar-connection.js",
+               "guest-discovery-start.js", "owner-hero-start.js"):
+    fingerprint = hashlib.sha256((output / script).read_bytes()).hexdigest()[:16]
+    pattern = rf"{re.escape(script)}\?(?:v|navigation)=\d+\b"
+    html, count = re.subn(pattern, f"{script}?v={fingerprint}", html)
+    if not count:
+        raise ValueError(f"Missing startup script in index.html: {script}")
+
 
 def inline_webp(filename):
     data = base64.b64encode((output / filename).read_bytes()).decode("ascii")

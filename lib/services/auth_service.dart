@@ -9,6 +9,8 @@ import 'package:google_sign_in/google_sign_in.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'user_service.dart';
+import 'admin_navigation.dart' show clearAdminUserView;
+import 'owner_start_session.dart' show ownerLoginFor;
 import '../models/user_profile.dart';
 
 bool isPrincipalAdminEmail(String? email) =>
@@ -43,13 +45,19 @@ class AuthService {
   String? get userDisplayName => currentUser?.displayName;
 
   // A same-tab handoff must let verification mail and profile writes finish.
-  Future<UserCredential?>? _pendingSignIn;
-  Future<UserCredential?>? get pendingSignIn => _pendingSignIn;
+  static Future<UserCredential?>? _pendingSignIn;
+  static Future<UserCredential?>? get pendingSignIn => _pendingSignIn;
 
   Future<UserCredential?> _completeSignIn(
     Future<UserCredential?> Function() submit,
   ) {
-    final work = submit();
+    final work = submit().then((credential) {
+      final owner = ownerLoginFor(credential?.user, _auth);
+      if (owner != null && owner == ownerLoginFor(_auth.currentUser, _auth)) {
+        clearAdminUserView(owner);
+      }
+      return credential;
+    });
     _pendingSignIn = work;
     return work.whenComplete(() {
       if (identical(work, _pendingSignIn)) _pendingSignIn = null;

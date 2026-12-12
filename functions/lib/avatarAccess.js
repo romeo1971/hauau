@@ -40,6 +40,9 @@ exports.privateNames = privateNames;
 exports.assertCanParticipate = assertCanParticipate;
 exports.assertAvatarViewer = assertAvatarViewer;
 exports.changeMemberBlock = changeMemberBlock;
+exports.guestGalleryCandidate = guestGalleryCandidate;
+exports.allowsPasswordlessAvatarAccess = allowsPasswordlessAvatarAccess;
+exports.guestGalleryName = guestGalleryName;
 exports.privateSearch = privateSearch;
 const admin = __importStar(require("firebase-admin"));
 const firestore_1 = require("firebase-admin/firestore");
@@ -72,8 +75,13 @@ async function assertCanParticipate(tx, avatar, uid) {
     const [member, deletion, credential] = await tx.getAll(memberRef(avatar, uid), avatar.ref.firestore.doc('accountErasures/' + uid), ...(needsGrant ? [avatar.ref.collection('privateAccess').doc('password')] : []));
     if (member.get('blocked') === true || deletion.exists)
         throw denied();
-    if (needsGrant && !hasCurrentGrant(member, credential))
+    if (!needsGrant)
+        return 'granted';
+    if (allowsPasswordlessAvatarAccess(avatar, credential))
+        return 'passwordless';
+    if (!hasCurrentGrant(member, credential))
         throw denied();
+    return 'granted';
 }
 function hasCurrentGrant(member, credential) {
     return member.get('joined') === true && member.get('version') === (credential.get('version') || 'initial');
@@ -81,10 +89,13 @@ function hasCurrentGrant(member, credential) {
 /** Public browsing stays anonymous. A private read uses the same grant as the hero. */
 async function assertAvatarViewer(tx, avatar, uid) {
     if (avatar.exists && avatar.get('isPublic') === true && !avatar.get('deleting') && (0, mediaPricing_1.validMediaId)(avatar.get('userId')))
-        return;
-    if (!uid)
-        throw denied();
-    await assertCanParticipate(tx, avatar, uid);
+        return 'public';
+    if (uid)
+        return assertCanParticipate(tx, avatar, uid);
+    if (guestGalleryCandidate(avatar) && allowsPasswordlessAvatarAccess(avatar, await tx.get(avatar.ref.collection('privateAccess').doc('password')))) {
+        return 'passwordless';
+    }
+    throw denied();
 }
 async function changeMemberBlock(tx, avatar, uid, blocked, actor) {
     const ref = memberRef(avatar, uid);
@@ -98,6 +109,27 @@ async function changeMemberBlock(tx, avatar, uid, blocked, actor) {
 }
 function label(avatar) {
     return avatar.get('nickname') || avatar.get('firstName') || 'Avatar';
+}
+function guestGalleryCandidate(avatar) {
+    if (!avatar.exists || avatar.get('deleting') || !(0, mediaPricing_1.validMediaId)(avatar.get('userId')))
+        return false;
+    const visibility = avatar.get('isPublic');
+    // The creation wizard saves an unfinished document before the first photo.
+    if (visibility != null)
+        return visibility === false;
+    const photo = avatar.get('avatarImageUrl'), images = avatar.get('imageUrls');
+    return (typeof photo === 'string' && !!photo.trim()) ||
+        (Array.isArray(images) && images.some(url => typeof url === 'string' && !!url.trim()));
+}
+function allowsPasswordlessAvatarAccess(avatar, credential) {
+    return guestGalleryCandidate(avatar) && credential.get('hash') == null;
+}
+function guestGalleryName(avatar) {
+    const names = ['firstName', 'nickname', 'lastName']
+        .filter(field => avatar.get(field + 'Public') === true)
+        .map(field => avatar.get(field))
+        .filter((name) => typeof name === 'string' && !!name.trim());
+    return names.join(' ') || 'Avatar';
 }
 function visibleMedia(avatar) {
     var _a;
@@ -114,7 +146,13 @@ function visibleMedia(avatar) {
         return [{ path, key: (0, mediaPricing_1.mediaKey)([path]), type: url === ((_a = data.training) === null || _a === void 0 ? void 0 : _a.heroVideoUrl) ? 'video' : 'image' }];
     });
 }
-async function privateSearch(db, query) {
+function selectedMedium(media, key) {
+    const item = media.find(row => row.key === key);
+    if (!item)
+        throw denied();
+    return { state: 'media', path: item.path };
+}
+async function privateSearch(db, query, uid) {
     const term = normalizeAvatarName(query);
     if (!term || term.length > 200)
         throw invalid();
@@ -137,8 +175,10 @@ async function privateSearch(db, query) {
             refs.set(doc.id, doc.ref);
     if (!refs.size)
         return [];
-    return (await db.getAll(...refs.values(), { fieldMask: ['userId', 'nickname', 'firstName', 'lastName', 'slug', 'deleting', 'isPublic'] }))
-        .filter(doc => privateNames(doc.data()).includes(term)).map(doc => ({ id: doc.id, name: text }));
+    const matches = (await db.getAll(...refs.values(), { fieldMask: ['userId', 'nickname', 'firstName', 'lastName', 'slug', 'deleting', 'isPublic'] }))
+        .filter(doc => privateNames(doc.data()).includes(term));
+    const members = uid && matches.length ? await db.getAll(...matches.map(doc => memberRef(doc, uid)), { fieldMask: ['blocked'] }) : [];
+    return matches.filter((_, i) => { var _a; return ((_a = members[i]) === null || _a === void 0 ? void 0 : _a.get('blocked')) !== true; }).map(doc => ({ id: doc.id, name: text }));
 }
 // Index existing avatars in bounded batches. Re-read each source in the write transaction
 // so a simultaneous rename or visibility change cannot install an obsolete name.
@@ -183,7 +223,7 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
     if (action === 'search') {
         if (!uid || typeof data.name !== 'string' || (await db.doc('accountErasures/' + uid).get()).exists)
             throw denied();
-        return { items: await privateSearch(db, data.name) };
+        return { items: await privateSearch(db, data.name, uid) };
     }
     if (!(0, mediaPricing_1.validMediaId)(data === null || data === void 0 ? void 0 : data.avatarId))
         throw invalid();
@@ -197,8 +237,30 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
         const avatar = await tx.get(ref);
         if (!avatar.exists || avatar.get('deleting') || !(0, mediaPricing_1.validMediaId)(avatar.get('userId')))
             return { state: 'missing' };
-        if (!uid)
-            return { state: avatar.get('isPublic') === true ? 'public' : 'guest' };
+        if (!uid) {
+            if (avatar.get('isPublic') === true)
+                return { state: 'public' };
+            if (!guestGalleryCandidate(avatar) || (action !== 'open' && action !== 'media'))
+                return { state: 'guest' };
+            const credential = await tx.get(secret);
+            if (!allowsPasswordlessAvatarAccess(avatar, credential)) {
+                if (action === 'media')
+                    throw denied();
+                return { state: 'guest' };
+            }
+            const version = credential.get('version') || 'initial';
+            if (action === 'open' && data.statusOnly === true)
+                return { state: 'guestGallery', version };
+            const media = visibleMedia(avatar);
+            if (action === 'media') {
+                if (data.accessVersion !== version)
+                    throw denied();
+                return selectedMedium(media, data.key);
+            }
+            return { state: 'granted', guest: true, isOwner: false, version, name: guestGalleryName(avatar),
+                bio: avatar.get('shortBio') || '', greeting: avatar.get('greetingText') || '',
+                media: media.map(({ key, type }) => ({ key, type })) };
+        }
         const owner = avatar.get('userId') === uid;
         const [credential, member, erasure] = await tx.getAll(secret, memberRef(avatar, uid), db.doc('accountErasures/' + uid));
         if (erasure.exists)
@@ -229,6 +291,9 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
                 tx.set(ref.collection('passwordVersions').doc(version), { protected: true });
             tx.set(secret, { version: next, salt, hash });
             tx.set(signal, { revision: next });
+            if (!!credential.get('hash') !== !!hash) {
+                tx.set(db.doc('publicAvatarDirectory/changes'), { revision: time() });
+            }
             return { version: next };
         }
         if (action === 'block') {
@@ -247,7 +312,8 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
         if (avatar.get('isPublic') === true)
             return { state: 'public' };
         const granted = hasCurrentGrant(member, credential);
-        if (!owner && !granted) {
+        const passwordless = allowsPasswordlessAvatarAccess(avatar, credential);
+        if (!owner && !granted && (!passwordless || action === 'unlock')) {
             if (action === 'media')
                 throw denied();
             if (action !== 'unlock')
@@ -276,22 +342,25 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
             tx.set(profile, { favoriteAvatarIds: firestore_1.FieldValue.arrayUnion(ref.id) }, { merge: true });
         }
         if (action === 'open' && data.statusOnly === true)
-            return { state: 'granted' };
+            return { state: 'granted', ...(passwordless && { passwordless: true }) };
         const media = visibleMedia(avatar);
-        if (action === 'media') {
-            const item = media.find(row => row.key === data.key);
-            if (!item)
-                throw denied();
-            return { state: 'media', path: item.path };
-        }
-        const gallery = { state: 'granted', name: label(avatar), bio: avatar.get('shortBio') || '', greeting: avatar.get('greetingText') || '',
-            media: media.map(({ key, type }) => ({ key, type })), version, isOwner: owner };
+        if (action === 'media')
+            return selectedMedium(media, data.key);
+        const gallery = { state: 'granted', name: passwordless && !owner ? guestGalleryName(avatar) : label(avatar),
+            bio: avatar.get('shortBio') || '', greeting: avatar.get('greetingText') || '',
+            media: media.map(({ key, type }) => ({ key, type })), version, isOwner: owner, ...(passwordless && { passwordless: true }) };
         const selected = action === 'open' && data.version === version && typeof data.knownGeneration === 'string'
             ? media.find(item => item.key === data.key) : undefined;
         if (selected) {
             const profile = await tx.get(db.doc('users/' + uid));
             const favorites = profile.get('favoriteAvatarIds');
-            return { state: 'verify', gallery: { ...gallery, favorite: Array.isArray(favorites) && favorites.includes(ref.id) },
+            const images = avatar.get('imageUrls');
+            const photo = avatar.get('avatarImageUrl') ||
+                (Array.isArray(images) && images.find(url => typeof url === 'string' && url.length > 0));
+            // The owner list already keys its thumbnail by SHA-256 of [avatar ID, URL].
+            // Only a verified owner resume needs this local-cache lookup.
+            const portrait = owner ? { ownerPortraitRevision: typeof photo === 'string' && photo ? (0, mediaPricing_1.mediaKey)([ref.id, photo]) : null } : {};
+            return { state: 'verify', gallery: { ...gallery, ...portrait, favorite: Array.isArray(favorites) && favorites.includes(ref.id) },
                 key: selected.key, path: selected.path };
         }
         return gallery;

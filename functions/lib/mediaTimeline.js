@@ -199,9 +199,9 @@ async function firstOccurrences(tx, lists, page) {
 async function publishedItems(tx, uid, avatar, input, wanted, page) {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q;
     const owner = !!uid && avatar.exists && avatar.get('userId') === uid;
-    await (0, avatarAccess_1.assertAvatarViewer)(tx, avatar, uid);
+    const access = await (0, avatarAccess_1.assertAvatarViewer)(tx, avatar, uid);
     const named = owner || avatar.get('isPublic') !== true ? avatar.data() : (0, publicAvatarDirectory_1.projectPublicAvatar)(avatar.id, avatar.data());
-    const avatarName = (named === null || named === void 0 ? void 0 : named.nickname) || (named === null || named === void 0 ? void 0 : named.firstName) || 'Avatar';
+    const avatarName = access === 'passwordless' ? (0, avatarAccess_1.guestGalleryName)(avatar) : (named === null || named === void 0 ? void 0 : named.nickname) || (named === null || named === void 0 ? void 0 : named.firstName) || 'Avatar';
     const offset = (_a = input.utcOffsetMinutes) !== null && _a !== void 0 ? _a : 0;
     if (!Number.isInteger(offset) || Math.abs(offset) > 14 * 60)
         throw new v1_1.https.HttpsError('invalid-argument', 'Invalid timezone offset');

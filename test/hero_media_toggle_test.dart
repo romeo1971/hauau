@@ -9,6 +9,8 @@ import 'package:video_player/video_player.dart' show VideoPlayer;
 import 'package:sunriza26/services/hero_media_preference.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/widgets/chat_hero_video.dart';
+import 'package:sunriza26/widgets/avatar_feed_toolbar.dart';
+import 'package:sunriza26/widgets/vertical_media_feed.dart';
 import 'package:sunriza26/models/avatar_data.dart';
 import 'package:sunriza26/widgets/guest_avatar_discovery.dart';
 // The player platform is replaced locally to count prepares, plays and disposals.
@@ -64,6 +66,13 @@ class _Clip extends VideoPlayerPlatform {
     return position;
   }
 
+  final seeks = <Duration>[];
+  @override
+  Future<void> seekTo(int playerId, Duration to) async {
+    seeks.add(to);
+    position = to;
+  }
+
   @override
   Future<void> play(int playerId) async {
     played.add(playerId);
@@ -77,6 +86,134 @@ class _Clip extends VideoPlayerPlatform {
 }
 
 void main() {
+  testWidgets(
+    'the media tool and its tap follow the visible avatar before settle and on retreat',
+    (tester) async {
+      final visible = ValueNotifier<({String from, String to})?>(null);
+      final pages = PageController();
+      addTearDown(visible.dispose);
+      addTearDown(pages.dispose);
+      var settled = 0;
+      final taps = <String>[];
+      const ids = ['Struppi', 'Omi'];
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            home: StatefulBuilder(
+              builder: (_, update) => Scaffold(
+                appBar: avatarSwipeToolbar(
+                  settledId: ids[settled],
+                  selection: visible,
+                  toolbar: (id, stillVisible) => AppBar(
+                    actions: [
+                      HeroMediaToggle(
+                        photos: id == 'Struppi',
+                        onPressed: () {
+                          if (stillVisible()) taps.add(id);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                body: AvatarMediaPages(
+                  controller: pages,
+                  index: settled,
+                  itemCount: ids.length,
+                  onVisiblePageChanged: (i) => visible.value = i == settled
+                      ? null
+                      : (from: ids[settled], to: ids[i]),
+                  onSettled: (i) => update(() => settled = i),
+                  itemBuilder: (_, i) => Center(child: Text(ids[i])),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      VoidCallback currentTap() => tester
+          .widget<HeroMediaToggle>(find.byType(HeroMediaToggle))
+          .onPressed!;
+      final initial = currentTap();
+      final finger = await tester.startGesture(const Offset(300, 540));
+      await finger.moveBy(const Offset(0, -40));
+      await finger.moveBy(const Offset(0, -330));
+      await tester.pump();
+      expect(settled, 0);
+      expect(find.byIcon(Icons.photo_library_outlined), findsOneWidget);
+      final incoming = currentTap();
+      initial();
+      await tester.tap(find.byType(HeroMediaToggle));
+      expect(taps, ['Omi']);
+      await finger.moveBy(const Offset(0, 320));
+      await tester.pump(const Duration(milliseconds: 220));
+      expect(find.byIcon(Icons.videocam_outlined), findsOneWidget);
+      incoming();
+      await tester.tap(find.byType(HeroMediaToggle));
+      await finger.up();
+      await tester.pumpAndSettle();
+      expect(settled, 0);
+      expect(taps, ['Omi', 'Struppi']);
+    },
+  );
+  for (final changedMode in [false, true]) {
+    testWidgets(
+      'a favorite opened before verification restores its playing decoder once '
+      '(intervening mode choice: $changedMode)',
+      (tester) async {
+        setupFirebaseCoreMocks();
+        await Firebase.initializeApp();
+        final previous = VideoPlayerPlatform.instance;
+        final platform = _Clip();
+        VideoPlayerPlatform.instance = platform;
+        addTearDown(() => VideoPlayerPlatform.instance = previous);
+        const id = 'favorite';
+        const url = 'https://example.invalid/favorite.mp4';
+        final position = const Duration(milliseconds: 2400);
+        bool confirmed = false;
+        final visit = GuestAvatarDiscovery(
+          directAvatar: id,
+          resume: (id, {scope}) => confirmed
+              ? {'video': url, 'seconds': 2.4}
+              : {'photo': 'already shown'},
+        );
+        late StateSetter update;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: StatefulBuilder(
+              builder: (_, rebuild) {
+                update = rebuild;
+                visit.select(id, favoriteDetailConfirmed: confirmed);
+                return ChatHeroVideo(
+                  url: url,
+                  active: true,
+                  avatarId: id,
+                  resume: visit.position,
+                  fallback: const SizedBox(),
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(platform.playing, isTrue);
+        expect(platform.seeks, isEmpty);
+        if (changedMode) visit.keepCurrentMediaChoice(id);
+        update(() => confirmed = true);
+        await tester.pump();
+        await tester.pump();
+        update(() {});
+        await tester.pump();
+        expect(platform.creates, 1);
+        expect(platform.seeks, changedMode ? isEmpty : [position]);
+        expect(visit.position.photoUrl, 'already shown');
+        await tester.pumpWidget(const SizedBox());
+        visit.dispose();
+      },
+    );
+  }
+
   testWidgets(
     'guest swipe plays the preloaded neighbor and prepares the next clip',
     (tester) async {

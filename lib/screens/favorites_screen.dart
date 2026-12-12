@@ -7,6 +7,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../models/avatar_data.dart';
 import '../services/account_profile_documents.dart';
+import '../services/feed_count_window.dart';
 import '../services/avatar_service.dart';
 import '../services/owner_start_session.dart';
 import '../services/public_avatar_service.dart';
@@ -16,28 +17,198 @@ import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
 import '../widgets/avatar_bookmark.dart';
 import '../widgets/app_drawer.dart';
-import 'deferred_avatar_chat.dart';
 import '../web/web_helpers.dart' as web;
+import '../widgets/avatar_list_portraits.dart';
+import 'private_avatar_screen.dart' show PrivateFavoritePortrait;
+
+Map<String, dynamic> _favoriteReloadRow(AvatarData row, OwnerLogin owner) => {
+  'id': row.id,
+  'isPublic': row.isPublic == true,
+  if (row.isPublic != true && row.userId == owner.uid) 'owned': true,
+  'firstName': row.isPublic == true ? row.displayName : 'Avatar',
+  if (row.isPublic == true) ...{
+    'avatarImageUrl': row.setupPhotoUrl,
+    'publicationEpoch': row.publicationEpoch,
+  },
+  'hasFeedVideo': row.hasFeedVideo,
+};
 
 /// Keeps the verified public detail subscribed between popping its route and
 /// the first frame of the favorites list. Membership still comes from users/{uid}.
 class FavoriteAvatarReturn {
-  FavoriteAvatarReturn(this.owner, this.id, this.pages) {
-    _hold = pages.results.listen(null, onError: (Object _) {});
+  FavoriteAvatarReturn(
+    this.owner,
+    this.id,
+    this.pages, {
+    MaterialLocalizations? labels,
+  }) : _readOwnerRow = null {
+    _hold = pages!.results.listen(null, onError: (Object _) {});
+    final login = owner.login;
+    if (kIsWeb && login != null) {
+      _releaseReload = web.bindFavoriteReload(
+        owner.project,
+        owner.uid,
+        login,
+        () => _returnPage(labels ?? const DefaultMaterialLocalizations()),
+        null,
+        true,
+      );
+    }
+  }
+  FavoriteAvatarReturn.ownerRow(
+    this.owner,
+    AvatarData row, {
+    required Object grant,
+    required Object? Function() currentGrant,
+    required Stream<String?> changes,
+  }) : id = row.id,
+       _readOwnerRow = (() =>
+           row.userId == owner.uid &&
+               row.isPublic != true &&
+               currentGrant() == grant
+           ? row
+           : null),
+       pages = null {
+    _hold = changes.listen(
+      (_) => _ownerUpdates.add(visibleOwnerRow),
+      onError: (Object _) => _ownerUpdates.add(null),
+    );
   }
   final OwnerLogin owner;
   final String id;
-  final PublicAvatarPages pages;
-  StreamSubscription<List<AvatarData>?>? _hold;
+  final PublicAvatarPages? pages;
+  final AvatarData? Function()? _readOwnerRow;
+  AvatarData? get visibleOwnerRow =>
+      _hold == null ? null : _readOwnerRow?.call();
+  final _ownerUpdates = StreamController<AvatarData?>.broadcast(sync: true);
+  StreamSubscription<dynamic>? _hold;
+  VoidCallback? _releaseReload;
+
+  String _returnPage(MaterialLocalizations labels) {
+    if (_hold == null || currentOwnerLogin() != owner) return '';
+    final profile = AccountProfileDocuments.instance.confirmed(owner.uid);
+    final live = pages?.initialData;
+    if (profile == null || live == null) return '';
+    final ids = AccountProfileDocuments.favoriteIds(profile);
+    final size = PublicAvatarService.favoritePageSize;
+    final count = (ids.length + size - 1) ~/ size;
+    if (count == 0) return '';
+    final page = (OwnerStartSession.forOwner(owner.uid)?.favoritePage ?? 0)
+        .clamp(0, count - 1);
+    final visible = PublicAvatarService.orderedFavoriteIds(
+      ids.skip(page * size),
+    );
+    final rows = {
+      for (final row in live)
+        if (row.isPublic == true) row.id: row,
+    };
+    if (!visible.contains(id) || !visible.every(rows.containsKey)) return '';
+    return jsonEncode({
+      'page': page,
+      'pages': count,
+      'previousLabel': labels.previousPageTooltip,
+      'nextLabel': labels.nextPageTooltip,
+      'rows': [
+        for (final avatar in visible) _favoriteReloadRow(rows[avatar]!, owner),
+      ],
+    });
+  }
+
+  final _neighbors =
+      <
+        String,
+        ({int proof, FavoriteGrantHandoff grant, String? portraitRevision})
+      >{};
+
+  void keepConfirmedNeighbors(
+    Iterable<String> visibleIds, {
+    String? Function(String)? ownerPortrait,
+  }) {
+    for (final neighbor in visibleIds) {
+      if (neighbor == id || _neighbors.containsKey(neighbor)) continue;
+      final proof = PrivateFavoriteAccess.mediaProof(owner, neighbor);
+      final gallery = PrivateFavoriteAccess.confirmedGallery(owner, neighbor);
+      if (proof != null && gallery?['name'] is String) {
+        // The source is already subscribed. Pin that same revision across the pop.
+        _neighbors[neighbor] = (
+          proof: proof,
+          grant: FavoriteGrantHandoff.forTap(owner, neighbor),
+          portraitRevision: gallery?['isOwner'] == true
+              ? OwnerAvatarRow.photoRevision(
+                  neighbor,
+                  ownerPortrait?.call(neighbor),
+                )
+              : null,
+        );
+      }
+    }
+  }
+
+  Map<String, dynamic>? _neighborGallery(String neighbor) {
+    final entry = _neighbors[neighbor];
+    if (entry == null ||
+        entry.proof != PrivateFavoriteAccess.mediaProof(owner, neighbor)) {
+      return null;
+    }
+    return PrivateFavoriteAccess.confirmedGallery(owner, neighbor);
+  }
+
+  String? confirmedName(String neighbor) =>
+      _neighborGallery(neighbor)?['name'] as String?;
+
+  String? confirmedPortraitRevision(String neighbor) {
+    final gallery = _neighborGallery(neighbor);
+    if (gallery == null || gallery['isOwner'] != true) return null;
+    if (gallery.containsKey('ownerPortraitRevision')) {
+      return gallery['ownerPortraitRevision'] as String?;
+    }
+    final rowRevision = _neighbors[neighbor]?.portraitRevision;
+    if (rowRevision != null) return rowRevision;
+    final source = PrivateFavoriteAccess.ownerSourceStamp(owner, neighbor);
+    final first = (gallery['media'] as List?)?.firstOrNull;
+    if (source == null ||
+        first is! Map ||
+        first['type'] != 'image' ||
+        first['key'] is! String) {
+      return null;
+    }
+    final scope = jsonEncode([
+      owner.project,
+      owner.uid,
+      owner.login,
+      neighbor,
+      gallery['version'],
+    ]);
+    return web.privatePortraitRevision(scope, source, first['key'] as String);
+  }
+
+  void _keepUnresolvedNeighbors(Set<String> unresolved) {
+    _neighbors.removeWhere((id, entry) {
+      if (unresolved.contains(id)) return false;
+      entry.grant.release();
+      return true;
+    });
+  }
 
   void release() {
+    _keepUnresolvedNeighbors(const {});
+    _releaseDetail();
+  }
+
+  void _releaseDetail() {
+    _releaseReload?.call();
+    _releaseReload = null;
     _hold?.cancel();
     _hold = null;
+    if (_readOwnerRow != null && !_ownerUpdates.isClosed) {
+      _ownerUpdates.add(null);
+      _ownerUpdates.close();
+    }
   }
 
   void releaseAfterBuild() {
-    if (_hold != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => release());
+    if (_hold != null && _readOwnerRow == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _releaseDetail());
     }
   }
 }
@@ -48,24 +219,33 @@ class FavoritesScreen extends StatefulWidget {
     super.key,
     this.directory,
     this.returningAvatar,
+    this.documents,
     this.onHeaderReady,
     this.browseOnly = false,
-    this.onOpenAvatar,
+    this.showOnHome,
   });
   final PublicAvatarPages? Function()? directory;
   final FavoriteAvatarReturn? Function()? returningAvatar;
+  final AccountProfileDocuments? documents;
   final ValueChanged<VoidCallback>? onHeaderReady;
   final bool browseOnly;
-  final VoidCallback? onOpenAvatar;
+  final Future<void> Function(
+    String id,
+    AvatarData? row,
+    bool Function() stillVisible,
+  )? showOnHome;
 
   @override
   State<FavoritesScreen> createState() => _FavoritesScreenState();
 }
 
-class _FavoritesScreenState extends State<FavoritesScreen> {
+class _FavoritesScreenState extends State<FavoritesScreen>
+    with WidgetsBindingObserver {
   StreamSubscription<User?>? _accounts;
   OwnerLogin? _owner;
   bool _authReady = false;
+  AccountProfileDocuments get _documents =>
+      widget.documents ?? AccountProfileDocuments.instance;
   static const _pageSize = PublicAvatarService.favoritePageSize;
   int _favoritePage = 0, _favoritePages = 0;
   List<String>? _memberFavorites;
@@ -74,8 +254,46 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   bool _credits = false, _openedCredits = false;
   Future<String>? _walletReady;
   List<AvatarData>? _reloadRows, _shownRows;
-  String? _warmId, _openingId;
+  // Page and access confirmations can change the StreamBuilder ancestors.
+  // Keep the displayed row widgets and their decoded images through that move.
+  final _visibleList = GlobalKey();
+  final _profileList = GlobalKey<_FavoriteAvatarProfilesState>();
+  bool _pageResolved = false;
   bool _onScreen = false;
+  final _warmMarks = FeedCountWindow();
+  final _privatePageMarks = AvatarPageFeedCounts();
+  Set<String> _resolvedPrivateFavorites = {};
+  VoidCallback? _unbindMarks, _releaseFavoriteReload;
+
+  String _publicFavoriteMarks(String id, int epoch, String login) {
+    final owner = _owner;
+    if (!mounted ||
+        owner == null ||
+        owner != currentOwnerLogin() ||
+        login !=
+            jsonEncode({
+              'project': owner.project,
+              'uid': owner.uid,
+              'login': owner.login,
+            }) ||
+        !_onScreen ||
+        _credits ||
+        _removing.contains(id)) {
+      return '';
+    }
+    final row = _shownRows?.where((r) => r.id == id).firstOrNull;
+    if (row?.isPublic != true || row!.publicationEpoch != epoch) return '';
+    final marks = _warmMarks.livePublicMarks(id);
+    final profile = _documents.confirmed(owner.uid);
+    return jsonEncode({
+      if (marks?.hearts case final hearts?) 'hearts': hearts,
+      if (marks?.liked case final liked?) 'liked': liked,
+      if (profile != null)
+        'favoriteSelected': AccountProfileDocuments.favoriteIds(
+          profile,
+        ).contains(id),
+    });
+  }
 
   @override
   void didChangeDependencies() {
@@ -83,55 +301,163 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     _onScreen =
         ModalRoute.isCurrentOf(context) != false &&
         TickerMode.valuesOf(context).enabled;
+    _syncFavoriteReload();
+    _prepareVisibleWallet();
     _warmVisibleFavorite();
   }
 
+  void _prepareVisibleWallet() {
+    final owner = _owner;
+    if (_onScreen &&
+        owner != null &&
+        FirebaseAuth.instance.currentUser?.isAnonymous == false &&
+        _walletReady == null) {
+      _walletReady = GhostCreditService.prepare(owner.uid)..ignore();
+    }
+  }
+
+  void _warmPrivateFavorites() {
+    final owner = _owner;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (owner == null ||
+        !_onScreen ||
+        _credits ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
+      _privatePageMarks.clear();
+      return;
+    }
+    _privatePageMarks.updatePrivateFavorites(owner, [
+      for (final row in _shownRows ?? const <AvatarData>[])
+        if (_resolvedPrivateFavorites.contains(row.id) &&
+            !_removing.contains(row.id))
+          row.id,
+    ]);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _warmPrivateFavorites();
+
   void _warmVisibleFavorite() {
-    final first = _onScreen && !_credits ? _shownRows?.firstOrNull : null;
-    final id = first?.isPublic == true ? first!.id : null;
-    if (_openingId != null || id == _warmId) return;
-    _warmId = id;
-    web.warmFavorite(id ?? '');
+    _warmPrivateFavorites();
+    final visible = _onScreen && !_credits ? _shownRows : null;
+    if (kIsWeb) {
+      _warmMarks.update([
+        for (final row in visible ?? const <AvatarData>[])
+          if (row.isPublic == true) row.id,
+      ], private: (_) => false);
+    }
+  }
+
+  void _syncFavoriteReload() {
+    final owner = _owner;
+    final login = owner?.login;
+    if (!_onScreen ||
+        owner == null ||
+        login == null ||
+        owner != currentOwnerLogin()) {
+      _releaseFavoriteReload?.call();
+      _releaseFavoriteReload = null;
+      return;
+    }
+    _releaseFavoriteReload ??= web.bindFavoriteReload(
+      owner.project,
+      owner.uid,
+      login,
+      readReloadPage,
+      _openTappedRow,
+    );
   }
 
   void _unbindReload() {
-    final owner = _owner;
-    if (owner?.login case final int login) {
-      web.bindFavoriteReload(owner!.project, owner.uid, login, null);
-    }
-    if (_warmId != null) web.warmFavorite('');
-    _warmId = _openingId = null;
+    _privatePageMarks.clear();
+    _resolvedPrivateFavorites = {};
+    _warmMarks.clear();
+    _releaseFavoriteReload?.call();
+    _releaseFavoriteReload = null;
     _shownRows = _reloadRows = null;
     _memberFavorites = null;
   }
 
-  String _visiblePage() {
-    final rows = _shownRows;
+  String readReloadPage({OwnerStartSession? session}) {
+    final owner = _owner;
     if (!mounted ||
         !_onScreen ||
         _credits ||
-        _owner != currentOwnerLogin() ||
-        rows == null ||
-        _removing.isNotEmpty) {
+        owner == null ||
+        owner != currentOwnerLogin()) {
       return '';
     }
+    final profile = _documents.confirmed(owner.uid);
+    if (profile == null) session ??= OwnerStartSession.forOwner(owner.uid);
+    final membership = profile != null
+        ? AccountProfileDocuments.favoriteIds(profile)
+        : session != null && session.owner == owner && session.isCurrent
+        ? session.favoriteIds
+        : null;
+    if (membership == null) return '';
+    // During a second immediate reload, leave the original handoff and its
+    // deadline intact until this page has its own confirmed rows.
+    if (_reloadRows != null && web.hasSectionStart) return '';
+    final pages = (membership.length + _pageSize - 1) ~/ _pageSize;
+    final page = pages == 0 ? 0 : _favoritePage.clamp(0, pages - 1);
+    final ids = PublicAvatarService.orderedFavoriteIds(
+      membership.skip(page * _pageSize),
+    );
+    final currentProfiles = _profileList.currentState;
+    final published = {
+      for (final row
+          in currentProfiles?.publicReloadRows ??
+              widget.directory?.call()?.initialData ??
+              const <AvatarData>[])
+        if (row.isPublic == true && ids.contains(row.id)) row.id: row,
+    };
+    // The warm owner reader can restore a private row itself. Its routing
+    // hint carries no private name, media fields or stale ownership.
+    final owned = {
+      if (owner.login != null && ids.any((id) => !published.containsKey(id)))
+        for (final row in web.ownedFavoriteRows(
+          owner.project,
+          owner.uid,
+          owner.login!,
+        ))
+          if (row['userId'] == owner.uid && row['isPublic'] == false) row['id'],
+    };
     return jsonEncode({
-      'page': _favoritePage,
-      'pages': _favoritePages,
+      'page': page,
+      'pages': pages,
       'previousLabel': MaterialLocalizations.of(context).previousPageTooltip,
       'nextLabel': MaterialLocalizations.of(context).nextPageTooltip,
       'rows': [
-        for (final row in rows)
-          {
-            'id': row.id,
-            'isPublic': row.isPublic == true,
-            if (row.isPublic != true && row.userId == _owner?.uid)
-              'owned': true,
-            'firstName': row.isPublic == true ? row.displayName : row.id,
-            if (row.isPublic == true) 'avatarImageUrl': row.avatarImageUrl,
-            'hasFeedVideo': row.hasFeedVideo,
-          },
+        for (final id in ids)
+          if (published[id] case final row?)
+            {
+              ..._favoriteReloadRow(row, owner),
+              if (_warmMarks.livePublicMarks(row.id) case final marks?) ...{
+                'hearts': ?marks.hearts,
+                'liked': ?marks.liked,
+              },
+            }
+          else
+            {'id': id, if (owned.contains(id)) 'owned': true},
       ],
+    });
+  }
+
+  void _reportPagePaint([List<AvatarData> rows = const []]) {
+    if (!kIsWeb || !_onScreen || !web.hasSectionStart) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_onScreen ||
+          rows.isNotEmpty && !identical(rows, _shownRows)) {
+        return;
+      }
+      web.favoritePagePainted({
+        for (final row in rows)
+          row.id:
+              (row.isPublic == true || row.userId == _owner?.uid) &&
+              row.setupPhotoUrl?.isNotEmpty == true,
+      });
     });
   }
 
@@ -139,15 +465,29 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     List<AvatarData> rows,
     Map<String, int> balances, {
     bool confirmed = true,
+    bool resolvedProfiles = false,
     List<String>? pendingOrder,
   }) {
-    final byId = {for (final row in rows) row.id: row};
+    _resolvedPrivateFavorites = {
+      if (confirmed && resolvedProfiles)
+        for (final row in rows)
+          if (row.isPublic != true) row.id,
+    };
+    // A partial reply can cover only one part of the current membership.
+    // Keep the same-login public handoff for missing slots until resolution.
+    final byId = {
+      if (!resolvedProfiles && !web.browserIsOffline)
+        for (final row in _reloadRows ?? const <AvatarData>[])
+          if (row.isPublic == true) row.id: row,
+      for (final row in rows) row.id: row,
+    };
     final slots = pendingOrder ?? rows.map((row) => row.id).toList();
     final owner = _owner;
     final unresolved = slots.where((id) {
       final row = byId[id];
       return row == null || (row.isPublic != true && row.userId.isEmpty);
     }).toSet();
+    var usesStartupOwnerRows = false;
     if (unresolved.isNotEmpty && owner != null && owner.login != null) {
       for (final row in web.ownedFavoriteRows(
         owner.project,
@@ -157,41 +497,71 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
         if (row['userId'] == owner.uid && unresolved.contains(row['id'])) {
           final avatar = AvatarData.fromMap(row);
           byId[avatar.id] = avatar;
+          usesStartupOwnerRows = true;
         }
       }
     }
+    widget.returningAvatar?.call()?._keepUnresolvedNeighbors(unresolved);
     // Membership owns the list and its links. Until the authorized profile
     // arrives, its saved identifier is enough to render and open the row.
     final visible = _shownRows = [
       for (final id in slots)
-        byId[id] ?? AvatarData.fromMap({'id': id, 'firstName': id}),
+        byId[id] ?? AvatarData.fromMap({'id': id, 'firstName': 'Avatar'}),
     ];
+    if (confirmed && owner != null && !_credits) {
+      // Start each confirmed portrait as its row arrives. Other favorites
+      // can still be awaiting the directory or a private access decision.
+      preloadListPortraits(
+        context,
+        owner,
+        rows.where(
+          (row) => row.isPublic == true || row.ownerFeedSource?.deleting == false,
+        ),
+        ownerList: false,
+      );
+    }
+    _pageResolved =
+        resolvedProfiles ||
+        (slots.isNotEmpty &&
+            unresolved.isEmpty &&
+            slots.every((id) => rows.any((row) => row.id == id)));
+    if (_pageResolved) {
+      // Removing the startup list releases the reader supplying these rows.
+      // Transfer the display once the interactive list has its own live data.
+      if (!usesStartupOwnerRows) _reportPagePaint(visible);
+      widget.returningAvatar?.call()?.releaseAfterBuild();
+    }
     _warmVisibleFavorite();
     if (_onScreen && kIsWeb) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openTappedRow());
     }
-    return ListView.builder(
-      key: ValueKey(_favoritePage),
-      padding: const EdgeInsets.all(16),
-      itemCount: slots.length,
-      itemBuilder: (_, i) {
-        final row = visible[i];
-        return KeyedSubtree(
-          key: ValueKey(row.id),
-          child: _buildFavoriteCard(
-            row,
-            balance: balances[row.id] ?? 0,
-            confirmed: confirmed,
-            resolving: !byId.containsKey(row.id),
-          ),
-        );
-      },
+    return KeyedSubtree(
+      key: _visibleList,
+      child: ListView.builder(
+        key: ValueKey((owner, _favoritePage)),
+        padding: const EdgeInsets.all(16),
+        itemCount: slots.length,
+        itemBuilder: (_, i) {
+          final row = visible[i];
+          return KeyedSubtree(
+            key: ValueKey(row.id),
+            child: _buildFavoriteCard(
+              row,
+              balance: balances[row.id] ?? 0,
+              confirmed: confirmed,
+              resolving: !byId.containsKey(row.id),
+            ),
+          );
+        },
+      ),
     );
   }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _unbindMarks = web.bindPublicFavoriteMarks(_publicFavoriteMarks);
     _watchOwner(FirebaseAuth.instance.currentUser);
     _accounts = FirebaseAuth.instance.authStateChanges().listen(_watchOwner);
   }
@@ -209,7 +579,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
       _owner = owner;
       _userChanges = owner == null
           ? null
-          : AccountProfileDocuments.instance
+          : _documents
                 .watch(owner.uid)
                 .where(
                   (doc) =>
@@ -230,25 +600,19 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
           _favoritePages = saved['pages'] as int? ?? 0;
           _favoritePage = saved['page'] as int;
         }
-        web.bindFavoriteReload(
-          owner.project,
-          owner.uid,
-          login,
-          _visiblePage,
-          _openTappedRow,
-        );
       }
       _credits = false;
       _openedCredits = false;
-      _walletReady = owner == null || user!.isAnonymous
-          ? null
-          : GhostCreditService.prepare(owner.uid);
-      _walletReady?.ignore();
+      _walletReady = null;
+      _prepareVisibleWallet();
     });
+    _syncFavoriteReload();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _unbindMarks?.call();
     _unbindReload();
     _accounts?.cancel();
     super.dispose();
@@ -319,9 +683,15 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
       body: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
         key: ValueKey(_owner),
         stream: _userChanges,
-        initialData: AccountProfileDocuments.instance.confirmed(userId),
+        initialData: _documents.confirmed(userId),
         builder: (context, snapshot) {
-          if (snapshot.hasError) {
+          if (_owner != currentOwnerLogin()) return const SizedBox.shrink();
+          // A temporary disconnect invalidates writes. The shared profile
+          // reconnects and the same login may keep its read-only list meanwhile.
+          if (snapshot.hasError &&
+              !AccountProfileDocuments.isTransientError(snapshot.error!)) {
+            _reportPagePaint();
+            _memberFavorites = null;
             _reloadRows = _shownRows = null;
             _warmVisibleFavorite();
             return Center(
@@ -351,7 +721,13 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             if (_reloadRows case final rows? when rows.isNotEmpty) {
               return Column(
                 children: [
-                  Expanded(child: _cards(rows, const {}, confirmed: false)),
+                  Expanded(
+                    child: _cards(
+                      rows,
+                      const {},
+                      confirmed: false,
+                    ),
+                  ),
                   if (_favoritePages > 0) _pager(),
                 ],
               );
@@ -359,15 +735,10 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             return const Center(child: CircularProgressIndicator());
           }
 
-          final data = snapshot.data?.data();
           final membershipConfirmed = snapshot.hasData;
           final returning = widget.returningAvatar?.call();
-          returning?.releaseAfterBuild();
           final allFavoriteIds = membershipConfirmed
-              ? (data?['favoriteAvatarIds'] as List<dynamic>?)
-                        ?.whereType<String>()
-                        .toList() ??
-                    <String>[]
+              ? AccountProfileDocuments.favoriteIds(snapshot.requireData)
               : _memberFavorites!;
           if (!listEquals(_memberFavorites, allFavoriteIds)) {
             _memberFavorites = allFavoriteIds;
@@ -394,6 +765,8 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
           Widget favorites(Map<String, int> balances) {
             if (favoriteIds.isEmpty) {
+              _pageResolved = membershipConfirmed;
+              _reportPagePaint();
               _reloadRows = null;
               _shownRows = const [];
               _warmVisibleFavorite();
@@ -420,13 +793,16 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
             }
 
             return FavoriteAvatarProfiles(
+              key: _profileList,
               ids: favoriteIds,
               directory: widget.directory?.call(),
               returningAvatar: returning,
               owner: _owner,
               publishedRowsOnly: !membershipConfirmed,
+              retainOwnerPage: true,
               builder: (context, avatarSnapshot, retry) {
                 if (avatarSnapshot.hasError) {
+                  _reportPagePaint();
                   _shownRows = _reloadRows = null;
                   _warmVisibleFavorite();
                   return Center(
@@ -456,15 +832,17 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
                   );
                 }
 
-                _reloadRows = null;
+                final resolved =
+                    avatarSnapshot.connectionState != ConnectionState.waiting;
+                if (resolved) _reloadRows = null;
                 return _cards(
                   avatarSnapshot.data!,
                   balances,
                   confirmed: membershipConfirmed,
-                  pendingOrder:
-                      avatarSnapshot.connectionState == ConnectionState.waiting
-                      ? PublicAvatarService.orderedFavoriteIds(favoriteIds)
-                      : null,
+                  resolvedProfiles: resolved,
+                  pendingOrder: PublicAvatarService.orderedFavoriteIds(
+                    favoriteIds,
+                  ),
                 );
               },
             );
@@ -473,7 +851,9 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
           return _FavoriteCreditBalances(
             key: ValueKey(_owner),
             uid: userId,
-            ids: membershipConfirmed ? favoriteIds : const [],
+            ids: membershipConfirmed && _walletReady != null
+                ? favoriteIds
+                : const [],
             builder: (balances) => IndexedStack(
               index: _credits ? 1 : 0,
               children: [
@@ -581,24 +961,29 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   );
 
   Widget _cardPortrait(AvatarData avatar, {required bool overview}) {
-    final photo = avatar.avatarImageUrl;
+    final photo = avatar.setupPhotoUrl;
     if (photo == null || photo.isEmpty) return const Icon(Icons.person_outline);
     final owner = _owner;
     if (!overview &&
         owner != null &&
         avatar.isPublic != true &&
         avatar.userId == owner.uid) {
-      final portrait = OwnerStartSession.forOwner(
-        owner.uid,
-      )?.listPortrait(avatar.id);
-      if (portrait != null &&
-          portrait.key == OwnerAvatarRow.live(avatar).photoKey(owner)) {
-        return Image.memory(
-          portrait.bytes,
-          fit: BoxFit.cover,
-          gaplessPlayback: true,
+      if (owner.login != null) {
+        final image = web.favoritePortrait(
+          owner.project,
+          owner.uid,
+          owner.login!,
+          avatar.id,
+          photo,
+          ownerKey: OwnerAvatarRow.photoKeyFor(owner, avatar.id, photo),
         );
+        if (image != null) return image;
       }
+      final revision = OwnerAvatarRow.photoRevision(avatar.id, photo);
+      final pixels = revision == null
+          ? null
+          : OwnerStartSession.forOwner(owner.uid)?.confirmedPortrait(revision);
+      if (pixels != null) return Image.memory(pixels, fit: BoxFit.cover);
     }
     if (!overview && avatar.isPublic == true && owner?.login != null) {
       final portrait = web.favoritePortrait(
@@ -627,79 +1012,138 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     bool resolving = false,
   }) {
     final removing = _removing.contains(avatar.id);
-    Widget card(String? access) => Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Material(
-        color: access == 'password'
-            ? const Color(0xFF382327)
-            : const Color(0xFF1A1A1A),
-        borderRadius: BorderRadius.circular(12),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () => _startConversation(avatar),
-          child: Padding(
-            padding: const EdgeInsetsDirectional.fromSTEB(10, 4, 4, 4),
-            child: Row(
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: SizedBox.square(
-                    dimension: 36,
-                    child: _cardPortrait(avatar, overview: overview),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: access == 'password'
-                      ? Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            web.favoriteName(context, 'Avatar'),
-                            Text(
-                              context.watch<LocalizationService>().t(
-                                'access.passwordAgain',
-                              ),
-                              style: const TextStyle(
-                                color: Color(0xFFFFB4B7),
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        )
-                      : web.favoriteName(context, avatar.displayName),
-                ),
-                if (balance > 0)
-                  Padding(
-                    padding: const EdgeInsetsDirectional.only(end: 8),
-                    child: _creditCount(balance),
-                  ),
-                if (!overview)
-                  Semantics(
-                    container: true,
-                    toggled: !removing,
-                    child: IconButton(
-                      tooltip: context.watch<LocalizationService>().t(
-                        'avatars.details.removeTooltip',
-                      ),
-                      onPressed: removing || !confirmed || widget.browseOnly
-                          ? null
-                          : () => _removeFavorite(avatar.id),
-                      icon: AvatarFavoriteStar(selected: !removing),
+    final owner = _owner;
+    final owned = owner != null && avatar.userId == owner.uid;
+    final returning =
+        !overview &&
+            (resolving ||
+                (avatar.isPublic != true &&
+                    avatar.userId.isEmpty &&
+                    avatar.displayName == 'Avatar'))
+        ? widget.returningAvatar?.call()
+        : null;
+    String? neighborName() =>
+        returning?.owner == owner ? returning?.confirmedName(avatar.id) : null;
+    Widget card(String? access) {
+      final gallery = owner != null && !owned && access == 'granted'
+          ? PrivateFavoriteAccess.confirmedGallery(owner, avatar.id)
+          : null;
+      final grant = owner == null || gallery == null
+          ? null
+          : PrivateFavoriteAccess.confirmedGrant(owner, avatar.id);
+      final photoKey = (gallery?['media'] as List?)
+          ?.whereType<Map>()
+          .where((item) => item['type'] == 'image')
+          .firstOrNull?['key'];
+      final showProfile =
+          avatar.isPublic == true || owned || access == 'granted';
+      final revision =
+          returning != null &&
+              returning.owner == owner &&
+              (access == null || access == 'granted') &&
+              avatar.setupPhotoUrl == null
+          ? returning.confirmedPortraitRevision(avatar.id)
+          : null;
+      final pixels = revision == null
+          ? null
+          : OwnerStartSession.forOwner(owner!.uid)?.confirmedPortrait(revision);
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Material(
+          color: access == 'password'
+              ? const Color(0xFF382327)
+              : const Color(0xFF1A1A1A),
+          borderRadius: BorderRadius.circular(12),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => _openOnHome(avatar),
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(10, 4, 4, 4),
+              child: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: SizedBox.square(
+                      dimension: 36,
+                      child: pixels != null
+                          ? Image.memory(pixels, fit: BoxFit.cover)
+                          : owner != null && grant != null && photoKey is String
+                          ? PrivateFavoritePortrait(
+                              key: ValueKey((owner, avatar.id, grant, photoKey)),
+                              owner: owner,
+                              id: avatar.id,
+                              grant: grant,
+                              version: gallery?['version'],
+                              file: photoKey,
+                            )
+                          : showProfile
+                          ? _cardPortrait(avatar, overview: overview)
+                          : const Icon(Icons.person_outline),
                     ),
                   ),
-              ],
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: access == 'password'
+                        ? Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              web.favoriteName(context, 'Avatar', avatar.id),
+                              Text(
+                                context.watch<LocalizationService>().t(
+                                  'access.passwordAgain',
+                                ),
+                                style: const TextStyle(
+                                  color: Color(0xFFFFB4B7),
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          )
+                        : web.favoriteName(
+                            context,
+                            (access == null || access == 'granted'
+                                    ? neighborName()
+                                    : null) ??
+                                (gallery?['name'] as String?) ??
+                                (showProfile && avatar.displayName.isNotEmpty
+                                    ? avatar.displayName
+                                    : 'Avatar'),
+                            avatar.id,
+                          ),
+                  ),
+                  if (balance > 0)
+                    Padding(
+                      padding: const EdgeInsetsDirectional.only(end: 8),
+                      child: _creditCount(balance),
+                    ),
+                  if (!overview)
+                    Semantics(
+                      container: true,
+                      toggled: !removing,
+                      child: IconButton(
+                        tooltip: context.watch<LocalizationService>().t(
+                          'avatars.details.removeTooltip',
+                        ),
+                        onPressed: removing || !confirmed || widget.browseOnly
+                            ? null
+                            : () => _removeFavorite(avatar.id),
+                        icon: AvatarFavoriteStar(selected: !removing),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
-      ),
-    );
-    final owner = _owner;
-    if (resolving ||
-        owner == null ||
+      );
+    }
+
+    if (owner == null ||
         avatar.isPublic == true ||
-        avatar.userId == owner.uid ||
-        overview)
+        owned ||
+        (resolving && neighborName() == null)) {
       return card(null);
+    }
     return _PrivateFavoriteCard(
       key: ValueKey((owner, avatar.id)),
       owner: owner,
@@ -736,6 +1180,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
       _favoritePage = page;
       _reloadRows = _shownRows = null;
     });
+    _warmPrivateFavorites();
     final owner = _owner;
     if (owner != null && owner == currentOwnerLogin()) {
       OwnerStartSession.forOwner(owner.uid)?.rememberFavoritePage(page);
@@ -744,10 +1189,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
   void _openTappedRow() {
     final rows = _shownRows;
-    if (!mounted ||
-        !_onScreen ||
-        _openingId != null ||
-        _owner != currentOwnerLogin()) {
+    if (!mounted || !_onScreen || _owner != currentOwnerLogin()) {
       return;
     }
     final page = web.takeFavoritePage();
@@ -759,53 +1201,35 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     final id = web.takeFavoriteOpen();
     if (id == null || id.isEmpty) return;
     final row = rows.where((a) => a.id == id).firstOrNull;
-    if (row != null) unawaited(_startConversation(row));
+    if (row != null) _openOnHome(row);
   }
 
-  Future<void> _startConversation(AvatarData avatar) async {
+  void _openOnHome(AvatarData avatar) {
     final owner = _owner;
-    if (owner == null || owner != currentOwnerLogin() || _openingId != null) {
-      return;
-    }
-    _openingId = avatar.id;
-    final FavoriteFeedOpening opening = (
-      owner: owner,
-      id: avatar.id,
-      visibleRow: (id) => mounted && owner == currentOwnerLogin()
-          ? _shownRows?.where((row) => row.id == id).firstOrNull
-          : null,
+    if (!_onScreen || owner == null || owner != currentOwnerLogin()) return;
+    if (_removing.contains(avatar.id)) return;
+    final page = _favoritePage;
+    unawaited(
+      widget.showOnHome?.call(
+        avatar.id,
+        avatar,
+        () =>
+            mounted &&
+            _onScreen &&
+            _owner == owner &&
+            _favoritePage == page &&
+            !_removing.contains(avatar.id) &&
+            _shownRows?.any((row) => row.id == avatar.id) == true,
+      ),
     );
-    try {
-      if (avatar.isPublic == true && _warmId != avatar.id) {
-        _warmId = avatar.id;
-        web.warmFavorite(avatar.id);
-      }
-      // The list header can no longer dismiss its startup view after this push.
-      if (web.hasSectionStart) web.finishSectionStart();
-      widget.onOpenAvatar?.call();
-      final privateOwner =
-          avatar.isPublic != true &&
-          (avatar.userId == owner.uid ||
-              OwnerStartSession.forOwner(
-                    owner.uid,
-                  )?.listPublication(avatar.id) ==
-                  false);
-      await Navigator.of(context).pushNamed(
-        favoriteFeedPath(avatar.id, owned: privateOwner),
-        arguments: opening,
-      );
-    } finally {
-      if (mounted && owner == _owner) {
-        _openingId = _warmId = null;
-        _warmVisibleFavorite();
-      }
-    }
   }
 
   Future<void> _removeFavorite(String avatarId) async {
     final owner = _owner;
-    if (owner == null ||
-        owner != currentOwnerLogin() ||
+    if (owner == null || owner != currentOwnerLogin()) return;
+    final profile = _documents.confirmed(owner.uid);
+    if (profile == null ||
+        !AccountProfileDocuments.favoriteIds(profile).contains(avatarId) ||
         !_removing.add(avatarId)) {
       return;
     }
@@ -989,7 +1413,11 @@ class _PrivateFavoriteCard extends StatefulWidget {
 }
 
 class _PrivateFavoriteCardState extends State<_PrivateFavoriteCard> {
-  late final status = PrivateFavoriteAccess.watch(widget.owner, widget.id);
+  late final status = PrivateFavoriteAccess.watch(
+    widget.owner,
+    widget.id,
+    neighbor: PrivateHomeNeighbor()..select(const [], visible: widget.id),
+  );
   @override
   Widget build(BuildContext context) => StreamBuilder<String?>(
     stream: status,
@@ -1009,6 +1437,7 @@ class FavoriteAvatarProfiles extends StatefulWidget {
     required this.builder,
     this.lookup,
     this.publishedRowsOnly = false,
+    this.retainOwnerPage = false,
   });
   final List<String> ids;
   final PublicAvatarPages? directory;
@@ -1016,6 +1445,7 @@ class FavoriteAvatarProfiles extends StatefulWidget {
   final OwnerLogin? owner;
   final PublicAvatarPages Function(Iterable<String>)? lookup;
   final bool publishedRowsOnly;
+  final bool retainOwnerPage;
   final Widget Function(
     BuildContext,
     AsyncSnapshot<List<AvatarData>?>,
@@ -1030,23 +1460,45 @@ class FavoriteAvatarProfiles extends StatefulWidget {
 class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
   List<String> _missing = const [];
   PublicAvatarPages? _lookup;
+  PublicAvatarPages? _reloadLookup;
   late var _revisions = PublicAvatarService.favoriteRevisions;
   ({bool exists, String? revision})? _edition;
   OwnerLogin? _privateOwner;
+  List<String> _ownerIds = const [];
   Stream<List<AvatarData>?>? _ownedRows;
+
+  Iterable<AvatarData> get publicReloadRows sync* {
+    final detail = widget.returningAvatar;
+    final detailId = detail?.owner == widget.owner ? detail?.id : null;
+    for (final row in widget.directory?.initialData ?? const <AvatarData>[]) {
+      if (row.id != detailId) yield row;
+    }
+    for (final row in _reloadLookup?.initialData ?? const <AvatarData>[]) {
+      if (row.id != detailId && _missing.contains(row.id)) yield row;
+    }
+    if (detail != null && detail.owner == widget.owner) {
+      yield* detail.pages?.initialData?.where((row) => row.id == detail.id) ??
+          const <AvatarData>[];
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final ids = PublicAvatarService.orderedFavoriteIds(widget.ids);
+    var awaitingDirectory = false;
+    var awaitingOwners = false;
     Widget fromRows(
       List<AvatarData>? rows, {
       String? detailId,
       bool awaitingDetail = false,
     }) {
+      _reloadLookup = null;
       final byId = {
         for (final row in rows ?? const <AvatarData>[])
           if (ids.contains(row.id) &&
-              (!widget.publishedRowsOnly || row.isPublic == true))
+              (!widget.publishedRowsOnly ||
+                  row.isPublic == true ||
+                  identical(row, widget.returningAvatar?.visibleOwnerRow)))
             row.id: row,
       };
       final missing = ids
@@ -1069,7 +1521,8 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
         );
       }
 
-      if (missing.isEmpty) return resolved(const []);
+      final waiting = awaitingDirectory || awaitingOwners;
+      if (missing.isEmpty) return resolved(const [], pending: waiting);
       Widget lookupRows(({bool exists, String? revision})? edition) {
         if (!listEquals(missing, _missing) ||
             _edition != edition ||
@@ -1085,9 +1538,10 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
               );
         }
         final lookup = _lookup!;
+        _reloadLookup = lookup;
         // While membership is being confirmed, read only local public rows
         // matched to the current edition. Subscribing starts missing lookups.
-        if (widget.publishedRowsOnly) {
+        if (widget.publishedRowsOnly || waiting) {
           final published = lookup.initialData?.where(
             (row) => row.isPublic == true,
           );
@@ -1136,20 +1590,43 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
       );
     }
 
-    Widget includeDetail(List<AvatarData>? rows) {
+    Widget includeDetail(
+      List<AvatarData>? rows, {
+      bool ownerPageReady = false,
+    }) {
       final detail = widget.returningAvatar;
       if (detail == null ||
           detail.owner != widget.owner ||
           !ids.contains(detail.id)) {
         return fromRows(rows);
       }
+      if (detail._readOwnerRow != null) {
+        if (ownerPageReady) {
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => detail._releaseDetail(),
+          );
+          return fromRows(rows);
+        }
+        return StreamBuilder<AvatarData?>(
+          key: ObjectKey(detail),
+          stream: detail._ownerUpdates.stream,
+          initialData: detail.visibleOwnerRow,
+          builder: (_, snapshot) => fromRows([
+            ...?rows,
+            if (snapshot.data case final row?
+                when identical(row, detail.visibleOwnerRow))
+              row,
+          ]),
+        );
+      }
+      final pages = detail.pages!;
       return StreamBuilder<List<AvatarData>?>(
-        key: ObjectKey(detail.pages),
-        stream: detail.pages.results,
-        initialData: detail.pages.initialData,
+        key: ObjectKey(pages),
+        stream: pages.results,
+        initialData: pages.initialData,
         builder: (_, snapshot) {
           if (snapshot.hasError) {
-            return widget.builder(context, snapshot, detail.pages.retry);
+            return widget.builder(context, snapshot, pages.retry);
           }
           return fromRows(
             [
@@ -1170,36 +1647,56 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
     }
 
     final owner = widget.owner;
-    final session =
-        widget.lookup == null && owner != null && !widget.publishedRowsOnly
-        ? OwnerStartSession.forOwner(owner.uid)
-        : null;
     final privateOwner =
-        session?.owner == owner &&
-            session != null &&
-            ids.any((id) => session.listPublication(id) == false)
+        owner != null &&
+            ids.isNotEmpty &&
+            widget.lookup == null &&
+            !widget.publishedRowsOnly &&
+            owner == currentOwnerLogin()
         ? owner
         : null;
-    if (privateOwner != _privateOwner) {
-      _privateOwner = privateOwner;
-      _ownedRows = privateOwner == null
-          ? null
-          : AvatarService().getUserAvatarsStream();
-    }
     Widget includeOwned(List<AvatarData>? published) {
-      if (_ownedRows == null) return includeDetail(published);
+      final publicIds = {
+        for (final row in published ?? const <AvatarData>[])
+          if (row.isPublic == true) row.id,
+      };
+      // The visible page keeps the same bounded owner query as public profiles
+      // resolve, including when a detail temporarily covers its list.
+      final candidates = privateOwner == null || ids.every(publicIds.contains)
+          ? const <String>[]
+          : widget.retainOwnerPage
+          ? ids
+          : ids.where((id) => !publicIds.contains(id)).toList();
+      if (privateOwner != _privateOwner || !listEquals(candidates, _ownerIds)) {
+        _privateOwner = privateOwner;
+        _ownerIds = candidates;
+        _ownedRows = privateOwner == null || candidates.isEmpty
+            ? null
+            : AvatarService().watchOwnedFavoriteRows(
+                privateOwner,
+                candidates,
+                retainOnReload: widget.retainOwnerPage,
+              );
+      }
+      if (_ownedRows == null) {
+        awaitingOwners = false;
+        return includeDetail(published);
+      }
       return StreamBuilder<List<AvatarData>?>(
         key: ObjectKey(_ownedRows),
         stream: _ownedRows,
-        builder: (_, snapshot) => includeDetail([
-          ...?published,
-          for (final row in snapshot.data ?? const <AvatarData>[])
-            if (row.userId == privateOwner?.uid &&
-                row.isPublic != true &&
-                row.ownerFeedSource?.deleting == false &&
-                ids.contains(row.id))
-              row,
-        ]),
+        builder: (_, snapshot) {
+          awaitingOwners = snapshot.connectionState == ConnectionState.waiting;
+          return includeDetail([
+            ...?published,
+            for (final row in snapshot.data ?? const <AvatarData>[])
+              if (row.userId == privateOwner?.uid &&
+                  row.isPublic != true &&
+                  row.ownerFeedSource?.deleting == false &&
+                  ids.contains(row.id))
+                row,
+          ], ownerPageReady: snapshot.hasData || snapshot.hasError);
+        },
       );
     }
 
@@ -1209,7 +1706,13 @@ class _FavoriteAvatarProfilesState extends State<FavoriteAvatarProfiles> {
       key: ObjectKey(directory),
       stream: directory.results,
       initialData: directory.initialData,
-      builder: (_, snapshot) => includeOwned(snapshot.data),
+      builder: (_, snapshot) {
+        awaitingDirectory =
+            !snapshot.hasData &&
+            !snapshot.hasError &&
+            snapshot.connectionState != ConnectionState.done;
+        return includeOwned(snapshot.data);
+      },
     );
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import '../web/avatar_start_slot_web.dart';
 import 'dart:js_interop';
@@ -8,6 +9,13 @@ import 'package:flutter/widgets.dart';
 
 @JS('hauauPresentAvatarRail')
 external JSString _railState(JSString id, JSString login, JSString value);
+
+@JS('hauauPrivateGalleryConnection.presentRail')
+external JSString _privateRailState(
+  JSString id,
+  JSString login,
+  JSString value,
+);
 
 bool get supportsHomeCaption =>
     web.window.has('hauauFirstPanel') &&
@@ -60,32 +68,56 @@ class _SurfaceState extends State<CommunitySurface> {
   web.HTMLElement? _captionSlot;
   web.HTMLElement? _firstCaptionFrame;
   VoidCallback? _cancelCaptionLayout;
-  VoidCallback? _cancelAdoption;
-  late final web.HTMLIFrameElement? _startupFrame = _findStart();
+  late final web.HTMLElement? _startupControl = _findStart();
   String? _pending;
 
-  web.HTMLIFrameElement? _findStart() {
-    final caption = widget.captionAvatar != null;
+  late final _privateConnected = ((web.Event _) {
+    if (mounted &&
+        widget.railAvatar != null &&
+        jsonDecode(widget.state)['privateVisitor'] == true) {
+      _caption?.update(_presentedState(widget.state).toJS);
+      _send(widget.state);
+      _flushStartupAction();
+    }
+  }).toJS;
+
+  @override
+  void initState() {
+    super.initState();
+    web.window.addEventListener(
+      'hauau-private-gallery-connected',
+      _privateConnected,
+    );
+  }
+
+  web.HTMLElement? _findStart() {
     final id = widget.captionAvatar ?? widget.railAvatar;
     if (id == null) return null;
-    final attr = caption ? 'data-avatar-caption' : 'data-avatar-rail';
-    final frame =
-        web.document.querySelector(
-              ':is(#home-start,#private-gallery-start) iframe[$attr]',
-            )
-            as web.HTMLIFrameElement?;
-    return frame?.getAttribute(attr) == id ? frame : null;
+    final attr = widget.captionAvatar != null
+        ? 'data-avatar-caption'
+        : 'data-avatar-rail';
+    final nodes = web.document.querySelectorAll('#home-start [$attr]');
+    for (var i = 0; i < nodes.length; i++) {
+      final host = nodes.item(i) as web.HTMLElement;
+      if (host.getAttribute(attr) == id &&
+          host.getAttribute('data-control-login') == (widget.railLogin ?? '')) {
+        return host;
+      }
+    }
+    return null;
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _interactive = ModalRoute.isCurrentOf(context) != false;
+    _interactive =
+        ModalRoute.isCurrentOf(context) != false &&
+        TickerMode.valuesOf(context).enabled;
     _syncInput();
   }
 
   void _syncInput() {
-    final host = _captionHost ?? _frame;
+    final host = _caption != null ? _captionHost : _frame;
     if (host == null) return;
     host.inert = !_interactive;
     host.style.pointerEvents = _interactive ? 'auto' : 'none';
@@ -113,13 +145,19 @@ class _SurfaceState extends State<CommunitySurface> {
 
   String _presentedState(String value) {
     final id = widget.railAvatar;
-    if (id == null ||
-        value != widget.state ||
-        !web.window.has('hauauPresentAvatarRail')) {
+    if (id == null || value != widget.state) {
       return value;
     }
     // Keep counters confirmed for this grant out of the public discovery cache.
-    if (jsonDecode(value)['privateVisitor'] == true) return value;
+    if (jsonDecode(value)['privateVisitor'] == true) {
+      if (!web.window.has('hauauPrivateGalleryConnection')) return value;
+      return _privateRailState(
+        id.toJS,
+        (widget.railLogin ?? '').toJS,
+        value.toJS,
+      ).toDart;
+    }
+    if (!web.window.has('hauauPresentAvatarRail')) return value;
     return _railState(
       id.toJS,
       (widget.railLogin ?? '').toJS,
@@ -132,27 +170,35 @@ class _SurfaceState extends State<CommunitySurface> {
     if (frame == null) return;
     final presented = _presentedState(value);
     frame.contentWindow?.postMessage(presented.toJS, '*'.toJS);
+  }
+
+  void _flushStartupAction() {
     final pending = _pending;
-    if (pending != null &&
-        value == widget.state &&
-        frame.dataset['intentLogin'] == (widget.railLogin ?? '')) {
-      final current = jsonDecode(value) as Map;
-      final intent = jsonDecode(pending) as Map;
-      if (current['ready'] != true ||
-          (intent['action'] == 'heart' && current['heartConfirmed'] != true) ||
-          (intent['action'] == 'favorite' &&
-              current['favoriteEnabled'] != true)) {
+    if (pending == null) return;
+    final current = jsonDecode(widget.state) as Map;
+    final intent = jsonDecode(pending) as Map;
+    if (intent['action'] == 'heart' && intent['liked'] == null) {
+      final shown = jsonDecode(_presentedState(widget.state)) as Map;
+      if ((shown['heartKnown'] ?? shown['heartConfirmed']) != true ||
+          shown['pendingHeart'] != null) {
         return;
       }
-      _pending = null;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted &&
-            _interactive &&
-            frame.dataset['intentLogin'] == (widget.railLogin ?? '')) {
-          _handle(pending);
-        }
-      });
+      intent['liked'] = shown['liked'] != true;
     }
+    if (intent['action'] != 'heart' && current['ready'] != true ||
+        intent['action'] == 'favorite' && current['favoriteEnabled'] != true) {
+      return;
+    }
+    _pending = null;
+    final id = widget.railAvatar, login = widget.railLogin;
+    scheduleMicrotask(() {
+      if (mounted &&
+          _interactive &&
+          widget.railAvatar == id &&
+          widget.railLogin == login) {
+        _handle(jsonEncode(intent));
+      }
+    });
   }
 
   @override
@@ -161,6 +207,7 @@ class _SurfaceState extends State<CommunitySurface> {
     if (old.state != widget.state) {
       _caption?.update(_presentedState(widget.state).toJS);
       _send(widget.state);
+      _flushStartupAction();
       final action = _pendingRailAction;
       if (action != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -172,7 +219,10 @@ class _SurfaceState extends State<CommunitySurface> {
 
   @override
   void dispose() {
-    _cancelAdoption?.call();
+    web.window.removeEventListener(
+      'hauau-private-gallery-connected',
+      _privateConnected,
+    );
     _cancelCaptionLayout?.call();
     _caption?.dispose();
     _firstCaptionFrame?.remove();
@@ -194,10 +244,17 @@ class _SurfaceState extends State<CommunitySurface> {
     if (!mounted || !_interactive) return;
     final state = jsonDecode(widget.state) as Map;
     final signed = state['signedIn'] == true;
+    if (action == 'like' && signed && state['privateVisitor'] == true) {
+      if (_pending != null || state['pendingHeart'] != null) return;
+      _pending = '{"action":"heart","row":"entry","request":-1}';
+      _flushStartupAction();
+      return;
+    }
+    if (action == 'like' && state['pendingHeart'] != null) return;
     if (signed &&
         action != 'favorite' &&
-        (state['ready'] != true ||
-            (action == 'like' && state['heartConfirmed'] != true))) {
+        action != 'like' &&
+        state['ready'] != true) {
       _pendingRailAction ??= action;
       return;
     }
@@ -207,7 +264,7 @@ class _SurfaceState extends State<CommunitySurface> {
       'like' when signed => {
         'action': 'heart',
         'row': 'entry',
-        'liked': state['liked'] != true,
+        'liked': jsonDecode(_presentedState(widget.state))['liked'] != true,
       },
       'like' => {'action': 'login', 'reason': 'heart'},
       'comments' => {'action': signed ? 'open' : 'login'},
@@ -219,40 +276,44 @@ class _SurfaceState extends State<CommunitySurface> {
     }
   }
 
-  Widget _inlineControl(web.HTMLIFrameElement? startup) {
-    if (_captionHost == null) {
-      final host = _captionHost = web.HTMLDivElement();
-      void open() {
-        if (mounted && _interactive) {
-          widget.onMessage('{"action":"caption","request":-1}');
-        }
-      }
-
+  Widget _inlineControl() {
+    void bind(web.HTMLElement host) {
+      host.style.cssText =
+          'display:block;position:relative;width:100%;height:100%;color:white;font:16px system-ui,sans-serif';
+      _captionHost = host;
       _caption = widget.homeCaption
-          ? _mountHomeCaption(host, widget.state.toJS, open.toJS)
+          ? _mountHomeCaption(
+              host,
+              widget.state.toJS,
+              (() {
+                if (mounted && _interactive)
+                  widget.onMessage('{"action":"caption","request":-1}');
+              }).toJS,
+            )
           : _mountFeedRail(
               host,
               _presentedState(widget.state).toJS,
               ((JSString action) => _railAction(action.toDart)).toJS,
             );
       _syncInput();
-      // Flutter can attach the platform-view slot one browser frame after
-      // painting the card. Use its actual Flutter layout during that interval.
+    }
+
+    final startup = _startupControl;
+    if (_captionHost == null && startup == null) {
+      final host = web.HTMLDivElement();
+      bind(host);
+      // A new swipe card can paint one frame before Flutter attaches its platform slot.
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted ||
-            !_interactive ||
-            !TickerMode.valuesOf(context).enabled) {
+        if (!mounted || !_interactive || !TickerMode.valuesOf(context).enabled)
           return;
-        }
         final slot = _captionSlot;
         if (slot != null && slot.contains(host)) return;
         final box = context.findRenderObject();
         if (box is! RenderBox ||
             !box.attached ||
             !box.hasSize ||
-            box.size.isEmpty) {
+            box.size.isEmpty)
           return;
-        }
         final origin = box.localToGlobal(Offset.zero);
         if (!origin.isFinite) return;
         final frame = _firstCaptionFrame = web.HTMLDivElement();
@@ -276,61 +337,59 @@ class _SurfaceState extends State<CommunitySurface> {
       onElementCreated: (node) {
         if (!mounted) return;
         final slot = _captionSlot = node as web.HTMLElement;
-        final host = _captionHost!;
+        final cover = startup?.closest('#home-start');
+        final host = startup ?? _captionHost!;
         _cancelCaptionLayout = onAvatarSlotReady(slot, host, () {
-          slot.appendChild(host);
+          if (!mounted) return;
+          final id = widget.captionAvatar ?? widget.railAvatar;
+          final transferred =
+              _interactive &&
+              startup != null &&
+              startup.getAttribute(
+                    widget.homeCaption
+                        ? 'data-avatar-caption'
+                        : 'data-avatar-rail',
+                  ) ==
+                  id &&
+              startup.getAttribute('data-control-login') ==
+                  (widget.railLogin ?? '') &&
+              cover != null &&
+              cover.contains(startup) &&
+              cover.hasAttribute('data-handoff');
+          final target = startup == null || transferred
+              ? host
+              : web.HTMLDivElement();
+          final captionTap =
+              transferred && target.getAttribute('data-open-caption') == 'true';
+          if (transferred &&
+              target.getAttribute('data-intent-login') ==
+                  (widget.railLogin ?? '')) {
+            _pending = target.getAttribute('data-rail-intent');
+          }
+          if (transferred) {
+            target.removeAttribute('data-open-caption');
+            target.removeAttribute('data-rail-intent');
+          }
+          slot.appendChild(target);
+          if (startup != null) bind(target);
           _firstCaptionFrame?.remove();
           _firstCaptionFrame = null;
+          if (_interactive && captionTap)
+            widget.onMessage('{"action":"caption","request":-1}');
+          _flushStartupAction();
         });
-        if (startup != null) {
-          _cancelAdoption = onAvatarSlotReady(slot, startup, () {
-            if (_interactive && startup.dataset['openCaption'] == 'true') {
-              startup.removeAttribute('data-open-caption');
-              widget.onMessage('{"action":"caption","request":-1}');
-            }
-          });
-        }
       },
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final startup = _startupFrame;
     if (widget.homeCaption ||
-        (startup == null &&
-            widget.railAvatar != null &&
+        (widget.railAvatar != null &&
             supportsHomeCaption &&
             web.window.has('hauauMountFeedRail') &&
             jsonDecode(widget.state)['panel'] == null)) {
-      return _inlineControl(startup);
-    }
-    if (startup != null) {
-      return HtmlElementView.fromTagName(
-        tagName: 'div',
-        onElementCreated: (node) {
-          final slot = node as web.HTMLElement;
-          _cancelAdoption = onAvatarSlotReady(slot, startup, () {
-            if (!mounted) return;
-            if (startup.isConnected && slot.has('moveBefore')) {
-              slot.callMethodVarArgs<JSAny?>('moveBefore'.toJS, [
-                startup,
-                null,
-              ]);
-            } else {
-              slot.appendChild(startup);
-            }
-            _bind(startup);
-            _pending = startup.dataset['railIntent'];
-            startup.removeAttribute('data-rail-intent');
-            _send(widget.state);
-            if (startup.dataset['openCaption'] == 'true') {
-              startup.removeAttribute('data-open-caption');
-              _handle('{"action":"caption","request":-1}');
-            }
-          });
-        },
-      );
+      return _inlineControl();
     }
     return HtmlElementView.fromTagName(
       tagName: 'iframe',
@@ -359,6 +418,8 @@ Widget? startupFanclubPortrait(String? id, String? url, double diameter) {
       web.document.querySelector('#home-start img[data-avatar-portrait]')
           as web.HTMLImageElement?;
   if (image == null ||
+      !image.complete ||
+      image.naturalWidth == 0 ||
       image.dataset['avatarPortrait'] != id ||
       image.dataset['photoUrl'] != url) {
     return null;

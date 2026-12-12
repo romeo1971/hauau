@@ -19,6 +19,29 @@ String? heroVideoSourceUrl(Object? source) {
   return url;
 }
 
+/// Keep the list visible while the selected card decodes its first picture.
+Future<VoidCallback?> prepareListCardMedia(
+  BuildContext context,
+  String id, {
+  String? video,
+  ImageProvider? photo,
+  String? scope,
+}) async {
+  if (video != null) {
+    // A favorite detail has its own warmed decoder and publication listener.
+    final release = scope == id ? null : web.prepareUpcomingVideo(id, video);
+    return web.waitForUpcomingVideo(id, video, release, scope: scope);
+  }
+  if (photo != null) {
+    await precacheImage(
+      photo,
+      context,
+      onError: (_, _) {},
+    ).timeout(const Duration(seconds: 8), onTimeout: () {});
+  }
+  return null;
+}
+
 class HeroMediaToggle extends StatelessWidget {
   const HeroMediaToggle({
     super.key,
@@ -286,10 +309,11 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
     _cacheFor(previous)._trim();
   }
 
-  Future<void> _whenReady(_HeroClip clip) async {
+  Future<void> _whenReady(_HeroClip clip, {bool restoreUpdated = false}) async {
     await clip.ready;
     if (!mounted || clip.viewer != this || _clip != clip) return;
-    if (clip.initialized && clip.controller.value.position == Duration.zero) {
+    if (clip.initialized &&
+        (restoreUpdated || clip.controller.value.position == Duration.zero)) {
       final position =
           widget.resume?.forUrl(widget.url) ??
           web.privateReloadVideoPosition(widget.avatarId, widget.url);
@@ -318,6 +342,13 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
         oldWidget.avatarId != widget.avatarId ||
         _cacheFor(oldWidget) != _cacheFor(widget)) {
       _release(oldWidget);
+    } else if (_clip case final clip?
+        when clip.initialized &&
+            oldWidget.resume != widget.resume &&
+            (widget.resume?.forUrl(widget.url) ?? Duration.zero) >
+                Duration.zero) {
+      unawaited(_whenReady(clip, restoreUpdated: true));
+      return;
     }
     _sync();
   }

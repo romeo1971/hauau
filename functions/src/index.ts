@@ -39,6 +39,7 @@ export {manageAccountErasure, onHauauAccountDeleted, processAccountErasure} from
 export * from './avatarChat';
 export {artistIndex} from './campaignArtistIndex';
 export {getPublicAvatars, notifyPublicAvatarChange} from './publicAvatarDirectory';
+export {indexOwnerAvatarList, prepareOwnerAvatarList} from './ownerAvatarListIndex';
 export {avatarCommunity} from './avatarCommunity';
 export {getMomentAvatarLabels} from './momentAvatarLabels';
 export * from './memoryApi';

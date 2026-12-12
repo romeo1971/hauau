@@ -1,10 +1,10 @@
 (() => {
   const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
-  if (!config || !navigator.serviceWorker) return;
+  if (!config) return;
   const workers = navigator.serviceWorker;
   const script = new URL('hero-media-worker.js', document.baseURI);
-  const control = () => workers.controller?.scriptURL === script.href ? workers.controller : null;
-  let current, ticket, waitingFavorites = false;
+  const control = () => workers?.controller?.scriptURL === script.href ? workers.controller : null;
+  let current, ticket, fenceWorker, expecting, entry, leave, mediaReload, waitingFavorites = false, waitingOwnerRows = false;
   function watch(owner, url, receive, resuming = false, reuseCached = false, warmGuestResume = false) {
     if (!url && current?.owner !== owner) return;
     const changed = current?.url !== url || current?.owner !== owner || current?.resuming !== resuming ||
@@ -17,35 +17,68 @@
       bucket:config.options.storageBucket, resuming:current?.resuming, reuseCached:current?.reuseCached,
       warmGuestResume:current?.warmGuestResume});
   }
+  function releasePaint() {
+    entry = undefined;
+    if (leave) {
+      window.removeEventListener?.('hashchange',leave);
+      window.navigation?.removeEventListener('currententrychange',leave);
+      window.removeEventListener?.('offline',releasePaint);
+      leave = undefined;
+    }
+    expecting?.remove();
+    expecting = null;
+    if (ticket) {
+      fenceWorker?.postMessage({type:'hero-paint', ticket});
+      document.getElementById(ticket)?.remove();
+      ticket = fenceWorker = null;
+    }
+  }
+  function attachFence() {
+    const controller = control();
+    if (entry === undefined || location.hash !== entry || ticket || !controller) return;
+    fenceWorker = controller;
+    ticket = crypto.randomUUID();
+    const fence = document.createElement('script');
+    fence.id = ticket;
+    fence.async = true;
+    fence.setAttribute('blocking','render');
+    fence.src = 'hero-first-paint.js?ticket=' + ticket + (mediaReload || waitingOwnerRows || waitingFavorites ? '&publicReload=1' : '');
+    document.head.append(fence);
+    expecting?.remove();
+    expecting = null;
+  }
   function reveal() {
-    if (!ticket || waitingFavorites || window.hauauPrivateGalleryStart?.pending) return;
-    control()?.postMessage({type:'hero-paint', ticket});
-    document.getElementById(ticket)?.remove();
-    ticket = null;
+    if (waitingFavorites || waitingOwnerRows || window.hauauPrivateGalleryStart?.pending) return;
+    releasePaint();
   }
   window.hauauHeroMedia = {watch, reveal, favoriteRowsReady() {
     if (waitingFavorites) { waitingFavorites = false; reveal(); }
+  }, ownerRowsReady() {
+    if (waitingOwnerRows) { waitingOwnerRows = false; reveal(); }
   }};
-  workers.addEventListener('controllerchange', () => {
+  workers?.addEventListener('controllerchange', () => {
+    attachFence();
     if (current) tellWorker();
-    else reveal();
   });
-  workers.addEventListener('message', ({source, data}) => {
+  workers?.addEventListener('message', ({source, data}) => {
     if (source !== control() || data?.type !== 'hero-bytes' ||
       !current || current.owner !== data.owner || current.url !== data.url || !(data.blob instanceof Blob)) return;
     current.receive(data.blob);
   });
   const route = location.hash.split('?')[0];
   function returningToMedia() {
+    if (window.holdFeedStartup?.()) return false;
     try {
+      if (window.privateHomeAvatar?.()) return !!window.hauauPrivateGalleryStart?.homeFrame &&
+        typeof homeVideoStarting !== 'undefined' && !!homeVideoStarting;
       if (window.hauauPrivateGalleryStart?.pending) return true;
-      if (window.privateHomeAvatar?.()) return false;
-      if (route === '#/favorites' && navType === 'reload') {
-        const saved = JSON.parse(sessionStorage.getItem('hauau.avatarList.reload'));
-        const login = JSON.parse(localStorage.getItem('hauau.profile.login.'+config.options.projectId));
-        waitingFavorites = !!(saved?.worker && saved.route === route && saved.build === config.build &&
-          saved.project === config.options.projectId && login?.member && login.uid === saved.uid && login.login === saved.login &&
-          Date.now() >= saved.at && Date.now()-saved.at < 5000 && saved.favorites?.rows?.some(row => row.owned));
+      if (route === '#/avatar-list') {
+        waitingOwnerRows = !!window.warmOwnerListReload?.();
+        return waitingOwnerRows;
+      }
+      if (route === '#/favorites') {
+        const saved = warmFavoriteReload();
+        waitingFavorites = !!(saved?.requestFavoritePage || saved?.worker && saved.favorites?.rows.some(row => row.owned));
         return waitingFavorites;
       }
       if (window.hauauOwnerPhoto?.returning()) return true;
@@ -78,16 +111,44 @@
     } catch (_) { return false; }
   }
   const navType = performance.getEntriesByType('navigation')[0]?.type;
-  if (navigator.onLine && control() && (publicAvatarVisit() || navType === 'reload' || (route === '#/explore' && navType === 'back_forward')) && returningToMedia()) {
-    ticket = crypto.randomUUID();
-    const fence = document.createElement('script');
-    fence.id = ticket;
-    fence.async = true;
-    fence.setAttribute('blocking','render');
-    fence.src = 'hero-first-paint.js?ticket=' + ticket + (avatarStartupScope() || window.hauauOwnerPhoto?.returning() ? '&publicReload=1' : '');
-    document.head.append(fence);
+  if (navigator.onLine && (publicAvatarVisit() || navType === 'reload' || (['#/avatar-list','#/favorites'].includes(route) && navType === 'navigate') ||
+      (route === '#/explore' && navType === 'back_forward')) && returningToMedia()) {
+    entry = location.hash;
+    const home = window.hauauPrivateGalleryStart;
+    if (home?.homeFrame) {
+      // A resident, authorized file uses the public first-frame transition,
+      // including when decoding takes longer than Flutter's head start.
+      // Never let a fresh network authorization hold that transition.
+      home.homeFrame.then(releasePaint);
+      homeVideoStarting.then(() => { if (!home.hasLiveHomeFile) releasePaint(); });
+    }
+    mediaReload = navType === 'reload' && !waitingFavorites && !waitingOwnerRows &&
+      (window.hauauPrivateGalleryStart?.pending || avatarStartupScope() || window.hauauOwnerPhoto?.returning() || route === '#/explore');
+    if ((mediaReload || waitingFavorites || waitingOwnerRows && navType === 'navigate') && workers && !control()) {
+      // A returning tab may briefly have no controller after a release. Let
+      // the active worker claim it while the real card template is parsing.
+      expecting = document.createElement('link');
+      expecting.rel = 'expect';
+      expecting.href = '#home-intro';
+      expecting.setAttribute('blocking','render');
+      document.head.append(expecting);
+    }
+    const checkRoute = () => { if (entry !== undefined && location.hash !== entry) releasePaint(); };
+    leave = event => {
+      // Flutter replaces the entry with the empty base route and immediately
+      // pushes its original hash while it initializes browser history.
+      if (event?.navigationType === 'replace' && !location.hash) setTimeout(checkRoute,0);
+      else checkRoute();
+    };
+    window.addEventListener('hashchange',leave,{once:true});
+    window.navigation?.addEventListener('currententrychange',leave);
+    window.addEventListener('offline',releasePaint,{once:true});
+    attachFence();
   }
-  if (publicAvatarVisit() || route.startsWith('#/feed/') || ['', '#', '#/', '#/sign-in', '#/explore', '#/avatar-chat', '#/home'].includes(route)) {
-    workers.register(script.href).catch(() => {});
-  }
+  const registration = typeof heroWorkerRegistration !== 'undefined' ? heroWorkerRegistration :
+    workers?.register(script.href).catch(() => null);
+  registration?.then(result => {
+    if (entry !== undefined && !control() && result?.active?.scriptURL === script.href)
+      result.active.postMessage({type:'hero-claim'});
+  });
 })();

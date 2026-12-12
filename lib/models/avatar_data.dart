@@ -335,8 +335,31 @@ class AvatarData {
     return imageUrls.where((url) => url.isNotEmpty).firstOrNull;
   }
 
-  /// The owner's feed renders the same released fields as projectPublicAvatar.
-  /// A missing confirmed row uses the regular public lookup.
+  static String _galleryBio(Object? bio, Object? greeting) => [
+    bio,
+    greeting,
+  ]
+      .whereType<String>()
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .join('\n');
+
+  /// Only use a current avatarAccess grant. Its name already reflects the
+  /// viewer's access, including public-field filtering for passwordless guests.
+  factory AvatarData.fromFeedGrant(String id, Map<String, dynamic> grant) =>
+      AvatarData.fromMap({
+        'id': id,
+        'isPublic': false,
+        'firstName': grant['name'],
+        'firstNamePublic': true,
+        'shortBio': _galleryBio(grant['bio'], grant['greeting']),
+        'hasFeedVideo': (grant['media'] as List?)?.any(
+          (item) => item is Map && item['type'] == 'video',
+        ) == true,
+      });
+
+  /// Only a live, owner-confirmed private row may use the owner's name.
+  /// Published rows keep the public directory's release flags.
   List<AvatarData>? ownerFeed(
     String uid,
     int paidUntil, {
@@ -347,6 +370,7 @@ class AvatarData {
     if (source.deleting || (!includePrivate && isPublic != true)) {
       return const [];
     }
+    final privateOwner = includePrivate && isPublic != true;
     final hero = setupPhotoUrl;
     final clip = training?['heroVideoUrl'];
     final hasClip = clip is String && clip.trim().isNotEmpty;
@@ -361,14 +385,16 @@ class AvatarData {
         firstNamePublic: firstNamePublic,
         nicknamePublic: nicknamePublic,
         lastNamePublic: lastNamePublic,
-        firstName: firstNamePublic == true && firstName.isNotEmpty
+        firstName: (privateOwner || firstNamePublic == true) && firstName.isNotEmpty
             ? firstName
             : 'Avatar',
-        nickname: nicknamePublic == true ? nickname : null,
+        nickname: privateOwner || nicknamePublic == true ? nickname : null,
         lastName: lastNamePublic == true ? lastName : null,
         role: role,
         greetingText: greetingText,
-        shortBio: shortBio == null
+        shortBio: privateOwner
+            ? _galleryBio(shortBio, greetingText)
+            : shortBio == null
             ? null
             : String.fromCharCodes(shortBio!.trim().runes.take(maxBioLength)),
         avatarImageUrl: hero,

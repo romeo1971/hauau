@@ -41,7 +41,12 @@ test('name search uses real cursors, indexes legacy pages once and honors curren
   assert.equal(covered.get('complete'), true);
   assert.deepEqual(await query('Hidden'), {items:[], next:null});
   assert.ok((await progress.get()).updateTime.isEqual(covered.updateTime));
-  for (const id of ids.slice(1)) await avatars.doc(id).update({isPublic:false});
+  const protect=db.batch();
+  for (const id of ids.slice(1)) {
+    protect.update(avatars.doc(id),{isPublic:false});
+    protect.set(avatars.doc(id).collection('privateAccess').doc('password'),{hash:'protected-fixture'});
+  }
+  await protect.commit();
   const profile = avatars.doc(ids[0]);
   const old = await profile.get();
   await profile.update({firstName:'Renamed'});
@@ -64,8 +69,11 @@ test('name search uses real cursors, indexes legacy pages once and honors curren
   await profile.update({isPublic:false});
   await changed(latest, await profile.get());
   await changed(old, latest); // old deliveries cannot bring the previous name back
+  const visible = (await query('named')).items;
+  assert.deepEqual(visible,[{id:profile.id,isPublic:false,guestVisible:true,firstName:'Renamed Name',firstNamePublic:true}]);
+  await profile.collection('privateAccess').doc('password').set({hash:'protected-fixture'});
   assert.deepEqual((await query('named')).items, []);
-  assert.equal((await db.collection('publicAvatarNameSearch').doc(profile.id).get()).exists,false);
+  assert.deepEqual((await query('Hidden')).items,[]);
 });
 
 test('Live stays public while private playback and visitor chat follow the owner subscription', async () => {
@@ -104,7 +112,7 @@ test('Live stays public while private playback and visitor chat follow the owner
   const next=await beginChatTurn(db.doc('avatarUserChats/'+fan+'_'+avatar.id),fan,avatar.id,'renewed-question-0001','Hello','circle','v1');
   await next.finish('Hello',[],0);
   await avatar.update({isPublic:false});
-  assert.deepEqual(await read(),[]);
+  assert.deepEqual(await read(),[{id:avatar.id,isPublic:false,guestVisible:true}]);
   assert.deepEqual(await read({feedVideo:true}),[]);
   await assert.rejects(chat(fan),{code:'permission-denied'});
 });
@@ -175,15 +183,19 @@ test('audio product sales and public offers on a live avatar are independent of 
   const term=db.doc('ownerStorage/'+seller.id), list=avatar.collection('playlists').doc('songs');
   const {localMediaSeller,localSaleRights}=require('./localMediaStripe.cjs');
   const sellerProfile=localMediaSeller(),party=sellerProfile.sellerDisclosure;
+  assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST || '',/^127\.0\.0\.1:\d+$/);
+  const original=admin.storage().bucket().file('avatars/'+avatar.id+'/audios/song.mp3');
+  await original.save('local test audio',{resumable:false,contentType:'audio/mpeg'});
+  const audioUrl='gs://'+original.bucket.name+'/'+original.name;
   const deadline=Date.now()+7200000, input={avatarId:avatar.id,mediaType:'audio',documentId:song.id,
     mediaId:song.id,price:3,currency:'eur',amount:300,sellerRevision:party.revision,deliveryConsent:'digital-media-v1'};
   await Promise.all([seller.set(sellerProfile),buyer.set({walletVersion:2,credits:500}),
     avatar.set({userId:seller.id,isPublic:true,publicationEpoch:1}),
-    song.set({id:song.id,url:'https://media.invalid/test-song',price:3,currency:'eur',...localSaleRights(seller.id)}),
+    song.set({id:song.id,url:audioUrl,originalFileName:'Song.mp3',price:3,currency:'eur',...localSaleRights(seller.id)}),
     list.set({weeklySchedules:[{weekday:new Date().getUTCDay()||7}]}),
     list.collection('timelineAssets').doc(song.id).set({type:'audio',mediaId:song.id,mediaDocumentId:song.id}),
     list.collection('timelineItems').doc(song.id).set({type:'audio',assetId:song.id,mediaId:song.id,mediaDocumentId:song.id,order:0})]);
-  await require('./music_rights_fixture.cjs').declareFixtureMusicRights({sellerId:seller.id,avatarId:avatar.id,documentId:song.id,mediaType:'audio',expectedUrl:'https://media.invalid/test-song'},{kind:'direct',territories:['WORLD']});
+  await require('./music_rights_fixture.cjs').declareFixtureMusicRights({sellerId:seller.id,avatarId:avatar.id,documentId:song.id,mediaType:'audio',expectedUrl:audioUrl},{kind:'direct',territories:['WORLD']});
   const {startMediaCheckout,createMediaCheckoutSession,copyMediaToMoments}=require('../lib/mediaCheckout');
   const {buyMediaWithCredits,purchaseMediaWithCredits}=require('../lib/mediaPurchase');
   const local=require('./localMediaStripe.cjs').localMediaStripe();
@@ -215,9 +227,14 @@ test('audio product sales and public offers on a live avatar are independent of 
   await term.update({paidUntil:deadline,publicationEpoch:2});
   assert.equal((await card()).sessionId,session.sessionId);
   await avatar.update({isPublic:false});
+  const openOffers=await offers(signedIn);
+  assert.equal(openOffers.length,1);
+  assert.equal(openOffers[0].media.url,'');
+  assert.deepEqual(await offers(),openOffers);
+  await avatar.collection('privateAccess').doc('password').set({hash:'protected-fixture'});
   await assert.rejects(offers(),e=>e.code==='permission-denied');
-  await assert.rejects(card(),/private|published/);
-  await assert.rejects(buy(buyer.id),/private|published/);
+  await assert.rejects(card(),{code:'permission-denied'});
+  await assert.rejects(buy(buyer.id),{code:'permission-denied'});
   await avatar.update({isPublic:true});
   await term.update({paidUntil:Date.now()-100});
   await buy(buyer.id);

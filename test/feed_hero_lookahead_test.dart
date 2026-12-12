@@ -1,8 +1,140 @@
 import 'dart:async';
+import 'dart:ui' as ui;
+import 'package:firebase_core/firebase_core.dart';
+// ignore: depend_on_referenced_packages
+import 'package:firebase_core_platform_interface/test.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sunriza26/models/avatar_data.dart';
 import 'package:sunriza26/services/feed_hero_lookahead.dart';
+import 'package:sunriza26/widgets/guest_avatar_discovery.dart';
 
 void main() {
+  testWidgets(
+    'a returning card reuses its preloaded portrait while the browser changes aliases',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      var alias = 'blob:portrait';
+      final visit = GuestAvatarDiscovery(
+        poster: (url, {portraitOnly = false, scope}) => alias,
+      );
+      addTearDown(visit.dispose);
+      final card = AvatarData.fromMap({'id': 'Struppi', 'isPublic': true});
+      const original = 'https://test.invalid/portrait';
+      final images = PaintingBinding.instance.imageCache;
+      final first = visit.portrait(card, original);
+      expect(first, alias);
+      images.putIfAbsent(
+        NetworkImage(first),
+        () => OneFrameImageStreamCompleter(Completer<ImageInfo>().future),
+      );
+      alias = 'data:image/webp;base64,thumbnail';
+      expect(visit.portrait(card, original), first);
+      images.evict(NetworkImage(first));
+      expect(visit.portrait(card, original), alias);
+      final edited = card.copyWith(
+        avatarImageUrl: 'https://test.invalid/new-photo',
+      );
+      alias = 'blob:new-photo';
+      expect(visit.portrait(edited, edited.setupPhotoUrl!), alias);
+    },
+  );
+  testWidgets(
+    'opening a middle photo favorite paints the selected gallery original synchronously',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      final visit = GuestAvatarDiscovery(
+        directAvatar: 'middle',
+        poster: (url, {portraitOnly = false, scope}) => 'blob:portrait',
+      );
+      addTearDown(visit.dispose);
+      final row = AvatarData.fromMap({
+        'id': 'middle',
+        'isPublic': true,
+        'hasFeedVideo': true,
+        'avatarImageUrl': 'portrait',
+        'imageUrls': ['first', 'selected'],
+      });
+      NetworkImage? warm(AvatarData row, bool photos, String saved) =>
+          GuestAvatarDiscovery.favoritePhoto(
+            row,
+            photos: photos,
+            resume: (_, {scope}) => {'photo': saved},
+          );
+      final provider = warm(row, true, 'selected')!;
+      expect(provider.url, 'selected');
+      expect(warm(row, true, 'removed')?.url, 'first');
+      expect(warm(row, false, 'selected'), isNull);
+      expect(warm(row.copyWith(isPublic: false), true, 'selected'), isNull);
+      final recorder = ui.PictureRecorder();
+      ui.Canvas(
+        recorder,
+      ).drawColor(const ui.Color(0xff002244), ui.BlendMode.src);
+      final picture = recorder.endRecording();
+      final frame = ImageInfo(image: picture.toImageSync(2, 1));
+      picture.dispose();
+      PaintingBinding.instance.imageCache.putIfAbsent(
+        provider,
+        () => OneFrameImageStreamCompleter(Future.value(frame)),
+      );
+      await tester.pump();
+      bool? firstFrame;
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Image(
+            image: visit.fullPhoto('selected'),
+            frameBuilder: (_, child, frame, synchronous) {
+              firstFrame ??= frame == 0 && synchronous;
+              return child;
+            },
+          ),
+        ),
+      );
+      expect(firstFrame, true);
+    },
+  );
+
+  test(
+    'all three Home cards stay prepared from the first, middle or last position',
+    () {
+      const three = ['Struppi', 'private', 'third'];
+      expect(homeFeedNeighbors(three, 0), ['private', 'third']);
+      expect(homeFeedNeighbors(three, 1), ['third', 'Struppi']);
+      expect(homeFeedNeighbors(three, 2), ['private', 'Struppi']);
+      expect(homeFeedNeighbors(List.generate(12, (i) => i), 3), [4, 5, 6, 7]);
+      expect(homeFeedNeighbors(three, -1), isEmpty);
+    },
+  );
+
+  test(
+    'private Home preview and gallery restore the selected file within the chosen mode',
+    () {
+      const media = [
+        {'key': 'cover', 'type': 'image'},
+        {'key': 'photo2', 'type': 'image'},
+        {'key': 'clip', 'type': 'video'},
+      ];
+      expect(privateFeedMediaIndex(media, 'photo2', home: true), 1);
+      expect(
+        privateFeedMediaIndex(media, 'photo2', home: true, photos: false),
+        2,
+      );
+      expect(
+        privateFeedMediaIndex(media, 'photo2', home: true, photos: true),
+        1,
+      );
+      expect(privateFeedMediaIndex(media, 'clip', home: true, photos: true), 0);
+      expect(privateFeedMediaIndex(media, 'removed', home: true), 2);
+      expect(
+        privateFeedMediaIndex([media.first], 'clip', home: true, photos: false),
+        0,
+      );
+      expect(privateFeedMediaIndex(media, null), 0);
+    },
+  );
   test('Home includes public non-favorites across the next directory page', () {
     final rows = [
       'current',
@@ -13,8 +145,8 @@ void main() {
       'public-e',
       'public-f',
     ];
-    expect(upcomingFeedHeroes(rows, 0), rows.sublist(1, 6));
-    expect(upcomingFeedHeroes(rows, 1), rows.sublist(2));
+    expect(upcomingFeedHeroes(rows, 0), rows.sublist(1, 5));
+    expect(upcomingFeedHeroes(rows, 1), rows.sublist(2, 6));
     expect(upcomingFeedHeroes(rows, 5), ['public-f']);
     expect(upcomingFeedHeroes(rows, 6), isEmpty);
     expect(upcomingFeedHeroes(rows, -1), isEmpty);

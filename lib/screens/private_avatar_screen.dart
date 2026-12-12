@@ -9,9 +9,12 @@ import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
 import '../services/localization_service.dart';
 import '../services/feed_hero_lookahead.dart';
+import '../services/feed_count_window.dart';
+import '../services/private_favorite_access.dart';
 import '../models/avatar_data.dart';
 import '../widgets/media/timeline_preview_source.dart';
 import '../widgets/avatar_bookmark.dart';
+import '../widgets/vertical_media_feed.dart' show avatarPhotoShade;
 import '../services/account_profile_documents.dart';
 import '../services/owner_start_session.dart';
 import '../web/web_helpers.dart' as web;
@@ -37,10 +40,13 @@ typedef _PrivatePrefix = ({
   String? url,
   String mime,
   String generation,
+  bool complete,
 });
 
 class _PrivateWarmFile {
-  late final Future<_PrivatePrefix?> prefix;
+  _PrivateWarmFile(this.grant);
+  final Object? grant;
+  late Future<_PrivatePrefix?> prefix;
   int viewers = 0;
   bool retained = true;
 }
@@ -64,17 +70,6 @@ int _savedVideoMilliseconds(String storageKey, String generation) {
   return 0;
 }
 
-AvatarData _grantedProfile(String id, Map<String, dynamic> grant) =>
-    AvatarData.fromMap({
-      'id': id,
-      'firstName': grant['name'],
-      'firstNamePublic': true,
-      'shortBio': [
-        grant['bio'],
-        grant['greeting'],
-      ].whereType<String>().where((text) => text.isNotEmpty).join('\n'),
-    });
-
 /// A frame already authorized for this login, access version and file.
 class PrivateFeedPreview {
   PrivateFeedPreview(
@@ -90,50 +85,218 @@ class PrivateFeedPreview {
   final String id, scope, key, generation;
   final Map<String, dynamic> grant;
   final web.PrivateSwipeMedium medium;
+  _PrivateWarmFile? _file;
+  int? _mediaProof;
+  String? _presentedUrl;
   bool _held = false;
-  bool get available => _held && owner == currentOwnerLogin();
-  bool retainVisible() => _held || (_held = medium.retainVisible());
+  bool get current =>
+      owner == currentOwnerLogin() &&
+      (_mediaProof == null ||
+          _mediaProof == PrivateFavoriteAccess.mediaProof(owner, id));
+  bool get available => _held && current;
+  bool retainVisible({bool requireAttached = true}) =>
+      current &&
+      (_held ||
+          (_held = medium.retainVisible(requireAttached: requireAttached)));
+
+  Future<void>? _retainingBytes;
+
+  Future<void> _keepDecodedFile() async {
+    final file = await _file?.prefix;
+    if (!current || !medium.decoded || file == null || file.bytes == null)
+      return;
+    await web.privateGalleryFile(
+      scope,
+      key,
+      generation: generation,
+      mime: file.mime,
+      bytes: file.bytes,
+      previewOnly: !file.complete,
+    );
+  }
+
+  void rememberHomeSelection(BuildContext context) {
+    if (!current || !medium.decoded) return;
+    medium.markHomeSelection(context, scope, key, generation);
+    _retainingBytes ??= _keepDecodedFile();
+  }
+
+  static Future<PrivateFeedPreview?> decoded(
+    Future<PrivateFeedPreview?> preparing, {
+    bool Function()? selected,
+  }) async {
+    try {
+      final frame = await preparing;
+      if (frame == null) return null;
+      if (selected == null) return await frame.medium.firstFrame ? frame : null;
+      if (!selected()) return null;
+      final ready = await frame.medium.firstFrame.timeout(
+        _localDecode,
+        onTimeout: () => false,
+      );
+      return ready && selected() ? frame : null;
+    } catch (_) {
+      // The foreground loader presents the normal error or access gate.
+      return null;
+    }
+  }
+
+  // A local decoder may stall without reporting a media error.
+  static const _localDecode = Duration(seconds: 2);
+
+  FavoriteGrantHandoff? _listAccess;
+  FeedCountWindow? _listCounts;
+
+  /// Keep the source list on screen while the selected original decodes.
+  /// Only a live grant and the chosen file's real frame cross the navigation.
+  static Future<PrivateFeedPreview?> fromList(
+    OwnerLogin owner,
+    String id, {
+    required bool home,
+    bool ownerPreview = false,
+    required bool Function() selected,
+  }) async {
+    if (!web.supportsPrivateGallerySurface ||
+        web.browserIsOffline ||
+        !selected() ||
+        currentOwnerLogin() != owner) {
+      return null;
+    }
+    final doc = AccountProfileDocuments.instance.confirmed(owner.uid);
+    final session = OwnerStartSession.forOwner(owner.uid);
+    final photoIds = doc == null
+        ? session?.heroPhotoIds
+        : AccountProfileDocuments.heroModeIds(doc, photos: true);
+    final preferPhoto = photoIds?.contains(id) == true;
+    final videoIds = doc == null
+        ? session?.heroVideoIds
+        : AccountProfileDocuments.heroModeIds(doc, photos: false);
+    final preferVideo = home || ownerPreview || videoIds?.contains(id) == true;
+    final access = FavoriteGrantHandoff.forTap(owner, id);
+    final counts = FeedCountWindow();
+    final lease = FeedHeroLease();
+    bool current() =>
+        lease.active && selected() && currentOwnerLogin() == owner;
+    PrivateFeedPreview? retained;
+    try {
+      if (await access.tapStatus.timeout(
+                const Duration(seconds: 8),
+                onTimeout: () => null,
+              ) !=
+              'granted' ||
+          !current()) {
+        return null;
+      }
+      counts.update([id], private: (_) => true);
+      final frame = await preparePrivateFeedHero(
+        id,
+        owner,
+        lease,
+        (_) {},
+        photos: preferPhoto ? true : (preferVideo ? false : null),
+        home: home,
+        fromFavorites: !home,
+        stillSelected: current,
+      );
+      if (current() &&
+          frame != null &&
+          frame.retainVisible(requireAttached: false)) {
+        if (!await frame.medium.prepareListFrame(
+          () => current() && frame.current,
+        )) {
+          frame.finishSwipe();
+          return null;
+        }
+        // Keep the checked original available across the route change.
+        await (frame._retainingBytes ??= frame._keepDecodedFile());
+        if (!current() || !frame.current) {
+          frame.finishSwipe();
+          return null;
+        }
+        retained = frame;
+        frame._listAccess = access;
+        frame._listCounts = counts;
+      }
+      return retained;
+    } catch (_) {
+      // The detail route can present a failed read or enforce the normal gate.
+      return null;
+    } finally {
+      lease.release();
+      if (retained == null) {
+        counts.clear();
+        access.release();
+      }
+    }
+  }
+
   void finishSwipe() {
+    _listCounts?.clear();
+    _listCounts = null;
+    _listAccess?.release(transfer: true);
+    _listAccess = null;
     if (!_held) return;
     _held = false;
+    _file = null;
+    final ms = medium.playbackMilliseconds;
+    if (ms != null && currentOwnerLogin() == owner) {
+      web.setSessionStorage(
+        'private.video.$scope.$key',
+        jsonEncode([generation, ms, false]),
+      );
+    }
+    medium.setForeground(false);
     medium.dispose();
   }
 }
 
-Future<PrivateFeedPreview?> preparePrivateFeedHero(
+_PrivateWarmFile _warmGalleryFile(
   String id,
   OwnerLogin owner,
+  Object? grant,
+  String scope,
+  String key,
   FeedHeroLease lease,
-  ValueChanged<AvatarData> onProfile,
-) async {
-  final info = await avatarAccess(id, 'open');
-  if (!lease.active ||
-      currentOwnerLogin() != owner ||
-      info['state'] != 'granted') {
-    return null;
-  }
-  onProfile(_grantedProfile(id, info));
-  final scope = jsonEncode([
-    owner.project,
-    owner.uid,
-    owner.login,
-    id,
-    info['version'],
-  ]);
-  final media = info['media'] as List;
-  if (media.isEmpty) return null;
-  final saved = web.getSessionStorage('private.selection.$scope');
-  final item = media.firstWhere(
-    (item) => item['key'] == saved,
-    orElse: () => media.first,
-  );
-  final key = item['key'] as String;
+  bool Function() currentGrant,
+) {
   final slot = (scope, key);
   Future<_PrivatePrefix?> fetch(_PrivateWarmFile file) async {
-    final cached = await web.privateGalleryFile(scope, key, existingOnly: true);
-    if (!file.retained || currentOwnerLogin() != owner) return null;
+    final cached = await web.privateGalleryFile(
+      scope,
+      key,
+      existingOnly: true,
+      preload: true,
+    );
+    // A list can hand a request to Home while it is still downloading.
+    // The live grant, not the originating tab, owns shared media.
+    bool allowed() =>
+        file.retained &&
+        currentOwnerLogin() == owner &&
+        (grant == null
+            ? currentGrant()
+            : PrivateFavoriteAccess.confirmedGrant(owner, id) == grant);
+    if (!allowed()) return null;
+    if (cached != null &&
+        cached['mime'] is String &&
+        cached['generation'] is String &&
+        PrivateFavoriteAccess.takeFileCheck(
+          owner,
+          id,
+          grant,
+          key,
+          cached['generation'] as String,
+        )) {
+      return (
+        url: cached['url'] as String,
+        bytes: null,
+        generation: cached['generation'] as String,
+        mime: cached['mime'] as String,
+        complete: true,
+      );
+    }
     final out = BytesBuilder(copy: false);
     String? generation;
+    late bool complete;
     late String mime;
     do {
       final result = await avatarAccess(id, 'media', {
@@ -143,7 +306,7 @@ Future<PrivateFeedPreview?> preparePrivateFeedHero(
         if (out.isEmpty && cached != null)
           'knownGeneration': cached['generation'],
       });
-      if (currentOwnerLogin() != owner || !file.retained) return null;
+      if (!allowed()) return null;
       generation = result['generation'].toString();
       mime = result['mime'] as String;
       if (cached != null &&
@@ -154,31 +317,54 @@ Future<PrivateFeedPreview?> preparePrivateFeedHero(
           bytes: null,
           generation: generation,
           mime: mime,
+          complete: true,
         );
       }
       final chunk = base64Decode(result['bytes']);
       if (chunk.isEmpty) return null;
       out.add(chunk);
-      if (item['type'] == 'video' || out.length >= result['length']) break;
-    } while (file.retained);
-    return (
-      url: null,
-      bytes: out.takeBytes(),
+      complete = out.length >= result['length'];
+      if (complete) break;
+    } while (allowed());
+    if (!allowed()) return null;
+    final bytes = out.takeBytes();
+    final saved = await web.privateGalleryFile(
+      scope,
+      key,
       generation: generation,
       mime: mime,
+      bytes: bytes,
+      preload: true,
+    );
+    if (!allowed()) return null;
+    return (
+      url: saved?['url'] as String?,
+      bytes: saved == null ? bytes : null,
+      generation: generation,
+      mime: mime,
+      complete: complete,
     );
   }
 
-  // Only the foreground may adopt a released prefix during the handoff.
-  // A new preview must validate the file again before painting any frame.
-  if (_upcomingPrivate[slot]?.viewers == 0) _upcomingPrivate.remove(slot);
+  final previous = _upcomingPrivate[slot];
+  if (previous != null && previous.grant != grant) {
+    _upcomingPrivate.remove(slot);
+    previous.retained = false;
+  }
   final file = _upcomingPrivate.putIfAbsent(slot, () {
-    final entry = _PrivateWarmFile();
-    entry.prefix = fetch(entry);
+    final entry = _PrivateWarmFile(grant);
+    entry.prefix = fetch(entry).catchError((Object _) => null).then((value) {
+      if (value == null && identical(_upcomingPrivate[slot], entry)) {
+        _upcomingPrivate.remove(slot);
+      }
+      return value;
+    });
     return entry;
   });
   file.viewers++;
+  final releasePrevious = lease.onRelease;
   lease.onRelease = () {
+    releasePrevious?.call();
     if (--file.viewers > 0) return;
     // The destination still has to verify its grant before taking the prefix.
     Timer(const Duration(seconds: 2), () {
@@ -188,39 +374,233 @@ Future<PrivateFeedPreview?> preparePrivateFeedHero(
       }
     });
   };
+  return file;
+}
+
+// A granted favorite has no public photo URL. Use its first released image
+// through the same file reader as Home, without persisting an extra portrait.
+class PrivateFavoritePortrait extends StatefulWidget {
+  const PrivateFavoritePortrait({
+    required super.key,
+    required this.owner,
+    required this.id,
+    required this.grant,
+    required this.version,
+    required this.file,
+  });
+
+  final OwnerLogin owner;
+  final String id, file;
+  final Object grant;
+  final Object? version;
+
+  @override
+  State<PrivateFavoritePortrait> createState() => _PrivateFavoritePortraitState();
+}
+
+class _PrivateFavoritePortraitState extends State<PrivateFavoritePortrait> {
+  final _lease = FeedHeroLease();
+  bool _current() =>
+      mounted &&
+      currentOwnerLogin() == widget.owner &&
+      PrivateFavoriteAccess.confirmedGrant(widget.owner, widget.id) ==
+          widget.grant;
+
+  late final _image = _warmGalleryFile(
+    widget.id,
+    widget.owner,
+    widget.grant,
+    jsonEncode([
+      widget.owner.project,
+      widget.owner.uid,
+      widget.owner.login,
+      widget.id,
+      widget.version,
+    ]),
+    widget.file,
+    _lease,
+    _current,
+  ).prefix;
+
+  @override
+  void dispose() {
+    _lease.release();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<_PrivatePrefix?>(
+    future: _image,
+    builder: (_, snapshot) {
+      const empty = Icon(Icons.person_outline);
+      final file = snapshot.data;
+      if (!_current() || file == null || !file.complete) return empty;
+      final bytes = file.bytes;
+      if (bytes != null) {
+        return Image.memory(
+          bytes,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => empty,
+        );
+      }
+      final url = file.url;
+      if (url == null) return empty;
+      return Image.network(
+        url,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => empty,
+      );
+    },
+  );
+}
+
+Future<PrivateFeedPreview?> preparePrivateFeedHero(
+  String id,
+  OwnerLogin owner,
+  FeedHeroLease lease,
+  ValueChanged<AvatarData> onProfile, {
+  bool? photos,
+  bool home = false,
+  bool fromFavorites = false,
+  bool Function()? stillSelected,
+}) async {
+  final grant = PrivateFavoriteAccess.confirmedGrant(owner, id);
+  bool currentGrant() =>
+      currentOwnerLogin() == owner &&
+      (stillSelected?.call() ?? true) &&
+      (grant == null ||
+          PrivateFavoriteAccess.confirmedGrant(owner, id) == grant);
+  final info =
+      PrivateFavoriteAccess.confirmedGallery(owner, id) ??
+      await avatarAccess(id, 'open');
+  if (!lease.active || !currentGrant() || info['state'] != 'granted') {
+    return null;
+  }
+  PrivateFavoriteAccess.rememberGallery(owner, id, grant, info);
+  onProfile(AvatarData.fromFeedGrant(id, info));
+  final scope = jsonEncode([
+    owner.project,
+    owner.uid,
+    owner.login,
+    id,
+    info['version'],
+  ]);
+  final media = info['media'] as List;
+  if (media.isEmpty) return null;
+  final saved = web.getSessionStorage('private.selection.$scope');
+  final item =
+      media[privateFeedMediaIndex(
+        media,
+        saved,
+        photos: PrivateAvatarScreen.pendingMode(scope) ?? photos,
+        home: home,
+      )];
+  final key = item['key'] as String;
+  final proof = home || fromFavorites
+      ? PrivateFavoriteAccess.mediaProof(owner, id)
+      : null;
+  if (home || fromFavorites) {
+    // Warm the mode switch, not every slide of every neighbouring card.
+    final otherMode = media.where((other) => other['type'] != item['type']);
+    for (final other in otherMode.take(1)) {
+      final otherKey = other['key'] as String;
+      if (otherKey != key)
+        _warmGalleryFile(
+          id,
+          owner,
+          grant,
+          scope,
+          otherKey,
+          lease,
+          currentGrant,
+        );
+    }
+  }
+  if (proof != null && web.supportsPrivateGallerySurface) {
+    var shown = web.takePresentedPrivateMedium(scope, key, proof);
+    if (shown == null) {
+      // The old foreground hands back its DOM element when Flutter disposes
+      // its platform view at the end of this same navigation frame.
+      await WidgetsBinding.instance.endOfFrame;
+      if (!lease.active || !currentGrant()) return null;
+      shown = web.takePresentedPrivateMedium(scope, key, proof);
+    }
+    if (shown != null) {
+      final frame =
+          PrivateFeedPreview(
+              id,
+              owner,
+              scope,
+              key,
+              shown.generation,
+              info,
+              shown.medium,
+            )
+            .._mediaProof = proof
+            .._presentedUrl = shown.url;
+      final releaseFiles = lease.onRelease;
+      lease.onRelease = () {
+        releaseFiles?.call();
+        frame.medium.dispose();
+      };
+      return frame;
+    }
+  }
+  final file = _warmGalleryFile(
+    id,
+    owner,
+    grant,
+    scope,
+    key,
+    lease,
+    currentGrant,
+  );
   final prefix = await file.prefix;
   if (prefix == null ||
       !lease.active ||
-      currentOwnerLogin() != owner ||
+      !currentGrant() ||
       !web.supportsPrivateGallerySurface) {
     return null;
   }
-  final preview = web.PrivateSwipeMedium(
-    prefix.url,
-    prefix.bytes,
-    prefix.mime,
-    item['type'] == 'video',
-    initialMilliseconds: item['type'] == 'video' && prefix.url != null
-        ? _savedVideoMilliseconds(
-            'private.video.$scope.$key',
-            prefix.generation,
-          )
-        : 0,
-  );
+  web.PrivateSwipeMedium medium(_PrivatePrefix source) =>
+      web.PrivateSwipeMedium(
+        source.url,
+        source.bytes,
+        source.mime,
+        item['type'] == 'video',
+        completeFile: source.complete,
+        initialMilliseconds: item['type'] == 'video'
+            ? _savedVideoMilliseconds(
+                'private.video.$scope.$key',
+                source.generation,
+              )
+            : 0,
+      );
+  final frame =
+      PrivateFeedPreview(
+          id,
+          owner,
+          scope,
+          key,
+          prefix.generation,
+          info,
+          medium(prefix),
+        )
+        .._file = file
+        .._mediaProof = proof
+        .._presentedUrl = prefix.complete ? prefix.url : null;
   final releaseFile = lease.onRelease;
   lease.onRelease = () {
-    preview.dispose();
+    frame.medium.dispose();
     releaseFile?.call();
   };
-  return PrivateFeedPreview(
-    id,
-    owner,
-    scope,
-    key,
-    prefix.generation,
-    info,
-    preview,
-  );
+  if ((home || fromFavorites) && !frame.medium.decoded) {
+    return PrivateFeedPreview.decoded(
+      Future.value(frame),
+      selected: () => lease.active && currentGrant(),
+    );
+  }
+  return frame;
 }
 
 class PrivateFeedSwipePreview extends StatefulWidget {
@@ -229,10 +609,19 @@ class PrivateFeedSwipePreview extends StatefulWidget {
     required this.id,
     required this.owner,
     this.prepared,
+    this.onFrame,
+    this.photos,
+    this.home = false,
+    this.entering = false,
+    this.fromFavorites = false,
   });
   final String id;
   final OwnerLogin owner;
   final Future<PrivateFeedPreview?>? prepared;
+  final VoidCallback? onFrame;
+  final bool? photos;
+  final bool home, entering;
+  final bool fromFavorites;
   @override
   PrivateFeedSwipePreviewState createState() => PrivateFeedSwipePreviewState();
 }
@@ -241,12 +630,15 @@ class PrivateFeedSwipePreviewState extends State<PrivateFeedSwipePreview> {
   FeedHeroLease? _ownLease;
   late Future<PrivateFeedPreview?> _medium;
   PrivateFeedPreview? _shown;
+  PrivateFeedPreview? _playing;
+  Future<PrivateFeedPreview?> get preparing => _medium;
+  bool get decoded => _shown?.medium.decoded == true;
+
+  void rememberHomeSelection() => _shown?.rememberHomeSelection(context);
 
   PrivateFeedPreview? takeVisible() {
     final frame = _shown;
-    return frame != null &&
-            frame.owner == currentOwnerLogin() &&
-            frame.retainVisible()
+    return frame != null && frame.owner == widget.owner && frame.retainVisible()
         ? frame
         : null;
   }
@@ -261,7 +653,21 @@ class PrivateFeedSwipePreviewState extends State<PrivateFeedSwipePreview> {
           widget.owner,
           _ownLease = FeedHeroLease(),
           (_) {},
+          photos: widget.photos,
+          home: widget.home,
+          fromFavorites: widget.fromFavorites,
         );
+    if (widget.onFrame != null) {
+      final preparing = _medium;
+      PrivateFeedPreview.decoded(preparing).then((frame) {
+        if (frame == null) return;
+        if (mounted &&
+            _medium == preparing &&
+            currentOwnerLogin() == widget.owner) {
+          widget.onFrame?.call();
+        }
+      });
+    }
   }
 
   @override
@@ -274,6 +680,8 @@ class PrivateFeedSwipePreviewState extends State<PrivateFeedSwipePreview> {
   void didUpdateWidget(PrivateFeedSwipePreview oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.prepared != widget.prepared ||
+        oldWidget.photos != widget.photos ||
+        oldWidget.home != widget.home ||
         oldWidget.owner != widget.owner ||
         oldWidget.id != widget.id) {
       _prepare();
@@ -282,8 +690,20 @@ class PrivateFeedSwipePreviewState extends State<PrivateFeedSwipePreview> {
 
   @override
   void dispose() {
+    _playIncoming(null);
     _ownLease?.release();
     super.dispose();
+  }
+
+  void _playIncoming(PrivateFeedPreview? frame) {
+    if (identical(_playing, frame)) return;
+    final previous = _playing;
+    // Settling transfers this same decoder to the selected card.
+    if (previous != null && (!previous._held || !previous.current)) {
+      previous.medium.setForeground(false);
+    }
+    _playing = frame;
+    frame?.medium.setForeground(true);
   }
 
   @override
@@ -292,10 +712,24 @@ class PrivateFeedSwipePreviewState extends State<PrivateFeedSwipePreview> {
     builder: (_, snapshot) {
       _shown =
           snapshot.connectionState == ConnectionState.done &&
-              currentOwnerLogin() == widget.owner
+              snapshot.data?.current == true &&
+              snapshot.data?.owner == widget.owner
           ? snapshot.data
           : null;
-      return _shown?.medium.surface() ?? const SizedBox.expand();
+      final visible =
+          widget.entering &&
+          TickerMode.valuesOf(context).enabled &&
+          ModalRoute.isCurrentOf(context) != false;
+      _playIncoming(visible ? _shown : null);
+      final frame = _shown;
+      if (frame == null) return const SizedBox.expand();
+      final surface = frame.medium.surface();
+      final media = frame.grant['media'] as List? ?? const [];
+      final photo = media.any(
+        (item) => item['key'] == frame.key && item['type'] == 'image',
+      );
+      if (!photo) return surface;
+      return Stack(fit: StackFit.expand, children: [surface, avatarPhotoShade]);
     },
   );
 }
@@ -309,11 +743,29 @@ class PrivateAvatarFeed {
     this.hero,
     this.favorite, {
     this.accessScope,
+    this.isOwner = false,
+    this.hasVideoCover = false,
   });
+  // The selected photo may still be loading over the last decoded video frame.
+  final bool hasVideoCover;
   final String? accessScope;
+  final bool isOwner;
   final AvatarData avatar;
   final bool photos;
   final VoidCallback? switchMode;
+
+  void applyStartupMode(
+    bool requestedPhotos, {
+    bool? Function(String) pendingMode = PrivateAvatarScreen.pendingMode,
+  }) {
+    final scope = accessScope;
+    final pending = scope == null ? null : pendingMode(scope);
+    if (requestedPhotos != photos &&
+        (pending == null || pending == requestedPhotos)) {
+      switchMode?.call();
+    }
+  }
+
   final Widget Function(ValueChanged<String> onTool) hero;
   final AvatarFavoriteButton favorite;
 }
@@ -324,14 +776,38 @@ class PrivateAvatarScreen extends StatefulWidget {
     required this.id,
     required this.feedBuilder,
     this.ownerPhotos,
+    this.ownerPortrait,
     this.gateWrapper,
     this.swipeFrame,
+    this.previewOnly = false,
+    this.inHomeNavigation = false,
+    this.fromFavorites = false,
+    this.homePhotos,
+    this.onMemberMode,
+    this.onHomeContentReady,
   });
   final String id;
   final Widget Function(PrivateAvatarFeed) feedBuilder;
   final bool? ownerPhotos;
+  final String? ownerPortrait;
   final Widget Function(Widget)? gateWrapper;
   final PrivateFeedPreview? swipeFrame;
+  final bool previewOnly;
+  final bool inHomeNavigation, fromFavorites;
+  bool get inMemberFeed => inHomeNavigation || fromFavorites;
+  final bool? homePhotos;
+  final VoidCallback? onHomeContentReady;
+  final void Function(AvatarData avatar, bool photos, String scope)?
+  onMemberMode;
+
+  // Persist the user's intent through a reload while the account write is
+  // unconfirmed. This marker grants no access to the gallery or its files.
+  static bool? pendingMode(String scope) =>
+      switch (web.getSessionStorage('private.mode.$scope')) {
+        'photo' => true,
+        'video' => false,
+        _ => null,
+      };
 
   // A retained file only identifies which access check to start first.
   static bool hasWarmVisit(String id) {
@@ -374,16 +850,23 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
   bool busy = false;
   int generation = 0, index = 0;
   String? galleryScope, selectedKey, lastPhoto;
+  String? _sourceStamp;
+  (String, String, String, String)? _portraitCheckpoint;
+  String? _presentedFile;
   Timer? photoTimer;
+  FeedHeroLease? _galleryPreload;
   void forgetGallery() {
+    _galleryPreload?.release();
+    _galleryPreload = null;
     final old = galleryScope;
     if (old == null) return;
     photoTimer?.cancel();
-    lastPhoto = null;
+    lastPhoto = _presentedFile = null;
     galleryScope = null;
     selectedKey = null;
     web.clearPrivateGallery(old);
     web.removeSessionStorage('private.selection.$old');
+    web.removeSessionStorage('private.mode.$old');
     for (final key in web.sessionKeys('private.video.$old.')) {
       web.removeSessionStorage(key);
     }
@@ -392,45 +875,131 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
   @override
   void initState() {
     super.initState();
-    account = FirebaseAuth.instance.authStateChanges().listen(bind);
+    final auth = FirebaseAuth.instance;
+    final user = auth.currentUser;
+    final owner = widget.inMemberFeed ? currentOwnerLogin() : null;
+    // The Home reader can already hold the live proof and its gallery before
+    // this page is mounted. Bind it before the first frame in that case.
+    var started = owner != null &&
+        !web.browserIsOffline &&
+        PrivateFavoriteAccess.confirmedGrant(owner, widget.id) != null &&
+        PrivateFavoriteAccess.confirmedGallery(owner, widget.id) != null;
+    if (started) bind(user);
+    account = auth.authStateChanges().listen((next) {
+      if (started) {
+        started = false;
+        if (ownerLoginFor(next) == owner && currentOwnerLogin() == owner) {
+          return;
+        }
+      }
+      bind(next);
+    });
   }
 
-  void bind(User? user) {
+  void bind(User? user, {bool allowWarmStart = true}) {
     ++generation;
+    _sourceStamp = null;
+    _portraitCheckpoint = null;
     forgetGallery();
     for (final sub in subscriptions) {
       sub.cancel();
     }
     subscriptions.clear();
     password.clear();
-    favorites.reset();
+    favorites.bind(user);
     index = 0;
     busy = false;
     if (user == null || user.isAnonymous) {
       web.dismissPrivateGalleryStart(widget.id);
-      setState(() => result = {'state': 'guest'});
+      setState(() => result = null);
+      bool current() =>
+          mounted && FirebaseAuth.instance.currentUser?.uid == user?.uid;
+      void invalidate() {
+        ++generation;
+        forgetGallery();
+        setState(() => result = null);
+      }
+
+      subscriptions.add(
+        FirebaseFirestore.instance
+            .doc('avatars/${widget.id}/accessState/current')
+            .snapshots(includeMetadataChanges: true)
+            .listen(
+              (doc) {
+                if (!current()) return;
+                if (doc.metadata.isFromCache) {
+                  invalidate();
+                } else {
+                  unawaited(load());
+                }
+              },
+              onError: (Object _) {
+                if (!current()) return;
+                invalidate();
+                setState(() => result = {'state': 'error'});
+              },
+            ),
+      );
       return;
     }
     setState(() => result = null);
     final root = FirebaseFirestore.instance
         .collection('avatars')
         .doc(widget.id);
+    final profileOwner = currentOwnerLogin();
     subscriptions.add(
       AccountProfileDocuments.instance
           .watch(user.uid)
           .listen(
             (doc) {
-              if (mounted && FirebaseAuth.instance.currentUser?.uid == user.uid)
+              if (mounted && currentOwnerLogin() == profileOwner) {
                 favorites.acceptProfile(doc);
+              }
             },
             onError: (_) {
-              if (mounted) favorites.reset();
+              if (mounted && currentOwnerLogin() == profileOwner) {
+                favorites.bind(user);
+              }
             },
           ),
     );
+    final frame = allowWarmStart && widget.inMemberFeed ? incoming : null;
+    final owner = allowWarmStart && widget.inMemberFeed
+        ? currentOwnerLogin()
+        : null;
+    if (owner != null && !web.browserIsOffline) {
+      final proof = PrivateFavoriteAccess.confirmedGrant(owner, widget.id);
+      final gallery = PrivateFavoriteAccess.confirmedGallery(owner, widget.id);
+      if (proof != null &&
+          gallery != null &&
+          (frame == null || identical(gallery, frame.grant))) {
+        // Home already holds both server-confirmed snapshots. Keep the same
+        // live grant through this swipe until either source or the login changes.
+        subscriptions.add(
+          PrivateFavoriteAccess.watch(owner, widget.id)
+              .where(
+                (state) =>
+                    state != 'granted' ||
+                    currentOwnerLogin() != owner ||
+                    PrivateFavoriteAccess.confirmedGrant(owner, widget.id) !=
+                        proof,
+              )
+              .take(1)
+              .listen((_) {
+                if (!mounted) return;
+                frame?.finishSwipe();
+                web.dismissPrivateGalleryStart(widget.id);
+                bind(FirebaseAuth.instance.currentUser, allowWarmStart: false);
+              }),
+        );
+        unawaited(load(initialGallery: gallery));
+        return;
+      }
+    }
     final confirmed = <String, Map<String, dynamic>?>{};
     final warm =
-        incoming != null || PrivateAvatarScreen.hasWarmVisit(widget.id);
+        allowWarmStart &&
+        (incoming != null || PrivateAvatarScreen.hasWarmVisit(widget.id));
     if (warm) unawaited(load());
     for (final path in ['accessState/current', 'avatarMembers/${user.uid}']) {
       subscriptions.add(
@@ -442,6 +1011,14 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
                 if (!mounted ||
                     FirebaseAuth.instance.currentUser?.uid != user.uid)
                   return;
+                if (path == 'accessState/current') {
+                  _sourceStamp =
+                      doc.metadata.isFromCache || doc.metadata.hasPendingWrites
+                      ? null
+                      : PrivateFavoriteAccess.sourceStamp(
+                          doc.data()?['sourceRevision'],
+                        );
+                }
                 if (doc.metadata.isFromCache) {
                   if (warm && !confirmed.containsKey(path)) return;
                   confirmed.remove(path);
@@ -471,27 +1048,20 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
                 }
                 if (confirmed.length != 2) return;
                 final member = confirmed['avatarMembers/${user.uid}'];
-                final frame = incoming;
-                if (frame != null &&
-                    ((confirmed['accessState/current']?['revision'] ??
-                                'initial') !=
-                            frame.grant['version'] ||
-                        (frame.grant['isOwner'] != true &&
-                            (member?['joined'] != true ||
-                                member?['version'] !=
-                                    frame.grant['version'])))) {
-                  frame.finishSwipe();
-                }
-                final sameGrant =
-                    warm &&
-                    !had &&
-                    result?['state'] == 'granted' &&
-                    (result?['isOwner'] == true ||
+                bool stillGranted(Map<String, dynamic> grant) =>
+                    grant['state'] == 'granted' &&
+                    grant['version'] ==
+                        (confirmed['accessState/current']?['revision'] ??
+                            'initial') &&
+                    (grant['isOwner'] == true ||
+                        grant['passwordless'] == true ||
                         (member?['joined'] == true &&
-                            member?['version'] == result?['version'])) &&
-                    (confirmed['accessState/current']?['revision'] ??
-                            'initial') ==
-                        result?['version'];
+                            member?['version'] == grant['version']));
+                final frame = incoming;
+                if (frame != null && !stillGranted(frame.grant))
+                  frame.finishSwipe();
+                final sameGrant =
+                    warm && !had && result != null && stillGranted(result!);
                 unawaited(load(keepGranted: sameGrant));
               },
               onError: (_) {
@@ -508,35 +1078,100 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
     }
   }
 
-  Future<void> load({bool unlock = false, bool keepGranted = false}) async {
+  Future<void> load({
+    bool unlock = false,
+    bool keepGranted = false,
+    Map<String, dynamic>? initialGallery,
+  }) async {
     if (unlock && busy) return;
     final current = ++generation;
+    final homeOwner = widget.inMemberFeed ? currentOwnerLogin() : null;
+    final homeGrant = homeOwner == null
+        ? null
+        : PrivateFavoriteAccess.confirmedGrant(homeOwner, widget.id);
     if (unlock) {
       setState(() => busy = true);
     } else if (!keepGranted) {
       setState(() => result = null);
     }
     try {
-      final r = await avatarAccess(
-        widget.id,
-        unlock ? 'unlock' : 'open',
-        unlock ? {'password': password.text} : {},
-      );
+      final r =
+          initialGallery ??
+          await avatarAccess(
+            widget.id,
+            unlock ? 'unlock' : 'open',
+            unlock ? {'password': password.text} : {},
+          );
       if (!mounted || current != generation) return;
       if (r['state'] == 'granted') {
+        if (homeOwner != null) {
+          PrivateFavoriteAccess.rememberGallery(
+            homeOwner,
+            widget.id,
+            homeGrant,
+            r,
+          );
+        }
         password.clear();
-        final login = currentOwnerLogin();
-        if (login == null) return;
+        final signedIn =
+            FirebaseAuth.instance.currentUser?.isAnonymous == false;
+        final login = signedIn ? currentOwnerLogin() : null;
+        final guest = r['guest'] == true;
+        if (guest == signedIn) return;
         final scope = jsonEncode([
-          login.project,
-          login.uid,
-          login.login,
+          FirebaseAuth.instance.app.options.projectId,
+          login?.uid,
+          login?.login,
           widget.id,
           r['version'],
         ]);
         if (galleryScope != scope) forgetGallery();
         galleryScope = scope;
         restoreSelection(r, scope);
+        if (homeOwner != null && _galleryPreload == null) {
+          final lease = _galleryPreload = FeedHeroLease();
+          bool valid() =>
+              mounted &&
+              galleryScope == scope &&
+              currentOwnerLogin() == homeOwner &&
+              PrivateFavoriteAccess.confirmedGrant(homeOwner, widget.id) ==
+                  homeGrant;
+          for (final item in r['media'] as List) {
+            final key = item['key'] as String;
+            if (key != selectedKey)
+              _warmGalleryFile(
+                widget.id,
+                homeOwner,
+                homeGrant,
+                scope,
+                key,
+                lease,
+                valid,
+              );
+          }
+        }
+        final pending = PrivateAvatarScreen.pendingMode(scope);
+        if (!guest &&
+            pending != null &&
+            r['media'] is List &&
+            (r['media'] as List).any(
+              (m) =>
+                  m['key'] == selectedKey &&
+                  m['type'] == (pending ? 'image' : 'video'),
+            )) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted &&
+                galleryScope == scope &&
+                current == generation &&
+                PrivateAvatarScreen.pendingMode(scope) == pending) {
+              widget.onMemberMode?.call(
+                AvatarData.fromFeedGrant(widget.id, r),
+                pending,
+                scope,
+              );
+            }
+          });
+        }
         final frame = incoming;
         if (frame != null &&
             (frame.scope != scope || frame.key != selectedKey)) {
@@ -563,23 +1198,25 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
     final media = grant['media'] as List;
     final key =
         selectedKey ?? web.getSessionStorage('private.selection.$scope');
-    index = media.indexWhere((item) => item['key'] == key);
-    final ownerPhotos = widget.ownerPhotos;
-    if (grant['isOwner'] == true && ownerPhotos != null) {
-      final type = ownerPhotos ? 'image' : 'video';
-      if (index < 0 || media[index]['type'] != type) {
-        index = media.indexWhere((item) => item['type'] == type);
-      }
-    }
-    if (index < 0) index = 0;
+    final photos = grant['isOwner'] == true
+        ? widget.ownerPhotos ?? widget.homePhotos
+        : widget.homePhotos;
+    index = privateFeedMediaIndex(
+      media,
+      key,
+      photos: PrivateAvatarScreen.pendingMode(scope) ?? photos,
+      home: widget.inHomeNavigation,
+    );
     selectedKey = media.isEmpty ? null : media[index]['key'] as String;
   }
 
   @override
   void didUpdateWidget(PrivateAvatarScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.ownerPhotos != oldWidget.ownerPhotos &&
-        result?['isOwner'] == true &&
+    if ((widget.homePhotos != oldWidget.homePhotos ||
+            (widget.ownerPhotos != oldWidget.ownerPhotos &&
+                result?['isOwner'] == true)) &&
+        result?['state'] == 'granted' &&
         galleryScope != null) {
       photoTimer?.cancel();
       restoreSelection(result!, galleryScope!);
@@ -588,6 +1225,7 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
 
   @override
   void dispose() {
+    _galleryPreload?.release();
     ++generation;
     photoTimer?.cancel();
     account.cancel();
@@ -615,11 +1253,52 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
         ? index
         : 0;
     if (state == 'granted') {
+      final foreground =
+          TickerMode.valuesOf(context).enabled &&
+          ModalRoute.isCurrentOf(context) != false;
       final scope = showingPreview ? frame.scope : galleryScope!;
+      if (foreground && profile?['isOwner'] == true) {
+        web.rememberPrivateOwner(scope);
+      }
+      if (web.supportsPrivateGallerySurface &&
+          foreground &&
+          profile?['isOwner'] == true &&
+          widget.ownerPortrait?.isNotEmpty == true &&
+          media.isNotEmpty &&
+          media.first['type'] == 'image') {
+        final owner = currentOwnerLogin();
+        final stamp =
+            _sourceStamp ??
+            (owner == null
+                ? null
+                : PrivateFavoriteAccess.ownerSourceStamp(owner, widget.id));
+        final cover = media.first['key'];
+        if (stamp != null && stamp.isNotEmpty && cover is String) {
+          final proof = (scope, stamp, cover, widget.ownerPortrait!);
+          if (_portraitCheckpoint != proof &&
+              web.rememberPrivatePortrait(
+                scope,
+                stamp,
+                cover,
+                OwnerAvatarRow.photoRevision(widget.id, widget.ownerPortrait)!,
+              )) {
+            _portraitCheckpoint = proof;
+          }
+        }
+      }
       final images = media.where((item) => item['type'] == 'image').toList();
       final video = media.indexWhere((item) => item['type'] == 'video');
       final photos = media.isEmpty || media[selected]['type'] != 'video';
+      if (showingPreview && !photos) {
+        frame.medium.setForeground(foreground);
+      }
       final key = showingPreview ? frame.key : selectedKey;
+      if (foreground &&
+          (widget.inHomeNavigation || widget.fromFavorites) &&
+          frame != null &&
+          frame.key == key) {
+        frame.rememberHomeSelection(context);
+      }
       bool current() =>
           mounted &&
           galleryScope == scope &&
@@ -627,7 +1306,10 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
           result?['state'] == 'granted';
       void select(int next) {
         if (!current() || next < 0 || next >= media.length) return;
-        incoming?.finishSwipe();
+        final held = incoming;
+        if (held != null && held.key == key && held.medium.decoded) {
+          _presentedFile = key;
+        }
         photoTimer?.cancel();
         if (photos) lastPhoto = key;
         selectedKey = media[next]['key'] as String;
@@ -636,10 +1318,15 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
       }
 
       void photoReady() {
-        if (!current() || !photos || images.length < 2) return;
+        if (!current() || !photos) return;
+        if (images.length < 2) return;
         photoTimer?.cancel();
         photoTimer = Timer(const Duration(seconds: 2), () {
-          if (!current() || ModalRoute.isCurrentOf(context) == false) return;
+          if (!current() ||
+              !TickerMode.valuesOf(context).enabled ||
+              ModalRoute.isCurrentOf(context) == false) {
+            return;
+          }
           final next =
               (images.indexWhere((item) => item['key'] == key) + 1) %
               images.length;
@@ -647,44 +1334,119 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
         });
       }
 
+      if (foreground &&
+          (media.isEmpty || (!showingPreview && _presentedFile == key))) {
+        widget.onHomeContentReady?.call();
+      }
+      final cover = _presentedFile == null || _presentedFile == key
+          ? null
+          : media.where((item) => item['key'] == _presentedFile).firstOrNull;
+      final otherMode = images.isEmpty || video < 0
+          ? null
+          : photos
+          ? media[video]
+          : images.where((item) => item['key'] == lastPhoto).firstOrNull ??
+                images.first;
+      Widget medium(Map item, ValueChanged<String> onTool) {
+        final fileKey = item['key'] as String;
+        final active = fileKey == key;
+        final surface = _PrivateMedium(
+          id: widget.id,
+          inMemberFeed: widget.inMemberFeed,
+          scope: scope,
+          guestVersion: profile!['guest'] == true
+              ? profile['version'] as String
+              : null,
+          item: Map.from(item),
+          frame: fileKey == frame?.key ? frame : null,
+          active: active && foreground,
+          covered: active && cover != null,
+          onPresented: (success) {
+            if (!current() || !active) return;
+            if (foreground) widget.onHomeContentReady?.call();
+            final action = success ? web.finishPrivateGalleryStart(scope) : '';
+            if (!success) web.dismissPrivateGalleryStart(widget.id);
+            final shown = success ? fileKey : null;
+            if (_presentedFile != shown) setState(() => _presentedFile = shown);
+            if (success && photos) photoReady();
+            if (action.isNotEmpty) onTool(action);
+          },
+          onStartAction: (action) {
+            if (current() && active) onTool(action);
+          },
+        );
+        return Offstage(
+          key: ValueKey((scope, fileKey)),
+          offstage: !active && fileKey != _presentedFile,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              surface,
+              if (active && item['type'] == 'image' && cover?['type'] != 'video')
+                avatarPhotoShade,
+            ],
+          ),
+        );
+      }
+
       return widget.feedBuilder(
         PrivateAvatarFeed(
-          _grantedProfile(widget.id, profile!),
+          AvatarData.fromFeedGrant(widget.id, profile!),
           photos,
-          images.isEmpty || video < 0
+          otherMode == null
               ? null
               : () {
-                  final image = images.firstWhere(
-                    (item) => item['key'] == lastPhoto,
-                    orElse: () => images.first,
-                  );
-                  select(photos ? video : media.indexOf(image));
+                  if (!current()) return;
+                  select(media.indexOf(otherMode));
+                  if (profile['guest'] != true && widget.onMemberMode != null) {
+                    web.setSessionStorage(
+                      'private.mode.$scope',
+                      photos ? 'video' : 'photo',
+                    );
+                    widget.onMemberMode!(
+                      AvatarData.fromFeedGrant(widget.id, profile),
+                      !photos,
+                      scope,
+                    );
+                  }
                 },
           (onTool) => showingPreview
-              ? frame.medium.surface()
+              ? Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    frame.medium.surface(),
+                    if (photos) avatarPhotoShade,
+                  ],
+                )
               : media.isEmpty
               ? const Center(child: Icon(Icons.person_outline))
-              : _PrivateMedium(
-                  key: ValueKey((scope, key)),
-                  id: widget.id,
-                  scope: scope,
-                  item: Map.from(media[selected]),
-                  frame: frame,
-                  onReady: photoReady,
-                  onStartAction: (action) {
-                    if (current()) onTool(action);
-                  },
+              : Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    // Keep the switch target in this gallery's live grant.
+                    // A carousel transition can also need its outgoing photo.
+                    if (_presentedFile != null &&
+                        otherMode != null &&
+                        otherMode != cover)
+                      medium(otherMode, onTool),
+                    if (cover != null) medium(cover, onTool),
+                    medium(media[selected], onTool),
+                  ],
                 ),
           AvatarFavoriteButton(
             id: widget.id,
             favorites: favorites,
-            signedIn: true,
+            signedIn: profile['guest'] != true,
             onPressed: () => favorites.toggleForViewer(context, widget.id),
           ),
           accessScope: scope,
+          isOwner: profile['isOwner'] == true,
+          hasVideoCover: cover?['type'] == 'video',
         ),
       );
     }
+    if (widget.previewOnly) return const SizedBox.expand();
+    if (state != null) widget.onHomeContentReady?.call();
     final gate = SafeArea(
       child: ListView(
         padding: const EdgeInsets.all(20),
@@ -727,7 +1489,7 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
       ),
     );
     return Scaffold(
-      appBar: AppBar(),
+      appBar: widget.inHomeNavigation ? null : AppBar(),
       body: widget.gateWrapper?.call(gate) ?? gate,
     );
   }
@@ -735,29 +1497,67 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
 
 class _PrivateMedium extends StatefulWidget {
   const _PrivateMedium({
-    super.key,
     required this.id,
+    required this.inMemberFeed,
     required this.item,
     required this.scope,
+    this.guestVersion,
     required this.onStartAction,
-    required this.onReady,
+    required this.onPresented,
+    required this.active,
+    required this.covered,
     this.frame,
   });
   final String id, scope;
+  final bool inMemberFeed;
+  final String? guestVersion;
   final Map<String, dynamic> item;
   final ValueChanged<String> onStartAction;
-  final VoidCallback onReady;
+  final ValueChanged<bool> onPresented;
+  final bool active, covered;
   final PrivateFeedPreview? frame;
   @override
   State<_PrivateMedium> createState() => _PrivateMediumState();
 }
 
 class _PrivateMediumState extends State<_PrivateMedium> {
+  bool _presented = false;
+  void presented(bool success) {
+    if (success && _presented) return;
+    _presented = success;
+    if (widget.active) widget.onPresented(success);
+  }
+
+  @override
+  void didUpdateWidget(_PrivateMedium oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active == widget.active) return;
+    if (widget.active && error != null && source == null) {
+      error = null;
+      unawaited(load());
+    }
+    final video = player;
+    if (video != null && fileGeneration != null && video.value.isInitialized) {
+      unawaited(widget.active ? video.play() : video.pause());
+    }
+    if (widget.active && _presented) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.active) widget.onPresented(true);
+      });
+    }
+  }
+
   TimelinePreviewSource? source;
   VideoPlayerController? player;
   Object? error;
   String? fileGeneration;
   String? browserGeneration;
+  int? _fileProof;
+  web.PrivateSwipeMedium? get preview =>
+      widget.frame?._held == true ? widget.frame!.medium : null;
+
+  void finishPreview() => widget.frame?.finishSwipe();
+
   String get videoKey => 'private.video.${widget.scope}.${widget.item['key']}';
   int? lastSecond;
   bool? lastPlaying;
@@ -790,45 +1590,98 @@ class _PrivateMediumState extends State<_PrivateMedium> {
       final out = BytesBuilder(copy: false);
       Map<String, dynamic> r = {};
       final key = widget.item['key'] as String;
-      final cached = await web.privateGalleryFile(widget.scope, key);
-      if (!mounted) return;
-      final pending = _upcomingPrivate.remove((widget.scope, key));
-      final prefix = cached == null && pending != null
+      final guest = widget.guestVersion != null;
+      final owner = widget.inMemberFeed ? currentOwnerLogin() : null;
+      final proof = owner == null
+          ? null
+          : PrivateFavoriteAccess.mediaProof(owner, widget.id);
+      final slot = (widget.scope, key);
+      final held = widget.frame;
+      final heldFile = held?._file;
+      final pending = heldFile ?? _upcomingPrivate[slot];
+      if (pending != null &&
+          pending.viewers == 0 &&
+          identical(_upcomingPrivate[slot], pending)) {
+        _upcomingPrivate.remove(slot);
+      }
+      widget.frame?._file = null;
+      final prefix = pending != null
           ? await pending.prefix.catchError((Object _) => null)
           : null;
       if (!mounted) return;
-      final known =
-          cached?['generation'] ??
-          (prefix?.bytes != null ? prefix?.generation : null);
+      // The authorized lookahead already checked the worker before fetching
+      // these bytes. A held worker URL is checked again for eviction.
+      final cached = prefix?.bytes != null
+          ? null
+          : await web.privateGalleryFile(widget.scope, key, existingOnly: true);
+      if (!mounted) return;
+      final known = prefix?.bytes != null
+          ? prefix?.generation
+          : cached?['generation'];
       String? url;
-      do {
-        r = await avatarAccess(widget.id, 'media', {
-          'key': widget.item['key'],
-          'offset': out.length,
-          'generation': r['generation'],
-          if (out.isEmpty && known != null) 'knownGeneration': known,
-        });
-        if (!mounted) return;
-        if (widget.frame case final frame?
-            when frame.generation != r['generation'].toString() &&
-                frame._held) {
-          setState(frame.finishSwipe);
-        }
-        if (cached != null &&
-            r['unchanged'] == true &&
-            r['generation'].toString() == cached['generation']) {
-          url = cached['url'] as String;
-          break;
-        }
-        final chunk =
-            r['unchanged'] == true &&
-                prefix?.bytes != null &&
-                prefix!.generation == r['generation'].toString()
-            ? prefix.bytes!
-            : base64Decode(r['bytes']);
-        if (chunk.isEmpty) throw StateError('Empty media');
-        out.add(chunk);
-      } while (out.length < r['length']);
+      final viewer = currentOwnerLogin();
+      final sameFile =
+          held != null &&
+          held.available &&
+          proof != null &&
+          viewer == owner &&
+          viewer != null &&
+          proof == PrivateFavoriteAccess.mediaProof(viewer, widget.id) &&
+          held._mediaProof == proof &&
+          held.scope == widget.scope &&
+          held.id == widget.id &&
+          held.key == key &&
+          held.generation == known;
+      if (sameFile &&
+          heldFile != null &&
+          prefix?.complete == true &&
+          prefix?.bytes != null) {
+        out.add(prefix!.bytes!);
+        r = {'generation': prefix.generation, 'mime': prefix.mime};
+      } else if (cached != null &&
+          known is String &&
+          viewer != null &&
+          ((sameFile && held._presentedUrl == cached['url']) ||
+              PrivateFavoriteAccess.takeFileCheck(
+                viewer,
+                widget.id,
+                PrivateFavoriteAccess.confirmedGrant(viewer, widget.id),
+                key,
+                known,
+              ))) {
+        url = cached['url'] as String;
+        r = {'generation': known};
+      } else {
+        do {
+          r = await avatarAccess(widget.id, 'media', {
+            'key': widget.item['key'],
+            if (guest) 'accessVersion': widget.guestVersion,
+            'offset': out.length,
+            'generation': r['generation'],
+            if (out.isEmpty && known != null) 'knownGeneration': known,
+          });
+          if (!mounted) return;
+          if (widget.frame case final frame?
+              when frame.generation != r['generation'].toString() &&
+                  frame._held) {
+            setState(frame.finishSwipe);
+          }
+          if (cached != null &&
+              r['unchanged'] == true &&
+              r['generation'].toString() == cached['generation']) {
+            url = cached['url'] as String;
+            break;
+          }
+          final chunk =
+              r['unchanged'] == true &&
+                  prefix?.bytes != null &&
+                  prefix!.generation == r['generation'].toString()
+              ? prefix.bytes!
+              : base64Decode(r['bytes']);
+          if (chunk.isEmpty) throw StateError('Empty media');
+          out.add(chunk);
+        } while (out.length < r['length']);
+      }
       final version = r['generation'].toString();
       if (url == null) {
         final bytes = out.takeBytes();
@@ -850,8 +1703,12 @@ class _PrivateMediumState extends State<_PrivateMedium> {
         return;
       }
       source = loaded;
-      if (widget.item['type'] == 'image') widget.onReady();
       if (url.startsWith('blob:') && web.supportsPrivateGallerySurface) {
+        _fileProof =
+            owner != null &&
+                proof == PrivateFavoriteAccess.mediaProof(owner, widget.id)
+            ? proof
+            : null;
         setState(() => browserGeneration = version);
         return;
       }
@@ -859,33 +1716,42 @@ class _PrivateMediumState extends State<_PrivateMedium> {
         player = loaded.video();
         await player!.initialize();
         if (!mounted) return;
-        fileGeneration = version;
-        final ms = _savedVideoMilliseconds(videoKey, version);
+        final ms =
+            preview?.playbackMilliseconds ??
+            _savedVideoMilliseconds(videoKey, version);
         await player!.setVolume(0);
         if (!mounted) return;
         await player!.setLooping(true);
         if (!mounted) return;
-        if (ms > 0 && ms < player!.value.duration.inMilliseconds) {
+        if (ms > 0 && ms < player!.value.duration.inMilliseconds - 50) {
           await player!.seekTo(Duration(milliseconds: ms));
           if (!mounted) return;
         }
-        await player!.play();
+        fileGeneration = version;
+        if (widget.active) await player!.play();
         if (!mounted) return;
         player!.addListener(rememberVideo);
         web.bindPrivateGalleryVideo(videoKey, loaded.url, version);
+        finishPreview();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) presented(true);
+        });
       }
       if (mounted) setState(() {});
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(() {
-          widget.frame?.finishSwipe();
+          finishPreview();
           error = e;
         });
+        presented(false);
+      }
     }
   }
 
   @override
   void dispose() {
+    finishPreview();
     player?.removeListener(rememberVideo);
     if (fileGeneration != null)
       web.bindPrivateGalleryVideo(videoKey, null, fileGeneration!);
@@ -900,7 +1766,8 @@ class _PrivateMediumState extends State<_PrivateMedium> {
 
   @override
   Widget build(BuildContext context) {
-    final frame = widget.frame;
+    final activePreview = preview;
+    activePreview?.setForeground(widget.active);
     if (error != null) return const Icon(Icons.broken_image_outlined);
     if (browserGeneration case final version?) {
       final surface = web.privateGallerySurface(
@@ -910,18 +1777,22 @@ class _PrivateMediumState extends State<_PrivateMedium> {
         source!.url,
         widget.item['type'] == 'video',
         widget.onStartAction,
-        frame == null || !frame._held
-            ? null
-            : () {
-                if (mounted && frame._held) {
-                  setState(frame.finishSwipe);
-                }
-              },
+        (success) {
+          if (!mounted) return;
+          if (activePreview != null && identical(preview, activePreview)) {
+            setState(finishPreview);
+          }
+          presented(success);
+        },
+        activePreview,
+        widget.active,
+        widget.covered || activePreview != null,
+        _fileProof,
       );
       return Stack(
         fit: StackFit.expand,
         children: [
-          if (frame != null && frame._held) frame.medium.surface(),
+          if (activePreview != null) activePreview.surface(),
           KeyedSubtree(key: ValueKey(version), child: surface),
         ],
       );
@@ -939,10 +1810,27 @@ class _PrivateMediumState extends State<_PrivateMedium> {
       );
     }
     if (source != null && widget.item['type'] == 'image') {
-      return Image(image: source!.image, fit: BoxFit.cover);
+      return Image(
+        image: source!.image,
+        fit: BoxFit.cover,
+        frameBuilder: (context, child, frame, synchronous) {
+          if (!_presented && (synchronous || frame != null)) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) presented(true);
+            });
+          }
+          return child;
+        },
+        errorBuilder: (_, _, _) {
+          if (_presented || widget.covered) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) presented(false);
+            });
+          }
+          return const Icon(Icons.broken_image_outlined);
+        },
+      );
     }
-    return frame != null && frame._held
-        ? frame.medium.surface()
-        : const SizedBox.expand();
+    return activePreview?.surface() ?? const SizedBox.expand();
   }
 }

@@ -10,11 +10,13 @@ class AvatarFeedProfiles extends StatelessWidget {
     required this.pages,
     required this.ownerCard,
     this.restoredOwnerRows,
+    this.initialOwnerRows,
     required this.builder,
   });
   final PublicAvatarPages pages;
   final OwnerCardVisit? ownerCard;
   final Stream<List<AvatarData>?>? restoredOwnerRows;
+  final List<AvatarData>? initialOwnerRows;
   final AsyncWidgetBuilder<List<AvatarData>?> builder;
 
   @override
@@ -32,6 +34,7 @@ class AvatarFeedProfiles extends StatelessWidget {
       return StreamBuilder<List<AvatarData>?>(
         key: ObjectKey(rows),
         stream: rows,
+        initialData: initialOwnerRows,
         builder: (context, snapshot) => snapshot.data?.isEmpty == true
             ? publicDirectory()
             : builder(context, snapshot),

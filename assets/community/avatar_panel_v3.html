@@ -54,6 +54,12 @@
     .card-side-action.is-liked {
       color: #ff4d6d;
     }
+    #rail [data-act="like"][aria-pressed="mixed"] svg {
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.5;
+      opacity: .7;
+    }
     .card-side-count {
       min-height: 12px;
       font-size: 12px;
@@ -1676,13 +1682,19 @@ function paintFeedRail(rail, state) {
   favorite.hidden = !state.signedIn && !!state.privateChat;
   comments.hidden = (state.signedIn && !state.visible) || !!state.privateChat;
   share.hidden = !!state.privateChat;
-  like.classList.toggle('is-liked', !!state.liked);
-  like.setAttribute('aria-pressed', String(!!state.liked));
+  const waitingForHeart = state.signedIn && !state.privateChat &&
+    state.pendingHeart == null && !(state.heartKnown ?? state.heartConfirmed ?? (typeof state.liked === 'boolean'));
+  const liked = state.pendingHeart ?? (!waitingForHeart && !!state.liked);
+  like.classList.toggle('is-liked', liked);
+  like.setAttribute('aria-pressed', waitingForHeart ? 'mixed' : String(liked));
+  like.setAttribute('aria-busy', String(waitingForHeart || state.pendingHeart != null));
+  like.disabled = state.pendingHeart != null;
   const hearts = state.swipeCounts ? state.swipeCounts.hearts : !state.previewOnly ? state.hearts : null;
   const replies = state.swipeCounts ? state.swipeCounts.comments : !state.previewOnly ? state.count : null;
-  like.querySelector('.card-side-count').textContent = Number.isFinite(hearts) ? formatLikeCount(hearts) : '';
+  like.querySelector('.card-side-count').textContent = Number.isFinite(hearts) ? formatLikeCount(hearts) :
+    state.signedIn && state.heartKnown !== undefined && !state.privateChat ? '…' : '';
   comments.querySelector('.card-side-count').textContent = Number.isFinite(replies) ? formatLikeCount(replies) : '';
-  describeRailButton(like, state.liked ? 'unlikeListing' : 'likeListing');
+  describeRailButton(like, liked ? 'unlikeListing' : 'likeListing');
   describeRailButton(comments, 'commentsTitle');
   describeRailButton(share, 'shareListing');
   describeRailButton(favorite, 'favorite');
@@ -1712,7 +1724,7 @@ function fitFeedCaption(flow, text, tail, state) {
 // END shared feed paint
 rail.onclick=ev=>{
   const button=ev.target.closest('button');
-  if(!button) return;
+  if(!button || button.disabled) return;
   const act=button.dataset.act;
   if (act === 'favorite' && !writes.has('favorite')) {
     writes.add('favorite');

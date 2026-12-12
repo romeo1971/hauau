@@ -19,6 +19,53 @@ PublicAvatarPage page(List<String> ids, [String? next]) => (
 Future<void> drain() => Future<void>.delayed(Duration.zero);
 
 void main() {
+  test(
+    'a failed feed clip is retried once on return while confirmed absence stays cached',
+    () async {
+      final clip = PublicFeedClip();
+      var reads = 0;
+      Future<String?> load() async {
+        if (++reads == 1) throw StateError('offline');
+        return 'https://example.test/park.mp4';
+      }
+
+      final first = clip.resolve(load);
+      await expectLater(first, throwsStateError);
+      expect(clip.resolve(load), same(first));
+      clip.retryFailure();
+      final recovered = clip.resolve(load);
+      expect(clip.resolve(load), same(recovered));
+      expect(await recovered, 'https://example.test/park.mp4');
+      clip.retryFailure();
+      expect(clip.resolve(load), same(recovered));
+      expect(reads, 2);
+
+      final missing = PublicFeedClip();
+      final absent = missing.resolve(() async => null);
+      expect(await absent, isNull);
+      missing.retryFailure();
+      expect(missing.resolve(load), same(absent));
+      expect(reads, 2);
+    },
+  );
+
+  test(
+    'a late error cannot displace the public clip confirmed by lookahead',
+    () async {
+      final clip = PublicFeedClip();
+      final waiting = Completer<String?>();
+      final previous = clip.resolve(() => waiting.future);
+      const url = 'https://example.test/confirmed.mp4';
+      clip.remember(url);
+      final confirmed = clip.request;
+      waiting.completeError(StateError('stale'));
+      expect(await previous, url);
+      clip.retryFailure();
+      expect(clip.request, same(confirmed));
+      expect(clip.source, url);
+    },
+  );
+
   late StreamController<bool> changes;
   late List<String?> cursors;
   late List<Completer<PublicAvatarPage>> requests;
@@ -195,6 +242,75 @@ void main() {
   );
 
   testWidgets(
+    'the first Favorites frame reuses the visible private owner profile only while its grant is current',
+    (tester) async {
+      const owner = (project: 'local', uid: 'owner', login: 1);
+      const switched = (project: 'local', uid: 'owner', login: 2);
+      final changes = StreamController<String?>.broadcast(sync: true);
+      Object? proof = 1;
+      final row = AvatarData.fromMap({
+        'id': 'private',
+        'isPublic': false,
+        'userId': owner.uid,
+        'firstName': 'Owner name',
+        'avatarImageUrl': 'confirmed portrait',
+      });
+      final source = FavoriteAvatarReturn.ownerRow(
+        owner,
+        row,
+        grant: proof,
+        currentGrant: () => proof,
+        changes: changes.stream,
+      );
+      final fallback = PublicAvatarPages(
+        () => const Stream.empty(),
+        (_) async => page(const []),
+      );
+      Widget list({
+        ({String project, String uid, int? login}) viewer = owner,
+        List<String> ids = const ['private'],
+      }) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: FavoriteAvatarProfiles(
+          owner: viewer,
+          ids: ids,
+          directory: null,
+          publishedRowsOnly: true,
+          returningAvatar: source,
+          lookup: (_) => fallback,
+          builder: (_, state, _) {
+            final first = state.data?.firstOrNull;
+            return Text(
+              first == null
+                  ? 'waiting'
+                  : '${first.displayName}|${first.avatarImageUrl}',
+            );
+          },
+        ),
+      );
+      await tester.pumpWidget(list());
+      expect(find.text('Owner name|confirmed portrait'), findsOneWidget);
+      await tester.pumpWidget(list(viewer: switched));
+      expect(find.text('Owner name|confirmed portrait'), findsNothing);
+      await tester.pumpWidget(list(ids: []));
+      expect(find.text('Owner name|confirmed portrait'), findsNothing);
+      await tester.pumpWidget(list());
+      expect(find.text('Owner name|confirmed portrait'), findsOneWidget);
+      proof = null;
+      changes.add(null);
+      await tester.pump();
+      expect(find.text('Owner name|confirmed portrait'), findsNothing);
+      proof = 2;
+      changes.add('granted');
+      await tester.pump();
+      expect(find.text('Owner name|confirmed portrait'), findsNothing);
+      source.release();
+      await tester.pumpWidget(const SizedBox());
+      await changes.close();
+    },
+  );
+
+  testWidgets(
     'early Favorites tap shares the outstanding direct avatar request',
     (tester) async {
       const owner = (project: 'local', uid: 'reader', login: 1);
@@ -331,6 +447,68 @@ void main() {
       changes.add(true);
       await tester.pump();
       expect(reads, 1);
+    },
+  );
+
+  testWidgets(
+    'a private favorite opens with its confirmed owner hero and published name settings',
+    (tester) async {
+      const viewer = (project: 'demo', uid: 'owner', login: 1);
+      final fields = {
+        'id': 'favorite',
+        'userId': 'owner',
+        'isPublic': false,
+        'firstName': 'hidden',
+        'nickname': 'hidden nickname',
+        'training': {'heroVideoUrl': 'gs://bucket/clip'},
+        'avatarImageUrl': 'cover',
+      };
+      AvatarData? listed = AvatarData.fromMap(fields, confirmedOwnerRow: true);
+      final FavoriteFeedOpening opening = (
+        owner: viewer,
+        id: 'favorite',
+        visibleRow: (_) => listed,
+      );
+      final initial = opening.privateOwnerRows('favorite', viewer);
+      expect(initial!.single.displayName, 'Avatar');
+      expect(initial.single.training, {'heroVideoUrl': 'gs://bucket/clip'});
+      expect(opening.privateOwnerRows('different', viewer), isNull);
+      expect(
+        opening.privateOwnerRows('favorite', (
+          project: 'demo',
+          uid: 'owner',
+          login: 2,
+        )),
+        isNull,
+      );
+      listed = AvatarData.fromMap(fields);
+      expect(opening.privateOwnerRows('favorite', viewer), isNull);
+      final updates = StreamController<List<AvatarData>?>(sync: true);
+      addTearDown(updates.close);
+      var publicReads = 0;
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: AvatarFeedProfiles(
+            ownerCard: null,
+            pages: PublicAvatarPages(() => const Stream.empty(), (_) async {
+              publicReads++;
+              return page([]);
+            }),
+            restoredOwnerRows: updates.stream,
+            initialOwnerRows: initial,
+            builder: (_, snap) => Text(
+              snap.data?.singleOrNull?.training?['heroVideoUrl'] ?? 'checking',
+            ),
+          ),
+        ),
+      );
+      expect(find.text('gs://bucket/clip'), findsOneWidget);
+      expect(publicReads, 0);
+      updates.add(null);
+      await tester.pump();
+      expect(find.text('checking'), findsOneWidget);
+      expect(find.text('gs://bucket/clip'), findsNothing);
     },
   );
 

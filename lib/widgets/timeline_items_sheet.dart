@@ -18,7 +18,12 @@ import 'timeline_cart_sheet.dart';
 
 /// Kept by the avatar view, so closing the sheet does not discard its result.
 class AvatarTimelineView {
-  AvatarTimelineView(this.avatarId, {this.version = ''});
+  AvatarTimelineView(
+    this.avatarId, {
+    this.version = '',
+    DateTime Function() now = DateTime.now,
+  }) : _now = now;
+  final DateTime Function() _now;
   final String avatarId;
   final String version;
   static const _browserKey = 'hauau.timeline.first.v3';
@@ -47,7 +52,7 @@ class AvatarTimelineView {
   }
 
   Future<TimelineOfferPage> load() {
-    final now = DateTime.now();
+    final now = _now();
     final scope = (
       currentOwnerLogin(),
       now.timeZoneOffset.inMinutes,
@@ -113,7 +118,7 @@ class AvatarTimelineView {
           _expires = limit.isBefore(nextMinute) ? limit : nextMinute;
           if (key != null &&
               page.items.length <= 8 &&
-              _expires!.isAfter(DateTime.now())) {
+              _expires!.isAfter(_now())) {
             final entry = jsonEncode({
               'key': key,
               'expires': _expires!.millisecondsSinceEpoch,

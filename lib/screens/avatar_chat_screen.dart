@@ -330,19 +330,21 @@ class _AvatarChatScreenState extends State<_AccountChat>
         final profiles = AccountProfileDocuments.instance;
         if (!_sharedBackdrop &&
             FirebaseAuth.instance.currentUser?.isAnonymous == false) {
-          final confirmed = profiles.confirmed(uid);
-          if (confirmed != null) _favorites.acceptProfile(confirmed);
+          final viewer = FirebaseAuth.instance.currentUser;
+          final profileOwner = currentOwnerLogin();
+          _favorites.bind(viewer);
           _favoriteChanges = profiles
               .watch(uid)
               .listen(
                 (doc) {
-                  if (mounted &&
-                      FirebaseAuth.instance.currentUser?.uid == uid) {
+                  if (mounted && currentOwnerLogin() == profileOwner) {
                     _favorites.acceptProfile(doc);
                   }
                 },
                 onError: (Object _) {
-                  if (mounted) _favorites.reset();
+                  if (mounted && currentOwnerLogin() == profileOwner) {
+                    _favorites.bind(viewer);
+                  }
                 },
               );
         }

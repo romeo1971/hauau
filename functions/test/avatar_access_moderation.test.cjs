@@ -1,11 +1,11 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
-const {randomUUID}=require('node:crypto');
+const {createHash,randomUUID}=require('node:crypto');
 const admin=require('firebase-admin');
 const {Pinecone}=require('@pinecone-database/pinecone');
 const {avatarAccess}=require('../lib/avatarAccess');
 const {getPublicAvatars}=require('../lib/publicAvatarDirectory');
-const {changeCommunity}=require('../lib/avatarCommunity');
+const {changeCommunity,avatarCommunity}=require('../lib/avatarCommunity');
 const {circleAction}=require('../lib/circles');
 const {fanVideoAction}=require('../lib/fanVideos');
 const {localSaleRights}=require('./localMediaStripe.cjs');
@@ -50,13 +50,75 @@ test('private grant, account-bound favorites, moderation and resumable administr
   await image.save(bytes,{metadata:{contentType:'image/jpeg'}});
   const imageUrl='gs://'+image.bucket.name+'/'+image.name;
   await avatar.set({userId:owner.uid,firstName:'Private '+aid,isPublic:false,avatarImageUrl:imageUrl});
-  assert.equal((await access(undefined,'open')).state,'guest');
-  assert.equal((await access({uid:'anon',token:{firebase:{sign_in_provider:'anonymous'}}},'open')).state,'guest');
-  assert.equal((await call(getPublicAvatars,member,{id:aid})).items.length,0);
+  const anonymous = {uid:'anon',token:{firebase:{sign_in_provider:'anonymous'}}};
+  for (const guest of [undefined, anonymous]) {
+    const gallery = await access(guest,'open');
+    assert.equal(gallery.state,'granted');
+    assert.equal(gallery.guest,true);
+    assert.equal(gallery.isOwner,false);
+    assert.equal(gallery.name,'Avatar');
+    const file = await access(guest,'media',{key:gallery.media[0].key,accessVersion:gallery.version});
+    assert.deepEqual(Buffer.from(file.bytes,'base64'),bytes);
+    await assert.rejects(call(avatarCommunity,guest,{avatarId:aid,action:'heart',liked:true}),{code:'unauthenticated'});
+  }
+  const galleryHint = {id:aid,isPublic:false,guestVisible:true};
+  assert.deepEqual((await call(getPublicAvatars,member,{id:aid})).items,[galleryHint]);
   assert.equal((await access(member,'search',{name:'Private '+aid})).items[0].id,aid);
-  assert.equal((await access(member,'open')).state,'join');
+  const open = await access(member,'open');
+  assert.equal(open.state,'granted');
+  assert.equal(open.passwordless,true);
+  assert.equal(open.name,'Avatar');
+  assert.equal((await access(owner,'open')).isOwner,true);
+  const firstFile=await access(member,'media',{key:open.media[0].key});
+  assert.deepEqual(Buffer.from(firstFile.bytes,'base64'),bytes);
+  const homeLists=async who=>(await call(getPublicAvatars,who,{memberHome:true})).items.some(row=>row.id===aid);
+  const firstResume={key:open.media[0].key,version:open.version,knownGeneration:String(firstFile.generation)};
+  const openResume=await access(member,'open',firstResume);
+  assert.equal(openResume.confirmedKey,firstResume.key);
+  assert.equal(await homeLists(member),true);
+  assert.equal(openResume.passwordless,await homeLists(member));
+  assert.equal((await access(member,'open',{...firstResume,knownGeneration:'old'})).confirmedKey,undefined);
+  assert.equal((await avatar.collection('avatarMembers').doc(member.uid).get()).exists,false);
+  assert.equal((await db.doc('users/'+member.uid).get()).get('favoriteAvatarIds'),undefined);
+  const viewer = require('../lib/avatarAccess').assertAvatarViewer;
+  const view = uid => db.runTransaction(async tx=>viewer(tx,await tx.get(avatar),uid));
+  assert.equal(await view(null),'passwordless');
+  assert.equal(await view(member.uid),'passwordless');
+  const statsPath=avatar.path+'/community/feed';
+  await db.doc(statsPath).set({hearts:0,comments:0});
+  assert.equal(await ruleRead(statsPath),200);
+  assert.equal(await ruleRead(statsPath,member),200);
+  await changeCommunity(db,member.uid,{avatarId:aid,action:'heart',liked:true},'Member');
+  await changeCommunity(db,member.uid,{avatarId:aid,action:'heart',liked:false},'Member');
+  const blockedRef=avatar.collection('avatarMembers').doc(member.uid);
+  await blockedRef.set({blocked:true},{merge:true});
+  assert.equal((await access(member,'open')).state,'blocked');
+  assert.equal(await homeLists(member),false);
+  assert.deepEqual(await access(member,'open',firstResume),{state:'blocked'});
+  assert.deepEqual((await call(getPublicAvatars,member,{id:aid})).items,[]);
+  assert.equal((await access(member,'search',{name:'Private '+aid})).items.length,0);
+  assert.equal(await ruleRead(statsPath,member),403);
+  await assert.rejects(view(member.uid),{code:'permission-denied'});
+  await assert.rejects(changeCommunity(db,member.uid,{avatarId:aid,action:'heart',liked:true},'Member'),{code:'permission-denied'});
+  await blockedRef.delete();
   const settings=await access(owner,'settings');
-  const v=await access(owner,'setPassword',{password:'first',version:settings.version});
+  const temporary=await access(owner,'setPassword',{password:'temporary',version:settings.version});
+  assert.equal((await access(member,'open')).state,'password');
+  const removed=await access(owner,'setPassword',{password:'',version:temporary.version});
+  assert.equal((await access(member,'open')).passwordless,true);
+  assert.equal((await access(undefined,'open')).guest,true);
+  assert.equal(await ruleRead(statsPath),200);
+  assert.equal((await blockedRef.get()).exists,false);
+  const v=await access(owner,'setPassword',{password:'first',version:removed.version});
+  assert.deepEqual((await call(getPublicAvatars,member,{id:aid})).items,[]);
+  assert.equal(await ruleRead(statsPath,member),403);
+  assert.equal(await ruleRead(statsPath),403);
+  await assert.rejects(view(null),{code:'permission-denied'});
+  await assert.rejects(view(member.uid),{code:'permission-denied'});
+  await assert.rejects(access(member,'media',{key:open.media[0].key,accessVersion:open.version}),{code:'permission-denied'});
+  for (const guest of [undefined, anonymous]) {
+    assert.deepEqual(await access(guest,'open'),{state:'guest'});
+  }
   assert.equal((await access(owner,'setPassword',{password:'first',version:v.version})).version,v.version);
   assert.equal(await ruleRead(avatar.path+'/privateAccess/password',member),403);
   assert.equal((await access(member,'open')).state,'password');
@@ -71,6 +133,14 @@ test('private grant, account-bound favorites, moderation and resumable administr
   const resume = {key:mediaKey,version:granted.version,knownGeneration:String(file.generation)};
   const confirmed = await access(member,'open',resume);
   assert.equal(confirmed.confirmedKey,mediaKey);
+  for (const who of [owner,member]) {
+    const direct=await access(who,'open',resume);
+    assert.equal(direct.confirmedKey,mediaKey);
+    assert.equal(direct.ownerPortraitRevision,who === owner ?
+      createHash('sha256').update(JSON.stringify([aid,imageUrl])).digest('hex') : undefined);
+    assert.equal(await homeLists(who),false);
+    assert.notEqual(direct.passwordless,true);
+  }
   assert.equal(confirmed.generation,String(file.generation));
   assert.equal(confirmed.favorite,true);
   for (const mismatch of [{version:'obsolete'},{key:'removed'},{knownGeneration:'overwritten'}]) {
@@ -80,7 +150,7 @@ test('private grant, account-bound favorites, moderation and resumable administr
   assert.equal(warm.unchanged,true);
   assert.equal(warm.bytes,undefined);
   assert.deepEqual(Buffer.from((await access(member,'media',{key:mediaKey,knownGeneration:'old'})).bytes,'base64'),bytes);
-  assert.ok(!(await access(undefined,'media',{key:granted.media[0].key})).bytes);
+  await assert.rejects(access(undefined,'media',{key:mediaKey,accessVersion:'initial'}),{code:'permission-denied'});
   assert.deepEqual((await db.doc('users/'+member.uid).get()).get('favoriteAvatarIds'),[aid]);
   await access(owner,'block',{uid:member.uid,blocked:true});
   assert.deepEqual(await access(member,'open',resume),{state:'blocked'});
@@ -246,5 +316,14 @@ test('private grant, account-bound favorites, moderation and resumable administr
   assert.equal((await db.doc('users/'+member.uid).get()).exists,false);
   assert.equal((await avatar.get()).get('userId'),owner.uid);
   await assert.rejects(admin.auth().getUser(member.uid),{code:'auth/user-not-found'});
+  const extra=db.collection('avatars').doc();
+  await extra.set({isPublic:false,userId:owner.uid});
+  const optionalJoin=action=>call(avatarAccess,reporter,{avatarId:extra.id,action});
+  assert.equal((await optionalJoin('open')).state,'granted');
+  assert.equal((await extra.collection('avatarMembers').doc(reporter.uid).get()).exists,false);
+  assert.equal((await optionalJoin('unlock')).state,'granted');
+  const optedIn=await extra.collection('avatarMembers').doc(reporter.uid).get();
+  assert.equal(optedIn.get('following'),true);
+  assert.equal(optedIn.get('passwordJoined'),false);
 });
 

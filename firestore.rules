@@ -50,6 +50,17 @@ service cloud.firestore {
     function liveFeed(id) {
       return publiclyAvailable(get(/databases/$(db)/documents/avatars/$(id)).data);
     }
+    function passwordlessFeed(id) {
+      let avatar = get(/databases/$(db)/documents/avatars/$(id)).data;
+      let password = /databases/$(db)/documents/avatars/$(id)/privateAccess/password;
+      let images = avatar.get('imageUrls', []);
+      return avatar.get('userId','') is string && avatar.userId.size() > 0
+        && !avatar.get('deleting',false)
+        && (avatar.get('isPublic',null) == false || (avatar.get('isPublic',null) == null &&
+          ((avatar.get('avatarImageUrl','') is string && avatar.get('avatarImageUrl','').matches('.*[^\\s].*')) ||
+            (images is list && images.size() > 0 && images[0] is string && images[0].matches('.*[^\\s].*')))))
+        && (!exists(password) || get(password).data.get('hash',null) == null);
+    }
     function currentPrivateGrant(id) {
       let avatar = /databases/$(db)/documents/avatars/$(id);
       let member = /databases/$(db)/documents/avatars/$(id)/avatarMembers/$(request.auth.uid);
@@ -61,7 +72,8 @@ service cloud.firestore {
             && get(member).data.get('version', '') == (exists(password) ? get(password).data.get('version', 'initial') : 'initial')));
     }
     function accessibleFeed(id) {
-      return liveFeed(id) || (registeredMember() && currentPrivateGrant(id));
+      return liveFeed(id) || (passwordlessFeed(id) && (request.auth == null ||
+        (signedIn() && (!registeredMember() || canParticipate(id))))) || (registeredMember() && currentPrivateGrant(id));
     }
 
     function circleChatReader(chatId) {
@@ -88,7 +100,12 @@ service cloud.firestore {
       let avatar = /databases/$(db)/documents/avatars/$(id);
       return registeredMember() && get(avatar).data.userId == request.auth.uid && !get(avatar).data.get('deleting', false);
     }
-    match /avatars/{id}/accessState/current { allow get: if registeredMember(); }
+    // Guests with a direct link need only the version signal to discard an
+    // open gallery. Profiles, password records and memberships stay separate.
+    match /avatars/{id}/accessState/current {
+      allow get: if registeredMember() || resource == null
+        || resource.data.keys().hasOnly(['revision', 'sourceRevision']);
+    }
     match /avatars/{id}/avatarMembers/{uid} {
       allow get: if registeredMember() && (request.auth.uid == uid || managesCommunity(id));
       allow list: if managesCommunity(id);
@@ -361,6 +378,10 @@ service cloud.firestore {
         && (!exists(/databases/$(db)/documents/avatars/$(aid)/fanFeeds/$(feed))
         || (resource.data.owner==get(/databases/$(db)/documents/avatars/$(aid)).data.userId
         && (resource.data.circleId==null || fanPostReader(aid,resource.data))));
+    }
+    match /ownerAvatarLists/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      match /cards/{id} { allow read: if signedIn() && request.auth.uid == uid; }
     }
     // Avatar-Dokumente (Struppi-System)
     match /avatars/{avatarId} {

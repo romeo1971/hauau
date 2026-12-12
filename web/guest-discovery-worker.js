@@ -94,6 +94,15 @@ function activePage() {
 
 const prefetchedAfter = new WeakSet();
 async function announce(port) {
+  const checkpoint = port.homeReload;
+  if (checkpoint && version && revision !== undefined) {
+    port.homeReload = null;
+    if (checkpoint.revision === revision && checkpoint.id !== selected &&
+        [...pages.values()].some(page => page.items.some(row => row.id === checkpoint.id && row.isPublic === true))) {
+      selected = checkpoint.id;
+      if (hotClip && hotClip.id !== selected) clearHotClip();
+    }
+  }
   const active = activePage();
   const generation = version, id = selected;
   const row = active?.page.items.find(row => row.id === id) || active?.page.items[0];
@@ -190,11 +199,12 @@ async function read(cursor) {
     if (localCounts) localCounts.pages++;
     const requestedAt = Date.now();
     const [result, clip] = await Promise.all([
-      publicPage(target ? {id:target} : {...(memberHome ? {memberHome:true} : {discoverFrom:pivot}), ...(cursor && {after:cursor})}),
+      publicPage(target ? {id:target} : {...(memberHome ? {memberHome:true} : {discoverFrom:pivot, guestGalleries:true}), ...(cursor && {after:cursor})}),
       target ? publicPage({id:target, feedVideo:true}).catch(() => null) : null,
     ]);
     if (generation !== version) throw Error('Directory changed');
-    const page = {items:result.items.filter(row => row.isPublic === true), next:result.next || null};
+    const page = {items:result.items.filter(row => row.isPublic === true ||
+      (row.isPublic === false && row.guestVisible === true && (!target || row.id === target))), next:result.next || null};
     for (const row of page.items) {
       if ((target !== null || memberHome) && row.privateChatForMs > 0) row.privateChatUntilMs = requestedAt + row.privateChatForMs;
       if (row.hasFeedVideo && row.id === target && clip?.items?.[0]?.id === target) row.feedVideoUrl = clip.items[0].feedVideoUrl;
@@ -380,6 +390,10 @@ function connect(port) {
         if (project !== data.binding.options.projectId || account !== (data.account ?? null)) {
           ports.delete(port); port.postMessage({type:'fallback'}); port.close(); return;
         }
+        if (memberHome && data.homeReload && account && data.saved?.account === account &&
+            data.saved.revision && data.saved.selected) {
+          port.homeReload = {revision:data.saved.revision,id:data.saved.selected};
+        }
         if (revisionCheck) port.awaitingRevision = true;
         else if (version && revision !== undefined) announce(port);
       } else if (data.type === 'read') {
@@ -399,11 +413,18 @@ function connect(port) {
           }
           if (hotClip.objectUrl) port.postMessage({type:'warmClip', id:row.id, version, url:data.url, objectUrl:hotClip.objectUrl});
         }
-      } else if (data.type === 'select' || data.type === 'clip') {
+      } else if (data.type === 'select' || data.type === 'clip' || data.type === 'prepareClip') {
         if (revisionCheck && !(await revisionCheck.ready)) return;
         if (!ports.has(port)) return;
         const row = [...pages.values()].flatMap(page => page.items).find(row => row.id === data.id);
         if (!row) return;
+        if (data.type === 'prepareClip') {
+          // A Home neighbour's public clip was already resolved by Flutter.
+          // Keep the selected card, its decoder URL and its subscriptions live.
+          if (memberHome && data.version === version && row.isPublic === true && row.hasFeedVideo &&
+              !('feedVideoUrl' in row) && typeof data.url === 'string' && data.url) row.feedVideoUrl = data.url;
+          return;
+        }
         if (data.type === 'clip') row.feedVideoUrl = data.url;
         else selected = row.id;
         if (hotClip && (hotClip.id !== selected || (data.type === 'clip' && hotClip.url !== data.url))) clearHotClip();

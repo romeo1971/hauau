@@ -1,62 +1,52 @@
 part of 'explore_screen.dart';
 
-/// Builds the media card and its viewport. The pager moves the cards beneath
-/// the shared shading, title and actions.
+/// The header and actions stay fixed. Only photos carry a caption shade,
+/// so swiping a photo past a video never darkens the video.
 extension _ExploreAvatarCard on ExploreScreenState {
   Widget _buildFullscreenAvatarPage(
     AvatarData avatar, {
-    required Widget Function(Widget) withCommunity,
     Widget Function(Widget)? pages,
     PrivateAvatarFeed? grant,
   }) {
     final page = _buildAvatarPage(avatar, grant: grant);
+    // The guest timeline sheet belongs to the confirmed gallery grant.
+    final guestScope = _signedIn ? null : grant?.accessScope;
+    if (widget.publicEntry && guestScope != _directGuestScope) {
+      _directGuestScope = guestScope;
+      _homeScaffold = GlobalKey<ScaffoldState>();
+    }
     return Scaffold(
       key: (grant != null || widget.ownerPreview) && widget.publicEntry
           ? _homeScaffold
-          : null,
+          : guestScope == null
+          ? null
+          : ValueKey(guestScope),
       backgroundColor: Colors.black,
       extendBodyBehindAppBar: true,
       drawer: page.showDrawer ? const AppDrawer() : null,
       appBar: page.appBar,
-      body: withCommunity(
+      body: _withFeedActions(
         Stack(
           fit: StackFit.expand,
           children: [
-            widget.fromFavorites
-                ? _favoritePages(avatar.id, page.body)
-                : pages?.call(page.body) ?? page.body,
-            if (!page.privateChat && _socialOverlayUrl == null) ...[
+            pages?.call(page.body) ?? page.body,
+            if (!page.privateChat && _socialOverlayUrl == null)
               const AvatarHeaderShade(),
-              const Positioned.fill(
-                child: IgnorePointer(
-                  child: FractionallySizedBox(
-                    alignment: Alignment.bottomCenter,
-                    heightFactor: .66,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.bottomCenter,
-                          end: Alignment.topCenter,
-                          stops: [0, .52, 1],
-                          colors: [
-                            Color(0xF0000000),
-                            Color(0x66000000),
-                            Colors.transparent,
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
           ],
         ),
+        avatar,
+        grant: grant,
+        swipe: pages != null,
       ),
     );
   }
 
-  ({Widget body, AppBar? appBar, bool showDrawer, bool privateChat})
+  ({
+    Widget body,
+    PreferredSizeWidget? appBar,
+    bool showDrawer,
+    bool privateChat,
+  })
   _buildAvatarPage(AvatarData avatar, {PrivateAvatarFeed? grant}) {
     final panelOpen = _panelAvatarId == avatar.id;
     final photos = grant?.photos ?? _showsPhotos(avatar);
@@ -70,26 +60,48 @@ extension _ExploreAvatarCard on ExploreScreenState {
     final visible =
         TickerMode.valuesOf(context).enabled &&
         ModalRoute.isCurrentOf(context) != false;
-    final ownerClip = heroVideoSourceUrl(avatar.training?['heroVideoUrl']);
     final discovery = grant == null ? _guestVisit : null;
+    final source = avatar.training?['heroVideoUrl'];
+    final ownerClip =
+        heroVideoSourceUrl(source) ??
+        (source == null &&
+                discovery?.memberHome == true &&
+                avatar.isPublic == true &&
+                avatar.hasFeedVideo
+            ? web.readyHomeClip(avatar.id, avatar.publicationEpoch)
+            : null) ??
+        (source == null &&
+                current &&
+                visible &&
+                avatar.isPublic == true &&
+                avatar.hasFeedVideo
+            ? web.ownerListVideoSource(
+                avatar.id,
+                scope: discovery?.browserScope,
+              )
+            : null);
+    if (source == null && ownerClip != null) {
+      _clipFor(avatar).remember(ownerClip);
+    }
     final guestFeed = discovery != null && discovery.browserScope == null;
     final waitingForPhoto =
-        photos && _videoAwaitingPhoto == (avatar.id, _heroUrl(avatar));
+        grant?.hasVideoCover ??
+        (photos && _videoAwaitingPhoto == (avatar.id, _heroUrl(avatar)));
     final showVideo = !photos || waitingForPhoto;
     final direct =
         grant != null ||
         _directVisit?.directAvatar == avatar.id ||
         (current && visible && _directVisit?.memberHome == true);
-    final playable = (avatar.id, _heroUrl(avatar), true);
+    final playable = _heroPlayable(avatar);
+    if (grant == null && current && visible && !photos && playable != null) {
+      _homeContentReady(avatar.id);
+    }
     final canSwitchMedia = grant != null
-        ? grant.switchMode != null
+        ? !liveVoiceChat && grant.switchMode != null
         : !liveVoiceChat &&
               avatar.setupPhotoUrl != null &&
-              (_currentHeroPlayback == playable ||
-                  (guestFeed &&
-                      avatar.hasFeedVideo &&
-                      _currentHeroPlayback !=
-                          (avatar.id, _heroUrl(avatar), false)) ||
+              (playable == true ||
+                  (guestFeed && avatar.hasFeedVideo && playable != false) ||
                   ((direct || widget.ownerPreview) &&
                       avatar.hasFeedVideo &&
                       (ownerClip != null ||
@@ -97,15 +109,20 @@ extension _ExploreAvatarCard on ExploreScreenState {
                             avatar,
                             avatar.training?['heroVideoUrl'],
                           )) &&
-                      _currentHeroPlayback != (avatar.id, ownerClip, false)));
+                      playable != false));
     void toolbarAction(String action) {
+      final swipe = _visibleSwipe.value;
       if (!mounted ||
           (grant == null && _currentAvatarId != avatar.id) ||
+          ((action == 'photos' || action == 'video') &&
+              swipe?.from == avatar.id &&
+              swipe?.to != avatar.id) ||
           ModalRoute.isCurrentOf(context) != true ||
           _privateOpen ||
           _searchOpen ||
-          _panelAvatarId != null)
+          _panelAvatarId != null) {
         return;
+      }
       final tab = HomeTabBar.routes.indexOf(action);
       if (tab >= 0) {
         _selectPublicTab(tab);
@@ -125,14 +142,14 @@ extension _ExploreAvatarCard on ExploreScreenState {
           );
         case 'photos':
         case 'video':
-          if (grant != null) {
-            if ((action == 'photos') != photos) grant.switchMode?.call();
+          if (grant != null && canSwitchMedia) {
+            grant.applyStartupMode(action == 'photos');
             return;
           }
           if (canSwitchMedia &&
-              _heroModeReady &&
+              _knownHeroPhotos(avatar.id) != null &&
               (action == 'photos') != _showsPhotos(avatar)) {
-            _toggleFeedHero(avatar);
+            _toggleFeedHero(avatar, targetPhotos: action == 'photos');
           }
       }
     }
@@ -156,14 +173,13 @@ extension _ExploreAvatarCard on ExploreScreenState {
         });
       }
     }
-    final mediaReady =
-        _heroModeReady ||
-        (_canRestoreMode(avatar.id) && discovery?.restoredPhotos != null);
+    final mediaReady = _knownHeroPhotos(avatar.id) != null;
+    final swipeFeed = discovery?.memberHome == true || guestFeed;
     final homeSwipe =
-        discovery?.memberHome == true &&
+        swipeFeed &&
         avatar.isPublic == true &&
         _incomingHomeAvatar == avatar.id;
-    if ((current || homeSwipe) &&
+    if ((current || homeSwipe || (swipeFeed && mediaReady && !photos)) &&
         visible &&
         !panelOpen &&
         !liveVoiceChat &&
@@ -173,7 +189,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
         !_ownerStorageSource(avatar, avatar.training?['heroVideoUrl'])) {
       _feedClip(avatar);
     }
-    final clip = _feedClips[avatar];
+    final clip = _feedClips[avatar]?.request;
     final guestStart =
         current && visible && _guestVisit != null && web.hasHomeStart;
     final photoStart =
@@ -182,9 +198,21 @@ extension _ExploreAvatarCard on ExploreScreenState {
         !switchingToVideo &&
         web.hasHomeStart &&
         (!guestStart || (mediaReady && photos));
+    final mediaAccount = _accountVersion;
+    bool sameCard() =>
+        _accountVersion == mediaAccount && _currentAvatarId == avatar.id;
+    void finishPhotoStart(String? url) {
+      _finishGuestStart(
+        stillSelected: () =>
+            sameCard() &&
+            (!guestStart || _showsPhotos(avatar)) &&
+            (_currentImage[avatar.id] ?? avatar.avatarImageUrl) == url,
+      );
+    }
+
     if (guestStart && mediaReady && !photos) {
       final url = _heroUrl(avatar);
-      if (url != null && _currentHeroPlayback == (avatar.id, url, true)) {
+      if (url != null && playable == true) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted ||
               !web.hasHomeStart ||
@@ -195,7 +223,12 @@ extension _ExploreAvatarCard on ExploreScreenState {
             if (mounted &&
                 _currentAvatarId == avatar.id &&
                 !_showsPhotos(avatar)) {
-              _finishGuestStart();
+              _finishGuestStart(
+                stillSelected: () =>
+                    sameCard() &&
+                    !_showsPhotos(avatar) &&
+                    _heroUrl(avatar) == url,
+              );
               WidgetsBinding.instance.scheduleFrame();
             }
           });
@@ -207,29 +240,74 @@ extension _ExploreAvatarCard on ExploreScreenState {
         widget.publicEntry && (widget.onClose == null || private);
     final appBar = (grant == null && !current) || panelOpen || _searchOpen
         ? null
-        : avatarFeedToolbar(
-            context: context,
-            avatarId: avatar.id,
-            showDrawer: showDrawer,
-            photos: photos,
-            mediaReady: grant != null || _heroModeReady,
-            browserKey: widget.inHomeNavigation && current
-                ? _homeToolbarKey
-                : widget.publicEntry
-                ? ValueKey(avatar.id)
-                : null,
-            onBrowserAction: kIsWeb && direct && !private
-                ? toolbarAction
-                : null,
-            switchMedia: canSwitchMedia
-                ? HeroMediaToggle(
-                    photos: photos,
-                    onPressed:
-                        grant?.switchMode ??
-                        (_heroModeReady ? () => _toggleFeedHero(avatar) : null),
-                  )
-                : null,
-            onSearch: _showSearch,
+        : avatarSwipeToolbar(
+            settledId: avatar.id,
+            selection: _visibleSwipe,
+            toolbar: (id, stillVisible) {
+              final settled = id == avatar.id;
+              final row = settled ? avatar : _visibleSwipeRow(id);
+              final viewPhotos = settled
+                  ? photos
+                  : row != null && _showsPhotos(row);
+              final switchable = settled
+                  ? canSwitchMedia
+                  : row != null &&
+                        row.isPublic == true &&
+                        !liveVoiceChat &&
+                        row.setupPhotoUrl != null &&
+                        row.hasFeedVideo &&
+                        _heroPlayable(row) != false &&
+                        _knownHeroPhotos(id) != null;
+              final ready =
+                  (settled && grant != null) || _knownHeroPhotos(id) != null;
+              final version = _accountVersion;
+              void act(String action) {
+                if (!mounted ||
+                    version != _accountVersion ||
+                    !stillVisible() ||
+                    (grant == null && _currentAvatarId != avatar.id) ||
+                    ModalRoute.isCurrentOf(context) != true ||
+                    (!settled && _privateOpen) ||
+                    _searchOpen ||
+                    _panelAvatarId != null) {
+                  return;
+                }
+                if (action != 'photos' && action != 'video') {
+                  toolbarAction(action);
+                  return;
+                }
+                if (!ready || !switchable) return;
+                final target = action == 'photos';
+                if (settled && grant != null) {
+                  if (target != grant.photos) grant.switchMode?.call();
+                } else if (row != null && target != _showsPhotos(row)) {
+                  _toggleFeedHero(row, targetPhotos: target);
+                }
+              }
+
+              return avatarFeedToolbar(
+                context: context,
+                avatarId: id,
+                showDrawer: showDrawer,
+                photos: viewPhotos,
+                mediaReady: ready,
+                browserKey: widget.inHomeNavigation && current
+                    ? _homeToolbarKey
+                    : widget.publicEntry
+                    ? ValueKey(id)
+                    : null,
+                onBrowserAction: kIsWeb && !private ? act : null,
+                switchMedia: switchable
+                    ? HeroMediaToggle(
+                        photos: viewPhotos,
+                        onPressed: ready
+                            ? () => act(viewPhotos ? 'video' : 'photos')
+                            : null,
+                      )
+                    : null,
+                onSearch: _showSearch,
+              );
+            },
           );
     final body = Stack(
       fit: StackFit.expand,
@@ -243,7 +321,25 @@ extension _ExploreAvatarCard on ExploreScreenState {
                 listenable: _imageTick,
                 builder: (context, _) {
                   final imageUrl =
-                      _currentImage[avatar.id] ?? avatar.avatarImageUrl;
+                      _currentImage[avatar.id] ??
+                      avatar.imageUrls.firstOrNull ??
+                      avatar.avatarImageUrl;
+                  Widget placeholder() {
+                    final portrait = avatar.setupPhotoUrl;
+                    if (avatar.isPublic != true ||
+                        portrait == null ||
+                        portrait.isEmpty) {
+                      return _openingPortrait();
+                    }
+                    final source =
+                        discovery?.portrait(avatar, portrait) ?? portrait;
+                    return Image.network(
+                      source,
+                      key: ValueKey((avatar.id, avatar.publicationEpoch, source)),
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => _openingPortrait(),
+                    );
+                  }
                   final ownerPhoto =
                       widget.ownerPreview &&
                       avatar.isPublic != true &&
@@ -273,15 +369,18 @@ extension _ExploreAvatarCard on ExploreScreenState {
                       imageUrl,
                       _prefersHeroPhotos(avatar)
                           ? null
-                          : ownerClip ?? _resolvedClips[avatar],
+                          : ownerClip ?? _feedClips[avatar]?.source,
                     );
                     if (imageUrl == null) web.privateHeroFrame(avatar.id);
                   }
                   if (photoStart && imageUrl == null) {
-                    _finishGuestStart();
+                    finishPhotoStart(imageUrl);
                   }
-                  final photo = imageUrl == null
-                      ? ColoredBox(color: Colors.grey.shade800)
+                  if (current && visible && photos && imageUrl == null) {
+                    _homeContentReady(avatar.id);
+                  }
+                  final image = imageUrl == null
+                      ? placeholder()
                       : Image(
                           image:
                               discovery?.fullPhoto(imageUrl) ??
@@ -291,6 +390,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                               : ValueKey((
                                   avatar.id,
                                   _accountVersion,
+                                  avatar.publicationEpoch,
                                   avatar.avatarImageUrl,
                                   Object.hashAll(avatar.imageUrls),
                                 )),
@@ -300,20 +400,10 @@ extension _ExploreAvatarCard on ExploreScreenState {
                           fit: BoxFit.cover,
                           frameBuilder: (context, child, frame, synchronous) {
                             if (frame == null && !synchronous) {
-                              if (discovery != null && photos) {
-                                final preview = web.guestFeedPoster(
-                                  imageUrl,
-                                  portraitOnly: true,
-                                  scope: discovery.browserScope,
-                                );
-                                if (preview.startsWith('data:image/')) {
-                                  return Image.network(
-                                    preview,
-                                    fit: BoxFit.cover,
-                                  );
-                                }
-                              }
-                              return _openingPortrait();
+                              // Keep the original in the same Image during a
+                              // source handoff. Portraits belong to list slots.
+                              if (discovery != null && photos) return child;
+                              return placeholder();
                             }
                             if (private && visible)
                               web.privateHeroFrame(avatar.id);
@@ -327,7 +417,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                             if (current && visible && photos)
                               _presentHeroPhoto(avatar);
                             if (photoStart) {
-                              _finishGuestStart();
+                              finishPhotoStart(imageUrl);
                             }
                             return child;
                           },
@@ -340,25 +430,35 @@ extension _ExploreAvatarCard on ExploreScreenState {
                             if (private && visible)
                               web.privateHeroFrame(avatar.id);
                             if (photoStart) {
-                              _finishGuestStart();
+                              finishPhotoStart(imageUrl);
                             }
-                            return _openingPortrait();
+                            return placeholder();
                           },
                         );
-                  // Decode the current gallery original behind the playing video.
-                  // Keeping this Image mounted also retains large decoded frames across taps.
+                  // The gradient belongs to the photo surface. Hiding that
+                  // surface must also hide its shade, including during handoff.
+                  final photo = Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      image,
+                      if (!showVideo && !private && _socialOverlayUrl == null)
+                        avatarPhotoShade,
+                    ],
+                  );
                   final heroFallback =
-                      (widget.publicEntry || (kIsWeb && _guestVisit != null)) &&
+                      (widget.inHomeNavigation ||
+                              widget.publicEntry ||
+                              (kIsWeb && _guestVisit != null)) &&
                           widget.ownerCard == null &&
                           !widget.startPrivate &&
                           !private
                       ? Offstage(
-                          offstage: !photos,
-                          child:
-                              photos ||
-                                  (current &&
-                                      visible &&
-                                      _currentHeroPlayback == playable)
+                          offstage:
+                              !photos &&
+                              !identical(_photoBeforeVideo, avatar),
+                          child: photos ||
+                                  (swipeFeed && avatar.isPublic == true) ||
+                                  (visible && (current || homeSwipe))
                               ? photo
                               : const SizedBox.expand(),
                         )
@@ -369,8 +469,8 @@ extension _ExploreAvatarCard on ExploreScreenState {
                       panelOpen ||
                       _fanclubAvatarId == avatar.id;
                   bool keepSwipePlayer(String url) =>
-                      discovery?.memberHome == true &&
-                      _incomingHomeAvatar != null &&
+                      swipeFeed &&
+                      (_incomingHomeAvatar != null || !web.hasHomeStart) &&
                       _feedVideos?.isDisplayed(avatar.id, url) == true;
                   Widget video(String url) => TickerMode(
                     enabled: visible && (current || showVideo),
@@ -393,6 +493,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                                 active: showVideo,
                                 paused: paused,
                                 modeReady: mediaReady,
+                                prepareNeighbor: swipeFeed && !current,
                                 fallback: heroFallback,
                                 onPlayableChanged: (playable) =>
                                     _heroPlaybackChanged(avatar, url, playable),
@@ -415,20 +516,33 @@ extension _ExploreAvatarCard on ExploreScreenState {
                                   : null),
                         ),
                   );
-                  if (ownerClip != null) return video(ownerClip);
-                  if (clip == null) return heroFallback;
                   return FutureBuilder<String?>(
-                    key: ObjectKey(clip),
-                    initialData: _resolvedClips[avatar],
+                    // A worker-confirmed URL can arrive after this same card
+                    // already mounted its player from the directory response.
+                    key: ValueKey((
+                      avatar.id,
+                      avatar.publicationEpoch,
+                      mediaAccount,
+                    )),
                     future: clip,
                     builder: (context, data) {
-                      final url = data.data;
-                      if (url == null || url.isEmpty) {
-                        return data.connectionState == ConnectionState.done
-                            ? photo
-                            : heroFallback;
+                      final url = ownerClip ?? _feedClips[avatar]?.source;
+                      if (url != null && url.isNotEmpty) return video(url);
+                      if (data.hasError && current && !photos) {
+                        if (visible) _homeContentReady(avatar.id);
+                        return Center(
+                          child: IconButton(
+                            icon: const Icon(Icons.refresh),
+                            tooltip: MaterialLocalizations.of(
+                              context,
+                            ).refreshIndicatorSemanticLabel,
+                            onPressed: () => _retryFeedClip(avatar),
+                          ),
+                        );
                       }
-                      return video(url);
+                      return data.connectionState == ConnectionState.done
+                          ? photo
+                          : heroFallback;
                     },
                   );
                 },

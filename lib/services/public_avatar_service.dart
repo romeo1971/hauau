@@ -297,6 +297,47 @@ class PublicAvatarPages {
   }
 }
 
+/// Resolves the video of one directory row and publication. Rebuilds share a
+/// failed request until the viewer returns to the card or explicitly retries.
+class PublicFeedClip {
+  Future<String?>? _request;
+  Future<String?>? get request => _request;
+  String? _source;
+  String? get source => _source;
+  bool _failed = false;
+
+  Future<String?> resolve(Future<String?> Function() load) {
+    final previous = _request;
+    if (previous != null) return previous;
+    late final Future<String?> pending;
+    pending = Future.sync(load).then(
+      (url) {
+        if (identical(_request, pending)) _source = url;
+        return _source;
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!identical(_request, pending)) return _source;
+        _failed = true;
+        Error.throwWithStackTrace(error, stack);
+      },
+    );
+    return _request = pending;
+  }
+
+  void remember(String url) {
+    if (_source == url) return;
+    _source = url;
+    _failed = false;
+    _request = Future.value(url);
+  }
+
+  void retryFailure() {
+    if (!_failed) return;
+    _failed = false;
+    _request = null;
+  }
+}
+
 class PublicAvatarService {
   /// On a private deep link the authorized playback response also contains the
   /// public card and hero. Keep it within this visit and sign-in session.
@@ -371,6 +412,7 @@ class PublicAvatarService {
       'after': ?after,
       'search': ?search,
       'discoverFrom': ?discoverFrom,
+      if (discoverFrom != null) 'guestGalleries': true,
       if (playback) 'playback': true,
       if (feedVideo) 'feedVideo': true,
       if (favorite) 'favorite': true,

@@ -3,28 +3,50 @@ import 'campaign_entry.dart';
 // no web redirects for legal pages; render in-app screens
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
+import '../services/admin_navigation.dart';
 import '../services/auth_service.dart';
 import '../services/localization_service.dart';
+import '../services/owner_start_session.dart';
 import '../theme/app_theme.dart';
 import '../screens/auth_screen.dart';
 import '../screens/home_navigation_screen.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
-class AppDrawer extends StatelessWidget {
+class AppDrawer extends StatefulWidget {
   const AppDrawer({super.key, this.openPage});
 
   // Standalone web tools keep their document while this same drawer is open.
   final ValueChanged<Uri>? openPage;
 
   @override
-  Widget build(BuildContext context) {
+  State<AppDrawer> createState() => _AppDrawerState();
+}
+
+class _AppDrawerState extends State<AppDrawer> {
+  late final _users = FirebaseAuth.instance.userChanges();
+  OwnerLogin? _roleOwner;
+  Future<bool>? _role;
+
+  @override
+  Widget build(BuildContext context) => StreamBuilder<User?>(
+    stream: _users,
+    builder: (context, _) => _buildNavigation(context),
+  );
+
+  Widget _buildNavigation(BuildContext context) {
     final user = FirebaseAuth.instance.currentUser;
     final signedIn = user != null && !user.isAnonymous;
+    final owner = signedIn && user.emailVerified ? ownerLoginFor(user) : null;
+    if (_roleOwner != owner) {
+      _roleOwner = owner;
+      _role = null;
+    }
+    final openPage = widget.openPage;
     final authService = Provider.of<AuthService>(context, listen: false);
     final navigator = Navigator.of(context);
     void openHomepage() {
       if (openPage != null) {
-        openPage!(Uri.base.resolve('/'));
+        openPage(Uri.base.resolve('/'));
         return;
       }
       navigator.pop();
@@ -63,7 +85,7 @@ class AppDrawer extends StatelessWidget {
 
     void navigate(String route, {Object? arguments}) {
       if (openPage != null) {
-        openPage!(
+        openPage(
           route == '/support'
               ? Uri.base.resolve('/support.html')
               : Uri.base.resolve('/#$route'),
@@ -74,8 +96,7 @@ class AppDrawer extends StatelessWidget {
       navigator.pushNamed(route, arguments: arguments);
     }
 
-    return Drawer(
-      backgroundColor: Colors.black,
+    return _DrawerSurface(
       child: Column(
         children: [
           if (!signedIn)
@@ -235,22 +256,12 @@ class AppDrawer extends StatelessWidget {
             ),
           ),
 
-          if (HomeNavigationScreenState.showsAdminReturn(navigator))
-            ListTile(
-              leading: const Icon(Icons.admin_panel_settings),
-              title: Text(
-                context.read<LocalizationService>().t('ghost.adminView'),
-              ),
-              onTap: () {
-                navigator.pop();
-                HomeNavigationScreenState.returnToHome(
-                  navigator,
-                  (home) => home.returnToAdmin(),
-                );
-              },
-            ),
+          if (owner != null) _adminEntry(context, navigator, owner),
           // Footer mit Logout
-          _DrawerAuthFooter(
+          Container(
+            decoration: BoxDecoration(
+              border: Border(top: BorderSide(color: Colors.grey.shade800)),
+            ),
             child: ListTile(
               leading: ShaderMask(
                 shaderCallback: (bounds) => const LinearGradient(
@@ -286,7 +297,15 @@ class AppDrawer extends StatelessWidget {
               ),
               onTap: () async {
                 if (!signedIn) {
-                  navigate('/sign-in', arguments: AuthScreen.avatarMenuEntry);
+                  final route = ModalRoute.settingsOf(context)?.name;
+                  final discovery =
+                      Uri.tryParse(route ?? '')?.path == '/explore';
+                  navigate(
+                    '/sign-in',
+                    arguments: discovery
+                        ? AuthScreen.discoverySignIn
+                        : AuthScreen.avatarMenuEntry,
+                  );
                   return;
                 }
                 final messenger = ScaffoldMessenger.of(context);
@@ -305,7 +324,7 @@ class AppDrawer extends StatelessWidget {
                   return;
                 }
                 if (openPage != null) {
-                  openPage!(Uri.base.resolve('/'));
+                  openPage(Uri.base.resolve('/'));
                 } else if (navigator.mounted) {
                   navigator.pushNamedAndRemoveUntil('/', (_) => false);
                 }
@@ -315,6 +334,46 @@ class AppDrawer extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _adminEntry(
+    BuildContext context,
+    NavigatorState navigator,
+    OwnerLogin owner,
+  ) {
+    final tile = ListTile(
+      leading: const Icon(Icons.admin_panel_settings),
+      title: Text(context.watch<LocalizationService>().t('ghost.adminView')),
+      onTap: () async {
+        final user = FirebaseAuth.instance.currentUser;
+        if (ownerLoginFor(user) != owner || user?.emailVerified != true) return;
+        final openPage = widget.openPage;
+        if (openPage != null) {
+          clearAdminUserView(owner);
+          openPage(Uri.base.resolve('/kampagnen-admin.html'));
+          return;
+        }
+        navigator.pop();
+        if (HomeNavigationScreenState.showsAdminReturn(navigator) &&
+            HomeNavigationScreenState.returnToHome(
+              navigator,
+              (home) => home.returnToAdmin(),
+            )) {
+          return;
+        }
+        clearAdminUserView(owner);
+        await openAdminPage(owner);
+      },
+    );
+    if (HomeNavigationScreenState.showsAdminReturn(navigator)) return tile;
+    return FutureBuilder<bool>(
+      key: ValueKey(owner),
+      future: _role ??= serverAdminRole(),
+      builder: (context, snapshot) =>
+          snapshot.data == true && currentOwnerLogin() == owner
+          ? tile
+          : const SizedBox.shrink(),
     );
   }
 
@@ -337,26 +396,20 @@ class AppDrawer extends StatelessWidget {
   }
 }
 
-class _DrawerAuthFooter extends StatelessWidget {
-  const _DrawerAuthFooter({required this.child});
+class _DrawerSurface extends StatelessWidget {
+  const _DrawerSurface({required this.child});
 
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => Container(
-    decoration: BoxDecoration(
-      border: Border(top: BorderSide(color: Colors.grey.shade800)),
-    ),
+  Widget build(BuildContext context) => Drawer(
+    backgroundColor: Colors.black,
     child: kIsWeb
         ? Stack(
+            fit: StackFit.expand,
             children: [
-              // Keep clicks on this tile from reaching the feed iframe below.
-              Positioned.fill(
-                child: HtmlElementView.fromTagName(
-                  tagName: 'div',
-                  isVisible: false,
-                ),
-              ),
+              // Keep browser events inside the open drawer above feed iframes.
+              HtmlElementView.fromTagName(tagName: 'div', isVisible: false),
               child,
             ],
           )

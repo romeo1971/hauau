@@ -203,6 +203,8 @@ test('owners publish without Premium; visitors read server chat messages only wi
   assert.equal(await status(visitor,'GET',chat+'active'),403);
   assert.equal(await status(visitor,'PATCH',chat+'expired',message),403);
   assert.equal(await status(reader,'PATCH',path,{...data,isPublic:false}),200);
+  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
+  await db.doc(path+'/privateAccess/password').set({hash:'fixture',version:'protected'});
   assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),403);
   assert.equal(await status(reader,'GET','users/'+reader.uid+'/purchased_media/media_test'),200);
 });

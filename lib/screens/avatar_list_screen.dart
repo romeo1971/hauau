@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'deferred_avatar_chat.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:firebase_auth/firebase_auth.dart';
@@ -8,6 +7,9 @@ import '../models/avatar_data.dart' as model;
 import '../widgets/app_drawer.dart';
 import '../widgets/chat_hero_video.dart';
 import '../services/avatar_service.dart';
+import '../services/account_profile_documents.dart';
+import '../services/feed_count_window.dart';
+import '../widgets/guest_avatar_discovery.dart';
 import '../services/ghost_avatar_share.dart';
 import '../services/chat_capabilities.dart';
 import '../services/avatar_guide_draft.dart';
@@ -19,6 +21,7 @@ import 'package:provider/provider.dart';
 import '../widgets/custom_text_field.dart';
 import '../widgets/first_avatar_intro.dart';
 import '../web/web_helpers.dart' as web;
+import '../widgets/avatar_list_portraits.dart';
 import 'avatar_details_screen.dart' deferred as details;
 import 'package:flutter/services.dart';
 
@@ -56,20 +59,50 @@ avatarListPage(
   );
 }
 
+typedef OwnerPageHero = ({String id, String? video, NetworkImage? photo});
+
+/// Only live, published projections may enter the public playback cache.
+Iterable<OwnerPageHero> publicOwnerPageHeroes(
+  Iterable<OwnerAvatarRow> cards,
+  String uid,
+  Set<String>? photoIds,
+) sync* {
+  for (final card in cards) {
+    final row = card.source?.ownerFeed(uid, 0)?.singleOrNull;
+    if (row == null) continue;
+    if (row.hasFeedVideo && !liveVoiceChat && photoIds == null) continue;
+    final photos = photoIds?.contains(card.id) == true;
+    // The toolbar can select the saved gallery photo as soon as the card opens.
+    final photo = GuestAvatarDiscovery.favoritePhoto(
+      row,
+      photos: true,
+      resume: (id, {scope}) => web.guestFeedResume(id, scope: '/home'),
+    );
+    final video = liveVoiceChat || photos || !row.hasFeedVideo
+        ? null
+        : heroVideoSourceUrl(row.training?['heroVideoUrl']);
+    if (photo != null || video != null) {
+      yield (id: row.id, photo: photo, video: video);
+    }
+  }
+}
+
 class AvatarListScreen extends StatefulWidget {
-  final HeroVideoCache? videos;
   final VoidCallback? onOpenMoments;
   final ValueChanged<int>? onSelectTab;
   final VoidCallback? onOpenStartupCard;
-  final ValueChanged<String>? showOnHome;
+  final Future<void> Function(
+    String id,
+    model.AvatarData? row,
+    bool Function() stillVisible,
+  ) showOnHome;
 
   const AvatarListScreen({
     super.key,
     this.onOpenMoments,
     this.onSelectTab,
     this.onOpenStartupCard,
-    this.showOnHome,
-    this.videos,
+    required this.showOnHome,
   });
 
   @override
@@ -80,7 +113,13 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     with AutomaticKeepAliveClientMixin {
   final AvatarService _avatarService = AvatarService();
   StreamSubscription<User?>? _accounts;
-  StreamSubscription<List<model.AvatarData>?>? _updates;
+  StreamSubscription<OwnerAvatarPage?>? _updates;
+  OwnerAvatarPager? _pager;
+  OwnerAvatarPage? _page;
+  String? _guideId;
+  int _request = 0;
+  Completer<void>? _pageReceived;
+  Timer? _searchDelay;
   StreamSubscription<int>? _premiumSubscription;
   final _premiumTerm = ValueNotifier<AsyncSnapshot<int>>(
     const AsyncSnapshot.waiting(),
@@ -89,11 +128,11 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   bool get _embedReady =>
       _premiumTerm.value.connectionState == ConnectionState.active;
   List<model.AvatarData> _avatars = [];
-  List<model.AvatarData> _filteredAvatars = [];
-  final _listChanges = ValueNotifier<int>(0);
-  OwnerCardVisit? _lastVisit;
-  int get _listRevision => _listChanges.value;
+
+  final _pageMarks = AvatarPageFeedCounts();
+
   bool _isLoading = true;
+  bool _listWasVisible = false;
   bool _refreshing = false;
   Timer? _refreshConfirmation;
   final _listScaffold = GlobalKey<ScaffoldState>();
@@ -168,8 +207,15 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   void _bindAccount(User? user) {
     final owner = ownerLoginFor(user);
     if (!mounted || owner != currentOwnerLogin() || owner == _owner) return;
-    _updates?.cancel();
-    _lastVisit = null;
+    _stopPage();
+    _pager?.dispose();
+    _pager = owner == null ? null : _avatarService.ownerListPages(owner);
+    _guideId = owner == null
+        ? null
+        : OwnerStartSession.forOwner(owner.uid)?.profile?.activeGuideId;
+    _page = null;
+    _listWasVisible = false;
+    _pageMarks.clear();
     _premiumSubscription?.cancel();
     _premiumTerm.value = const AsyncSnapshot.waiting();
     _refreshConfirmation?.cancel();
@@ -184,20 +230,19 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       _resumeId = null;
       _openingCreation = false;
       _visibilityPending.clear();
-      _guideChanges = user == null
-          ? null
-          : _avatarService.watchActiveGuide(user.uid);
+      _guideChanges = owner == null ? null : _watchGuide(owner);
       _loadError = null;
       _avatars = [];
-      _filteredAvatars = [];
-      _listChanges.value++;
+
       _currentPage = position?.page ?? 0;
       _searchTerm = position?.search ?? '';
       _searchController.text = _searchTerm;
       _isLoading = user != null;
     });
     if (user == null) return;
-    if (owner != null) _watchPremium(owner);
+    if (owner != null) {
+      _watchPremium(owner);
+    }
     if (owner != null) {
       unawaited(
         AvatarGuideDraft.read(owner).then((draft) {
@@ -207,35 +252,104 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         }),
       );
     }
-    _updates = _avatarService.getUserAvatarsStream().listen(
-      (avatars) {
-        if (!_ownsScreen(owner)) return;
-        _avatars = avatars ?? [];
-        if (avatars != null) _reconcileVisibility();
-        _loadError = null;
-        _isLoading = avatars == null;
-        _listChanges.value++;
-        _applyFilter();
-      },
-      onError: (Object error) {
-        if (!_ownsScreen(owner)) return;
-        setState(() {
-          _avatars = [];
-          _filteredAvatars = [];
-          _loadError = error;
-          _isLoading = false;
-          _listChanges.value++;
-        });
-      },
-    );
+    if (owner != null) unawaited(_watchPage(owner));
+  }
+
+  Stream<String?> _watchGuide(OwnerLogin owner) =>
+      _avatarService.watchActiveGuide(owner.uid).map((id) {
+        if (_ownsScreen(owner) && _guideId != id) {
+          _guideId = id;
+          unawaited(_watchPage(owner));
+        }
+        return id;
+      });
+
+  void _stopPage() {
+    _request++;
+    _searchDelay?.cancel();
+    _updates?.cancel();
+    _updates = null;
+    if (_pageReceived?.isCompleted == false) _pageReceived!.complete();
+  }
+
+  Future<void> _watchPage(OwnerLogin owner, {bool refresh = false}) {
+    final pager = _pager;
+    if (!_ownsScreen(owner) || pager == null) return Future.value();
+    // A complete, live first page already contains every matching document.
+    // Re-evaluate it without disconnecting the reader or losing its portraits.
+    if (refresh &&
+        _currentPage == 0 &&
+        _page != null &&
+        _updates != null &&
+        !web.browserIsOffline &&
+        pager.refilterCompleteHead(_searchTerm)) {
+      return Future.value();
+    }
+    _stopPage();
+    final request = _request;
+    final received = _pageReceived = Completer<void>();
+    if (refresh) pager.invalidate();
+    _updates = pager
+        .watch(page: _currentPage, search: _searchTerm, guideId: _guideId)
+        .listen(
+          (page) {
+            if (!_ownsScreen(owner) || request != _request) return;
+            setState(() {
+              _loadError = null;
+              _page = page;
+              _avatars = page?.rows ?? [];
+              _isLoading = page == null;
+              if (page != null) {
+                _currentPage = page.page;
+                _listWasVisible = _listWasVisible || _avatars.isNotEmpty;
+                _reconcileVisibility();
+                final session = OwnerStartSession.forOwner(owner.uid);
+                session?.saveListPage(
+                  _avatars,
+                  search: _searchTerm,
+                  page: page.page,
+                  pages: page.pages,
+                  hasNext: page.hasNext,
+                );
+                _rememberPosition();
+                preloadListPortraits(
+                  context,
+                  owner,
+                  [...page.rows, ?page.pending],
+                  ownerList: true,
+                );
+              } else {
+                OwnerStartSession.forOwner(
+                  owner.uid,
+                )?.invalidateList(keepPortraits: true);
+              }
+            });
+            if (page != null && !received.isCompleted) received.complete();
+          },
+          onError: (Object error) {
+            if (!_ownsScreen(owner) || request != _request) return;
+            OwnerStartSession.forOwner(owner.uid)?.invalidateList(
+              keepPortraits: AccountProfileDocuments.isTransientError(error),
+            );
+            setState(() {
+              _page = null;
+              _avatars = [];
+              _loadError = error;
+              _isLoading = false;
+            });
+            if (!received.isCompleted) received.complete();
+          },
+        );
+    return received.future;
   }
 
   @override
   void dispose() {
+    _pageMarks.clear();
     _premiumTerm.dispose();
-    _listChanges.dispose();
     _accounts?.cancel();
-    _updates?.cancel();
+    _stopPage();
+    _pager?.dispose();
     _premiumSubscription?.cancel();
     _refreshConfirmation?.cancel();
     _searchController.dispose();
@@ -261,7 +375,6 @@ class _AvatarListScreenState extends State<AvatarListScreen>
 
   Future<void> _loadAvatars({bool retryGuide = false}) async {
     final owner = _owner;
-    final revision = _listRevision;
     if (_refreshing || owner == null || !_ownsScreen(owner)) return;
     _refreshConfirmation?.cancel();
     setState(() {
@@ -270,91 +383,84 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       _isLoading = _isLoading || _loadError != null;
       _loadError = null;
       if (retryGuide) {
-        _guideChanges = _avatarService.watchActiveGuide(owner.uid);
+        _guideChanges = _watchGuide(owner);
       }
     });
 
-    try {
-      final avatars = await _avatarService.getUserAvatars(requireServer: true);
-      if (!_ownsScreen(owner) ||
-          (revision != _listRevision && (_isLoading || _loadError != null))) {
-        return;
-      }
-      setState(() {
-        if (revision == _listRevision) {
-          _avatars = avatars;
-          _reconcileVisibility();
-          _isLoading = false;
-          _listChanges.value++;
-        }
+    await _watchPage(owner, refresh: true);
+    if (!_ownsScreen(owner)) return;
+    setState(() {
+      _refreshing = false;
+      if (_loadError == null && !_isLoading) {
         _refreshConfirmation = Timer(const Duration(seconds: 2), () {
           if (_ownsScreen(owner)) setState(() => _refreshConfirmation = null);
         });
-      });
-      if (mounted) _applyFilter(resetPage: true);
-    } on FirebaseException catch (e) {
-      if (!_ownsScreen(owner) || revision != _listRevision) return;
-      if (e.code == 'permission-denied' || e.code == 'unauthenticated') {
-        OwnerStartSession.forOwner(owner.uid)?.clear();
       }
-      if (mounted) {
-        final loc = context.read<LocalizationService>();
-        final msg = e.code == 'failed-precondition'
-            ? loc.t('avatars.errorIndexMissing')
-            : (e.message ?? e.toString());
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(loc.t('avatars.errorLoad', params: {'msg': msg})),
-          ),
-        );
-      }
-      setState(() {
-        _loadError = e;
-        _isLoading = false;
-      });
-    } catch (e) {
-      if (!_ownsScreen(owner) || revision != _listRevision) return;
-      setState(() {
-        _loadError = e;
-        _isLoading = false;
-      });
-      if (mounted) {
-        final loc = context.read<LocalizationService>();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              loc.t('avatars.errorLoad', params: {'msg': e.toString()}),
-            ),
-          ),
-        );
-      }
-    } finally {
-      if (_ownsScreen(owner)) setState(() => _refreshing = false);
+    });
+  }
+
+  void _rememberPosition() {
+    final owner = _owner;
+    if (owner != null && _ownsScreen(owner)) {
+      OwnerStartSession.forOwner(
+        owner.uid,
+      )?.rememberListPosition(_searchTerm, _currentPage);
     }
   }
 
-  void _applyFilter({bool resetPage = false}) {
-    final term = _searchTerm.trim().toLowerCase();
-    if (resetPage) _currentPage = 0;
-    List<model.AvatarData> filtered;
-    if (term.isEmpty) {
-      filtered = List.from(_avatars);
-    } else {
-      filtered = _avatars.where((avatar) {
-        final searchable = [
-          avatar.firstName,
-          avatar.nickname ?? '',
-          avatar.lastName ?? '',
-          avatar.city ?? '',
-          avatar.postalCode ?? '',
-          avatar.country ?? '',
-        ].join(' ').toLowerCase();
-        return searchable.contains(term);
-      }).toList();
+  void _setSearch(String? value) {
+    if (value == null || value == _searchTerm) return;
+    _searchTerm = value;
+    if (_searchController.text != value) {
+      _searchController.value = TextEditingValue(
+        text: value,
+        selection: TextSelection.collapsed(offset: value.length),
+      );
+    }
+    _currentPage = 0;
+    _rememberPosition();
+    final owner = _owner;
+    if (owner == null || !_ownsScreen(owner)) return;
+    if (_pager?.refilterCompleteHead(value) == true) return;
+    _stopPage();
+    setState(() {
+      _page = null;
+      _avatars = [];
+      _isLoading = true;
+      _loadError = null;
+    });
+    _searchDelay = Timer(
+      const Duration(milliseconds: 200),
+      () => _watchPage(owner),
+    );
+  }
+
+  void _setPage(int page) {
+    final owner = _owner;
+    if (owner == null ||
+        !_ownsScreen(owner) ||
+        page == _currentPage ||
+        page < 0) {
+      return;
     }
     setState(() {
-      _filteredAvatars = filtered;
+      _currentPage = page;
+      _isLoading = true;
+      _page = null;
+      _avatars = [];
     });
+    _rememberPosition();
+    unawaited(_watchPage(owner));
+  }
+
+  ({List<OwnerAvatarRow> cards, OwnerAvatarRow? guide}) _displayRows(
+    OwnerAvatarRow? pending,
+  ) {
+    final rows = _avatars.map(OwnerAvatarRow.live).toList();
+    return (
+      cards: rows.where((row) => row.id != pending?.id).toList(),
+      guide: rows.where((row) => row.id == pending?.id).firstOrNull,
+    );
   }
 
   @override
@@ -370,12 +476,10 @@ class _AvatarListScreenState extends State<AvatarListScreen>
   Widget _buildScreen(BuildContext context, AsyncSnapshot<String?> guide) {
     final owner = _owner;
     final rows = _avatars.map(OwnerAvatarRow.live).toList();
-    final pending = AvatarService.selectGuide(
-      rows,
-      guide.data,
-      (row) => row.id,
-      (row) => row.needsMediaSetup,
-    );
+    final guideAvatar = _page?.pending;
+    final pending = guideAvatar == null
+        ? null
+        : OwnerAvatarRow.live(guideAvatar);
     final error = _loadError ?? guide.error;
     Future<void> refresh() => _loadAvatars(retryGuide: guide.hasError);
     final loading = _isLoading || !_ownsScreen(owner);
@@ -443,16 +547,15 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         );
         if (action == 'menu') _listScaffold.currentState?.openDrawer();
         if (action == 'refresh') unawaited(refresh());
+        _setSearch(search);
+        if (action == 'previous' && _currentPage > 0) {
+          _setPage(_currentPage - 1);
+        }
+        if (action == 'next' && _page?.hasNext == true) {
+          _setPage(_currentPage + 1);
+        }
         if (error != null || rows.isEmpty) {
           return;
-        }
-        if (search.isNotEmpty) {
-          _searchController.value = TextEditingValue(
-            text: search,
-            selection: TextSelection.collapsed(offset: search.length),
-          );
-          _searchTerm = search;
-          _applyFilter(resetPage: true);
         }
         if (focused) _searchFocus.requestFocus();
         if (pending != null &&
@@ -519,7 +622,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           if (!loading &&
               guideReady &&
               error == null &&
-              _avatars.isNotEmpty &&
+              (_avatars.isNotEmpty || _searchTerm.trim().isNotEmpty) &&
               pending == null)
             IconButton(
               onPressed: _openingCreation ? null : _createNewAvatar,
@@ -546,13 +649,13 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                 loc.t('avatars.errorLoad', params: {'msg': error.toString()}),
               ),
             )
-          : loading
+          : loading && !_listWasVisible
           ? const Center(
               child: CircularProgressIndicator(color: AppColors.lightBlue),
             )
           : RefreshIndicator(
               onRefresh: refresh,
-              child: rows.isEmpty
+              child: !loading && rows.isEmpty && _searchTerm.trim().isEmpty
                   ? ListView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       children: [_buildEmptyState()],
@@ -595,30 +698,18 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     );
   }
 
-  void _prepareCard(List<OwnerAvatarRow> cards) {
+  void _prepareCards(List<OwnerAvatarRow> cards) {
     final owner = _owner;
-    if (liveVoiceChat ||
-        widget.videos == null ||
-        owner == null ||
+    if (owner == null ||
         !_ownsScreen(owner) ||
         _isLoading ||
         _loadError != null ||
         !TickerMode.valuesOf(context).enabled ||
         ModalRoute.isCurrentOf(context) != true) {
+      _pageMarks.clear();
       return;
     }
-    final candidate =
-        cards.where((row) => row.id == _lastVisit?.id).firstOrNull ??
-        cards.firstOrNull;
-    final row = candidate?.source;
-    final url = row?.training?['heroVideoUrl'];
-    if (row != null &&
-        row.userId == owner.uid &&
-        row.ownerFeedSource?.deleting == false &&
-        url is String &&
-        url.trim().isNotEmpty) {
-      widget.videos!.prepare(row.id, url);
-    }
+    _pageMarks.updateOwnerPage(owner, cards);
   }
 
   Widget _browserList(
@@ -636,12 +727,10 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         ModalRoute.isCurrentOf(context) == true &&
         _ownsScreen(owner);
     final listReady = !loading && loc.hasLoaded(loc.activeCode);
-    final (:page, :pages, :cards, :guide) = avatarListPage(
-      _filteredAvatars.map(OwnerAvatarRow.live),
-      pending?.id,
-      _currentPage,
-    );
-    _prepareCard(cards);
+    final (:cards, :guide) = _displayRows(pending);
+    final page = _currentPage, pages = _page?.pages;
+    final hasNext = _page?.hasNext == true;
+    _prepareCards(cards);
     Map<String, Object?> card(OwnerAvatarRow r) => {
       'id': r.id,
       'name': r.fullName,
@@ -667,7 +756,8 @@ class _AvatarListScreenState extends State<AvatarListScreen>
       key: ValueKey(owner),
       data: {
         'live': true,
-        if ((web.hasAvatarListStart || loading) &&
+        if (visible &&
+            (web.hasAvatarListStart || loading) &&
             owner?.login != null &&
             _ownsScreen(owner) &&
             ModalRoute.isCurrentOf(context) == true &&
@@ -729,24 +819,30 @@ class _AvatarListScreenState extends State<AvatarListScreen>
         'guide': showData && guideReady && guide != null ? card(guide) : null,
         'rows': showData ? cards.map(card).toList() : [],
         'page': page,
+        'requestedPage': _currentPage,
         'pages': showData ? pages : 0,
+        'hasNext': showData && hasNext,
         'unknown': loading && error == null,
-        'empty': showData && rows.isEmpty,
+        'empty': showData && rows.isEmpty && _searchTerm.trim().isEmpty,
         'error': error == null
             ? ''
             : loc.t('avatars.errorLoad', params: {'msg': error.toString()}),
-        'noResults': showData && rows.isNotEmpty && pages == 0,
+        'noResults': showData && rows.isEmpty && _searchTerm.trim().isNotEmpty,
         'noResultsLabel': loc.t('avatars.noSearchResults'),
         'guideBusy': _openingGuide || !guideReady,
         'canCreate':
-            showData && guideReady && _avatars.isNotEmpty && pending == null,
+            showData &&
+            guideReady &&
+            (rows.isNotEmpty || _searchTerm.trim().isNotEmpty) &&
+            pending == null,
         'createBusy': _openingCreation,
         'refreshing': _refreshing,
         'refreshed': _refreshConfirmation != null,
         'photoConfirmed': showData,
       },
       onAction: (action, value) {
-        if (!_ownsScreen(owner) ||
+        if (!visible ||
+            !_ownsScreen(owner) ||
             ModalRoute.isCurrentOf(context) != true ||
             _drawerOpen) {
           return;
@@ -765,10 +861,12 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           }
           if (web.hasAvatarListStart) {
             widget.onOpenStartupCard?.call();
-            final (term, _) = web.finishAvatarListStart(keepForReturn: true);
-            _searchTerm = term;
-            _searchController.text = term;
-            _applyFilter(resetPage: true);
+            if (page == 'chat') {
+              _setSearch(web.avatarListStartSearch);
+            } else {
+              final (term, _) = web.finishAvatarListStart(keepForReturn: true);
+              _setSearch(term);
+            }
           }
           _openCardPage(page, value);
           return;
@@ -782,8 +880,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           case 'create':
             if (showData && pending == null) unawaited(_createNewAvatar());
           case 'search':
-            _searchTerm = value;
-            _applyFilter(resetPage: true);
+            _setSearch(value);
           case 'guide':
             if (listReady &&
                 guideReady &&
@@ -792,10 +889,15 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                 _displayedGuideId == value) {
               unawaited(_openGuide(pending));
             }
+          case 'startupPage':
+            final targetPage = int.tryParse(value);
+            if (targetPage != null && (targetPage - _currentPage).abs() == 1) {
+              _setPage(targetPage);
+            }
           case 'previous':
-            if (page > 0) setState(() => _currentPage = page - 1);
+            if (page > 0) _setPage(page - 1);
           case 'next':
-            if (page + 1 < pages) setState(() => _currentPage = page + 1);
+            if (hasNext) _setPage(page + 1);
           case 'tab':
             final index = const [
               '#/home',
@@ -903,11 +1005,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
 
   void _openCardPage(String action, String id, [model.AvatarData? avatar]) {
     final owner = _owner;
-    if (owner != null) {
-      OwnerStartSession.forOwner(
-        owner.uid,
-      )?.rememberListPosition(_searchTerm, _currentPage);
-    }
+    _rememberPosition();
     switch (action) {
       case 'chat':
         if (!_ownsScreen(owner) || owner == null) return;
@@ -916,87 +1014,22 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             _avatars
                 .where((a) => a.id == id && a.userId == owner.uid)
                 .firstOrNull;
-        final published = row == null
-            ? OwnerStartSession.forOwner(owner.uid)?.listPublication(id)
-            : row.isPublic == true;
-        if (published == true) {
-          if (widget.showOnHome case final show?) {
-            show(id);
-          } else {
-            Navigator.of(context).pushNamed(publicFeedPath(id));
-          }
-          return;
-        }
-        final previous = _lastVisit;
-        if (previous != null &&
-            previous.owner == owner &&
-            previous.id == id &&
-            previous.stillVisible()) {
-          Navigator.of(
-            context,
-          ).pushNamed(ownerFeedPath(id), arguments: previous);
-          return;
-        }
-        var revision = -1;
-        model.AvatarData? current;
-        model.AvatarData? currentCard() {
-          if (revision != _listRevision) {
-            revision = _listRevision;
-            current = _avatars
-                .where((a) => a.id == id && a.userId == owner.uid)
-                .firstOrNull;
-          }
-          return current;
-        }
-        final photo = row?.setupPhotoUrl;
-        final cached = OwnerStartSession.forOwner(owner.uid)?.listPortrait(id);
-        bool matches(model.AvatarData live) =>
-            !live.needsMediaSetup &&
-            (row != null
-                ? live.setupPhotoUrl == photo
-                : cached != null &&
-                      OwnerAvatarRow.live(live).photoKey(owner) == cached.key);
-        final cachedMatches =
-            cached != null &&
-            (row == null ||
-                OwnerAvatarRow.live(row).photoKey(owner) == cached.key);
-        model.AvatarData? projectedRow;
-        int? projectedTerm;
-        List<model.AvatarData>? profiles;
-        final OwnerCardVisit visit = (
-          owner: owner,
-          id: id,
-          portrait: cachedMatches
-              ? MemoryImage(cached.bytes)
-              : photo == null || photo.isEmpty
-              ? null
-              : NetworkImage(photo),
-          changes: Listenable.merge([_listChanges, _premiumTerm]),
-          mediaPosition: HeroMediaPosition(videos: widget.videos),
-          profiles: () {
-            if (!_ownsScreen(owner)) return null;
-            final live = currentCard();
-            if (!identical(projectedRow, live) || projectedTerm != _paidUntil) {
-              projectedRow = live;
-              projectedTerm = _paidUntil;
-              profiles = live?.ownerFeed(
-                owner.uid,
-                _paidUntil,
-                includePrivate: true,
-              );
-            }
-            return profiles;
-          },
-          stillVisible: () {
-            if (!_ownsScreen(owner)) return false;
-            final live = currentCard();
-            return live == null
-                ? row == null && _isLoading && _loadError == null
-                : matches(live);
-          },
+        final page = _currentPage;
+        final term = _searchTerm;
+        unawaited(
+          widget.showOnHome(
+            id,
+            row,
+            () =>
+                _ownsScreen(owner) &&
+                !_drawerOpen &&
+                _loadError == null &&
+                page == _currentPage &&
+                term == _searchTerm &&
+                ((_isLoading && row == null) ||
+                    _avatars.any((a) => a.id == id && a.userId == owner.uid)),
+          ),
         );
-        _lastVisit = visit;
-        Navigator.of(context).pushNamed(ownerFeedPath(id), arguments: visit);
       case 'moments':
         if (widget.onOpenMoments case final open?) {
           open();
@@ -1039,12 +1072,10 @@ class _AvatarListScreenState extends State<AvatarListScreen>
     LocalizationService loc,
     bool guideReady,
   ) {
-    final (:page, :pages, :cards, :guide) = avatarListPage(
-      _filteredAvatars.map(OwnerAvatarRow.live),
-      pending?.id,
-      _currentPage,
-    );
-    _prepareCard(cards);
+    final (:cards, :guide) = _displayRows(pending);
+    final page = _currentPage, pages = _page?.pages;
+    final hasNext = _page?.hasNext == true;
+    _prepareCards(cards);
 
     return Column(
       children: [
@@ -1054,7 +1085,9 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             children: [
               _buildSearchField(),
               const SizedBox(height: 12),
-              if (pages == 0)
+              if (_isLoading)
+                const Center(child: CircularProgressIndicator())
+              else if (_avatars.isEmpty)
                 Container(
                   padding: const EdgeInsets.symmetric(vertical: 48),
                   alignment: Alignment.center,
@@ -1085,7 +1118,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
               ),
             ),
           ),
-          child: _buildPagination(page, pages),
+          child: _buildPagination(page, pages, hasNext),
         ),
       ],
     );
@@ -1102,21 +1135,16 @@ class _AvatarListScreenState extends State<AvatarListScreen>
           ? IconButton(
               icon: const Icon(Icons.clear, color: Colors.white70),
               onPressed: () {
-                _searchController.clear();
-                _searchTerm = '';
-                _applyFilter(resetPage: true);
+                _setSearch('');
               },
             )
           : null,
-      onChanged: (value) {
-        _searchTerm = value;
-        _applyFilter(resetPage: true);
-      },
+      onChanged: _setSearch,
     );
   }
 
-  Widget _buildPagination(int page, int pages) {
-    if (pages <= 1) return const SizedBox.shrink();
+  Widget _buildPagination(int page, int? pages, bool hasNext) {
+    if (page == 0 && !hasNext) return const SizedBox.shrink();
     return SizedBox(
       height: 36,
       child: Row(
@@ -1130,12 +1158,10 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             ),
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-            onPressed: page > 0
-                ? () => setState(() => _currentPage = page - 1)
-                : null,
+            onPressed: page > 0 ? () => _setPage(page - 1) : null,
           ),
           Text(
-            '${page + 1} / $pages',
+            pages == null ? '${page + 1}' : '${page + 1} / $pages',
             style: const TextStyle(color: Colors.white70, fontSize: 14),
           ),
           IconButton(
@@ -1146,9 +1172,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
             ),
             padding: EdgeInsets.zero,
             constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-            onPressed: page < pages - 1
-                ? () => setState(() => _currentPage = page + 1)
-                : null,
+            onPressed: hasNext ? () => _setPage(page + 1) : null,
           ),
         ],
       ),
@@ -1278,7 +1302,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
               children: [
                 Row(
                   children: [
-                    // Avatar-Bild 9:16 (ca. 2.5x höher) - MIT Chat-Klick
+                      // Open the same Home card as Favorites.
                     Builder(
                       builder: (context) {
                         const double h = 150; // ~2.5 * 60
@@ -1287,10 +1311,7 @@ class _AvatarListScreenState extends State<AvatarListScreen>
                           message:
                               '${loc.t('access.openAvatar')} · ${avatar.displayName}',
                           child: InkWell(
-                            onTap: source == null
-                                ? null
-                                : () =>
-                                      _openCardPage('chat', source.id, source),
+                              onTap: () => _openCardPage('chat', avatar.id, source),
                             borderRadius: BorderRadius.circular(12),
                             child: Container(
                               width: w,

@@ -44,6 +44,53 @@ void main() {
       expect(onlyGuide.guide, same(guide));
     },
   );
+  test(
+    'visible owner portraits prepare their selected public media on both pages',
+    () {
+      OwnerAvatarRow row(
+        String id, {
+        bool published = true,
+        bool confirmed = true,
+        String owner = 'owner',
+      }) => OwnerAvatarRow.live(
+        AvatarData.fromMap({
+          'id': id,
+          'userId': owner,
+          'isPublic': published,
+          'avatarImageUrl': 'https://example.test/$id.jpg',
+          'imageUrls': ['https://example.test/$id.jpg'],
+          'training': {'heroVideoUrl': 'https://example.test/$id.mp4'},
+        }, confirmedOwnerRow: confirmed),
+      );
+      final rows = [
+        row('a'),
+        row('omi'),
+        row('c'),
+        row('private', published: false),
+        row('other'),
+        row('foreign', owner: 'someone'),
+        row('unconfirmed', confirmed: false),
+      ];
+      final first = avatarListPage(rows, null, 0);
+      final media = publicOwnerPageHeroes(first.cards, 'owner', {'c'}).toList();
+      expect(media.map((m) => m.id), ['a', 'omi', 'c']);
+      expect(media.map((m) => m.video), [
+        'https://example.test/a.mp4',
+        'https://example.test/omi.mp4',
+        null,
+      ]);
+      expect(media.map((m) => m.photo?.url), [
+        'https://example.test/a.jpg',
+        'https://example.test/omi.jpg',
+        'https://example.test/c.jpg',
+      ]);
+      expect(publicOwnerPageHeroes(first.cards, 'owner', null), isEmpty);
+      final next = avatarListPage(rows, null, 1);
+      expect(publicOwnerPageHeroes(next.cards, 'owner', {}).map((m) => m.id), [
+        'other',
+      ]);
+    },
+  );
   const alice = (project: 'example', uid: 'alice', login: 100);
   const bob = (project: 'example', uid: 'bob', login: 101);
   const again = (project: 'example', uid: 'alice', login: 102);
@@ -101,6 +148,22 @@ void main() {
       expect(bind(other).favoriteProfiles('revision-one'), isEmpty);
     }
   });
+
+  test(
+    'Home restores explicit photo and video choices for the same sign-in',
+    () {
+      final session = bind(alice);
+      session.rememberHeroModes(['photo'], ['video']);
+      expect(bind(alice).heroPhotoIds, ['photo']);
+      expect(bind(alice).heroVideoIds, ['video']);
+      session.rememberHeroModes([], ['photo', 'video']);
+      expect(bind(alice).heroPhotoIds, isEmpty);
+      expect(bind(alice).heroVideoIds, ['photo', 'video']);
+      current = again;
+      expect(bind(again).heroVideoIds, isNull);
+      expect(bind(again).heroPhotoIds, isNull);
+    },
+  );
 
   test('paging and returning keep confirmed favorites for this login', () {
     final session = bind(alice);
@@ -202,8 +265,23 @@ void main() {
       session.clear(keepListPortraits: true);
       expect(session.listPortrait(first.id), isNull);
       expect(session.listPortrait(second.id), isNull);
+      // Favorites reopened from a reloaded public card need only its current
+      // owner row (or matching grant), not a previous list page.
+      final revision = OwnerAvatarRow.photoRevision(
+        first.id,
+        first.setupPhotoUrl,
+      )!;
+      expect(session.confirmedPortrait(revision), [1, 2, 3]);
+      expect(
+        session.confirmedPortrait(
+          OwnerAvatarRow.photoRevision(first.id, 'changed')!,
+        ),
+        isNull,
+      );
       current = bob;
       expect(bind(bob).listPortrait(first.id), isNull);
+      expect(bind(bob).confirmedPortrait(revision), isNull);
+      expect(session.confirmedPortrait(revision), isNull);
       current = alice;
       session.saveList([
         first,
@@ -211,6 +289,76 @@ void main() {
       ]);
       expect(session.listPortrait(first.id)?.bytes, [1, 2, 3]);
       expect(session.listPortrait(second.id), isNull);
+    },
+  );
+
+  test(
+    'only the confirmed owner page and its current search can be resumed',
+    () {
+      final session = bind(alice);
+      final first = avatar('alice').copyWith(imageUrls: ['photo']);
+      final last = first.copyWith(id: 'last');
+      void save(List<AvatarData> rows, int page) => session.saveListPage(
+        rows,
+        search: 'berlin',
+        page: page,
+        pages: null,
+        hasNext: page == 0,
+      );
+      save([first], 0);
+      expect(session.listPublication(first.id), isNotNull);
+      save([last], 2);
+      expect(session.listPublication(first.id), isNull);
+      expect(session.listPublication(last.id), isNotNull);
+      Map<dynamic, dynamic>? meta() {
+        final raw = tab['owner.start.v1.example.listPage'];
+        return raw == null
+            ? null
+            : jsonDecode(raw)['data'] as Map<dynamic, dynamic>;
+      }
+
+      expect(meta(), {
+        'ids': ['last'],
+        'page': 2,
+        'search': 'berlin',
+        'hasNext': false,
+      });
+      current = bob;
+      expect(bind(bob).listPublication(last.id), isNull);
+      current = alice;
+      save([last, first], 1);
+      session.invalidateAvatar(first.id);
+      expect(meta()?['ids'], ['last']);
+      session.invalidateAvatar(last.id);
+      expect(meta(), isNull);
+      save([avatar('bob')], 1);
+      expect(meta(), isNull);
+    },
+  );
+
+  test(
+    'Home reuses the owner thumbnail for the same published card and source only',
+    () {
+      final session = bind(alice);
+      final card = avatar(
+        'alice',
+      ).copyWith(imageUrls: ['photo'], isPublic: true);
+      session.saveList([card]);
+      final key = OwnerAvatarRow.live(card).photoKey(alice)!;
+      const source = 'data:image/webp;base64,AQID';
+      tab[key] = source;
+      expect(session.publicHomePortrait(card), source);
+      expect(
+        session.publicHomePortrait(card.copyWith(isPublic: false)),
+        isNull,
+      );
+      expect(
+        session.publicHomePortrait(card.copyWith(imageUrls: ['replacement'])),
+        isNull,
+      );
+      current = bob;
+      expect(session.publicHomePortrait(card), isNull);
+      expect(bind(bob).publicHomePortrait(card), isNull);
     },
   );
 
@@ -448,6 +596,67 @@ void main() {
       await online.close();
       await first.close();
       await second.close();
+    },
+  );
+  test(
+    'invalidating one avatar keeps other cards, media choices and profile membership',
+    () {
+      final card = avatar('alice');
+      final session = bind(alice)
+        ..saveList([card, card.copyWith(id: 'another')])
+        ..rememberHeroModes(['another'], ['card'])
+        ..rememberFavoriteIds(['another'])
+        ..rememberListPosition('query', 1)
+        ..rememberFavoriteProfiles('revision', {
+          'card': {'id': 'card'},
+          'another': {'id': 'another'},
+        });
+      session.invalidateAvatar('card');
+      expect(session.favoriteProfiles('revision').keys, ['another']);
+      expect(portraitEntries(alice)!.map((row) => row['id']), ['another']);
+      session.invalidateList(keepPortraits: true);
+      expect(session.listPosition?.search, 'query');
+      expect(session.favoriteIds, ['another']);
+      expect(session.heroPhotoIds, ['another']);
+      expect(session.heroVideoIds, ['card']);
+    },
+  );
+  test(
+    'a temporary owner query failure recovers while the browser stays online',
+    () async {
+      final network = StreamController<bool>.broadcast(sync: true);
+      final source = StreamController<List<AvatarData>?>.broadcast(sync: true);
+      var reads = 0;
+      final reconnected = Completer<void>();
+      final seen = <List<AvatarData>?>[];
+      final errors = <Object>[];
+      final subscription = watchOnlineOwnerList(
+        network.stream,
+        () {
+          reads++;
+          if (reads == 2) reconnected.complete();
+          return source.stream;
+        },
+        retryOnError: (error) => error == 'unavailable',
+      ).listen(seen.add, onError: errors.add);
+      network.add(true);
+      source.addError('unavailable');
+      await reconnected.future.timeout(const Duration(seconds: 5));
+      expect(reads, 2);
+      source.add([avatar('alice')]);
+      expect(seen.last!.single.id, 'card');
+      source.addError('permission-denied');
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect(reads, 2);
+      expect(errors, ['unavailable', 'permission-denied']);
+      source.addError('unavailable');
+      network.add(false);
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect(reads, 2);
+      expect(seen.last, isNull);
+      await subscription.cancel();
+      await network.close();
+      await source.close();
     },
   );
 }

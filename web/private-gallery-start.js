@@ -2,6 +2,8 @@
 // The old worker returns those only after this reload's access and file check.
 (() => {
   const marker = 'hauau.privateGallery.connection.v1', checkpoint = 'hauau.privateGallery.reload.v1';
+  const portraitMarker = 'hauau.privateGallery.ownerPortrait.v1';
+  const ownerMarker = 'hauau.privateGallery.ownerScope.v1';
   const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
   if (!window.hauauPrivateGalleryConnection || !config || typeof SharedWorker !== 'function') return;
   const read = (storage,key) => {
@@ -15,7 +17,10 @@
     catch (_) { return null; }
   };
   function current(scope) {
-    const [project,uid,login,id] = JSON.parse(scope);
+    let parts;
+    try { parts = JSON.parse(scope); } catch (_) { return false; }
+    if (!Array.isArray(parts) || parts.length !== 5) return false;
+    const [project,uid,login,id] = parts;
     if (!navigator.onLine || id !== route() || project !== config.options.projectId ||
         (['www.hauau.de','hauau.de'].includes(location.hostname) &&
           localStorage.getItem('flutter.web_password_verified') !== 'true')) return false;
@@ -24,196 +29,580 @@
     return account?.uid === uid && account.login === login && account.project === project &&
       (viewer !== undefined || account.member === true);
   }
+  // A grant's cover and source revision identify a previously verified thumbnail.
+  // This lookup returns its hash only; its callers first verify live ownership.
+  function portraitRevision(scope,source,cover) {
+    const saved = read(sessionStorage,portraitMarker);
+    return source && cover && saved?.scope === scope && saved.source === source && saved.cover === cover &&
+      /^[a-f0-9]{64}$/.test(saved.revision) ? saved.revision : null;
+  }
   let saved = read(sessionStorage,checkpoint), early, live, shell, controlsReady;
-  let pausedVideo;
+  let pausedPhoto, pausedVideo, selectedPreview, restoredProfile, homePortraitRevision;
+  let visibleOwner, fileConfirmation, releaseHomeFrame;
+  function rememberOwner(scope) {
+    if (!current(scope)) return;
+    if (visibleOwner !== scope) {
+      visibleOwner = scope;
+      try { sessionStorage.setItem(ownerMarker,JSON.stringify(scope)); } catch (_) {}
+    }
+    window.hauauPrivateGalleryConnection.warmOwner?.(scope);
+    if (selectedPreview?.scope === scope) trackHome(selectedPreview);
+  }
+  function trackHome(file) {
+    if (window.privateHomeAvatar?.() && current(file.scope)) {
+      window.hauauPrivateGalleryConnection.trackHome?.(file.scope,file.key,file.generation,wasOwner(file.scope));
+    }
+  }
+  function wasOwner(scope) {
+    return read(sessionStorage,ownerMarker) === scope || read(sessionStorage,portraitMarker)?.scope === scope;
+  }
+  window.addEventListener('hauau-private-gallery-connected',() => {
+    if (visibleOwner && current(visibleOwner)) window.hauauPrivateGalleryConnection.warmOwner?.(visibleOwner);
+    if (selectedPreview) trackHome(selectedPreview);
+  });
+  const borrowed = new WeakMap();
   function dropVideo(scope) {
+    if (pausedPhoto && (!scope || pausedPhoto.scope === scope)) {
+      pausedPhoto.element.removeAttribute('src');
+      pausedPhoto = null;
+    }
     if (!pausedVideo || (scope && pausedVideo.scope !== scope)) return;
     const el = pausedVideo.element;
     pausedVideo = null;
     el.removeAttribute('src');
     el.load();
   }
+  function takeSwipe(scope,key,proof) {
+    if (!proof || !navigator.onLine || !window.hauauPrivateGalleryConnection.owns(scope)) return null;
+    const file = [pausedVideo,pausedPhoto].find(f =>
+      f?.scope === scope && f.key === key && f.proof === proof && !f.element.error &&
+      (f.video ? f.element.readyState >= 2 && !f.element.seeking : f.element.naturalWidth > 0));
+    if (!file) return null;
+    if (file.video) pausedVideo = null;
+    else pausedPhoto = null;
+    borrowed.set(file.element,file);
+    return file;
+  }
+  function releaseSwipe(el) {
+    if (!borrowed.delete(el)) return;
+    el.remove();
+    el.removeAttribute('src');
+    if (el.tagName === 'VIDEO') el.load();
+  }
   sessionStorage.removeItem(checkpoint);
   const stateKey = file => 'private.video.'+file.scope+'.'+file.key;
+  // At the last video frame the next playable position of a looping clip is zero.
+  const resumeTime = (seconds,duration) =>
+    Number.isFinite(seconds) && seconds > 0 && seconds < duration - .05 ? seconds : 0;
   function saveVideo(file) {
     const el = file?.element;
     if (file?.video && el.readyState >= 2 && !el.seeking) {
       sessionStorage.setItem(stateKey(file),JSON.stringify([file.generation,Math.round(el.currentTime*1000),!el.paused]));
     }
   }
-  function stop() {
+  function stop(keepHome = false) {
+    releaseHomeFrame?.();
+    fileConfirmation?.resolve();
+    fileConfirmation = null;
+    visibleOwner = null;
+    restoredProfile = null;
+    homePortraitRevision = undefined;
     if (early) {
       early.ownerHandoff?.(false);
       early.events?.abort();
       if (early.video) early.element.pause();
       early.element.remove();
     }
+    const host = saved && document.getElementById('home-start');
+    if (host && (host === shell || host.dataset?.privateHomeStart === JSON.parse(saved.scope)[3])) host.remove();
     early = saved = null;
-    shell?.remove(); shell = null;
-    window.hauauPrivateGalleryConnection.end();
+    shell = null;
+    window.hauauPrivateGalleryConnection.end(keepHome);
     window.hauauHeroMedia?.reveal();
   }
-  function medium(scope,key,generation,url,video) {
+  // Both the worker surface and Flutter's own media renderer can present the
+  // foreground frame. Only the matching live grant can carry a queued click.
+  function finishForeground(scope, adoptedFile) {
+    if (!saved || route() !== JSON.parse(scope)[3] || route() !== JSON.parse(saved.scope)[3]) return '';
+    let action, keepOwner;
+    if (scope === saved.scope && saved.hash === location.hash && current(scope)) {
+      keepOwner = restoredProfile?.profile.isOwner === true;
+      const cover = early || adoptedFile;
+      if (cover?.ownerHandoff) {
+        action = cover.ownerHandoff(true);
+        cover.ownerHandoff = null;
+      } else {
+        action = cover?.action;
+      }
+      if (shell) {
+        shell.setAttribute('data-handoff','');
+        shell.dispatchEvent(new Event('hauau-avatar-handoff'));
+      }
+    }
+    stop(scope === saved.scope && !!window.privateHomeAvatar?.() && current(scope));
+    // The startup subscription has ended, but Flutter is still displaying
+    // this same owner's card. Keep its authenticated listeners for reload.
+    if (keepOwner) rememberOwner(scope);
+    return action || '';
+  }
+  function medium(scope,key,generation,url,video,preview,active = true) {
     const element = document.createElement(video ? 'video' : 'img');
     const file = {scope,key,generation,url,video,element};
     element.style.cssText = 'display:block;width:100%;height:100%;object-fit:cover;pointer-events:none';
     if (video) {
-      element.autoplay = element.loop = element.playsInline = true;
+      element.autoplay = active;
+      element.loop = element.playsInline = true;
       element.defaultMuted = element.muted = true;
       element.preload = 'auto';
       const position = read(sessionStorage,stateKey(file));
-      if (position?.[0] === generation && Number.isFinite(position[1]) && position[1] > 0) {
+      if (preview || (position?.[0] === generation && Number.isFinite(position[1]) && position[1] > 0)) {
         element.addEventListener('loadedmetadata',() => {
-          const seconds = position[1] / 1000;
-          if (seconds < element.duration) element.currentTime = seconds;
+          const seconds = preview?.readyState >= 2 && !preview.seeking
+            ? preview.currentTime : position?.[0] === generation ? position[1] / 1000 : 0;
+          const seek = resumeTime(seconds,element.duration);
+          if (seek > 0) element.currentTime = seek;
         },{once:true});
       }
     } else element.alt = '';
     element.src = url;
-    if (video) element.play().catch(() => {});
+    if (video && active) element.play().catch(() => {});
     return file;
   }
-  function show(file, profile) {
-    if (!document.body || !window.hauauFeedControls || !document.getElementById('home-intro') || early !== file || !saved || !current(file.scope) || shell) return;
-    if (file.ownerHandoff) return;
-    if (profile.isOwner && new URLSearchParams(location.hash.split('?')[1]).get('view') === 'owner') {
-      file.ownerHandoff = window.hauauOwnerPhoto?.storageSurface(file.scope,file.element,file.video);
-      if (file.ownerHandoff) return;
-      // The file grant can outlive the separate owner directory connection.
-      // Its verified frame and caption can already serve the returning owner.
+  function whenMediaReady(file, ready) {
+    const element = file.element;
+    const valid = () => early === file && !!saved && current(file.scope);
+    if (!file.video) {
+      element.decode().then(() => { if (valid()) ready(); },() => { if (valid()) stop(); });
+      return;
     }
-    const {layout,labels} = saved;
-    const outer = shell = document.createElement('section');
-    outer.id = 'private-gallery-start';
+    const check = () => {
+      if (valid() && element.readyState >= 2 && !element.seeking) ready();
+    };
+    for (const event of ['loadeddata','seeked','playing'])
+      element.addEventListener(event,check,{signal:file.events.signal});
+    check();
+  }
+  function show(file, profile, rail, frameReady = false) {
+    if (!document.body || !window.hauauFeedControls || !document.getElementById('home-intro') || early !== file || !saved || !current(file.scope) || shell) return;
+    const {labels} = saved;
     const homeId = window.privateHomeAvatar?.();
-    if (homeId) outer.dataset.privateHomeStart = homeId;
+    const id = JSON.parse(file.scope)[3];
+    let outer = document.getElementById('home-start');
+    if (homeId && outer?.dataset.privateHomeStart !== homeId) return stop();
+    if (outer?.dataset.publicAvatar && outer.dataset.publicAvatar !== id) return stop();
+    if (!outer) {
+      outer = document.createElement('div');
+      outer.id = 'home-start';
+      outer.append(document.getElementById('home-intro').content.cloneNode(true));
+    }
+    shell = outer;
+    outer.dataset.galleryAvatar = id;
+    outer.dataset.discovery = '';
     outer.dir = labels.rtl ? 'rtl' : 'ltr';
-    outer.style.bottom = layout.bottom+'px';
-    outer.append(document.getElementById('home-intro').content.cloneNode(true));
     const panel = outer.querySelector('[data-guest-preview]');
-    panel.hidden = false;
-    panel.querySelector('img').replaceWith(file.element);
+    panel.hidden = true;
+    panel.querySelector(':scope > img, :scope > video').replaceWith(file.element);
+    const canSwitch = profile.media.some(item=>item.type==='image') && profile.media.some(item=>item.type==='video');
     function onTool(action) {
       if (early !== file || !current(file.scope)) return stop();
-      file.action ??= action;
+      if (file.action) return;
+      if (action === 'photos' || action === 'video') {
+        if (!canSwitch) return;
+        // Flutter reads this same grant-scoped choice when the real gallery
+        // is ready, including if the user reloads again before handoff.
+        sessionStorage.setItem('private.mode.'+file.scope,action === 'photos' ? 'photo' : 'video');
+      }
+      file.action = action;
     }
-    const [project,uid,login,id] = JSON.parse(file.scope);
+    const [project,uid,login] = JSON.parse(file.scope);
+    const owner = {project,uid,login};
+    function ownerPortrait() {
+      if (!profile.isOwner || early !== file || !current(file.scope)) return null;
+      const rows = window.hauauOwnedFavoriteRows?.(project,uid,login,id);
+      if (!rows) return null;
+      const row = JSON.parse(rows)[0];
+      if (row?.id === id && row.userId === uid && row.isPublic === false) {
+        return row.avatarImageUrl || row.imageUrls?.find(Boolean) || null;
+      }
+      return null;
+    }
     const controls = window.hauauFeedControls({
       rich:true, signal:file.events.signal, onTool,
-      account:() => JSON.stringify({project,uid,login}),
-      portrait:image => { image.hidden = true; }
+      account:() => JSON.stringify(owner),
+      portrait(image) {
+        image.hidden = true;
+        if (!profile.isOwner) return;
+        const valid = () => early === file && shell === outer && current(file.scope);
+        let last;
+        file.refreshOwnerPortrait = () => {
+          if (!valid()) return;
+          // Either the current grant or Home's exact owner-row subscription
+          // has verified the thumbnail. An explicit null withdraws its pixels.
+          const revision = homePortraitRevision !== undefined ? homePortraitRevision :
+            'ownerPortraitRevision' in profile ? profile.ownerPortraitRevision : file.portraitRevision;
+          if (revision !== undefined) {
+            if (last === revision) return;
+            const src = window.hauauCachedOwnerPortrait?.(owner,revision);
+            // The thumbnail reader and its source can become ready after the video.
+            last = src || revision === null ? revision : undefined;
+            image.hidden = !src;
+            if (src) { image.decoding = 'sync'; image.src = src; }
+            else image.removeAttribute('src');
+            return;
+          }
+          // Older grants have no thumbnail revision. Only a live owner row
+          // can supply it. Auth or the running list worker may settle later.
+          const url = valid() ? ownerPortrait() : null;
+          if (url === last) return;
+          last = url;
+          image.hidden = true;
+          image.removeAttribute('src');
+          image.dataset.photoUrl = url || '';
+          if (!url) return;
+          const stillCurrent = () => valid() && last === url && ownerPortrait() === url;
+          window.hauauPrepareOwnerPortrait?.(owner,id,url,stillCurrent,true).then(src => {
+            if (src && stillCurrent()) { image.src = src; image.hidden = false; }
+          }).catch(() => {});
+        };
+        file.refreshOwnerPortrait();
+      }
     });
     const row = {id,firstName:profile.name,shortBio:[profile.bio,profile.greeting].filter(Boolean).join('\n')};
-    controls.drawCaption(panel,row,true);
-    controls.drawToolbar(outer,row,file.video,
-      profile.media.some(item=>item.type==='image') && profile.media.some(item=>item.type==='video'));
+    window.hauauReloadCard.draw(outer,panel,row,controls,file.video,true,(target,avatar) =>
+      controls.drawRail(target,avatar,id,true,{
+        ...rail, privateVisitor:true, heartKnown:typeof rail?.liked === 'boolean',
+        favoriteSelected:profile.favorite === true,
+        labels:{...labels, likeListing:labels.likeListing || '', unlikeListing:labels.likeListing || ''}
+      },false),canSwitch);
     outer.querySelector('[data-home-menu]').onclick = () => onTool('menu');
-    controls.drawRail(panel,row,id,true,{
-      favoriteSelected:profile.favorite === true,
-      labels:{...labels, likeListing:labels.likeListing || '', unlikeListing:labels.likeListing || ''}
-    },false);
-    document.body.append(outer);
-    performance.mark('hauau-private-gallery-ready');
-    window.hauauHeroMedia?.reveal();
+    if (!outer.isConnected) document.body.append(outer);
+
+    let presenting = false;
+    const present = () => {
+      if (presenting || file.presented) return;
+      presenting = true;
+      window.hauauReloadCard.present(panel,file.video ? file.element : null,file.video && !frameReady,() => {
+        presenting = false;
+        return early === file && shell === outer && outer.isConnected && current(file.scope) &&
+          (!file.video || (file.element.readyState >= 2 && !file.element.seeking));
+      },() => {
+        file.presented = true;
+        releaseHomeFrame?.();
+        performance.mark('hauau-private-gallery-ready');
+      });
+    };
+    if (frameReady) present();
+    else whenMediaReady(file,present);
   }
   function resume(data) {
     if (!saved) return;
-    if (data.stop || !current(saved.scope) || !data.profile ||
-        (window.privateHomeAvatar?.() && data.profile.favorite !== true)) return stop();
+    if (data.homeWaiting) { releaseHomeFrame?.(); return; }
+    if (data.stop || !current(saved.scope) || !data.profile) {
+      if (read(sessionStorage,portraitMarker)?.scope === saved.scope) sessionStorage.removeItem(portraitMarker);
+      return stop();
+    }
+    const wanted = sessionStorage.getItem('private.mode.'+saved.scope);
+    if ((wanted === 'photo' || wanted === 'video') && (wanted === 'video') !== saved.video &&
+        data.profile.media.some(item=>item.type===(wanted === 'video' ? 'video' : 'image'))) return stop();
+    // The verified passwordless flag uses the same server predicate as the
+    // directory. A protected direct-link grant alone does not list a Home card.
+    if (window.privateHomeAvatar?.() && data.profile.isOwner !== true && data.profile.favorite !== true &&
+        data.profile.passwordless !== true) return stop();
+    const hadFile = !!restoredProfile;
+    restoredProfile = data;
+    // While an old worker supplies the rail, the file check can finish
+    // before its initial reply reaches this page. Start that first file.
+    if (data.homeCheck === 'confirmed' && hadFile) {
+      fileConfirmation?.resolve();
+      fileConfirmation = null;
+      return;
+    }
+    if (data.homeCheck === 'checking') {
+      let resolve;
+      const promise = new Promise(done => { resolve = done; });
+      fileConfirmation = {promise,resolve};
+    }
+    if (data.profile.isOwner) rememberOwner(saved.scope);
     const file = early = medium(saved.scope,saved.key,saved.generation,data.url,saved.video);
+    const first = data.profile.media[0];
+    if (data.profile.isOwner === true && first?.type === 'image') {
+      file.portraitRevision = portraitRevision(saved.scope,data.sourceRevision,first.key) ?? undefined;
+    }
     file.events = new AbortController();
-    const ready = () => {
-      if (!file.video || (file.element.readyState>=2 && !file.element.seeking && !file.element.paused)) {
-        controlsReady.then(() => show(file,data.profile));
-      }
-    };
     file.element.addEventListener('error',()=>{if (early===file) stop();},{once:true,signal:file.events.signal});
-    if (file.video) {
-      for (const event of ['loadeddata','seeked','playing']) file.element.addEventListener(event,ready,{signal:file.events.signal});
-    } else file.element.decode().then(ready,()=>{if (early===file) stop();});
-    if (file.video) ready();
+    controlsReady.then(() => {
+      if (early !== file || !current(file.scope)) return;
+      const params = new URLSearchParams(location.hash.split('?')[1]);
+      if (!data.profile.isOwner || params.get('view') !== 'owner' || params.get('from') === 'favorites') {
+        show(file,data.profile,data.rail);
+        return;
+      }
+      // A direct owner-detail visit can already have its own active owner surface.
+      let checking = false;
+      whenMediaReady(file,() => {
+        if (checking || file.ownerHandoff || shell) return;
+        checking = true;
+        window.hauauReloadCard.decodedFrame(file.video ? file.element : null,() => {
+          checking = false;
+          if (early !== file || !current(file.scope) || (file.video && file.element.seeking)) return;
+          file.ownerHandoff = window.hauauOwnerPhoto?.storageSurface(file.scope,file.element,file.video,data.profile.name,
+            {...data.rail,privateVisitor:true,favoriteSelected:data.profile.favorite === true});
+          if (!file.ownerHandoff) {
+            window.hauauOwnerPhoto?.useGalleryFile?.(file.scope);
+            show(file,data.profile,data.rail,true);
+          }
+        });
+      });
+    });
   }
-  function mount(slot,scope,key,generation,url,video,labels,onAction,onError,onFrame) {
-    const reuse = early && early.scope===scope && early.key===key && early.generation===generation && early.url===url;
+  function mount(slot,scope,key,generation,url,video,labels,onAction,onError,onFrame,preview,covered = !!onFrame,active = true,proof = null,claimPreview = null) {
+    const reuse = active && early && early.scope===scope && early.key===key && early.generation===generation && early.url===url;
     // mount receives the URL only after the foreground grant and file check.
     const returning = video && pausedVideo?.scope === scope && pausedVideo.key === key &&
       pausedVideo.generation === generation && pausedVideo.url === url && !pausedVideo.element.error;
-    const file = reuse ? early : returning ? pausedVideo : medium(scope,key,generation,url,video);
+    const pending = preview && borrowed.get(preview);
+    const adopting = !!pending && proof && pending.proof === proof && pending.scope === scope &&
+      pending.key === key && pending.generation === generation && pending.url === url;
+    const prepared = !reuse && !adopting && !returning && proof && claimPreview && preview?.src === url &&
+      (video ? preview.readyState >= 2 && !preview.seeking : preview.naturalWidth > 0);
+    const file = reuse ? early : adopting ? pending : returning ? pausedVideo : prepared ?
+      {scope,key,generation,url,video,element:preview} : medium(scope,key,generation,url,video,preview,active);
+    let claimed = false;
+    if (file === pending) borrowed.delete(preview);
+    file.proof = proof;
     if (file === pausedVideo) pausedVideo = null;
-    else if (video) dropVideo();
+    else if (video && pausedVideo) {
+      pausedVideo.element.removeAttribute('src');
+      pausedVideo.element.load();
+      pausedVideo = null;
+    }
     file.labels = labels;
     const el = file.element, listeners = new AbortController();
+    let ready = false;
+    function setActive(next) {
+      active = next;
+      if (!active && video) {
+        saveVideo(file);
+        el.pause();
+      } else if (active && el.parentNode === slot) {
+        live = file;
+        const connection = read(sessionStorage,marker);
+        if (connection?.scope === scope) {
+          // A reload will revalidate this hint. A standby file never replaces it.
+          const homeFile = {scope,key,generation,video,labels,hash:globalThis.location?.hash};
+          sessionStorage.setItem(marker,JSON.stringify({...connection,key,generation,homeFile}));
+          if (ready && globalThis.location && current(scope)) { selectedPreview = homeFile; trackHome(homeFile); }
+        }
+        if (video && (el.paused || el.ended)) el.play().catch(() => {});
+      }
+    }
     el.addEventListener('error',onError,{signal:listeners.signal});
     const observer = new ResizeObserver(() => {
       if (!slot.isConnected || slot.clientWidth === 0 || slot.clientHeight === 0) return;
       observer.disconnect();
       if (reuse && early !== file) return;
-      if (live && live !== file && live.video) live.element.pause();
-      if (reuse && shell) {
-        shell.setAttribute('data-handoff','');
-        shell.dispatchEvent(new Event('hauau-avatar-handoff'));
+      if (prepared && !(claimed = claimPreview())) return;
+      if (active && live && live !== file && live.video) {
+        saveVideo(live);
+        live.element.pause();
       }
-      live = file;
       if (early === file) { file.events.abort(); early = null; }
       if (el.isConnected && slot.moveBefore) slot.moveBefore(el,null);
       else slot.append(el);
-      if (video && el.paused) el.play().catch(() => {});
+      if ((reuse || returning) && video && el.readyState >= 1) {
+        const seconds = preview?.readyState >= 2 && !preview.seeking
+          ? preview.currentTime : el.currentTime;
+        const seek = resumeTime(seconds,el.duration);
+        if (el.ended || Math.abs(el.currentTime - seek) > .05) el.currentTime = seek;
+      }
+      setActive(active);
+      const restoringFrame = active && saved?.scope === scope && !file.presented;
       if (onFrame) {
         const presented = () => {
           if (listeners.signal.aborted || el.parentNode !== slot) return;
+          ready = true;
           el.style.opacity = '';
+          if (active && globalThis.location && current(scope)) {
+            selectedPreview = {scope,key,generation,video,labels,hash:location.hash};
+            trackHome(selectedPreview);
+          }
+          const action = active && saved ? finishForeground(scope,file) : '';
           onFrame();
+          if (action && current(scope)) onAction(action);
         };
         // The authorized swipe frame underneath stays visible until this
         // element has actually presented, including a buffered video.
-        el.style.opacity = '0';
-        if (!video) el.decode().then(presented, () => {});
-        else if (el.requestVideoFrameCallback) el.requestVideoFrameCallback(presented);
+        if (covered && !reuse && !adopting && !prepared) el.style.opacity = '0';
+        if (!video) el.decode().then(() => {
+          if (listeners.signal.aborted || el.parentNode !== slot) return;
+          el.style.opacity = '';
+          if (restoringFrame) presented();
+          else requestAnimationFrame(presented);
+        }, () => {});
+        else if (restoringFrame) {
+          // A render-blocked document cannot deliver a compositor callback.
+          // Keep the startup card until the adopted decoder has actual pixels.
+          let checking = false;
+          const check = () => {
+            if (checking || ready || listeners.signal.aborted || el.readyState < 2 || el.seeking) return;
+            checking = true;
+            window.hauauReloadCard.decodedFrame(el,() => {
+              checking = false;
+              if (el.readyState >= 2 && !el.seeking) presented();
+            });
+          };
+          for (const event of ['loadeddata','seeked','playing'])
+            el.addEventListener(event,check,{signal:listeners.signal});
+          check();
+        } else if (el.requestVideoFrameCallback) {
+          const frame = () => {
+            if (el.seeking) el.addEventListener('seeked',queue,{once:true,signal:listeners.signal});
+            else presented();
+          };
+          const queue = () => el.requestVideoFrameCallback(frame);
+          queue();
+        }
         else if (el.readyState >= 2 && !el.seeking) requestAnimationFrame(presented);
         else el.addEventListener('loadeddata',presented,{once:true,signal:listeners.signal});
       }
-      if (file.ownerHandoff) file.action = file.ownerHandoff(true);
-      if (saved) stop();
+      const action = saved && active && ((reuse && !restoringFrame) || !onFrame) ? finishForeground(scope,file) : '';
       if (video ? el.error : el.complete && !el.naturalWidth) onError();
-      if (file.action && current(scope)) onAction(file.action);
+      if (action && current(scope)) onAction(action);
     });
     observer.observe(slot);
-    return () => {
+    return foreground => {
+      if (typeof foreground === 'boolean') return setActive(foreground);
       observer.disconnect();
       listeners.abort();
+      if (prepared && !claimed) return;
       el.style.opacity = '';
       if (live === file) { saveVideo(file); live = null; }
       if (video) el.pause();
       el.remove();
-      if (video && !el.error && navigator.onLine && window.hauauPrivateGalleryConnection.owns(scope)) {
-        dropVideo();
-        pausedVideo = file;
+      if (!el.error && navigator.onLine && window.hauauPrivateGalleryConnection.owns(scope)) {
+        if (video) {
+          if (pausedVideo && pausedVideo !== file) {
+            pausedVideo.element.removeAttribute('src');
+            pausedVideo.element.load();
+          }
+          pausedVideo = file;
+        } else if (file.proof && el.naturalWidth > 0) {
+          if (pausedPhoto && pausedPhoto !== file) pausedPhoto.element.removeAttribute('src');
+          pausedPhoto = file;
+        }
       }
     };
   }
   window.hauauPrivateGalleryStart = {
-    mount,dropVideo,
-    dismiss(id) { if (saved && JSON.parse(saved.scope)[3] === id) stop(); },
+    mount,dropVideo,takeSwipe,releaseSwipe,finishForeground,ownsSwipe:element => borrowed.has(element),
+    refreshOwnerPortrait: () => early?.refreshOwnerPortrait?.(),rememberOwner,
+    portraitRevision,
+    rememberPortrait(scope,source,cover,revision) {
+      if (!current(scope) || !source || !/^[a-f0-9]{64}$/.test(cover) || !/^[a-f0-9]{64}$/.test(revision)) return false;
+      // One tab, one last displayed owner portrait. Keep only the two hashes
+      // and the live revision, never its original address or additional pixels.
+      try { sessionStorage.setItem(portraitMarker,JSON.stringify({scope,source,cover,revision})); return true; }
+      catch (_) { return false; }
+    },
+    ownerHomePortrait(viewer,id,revision,pending) {
+      if (!saved || window.privateHomeAvatar?.() !== id || !current(saved.scope)) return;
+      const [project,uid,login,avatar] = JSON.parse(saved.scope);
+      if (id !== avatar || viewer !== JSON.stringify({project,uid,login})) return;
+      if (pending && homePortraitRevision === undefined) return;
+      homePortraitRevision = pending ? null : revision;
+      early?.refreshOwnerPortrait?.();
+    },
+    selectHomePreview(file,element) {
+      if (!current(file.scope)) return;
+      trackHome(file);
+      const hint = {...file,hash:location.hash};
+      selectedPreview = file.video && element && typeof WeakRef === 'function'
+        ? {...hint,player:new WeakRef(element)} : hint;
+      const connection = read(sessionStorage,marker);
+      if (connection?.scope === file.scope) {
+        const previous = connection.homeFile;
+        if (previous?.scope === file.scope && previous.hash === location.hash &&
+            previous.key === file.key && previous.generation === file.generation && previous.video === file.video &&
+            connection.key === file.key && connection.generation === file.generation &&
+            JSON.stringify(previous.labels) === JSON.stringify(file.labels)) return;
+        sessionStorage.setItem(marker,JSON.stringify({...connection,key:file.key,generation:file.generation,homeFile:hint}));
+      }
+    },
+    restoringHome(id) { return !!saved && window.privateHomeAvatar?.() === id && JSON.parse(saved.scope)[3] === id; },
+    dismiss(id,homeOnly = false) {
+      // Home can prepare behind a favorite detail for this same avatar.
+      // Only its own route may dismiss the Home startup surface.
+      if (homeOnly && !['','#','#/','#/home'].includes(location.hash.split('?')[0])) return;
+      if (selectedPreview && JSON.parse(selectedPreview.scope)[3] === id) {
+        window.hauauPrivateGalleryConnection.leaveHome?.(selectedPreview.scope);
+        selectedPreview = null;
+      }
+      if (saved && JSON.parse(saved.scope)[3] === id) stop();
+      else if (visibleOwner && JSON.parse(visibleOwner)[3] === id) releaseOwner();
+    },
+    get hasLiveHomeFile() {
+      return restoredProfile?.homeCheck === 'checking' || restoredProfile?.homeCheck === 'confirmed';
+    },
     get pending() {
       // The owner renderer mounts the same verified file in its own shell.
       // Let that complete frame release the paint fence before Flutter adopts it.
-      return !!saved && !shell && !early?.element.closest('#home-start[data-owner-avatar]');
+      return !!saved && !early?.presented && !early?.element.closest('#home-start[data-owner-avatar]');
     }
   };
   window.addEventListener('offline', () => dropVideo());
   window.addEventListener('pagehide', () => dropVideo());
-  function invalidate() { if (saved && !current(saved.scope)) stop(); }
+  function releaseOwner() {
+    const scope = visibleOwner;
+    visibleOwner = null;
+    if (scope && window.hauauPrivateGalleryConnection.owns?.(scope)) window.hauauPrivateGalleryConnection.end();
+  }
+  function leaveStart() {
+    if (!saved) return releaseOwner();
+    saveVideo(early);
+    stop();
+  }
+  function invalidate() {
+    if (selectedPreview && !current(selectedPreview.scope)) {
+      window.hauauPrivateGalleryConnection.leaveHome?.(selectedPreview.scope);
+      selectedPreview = null;
+    }
+    if (saved && !current(saved.scope)) leaveStart();
+    else if (!saved && visibleOwner && !current(visibleOwner)) releaseOwner();
+    else early?.refreshOwnerPortrait?.();
+  }
+  // Flutter can replace the hash through the History API without hashchange.
+  window.navigation?.addEventListener('currententrychange',invalidate);
+  window.addEventListener('hauau-start-tab',leaveStart);
   for (const event of ['hashchange','storage','offline','hauau-avatar-viewer']) window.addEventListener(event,invalidate);
   window.addEventListener('pagehide',event => {
-    const file = live || early, markerData = read(sessionStorage,marker);
-    if (!event.persisted && !file && saved && current(saved.scope)) {
-      sessionStorage.setItem(checkpoint,JSON.stringify(saved));
+    const markerData = read(sessionStorage,marker);
+    if (event.persisted || !markerData) return;
+    function visible(file) {
+      const el = file?.element;
+      if (!el?.isConnected || el.style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight &&
+        (file.video ? el.readyState >= 2 && !el.seeking : el.naturalWidth > 0);
+    }
+    let file = live || early;
+    if (!visible(file)) file = null;
+    const player = selectedPreview?.player?.deref();
+    if (player && selectedPreview.scope === markerData.scope && selectedPreview.hash === location.hash &&
+        current(selectedPreview.scope) && (!file || file.scope !== selectedPreview.scope ||
+          file.key !== selectedPreview.key || file.generation !== selectedPreview.generation)) {
+      const preview = {...selectedPreview,element:player};
+      if (visible(preview)) file = preview;
+    }
+    if (!file) {
+      const preview = selectedPreview?.scope === markerData.scope ? selectedPreview : markerData.homeFile;
+      const sameRoute = preview?.hash ? preview.hash === location.hash : location.hash === '#/home';
+      if (sameRoute && preview?.scope === markerData.scope && current(preview.scope)) file = preview;
+    }
+    if (!file && saved?.scope === markerData.scope && current(saved.scope)) {
+      sessionStorage.setItem(checkpoint,JSON.stringify({...saved,at:Date.now()}));
       return;
     }
-    if (event.persisted || !file || !markerData || markerData.scope!==file.scope || !current(file.scope)) return;
-    const el = file.element, rect = el.getBoundingClientRect();
-    if (!el.isConnected || !rect.width || !rect.height || rect.bottom<=0 || rect.top>=innerHeight ||
-        (file.video ? el.readyState<2 : !el.naturalWidth)) return;
+    if (!file || markerData.scope !== file.scope || !current(file.scope)) return;
     // The profile view may have released its own navigation hint. Record only
     // the still signed-in viewer that actually presented this private file.
     const viewer = JSON.parse(window.hauauAvatarViewer?.() || 'null');
@@ -223,7 +612,7 @@
       if (prior && (prior.uid !== viewer.uid || prior.login !== viewer.login)) return;
       localStorage.setItem(loginKey,JSON.stringify({...viewer,member:true}));
     }
-    saveVideo(file);
+    if (file.element) saveVideo(file);
     const nav = document.querySelector('.hauau-start-nav');
     const bottom = nav?.getBoundingClientRect().height || 0;
     const {scope,key,generation,video} = file;
@@ -231,29 +620,105 @@
       hash:location.hash,labels:file.labels || saved?.labels,layout:{bottom},at:Date.now()}));
   });
   try {
-    if (!saved || performance.getEntriesByType('navigation')[0]?.type !== 'reload' || !saved.layout || !saved.labels || saved.hash !== location.hash ||
-        Date.now()-saved.at < 0 || Date.now()-saved.at > 5000 || !current(saved.scope) ||
-        !window.hauauPrivateGalleryConnection.resume(saved.scope,saved.name,saved.key,saved.generation,resume)) {
+    // A discarded document can lose its final pagehide. This is only a file
+    // lookup: the worker still verifies this login, grant and generation.
+    const reloading = performance.getEntriesByType('navigation')[0]?.type === 'reload';
+    const age = Date.now() - saved?.at;
+    if (!reloading || !saved?.layout || !saved.labels || saved.hash !== location.hash ||
+        !(age >= 0 && age <= 5000) || !current(saved.scope)) saved = null;
+    if (!saved && reloading) {
+      const markerData = read(sessionStorage,marker), last = markerData?.homeFile;
+      const sameRoute = last?.hash ? last.hash === location.hash : location.hash === '#/home';
+      if (sameRoute && last?.labels && last.scope === markerData.scope && last.key === markerData.key &&
+          last.generation === markerData.generation && current(last.scope)) {
+        saved = {...last,name:markerData.name,hash:location.hash,at:Date.now(),layout:{bottom:64}};
+      }
+    }
+    const ownerResume = !!saved && wasOwner(saved.scope);
+    const home = !!saved && !!window.privateHomeAvatar?.();
+    if (!saved || !window.hauauPrivateGalleryConnection.resume(saved.scope,saved.name,saved.key,saved.generation,
+        resume,ownerResume,ownerResume,home)) {
       saved = null;
     } else {
-      // Start the existing control font while the server checks the grant.
-      // A decoded photo with invisible navigation is not a complete frame.
-      const font = document.createElement('link');
-      font.rel = 'preload';
-      font.as = 'font';
-      font.crossOrigin = 'anonymous';
-      font.href = 'assets/fonts/MaterialIcons-Regular.otf';
-      document.head.append(font);
+      if (home) {
+        // This promise coordinates drawing only. The worker supplies the
+        // private bytes and grant; a stored selection cannot display media.
+        window.hauauPrivateGalleryStart.homeFrame = new Promise(resolve => { releaseHomeFrame = resolve; });
+      }
+      const checkpointFile = saved;
+      window.hauauOwnerPhoto?.usePrivateFavorite?.(checkpointFile.scope);
+      window.hauauPrivateGalleryStart.takeNeighbor = async (viewer,avatar,revision,source) => {
+        const [project,uid,login,id,version] = JSON.parse(checkpointFile.scope);
+        if (saved !== checkpointFile || avatar !== id || version !== revision ||
+            viewer !== JSON.stringify({project,uid,login})) return '';
+        if (fileConfirmation) await fileConfirmation.promise;
+        const data = restoredProfile;
+        if (!data || saved !== checkpointFile || !current(checkpointFile.scope) ||
+            window.hauauAvatarViewer?.() !== viewer || data.sourceRevision !== source ||
+            data.profile.confirmedKey !== checkpointFile.key || data.profile.generation !== checkpointFile.generation) return '';
+        return JSON.stringify(data.profile);
+      };
       controlsReady = new Promise(resolve => {
-        const load = () => Promise.allSettled([
-          document.fonts.load('24px HauauMaterial'),
-          document.fonts.load('14px "Plus Jakarta Sans"')
-        ]).then(resolve);
-        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',load,{once:true});
-        else load();
+        const ready = () => {
+          if (!window.hauauReloadCard || !window.hauauFeedControls || !document.getElementById('home-intro')) return;
+          delete window.hauauPrivateGalleryStart.shellReady;
+          resolve();
+        };
+        // The card template is sufficient. Unrelated deferred list scripts can
+        // finish later without delaying a verified and already decoded medium.
+        if (document.readyState === 'loading') {
+          window.hauauPrivateGalleryStart.shellReady = ready;
+          document.addEventListener('DOMContentLoaded',() => window.hauauPrivateGalleryStart.shellReady?.(),{once:true});
+        } else ready();
       });
       // The live grant or the Flutter gate settles this request. A slow
       // confirmation must still be able to publish the authorized first frame.
     }
   } catch (_) { saved=null; }
+
+  // While Flutter restores public Home, the tab's existing private worker
+  // can confirm its last selected neighbour. This path paints no private UI.
+  try {
+    const hint = read(sessionStorage,marker);
+    if (saved || !hint?.key || !hint.generation || !navigator.onLine || location.hash !== '#/home' ||
+        performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
+    const [project,uid,login,id,version] = JSON.parse(hint.scope);
+    if (project !== config.options.projectId || !uid || !login || route() !== null) return;
+    const connection = window.hauauPrivateGalleryConnection;
+    let accept, result, ended = false, timer;
+    const ready = new Promise(resolve => { accept = resolve; });
+    function end() {
+      if (ended) return;
+      ended = true;
+      result = null;
+      clearTimeout(timer);
+      accept();
+      if (connection.owns(hint.scope)) connection.end();
+    }
+    const started = connection.resume(hint.scope,hint.name,hint.key,hint.generation,data => {
+      if (ended) return;
+      if (data.stop || !data.profile || !data.url || data.sourceRevision === undefined) {
+        result = null;
+        return end();
+      }
+      result = data;
+      clearTimeout(timer);
+      timer = setTimeout(end,10000);
+      accept();
+    },true,wasOwner(hint.scope));
+    if (!started) return;
+    if (!result && !ended) timer = setTimeout(end,2000);
+    window.hauauPrivateGalleryStart.takeNeighbor = async (viewer,avatar,revision,source) => {
+      const account = JSON.stringify({project,uid,login});
+      if (ended || avatar !== id || viewer !== account || revision !== version) return '';
+      await ready;
+      const valid = !ended && navigator.onLine && location.hash === '#/home' &&
+        window.hauauAvatarViewer?.() === account && connection.owns(hint.scope) &&
+        result?.sourceRevision === source && result.profile.confirmedKey === hint.key &&
+        result.profile.generation === hint.generation && result.profile.version === revision;
+      const response = valid ? JSON.stringify(result.profile) : '';
+      end();
+      return response;
+    };
+  } catch (_) { /* A missing worker follows the foreground access path. */ }
 })();

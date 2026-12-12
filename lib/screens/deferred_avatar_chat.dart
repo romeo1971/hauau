@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 
 import '../models/avatar_data.dart';
+import '../services/hero_media_preference.dart';
 import '../widgets/deferred_route.dart';
 import '../web/web_helpers.dart' as web;
 import '../widgets/chat_hero_video.dart';
 import '../services/owner_start_session.dart';
+import '../services/private_favorite_access.dart';
 import '../services/public_avatar_service.dart';
 import 'explore_screen.dart';
 import 'private_avatar_screen.dart' show PrivateFeedPreview;
@@ -18,37 +20,52 @@ String ownerFeedPath(String id) => Uri(
   queryParameters: {'view': 'owner'},
 ).toString();
 
-String favoriteFeedPath(String id, {bool owned = false}) => Uri(
-  pathSegments: ['', 'feed', id],
-  queryParameters: {if (owned) 'view': 'owner', 'from': 'favorites'},
-).toString();
-
-/// A tapped favorite can supply its already visible public row while the
-/// direct feed attaches its own revision and playback listener.
+/// A tapped favorite can supply its visible row while the detail listener attaches.
 typedef FavoriteFeedOpening = ({
   OwnerLogin owner,
   String id,
   AvatarData? Function(String id) visibleRow,
 });
 
+extension OwnerFavoriteOpening on FavoriteFeedOpening {
+  List<AvatarData>? privateOwnerRows(String avatarId, OwnerLogin? viewer) {
+    if (owner != viewer || avatarId != id || web.browserIsOffline) return null;
+    final row = visibleRow(id);
+    if (row == null || row.id != id || row.isPublic == true) return null;
+    return row.ownerFeed(owner.uid, 0, includePrivate: true);
+  }
+}
+
+typedef _FavoriteRouteTransfer = ({
+  FavoriteFeedOpening? opening,
+  PrivateFeedPreview? frame,
+  FavoriteGrantHandoff access,
+  FavoriteSwipeMode? media,
+});
+
 Route<void> publicFeedRoute(RouteSettings settings, String id) {
   final args = settings.arguments;
+  final transfer = args is _FavoriteRouteTransfer ? args : null;
   final swipe =
-      args is ({FavoriteFeedOpening? opening, PrivateFeedPreview frame}) &&
-          args.frame.id == id &&
-          args.frame.owner == currentOwnerLogin()
-      ? args
+      transfer != null &&
+          transfer.access.owner == currentOwnerLogin() &&
+          transfer.access.target == id
+      ? transfer
       : null;
+  if (transfer != null && swipe == null) {
+    transfer.frame?.finishSwipe();
+    transfer.access.release();
+  }
   final opening = swipe?.opening ?? args;
   final ownerPreview =
       Uri.parse(settings.name ?? '').queryParameters['view'] == 'owner';
   final screen = ExploreScreen(
     initialAvatarId: id,
     publicEntry: true,
-    fromFavorites:
-        Uri.parse(settings.name ?? '').queryParameters['from'] == 'favorites',
     ownerPreview: ownerPreview,
     favoriteSwipeFrame: swipe?.frame,
+    favoriteAccessHandoff: swipe?.access,
+    favoriteSwipeMode: swipe?.media,
     ownerCard:
         ownerPreview &&
             opening is OwnerCardVisit &&

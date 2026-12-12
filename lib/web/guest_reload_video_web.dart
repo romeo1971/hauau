@@ -1,4 +1,5 @@
 import 'avatar_start_slot_web.dart';
+import 'list_video_frame_web.dart';
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
@@ -13,7 +14,29 @@ external JSFunction? _attachSwipePreview(
   web.HTMLElement slot,
   JSString login,
   JSBoolean? photos,
+  JSString? handoffPhoto,
 );
+
+@JS('hauauReadyFavoritePhoto')
+external web.HTMLImageElement? _readyFavoritePhoto(
+  JSString id,
+  JSString login,
+  JSString url,
+);
+
+Widget? favoritePhotoHandoff(String id, String login, String url) {
+  if (!globalContext.has('hauauReadyFavoritePhoto') ||
+      _readyFavoritePhoto(id.toJS, login.toJS, url.toJS) == null) {
+    return null;
+  }
+  return _FavoriteSwipePreview(
+    key: ValueKey((id, login, url)),
+    id: id,
+    login: login,
+    photos: true,
+    handoffPhoto: url,
+  );
+}
 
 Widget? favoriteSwipePreview(String id, String login, bool? photos) =>
     globalContext.has('hauauFavoriteSwipePreview')
@@ -31,22 +54,42 @@ class _FavoriteSwipePreview extends StatefulWidget {
     required this.id,
     required this.login,
     required this.photos,
+    this.handoffPhoto,
   });
   final String id, login;
   final bool? photos;
+  final String? handoffPhoto;
   @override
   State<_FavoriteSwipePreview> createState() => _FavoriteSwipePreviewState();
 }
 
 class _FavoriteSwipePreviewState extends State<_FavoriteSwipePreview> {
   static final _previews = Expando<_FavoriteSwipePreviewState>();
-  final _viewKey = GlobalKey();
+  late final GlobalKey _viewKey;
   web.HTMLElement? _element;
   JSFunction? stop;
   bool _adopted = false;
 
-  static GlobalKey? takeVideoSlot(web.HTMLVideoElement video) {
-    final slot = video.parentElement;
+  @override
+  void initState() {
+    super.initState();
+    final url = widget.handoffPhoto;
+    final slot = url == null
+        ? null
+        : _readyFavoritePhoto(
+            widget.id.toJS,
+            widget.login.toJS,
+            url.toJS,
+          )?.parentElement;
+    final previous = _takeSlot(slot);
+    _viewKey = previous ?? GlobalKey();
+    if (previous != null && slot != null) _attach(slot as web.HTMLElement);
+  }
+
+  static GlobalKey? takeVideoSlot(web.HTMLVideoElement video) =>
+      _takeSlot(video.parentElement);
+
+  static GlobalKey? _takeSlot(web.Element? slot) {
     if (slot == null) return null;
     final preview = _previews[slot];
     if (preview == null || !preview.mounted || preview._adopted) return null;
@@ -54,6 +97,18 @@ class _FavoriteSwipePreviewState extends State<_FavoriteSwipePreview> {
     preview.stop?.callAsFunction(null, true.toJS);
     preview.stop = null;
     return preview._viewKey;
+  }
+
+  void _attach(web.HTMLElement slot) {
+    _element = slot;
+    _previews[slot] = this;
+    stop = _attachSwipePreview(
+      widget.id.toJS,
+      slot,
+      widget.login.toJS,
+      widget.photos?.toJS,
+      widget.handoffPhoto?.toJS,
+    );
   }
 
   @override
@@ -64,22 +119,121 @@ class _FavoriteSwipePreviewState extends State<_FavoriteSwipePreview> {
           tagName: 'div',
           hitTestBehavior: PlatformViewHitTestBehavior.transparent,
           onElementCreated: (node) {
-            if (!mounted) return;
-            final slot = _element = node as web.HTMLElement;
-            _previews[slot] = this;
-            stop = _attachSwipePreview(
-              widget.id.toJS,
-              slot,
-              widget.login.toJS,
-              widget.photos?.toJS,
-            );
+            if (mounted) _attach(node as web.HTMLElement);
           },
         );
+
   @override
   void dispose() {
-    if (_element case final slot?) _previews[slot] = null;
+    final slot = _element;
+    if (slot != null && identical(_previews[slot], this)) {
+      _previews[slot] = null;
+    }
     stop?.callAsFunction();
     super.dispose();
+  }
+}
+
+@JS('hauauWaitForUpcomingVideo')
+external JSPromise<web.HTMLVideoElement?> _waitForListVideo(
+  JSString id,
+  JSString url,
+  JSString? scope,
+);
+
+@JS('hauauAcceptedOwnerListVideo')
+external JSBoolean _ownerClipAllowed(
+  JSString viewer,
+  JSString id,
+  JSString url,
+  JSString scope,
+  JSString? preparedScope,
+);
+
+@JS('hauauAvatarViewer')
+external JSString? _viewer();
+String? _viewerKey() =>
+    globalContext.has('hauauAvatarViewer') ? _viewer()?.toDart : null;
+
+class _OwnerListClip {
+  _OwnerListClip(
+    this.viewer,
+    this.id,
+    this.url,
+    this.video,
+    this.release,
+    this.scope,
+  ) {
+    // An abandoned tap should not pin a decoded clip in the tab.
+    _expiry = Timer(const Duration(seconds: 8), finish);
+  }
+  final String viewer, id, url;
+  final web.HTMLVideoElement video;
+  bool released = false;
+  final VoidCallback? release;
+  final String? scope;
+  late final Timer _expiry;
+
+  void finish() {
+    if (released) return;
+    released = true;
+    if (identical(_ownerListClip, this)) _ownerListClip = null;
+    _expiry.cancel();
+    release?.call();
+  }
+}
+
+_OwnerListClip? _ownerListClip;
+int _ownerCapture = 0;
+
+Future<VoidCallback?> waitForUpcomingVideo(
+  String id,
+  String url,
+  VoidCallback? release, {
+  String? scope,
+}) async {
+  final viewer = _viewerKey();
+  final request = ++_ownerCapture;
+  var kept = false;
+  try {
+    if (viewer == null || !globalContext.has('hauauWaitForUpcomingVideo')) {
+      return null;
+    }
+    final video = await _waitForListVideo(
+      id.toJS,
+      url.toJS,
+      scope?.toJS,
+    ).toDart;
+    if (video == null ||
+        request != _ownerCapture ||
+        viewer != _viewerKey() ||
+        video.videoWidth == 0) {
+      return null;
+    }
+    if (!await waitForListVideoFrame(
+          video,
+          current: () => request == _ownerCapture && viewer == _viewerKey(),
+        ) ||
+        request != _ownerCapture ||
+        viewer != _viewerKey()) {
+      return null;
+    }
+    _ownerListClip?.finish();
+    final selected = _ownerListClip = _OwnerListClip(
+      viewer,
+      id,
+      url,
+      video,
+      release,
+      scope,
+    );
+    kept = true;
+    return selected.finish;
+  } catch (_) {
+    // If the decoder cannot present, retain the ordinary feed renderer.
+    return null;
+  } finally {
+    if (!kept) release?.call();
   }
 }
 
@@ -105,6 +259,29 @@ web.HTMLVideoElement? _player(String id, String url, String? scope) =>
 bool hasGuestReloadVideo(String id, String url, {String? scope}) =>
     _player(id, url, scope) != null;
 
+_OwnerListClip? _verifiedOwnerOpening(String id, String? scope) {
+  final opening = _ownerListClip;
+  if (opening == null ||
+      opening.id != id ||
+      (scope != '/home' && scope != id) ||
+      opening.viewer != _viewerKey() ||
+      !globalContext.has('hauauAcceptedOwnerListVideo')) {
+    return null;
+  }
+  return _ownerClipAllowed(
+        opening.viewer.toJS,
+        id.toJS,
+        opening.url.toJS,
+        scope!.toJS,
+        opening.scope?.toJS,
+      ).toDart
+      ? opening
+      : null;
+}
+
+String? ownerListVideoSource(String id, {String? scope}) =>
+    _verifiedOwnerOpening(id, scope)?.url;
+
 Widget? reloadHeroVideo(
   String id,
   String url, {
@@ -114,9 +291,14 @@ Widget? reloadHeroVideo(
   required bool active,
   required bool paused,
   required bool modeReady,
+  bool prepareNeighbor = false,
   required Widget fallback,
   required ValueChanged<bool> onPlayableChanged,
 }) {
+  final selected = privateChat || privateOwner
+      ? null
+      : _verifiedOwnerOpening(id, scope);
+  final opening = selected?.url == url ? selected : null;
   final video = privateChat
       ? (globalContext.has('hauauPrivateReloadPlayer')
             ? _findPrivate(id.toJS, url.toJS)
@@ -125,16 +307,18 @@ Widget? reloadHeroVideo(
       ? (globalContext.has('hauauOwnerPhoto')
             ? _findOwner(id.toJS, url.toJS)
             : null)
-      : _player(id, url, scope);
+      : _player(id, url, scope) ?? opening?.video;
   return video == null
       ? null
       : _GuestReloadVideo(
           key: ObjectKey(video),
           video: video,
           publicFeed: !privateChat && !privateOwner,
+          ownerOpening: opening,
           active: active,
           paused: paused,
           modeReady: modeReady,
+          prepareNeighbor: prepareNeighbor,
           fallback: fallback,
           onPlayableChanged: onPlayableChanged,
         );
@@ -145,15 +329,18 @@ class _GuestReloadVideo extends StatefulWidget {
     super.key,
     required this.video,
     required this.publicFeed,
+    this.ownerOpening,
     required this.active,
     required this.paused,
     required this.modeReady,
+    required this.prepareNeighbor,
     required this.fallback,
     required this.onPlayableChanged,
   });
   final web.HTMLVideoElement video;
   final bool publicFeed;
-  final bool active, paused, modeReady;
+  final _OwnerListClip? ownerOpening;
+  final bool active, paused, modeReady, prepareNeighbor;
   final Widget fallback;
   final ValueChanged<bool> onPlayableChanged;
 
@@ -166,13 +353,19 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
   web.HTMLElement? _slot;
   GlobalKey? _adoptedSwipeKey;
   web.ResizeObserver? _layout;
-  late final StreamSubscription<web.Event> _loaded, _error, _pause, _visibility;
+  late final StreamSubscription<web.Event> _loaded,
+      _playing,
+      _error,
+      _pause,
+      _visibility;
   bool? _playable;
   bool _visible = false;
   bool _slotReady = false;
-  web.HTMLCanvasElement? _handoffPicture;
-  int? _presentedFrame;
-  bool get _feedReload => widget.video.dataset['feedReload'] == 'true';
+  int? _neighborFrame;
+  Timer? _neighborDeadline;
+  bool _neighborAttempted = false;
+  bool get _feedReload =>
+      widget.video.getAttribute('data-feed-reload') == 'true';
   bool get _owns => _slot?.isSameNode(widget.video.parentNode) == true;
   bool get _play =>
       _visible && widget.active && !widget.paused && !web.document.hidden;
@@ -191,7 +384,12 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         _slotReady = true;
       }
     }
-    _loaded = video.onLoadedData.listen((_) => _report(true));
+    void ready(web.Event _) {
+      _report(true);
+    }
+
+    _loaded = video.onLoadedData.listen(ready);
+    _playing = video.onPlaying.listen(ready);
     _error = video.onError.listen((_) => _report(false));
     _visibility = web.document.onVisibilityChange.listen((_) => _sync());
     _pause = video.onPause.listen((_) {
@@ -200,24 +398,62 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         web.window.requestAnimationFrame(((num _) => _sync()).toJS);
       }
     });
-    if (video.error != null || video.readyState >= 2) {
-      scheduleMicrotask(() => _report(video.error == null));
+    if (_slotReady && video.error == null && video.readyState >= 2) {
+      // The adopted favorite already paints this exact decoder. A first
+      // fallback frame would cover its picture before the callback runs.
+      _playable = true;
+      scheduleMicrotask(() {
+        if (mounted && _playable == true) widget.onPlayableChanged(true);
+      });
+    } else {
+      _readDecoderState();
     }
+  }
+
+  void _readDecoderState() {
+    final video = widget.video;
+    final playable = video.error == null;
+    if ((playable && video.readyState < 2) || playable == _playable) return;
+    // The list can receive loadeddata before the element moves. On attachment
+    // or a mode change the decoder may already have recovered its current frame.
+    scheduleMicrotask(() => _report(video.error == null));
   }
 
   void _report(bool playable) {
     if (!mounted || playable == _playable) return;
     setState(() => _playable = playable);
+    if (playable) _sync();
     widget.onPlayableChanged(playable);
   }
 
   void _sync() {
     _slot?.style.visibility = widget.active && widget.modeReady ? '' : 'hidden';
-    if (!mounted || !_owns || !widget.modeReady) return;
+    if (!mounted || !_owns) return;
+    _readDecoderState();
     final video = widget.video;
-    if (!_play) {
+    if (!widget.modeReady ||
+        !widget.active ||
+        !_visible ||
+        web.document.hidden) {
+      _stopPreparingNeighbor();
+    }
+    if (!widget.modeReady) return;
+    if (!_neighborAttempted &&
+        widget.prepareNeighbor &&
+        widget.publicFeed &&
+        _visible &&
+        widget.active &&
+        widget.paused &&
+        !web.document.hidden &&
+        video.paused &&
+        video.readyState >= 2 &&
+        video.currentTime < .01 &&
+        video.has('requestVideoFrameCallback')) {
+      _prepareNeighbor(video);
+    }
+    if (!_play && _neighborFrame == null) {
       if (!video.paused) video.pause();
-    } else if (video.paused && video.error == null) {
+    } else if (_play && video.paused && video.error == null) {
       video.play().toDart.catchError((Object error) {
         if (mounted &&
             _owns &&
@@ -229,6 +465,47 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         return null;
       });
     }
+    if (_play && _slotReady) widget.ownerOpening?.finish();
+  }
+
+  void _prepareNeighbor(web.HTMLVideoElement video) {
+    _neighborAttempted = true;
+    // At playback time zero even HAVE_ENOUGH_DATA may still draw poster
+    // pixels. Prime this mounted neighbor and keep its first advancing frame.
+    final start = video.currentTime;
+    late final JSFunction presented;
+    presented = ((num _, JSObject metadata) {
+      if (!mounted || !_owns || _neighborFrame == null) return;
+      final time = metadata
+          .getProperty<JSNumber>('mediaTime'.toJS)
+          .toDartDouble;
+      if (time <= start) {
+        _neighborFrame = video.requestVideoFrameCallback(presented);
+        return;
+      }
+      _stopPreparingNeighbor();
+      _sync();
+    }).toJS;
+    _neighborFrame = video.requestVideoFrameCallback(presented);
+    _neighborDeadline = Timer(
+      const Duration(seconds: 1),
+      _stopPreparingNeighbor,
+    );
+    unawaited(
+      video.play().toDart.then<void>(
+        (_) {},
+        onError: (Object _) => _stopPreparingNeighbor(),
+      ),
+    );
+  }
+
+  void _stopPreparingNeighbor() {
+    final frame = _neighborFrame;
+    if (frame == null) return;
+    _neighborFrame = null;
+    _neighborDeadline?.cancel();
+    widget.video.cancelVideoFrameCallback(frame);
+    if (_owns && !_play) widget.video.pause();
   }
 
   void _attach(Object node) {
@@ -263,25 +540,13 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     // Keep the live picture in its original layer until Flutter has painted
     // the selected media mode and its destination has a real layout.
     if (shell != null && (!widget.modeReady || _playable == null)) return;
-    if (shell?.dataset['mediaChoice'] == 'video' && !widget.active) return;
-    // The public swipe preview already presents this decoded video. Covering
-    // it with a 2D copy changes the colours for one frame when the page settles.
-    if (!widget.publicFeed &&
-        shell == null &&
-        widget.active &&
-        !widget.paused &&
-        video.readyState >= 2 &&
-        video.videoWidth > 0) {
-      // Reparenting a video can invalidate its compositor layer even when
-      // the decoder is ready. Carry its exact current frame across that paint.
-      final picture = web.HTMLCanvasElement()
-        ..width = video.videoWidth
-        ..height = video.videoHeight;
-      picture.context2D.drawImage(video, 0, 0);
-      picture.style.cssText =
-          'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;z-index:1';
-      slot.appendChild(picture);
-      _handoffPicture = picture;
+    // A click on the visible reload cover precedes the matching Flutter
+    // build. Leave its paused picture in place while the selected photo loads.
+    final pendingMode = shell?.getAttribute('data-media-choice');
+    if (pendingMode == 'photos' ||
+        (shell != null && video.hasAttribute('data-awaiting-photo')) ||
+        (pendingMode == 'video' && !widget.active)) {
+      return;
     }
     if ((_feedReload || shell?.id == 'private-chat-start') &&
         slot.has('moveBefore') &&
@@ -310,25 +575,6 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
       }
     }
     _sync();
-    if (_handoffPicture != null) {
-      void uncover() {
-        _presentedFrame = null;
-        _handoffPicture?.remove();
-        _handoffPicture = null;
-      }
-
-      if (video.has('requestVideoFrameCallback')) {
-        _presentedFrame = video.requestVideoFrameCallback(
-          ((num _, JSObject _) => uncover()).toJS,
-        );
-      } else {
-        web.window.requestAnimationFrame(
-          ((num _) {
-            web.window.requestAnimationFrame(((num _) => uncover()).toJS);
-          }).toJS,
-        );
-      }
-    }
     setState(() {});
   }
 
@@ -352,13 +598,11 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
 
   @override
   void dispose() {
-    if (_presentedFrame case final id?) {
-      widget.video.cancelVideoFrameCallback(id);
-    }
-    _handoffPicture?.remove();
+    _stopPreparingNeighbor();
     WidgetsBinding.instance.removeObserver(this);
     _layout?.disconnect();
     _loaded.cancel();
+    _playing.cancel();
     _error.cancel();
     _pause.cancel();
     _visibility.cancel();
@@ -384,7 +628,10 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         ),
         Offstage(
           offstage:
-              (_feedReload || _owns) &&
+              (_owns ||
+                  (_feedReload &&
+                      (!widget.publicFeed ||
+                          widget.video.closest('#home-start') != null))) &&
               _playable == true &&
               widget.modeReady &&
               widget.active,

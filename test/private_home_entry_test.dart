@@ -2,6 +2,7 @@
 // ignore_for_file: depend_on_referenced_packages
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:firebase_storage/firebase_storage.dart';
@@ -20,11 +21,24 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:sunriza26/auth_gate.dart';
+import 'package:sunriza26/screens/auth_screen.dart';
 import 'package:sunriza26/screens/home_navigation_screen.dart';
 import 'package:sunriza26/screens/explore_screen.dart' show ExploreScreen;
+import 'package:sunriza26/screens/deferred_avatar_chat.dart'
+    show publicFeedRoute;
+import 'package:sunriza26/services/private_favorite_access.dart'
+    show FavoriteGrantHandoff;
+import 'package:sunriza26/services/hero_media_preference.dart';
+import 'package:sunriza26/screens/favorites_screen.dart' show FavoritesScreen;
+import 'package:sunriza26/models/avatar_data.dart';
+import 'package:sunriza26/services/public_avatar_service.dart';
+import 'package:sunriza26/screens/private_avatar_screen.dart'
+    show PrivateAvatarScreen;
 import 'package:sunriza26/screens/user_profile_public_screen.dart';
 import 'package:sunriza26/screens/user_profile_screen.dart';
 import 'package:sunriza26/services/auth_service.dart';
+import 'package:sunriza26/services/admin_navigation.dart';
 import 'package:sunriza26/services/avatar_service.dart';
 import 'package:sunriza26/widgets/app_drawer.dart';
 import 'package:sunriza26/services/account_profile_documents.dart';
@@ -62,6 +76,18 @@ class _LoginMetadata extends Fake implements UserMetadata {
   final DateTime? lastSignInTime;
 }
 
+class _FeedAuth extends _SignedOutAuth {
+  @override
+  User? currentUser;
+  @override
+  FirebaseApp get app => _AdminApp();
+
+  void signIn(User user) {
+    currentUser = user;
+    changes.add(user);
+  }
+}
+
 class _NewAdmin extends Fake implements User {
   _NewAdmin(
     this.email, {
@@ -72,6 +98,8 @@ class _NewAdmin extends Fake implements User {
   final DateTime? login;
   @override
   final bool emailVerified;
+  @override
+  bool get isAnonymous => false;
   @override
   final String uid;
   @override
@@ -115,6 +143,7 @@ class _LanguageSnapshot extends Fake
 class _HomeUser extends Fake
     with MockPlatformInterfaceMixin
     implements auth_platform.UserPlatform {
+  static DateTime? login;
   @override
   String get uid => 'new-profile-owner';
   @override
@@ -128,12 +157,16 @@ class _HomeUser extends Fake
   @override
   bool get isEmailVerified => true;
   @override
-  auth_platform.UserMetadata get metadata => _LoginMetadata();
+  auth_platform.UserMetadata get metadata => _LoginMetadata(login);
 }
 
 class _HomeAuth extends auth_platform.FirebaseAuthPlatform {
+  _HomeAuth({bool signedIn = true, DateTime? login})
+    : currentUser = signedIn ? _HomeUser() : null {
+    _HomeUser.login = login;
+  }
   @override
-  final currentUser = _HomeUser();
+  final _HomeUser? currentUser;
   @override
   auth_platform.FirebaseAuthPlatform delegateFor({required FirebaseApp app}) =>
       this;
@@ -150,10 +183,18 @@ class _HomeAuth extends auth_platform.FirebaseAuthPlatform {
       Stream.value(currentUser);
 }
 
+class _RestoringHomeAuth extends _HomeAuth {
+  @override
+  Stream<auth_platform.UserPlatform?> authStateChanges() =>
+      const Stream.empty();
+}
+
 class _HomeData extends store.FirebaseFirestorePlatform {
   bool cached = false, pending = false;
   int profileWatches = 0;
   int avatarQueries = 0;
+  final favoriteFilters = <List<dynamic>>[];
+  List<Map<String, dynamic>> favoriteRows = const [];
   final document = <String, dynamic>{
     'isOnboarded': false,
     'displayName': 'Ada',
@@ -203,7 +244,10 @@ class _HomeCollection extends store.CollectionReferencePlatform {
   final _HomeData backend;
   @override
   store.DocumentReferencePlatform doc([String? id]) {
-    expectSync(path, 'users');
+    if (path == 'avatars' && id == null) {
+      return _HomeDocument(backend, 'avatars/guest-discovery-cursor');
+    }
+    expectSync(path, anyOf('users', 'ghostWallets'));
     return _HomeDocument(backend, '$path/$id');
   }
 
@@ -214,6 +258,7 @@ class _HomeCollection extends store.CollectionReferencePlatform {
   };
   @override
   store.QueryPlatform where(List<List<dynamic>> conditions) {
+    if (path == 'avatars') backend.favoriteFilters.addAll(conditions);
     return this;
   }
 
@@ -224,7 +269,21 @@ class _HomeCollection extends store.CollectionReferencePlatform {
   Stream<store.QuerySnapshotPlatform> snapshots({
     bool includeMetadataChanges = false,
     required store.ListenSource listenSource,
-  }) => Stream.value(_NoAvatars());
+  }) => Stream.value(
+    _NoAvatars([
+      if (path == 'avatars')
+        for (final row in backend.favoriteRows)
+          store.DocumentSnapshotPlatform(
+            backend,
+            'avatars/${row['id']}',
+            row,
+            store.InternalSnapshotMetadata(
+              hasPendingWrites: false,
+              isFromCache: false,
+            ),
+          ),
+    ]),
+  );
 
   @override
   store.QueryPlatform limit(int limit) {
@@ -245,7 +304,8 @@ class _NoAvatars extends Fake
     with MockPlatformInterfaceMixin
     implements store.QuerySnapshotPlatform {
   @override
-  List<store.DocumentSnapshotPlatform> get docs => [];
+  final List<store.DocumentSnapshotPlatform> docs;
+  _NoAvatars([this.docs = const []]);
   @override
   store.SnapshotMetadataPlatform get metadata =>
       store.SnapshotMetadataPlatform(false, false);
@@ -254,6 +314,9 @@ class _NoAvatars extends Fake
 class _HomeDocument extends store.DocumentReferencePlatform {
   _HomeDocument(this.backend, String path) : super(backend, path);
   final _HomeData backend;
+  @override
+  store.CollectionReferencePlatform collection(String collectionPath) =>
+      _HomeCollection(backend, '$path/$collectionPath');
   @override
   Stream<store.DocumentSnapshotPlatform> snapshots({
     bool includeMetadataChanges = false,
@@ -286,6 +349,12 @@ class _HomeDocument extends store.DocumentReferencePlatform {
     );
     backend.writes.add(Map.of(data));
     if (backend.rejectWrite) throw StateError('offline');
+    // The test supplies pending/committed membership snapshots independently.
+    // The SDK's array transform is a write command, never snapshot data.
+    if (data['favoriteAvatarIds'] is FieldValue) {
+      await backend.writeAcknowledgement?.future;
+      return;
+    }
     backend.document.addAll(data);
     backend.updates.add(null);
     await backend.writeAcknowledgement?.future;
@@ -390,8 +459,425 @@ class _DelayedTranslations extends LocalizationService {
 }
 
 void main() {
+  test('only the explicit admin user view resumes Home for the same login', () {
+    const owner = (project: 'dev', uid: 'principal', login: 1000);
+    const later = (project: 'dev', uid: 'principal', login: 2000);
+    expect(canPreviewMemberHome(owner), isFalse);
+    setAdminUserView(owner, '1');
+    addTearDown(() => clearAdminUserView(owner));
+    expect(canPreviewMemberHome(owner), isTrue);
+    expect(canPreviewMemberHome(later), isFalse);
+    clearAdminUserView(owner);
+    expect(canPreviewMemberHome(owner), isFalse);
+  });
   TestWidgetsFlutterBinding.ensureInitialized();
+  for (final inHome in [true, false]) {
+    testWidgets(
+      'pending private card uses its host navigation (Home=$inHome)',
+      (tester) async {
+        setupFirebaseCoreMocks();
+        await Firebase.initializeApp();
+        auth_platform.FirebaseAuthPlatform.instance = _RestoringHomeAuth();
+        final navigator = GlobalKey<NavigatorState>();
+        await tester.pumpWidget(
+          ChangeNotifierProvider<LocalizationService>(
+            create: (_) => LocalizationService(),
+            child: MaterialApp(
+              navigatorKey: navigator,
+              home: const SizedBox.shrink(),
+            ),
+          ),
+        );
+        navigator.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => PrivateAvatarScreen(
+              id: 'private-test-card',
+              inHomeNavigation: inHome,
+              feedBuilder: (_) => throw StateError('access is still pending'),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
+        expect(find.byType(BackButton), inHome ? findsNothing : findsOneWidget);
+      },
+    );
+  }
+  testWidgets(
+    'a favorite route adopts the visible media tap and its one save only for the same login and card',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      final previous = auth_platform.FirebaseAuthPlatform.instance;
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      addTearDown(() => auth_platform.FirebaseAuthPlatform.instance = previous);
+      final owner = currentOwnerLogin()!;
+      const id = 'public-dog';
+      final access = FavoriteGrantHandoff(owner, id, const []);
+      addTearDown(access.release);
+      final ack = Completer<void>();
+      final sent = <bool>[];
+      final choice = HeroMediaChoice(false)..photos = true;
+      final writing = choice.persist((photos) {
+        sent.add(photos);
+        return ack.future;
+      });
+      final FavoriteSwipeMode media = (
+        choice: choice,
+        clip: 'clip',
+        saved: writing.then((_) => choice.confirmed),
+      );
+      ExploreScreen? detail;
+      await tester.pumpWidget(
+        Builder(
+          builder: (context) {
+            final route =
+                publicFeedRoute(
+                      RouteSettings(
+                        name: '/feed/$id?from=favorites',
+                        arguments: (
+                          opening: null,
+                          frame: null,
+                          access: access,
+                          media: media,
+                        ),
+                      ),
+                      id,
+                    )
+                    as PageRouteBuilder<void>;
+            detail =
+                route.pageBuilder(
+                      context,
+                      const AlwaysStoppedAnimation(1),
+                      const AlwaysStoppedAnimation(0),
+                    )
+                    as ExploreScreen;
+            return const SizedBox();
+          },
+        ),
+      );
+      expect(detail!.favoriteSwipeMode, same(media));
+      expect(detail!.favoriteSwipeMode!.choice.photos, true);
+      expect(detail!.favoriteSwipeMode!.choice.confirmed, false);
+      ack.complete();
+      expect(await media.saved, true);
+      expect(sent, [true]);
+      await tester.pumpWidget(
+        Builder(
+          builder: (context) {
+            final route =
+                publicFeedRoute(
+                      RouteSettings(
+                        name: '/feed/next?from=favorites',
+                        arguments: (
+                          opening: null,
+                          frame: null,
+                          access: access,
+                          media: media,
+                        ),
+                      ),
+                      'next',
+                    )
+                    as PageRouteBuilder<void>;
+            detail =
+                route.pageBuilder(
+                      context,
+                      const AlwaysStoppedAnimation(1),
+                      const AlwaysStoppedAnimation(0),
+                    )
+                    as ExploreScreen;
+            return const SizedBox();
+          },
+        ),
+      );
+      expect(detail!.favoriteSwipeMode, isNull);
+    },
+  );
   late final homeBackend = _HomeData();
+  test(
+    'a fresh favorites page queries only selected IDs of the signed-in owner',
+    () async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      store.FirebaseFirestorePlatform.instance = homeBackend;
+      final owner = currentOwnerLogin()!;
+      final ids = ['own', 'public', 'foreign', 'deleting'];
+      homeBackend.favoriteFilters.clear();
+      homeBackend.favoriteRows = [
+        for (final id in [...ids, 'another-page'])
+          {
+            'id': id,
+            'firstName': id,
+            'userId': id == 'foreign' ? 'other' : owner.uid,
+            'isPublic': id == 'public',
+            'deleting': id == 'deleting',
+            'createdAt': 1000,
+            'updatedAt': 1000,
+          },
+      ];
+      addTearDown(() {
+        homeBackend.favoriteRows = const [];
+        homeBackend.favoriteFilters.clear();
+      });
+      final service = AvatarService();
+      final result = await service
+          .watchOwnedFavoriteRows(owner, ids, retainOnReload: false)
+          .first;
+      expect(result!.map((row) => row.id), ['own']);
+      expect(
+        homeBackend.favoriteFilters.any(
+          (f) => f[1] == '==' && f[2] == owner.uid,
+        ),
+        isTrue,
+      );
+      expect(
+        homeBackend.favoriteFilters.any(
+          (f) =>
+              f[1] == 'in' &&
+              f[2] is List &&
+              (f[2] as List).length == ids.length,
+        ),
+        isTrue,
+      );
+      final requests = homeBackend.favoriteFilters.length;
+      for (final page in [<String>[], List.generate(11, (i) => 'id$i')]) {
+        expect(
+          await service
+              .watchOwnedFavoriteRows(owner, page, retainOnReload: false)
+              .first,
+          isEmpty,
+        );
+      }
+      expect(homeBackend.favoriteFilters.length, requests);
+    },
+  );
+  testWidgets(
+    'Favorites keeps same-login rows read-only during a reconnect and discards a revoked profile',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      store.FirebaseFirestorePlatform.instance = homeBackend;
+      final rows = [
+        for (final (id, name, published) in [
+          ('published', 'Visible favorite', true),
+          ('own-private', 'Private favorite name', false),
+        ])
+          AvatarData.fromMap({
+            'id': id,
+            'userId': currentOwnerLogin()!.uid,
+            'firstName': name,
+            'isPublic': published,
+          }),
+      ];
+      final directory = PublicAvatarPages(
+        () => Stream.value(true),
+        (_) async => (items: rows, next: null),
+        startupPage: () => rows,
+      );
+      final updates = StreamController<AccountProfileDocument>.broadcast();
+      final documents = AccountProfileDocuments.bound(
+        current: currentOwnerLogin,
+        accounts: const Stream.empty(),
+        documents: (_) => updates.stream,
+      );
+      addTearDown(documents.dispose);
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            home: TickerMode(
+              enabled: false,
+              child: FavoritesScreen(
+                documents: documents,
+                directory: () => directory,
+              ),
+            ),
+          ),
+        ),
+      );
+      void confirm(List<String> ids) => updates.add(
+        _LanguageSnapshot(null, fields: {'favoriteAvatarIds': ids}),
+      );
+      confirm(rows.map((r) => r.id).toList());
+      await tester.pump();
+      await tester.pump();
+      final remove = find.byWidgetPredicate(
+        (w) => w is IconButton && w.tooltip == 'avatars.details.removeTooltip',
+      );
+      expect(find.text('Visible favorite'), findsOneWidget);
+      expect(find.text('Private favorite name'), findsOneWidget);
+      final publicRow = find.byKey(const ValueKey('published'));
+      final displayedRow = tester.element(publicRow);
+      final previousClick = tester.widget<IconButton>(remove.first).onPressed!;
+      final writes = homeBackend.writes.length;
+      updates.addError(
+        FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Visible favorite'), findsOneWidget);
+      expect(documents.confirmed(currentOwnerLogin()!.uid), isNull);
+      expect(tester.element(publicRow), same(displayedRow));
+      expect(find.byKey(const ValueKey('own-private')), findsOneWidget);
+      expect(find.text('Private favorite name'), findsNothing);
+      expect(
+        tester.widgetList<IconButton>(remove).every((b) => b.onPressed == null),
+        isTrue,
+      );
+      previousClick();
+      expect(homeBackend.writes, hasLength(writes));
+
+      await tester.pump(const Duration(seconds: 1));
+      confirm(['published']);
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const ValueKey('own-private')), findsNothing);
+      expect(tester.widget<IconButton>(remove).onPressed, isNotNull);
+      updates.addError(
+        FirebaseException(plugin: 'cloud_firestore', code: 'permission-denied'),
+      );
+      await tester.pump();
+      expect(find.text('Visible favorite'), findsNothing);
+      expect(find.textContaining('permission-denied'), findsOneWidget);
+      expect(find.byIcon(Icons.refresh), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await updates.close();
+    },
+  );
+  testWidgets(
+    'reload during a star removal uses the current confirmed membership before the next list frame',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth(
+        login: DateTime.utc(2026, 12, 10),
+      );
+      store.FirebaseFirestorePlatform.instance = homeBackend;
+      final owner = currentOwnerLogin()!;
+      final uid = owner.uid;
+      final storage = <String, String>{};
+      final session = OwnerStartSession.bound(
+        owner,
+        read: (key) => storage[key],
+        write: (key, value) => storage[key] = value,
+        remove: storage.remove,
+      )..rememberFavoriteIds(['dog', 'private', 'unknown']);
+      final published = AvatarData.fromMap({
+        'id': 'dog',
+        'firstName': 'Struppi',
+        'isPublic': true,
+        'avatarImageUrl': 'https://example.test/dog.png',
+      });
+      final mine = AvatarData.fromMap({
+        'id': 'private',
+        'firstName': 'lümmelmann',
+        'isPublic': false,
+        'userId': uid,
+      });
+      final revisions = StreamController<bool>.broadcast(sync: true);
+      addTearDown(revisions.close);
+      final directory = PublicAvatarPages(
+        () => revisions.stream,
+        (_) async => (items: [published, mine], next: null),
+        startupPage: () => [published, mine],
+      );
+      final updates = StreamController<AccountProfileDocument>.broadcast(
+        sync: true,
+      );
+      final documents = AccountProfileDocuments.bound(
+        current: currentOwnerLogin,
+        accounts: const Stream.empty(),
+        documents: (_) => updates.stream,
+        session: (_) => session,
+      );
+      addTearDown(documents.dispose);
+      final ack = homeBackend.writeAcknowledgement = Completer<void>();
+      final writesBefore = homeBackend.writes.length;
+      addTearDown(() {
+        homeBackend.writeAcknowledgement = null;
+        homeBackend.writes.removeRange(writesBefore, homeBackend.writes.length);
+        if (!ack.isCompleted) ack.complete();
+      });
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            home: FavoritesScreen(
+              documents: documents,
+              directory: () => directory,
+            ),
+          ),
+        ),
+      );
+      void update(List<String> ids, {bool pending = false}) => updates.add(
+        _LanguageSnapshot(
+          null,
+          fields: {'favoriteAvatarIds': ids},
+          hasPendingWrites: pending,
+        ),
+      );
+      final dynamic list = tester.state(find.byType(FavoritesScreen));
+      List<dynamic> reloadRows() =>
+          jsonDecode(list.readReloadPage(session: session) as String)['rows']
+              as List;
+      final first = reloadRows();
+      expect(first.map((row) => row['id']), ['dog', 'private', 'unknown']);
+      expect(first.first['firstName'], 'Struppi');
+      expect(first.first['avatarImageUrl'], published.avatarImageUrl);
+      expect(first.skip(1), [
+        {'id': 'private'},
+        {'id': 'unknown'},
+      ]);
+      final previousLogin = OwnerStartSession.bound((
+        project: owner.project,
+        uid: uid,
+        login: owner.login! - 1,
+      ));
+      expect(list.readReloadPage(session: previousLogin), '');
+      update(['dog', 'private']);
+      await tester.pump();
+      revisions.add(true);
+      await tester.pump();
+      expect(reloadRows().map((row) => row['id']), ['dog', 'private']);
+      final remove = find.byWidgetPredicate(
+        (w) => w is IconButton && w.tooltip == 'avatars.details.removeTooltip',
+      );
+      await tester.tap(remove.last);
+      update(['dog'], pending: true);
+      expect(
+        reloadRows().map((row) => row['id']),
+        ['dog', 'private'],
+        reason: 'pending membership is never confirmed by the star tap',
+      );
+      update(['dog']);
+      expect(find.text('lümmelmann'), findsOneWidget);
+      final row = reloadRows().single;
+      expect(row['firstName'], 'Struppi');
+      expect(row['avatarImageUrl'], published.avatarImageUrl);
+      revisions.add(true);
+      expect(
+        reloadRows(),
+        [
+          {'id': 'dog'},
+        ],
+        reason:
+            'a row awaiting its new public revision cannot expose the old name or portrait',
+      );
+      update([]);
+      expect(reloadRows(), isEmpty);
+      updates.addError(
+        FirebaseException(plugin: 'cloud_firestore', code: 'permission-denied'),
+      );
+      expect(list.readReloadPage(session: session), '');
+      ack.complete();
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      await updates.close();
+    },
+  );
   test('a stale or unconfirmed setup marker never opens the guide', () async {
     setupFirebaseCoreMocks();
     await Firebase.initializeApp();
@@ -1231,6 +1717,172 @@ void main() {
     expect(find.byIcon(Icons.admin_panel_settings), findsOneWidget);
     expect(find.byType(FirstAvatarIntro), findsNothing);
   });
+
+  Future<ModalRoute<dynamic>> openFeedSignIn(
+    WidgetTester tester,
+    _FeedAuth auth,
+    Future<bool> Function() checkRole, {
+    bool discovery = true,
+    String? entry,
+  }) async {
+    setupFirebaseCoreMocks();
+    await Firebase.initializeApp();
+    auth_platform.FirebaseAuthPlatform.instance = _HomeAuth(signedIn: false);
+    store.FirebaseFirestorePlatform.instance = homeBackend;
+    SharedPreferences.setMockInitialValues({});
+    final nav = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          Provider<AuthService>(create: (_) => AuthService()),
+          ChangeNotifierProvider<LocalizationService>(
+            create: (_) => _DelayedTranslations()..complete(),
+          ),
+          ChangeNotifierProvider<LanguageService>(
+            create: (_) => _SelectedLanguage(),
+          ),
+        ],
+        child: MaterialApp(
+          navigatorKey: nav,
+          theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+          initialRoute: discovery ? '/explore' : '/feed/shared',
+          routes: {
+            '/explore': (_) => AuthGate(
+              auth: auth,
+              checkAdminRole: checkRole,
+              publicFeed: const ExploreScreen(key: ValueKey('guest-explore')),
+            ),
+            '/feed/shared': (_) => const ExploreScreen(
+              publicEntry: true,
+              initialAvatarId: 'shared',
+            ),
+            '/home': (_) =>
+                HomeNavigationScreen(auth: auth, checkAdminRole: checkRole),
+          },
+          onGenerateRoute: (settings) {
+            if (settings.name != '/sign-in') return null;
+            return PageRouteBuilder<void>(
+              settings: settings,
+              opaque: false,
+              transitionDuration: Duration.zero,
+              reverseTransitionDuration: Duration.zero,
+              pageBuilder: (_, _, _) =>
+                  FeedSignInScreen(auth: auth, checkAdminRole: checkRole),
+            );
+          },
+        ),
+      ),
+    );
+    auth.changes.add(null);
+    await tester.pump();
+    final feed = ModalRoute.of(tester.element(find.byType(ExploreScreen)))!;
+    expect(feed.isCurrent, isTrue);
+    unawaited(
+      nav.currentState!.pushNamed(
+        '/sign-in',
+        arguments:
+            entry ??
+            (discovery ? AuthScreen.discoverySignIn : AuthScreen.votePrompt),
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(FeedSignInScreen), findsOneWidget);
+    expect(find.byType(AuthScreen), findsOneWidget);
+    expect(feed.isCurrent, isFalse);
+    return feed;
+  }
+
+  for (final (admin, like) in [(false, false), (true, false), (false, true)]) {
+    testWidgets(
+      'feed sign-in from guest discovery ${like ? "like" : "menu"} sends a confirmed ${admin ? "admin to administration" : "member home"}',
+      (tester) async {
+        final auth = _FeedAuth();
+        addTearDown(auth.changes.close);
+        final role = Completer<bool>();
+        final feed = await openFeedSignIn(
+          tester,
+          auth,
+          () => role.future,
+          entry: like ? AuthScreen.votePrompt : AuthScreen.discoverySignIn,
+        );
+        auth.signIn(
+          _NewAdmin(admin ? 'appointed@example.test' : 'member@example.test'),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(feed.isCurrent, isFalse);
+        expect(find.byIcon(Icons.admin_panel_settings), findsNothing);
+        expect(
+          find.byKey(const ValueKey('guest-explore'), skipOffstage: false),
+          findsNothing,
+        );
+        role.complete(admin);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump();
+        expect(
+          find.byIcon(Icons.admin_panel_settings),
+          admin ? findsOneWidget : findsNothing,
+        );
+        expect(find.byType(AuthScreen), findsNothing);
+        expect(
+          find.byWidgetPredicate(
+            (widget) => widget is ExploreScreen && !widget.inHomeNavigation,
+            skipOffstage: false,
+          ),
+          findsNothing,
+        );
+        if (!admin) {
+          expect(find.text('navigation.home'), findsOneWidget);
+          expect(
+            find.byWidgetPredicate(
+              (widget) => widget is ExploreScreen && widget.inHomeNavigation,
+            ),
+            findsOneWidget,
+          );
+        }
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
+  testWidgets(
+    'feed sign-in for a shared avatar ignores the previous login’s pending admin role and returns to the avatar',
+    (tester) async {
+      final auth = _FeedAuth();
+      addTearDown(auth.changes.close);
+      final firstRole = Completer<bool>();
+      final nextRole = Completer<bool>();
+      final firstLogin = DateTime.utc(2026, 12, 1);
+      final nextLogin = firstLogin.add(const Duration(hours: 1));
+      final checked = <DateTime?>[];
+      final feed = await openFeedSignIn(tester, auth, () {
+        final login = auth.currentUser!.metadata.lastSignInTime;
+        checked.add(login);
+        return login == firstLogin ? firstRole.future : nextRole.future;
+      }, discovery: false);
+      auth.signIn(_NewAdmin('appointed@example.test', login: firstLogin));
+      await tester.pump();
+      await tester.pump();
+      expect(checked, contains(firstLogin));
+      auth.signIn(_NewAdmin('appointed@example.test', login: nextLogin));
+      await tester.pump();
+      await tester.pump();
+      firstRole.complete(true);
+      await tester.pump();
+      expect(feed.isCurrent, isFalse);
+      expect(find.byIcon(Icons.admin_panel_settings), findsNothing);
+      nextRole.complete(false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump();
+      expect(checked, containsAllInOrder([firstLogin, nextLogin]));
+      expect(feed.isCurrent, isTrue);
+      expect(find.byType(FeedSignInScreen), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets('first-avatar handoff waits for its button to be painted', (
     tester,
   ) async {

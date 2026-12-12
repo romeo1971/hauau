@@ -3,7 +3,7 @@ const avatarPlayback = (() => {
   const lifetime = 48 * 60 * 60 * 1000;
   function login(project) {
     const viewer = JSON.parse(localStorage.getItem('hauau.profile.login.' + project));
-    return viewer?.project === project && viewer.uid && Number.isSafeInteger(viewer.login)
+    return viewer?.project === project && viewer.member !== false && viewer.uid && Number.isSafeInteger(viewer.login)
       ? JSON.stringify({project, uid:viewer.uid, login:viewer.login}) : null;
   }
   const key = (project, scope, account) => 'hauau.playback.v1.' + JSON.stringify([project,scope,account]);

@@ -7,6 +7,15 @@ import 'package:url_launcher/url_launcher.dart';
 
 void dismissLandingStart() {}
 bool get supportsPrivateGallerySurface => false;
+Future<Map<String, dynamic>?> takePrivateHomeNeighbor(
+  String viewer,
+  String id,
+  String version,
+  String source,
+) async => null;
+
+({PrivateSwipeMedium medium, String generation, String url})?
+takePresentedPrivateMedium(String scope, String key, int proof) => null;
 
 class PrivateSwipeMedium {
   PrivateSwipeMedium(
@@ -15,8 +24,20 @@ class PrivateSwipeMedium {
     String mime,
     bool video, {
     int initialMilliseconds = 0,
+    bool completeFile = true,
   });
-  bool retainVisible() => false;
+  Future<bool> get firstFrame => Future.value(false);
+  bool get decoded => false;
+  int? get playbackMilliseconds => null;
+  void setForeground(bool active) {}
+  Future<bool> prepareListFrame(bool Function() current) async => false;
+  bool retainVisible({bool requireAttached = true}) => false;
+  void markHomeSelection(
+    BuildContext context,
+    String scope,
+    String key,
+    String generation,
+  ) {}
   Widget surface() => const SizedBox.expand();
   void dispose() {}
 }
@@ -28,14 +49,42 @@ Widget privateGallerySurface(
   String url,
   bool video,
   ValueChanged<String> onStartAction,
-  VoidCallback? onFrame,
+  ValueChanged<bool> onFrame,
+  PrivateSwipeMedium? preview,
+  bool active,
+  bool covered,
+  int? proof,
 ) => const SizedBox.shrink();
-void dismissPrivateGalleryStart(String id) {}
+void bindPrivateFeedMarks(
+  String Function(String account, String id, String version) read,
+) {}
+void dismissPrivateGalleryStart(String id, {bool homeOnly = false}) {}
+String finishPrivateGalleryStart(String scope) => '';
 bool hasVisiblePrivateHomeStart(String id) => false;
+bool isRestoringPrivateHome(String id) => false;
+String? privatePortraitRevision(String scope, String source, String cover) =>
+    null;
+void rememberPrivateOwner(String scope) {}
+bool rememberPrivatePortrait(
+  String scope,
+  String source,
+  String cover,
+  String revision,
+) => false;
+void restorePrivateHomePortrait(
+  String project,
+  String uid,
+  int? login,
+  String id,
+  String? revision, {
+  required bool pending,
+}) {}
 Future<Map<String, dynamic>?> privateGalleryFile(
   String scope,
   String key, {
   bool existingOnly = false,
+  bool previewOnly = false,
+  bool preload = false,
   String? generation,
   String? mime,
   Uint8List? bytes,
@@ -176,37 +225,69 @@ Future<FilePickerResult?> pickGuideFile(
 );
 
 String? getSessionStorage(String key) => null;
+bool preloadListPortrait(
+  String project,
+  String uid,
+  int login,
+  String id,
+  String url, {
+  String? ownerKey,
+}) => false;
+
 Widget? favoritePortrait(
   String project,
   String uid,
   int login,
   String id,
-  String url,
-) => null;
+  String url, {
+  String? ownerKey,
+}) => null;
 int? takeFavoritePage() => null;
-Widget favoriteName(BuildContext context, String name) => Text(
+Widget favoriteName(BuildContext context, String name, String id) => Text(
   name,
   maxLines: 1,
   overflow: TextOverflow.ellipsis,
   style: const TextStyle(fontWeight: FontWeight.w600),
 );
-void bindFavoriteReload(
+VoidCallback? bindFavoriteReload(
   String project,
   String uid,
   int login,
-  String Function()? read, [
+  String Function() read, [
   VoidCallback? notify,
-]) {}
+  bool returning = false,
+]) => null;
 Map<String, dynamic>? favoriteReload(String project, String uid, int login) =>
     null;
+VoidCallback? holdFavoriteOwners(
+  String project,
+  String uid,
+  int login,
+  List<String> ids,
+) => null;
 List<Map<String, dynamic>> ownedFavoriteRows(
   String project,
   String uid,
-  int login,
-) => const [];
+  int login, {
+  String? feedId,
+}) => const [];
 String? takeFavoriteOpen() => null;
 void Function()? prepareUpcomingVideo(String id, String url) => null;
+Future<VoidCallback?> waitForUpcomingVideo(
+  String id,
+  String url,
+  VoidCallback? release, {
+  String? scope,
+}) async {
+  release?.call();
+  return null;
+}
+
+void commitPublicFavoriteSwipe(String id, String login, String values) {}
+
 void warmFavorite(String id) {}
+Future<void> waitForFavoritePage(String id) async {}
+Widget? favoritePhotoHandoff(String id, String login, String url) => null;
 Widget? favoriteSwipePreview(String id, String login, bool? photos) => null;
 Map<String, dynamic> favoriteFeedRows(
   String project,
@@ -257,13 +338,17 @@ Future<List<Map<String, dynamic>>?> readPrivateHistory(
 bool get hasAvatarListStart => false;
 bool get hasVisibleAvatarListStart => false;
 bool get hasSectionStart => false;
-void finishSectionStart() {}
+void finishSectionStart({bool homeReady = false}) {}
+void favoritePagePainted(Map<String, bool> rows) {}
 String? takeStartupTab() => null;
 Stream<List<Map<String, dynamic>>?>? subscribeAvatarRows(
   String project,
   String uid,
   int login, {
   String? privateFeedId,
+  List<String>? favoriteIds,
+  bool ownerWindow = false,
+  List<String>? ownerPageIds,
 }) => null;
 
 Stream<bool> get browserConnectivity => Stream.value(true);
@@ -300,7 +385,14 @@ class BrowserAvatarList extends StatelessWidget {
 }
 
 String? get avatarListStartGuide => null;
+String? get avatarListStartSearch => null;
 String? get avatarListStartAction => null;
+void pendingPublicFeedMedia(
+  String id,
+  bool photos, {
+  required String scope,
+  bool settled = false,
+}) {}
 void rememberGuestMedia(
   String id,
   String? photo,
@@ -309,9 +401,18 @@ void rememberGuestMedia(
   String? scope,
 }) {}
 Map<String, dynamic>? guestFeedResume(String id, {String? scope}) => null;
+void markVisibleHomePage(String sessionKey, String publicId) {}
+VoidCallback? bindHomeReloadPage(
+  String? Function(String login) read,
+  String Function(String id, int epoch, String login) marks,
+) => null;
+VoidCallback? bindPublicFavoriteMarks(
+  String Function(String id, int epoch, String login) read,
+) => null;
 Future<void> prepareGuestPhoto(String id, String url) async {}
 String? guestFeedInitial([String? avatar]) => null;
 String? guestFeedSelected([String? avatar]) => null;
+String? publicFavoritePortrait(String id, String url) => null;
 bool openGuestShare(String id, Uri url, VoidCallback returned) => false;
 void reattachComposerVideo(String avatarId, String? url) {}
 String guestFeedPoster(
@@ -326,6 +427,8 @@ Future<Map<String, dynamic>> readGuestFeed(String? after, [String? avatar]) =>
     throw UnsupportedError('Browser feed');
 
 Future<String?> publicCommunityDocument() async => null;
+
+bool get hasBrowserAvatarToolbar => false;
 
 class BrowserAvatarTools extends StatelessWidget {
   const BrowserAvatarTools({
@@ -342,11 +445,14 @@ class BrowserAvatarTools extends StatelessWidget {
 }
 
 void allowStartupFavoriteTaps(String id) {}
+bool hasStartupFavoriteSwipe(String id) => false;
 bool get browserIsOffline => false;
 bool get hasHomeStart => false;
 String? get homeStartLogin => null;
 String avatarWheelPhase(Duration timeStamp) => '';
 
+String? readyHomeClip(String id, int epoch) => null;
+void releaseStartupHomeSwipeCapture() {}
 Stream<void> get startupHomeSwipes => const Stream.empty();
 ({String? avatar, List<int> steps})? takeStartupHomeSwipe({
   String? favoriteId,
@@ -355,6 +461,7 @@ String takeAvatarToolbarAction(String id, bool mediaReady) => '';
 bool finishHomeStart() => false;
 void onGuestVideoFrame(String url, void Function() callback) => callback();
 bool hasGuestReloadVideo(String id, String url, {String? scope}) => false;
+String? ownerListVideoSource(String id, {String? scope}) => null;
 Widget? reloadHeroVideo(
   String id,
   String url, {
@@ -364,17 +471,19 @@ Widget? reloadHeroVideo(
   required bool active,
   required bool paused,
   required bool modeReady,
+  bool prepareNeighbor = false,
   required Widget fallback,
   required ValueChanged<bool> onPlayableChanged,
 }) => null;
 void recordStartupFirebaseApp() {}
 void recordStartupLocale(String locale) {}
 void replaceHomeTabRoute(String path) {}
-void replaceAvatarModeRoute(String path) {}
-(String, bool) finishAvatarListStart({
+bool replaceFavoriteSwipeRoute(String path, String origin, String? previous) =>
+    false;
+(String?, bool) finishAvatarListStart({
   String? locale,
   bool keepForReturn = false,
-}) => ('', false);
+}) => (null, false);
 List<String> sessionKeys(String prefix) => const [];
 void setSessionStorage(String key, String value) {}
 void removeSessionStorage(String key) {}

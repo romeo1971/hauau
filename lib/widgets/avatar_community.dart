@@ -14,6 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../services/localization_service.dart';
 import '../services/feed_count_window.dart';
+import '../services/entry_heart_writes.dart';
 import '../services/ghost_avatar_share.dart';
 import '../screens/auth_screen.dart' show AuthScreen;
 import '../web/web_helpers.dart' as web;
@@ -78,19 +79,13 @@ Future<void> _login(BuildContext context, {bool forHeart = false}) async {
   );
 }
 
-typedef SwipeCaption = ({String heading, String bio});
-typedef SwipeCaptionSource = ({
-  ValueListenable<String?> visibleId,
-  SwipeCaption? Function(String id) read,
-});
-
 class CommunityActions extends StatefulWidget {
   const CommunityActions({
     super.key,
     required this.avatarId,
+    this.publicationEpoch,
     required this.heading,
-    this.inHomeFeed = false,
-    this.swipeCaption,
+    this.inSwipeFeed = false,
     required this.bio,
     required this.onPanel,
     required this.onComposerReturn,
@@ -107,8 +102,8 @@ class CommunityActions extends StatefulWidget {
   final bool privateVisitor;
   static const double captionHeight = 78;
   final String avatarId, heading, bio;
-  final bool inHomeFeed;
-  final SwipeCaptionSource? swipeCaption;
+  final int? publicationEpoch;
+  final bool inSwipeFeed;
   final VoidCallback? openTimeline, openFanclub;
   final bool privateChat;
   final Widget? timeline, socialButton, fanclubButton;
@@ -132,6 +127,8 @@ class _CommunityActionsState extends State<CommunityActions> {
       .then((html) => _loadedDocument = html);
   late final _ref = _feed(widget.avatarId);
   final _viewer = FirebaseAuth.instance.currentUser;
+  final _heartLogin = currentOwnerLogin();
+  static final _entryHearts = EntryHeartWrites();
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _summary, _heart;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _comments, _markers;
   Map<String, dynamic>? _data;
@@ -154,13 +151,34 @@ class _CommunityActionsState extends State<CommunityActions> {
   final _writing = <String>{};
 
   bool get _signed => _viewer != null && !_viewer.isAnonymous;
+  late final _rail = widget.inSwipeFeed
+      ? FeedCountWindow.confirmed(
+          widget.avatarId,
+          private: widget.privateVisitor,
+        )
+      : null;
   bool get _current =>
-      mounted && FirebaseAuth.instance.currentUser?.uid == _viewer?.uid;
+      mounted &&
+      currentOwnerLogin() == _heartLogin &&
+      (_rail == null ||
+          !widget.privateVisitor ||
+          identical(
+            _rail,
+            FeedCountWindow.confirmed(widget.avatarId, private: true),
+          ));
   bool get _visible => _data != null && _data!['visible'] != false;
   @override
   void initState() {
     super.initState();
+    _rail?.retain();
+    _liked = _rail?.liked;
     _subscribe();
+  }
+
+  void _confirmHeart(bool liked) {
+    _entryHearts.observe(_heartLogin, widget.avatarId, liked);
+    _liked = liked;
+    _rail?.liked = liked;
   }
 
   @override
@@ -254,17 +272,22 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   void _subscribe() {
-    if (!_signed && widget.privateChat) return;
+    if (!_signed && (widget.privateChat || widget.privateVisitor)) return;
     _summary?.cancel();
     _heart?.cancel();
     _summary = _ref
         .snapshots(includeMetadataChanges: true)
         .listen(
           (doc) {
-            if (!_current) return;
+            if (!_current ||
+                doc.metadata.isFromCache ||
+                doc.metadata.hasPendingWrites) {
+              return;
+            }
             setState(() {
               _statsFailed = false;
-              _data = doc.metadata.isFromCache ? null : doc.data() ?? {};
+              _data = doc.data() ?? {};
+              _rail?.acceptTotals(_data);
             });
             if (!_signed) return;
             if (_panel != 'caption' && (_data == null || !_visible && _open)) {
@@ -272,11 +295,15 @@ class _CommunityActionsState extends State<CommunityActions> {
             }
             if (!_visible && _comments != null) _stopDiscussion();
           },
-          onError: (Object _) {
+          onError: (Object error) {
             if (!_current) return;
             setState(() {
-              _data = null;
-              _statsFailed = true;
+              if (error is FirebaseException &&
+                  error.code == 'permission-denied') {
+                _data = null;
+                _rail?.counts = null;
+              }
+              _statsFailed = _data == null && _rail?.counts == null;
             });
             if (!_signed) return;
             _stopDiscussion();
@@ -284,25 +311,26 @@ class _CommunityActionsState extends State<CommunityActions> {
           },
         );
     if (_signed) {
-      _heart = _ref
-          .collection('viewers')
-          .doc(_viewer!.uid)
-          .collection('hearts')
-          .doc('entry')
+      _heart = feedEntryHeart(widget.avatarId, _viewer!.uid)
           .snapshots(includeMetadataChanges: true)
           .listen(
             (doc) {
-              if (_current) {
-                setState(
-                  () => _liked = doc.metadata.isFromCache ? null : doc.exists,
-                );
+              if (!_current ||
+                  doc.metadata.isFromCache ||
+                  doc.metadata.hasPendingWrites) {
+                return;
               }
+              setState(() => _confirmHeart(doc.exists));
             },
-            onError: (Object _) {
+            onError: (Object error) {
               if (_current) {
                 setState(() {
-                  _liked = null;
-                  _statsFailed = true;
+                  if (error is FirebaseException &&
+                      error.code == 'permission-denied') {
+                    _liked = null;
+                    _rail?.liked = null;
+                  }
+                  if (_liked == null) _statsFailed = true;
                 });
               }
             },
@@ -422,6 +450,7 @@ class _CommunityActionsState extends State<CommunityActions> {
 
   @override
   void dispose() {
+    _rail?.release();
     _shareRetry?.cancel();
     _shareVisitLifecycle?.dispose();
     _composerReturn?.dispose();
@@ -438,6 +467,9 @@ class _CommunityActionsState extends State<CommunityActions> {
 
   Future<String> _message(String raw) async {
     int? request;
+    var reportError = true;
+    final rail = _rail;
+    rail?.retain();
     try {
       final m = jsonDecode(raw) as Map;
       request = m['request'] as int;
@@ -571,15 +603,34 @@ class _CommunityActionsState extends State<CommunityActions> {
             );
         case 'heart':
         case 'comment':
-          if (!_signed || _data == null) throw StateError('Sign in');
+          if (!_signed) throw StateError('Sign in');
           final isHeart = m['action'] == 'heart';
           final row = isHeart ? m['row'] as String : m['root'] as String;
-          if ((!isHeart || row != 'entry') && (!_open || !_visible)) {
-            throw StateError('Discussion closed');
+          if (isHeart && row == 'entry') {
+            final viewer = _heartLogin;
+            if (viewer == null || viewer != currentOwnerLogin()) {
+              throw StateError('Session ended');
+            }
+            final id = widget.avatarId;
+            reportError = _entryHearts.pending(viewer, id) == null;
+            await _entryHearts.set(
+              viewer,
+              id,
+              m['liked'] as bool,
+              save: (liked) => _write(id, {'action': 'heart', 'liked': liked}),
+              onConfirmed: (liked) {
+                if (_current && widget.avatarId == id) {
+                  setState(() => _confirmHeart(liked));
+                } else if (viewer == currentOwnerLogin()) {
+                  // A swipe can dispose the sender before the server replies.
+                  // This record belongs to the access grant at click time.
+                  rail?.liked = liked;
+                }
+              },
+            );
+            break;
           }
-          if (isHeart && row == 'entry' && _liked == null) {
-            throw StateError('Loading');
-          }
+          if (!_open || !_visible) throw StateError('Discussion closed');
           final key = isHeart ? 'heart/$row' : 'compose';
           if (!_writing.add(key)) throw StateError('Pending');
           try {
@@ -605,8 +656,10 @@ class _CommunityActionsState extends State<CommunityActions> {
       }
       return jsonEncode({'request': request});
     } catch (e) {
-      if (mounted && _current) _error(context, e);
+      if (reportError && mounted && _current) _error(context, e);
       return jsonEncode({'request': request, 'error': 'unavailable'});
+    } finally {
+      rail?.release();
     }
   }
 
@@ -675,6 +728,7 @@ class _CommunityActionsState extends State<CommunityActions> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_current) return const SizedBox.shrink();
     final loc = context.watch<LocalizationService>(),
         mat = MaterialLocalizations.of(context);
     final labels = <String, String>{
@@ -715,17 +769,16 @@ class _CommunityActionsState extends State<CommunityActions> {
             'login': owner.login,
           });
     final favoriteColors = AvatarFavoriteButton.gradientOf(context).colors;
-    final swipeCounts =
-        _data == null &&
-            !widget.privateChat &&
-            (widget.inHomeFeed || widget.swipeCaption != null)
-        ? FeedCountWindow.read(widget.avatarId, private: widget.privateVisitor)
+    final swipeCounts = _data == null && !widget.privateChat
+        ? _rail?.counts
         : null;
     String cssColor(Color color) =>
         '#${color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
     final state = {
       'ready': !_signed || _data != null,
       'privateVisitor': widget.privateVisitor,
+      if (widget.publicationEpoch != null)
+        'publicationEpoch': widget.publicationEpoch,
       'previewOnly': _data == null,
       'panel': _panel,
       'bio': widget.bio,
@@ -760,15 +813,9 @@ class _CommunityActionsState extends State<CommunityActions> {
       initialData: _loadedDocument,
       builder: (context, snap) {
         final html = snap.data;
-        final homeCaption =
-            (widget.inHomeFeed || widget.swipeCaption != null) &&
-            supportsHomeCaption;
-        Widget caption(String? id) {
-          final preview = id != null && id != widget.avatarId
-              ? widget.swipeCaption?.read(id)
-              : null;
-          if (preview == null &&
-              widget.heading.isEmpty &&
+        final homeCaption = supportsHomeCaption;
+        Widget caption() {
+          if (widget.heading.isEmpty &&
               widget.bio.isEmpty &&
               !widget.privateVisitor) {
             return const SizedBox.shrink();
@@ -779,21 +826,21 @@ class _CommunityActionsState extends State<CommunityActions> {
               htmlSource: html ?? '',
               homeCaption: homeCaption,
               captionAvatar: widget.avatarId,
+              railLogin: railLogin,
               state: jsonEncode({
                 'captionOnly': true,
-                'heading': preview?.heading ?? widget.heading,
-                'bio': preview?.bio ?? widget.bio,
+                'heading': widget.heading,
+                'bio': widget.bio,
                 'lang': loc.activeCode,
                 'rtl': Directionality.of(context) == TextDirection.rtl,
                 'compactType': MediaQuery.sizeOf(context).width > 600,
                 'labels': {'captionMore': mat.moreButtonTooltip},
               }),
-              onMessage: preview == null ? _message : (_) async => '{}',
+              onMessage: _message,
             ),
           );
         }
 
-        final source = widget.swipeCaption;
         return Stack(
           children: [
             if ((homeCaption || html != null) && !widget.privateChat)
@@ -802,12 +849,7 @@ class _CommunityActionsState extends State<CommunityActions> {
                 end: 60,
                 bottom: 0,
                 height: CommunityActions.captionHeight,
-                child: source == null
-                    ? caption(null)
-                    : ValueListenableBuilder<String?>(
-                        valueListenable: source.visibleId,
-                        builder: (_, id, _) => caption(id),
-                      ),
+                child: caption(),
               ),
             PositionedDirectional(
               key: const ValueKey('avatar-action-rail'),
@@ -858,41 +900,59 @@ class _CommunityActionsState extends State<CommunityActions> {
                                   SizedBox(height: 30, child: widget.favorite),
                               ],
                             )
-                          : html == null
+                          : html == null &&
+                                (_expanded ||
+                                    widget.privateChat ||
+                                    !supportsHomeCaption)
                           ? null
                           : ListenableBuilder(
-                              listenable: widget.favorite.favorites,
-                              builder: (_, _) => CommunitySurface(
-                                key: kIsWeb ? ValueKey(_expanded) : null,
-                                htmlSource: html,
-                                railAvatar: widget.privateChat
-                                    ? null
-                                    : widget.avatarId,
-                                railLogin: railLogin,
-                                state: jsonEncode({
-                                  ...state,
-                                  'favoriteSelected': widget.favorite.favorites
-                                      .selected(widget.avatarId),
-                                  'favoriteSaving': widget.favorite.favorites
-                                      .saving(widget.avatarId),
-                                  'favoriteEnabled': widget.favorite.enabled,
-                                  'favoriteConfirmed':
-                                      widget.favorite.favorites.ready &&
-                                      !widget.favorite.favorites.saving(
-                                        widget.avatarId,
-                                      ),
-                                  'heartConfirmed': _liked != null,
-                                  'railConfirmed':
-                                      !_signed ||
-                                      (_liked != null &&
-                                          _data != null &&
-                                          widget.favorite.favorites.ready &&
-                                          !widget.favorite.favorites.saving(
-                                            widget.avatarId,
-                                          )),
-                                }),
-                                onMessage: _message,
-                              ),
+                              listenable: Listenable.merge([
+                                widget.favorite.favorites,
+                                _entryHearts,
+                                _rail,
+                              ]),
+                              builder: (_, _) {
+                                final favorites = widget.favorite.favorites;
+                                final star = favorites.selection(
+                                  widget.avatarId,
+                                  previousCard: _current
+                                      ? _rail?.favorite
+                                      : null,
+                                );
+                                if (star.confirmed) {
+                                  _rail?.favorite = star.selected;
+                                }
+                                final confirmedHeart = _current
+                                    ? (_rail == null ? _liked : _rail.liked)
+                                    : null;
+                                return CommunitySurface(
+                                  key: kIsWeb ? ValueKey(_expanded) : null,
+                                  htmlSource: html ?? '',
+                                  railAvatar: widget.privateChat
+                                      ? null
+                                      : widget.avatarId,
+                                  railLogin: railLogin,
+                                  state: jsonEncode({
+                                    ...state,
+                                    'liked': confirmedHeart == true,
+                                    'pendingHeart': _entryHearts.pending(
+                                      _heartLogin,
+                                      widget.avatarId,
+                                    ),
+                                    'favoriteSelected': ?star.selected,
+                                    'favoriteSaving': star.saving,
+                                    'favoriteEnabled': widget.favorite.enabled,
+                                    'favoriteConfirmed': star.confirmed,
+                                    'heartConfirmed': confirmedHeart != null,
+                                    'railConfirmed':
+                                        !_signed ||
+                                        (confirmedHeart != null &&
+                                            _data != null &&
+                                            star.confirmed),
+                                  }),
+                                  onMessage: _message,
+                                );
+                              },
                             ),
                     ),
                   ),

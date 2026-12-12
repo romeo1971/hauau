@@ -71,12 +71,21 @@ class AccountProfileDocuments {
         'resource-exhausted',
       }.contains(error.code);
 
-  static Set<String> heroPhotoIds(AccountProfileDocument doc) {
+  static List<String> favoriteIds(AccountProfileDocument doc) =>
+      (doc.data()?['favoriteAvatarIds'] as List?)
+          ?.whereType<String>()
+          .toList() ??
+      const [];
+
+  static Set<String> heroModeIds(
+    AccountProfileDocument doc, {
+    required bool photos,
+  }) {
     final modes = doc.data()?['chatHeroPhotos'];
     return {
       if (modes is Map)
         for (final entry in modes.entries)
-          if (entry.key is String && entry.value == true) entry.key as String,
+          if (entry.key is String && entry.value == photos) entry.key as String,
     };
   }
 
@@ -127,14 +136,12 @@ class AccountProfileDocuments {
                   ...sellerConnectionLabels(data),
                 };
           final session = _session?.call(feed.owner.uid);
-          session?.rememberHeroPhotoIds(heroPhotoIds(doc).toList()..sort());
-          session?.rememberPersonal(feed.personal);
-          session?.rememberFavoriteIds(
-            (data?['favoriteAvatarIds'] as List?)
-                    ?.whereType<String>()
-                    .toList() ??
-                const [],
+          session?.rememberHeroModes(
+            heroModeIds(doc, photos: true).toList()..sort(),
+            heroModeIds(doc, photos: false).toList()..sort(),
           );
+          session?.rememberPersonal(feed.personal);
+          session?.rememberFavoriteIds(favoriteIds(doc));
         }
         feed.events.add(doc);
       },
@@ -151,7 +158,7 @@ class AccountProfileDocuments {
         } else {
           feed.personal = null;
           final session = _session?.call(feed.owner.uid);
-          session?.rememberHeroPhotoIds(null);
+          session?.rememberHeroModes(null, null);
           session?.rememberPersonal(null);
           session?.rememberFavoriteIds(null);
         }

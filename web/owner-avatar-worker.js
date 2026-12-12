@@ -1,29 +1,94 @@
-// One tab can reuse the authenticated Firestore connection across a reload.
-// Each replacement document subscribes again and waits for its own server event.
+// The bounded owner head has one authenticated listener and one independent
+// port per tab. Other queries retain their tab-specific reload handoff.
 const sdk = new URL(self.location.href).searchParams.get('sdk');
 if (!/^\d+\.\d+\.\d+$/.test(sdk)) throw new Error('Unknown Firebase SDK');
 const base = 'https://www.gstatic.com/firebasejs/' + sdk + '/firebase-';
 importScripts(base + 'app-compat.js', base + 'auth-compat.js');
 
 let app;
-let disconnect, reattach;
+let disconnect, reattach, joinHead;
 let hasOpenedList = false;
+function projectFavoritePage(membership, requested) {
+  const pages = Math.ceil(membership.length / 10);
+  const page = Math.max(0, Math.min(requested, pages - 1));
+  const slice = membership.slice(page * 10, page * 10 + 10);
+  const ids = [...new Set(slice.filter(id => id.length > 0 && id.length <= 1500 && !id.includes('/')))];
+  // Match PublicAvatarService.orderedFavoriteIds, including supplementary code points.
+  ids.sort((a,b) => {
+    let offset = 0;
+    for (const point of a) {
+      if (offset >= b.length) return 1;
+      const difference = point.codePointAt(0) - b.codePointAt(offset);
+      if (difference) return difference;
+      offset += point.length;
+    }
+    return a.length - b.length;
+  });
+  return {page,pages,ids};
+}
 self.onconnect = ({ports: [port]}) => {
   let stopAuth, stopList, closed = false;
   let initialRead, expiry, lastRows, detached = false;
+  let includeOwnerProfile = false, ownerProfile, favoriteMembership, profileRead, stopProfile;
+  let headPorts;
+  function send(message) {
+    if (headPorts) { for (const client of headPorts.keys()) client.postMessage(message); }
+    else if (!detached) port.postMessage(message);
+  }
+  function publishRows(target) {
+    if (detached || closed) return;
+    // Older accounts may predate isOnboarded. The confirmed owner head is the
+    // same evidence the Flutter onboarding reader uses for these accounts.
+    const profile = ownerProfile && {...ownerProfile,onboarded:ownerProfile.onboarded || (lastRows !== undefined && lastRows !== '[]')};
+    function publish(client,{needsProfile,page}) {
+      const selection = Number.isSafeInteger(page) && favoriteMembership ? projectFavoritePage(favoriteMembership,page) : null;
+      if ((lastRows === undefined && !selection) || (needsProfile && !profile)) return client.postMessage(null);
+      client.postMessage({...(lastRows !== undefined && {rows:lastRows}),...(profile && {ownerProfile:profile}),
+        ...(selection && {favoritePage:selection,favoritePageRequest:page})});
+    }
+    if (!headPorts) publish(port,{needsProfile:includeOwnerProfile});
+    else if (target) publish(target,headPorts.get(target));
+    else for (const [client,needsProfile] of headPorts) publish(client,needsProfile);
+  }
   function close(message) {
     if (closed) return;
     closed = true;
     clearTimeout(expiry);
-    if (disconnect === close) reattach = null;
+    if (disconnect === close) reattach = joinHead = null;
     initialRead?.abort();
     stopList?.();
+    stopProfile?.();
     stopAuth?.();
     if (disconnect === close) disconnect = null;
-    if (message && !detached) port.postMessage(message);
+    if (message) send(message);
+    if (headPorts) {
+      for (const client of headPorts.keys()) client.close();
+      headPorts.clear();
+    }
+    lastRows = ownerProfile = favoriteMembership = undefined;
     port.close();
   }
   const receive = ({data}) => {
+    if (data?.railViewer) {
+      // Only a warm SDK instance can confirm the previous page's marks.
+      // A cold replacement leaves confirmation to the normal page Auth.
+      if (closed || stopAuth) return;
+      const {options, uid, login, railViewer} = data;
+      if (!app && railViewer === 'resume') return close('fallback');
+      try {
+        app ??= firebase.initializeApp(options);
+        if (!uid || !Number.isSafeInteger(login) || app.options.projectId !== options.projectId ||
+            app.options.appId !== options.appId) return close('fallback');
+        const auth = app.auth();
+        stopAuth = auth.onAuthStateChanged(user => {
+          if (closed) return;
+          const same = user && user === auth.currentUser && !user.isAnonymous &&
+            user.uid === uid && Date.parse(user.metadata.lastSignInTime) === login;
+          port.postMessage({sameViewer:!!same});
+        }, () => close('fallback'));
+      } catch (_) { close('fallback'); }
+      return;
+    }
     if (data?.ownerFeedId) {
       attachOwnerFeed(port, data);
       return;
@@ -37,11 +102,30 @@ self.onconnect = ({ports: [port]}) => {
       return;
     }
     if (stopAuth) return;
+    if (data?.warm) {
+      try {
+        app ??= firebase.initializeApp(data.options);
+        if (app.options.projectId !== data.options?.projectId || app.options.appId !== data.options?.appId) return close('fallback');
+        if (!firebase.firestore) importScripts(base + 'firestore-compat.js');
+      } catch (_) { close('fallback'); }
+      return;
+    }
+    if (joinHead && data?.sharedHead) {
+      if (!joinHead(port,data)) close('fallback');
+      return;
+    }
     if (reattach?.(port,data)) return;
     if (disconnect !== close) disconnect?.('fallback');
     disconnect = close;
     try {
-      const {options, uid, login} = data;
+      const {options, uid, login, favoriteIds, ownerPageIds} = data;
+      const ids = favoriteIds ?? ownerPageIds;
+      includeOwnerProfile = !ids && data.includeOwnerProfile === true;
+      if ((favoriteIds !== undefined && ownerPageIds !== undefined) ||
+          (ids !== undefined && (!Array.isArray(ids) || !ids.length || ids.length > (favoriteIds ? 10 : 4) ||
+            ids.some(id => typeof id !== 'string' || !id || id.includes('/'))))) {
+        return close('fallback');
+      }
       app ??= firebase.initializeApp(options);
       if (app.options.projectId !== options.projectId || app.options.appId !== options.appId) {
         return close('fallback');
@@ -49,18 +133,74 @@ self.onconnect = ({ports: [port]}) => {
       const auth = app.auth();
       // Load Firestore while Auth restores its persisted user.
       if (!firebase.firestore) importScripts(base + 'firestore-compat.js');
-      if (data.warm) return;
-      const matches = user => user && user.uid === uid && Date.parse(user.metadata.lastSignInTime) === login;
+      const matches = user => user && !user.isAnonymous && user.uid === uid && Date.parse(user.metadata.lastSignInTime) === login;
+      function readProfile() {
+        if ((!headPorts && !includeOwnerProfile) || profileRead || stopProfile || !matches(auth.currentUser)) return;
+        const docRef = app.firestore().collection('users').doc(uid);
+        function received(doc) {
+          if (closed) return;
+          if (!matches(auth.currentUser)) return close('fallback');
+          const confirmed = !doc.metadata.fromCache && !doc.metadata.hasPendingWrites;
+          const profile = confirmed ? doc.data() : undefined;
+          ownerProfile = confirmed ? {onboarded:profile?.isOnboarded === true,
+            guide:typeof profile?.activeAvatarGuideId === 'string' ? profile.activeAvatarGuideId : null} : undefined;
+          favoriteMembership = headPorts && confirmed
+            ? (Array.isArray(profile?.favoriteAvatarIds) ? profile.favoriteAvatarIds.filter(id=>typeof id === 'string') : [])
+            : undefined;
+          publishRows();
+        }
+        const failed = error => close({error:error.code || 'unknown'});
+        if (headPorts) stopProfile = docRef.onSnapshot({includeMetadataChanges:true},received,failed);
+        else profileRead = docRef.get({source:'server'}).then(received).catch(failed);
+      }
+      if (!ids && data.sharedHead && uid && Number.isSafeInteger(login)) {
+        headPorts = new Map();
+        function attach(client,request) {
+          clearTimeout(expiry);
+          detached = false;
+          const needsProfile = request.includeOwnerProfile === true;
+          headPorts.set(client,{needsProfile,page:needsProfile ? request.favoritePage : undefined});
+          client.onmessage = ({data:action}) => {
+            if (action?.needOwnerProfile) {
+              const prior = headPorts.get(client);
+              if (!prior) return;
+              headPorts.set(client,{needsProfile:true,page:'favoritePage' in action ? action.favoritePage : prior.page});
+              if (matches(auth.currentUser)) publishRows(client);
+              return;
+            }
+            if (action !== 'stop' && action !== 'retainFavorites') return;
+            headPorts.delete(client);
+            client.close();
+            if (headPorts.size) return;
+            detached = true;
+            if (action === 'retainFavorites') expiry = setTimeout(close,5000);
+            else close();
+          };
+        }
+        attach(port,data);
+        joinHead = (next,request) => {
+          if (closed || request.uid !== uid || request.login !== login || request.favoriteIds || request.ownerPageIds ||
+              request.options?.projectId !== options.projectId || request.options?.appId !== options.appId ||
+              (auth.currentUser && !matches(auth.currentUser))) return false;
+          attach(next,request);
+          next.postMessage('listening');
+          if (request.includeOwnerProfile) { includeOwnerProfile = true; readProfile(); }
+          if (matches(auth.currentUser)) publishRows(next);
+          return true;
+        };
+      }
       reattach = (next, request) => {
-        if (!detached || !matches(auth.currentUser) || auth.currentUser.isAnonymous ||
-            request.uid !== uid || request.login !== login || request.options?.projectId !== options.projectId ||
+        if (headPorts || !detached || !matches(auth.currentUser) || auth.currentUser.isAnonymous ||
+            request.uid !== uid || request.login !== login || JSON.stringify(request.favoriteIds) !== JSON.stringify(favoriteIds) ||
+            JSON.stringify(request.ownerPageIds) !== JSON.stringify(ownerPageIds) ||
+            request.options?.projectId !== options.projectId ||
             request.options?.appId !== options.appId) return false;
         clearTimeout(expiry);
         detached = false;
         port = next;
         port.onmessage = receive;
         port.postMessage('listening');
-        port.postMessage(lastRows === undefined ? null : {rows:lastRows});
+        publishRows();
         return true;
       };
       stopAuth = auth.onAuthStateChanged(async user => {
@@ -69,15 +209,19 @@ self.onconnect = ({ports: [port]}) => {
         if (stopList || initialRead) return;
         try {
           const db = app.firestore();
-          let query = db.collection('avatars').where('userId', '==', uid).orderBy('createdAt', 'desc');
+          readProfile();
+          const owned = db.collection('avatars').where('userId', '==', uid);
+          let query = ids ? owned.where(firebase.firestore.FieldPath.documentId(),'in',ids)
+            : owned.orderBy('createdAt', 'desc').limit(5);
           function deliver(snapshot) {
             const rows = snapshot.docs.map(doc => ({...doc.data(), id: doc.id}));
             const serialized = JSON.stringify(rows, transportValue);
-            if (!detached && lastRows !== serialized) port.postMessage({rows: serialized});
+            if (lastRows === serialized) return;
             lastRows = serialized;
+            publishRows();
           }
-          port.postMessage('listening');
-          if (!hasOpenedList && typeof db.loadBundle === 'function') {
+          send('listening');
+          if (!ids && !hasOpenedList && typeof db.loadBundle === 'function') {
             hasOpenedList = true;
             initialRead = new AbortController();
             const timeout = setTimeout(() => initialRead.abort(), 3500);
@@ -101,10 +245,10 @@ self.onconnect = ({ports: [port]}) => {
             if (!matches(auth.currentUser)) return close('fallback');
             const justSeeded = firstEvent && lastRows !== undefined;
             firstEvent = false;
-            if (snapshot.metadata.fromCache) {
-              if (!justSeeded) {
+            if (snapshot.metadata.fromCache || (headPorts && snapshot.metadata.hasPendingWrites)) {
+              if (!justSeeded || snapshot.metadata.hasPendingWrites) {
                 lastRows = undefined;
-                if (!detached) port.postMessage(null);
+                publishRows();
               }
               return;
             }
@@ -234,7 +378,8 @@ async function readInitialOwnerList(db, user, signal) {
   const structuredQuery = {
     from: [{collectionId: 'avatars'}],
     where: {fieldFilter: {field: {fieldPath: 'userId'}, op: 'EQUAL', value: {stringValue: user.uid}}},
-    orderBy: [{field: {fieldPath: 'createdAt'}, direction: 'DESCENDING'}]
+    orderBy: [{field: {fieldPath: 'createdAt'}, direction: 'DESCENDING'}],
+    limit: 5
   };
   const token = await user.getIdToken();
   // Every runQuery POST reaches Firestore. Let the browser reuse the CORS
@@ -257,7 +402,7 @@ async function readInitialOwnerList(db, user, signal) {
   const documents = result.flatMap(row => row.document ? [row.document] : []);
   // RunQuery guarantees earlier documents remain valid through its final readTime.
   const prefix = parent + '/avatars/';
-  if (!readTime || result.some(row => row.error || !row.readTime) ||
+  if (!readTime || documents.length > structuredQuery.limit || result.some(row => row.error || !row.readTime) ||
       documents.some(doc => !doc.name.startsWith(prefix) || doc.name.slice(prefix.length).includes('/') ||
         doc.fields?.userId?.stringValue !== user.uid)) {
     throw new Error('Incomplete Firestore result');

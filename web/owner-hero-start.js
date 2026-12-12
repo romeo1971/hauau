@@ -150,7 +150,7 @@
         delete saved.choice;
       }
       const photos = e.writeChoice ? e.writeChoice === 'photos' : e.photos;
-      if (storageFrame && photos !== storageFrame.video && e.rail) {
+      if (storageFrame && photos !== storageFrame.video && (e.rail || storageFrame.rail)) {
         showFeed(e, row, storageFrame.element, storageFrame.video);
       } else if (shell) hide();
       return;
@@ -260,31 +260,25 @@
     }
     const panel = shell.querySelector('[data-guest-preview]');
     if (!panel.contains(media)) panel.querySelector(':scope > img, :scope > video').replaceWith(media);
-    // Match AvatarData.ownerFeed's released display fields.
+    // updateCover verified this private row against the current owner.
+    // Match the name and caption used by avatarAccess and the live card.
     const video = row.training?.heroVideoUrl?.trim();
     const display = {
-      id:e.id, firstName:row.firstNamePublic === true && row.firstName || 'Avatar',
-      nickname:row.nicknamePublic === true ? row.nickname : null,
-      shortBio:Array.from(row.shortBio?.trim() || '').slice(0,2500).join(''),
+      id:e.id, firstName:row.firstName || 'Avatar',
+      nickname:row.nickname,
+      shortBio:[row.shortBio,row.greetingText].map(s => typeof s === 'string' ? s.trim() : '').filter(Boolean).join('\n'),
       avatarImageUrl:row.avatarImageUrl || row.imageUrls?.find(Boolean),
       hasFeedVideo:!!video, feedVideoUrl:video
     };
-    controls.drawToolbar(shell, display, playingVideo);
-    controls.drawCaption(panel, display);
-    controls.drawRail(panel, display, e.id, true, e.rail ?? {}, false);
+    if (storageFrame?.name) {
+      display.firstName = storageFrame.name;
+      display.nickname = null;
+    }
+    const rail = {...storageFrame?.rail,...e.rail};
+    window.hauauReloadCard.draw(shell,panel,display,controls,playingVideo,true,(target,avatar) =>
+      controls.drawRail(target,avatar,e.id,true,{...rail,heartKnown:typeof rail.liked === 'boolean'},false));
     panel.hidden = false;
     if (shell.isConnected) return;
-    const nav = document.querySelector('.hauau-start-nav');
-    nav.firstElementChild.setAttribute('aria-current','page');
-    nav.hidden = false;
-    // Keep an early click until the authenticated Flutter page can open its destination.
-    nav.addEventListener('click', event => {
-      const link = event.target.closest('a');
-      if (!link || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      pendingAction ??= link.hash.slice(1);
-    }, {capture:true, signal:events.signal});
     document.body.append(shell);
     const shown = shell;
     controls.whenReady(() => {
@@ -387,11 +381,27 @@
     return () => { if (entry === e && e.read === read) { e.read = null; close(); } };
   };
   window.hauauOwnerPhoto = {
-    storageSurface(scope,element,video) {
+    usePrivateFavorite(scope) {
+      if (new URLSearchParams(location.hash.split('?')[1]).get('from') === 'favorites') this.useGalleryFile(scope);
+    },
+    useGalleryFile(scope) {
+      const [project,uid,login,id] = JSON.parse(scope);
+      if (!saved || saved.id !== id || route() !== id ||
+          !same(saved,{project,uid,login}) || !currentOwner(saved) || !allowed()) return;
+      // The private file reader now owns this reload. Keep the document
+      // subscription for Flutter, but late owner replies cannot paint a second card.
+      if (entry) {
+        entry.storageChoice = entry.writeChoice = null;
+        releasePlayer(entry);
+      }
+      finish(true);
+    },
+    storageSurface(scope,element,video,name,rail) {
       const [project,uid,login,id] = JSON.parse(scope);
       if (!saved?.storageRow || saved.id !== id || route() !== id ||
           !same(saved,{project,uid,login}) || !currentOwner(saved) || !allowed()) return null;
-      const frame = storageFrame = {element,video};
+      const fromFavorites = new URLSearchParams(location.hash.split('?')[1]).get('from') === 'favorites';
+      const frame = storageFrame = {element,video,name:fromFavorites ? name : null,rail};
       if (entry) updateCover(entry);
       return adopted => {
         if (storageFrame !== frame) return null;
@@ -512,6 +522,14 @@
   window.addEventListener('hauau-avatar-viewer',sync);
   if (saved) connect(saved,saved.id);
   window.addEventListener('hashchange',sync);
+  window.navigation?.addEventListener('currententrychange',() => {
+    if (entry && entry.id !== route()) close();
+  });
+  window.addEventListener('hauau-start-tab',() => {
+    if (!saved) return;
+    if (entry?.player && shell?.contains(entry.player)) entry.player.pause();
+    finish(true);
+  });
   window.addEventListener('offline',sync);
   window.addEventListener('storage',event => {
     if (entry && (event.key === null || event.key === 'flutter.web_password_verified' ||

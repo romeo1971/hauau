@@ -1,7 +1,24 @@
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 import 'package:flutter/widgets.dart';
 import 'package:web/web.dart' as web;
 import 'avatar_start_slot_web.dart';
+
+@JS('hauauRenderAvatarToolbar')
+external void _renderToolbar(
+  web.HTMLDivElement element,
+  JSString avatar,
+  JSBoolean photos,
+  JSBoolean switchable,
+  JSBoolean ready,
+  JSAny? labels,
+  JSNumber count,
+  JSFunction act,
+);
+
+bool get hasBrowserAvatarToolbar =>
+    web.window.has('hauauRenderAvatarToolbar') &&
+    web.document.getElementById('home-intro') != null;
 
 class BrowserAvatarTools extends StatefulWidget {
   const BrowserAvatarTools({
@@ -23,66 +40,43 @@ class BrowserAvatarTools extends StatefulWidget {
 }
 
 class _AvatarToolsState extends State<BrowserAvatarTools> {
-  late final web.HTMLDivElement _tools;
-  bool _attached = false;
+  web.HTMLElement? _slot;
+  web.HTMLDivElement? _tools;
   VoidCallback? _cancel;
-  late final _click = ((web.Event event) {
-    final button =
-        (event.target as web.Element?)?.closest('[data-tool]')
-            as web.HTMLButtonElement?;
-    if (button == null ||
-        button.hasAttribute('hidden') ||
-        button.disabled ||
-        _tools.inert) {
-      return;
-    }
-    final name = button.dataset['tool'];
-    widget.onAction(
-      name == 'media' ? (widget.photos ? 'video' : 'photos') : name,
-    );
+  late final _act = ((JSString action) {
+    if (mounted) widget.onAction(action.toDart);
   }).toJS;
 
-  @override
-  void initState() {
-    super.initState();
-    final host = web.document.getElementById('home-start');
-    final template =
-        web.document.getElementById('home-intro') as web.HTMLTemplateElement;
-    _tools =
-        ((host?.getAttribute('data-public-avatar') == widget.avatar
-                    ? host?.querySelector('[data-avatar-tools]')
-                    : null) ??
-                template.content
-                    .querySelector('[data-avatar-tools]')!
-                    .cloneNode(true))
-            as web.HTMLDivElement;
+  web.HTMLDivElement? _startupTools() {
+    final tools = web.document.querySelector('#home-start [data-avatar-tools]');
+    return tools?.getAttribute('data-toolbar-avatar') == widget.avatar
+        ? tools as web.HTMLDivElement
+        : null;
   }
 
   void _sync() {
-    if (!_attached) return;
-    _tools.removeAttribute('hidden');
-    _tools.inert =
+    final tools = _tools;
+    if (tools == null || tools.parentNode != _slot) return;
+    tools.inert =
         ModalRoute.isCurrentOf(context) == false ||
         !TickerMode.valuesOf(context).enabled;
-    _tools.dir = Directionality.of(context).name;
-    _tools.toggleAttribute('data-photos', widget.photos);
-    for (final name in const ['mode', 'media', 'search', 'cart']) {
-      final button =
-          _tools.querySelector('[data-tool=$name]') as web.HTMLButtonElement;
-      final label = widget.labels[name];
-      button.toggleAttribute('hidden', label == null);
-      button.disabled = label == null || name == 'media' && !widget.mediaReady;
-      button.title = label ?? '';
-      button.setAttribute('aria-label', label ?? '');
-    }
-    _tools.querySelector('[data-cart-count]')!.textContent =
-        '(${widget.count})';
+    tools.dir = Directionality.of(context).name;
+    _renderToolbar(
+      tools,
+      widget.avatar.toJS,
+      widget.photos.toJS,
+      widget.labels.containsKey('media').toJS,
+      widget.mediaReady.toJS,
+      widget.labels.jsify(),
+      widget.count.toJS,
+      _act,
+    );
   }
 
   @override
   void dispose() {
     _cancel?.call();
-    if (_attached) _tools.removeEventListener('click', _click);
+    if (_tools?.parentNode == _slot) _tools?.onclick = null;
     super.dispose();
   }
 
@@ -95,20 +89,35 @@ class _AvatarToolsState extends State<BrowserAvatarTools> {
       child: HtmlElementView.fromTagName(
         tagName: 'div',
         onElementCreated: (element) {
-          final slot = element as web.HTMLElement;
+          final slot = _slot = element as web.HTMLElement;
           slot.style.cssText =
               'position:relative;width:100%;height:100%;pointer-events:none';
+          final startup = _startupTools();
           void attach() {
             if (!mounted) return;
-            slot.appendChild(_tools);
-            _tools.onclick = null;
-            _tools.addEventListener('click', _click);
-            _attached = true;
+            final template =
+                web.document.getElementById('home-intro')
+                    as web.HTMLTemplateElement;
+            final tools =
+                startup != null &&
+                    startup.getAttribute('data-toolbar-avatar') ==
+                        widget.avatar &&
+                    startup
+                            .closest('#home-start')
+                            ?.hasAttribute('data-handoff') ==
+                        true
+                ? startup
+                : template.content
+                          .querySelector('[data-avatar-tools]')!
+                          .cloneNode(true)
+                      as web.HTMLDivElement;
+            slot.appendChild(tools);
+            _tools = tools;
             _sync();
           }
 
-          if (_tools.isConnected) {
-            _cancel = onAvatarSlotReady(slot, _tools, attach);
+          if (startup != null && startup.isConnected) {
+            _cancel = onAvatarSlotReady(slot, startup, attach);
           } else {
             attach();
           }

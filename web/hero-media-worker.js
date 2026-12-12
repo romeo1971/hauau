@@ -9,8 +9,15 @@ const paintPath = new URL('hero-first-paint.js', scriptScope).pathname;
 
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
-self.addEventListener('message', ({source, data}) => {
+self.addEventListener('message', event => {
+  const {source,data} = event;
   if (!source?.id) return;
+  if (data?.type === 'hero-claim') {
+    // Registration has already verified the script URL and the client is in
+    // this worker's same-origin scope. Its controllerchange installs the fence.
+    event.waitUntil(self.clients.claim());
+    return;
+  }
   if (data?.type === 'hero-paint') {
     const key = source.id + ':' + data.ticket;
     const finish = pendingPaint.get(key);

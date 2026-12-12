@@ -1,5 +1,7 @@
 {
   "indexes": [
+    {"collectionGroup":"cards","queryScope":"COLLECTION","fields":[{"fieldPath":"ready","order":"ASCENDING"},{"fieldPath":"createdAt","order":"DESCENDING"}]},
+    {"collectionGroup":"cards","queryScope":"COLLECTION","fields":[{"fieldPath":"ready","order":"ASCENDING"},{"fieldPath":"terms","arrayConfig":"CONTAINS"},{"fieldPath":"createdAt","order":"DESCENDING"}]},
     {"collectionGroup":"avatarMembers","queryScope":"COLLECTION","fields":[{"fieldPath":"following","order":"ASCENDING"},{"fieldPath":"blocked","order":"ASCENDING"},{"fieldPath":"passwordJoined","order":"ASCENDING"}]},
     {"collectionGroup":"avatarMembers","queryScope":"COLLECTION","fields":[{"fieldPath":"following","order":"ASCENDING"},{"fieldPath":"passwordJoined","order":"ASCENDING"}]},
     {"collectionGroup":"avatarMembers","queryScope":"COLLECTION","fields":[{"fieldPath":"blocked","order":"ASCENDING"},{"fieldPath":"passwordJoined","order":"ASCENDING"}]},

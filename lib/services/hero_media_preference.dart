@@ -22,6 +22,14 @@ class HeroMediaChoice {
   }
 }
 
+/// A media tap on the visible favorite can precede the route replacement.
+/// The destination observes the same choice and its one outstanding write.
+typedef FavoriteSwipeMode = ({
+  HeroMediaChoice choice,
+  Future<bool> saved,
+  String? clip,
+});
+
 class HeroMediaPreference {
   static String guestKey(String? avatarId) =>
       'hauau.guestHeroPhotos.${jsonEncode([FirebaseFirestore.instance.app.options.projectId, avatarId])}';

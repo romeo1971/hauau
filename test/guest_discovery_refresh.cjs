@@ -123,6 +123,39 @@ test('worker restart restores the selected page only after matching the server r
   assert.equal(w.calls.pages,1);
 });
 
+test('Home and direct reads include only server-listed passwordless gallery hints alongside public cards', async () => {
+  const hint = {id:'private', isPublic:false, guestVisible:true};
+  const closed = {id:'closed', isPublic:false};
+  for (const scope of ['&home=1','&avatar=private']) {
+    const w = worker((_,request) => ({items:request.feedVideo ? [] :
+      scope.includes('home') ? [row('A'),hint,closed] : [hint,closed],next:null}),scope);
+    const visit = w.open(null,{account:'member'});
+    w.revision(12);
+    await flush();
+    assert.deepEqual(visit.ready().active.page.items.map(item => item.id),
+      scope.includes('home') ? ['A','private'] : ['private']);
+    assert.equal(visit.ready().active.page.items.find(item => item.id === 'private').isPublic,false);
+  }
+});
+
+test('a running member Home worker adopts the reloaded tab selection only for the same login and public revision', async () => {
+  const w = worker(() => ({items:['A','B'].map(row),next:null}),'&home=2');
+  const options = {account:'member',explore:true};
+  const initial = w.open(null,options);
+  w.revision(12);
+  await flush();
+  assert.equal(initial.ready().selected,'A');
+  function reload(id,revision='12:0',account='member') {
+    return w.open({selected:id,revision,account},{...options,homeReload:true});
+  }
+  for (const [id,revision,account] of [['B','11:0','member'],['B','12:0','another'],['private-card','12:0','member']]) {
+    assert.equal(reload(id,revision,account).ready().selected,'A');
+  }
+  assert.equal(reload('B').ready().selected,'B');
+  assert.equal(reload('A').ready().selected,'A');
+  assert.equal(w.calls.pages,1);
+});
+
 test('a direct member photo refresh receives the confirmed row before any clip lookup completes', () => {
   const card = {...row('A'),hasFeedVideo:true,feedVideoUrl:'https://example.test/A.mp4'};
   const saved = {revision:'12:0',selected:'A',active:{cursor:'',page:{items:[card]}}};
@@ -157,6 +190,36 @@ test('sign-in adopts one ordered public page while the next page is still loadin
   assert.equal(form.events.at(-1).page.items[0].id,'F');
   w.revision(18);
   assert.equal(form.events.at(-1).active,null);
+});
+
+test('Home reuses the publicly resolved neighbour clip without repeating the request on selection', async () => {
+  const clip = 'https://example.test/clip.mp4', latest = 'https://example.test/new.mp4';
+  const w = worker((_, query) => {
+    if (query.id) return {items:[{...row(query.id),feedVideoUrl:latest}]};
+    return {items:[row('A'),{...row('B'),hasFeedVideo:true},{...row('C'),hasFeedVideo:true,feedVideoUrl:latest}]};
+  },'&home=2');
+  const tab = w.open(null,{account:'member',explore:true});
+  w.revision(12);
+  await flush();
+  const hint = {type:'prepareClip',id:'B',url:clip,version:tab.ready().version};
+  const before = tab.events.length;
+  await tab.send(hint);
+  assert.equal(tab.events.length,before);
+  await tab.send({type:'select',id:'B'});
+  await flush();
+  assert.equal(tab.ready().active.page.items[1].feedVideoUrl,clip);
+  assert.equal(w.calls.pages,1);
+  await tab.send({...hint,id:'C'});
+  await tab.send({type:'select',id:'C'});
+  await flush();
+  assert.equal(tab.ready().active.page.items[2].feedVideoUrl,latest);
+  w.revision(13);
+  await flush();
+  await tab.send(hint);
+  await tab.send({type:'select',id:'B'});
+  await flush();
+  assert.equal(tab.ready().active.page.items[1].feedVideoUrl,latest);
+  assert.equal(w.calls.pages,3);
 });
 
 test('a late response cannot restore an avatar after its publication changed', async () => {

@@ -59,6 +59,98 @@ void main() {
     },
   );
 
+  testWidgets(
+    'reload paints the last favorite for this sign-in and waits for a live profile before changing it',
+    (tester) async {
+      final favorites = AvatarFavorites()..reset(previous: ['a']);
+      addTearDown(favorites.dispose);
+      var writes = 0;
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            home: AvatarFavoriteButton(
+              id: 'a',
+              favorites: favorites,
+              signedIn: true,
+              onPressed: () => favorites.toggle('a', (_) async => writes++),
+            ),
+          ),
+        ),
+      );
+      expect(find.byIcon(Icons.star), findsOneWidget);
+      expect(
+        tester.widget<IconButton>(find.byType(IconButton)).onPressed,
+        isNull,
+      );
+      await favorites.toggle('a', (_) async => writes++);
+      expect(writes, 0);
+
+      favorites.accept({}); // Removed from another tab before the reload.
+      await tester.pump();
+      expect(find.byIcon(Icons.star_border), findsOneWidget);
+      expect(
+        tester.widget<IconButton>(find.byType(IconButton)).onPressed,
+        isNotNull,
+      );
+      favorites.reset(previous: ['a']);
+      favorites.reset(); // Logout or a different login with no snapshot.
+      await tester.pump();
+      expect(find.byIcon(Icons.star_border), findsOneWidget);
+      expect(favorites.ready, isFalse);
+    },
+  );
+
+  test(
+    'one selection keeps pending, profile, login preview, and older card in order',
+    () async {
+      final favorites = AvatarFavorites();
+      addTearDown(favorites.dispose);
+      AvatarFavoriteSelection star({bool? older}) =>
+          favorites.selection('a', previousCard: older);
+      expect(star(), (selected: null, confirmed: false, saving: false));
+      expect(star(older: true), (
+        selected: true,
+        confirmed: false,
+        saving: false,
+      ));
+      favorites.reset(previous: []);
+      expect(star(older: true), (
+        selected: false,
+        confirmed: false,
+        saving: false,
+      ));
+      favorites.accept({'a'});
+      expect(star(older: false), (
+        selected: true,
+        confirmed: true,
+        saving: false,
+      ));
+      final saved = Completer<void>();
+      final remove = favorites.toggle('a', (_) => saved.future);
+      expect(star(older: true), (
+        selected: false,
+        confirmed: false,
+        saving: true,
+      ));
+      favorites.accept({});
+      expect(star(older: true), (
+        selected: false,
+        confirmed: false,
+        saving: true,
+      ));
+      saved.complete();
+      await remove;
+      expect(star(older: true), (
+        selected: false,
+        confirmed: true,
+        saving: false,
+      ));
+      favorites.reset();
+      expect(star(), (selected: null, confirmed: false, saving: false));
+    },
+  );
+
   test('a rejected write rolls back and a later tap can save', () async {
     final favorites = AvatarFavorites()..accept({'a'});
     final saved = Completer<void>();

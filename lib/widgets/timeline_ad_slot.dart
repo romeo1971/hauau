@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -131,40 +132,86 @@ Future<bool> showTimelineAdPreference(
 final _guestMeasurement = ValueNotifier(false);
 String get _measurementKey =>
     'timeline.measurement.v1.${FirebaseAuth.instance.app.options.projectId}';
-Future<void> _readMeasurement() async {
-  final settings = await SharedPreferences.getInstance();
-  _guestMeasurement.value = settings.getBool(_measurementKey) ?? false;
+Future<bool> _readMeasurement() async {
+  try {
+    // On web the legacy preference has a flutter. prefix. Read just that key
+    // from storage so a change in another tab also applies to the next event.
+    final saved = kIsWeb
+        ? await SharedPreferencesAsync().getBool('flutter.$_measurementKey')
+        : (await SharedPreferences.getInstance()).getBool(_measurementKey);
+    return _guestMeasurement.value = saved ?? false;
+  } catch (_) {
+    return _guestMeasurement.value = false;
+  }
 }
 
 Future<void> showGuestMeasurement(BuildContext context) async {
-  await _readMeasurement();
+  var enabled = await _readMeasurement();
   if (!context.mounted) return;
-  final enabled = await showDialog<bool>(
+  final loc = context.read<LocalizationService>();
+  var saving = false, failed = false;
+  await showDialog<void>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(ctx.read<LocalizationService>().t('chat.adLabel')),
-      content: Text(
-        ctx.read<LocalizationService>().t('timelineAd.guestMeasurement'),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: Text(
-            ctx.read<LocalizationService>().t('campaignAdmin.files.decline'),
+    barrierDismissible: false,
+    builder: (dialog) => StatefulBuilder(
+      builder: (ctx, refresh) => PopScope(
+        canPop: !saving,
+        child: AlertDialog(
+          scrollable: true,
+          title: Text(loc.t('chat.adLabel')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(loc.t('timelineAd.guestMeasurementTitle')),
+                value: enabled,
+                onChanged: saving
+                    ? null
+                    : (value) => refresh(() => enabled = value),
+              ),
+              Text(loc.t('timelineAd.guestMeasurement')),
+              if (failed) Text(loc.t('avatars.details.saveFailed')),
+            ],
           ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(dialog),
+              child: Text(loc.t('buttons.cancel')),
+            ),
+            TextButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      if (saving) return;
+                      refresh(() {
+                        saving = true;
+                        failed = false;
+                      });
+                      try {
+                        final settings = await SharedPreferences.getInstance();
+                        if (!await settings.setBool(_measurementKey, enabled)) {
+                          throw StateError('Preference could not be saved');
+                        }
+                        _guestMeasurement.value = enabled;
+                        if (dialog.mounted) Navigator.pop(dialog);
+                      } catch (_) {
+                        if (ctx.mounted) {
+                          refresh(() {
+                            saving = false;
+                            failed = true;
+                          });
+                        }
+                      }
+                    },
+              child: Text(loc.t('avatars.details.saveTooltip')),
+            ),
+          ],
         ),
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: Text(MaterialLocalizations.of(ctx).okButtonLabel),
-        ),
-      ],
+      ),
     ),
   );
-  if (enabled == null) return;
-  final settings = await SharedPreferences.getInstance();
-  if (await settings.setBool(_measurementKey, enabled)) {
-    _guestMeasurement.value = enabled;
-  }
 }
 
 String _adKey() {
@@ -285,15 +332,16 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
     Map<String, dynamic> fields, {
     String? host,
   }) async {
-    final browser = _guestMeasurement.value
+    final browser = await _readMeasurement()
         ? await (_browser ??= shareDevice(
             'timeline.ad.${FirebaseAuth.instance.app.options.projectId}.${widget.delivery.id}',
             _adKey,
           ))
         : null;
+    final sendBrowser = browser != null && await _readMeasurement();
     if (!_current) throw StateError('Session changed');
     final r = await _functions.httpsCallable('timelineAdAction').call({
-      if (_guestMeasurement.value && browser != null) 'browser': browser,
+      if (sendBrowser) 'browser': browser,
       'host': host ?? widget.host,
       'visit': _visit,
       ...fields,
@@ -394,7 +442,9 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
           }
         }
       } catch (_) {
-        if (_current) setState(() => _failed = true);
+        if (_current && epoch == _visibilityEpoch) {
+          setState(() => _failed = true);
+        }
       } finally {
         _counting = false;
       }
@@ -417,6 +467,7 @@ class _TimelineAdSlotState extends State<TimelineAdSlot>
       WidgetsBinding.instance.addPostFrameCallback((_) => _syncVisibility());
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _readMeasurement().ignore();
     _syncVisibility();
   }
 

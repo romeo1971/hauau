@@ -33,17 +33,18 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.notifyPublicAvatarChange = exports.getPublicAvatars = void 0;
+exports.notifyPublicAvatarChange = exports.getPublicAvatars = exports.publicNameGrams = void 0;
 exports.projectPublicAvatar = projectPublicAvatar;
 exports.releasedAvatarName = releasedAvatarName;
 exports.projectChatPlayback = projectChatPlayback;
-exports.publicNameGrams = publicNameGrams;
 exports.searchPublicNames = searchPublicNames;
+const searchGrams_1 = require("./searchGrams");
 const avatarPublication_1 = require("./avatarPublication");
 const avatarAccess_1 = require("./avatarAccess");
 const chatCapabilities_1 = require("./chatCapabilities");
 const admin = __importStar(require("firebase-admin"));
-const firestore_1 = require("firebase-functions/v2/firestore");
+const firestore_1 = require("firebase-admin/firestore");
+const firestore_2 = require("firebase-functions/v2/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const region = 'us-central1';
 const displayFields = ['ghostGallery', 'publishedCircleCount', 'userId', 'deleting', 'isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
@@ -116,9 +117,8 @@ function validKey(value) {
     return typeof value === 'string' && value.length > 0 && value.length <= 1500 && !value.includes('/');
 }
 const searchCollection = 'publicAvatarNameSearch';
-const nameFields = ['isPublic', 'deleting', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic', 'nickname', 'nicknamePublic'];
+const nameFields = ['isPublic', 'deleting', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic', 'nickname', 'nicknamePublic', 'userId', 'imageUrls', 'avatarImageUrl'];
 const pageSize = 50;
-const overflowGram = '<overflow>';
 async function visibleProfiles(docs, includeHeroDurations = false, includeFeedVideo = false) {
     const deadlines = await (0, avatarPublication_1.privateChatDeadlines)(docs);
     return docs.flatMap(doc => {
@@ -136,25 +136,43 @@ function searchableName(profile) {
     var _a, _b;
     return [profile.firstName, (_a = profile.lastName) !== null && _a !== void 0 ? _a : '', (_b = profile.nickname) !== null && _b !== void 0 ? _b : ''].join(' ').toLowerCase();
 }
-function publicNameGrams(name) {
-    const letters = Array.from(name);
-    const grams = new Set();
-    for (let i = 0; i < letters.length; i++) {
-        for (let width = 1; width <= 3 && i + width <= letters.length; width++) {
-            grams.add(letters.slice(i, i + width).join(''));
-        }
-        // Firestore limits the index entries per document. Verify exceptionally long names
-        // in the source document for every query instead of dropping potential matches.
-        if (grams.size > 1024)
-            return [overflowGram];
-    }
-    return [...grams];
+function directoryName(doc) {
+    const profile = projectPublicAvatar(doc.id, doc.data());
+    if (profile)
+        return searchableName(profile);
+    return (0, avatarAccess_1.guestGalleryCandidate)(doc) ? (0, avatarAccess_1.guestGalleryName)(doc).toLowerCase() : null;
 }
+async function openGalleryIds(docs, uid) {
+    const candidates = docs.filter(avatarAccess_1.guestGalleryCandidate);
+    if (!candidates.length)
+        return new Set();
+    const db = candidates[0].ref.firestore;
+    const [credentials, members] = await Promise.all([
+        db.getAll(...candidates.map(doc => doc.ref.collection('privateAccess').doc('password')), { fieldMask: ['hash'] }),
+        uid ? db.getAll(...candidates.map(doc => (0, avatarAccess_1.memberRef)(doc, uid)), { fieldMask: ['blocked'] }) : Promise.resolve([]),
+    ]);
+    return new Set(candidates.filter((doc, i) => { var _a; return (0, avatarAccess_1.allowsPasswordlessAvatarAccess)(doc, credentials[i]) && ((_a = members[i]) === null || _a === void 0 ? void 0 : _a.get('blocked')) !== true; }).map(doc => doc.id));
+}
+function galleryReference(doc) {
+    return { id: doc.id, isPublic: false, guestVisible: true };
+}
+// Each discovery source page contains at most five roots. Keep the existing
+// source cursor and stop as soon as one page has any visible cards.
+async function skipEmptyDiscoveryPages(after, read) {
+    const maxSourcePages = 3;
+    let page = await read(after);
+    for (let scanned = 1; scanned < maxSourcePages && !page.items.length && page.next !== null; scanned++) {
+        page = await read(page.next);
+    }
+    return page;
+}
+var searchGrams_2 = require("./searchGrams");
+Object.defineProperty(exports, "publicNameGrams", { enumerable: true, get: function () { return searchGrams_2.searchGrams; } });
 async function searchCoverage(db, after) {
     const progress = db.doc('publicAvatarDirectory/nameSearchCoverage');
     const current = (await progress.get()).data();
-    const ahead = (state) => (state === null || state === void 0 ? void 0 : state.complete) ||
-        ((state === null || state === void 0 ? void 0 : state.through) && (!after || Buffer.compare(Buffer.from(after), Buffer.from(state.through)) < 0));
+    const ahead = (state) => (state === null || state === void 0 ? void 0 : state.schema) === 2 && (state.complete ||
+        (state.through && (!after || Buffer.compare(Buffer.from(after), Buffer.from(state.through)) < 0)));
     if (ahead(current))
         return current;
     return db.runTransaction(async (tx) => {
@@ -162,29 +180,29 @@ async function searchCoverage(db, after) {
         const state = (await tx.get(progress)).data();
         if (ahead(state))
             return state;
-        let roots = db.collection('avatars').where('isPublic', '==', true)
-            .select(...nameFields).orderBy(admin.firestore.FieldPath.documentId()).limit(pageSize);
-        if (state === null || state === void 0 ? void 0 : state.through)
+        let roots = db.collection('avatars')
+            .select(...nameFields).orderBy(firestore_1.FieldPath.documentId()).limit(pageSize);
+        if ((state === null || state === void 0 ? void 0 : state.schema) === 2 && state.through)
             roots = roots.startAfter(state.through);
         const page = await tx.get(roots);
         for (const doc of page.docs) {
-            const profile = projectPublicAvatar(doc.id, doc.data());
+            const name = directoryName(doc);
             const ref = db.collection(searchCollection).doc(doc.id);
-            if (profile)
-                tx.set(ref, { grams: publicNameGrams(searchableName(profile)) });
+            if (name)
+                tx.set(ref, { grams: (0, searchGrams_1.searchGrams)(name) });
             else
                 tx.delete(ref);
         }
-        const next = { through: (_c = (_b = (_a = page.docs[page.size - 1]) === null || _a === void 0 ? void 0 : _a.id) !== null && _b !== void 0 ? _b : state === null || state === void 0 ? void 0 : state.through) !== null && _c !== void 0 ? _c : null, complete: page.size < pageSize };
+        const next = { schema: 2, through: (_c = (_b = (_a = page.docs[page.size - 1]) === null || _a === void 0 ? void 0 : _a.id) !== null && _b !== void 0 ? _b : state === null || state === void 0 ? void 0 : state.through) !== null && _c !== void 0 ? _c : null, complete: page.size < pageSize };
         tx.set(progress, next);
         return next;
     });
 }
-async function searchPublicNames(db, term, after) {
+async function searchPublicNames(db, term, after, uid) {
     const coverage = await searchCoverage(db, after);
     const gram = Array.from(term).slice(0, 3).join('');
-    let names = db.collection(searchCollection).where('grams', 'array-contains-any', [gram, overflowGram])
-        .orderBy(admin.firestore.FieldPath.documentId()).select().limit(pageSize);
+    let names = db.collection(searchCollection).where('grams', 'array-contains-any', [gram, searchGrams_1.overflowGram])
+        .orderBy(firestore_1.FieldPath.documentId()).select().limit(pageSize);
     if (after)
         names = names.startAfter(after);
     if (!coverage.complete)
@@ -193,13 +211,16 @@ async function searchPublicNames(db, term, after) {
     const avatars = db.collection('avatars');
     // Resolve every candidate against the current publication and field visibility.
     const profiles = hits.empty ? [] : await db.getAll(...hits.docs.map(doc => avatars.doc(doc.id)), { fieldMask: displayFields });
-    const items = (await visibleProfiles(profiles)).filter(profile => searchableName(profile).includes(term));
+    const [published, open] = await Promise.all([visibleProfiles(profiles), openGalleryIds(profiles, uid)]);
+    const byId = new Map(published.map(row => [row.id, row]));
+    const items = profiles.filter(doc => { var _a; return (_a = directoryName(doc)) === null || _a === void 0 ? void 0 : _a.includes(term); }).map(doc => open.has(doc.id) ? { ...galleryReference(doc), firstName: (0, avatarAccess_1.guestGalleryName)(doc), firstNamePublic: true } : byId.get(doc.id)).filter(Boolean);
     return { items, next: hits.size === pageSize ? hits.docs[pageSize - 1].id : coverage.complete ? null : coverage.through };
 }
 exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }) => {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     const { id, slug, after, playback, feedVideo, search, discoverFrom } = data !== null && data !== void 0 ? data : {};
-    if (playback && (!auth || ((_b = (_a = auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous'))
+    const uid = ((_b = (_a = auth === null || auth === void 0 ? void 0 : auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous' ? undefined : auth === null || auth === void 0 ? void 0 : auth.uid;
+    if (playback && (!auth || ((_d = (_c = auth.token) === null || _c === void 0 ? void 0 : _c.firebase) === null || _d === void 0 ? void 0 : _d.sign_in_provider) === 'anonymous'))
         throw new https_1.HttpsError('unauthenticated', 'Sign in for live playback.');
     if ((playback || feedVideo) && (!validKey(id) || slug || after || (playback && feedVideo)))
         throw new https_1.HttpsError('invalid-argument', 'One avatar is required for playback.');
@@ -210,74 +231,96 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
         if (!validKey(discoverFrom) || id || slug || playback || feedVideo || search !== undefined) {
             throw new https_1.HttpsError('invalid-argument', 'Invalid discovery cursor.');
         }
-        const directory = admin.firestore().collection('avatars').where('isPublic', '==', true)
-            .select(...displayFields).orderBy(admin.firestore.FieldPath.documentId());
+        const db = admin.firestore();
+        const avatars = db.collection('avatars');
+        const includeGuestGalleries = data.guestGalleries === true;
+        const directory = (includeGuestGalleries ? avatars : avatars.where('isPublic', '==', true))
+            .select(...displayFields).orderBy(firestore_1.FieldPath.documentId());
         const size = 5;
-        const wrapped = after !== undefined && Buffer.compare(Buffer.from(after), Buffer.from(discoverFrom)) <= 0;
-        const range = wrapped ? directory.endAt(discoverFrom) : directory;
-        const docs = (await range.startAfter(after !== null && after !== void 0 ? after : discoverFrom).limit(size).get()).docs;
-        // Visit each side of the random starting point once, including on a short first page.
-        if (!wrapped && docs.length < size) {
-            docs.push(...(await directory.endAt(discoverFrom).limit(size - docs.length).get()).docs);
-        }
-        const items = docs.filter(avatarPublication_1.isLiveAvatar).map(doc => {
-            const profile = projectPublicAvatar(doc.id, doc.data(), true);
-            return profile.hasFeedVideo
-                ? { ...profile, feedVideoUrl: doc.get('training.heroVideoUrl') }
-                : profile;
+        return skipEmptyDiscoveryPages(after, async (cursor) => {
+            const wrapped = cursor !== undefined && Buffer.compare(Buffer.from(cursor), Buffer.from(discoverFrom)) <= 0;
+            const range = wrapped ? directory.endAt(discoverFrom) : directory;
+            const docs = (await range.startAfter(cursor !== null && cursor !== void 0 ? cursor : discoverFrom).limit(size).get()).docs;
+            // Visit each side of the random starting point once, including on a short first page.
+            if (!wrapped && docs.length < size) {
+                docs.push(...(await directory.endAt(discoverFrom).limit(size - docs.length).get()).docs);
+            }
+            const openGalleries = includeGuestGalleries ? await openGalleryIds(docs, uid) : new Set();
+            const items = docs.map(doc => {
+                // Only a reference goes to the directory cache. The gallery authorizes
+                // the actual profile and every media request against the current password.
+                if (openGalleries.has(doc.id))
+                    return galleryReference(doc);
+                if (!(0, avatarPublication_1.isLiveAvatar)(doc))
+                    return null;
+                const profile = projectPublicAvatar(doc.id, doc.data(), true);
+                return profile.hasFeedVideo
+                    ? { ...profile, feedVideoUrl: doc.get('training.heroVideoUrl') }
+                    : profile;
+            }).filter(row => row !== null);
+            return { items, next: docs.length === size ? docs[size - 1].id : null };
         });
-        return { items, next: docs.length === size ? docs[size - 1].id : null };
     }
     if (search !== undefined) {
         if (typeof search !== 'string' || !search.trim() || id || slug || playback || feedVideo) {
             throw new https_1.HttpsError('invalid-argument', 'Invalid name search.');
         }
-        return searchPublicNames(admin.firestore(), search.trim().toLowerCase(), after);
+        return searchPublicNames(admin.firestore(), search.trim().toLowerCase(), after, uid);
     }
     const avatars = admin.firestore().collection('avatars');
-    let query = avatars.where('isPublic', '==', true);
+    const memberHome = !slug && (data === null || data === void 0 ? void 0 : data.memberHome) === true;
+    let query = memberHome || slug ? avatars : avatars.where('isPublic', '==', true);
     if (id) {
         const fields = playback ? [...new Set([...displayFields, ...playbackFields])] : displayFields;
         const [doc] = await admin.firestore().getAll(avatars.doc(id), { fieldMask: fields });
         const source = doc.data();
-        if (data.favorite === true && !(0, avatarPublication_1.isLiveAvatar)(doc) && source && !source.deleting && auth && ((_c = auth.token.firebase) === null || _c === void 0 ? void 0 : _c.sign_in_provider) !== 'anonymous') {
+        if (data.favorite === true && !(0, avatarPublication_1.isLiveAvatar)(doc) && source && !source.deleting && auth && uid) {
             if (source.userId === auth.uid && source.isPublic !== true) {
                 return { items: [{ id, isPublic: false, userId: auth.uid,
                             firstName: source.nickname || source.firstName || 'Avatar',
                             avatarImageUrl: source.avatarImageUrl || (Array.isArray(source.imageUrls) && source.imageUrls.find(Boolean)) || null }], next: null };
             }
-            const membership = await doc.ref.collection('avatarMembers').doc(auth.uid).get();
+            const [membership, credential] = await doc.ref.firestore.getAll((0, avatarAccess_1.memberRef)(doc, auth.uid), doc.ref.collection('privateAccess').doc('password'));
+            if ((0, avatarAccess_1.allowsPasswordlessAvatarAccess)(doc, credential) && !membership.get('blocked')) {
+                return { items: [{ ...galleryReference(doc), firstName: (0, avatarAccess_1.guestGalleryName)(doc), firstNamePublic: true }], next: null };
+            }
             if (membership.get('joined') === true) {
-                const [access] = membership.get('blocked') ? [] : await doc.ref.firestore.getAll(doc.ref.collection('privateAccess').doc('password'), { fieldMask: ['version'] });
-                const granted = access && membership.get('version') === (access.get('version') || 'initial');
+                const granted = !membership.get('blocked') && membership.get('version') === (credential.get('version') || 'initial');
                 return { items: [{ id, isPublic: false, firstName: granted ? source.nickname || source.firstName || 'Avatar' : 'Avatar' }], next: null };
             }
         }
         if (feedVideo) {
-            const url = (_d = source === null || source === void 0 ? void 0 : source.training) === null || _d === void 0 ? void 0 : _d.heroVideoUrl;
+            const url = (_e = source === null || source === void 0 ? void 0 : source.training) === null || _e === void 0 ? void 0 : _e.heroVideoUrl;
             return { items: (0, avatarPublication_1.isLiveAvatar)(doc) && typeof url === 'string' && url.trim() ? [{ id, feedVideoUrl: url }] : [], next: null };
+        }
+        if (!playback && !data.favorite && (await openGalleryIds([doc], uid)).has(id)) {
+            return { items: [galleryReference(doc)], next: null };
         }
         const [profile] = await visibleProfiles([doc], true);
         return { items: profile && source && (!playback || profile.privateChatForMs > 0) ? [playback ? { ...profile, playback: projectChatPlayback(source) } : profile] : [], next: null };
     }
     if (slug)
         query = query.where('slug', '==', slug);
-    query = query.select(...displayFields).orderBy(admin.firestore.FieldPath.documentId());
-    if (after)
-        query = query.startAfter(after);
-    const memberHome = !slug && (data === null || data === void 0 ? void 0 : data.memberHome) === true;
+    query = query.select(...displayFields).orderBy(firestore_1.FieldPath.documentId());
     const limit = slug ? 1 : memberHome ? 5 : 50;
-    const page = await query.limit(limit).get();
-    return { items: await visibleProfiles(page.docs, memberHome, memberHome),
-        next: !slug && page.size === limit ? page.docs[limit - 1].id : null };
+    async function readPage(cursor) {
+        const range = cursor ? query.startAfter(cursor) : query;
+        const page = await range.limit(limit).get();
+        const [published, open] = await Promise.all([visibleProfiles(page.docs, memberHome, memberHome),
+            memberHome || slug ? openGalleryIds(page.docs, uid) : Promise.resolve(new Set())]);
+        const profiles = new Map(published.map(row => [row.id, row]));
+        return { items: page.docs.map(doc => open.has(doc.id) ? galleryReference(doc) : profiles.get(doc.id)).filter(Boolean),
+            next: !slug && page.size === limit ? page.docs[limit - 1].id : null };
+    }
+    return memberHome ? skipEmptyDiscoveryPages(after, readPage) : readPage(after);
 });
-exports.notifyPublicAvatarChange = (0, firestore_1.onDocumentWritten)({
+exports.notifyPublicAvatarChange = (0, firestore_2.onDocumentWritten)({
     document: 'avatars/{avatarId}', region, retry: true,
 }, async (event) => {
     var _a, _b, _c, _d, _e, _f;
     const id = event.params.avatarId;
     const oldNames = (0, avatarAccess_1.privateNames)((_a = event.data) === null || _a === void 0 ? void 0 : _a.before.data()), newNames = (0, avatarAccess_1.privateNames)((_b = event.data) === null || _b === void 0 ? void 0 : _b.after.data());
-    const sourceKeys = ['userId', 'isPublic', 'deleting', 'nickname', 'firstName', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline.explorerVisible', 'training.heroVideoUrl'];
+    const sourceKeys = [...nameFields, 'shortBio', 'greetingText', 'imageTimeline.explorerVisible', 'training.heroVideoUrl'];
     const sourceChanged = sourceKeys.some(k => { var _a, _b; return JSON.stringify((_a = event.data) === null || _a === void 0 ? void 0 : _a.before.get(k)) !== JSON.stringify((_b = event.data) === null || _b === void 0 ? void 0 : _b.after.get(k)); });
     if (JSON.stringify(oldNames) !== JSON.stringify(newNames) || (sourceChanged && (((_c = event.data) === null || _c === void 0 ? void 0 : _c.before.get('isPublic')) !== true || ((_d = event.data) === null || _d === void 0 ? void 0 : _d.after.get('isPublic')) !== true))) {
         const db = admin.firestore();
@@ -296,21 +339,23 @@ exports.notifyPublicAvatarChange = (0, firestore_1.onDocumentWritten)({
     const after = projectPublicAvatar(id, (_f = event.data) === null || _f === void 0 ? void 0 : _f.after.data(), true);
     const playbackChanged = before && after && JSON.stringify(projectChatPlayback(event.data.before.data())) !==
         JSON.stringify(projectChatPlayback(event.data.after.data()));
-    if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged) {
+    const guestCandidateChanged = !!event.data && (0, avatarAccess_1.guestGalleryCandidate)(event.data.before) !== (0, avatarAccess_1.guestGalleryCandidate)(event.data.after);
+    const nameChanged = !!event.data && directoryName(event.data.before) !== directoryName(event.data.after);
+    if (JSON.stringify(before) !== JSON.stringify(after) || playbackChanged || guestCandidateChanged || nameChanged) {
         const db = admin.firestore();
         const changes = db.doc('publicAvatarDirectory/changes');
-        const revision = { revision: admin.firestore.FieldValue.serverTimestamp() };
-        if (before && after && searchableName(before) === searchableName(after)) {
+        const revision = { revision: firestore_1.FieldValue.serverTimestamp() };
+        if (!nameChanged) {
             await changes.set(revision);
             return;
         }
         await db.runTransaction(async (tx) => {
             // Firestore can deliver updates out of order. Index the latest source revision.
             const doc = await tx.get(db.collection('avatars').doc(id));
-            const profile = projectPublicAvatar(id, doc.data());
+            const name = directoryName(doc);
             const target = db.collection(searchCollection).doc(id);
-            if (profile)
-                tx.set(target, { grams: publicNameGrams(searchableName(profile)) });
+            if (name)
+                tx.set(target, { grams: (0, searchGrams_1.searchGrams)(name) });
             else
                 tx.delete(target);
             tx.set(changes, revision);

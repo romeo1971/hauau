@@ -44,12 +44,18 @@ class OwnerAvatarRow {
   String get visibilityActionKey =>
       isPublic ? 'avatars.makePrivate' : 'avatars.makePublic';
 
-  String? photoKey(OwnerLogin? owner) {
-    if (owner == null || owner.login == null || needsMediaSetup) return null;
-    final url = photoUrl;
+  String? photoKey(OwnerLogin? owner) =>
+      needsMediaSetup ? null : photoKeyFor(owner, id, photoUrl);
+
+  static String? photoKeyFor(OwnerLogin? owner, String id, String? url) {
+    if (owner == null || owner.login == null) return null;
+    final revision = photoRevision(id, url);
+    return revision == null ? null : '${_portraitPrefix(owner)}$revision';
+  }
+
+  static String? photoRevision(String id, String? url) {
     if (url == null || url.isEmpty) return null;
-    final revision = sha256.convert(utf8.encode(jsonEncode([id, url])));
-    return '${_portraitPrefix(owner)}$revision';
+    return sha256.convert(utf8.encode(jsonEncode([id, url]))).toString();
   }
 
   Map<String, dynamic> _previewEntry(OwnerLogin owner) => {
@@ -65,14 +71,18 @@ typedef OwnerLogin = ({String project, String uid, int? login});
 
 /// Drop the authorized view on disconnect. Reconnect only through a fresh
 /// server snapshot; late callbacks from the old listener cannot restore cards.
-Stream<List<AvatarData>?> watchOnlineOwnerList(
+Stream<T?> watchOnlineOwnerList<T>(
   Stream<bool> connectivity,
-  Stream<List<AvatarData>?> Function() listen,
-) => Stream.multi((sink) {
-  StreamSubscription<List<AvatarData>?>? rows;
+  Stream<T?> Function() listen, {
+  bool Function(Object)? retryOnError,
+}) => Stream.multi((sink) {
+  StreamSubscription<T?>? rows;
+  Timer? retry;
+  var delaySeconds = 1;
   var generation = 0;
-  final network = connectivity.distinct().listen((online) {
+  void open(bool online) {
     final current = ++generation;
+    retry?.cancel();
     rows?.cancel();
     rows = null;
     if (!online) {
@@ -81,15 +91,33 @@ Stream<List<AvatarData>?> watchOnlineOwnerList(
     }
     rows = listen().listen(
       (data) {
-        if (current == generation) sink.addSync(data);
+        if (current != generation) return;
+        if (data != null) {
+          retry?.cancel();
+          delaySeconds = 1;
+        }
+        sink.addSync(data);
       },
       onError: (Object e, StackTrace stack) {
-        if (current == generation) sink.addErrorSync(e, stack);
+        if (current != generation) return;
+        if (retryOnError?.call(e) != true) {
+          retry?.cancel();
+        } else if (!(retry?.isActive ?? false)) {
+          retry = Timer(Duration(seconds: delaySeconds), () => open(true));
+          if (delaySeconds < 32) delaySeconds *= 2;
+        }
+        sink.addErrorSync(e, stack);
       },
     );
+  }
+
+  final network = connectivity.distinct().listen((online) {
+    delaySeconds = 1;
+    open(online);
   }, onError: sink.addErrorSync);
   sink.onCancel = () async {
     generation++;
+    retry?.cancel();
     await network.cancel();
     await rows?.cancel();
   };
@@ -259,12 +287,22 @@ class OwnerStartSession {
     _ => null,
   };
 
-  void rememberHeroPhotoIds(List<String>? ids) {
+  List<String>? get heroVideoIds => switch (_read('heroVideoIds')) {
+    final List ids => ids.whereType<String>().toList(),
+    _ => null,
+  };
+
+  void rememberHeroModes(List<String>? photos, List<String>? videos) {
     if (!isCurrent) return;
-    if (ids == null) {
+    if (photos == null) {
       _removeStorage('${_prefix}heroPhotoIds');
-    } else if (!listEquals(ids, heroPhotoIds)) {
-      _write('heroPhotoIds', ids);
+    } else if (!listEquals(photos, heroPhotoIds)) {
+      _write('heroPhotoIds', photos);
+    }
+    if (videos == null) {
+      _removeStorage('${_prefix}heroVideoIds');
+    } else if (!listEquals(videos, heroVideoIds)) {
+      _write('heroVideoIds', videos);
     }
   }
 
@@ -371,6 +409,25 @@ class OwnerStartSession {
         .firstOrNull;
     final key = row?['photoKey'];
     if (key is! String || !key.startsWith(_portraitPrefix(owner))) return null;
+    return _portraitPixels(key);
+  }
+
+  /// The calling owner row or gallery grant has verified this photo revision.
+  Uint8List? confirmedPortrait(String revision) {
+    if (!isCurrent || !RegExp(r'^[a-f0-9]{64}$').hasMatch(revision)) {
+      return null;
+    }
+    return _portraitPixels('${_portraitPrefix(owner)}$revision')?.bytes;
+  }
+
+  /// The current public feed row verifies both the avatar and its photo URL.
+  String? publicHomePortrait(AvatarData card) {
+    if (!isCurrent || card.isPublic != true) return null;
+    final key = OwnerAvatarRow.photoKeyFor(owner, card.id, card.setupPhotoUrl);
+    return key == null ? null : _portraitSource(key);
+  }
+
+  String? _portraitSource(String key) {
     final raw = _readStorage(key);
     if (raw == null ||
         !(raw.startsWith('data:image/webp;base64,') ||
@@ -378,6 +435,12 @@ class OwnerStartSession {
             raw.startsWith('data:image/jpeg;base64,'))) {
       return null;
     }
+    return raw;
+  }
+
+  ({String key, Uint8List bytes})? _portraitPixels(String key) {
+    final raw = _portraitSource(key);
+    if (raw == null) return null;
     try {
       return (
         key: key,
@@ -392,10 +455,43 @@ class OwnerStartSession {
     if (isCurrent) {
       if (!keepPortraits) _dropOldPortraits(const {});
       _removeStorage('${_prefix}list');
+      _removeStorage('${_prefix}listPage');
+    }
+  }
+
+  void saveListPage(
+    List<AvatarData> avatars, {
+    required String search,
+    required int page,
+    required int? pages,
+    required bool hasNext,
+  }) {
+    if (!isCurrent) return;
+    if (avatars.length > 4 ||
+        avatars.any((a) => a.userId != owner.uid || a.id.isEmpty)) {
+      invalidateList();
+      return;
+    }
+    _saveList(avatars, keepPreviousPage: true);
+    final meta = {
+      'search': search,
+      'page': page,
+      'pages': ?pages,
+      'hasNext': hasNext,
+      'ids': [for (final a in avatars) a.id],
+    };
+    if (jsonEncode(_read('listPage')) != jsonEncode(meta)) {
+      _write('listPage', meta);
     }
   }
 
   void saveList(List<AvatarData> avatars) {
+    if (!isCurrent) return;
+    if (_read('listPage') != null) _removeStorage('${_prefix}listPage');
+    _saveList(avatars, keepPreviousPage: false);
+  }
+
+  void _saveList(List<AvatarData> avatars, {required bool keepPreviousPage}) {
     if (!isCurrent) return;
     if (avatars.any((a) => a.userId != owner.uid || a.id.isEmpty)) {
       invalidateList();
@@ -403,10 +499,23 @@ class OwnerStartSession {
     }
     final rows = avatars.map(OwnerAvatarRow.live).toList();
     final projection = [for (final row in rows) row._previewEntry(owner)];
-    _dropOldPortraits(
-      projection.map((row) => row['photoKey']).whereType<String>().toSet(),
-    );
     final saved = _read('list');
+    final keys = projection
+        .map((row) => row['photoKey'])
+        .whereType<String>()
+        .toSet();
+    if (keepPreviousPage && saved is List) {
+      final currentIds = avatars.map((a) => a.id).toSet();
+      keys.addAll(
+        saved
+            .whereType<Map>()
+            .take(4)
+            .where((row) => !currentIds.contains(row['id']))
+            .map((row) => row['photoKey'])
+            .whereType<String>(),
+      );
+    }
+    _dropOldPortraits(keys);
     if (saved is List && jsonEncode(saved) == jsonEncode(projection)) return;
     _write('list', projection);
   }
@@ -418,12 +527,45 @@ class OwnerStartSession {
   }
 
   void invalidateAvatar(String id) {
+    if (!isCurrent) return;
+    if (profile?.activeGuideId == id) invalidateProfile();
     final rows = _read('list');
-    if (isCurrent &&
-        (profile?.activeGuideId == id ||
-            (rows is List &&
-                rows.any((row) => row is Map && row['id'] == id)))) {
-      clear();
+    if (rows is List) {
+      final retained = rows
+          .where((row) => row is! Map || row['id'] != id)
+          .toList();
+      if (retained.length != rows.length) {
+        final page = _read('listPage');
+        if (page is Map && page['ids'] is List) {
+          _write('listPage', {
+            ...page,
+            'ids': (page['ids'] as List).where((entry) => entry != id).toList(),
+          });
+        }
+        _dropOldPortraits(
+          retained
+              .whereType<Map>()
+              .map((row) => row['photoKey'])
+              .whereType<String>()
+              .toSet(),
+        );
+        if (retained.isEmpty) {
+          _removeStorage('${_prefix}list');
+          _removeStorage('${_prefix}listPage');
+        } else {
+          _write('list', retained);
+        }
+      }
+    }
+    _removeStorage('${_prefix}favoritePortrait.$id');
+    final saved = _read('favoriteProfiles');
+    if (saved is Map &&
+        saved['rows'] is Map &&
+        (saved['rows'] as Map).containsKey(id)) {
+      _write('favoriteProfiles', {
+        ...saved,
+        'rows': Map.of(saved['rows'] as Map)..remove(id),
+      });
     }
   }
 
@@ -443,10 +585,12 @@ class OwnerStartSession {
     _removeStorage('${_prefix}personalPhoto');
     _removeStorage('${_prefix}profile');
     _removeStorage('${_prefix}list');
+    _removeStorage('${_prefix}listPage');
     _removeStorage('${_prefix}position');
     _removeStorage('${_prefix}favoriteProfiles');
     _removeStorage('${_prefix}favoritePage');
     _removeStorage('${_prefix}favoriteIds');
     _removeStorage('${_prefix}heroPhotoIds');
+    _removeStorage('${_prefix}heroVideoIds');
   }
 }
