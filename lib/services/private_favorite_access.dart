@@ -360,9 +360,15 @@ class PrivateFavoriteAccess {
             retrySeconds = 1;
             _failedSources.remove(path);
             final data = doc.data();
+            // Starring can create a follow-only member with blocked: false.
+            // Removing it leaves the same unblocked access as a missing row.
             final Object signature = path.startsWith('accessState/')
                 ? (data?['revision'], data?['sourceRevision'])
-                : (data?['joined'], data?['version'], data?['blocked']);
+                : (
+                    data?['joined'],
+                    data?['version'],
+                    data?['blocked'] ?? false,
+                  );
             if (_confirmed[path] == signature) return;
             _confirmed[path] = signature;
             _changed();

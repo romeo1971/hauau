@@ -12,6 +12,18 @@ class FavoriteAccessWindow {
   final _before = _Direction(-1);
   final _after = _Direction(1);
 
+  int get additionalCount => _order.length;
+
+  List<String> _additional(List<String> favorites) => {
+    for (final id in favorites)
+      if (id.isNotEmpty && !id.contains('/') && !_prefix.contains(id)) id,
+  }.toList();
+
+  // Stars on directory and owner rows change the rail, not the swipe order.
+  bool sameOrder(List<String> favorites) =>
+      listEquals(_favorites, favorites) ||
+      listEquals(_order, _additional(favorites));
+
   void clear() {
     _favorites = const [];
     _prefix = const {};
@@ -29,15 +41,13 @@ class FavoriteAccessWindow {
     String? Function(String) state, {
     Set<String> prefix = const {},
   }) {
-    final changed =
-        !listEquals(_favorites, favorites) || !setEquals(_prefix, prefix);
-    if (changed) {
-      _favorites = favorites;
+    var changed = !setEquals(_prefix, prefix);
+    if (changed || !listEquals(_favorites, favorites)) {
       _prefix = prefix;
-      _order = {
-        for (final id in favorites)
-          if (id.isNotEmpty && !id.contains('/') && !prefix.contains(id)) id,
-      }.toList();
+      _favorites = favorites;
+      final next = _additional(favorites);
+      changed = changed || !listEquals(_order, next);
+      _order = next;
     }
     final short = _order.length <= favoriteAccessLookahead + 1;
     if (changed || short || selected != _selection) {

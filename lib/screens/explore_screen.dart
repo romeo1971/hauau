@@ -385,6 +385,7 @@ class ExploreScreenState extends State<ExploreScreen> {
       return null;
     }
     final entry = _privateSwipeMedia[id];
+    final prepared = entry != null && entry.lease.active ? entry : null;
     return PrivateFeedSwipePreview(
       key: _homePreviewKeys.putIfAbsent(
         id,
@@ -396,7 +397,8 @@ class ExploreScreenState extends State<ExploreScreen> {
       home: widget.inHomeNavigation,
       entering: widget.inHomeNavigation && _incomingHomeAvatar == id,
       onFrame: () => _refreshSwipeCaption(id),
-      prepared: entry != null && entry.lease.active ? entry.medium : null,
+      prepared: prepared?.medium,
+      ready: prepared?.ready,
     );
   }
 
@@ -1441,14 +1443,19 @@ class ExploreScreenState extends State<ExploreScreen> {
             ]
           : const <String>[];
       _favorites.acceptProfile(doc);
+      // Remember the full membership even when the changed star is already
+      // in Home. A later directory or ownership change can move it out.
+      final orderChanged =
+          !listEquals(_swipeFavorites, favoriteOrder) &&
+          !_favoriteWindow.sameOrder(favoriteOrder);
+      _swipeFavorites = favoriteOrder;
       if (firstProfile ||
           !setEquals(_heroPhotoIds, photoIds) ||
           !setEquals(_heroVideoIds, videoIds) ||
-          !listEquals(_swipeFavorites, favoriteOrder)) {
+          orderChanged) {
         setState(() {
           _heroPhotoIds = photoIds;
           _heroVideoIds = videoIds;
-          _swipeFavorites = favoriteOrder;
         });
       }
     }
@@ -2138,7 +2145,8 @@ class ExploreScreenState extends State<ExploreScreen> {
           );
           // A still-unresolved predecessor may be the previous swipe. Keep
           // the public/owner prefix reachable once this window reaches it.
-          final shortList = candidates.length <= feedHeroCardCount;
+          final shortList =
+              _favoriteWindow.additionalCount <= feedHeroCardCount;
           final includePrefix = shortList || inPrefix || window.reachesStart;
           bool candidate(String id) =>
               _favoriteAccess[id] == null || _favoriteAccess[id] == 'granted';

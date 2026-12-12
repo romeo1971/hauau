@@ -609,6 +609,7 @@ class PrivateFeedSwipePreview extends StatefulWidget {
     required this.id,
     required this.owner,
     this.prepared,
+    this.ready,
     this.onFrame,
     this.photos,
     this.home = false,
@@ -618,6 +619,7 @@ class PrivateFeedSwipePreview extends StatefulWidget {
   final String id;
   final OwnerLogin owner;
   final Future<PrivateFeedPreview?>? prepared;
+  final PrivateFeedPreview? ready;
   final VoidCallback? onFrame;
   final bool? photos;
   final bool home, entering;
@@ -710,11 +712,17 @@ class PrivateFeedSwipePreviewState extends State<PrivateFeedSwipePreview> {
   Widget build(BuildContext context) => FutureBuilder<PrivateFeedPreview?>(
     future: _medium,
     builder: (_, snapshot) {
-      _shown =
-          snapshot.connectionState == ConnectionState.done &&
-              snapshot.data?.current == true &&
-              snapshot.data?.owner == widget.owner
+      // A completed Future still has a waiting frame on remount. Only use
+      // the ready frame of this lease, never the previous Future's snapshot.
+      final preview = snapshot.connectionState == ConnectionState.done
           ? snapshot.data
+          : widget.ready;
+      _shown =
+          preview != null &&
+              preview.id == widget.id &&
+              preview.owner == widget.owner &&
+              preview.current
+          ? preview
           : null;
       final visible =
           widget.entering &&
@@ -1035,7 +1043,8 @@ class _PrivateAvatarScreenState extends State<PrivateAvatarScreen> {
                     path.startsWith('avatarMembers/') &&
                     prior?['version'] == doc.data()?['version'] &&
                     prior?['joined'] == doc.data()?['joined'] &&
-                    prior?['blocked'] == doc.data()?['blocked'])
+                    (prior?['blocked'] ?? false) ==
+                        (doc.data()?['blocked'] ?? false))
                   return;
                 if (confirmed['avatarMembers/${user.uid}']?['blocked'] ==
                     true) {
