@@ -61,6 +61,15 @@ class AccountProfileDocuments {
     return _feed?.personal ?? _session?.call(uid)?.personal;
   }
 
+  // Match the server's public label, including its limit in Unicode code points.
+  // The authentication provider's name may still be a previous legal name.
+  String commentName(String uid) {
+    final name = personal(uid)?['displayName'];
+    return name is String
+        ? String.fromCharCodes(name.trim().runes.take(80))
+        : '';
+  }
+
   static bool isTransientError(Object error) =>
       error is FirebaseException &&
       const {

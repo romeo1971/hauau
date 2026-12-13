@@ -11,7 +11,7 @@ const {fanVideoAction}=require('../lib/fanVideos');
 const {localSaleRights}=require('./localMediaStripe.cjs');
 const sharp=require('sharp');
 const {moderateAvatar}=require('../lib/avatarModeration');
-const {manageAccountErasure,processAccountErasure}=require('../lib/accountErasure');
+const {manageAccountErasure,processAccountErasure,onHauauAccountDeleted}=require('../lib/accountErasure');
 
 const project='demo-hauau-access';
 assert.equal(process.env.GCLOUD_PROJECT,project);
@@ -282,12 +282,32 @@ test('private grant, account-bound favorites, moderation and resumable administr
   await moderate(owner,'delete');
   assert.equal((await feed.collection('threads').doc(id).get()).exists,false);
   const other=feed.collection('threads').doc().id, keep=feed.collection('threads').doc().id;
-  await write(member,{action:'comment',requestId:other,text:'erase this'});
+  await write(member,{action:'comment',requestId:other,text:'legacy text'});
   await write(reporter,{action:'comment',requestId:keep,text:'preserve this'});
+  const authorProfile=db.doc('users/'+member.uid);
+  await authorProfile.set({displayName:'Earlier'},{merge:true});
+  const reply=feed.collection('threads').doc(),held=feed.collection('threads').doc();
+  await write(member,{action:'comment',requestId:reply.id,text:'Reply',rootId:keep});
+  await write(reporter,{action:'heart',rootId:reply.id,liked:true});
+  await moderate(reporter,'report',{id:reply.id});
+  const savedTicket=avatar.collection('commentReports').doc('text-'+reply.id);
+  assert.equal((await savedTicket.get()).get('name'),'Earlier');
+  await write(member,{action:'comment',requestId:held.id,text:'Under review'});
+  await moderate(reporter,'report',{id:held.id});
+  await moderate(owner,'hold',{id:held.id});
+  await authorProfile.update({displayName:'Final alias'});
+  const gate=authorProfile.path+'/accountChecks/deletion';
+  assert.equal(await ruleRead(gate,member),404);
+  assert.equal(await ruleRead(gate,reporter),403);
+  await authorProfile.update({creditsFrozen:true});
+  assert.equal(await ruleRead(gate,member),403);
+  await authorProfile.update({creditsFrozen:false});
   // Simulate the historic digest-only author record.
   await feed.collection('receipts').doc(other).update({uid:admin.firestore.FieldValue.delete()});
   const owned=db.collection('avatars').doc();
   await owned.set({userId:member.uid,isPublic:true});
+  const ownComment=owned.collection('community').doc('feed').collection('threads').doc();
+  await write(member,{avatarId:owned.id,action:'comment',requestId:ownComment.id,text:'Own discussion'});
   t.mock.method(Pinecone.prototype,'listIndexes',async()=>({indexes:[]}));
   process.env.PINECONE_API_KEY='local-emulator-test';
   const principal={...owner,token:{...owner.token,isAdmin:true}};
@@ -297,6 +317,9 @@ test('private grant, account-bound favorites, moderation and resumable administr
   await assert.rejects(call(manageAccountErasure,principal,{...request,confirmedUid:owner.uid}));
   await call(manageAccountErasure,principal,request);
   const job=db.doc('accountErasures/'+member.uid);
+  await onHauauAccountDeleted.run({uid:member.uid,email:member.email,providerData:[]},{});
+  assert.equal((await job.get()).get('commentDisplayName'),'Final alias');
+  await assert.rejects(write(member,{action:'comment',requestId:feed.collection('threads').doc().id,text:'Late'}));
   for(let i=0;i<200;i++){
     const snapshot=await job.get();
     if(snapshot.get('phase')==='done')break;
@@ -305,11 +328,37 @@ test('private grant, account-bound favorites, moderation and resumable administr
     await processAccountErasure.run(event);
   }
   assert.equal((await job.get()).get('phase'),'done');
-  assert.equal((await feed.collection('threads').doc(other).get()).exists,false);
+  assert.equal((await job.get()).get('commentDisplayName'),undefined);
+  const historical=await feed.collection('threads').doc(other).get();
+  assert.equal(historical.get('displayName'),'Final alias');
+  assert.equal(historical.get('comment'),'legacy text');
+  assert.equal((await reply.get()).get('displayName'),'Final alias');
+  assert.equal((await reply.get()).get('hearts'),1);
+  assert.equal((await reply.get()).get('parentCommentId'),keep);
+  assert.equal((await savedTicket.get()).get('name'),'Final alias');
+  assert.equal((await savedTicket.get()).get('author'),null);
+  assert.equal((await savedTicket.collection('reporters').get()).size,1);
+  assert.equal((await feed.collection('receipts').doc(reply.id).get()).get('uid'),undefined);
+  assert.equal(await ruleRead(feed.path+'/receipts/'+reply.id,reporter),403);
+  assert.equal((await held.get()).exists,false);
+  assert.equal((await feed.collection('heldComments').doc(held.id).get()).get('displayName'),'Final alias');
+  assert.equal((await ownComment.get()).get('displayName'),'Final alias');
+  assert.equal(await ruleRead(ownComment.path,reporter),403);
+  await assert.rejects(write(reporter,{avatarId:owned.id,action:'visibleNames',ids:[ownComment.id]}));
   assert.equal((await feed.collection('threads').doc(keep).get()).exists,true);
-  assert.equal((await write(reporter,{...scope,action:'list'})).items.length,0);
+  assert.equal((await feed.collection('threads').doc(keep).get()).get('displayName'),undefined);
+  assert.equal((await write(reporter,{...scope,action:'list'})).items.length,1);
+  assert.equal((await write(reporter,{...scope,action:'visibleNames',ids:[id]})).names[id].displayName,'Final alias');
   assert.equal((await feed.get()).get('hearts'),0);
-  assert.equal((await feed.get()).get('comments'),1);
+  assert.equal((await feed.get()).get('comments'),3);
+  await moderate(owner,'restore',{id:held.id});
+  assert.equal((await held.get()).get('displayName'),'Final alias');
+  const names=(await write(reporter,{action:'visibleNames',ids:[reply.id]})).names;
+  assert.deepEqual(names[reply.id],{displayName:'Final alias',replyToName:'Updated name',mentionsMe:true});
+  await moderate(owner,'report',{id:reply.id});
+  assert.equal((await savedTicket.get()).get('name'),'Final alias');
+  await assert.rejects(moderate(owner,'block',{id:reply.id}));
+  assert.equal((await feed.collection('threads').doc(id).get()).exists,false);
   assert.equal((await ticket.get()).exists,false);
   assert.equal((await clip.get()).exists,false);
   assert.equal((await owned.get()).get('userId'),undefined);
@@ -325,5 +374,51 @@ test('private grant, account-bound favorites, moderation and resumable administr
   const optedIn=await extra.collection('avatarMembers').doc(reporter.uid).get();
   assert.equal(optedIn.get('following'),true);
   assert.equal(optedIn.get('passwordJoined'),false);
+});
+
+test('direct Auth deletion keeps multiple pages, old nested mentions and subsequent replies',async t=>{
+  const app=admin.initializeApp({projectId:project,storageBucket:project+'.appspot.com'});
+  t.after(()=>app.delete());
+  const db=app.firestore(), author=await account('self'), reader=await account('other');
+  const avatar=db.collection('avatars').doc(), feed=avatar.collection('community').doc('feed');
+  const threads=feed.collection('threads'), receipts=feed.collection('receipts');
+  const root=threads.doc(), target=threads.doc(), nested=threads.doc();
+  await avatar.set({userId:reader.uid,isPublic:true});
+  await db.doc('users/'+author.uid).set({displayName:'Last name'});
+  await db.doc('users/'+reader.uid).set({displayName:'Still active'});
+  const write=(user,row,extra={})=>changeCommunity(db,user.uid,{
+    avatarId:avatar.id,action:'comment',requestId:row.id,text:'Text',...extra,
+  });
+  await write(author,root);
+  await write(reader,target,{rootId:root.id});
+  await write(author,nested,{rootId:root.id,replyTo:target.id});
+  const del=admin.firestore.FieldValue.delete();
+  await receipts.doc(nested.id).update({uid:del,replyTo:del});
+  const batch=db.batch(), more=Array.from({length:75},()=>threads.doc());
+  for(const row of more){
+    batch.create(row,{comment:'Old text'});
+    batch.create(receipts.doc(row.id),{uid:author.uid});
+  }
+  batch.update(feed,{comments:78});
+  await batch.commit();
+  await admin.auth().deleteUser(author.uid);
+  await onHauauAccountDeleted.run({uid:author.uid,email:author.email,providerData:[]},{});
+  const job=db.doc('accountErasures/'+author.uid);
+  let pages=0;
+  for(let i=0;i<200;i++){
+    const snapshot=await job.get();
+    if(snapshot.get('phase')==='done')break;
+    if(snapshot.get('avatar')===avatar.id && snapshot.get('afterReceipt'))pages++;
+    await processAccountErasure.run({params:{uid:author.uid},data:{after:snapshot}});
+  }
+  assert.equal((await job.get()).get('phase'),'done');
+  assert.ok(pages>0);
+  assert.ok((await db.getAll(...more,root,nested)).every(row=>row.get('displayName')==='Last name'));
+  assert.equal((await feed.get()).get('comments'),78);
+  const late=threads.doc();
+  await write(reader,late,{rootId:root.id,replyTo:nested.id});
+  const {names}=await changeCommunity(db,reader.uid,{avatarId:avatar.id,action:'visibleNames',ids:[nested.id,late.id]});
+  assert.deepEqual(names[nested.id],{displayName:'Last name',replyToName:'Still active',mentionsMe:true});
+  assert.deepEqual(names[late.id],{displayName:'Still active',mine:true,replyToName:'Last name'});
 });
 

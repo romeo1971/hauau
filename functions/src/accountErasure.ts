@@ -5,7 +5,8 @@ import {onDocumentWritten} from 'firebase-functions/v2/firestore';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {campaignRole} from './campaignCatalog';
 import {eraseOwnedAvatar, removeChatMemory} from './avatarDeletion';
-import {legacyDigestMatches, removeFanActivity} from './avatarModeration';
+import {removeFanActivity} from './avatarModeration';
+import {commentName, originalTarget} from './commentNames';
 import {mediaKey} from './mediaPricing';
 
 type Ref = FirebaseFirestore.DocumentReference;
@@ -14,7 +15,9 @@ const jobs = () => admin.firestore().collection('accountErasures');
 async function enqueue(uid: string) {
   const ref = jobs().doc(uid);
   await ref.firestore.runTransaction(async tx => {
-    if (!(await tx.get(ref)).exists) tx.create(ref, {phase:'authentication', step:0});
+    if ((await tx.get(ref)).exists) return;
+    const profile = await tx.get(ref.firestore.doc('users/'+uid));
+    tx.create(ref, {phase:'authentication', step:0, commentDisplayName:commentName(profile.get('displayName'))});
   });
 }
 
@@ -65,37 +68,58 @@ async function clearReactions(feed:Ref,uid:string) {
   await viewer.delete();
 }
 
-async function eraseTextPage(feed:Ref,uid:string,after:string | undefined) {
+async function retainTextPage(feed:Ref,uid:string,displayName:string,after:string | undefined) {
   const avatar=feed.parent.parent!;
-  let page=feed.collection('receipts').orderBy(FieldPath.documentId()).limit(75);
+  let page=feed.collection('receipts').orderBy(FieldPath.documentId()).select('uid','authorDeleted').limit(75);
   if(after) page=page.startAfter(after);
   const receipts=await page.get();
-  let possibleReplies:string[] | undefined;
-  for(const receipt of receipts.docs) {
-    if(receipt.get('uid') && receipt.get('uid')!==uid) continue;
-    const visible=feed.collection('threads').doc(receipt.id);
-    const held=feed.collection('heldComments').doc(receipt.id);
-    if(!receipt.get('uid') && !possibleReplies) {
-      // Old replies stored the target only in a digest. Receipt IDs include hidden and deleted targets.
-      possibleReplies=(await feed.collection('receipts').select().get()).docs.map(row=>row.id);
+  const candidates=receipts.docs.filter(r=>!r.get('authorDeleted') && (!r.get('uid') || r.get('uid')===uid));
+  if(candidates.length) await feed.firestore.runTransaction(async tx=>{
+    const docs=await tx.getAll(...candidates.flatMap(r=>[
+      r.ref,feed.collection('threads').doc(r.id),feed.collection('heldComments').doc(r.id),
+    ]),{fieldMask:['uid','authorDeleted','digest','replyTo','comment','parentCommentId']});
+    const rows=candidates.map(({id},i)=>{
+      const proof=docs[3*i], post=docs[3*i+1], archive=docs[3*i+2];
+      const row=post.exists?post:archive;
+      const ticket=avatar.collection('commentReports').doc((feed.id==='feed'?'':feed.id+'-')+'text-'+id);
+      let target:string|undefined=proof.get('replyTo');
+      if(!target && row.exists && (!proof.get('uid') || row.get('parentCommentId'))) {
+        target=originalTarget(uid,avatar.id,row,proof.get('digest'),[]);
+      }
+      return {proof,row,ticket,target};
+    }).filter(({proof})=>proof.exists && !proof.get('authorDeleted') && (!proof.get('uid') || proof.get('uid')===uid));
+
+    // Legacy nested replies bound the target only in the digest. Share one
+    // paged pass over possible target IDs across all unresolved rows here.
+    let pending=rows.filter(r=>r.row.exists && r.row.get('parentCommentId') &&
+        r.proof.get('digest') && r.target===undefined);
+    let cursor:string|undefined;
+    while(pending.length) {
+      const ids=feed.collection('receipts').orderBy(FieldPath.documentId()).select().limit(100);
+      const batch=await tx.get(cursor?ids.startAfter(cursor):ids);
+      const hints=batch.docs.map(d=>d.id);
+      for(const r of pending) r.target=originalTarget(uid,avatar.id,r.row,r.proof.get('digest'),hints);
+      if(batch.size<100) break;
+      pending=pending.filter(r=>r.target===undefined);
+      cursor=batch.docs[99].id;
     }
-    const check=feed.collection('authorChecks').doc(receipt.id);
-    const ticket=avatar.collection('commentReports').doc((feed.id==='feed'?'':feed.id+'-')+'text-'+receipt.id);
-    await feed.firestore.runTransaction(async tx=>{
-      const [proof,post,archive,attribution]=await tx.getAll(receipt.ref,visible,held,check);
-      if(!proof.exists) return;
-      const row=post.data()??archive.data()??attribution.data();
-      if(proof.get('uid')!==uid && (proof.get('uid') || !row ||
-         !legacyDigestMatches(uid,avatar.id,receipt.id,row,proof.get('digest'),possibleReplies??[]))) return;
-      if(post.exists) tx.set(feed,{comments:FieldValue.increment(-1)},{merge:true});
-      tx.delete(visible);tx.delete(held);tx.delete(check);
-      tx.set(proof.ref,{erasingUid:uid});
-    });
-    if((await receipt.ref.get()).get('erasingUid')===uid){
-      await feed.firestore.recursiveDelete(ticket);
-      await receipt.ref.delete();
+
+    const owned=rows.filter(({proof,row,target})=>proof.get('uid')===uid ||
+        (row.exists && target!==undefined && !proof.get('replyTo')));
+    if(!owned.length) return;
+    const reports=await tx.getAll(...owned.map(r=>r.ticket),{fieldMask:['status']});
+    for(const [i,{proof,row,ticket,target}] of owned.entries()) {
+      if(row.exists) {
+        tx.update(row.ref,{displayName,authorDeleted:true,profileName:FieldValue.delete(),replyToName:FieldValue.delete()});
+        if(reports[i].exists) tx.update(ticket,{name:displayName,author:null,authorDeleted:true});
+      }
+      const replyTo=target===undefined?undefined:target || row.get('parentCommentId');
+      // Keep attribution private and stable even for identical display names.
+      tx.set(proof.ref,{authorDeleted:true,authorKey:mediaKey(['account',avatar.id,uid]),
+        ...(proof.get('digest') && {digest:proof.get('digest')}),...(replyTo && {replyTo})});
+      tx.delete(feed.collection('authorChecks').doc(proof.id));
     }
-  }
+  });
   return receipts.size===75?receipts.docs[74].id:null;
 }
 
@@ -112,14 +136,14 @@ async function clearAvatarActivities(avatar:Ref,uid:string) {
     await db.recursiveDelete(row.ref);
   }
   for(const ticket of (await avatar.collection('commentReports').get()).docs) {
-    if(ticket.get('author')===uid) await db.recursiveDelete(ticket.ref);
+    if(ticket.get('author')===uid && (ticket.get('kind')!=='text' || ticket.get('status')==='deleted')) await db.recursiveDelete(ticket.ref);
     else {
       const marker=ticket.ref.collection('reporters').doc(uid);
       await db.runTransaction(async tx=>{
         if(!(await tx.get(marker)).exists)return;
         const [current,reporters]=await Promise.all([tx.get(ticket.ref),tx.get(marker.parent.limit(2))]);
         tx.delete(marker);
-        if(current.get('status')==='open' && reporters.size===1)tx.delete(ticket.ref);
+        if(current.get('kind')!=='text' && current.get('status')==='open' && reporters.size===1)tx.delete(ticket.ref);
       });
     }
   }
@@ -187,6 +211,7 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
   const current=await job.get();
   if(current.get('step')!==snapshot.get('step')) return;
   const row=current.data()!;
+  const displayName=row.commentDisplayName ?? commentName((await db.doc('users/'+uid).get()).get('displayName'));
   let next:FirebaseFirestore.DocumentData;
   if(row.phase==='authentication') {
     try { await admin.auth().deleteUser(uid); }
@@ -198,13 +223,13 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
     const [avatar]=(await q.get()).docs;
     if(!avatar) next={phase:'profile'};
     else if(avatar.get('userId')===uid || avatar.get('deletionReceipt')===mediaKey([uid,avatar.id])) {
-      await eraseOwnedAvatar(uid,avatar.id);
+      await eraseOwnedAvatar(uid,avatar.id,{retainComments:true});
       await deleteMatches(db.collection('slugs').where('avatarId','==',avatar.id));
       const users=db.collection('users').where('favoriteAvatarIds','array-contains',avatar.id).select();
       for await(const favorite of users.stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>) {
         await favorite.ref.update({favoriteAvatarIds:FieldValue.arrayRemove(avatar.id)});
       }
-      next={phase:'avatars',after:avatar.id};
+      next={phase:'feeds',avatar:avatar.id};
     } else {
       await clearAvatarActivities(avatar.ref,uid);
       next={phase:'feeds',avatar:avatar.id};
@@ -217,7 +242,7 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
     if(!feed) next={phase:'avatars',after:avatar.id};
     else {
       if(!row.afterReceipt) await clearReactions(feed.ref,uid);
-      const afterReceipt=await eraseTextPage(feed.ref,uid,row.afterReceipt);
+      const afterReceipt=await retainTextPage(feed.ref,uid,displayName,row.afterReceipt);
       next=afterReceipt?{...row,afterReceipt}:{phase:'feeds',avatar:avatar.id,afterFeed:feed.id};
     }
   } else if(row.phase==='profile') {
@@ -225,7 +250,9 @@ export const processAccountErasure = onDocumentWritten({document:'accountErasure
     next={phase:'done',completedAt:FieldValue.serverTimestamp()};
   } else throw new Error('Unknown erasure phase.');
   await db.runTransaction(async tx=>{
-    if((await tx.get(job)).get('step')===row.step) tx.set(job,{...next,step:row.step+1});
+    if((await tx.get(job)).get('step')===row.step) {
+      tx.set(job,{...next,step:row.step+1,...(next.phase!=='done' && {commentDisplayName:displayName})});
+    }
   });
 });
 

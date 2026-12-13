@@ -54,7 +54,7 @@ class _SurfaceState extends State<CommunitySurface> {
         callback: (args) async {
           if (!mounted || args.length != 1 || args.single is! String) return;
           final response = await widget.onMessage(args.single as String);
-          if (mounted) {
+          if (mounted && response.isNotEmpty) {
             await _send(widget.state);
             await _send(response);
           }

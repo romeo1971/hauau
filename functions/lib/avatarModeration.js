@@ -43,6 +43,7 @@ const firestore_2 = require("firebase-functions/v2/firestore");
 const avatarAccess_1 = require("./avatarAccess");
 const circles_1 = require("./circles");
 const avatarCommunity_1 = require("./avatarCommunity");
+const commentNames_1 = require("./commentNames");
 const mediaPricing_1 = require("./mediaPricing");
 const denied = () => new https_1.HttpsError('permission-denied', 'Moderation unavailable.');
 function legacyDigestMatches(uid, avatar, id, row, digest, replyIds) {
@@ -95,6 +96,7 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
             if ((await tx.get(marker)).exists)
                 return;
             let author;
+            let name = comment.get('name') || '';
             const circleId = kind === 'text' ? data.circleId : comment.get('circleId');
             let circleTitle = null, postTitle = null;
             if (circleId) {
@@ -112,17 +114,20 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
                 if ((await tx.get(feed)).get('visible') === false)
                     throw denied();
                 const receipt = await tx.get(feed.collection('receipts').doc(id));
-                author = (_b = receipt.get('uid')) !== null && _b !== void 0 ? _b : await legacyAuthor(tx, avatar, comment, receipt.get('digest'));
+                const deleted = comment.get('authorDeleted') === true;
+                author = deleted ? null : (_b = receipt.get('uid')) !== null && _b !== void 0 ? _b : await legacyAuthor(tx, avatar, comment, receipt.get('digest'));
+                name = (0, commentNames_1.commentName)(author ? (await tx.get(db.doc('users/' + author))).get('displayName') :
+                    deleted ? comment.get('displayName') : null);
                 if (author && !receipt.get('uid'))
                     tx.set(receipt.ref, { uid: author }, { merge: true });
-                if (!author && receipt.get('digest')) {
+                if (!deleted && !author && receipt.get('digest')) {
                     const check = feed.collection('authorChecks').doc(id);
                     if (!(await tx.get(check)).exists)
                         tx.create(check, { comment: comment.get('comment'), parentCommentId: (_c = comment.get('parentCommentId')) !== null && _c !== void 0 ? _c : '', cursor: null });
                 }
             }
             tx.create(marker, { uid, at: firestore_1.FieldValue.serverTimestamp() });
-            tx.set(ticket, { id, kind, author: author !== null && author !== void 0 ? author : null, circleTitle, postTitle, name: comment.get(kind === 'text' ? 'displayName' : 'name') || '',
+            tx.set(ticket, { id, kind, author: author !== null && author !== void 0 ? author : null, circleTitle, postTitle, name,
                 excerpt: comment.get(kind === 'text' ? 'comment' : 'title') || '', circleId: kind === 'text' ? (_d = data.circleId) !== null && _d !== void 0 ? _d : null : (_e = comment.get('circleId')) !== null && _e !== void 0 ? _e : null,
                 revision: kind === 'text' ? (_f = data.revision) !== null && _f !== void 0 ? _f : null : (_g = comment.get('revision')) !== null && _g !== void 0 ? _g : null,
                 index: kind === 'text' ? (_h = data.index) !== null && _h !== void 0 ? _h : null : (_j = comment.get('index')) !== null && _j !== void 0 ? _j : null, status: (_k = report.get('status')) !== null && _k !== void 0 ? _k : 'open', at: firestore_1.FieldValue.serverTimestamp() }, { merge: true });
@@ -195,6 +200,8 @@ exports.resolveReportedAuthor = (0, firestore_2.onDocumentWritten)({ document: '
     const receipt = feed.collection('receipts').doc(id);
     const ticket = feed.parent.parent.collection('commentReports').doc((scope === 'feed' ? '' : scope + '-') + 'text-' + id);
     const proof = await receipt.get();
+    if (proof.get('authorDeleted'))
+        return;
     const replies = check.get('parentCommentId') ? (await feed.collection('receipts').select().get()).docs.map(r => r.id) : [];
     const accounts = await admin.auth().listUsers(100, (_b = check.get('cursor')) !== null && _b !== void 0 ? _b : undefined);
     const author = accounts.users.find(user => legacyDigestMatches(user.uid, aid, id, check.data(), proof.get('digest'), replies));
@@ -202,13 +209,14 @@ exports.resolveReportedAuthor = (0, firestore_2.onDocumentWritten)({ document: '
         const [current, report, original] = await tx.getAll(check.ref, ticket, receipt);
         if (!current.exists || current.get('cursor') !== check.get('cursor'))
             return;
-        if (!report.exists || !original.exists || original.get('uid')) {
+        if (!report.exists || !original.exists || original.get('uid') || original.get('authorDeleted')) {
             tx.delete(check.ref);
             return;
         }
         if (author) {
+            const person = await tx.get(feed.firestore.doc('users/' + author.uid));
             tx.update(receipt, { uid: author.uid });
-            tx.update(ticket, { author: author.uid });
+            tx.update(ticket, { author: author.uid, name: (0, commentNames_1.commentName)(person.get('displayName')) });
         }
         if (author || !accounts.pageToken)
             tx.delete(check.ref);

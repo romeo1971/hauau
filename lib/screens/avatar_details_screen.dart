@@ -51,6 +51,7 @@ import '../services/geo_service.dart';
 import '../services/localization_service.dart';
 import '../services/media_service.dart';
 import '../services/avatar_section_session.dart';
+import '../services/avatar_info_draft.dart';
 import '../services/video_trim_service.dart';
 import '../models/media_models.dart';
 import '../models/profile_media.dart';
@@ -6307,6 +6308,53 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     return '${date.day.toString().padLeft(2, '0')}.${date.month.toString().padLeft(2, '0')}.${date.year}';
   }
 
+  Widget _saveAction(AvatarInfoDraft? info) {
+    final detailsChanged = _isDirty && _hasNonGreetingDirty;
+    final infoChanged = info != null && info.ready && info.dirty;
+    final savingInfo = info?.saving ?? false;
+    if (!detailsChanged && !infoChanged && !savingInfo) {
+      return const SizedBox.shrink();
+    }
+    final loc = context.read<LocalizationService>();
+    return IconButton(
+      tooltip: loc.t('avatars.details.saveTooltip'),
+      onPressed: _isSaving || savingInfo
+          ? null
+          : () async {
+              if (_isSaving || info?.saving == true) return;
+              if (infoChanged) {
+                await info.save();
+                if (!mounted ||
+                    !identical(
+                      info,
+                      AvatarSectionSession.lookup(
+                        _avatarData?.id ?? '',
+                      )?.avatarInfo,
+                    )) {
+                  return;
+                }
+                if (info.failed || info.dirty) {
+                  _showSystemSnack(loc.t('avatars.details.saveFailed'));
+                  return;
+                }
+              }
+              // A bio or topic edit alone must never run the media upload/training flow.
+              if (detailsChanged && _isDirty && _hasNonGreetingDirty) {
+                _saveAvatarDetails();
+              }
+            },
+      icon: savingInfo
+          ? SizedBox.square(
+              dimension: 21,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                semanticsLabel: loc.t('avatars.details.savingData'),
+              ),
+            )
+          : const Icon(Icons.save_outlined, color: Colors.white, size: 28),
+    );
+  }
+
   void _saveAvatarDetails() {
     if (!_formKey.currentState!.validate() || _avatarData == null) return;
     if (_isSaving) return;
@@ -7063,6 +7111,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       );
     }
     final backgroundImage = _profileImageUrl ?? _avatarData?.avatarImageUrl;
+    final info = AvatarSectionSession.lookup(_avatarData?.id ?? '')?.avatarInfo;
     final isEmbed = ((ModalRoute.of(context)?.settings.arguments is Map)
         ? ((ModalRoute.of(context)?.settings.arguments as Map)['embed'] == true)
         : false);
@@ -7087,22 +7136,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           },
         ),
         actions: [
-          if (_isDirty && _hasNonGreetingDirty)
-            IconButton(
-              tooltip: context.read<LocalizationService>().t(
-                'avatars.details.saveTooltip',
-              ),
-              onPressed: _isSaving ? null : _saveAvatarDetails,
-              icon: ShaderMask(
-                shaderCallback: (bounds) => Theme.of(
-                  context,
-                ).extension<AppGradients>()!.magentaBlue.createShader(bounds),
-                child: Icon(
-                  Icons.save_outlined,
-                  color: _isSaving ? Colors.grey : Colors.white,
-                  size: 21.4,
-                ),
-              ),
+          if (info == null)
+            _saveAction(null)
+          else
+            ListenableBuilder(
+              listenable: info,
+              builder: (_, _) => _saveAction(info),
             ),
         ],
       ),

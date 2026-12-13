@@ -33,6 +33,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
   late final String id = widget.circle['id'] as String;
   late final String revision = widget.circle['revision'] as String;
   CircleRow? post;
+  CircleDiscussion? discussion;
   VideoPlayerController? player;
   StreamSubscription<String?>? access;
   String? session;
@@ -63,6 +64,7 @@ class _CirclePostScreenState extends State<CirclePostScreen>
 
   @override
   void dispose() {
+    discussion?.clear();
     final token = session, row = post, controller = player;
     if (current &&
         row?['replay'] == true &&
@@ -115,6 +117,8 @@ class _CirclePostScreenState extends State<CirclePostScreen>
   }
 
   void invalidate(Object failure) {
+    discussion?.clear();
+    discussion = null;
     widget.service.forgetPlayback();
     generation++;
     finalCheckpoint?.cancel();
@@ -189,6 +193,11 @@ class _CirclePostScreenState extends State<CirclePostScreen>
         controller.addListener(tick);
       }
       if (!current || loading != generation) return;
+      if (post?['index'] != result['index'] ||
+          post?['version'] != result['version']) {
+        discussion?.clear();
+        discussion = null;
+      }
       setState(() {
         redeemed = result['owned'] == true;
         post = result;
@@ -415,17 +424,19 @@ class _CirclePostScreenState extends State<CirclePostScreen>
               tooltip: context.watch<LocalizationService>().t('feed.comments'),
               onPressed: () async {
                 await player?.pause();
-                if (!current || post == null) return;
+                if (!context.mounted || !current || post == null) return;
                 final scope = {
                   'avatarId': widget.service.avatarId,
                   'circleId': id,
                   'revision': revision,
                   'index': post!['index'],
                 };
+                if (discussion?.active == false) discussion = null;
+                final comments = discussion ??= CircleDiscussion(scope);
                 await Navigator.push(
                   context,
                   MaterialPageRoute<void>(
-                    builder: (_) => CircleComments(scope: scope),
+                    builder: (_) => CircleComments(discussion: comments),
                   ),
                 );
               },

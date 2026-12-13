@@ -472,9 +472,12 @@
     }
     #overlayComments .ig-comment-name {
       font-weight: 600;
+      overflow-wrap: anywhere;
       color: #0a0a0a;
       margin-right: 6px;
     }
+    #overlayComments .ig-comment-name:empty { display: none; }
+    #overlayComments .ig-comment-name:empty + .ig-comment-time { margin-left: 0; }
     #overlayComments .ig-comment-time {
       color: rgba(0, 0, 0, 0.45);
       font-size: 12px;
@@ -493,7 +496,8 @@
     }
     #overlayComments .ig-comment-actions {
       display: flex;
-      gap: 14px;
+      flex-wrap: wrap;
+      gap: 4px 14px;
       margin-top: 6px;
       font-size: 12px;
       color: rgba(0, 0, 0, 0.5);
@@ -508,6 +512,9 @@
       color: rgba(0, 0, 0, 0.5);
       cursor: pointer;
     }
+    #overlayComments .ig-comment-reply:disabled { cursor: default; }
+    #overlayComments .ig-comment-like[aria-busy="true"] { opacity: .65; }
+    #overlayComments [data-retry-comment] { text-decoration: underline; }
     #overlayComments .ig-comment-show-replies {
       display: flex;
       align-items: center;
@@ -670,7 +677,12 @@
       cursor: pointer;
       user-select: none;
     }
-    #overlayComments .ig-input-mention.is-active { display: inline-flex; }
+    #overlayComments .ig-input-mention.is-active {
+      display: block;
+      max-width: 50%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     #overlayComments .ig-input-text textarea {
       flex: 1 1 auto;
       width: auto;
@@ -691,7 +703,12 @@
       overflow: hidden;
       outline: none;
     }
-    #overlayComments .ig-input-text textarea::placeholder { color: rgba(0, 0, 0, 0.42); }
+    #overlayComments .ig-input-text textarea::placeholder {
+      color: rgba(0, 0, 0, 0.42);
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      overflow: hidden;
+    }
     /* Senden-Button: rund, grüner Gradient, Papierflieger-Icon. */
     #overlayComments .feed-comment-input-send {
       grid-column: 4;
@@ -1156,6 +1173,20 @@
 'use strict';
 let state = {}, currentUserUid = '', shape = '', previousRows = '', revision = 0;
 const pending = new Map(), writes = new Set();
+// Cover the frame between a tap and Flutter publishing the discussion state.
+const staged = new Map();
+let revealComment = '', readCommentView;
+let viewFrame;
+function rememberCommentView() {
+  // On web, browser Back can destroy the iframe without a close-button event.
+  if (parent === window || viewFrame || !state.open) return;
+  viewFrame = requestAnimationFrame(() => {
+    viewFrame = null;
+    if (state.open && state.visible && readCommentView) {
+      parent.postMessage(JSON.stringify({request:0,action:'commentView',view:readCommentView()}),'*');
+    }
+  });
+}
 const overlay = document.getElementById('overlayComments');
 const body = document.getElementById('commentsSheetBody');
 const rail = document.getElementById('rail');
@@ -1194,14 +1225,31 @@ function relTime(date) {
   return intl.format(0,'second');
 }
 function isEntryLikedCached() { return state.liked; }
-function isCommentLikedCached(entryId,id) { return state.likes.includes(id); }
+function isCommentLikedCached(entryId,id) {
+  return state.commentHearts?.[id]?.liked ?? state.likes.includes(id);
+}
 async function heart(id,liked) {
   if (!currentUserUid) return rpc('login', {reason:'heart'});
   if (writes.has(id)) return;
   writes.add(id);
   try { await rpc('heart',{row:id,liked:!liked}); } finally { writes.delete(id); }
 }
-function toggleLikeComment(entry,id) { heart(id,isCommentLikedCached(entry,id)).catch(()=>{}); }
+function toggleLikeComment(entry,id,button) {
+  if (writes.has(id) || button.disabled) return;
+  const liked = isCommentLikedCached(entry,id);
+  button.disabled = true;
+  button.classList.toggle('is-active', !liked);
+  button.setAttribute('aria-pressed',String(!liked));
+  button.setAttribute('aria-busy','true');
+  const counter = button.nextElementSibling;
+  const total = Math.max(0, Number(counter.dataset.count) + (liked ? -1 : 1));
+  counter.hidden = !total;
+  counter.textContent = total ? formatLikeCount(total) : '';
+  heart(id,liked).catch(()=>{
+    const block = body.querySelector('[data-comments-entry-id]');
+    if (block) renderCommentsInto(block,entry);
+  });
+}
 
 var commentAllEmojis = [
   '😀', '😃', '😄', '😁', '😆', '🥹', '😅', '😂', '🤣', '🥲', '☺️', '😊', '😇', '🙂', '🙃', '😉',
@@ -1262,12 +1310,6 @@ var commentAllEmojis = [
   '➗', '➰', '➿', '〽️', '✳️', '✴️', '❇️', '©️', '®️', '™️', '#️⃣', '*️⃣', '0️⃣', '1️⃣', '2️⃣', '3️⃣',
   '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣'
 ];
-function commentsBlockHtml(entryId, composeOnly, opts) {
-  var entryHeading = String((opts && opts.heading) || '').trim();
-  var composeEnabled = !opts || opts.composeEnabled !== false;
-  var commentPlaceholder = entryHeading
-    ? tr('commentTextPlaceholderFor').replace('{name}', entryHeading)
-    : tr('commentTextPlaceholder');
   function emojiButtonsHtml(items) {
     return items.map(function (emoji) {
       return '<button type="button" data-comment-emoji="' + esc(emoji) + '" aria-label="' + esc(tr('commentEmojiLabel')) + '">' + esc(emoji) + '</button>';
@@ -1298,6 +1340,8 @@ function commentsBlockHtml(entryId, composeOnly, opts) {
       '<button type="button" class="feed-comment-emoji-close" data-comment-emoji-close aria-label="' + esc(tr('common.close')) + '">×</button>' +
       '<div class="feed-comment-emoji-scroll" data-comment-emoji-scroll>' + sectionsHtml + '</div>';
   }
+function commentsBlockHtml(entryId, composeOnly, opts) {
+  var composeEnabled = !opts || opts.composeEnabled !== false;
   var quickReactions = ['❤️', '🙌', '🔥', '👏', '🥲', '😍', '😯', '😂'];
   var quickReactionsHtml = '<div class="ig-quick-reactions" data-quick-reactions>' +
     quickReactions.map(function (e) {
@@ -1309,7 +1353,6 @@ function commentsBlockHtml(entryId, composeOnly, opts) {
       quickReactionsHtml +
       '<div class="feed-comment-emoji-wrap">' +
       '<div class="feed-comment-emoji-all" data-comment-emoji-all>' +
-      emojiPickerHtml() +
       '</div>' +
       '<div class="feed-comment-input-bar">' +
       '<span class="ig-input-avatar" data-input-avatar>•</span>' +
@@ -1318,7 +1361,7 @@ function commentsBlockHtml(entryId, composeOnly, opts) {
       '</button>' +
       '<div class="ig-input-text">' +
       '<span class="ig-input-mention" data-reply-mention title="' + esc(tr('common.close')) + '"></span>' +
-      '<textarea name="comment" maxlength="1200" rows="1" placeholder="' + esc(commentPlaceholder) + '"></textarea>' +
+      '<textarea name="comment" maxlength="1200" rows="1" enterkeyhint="send"></textarea>' +
       '</div>' +
       '<button type="submit" class="feed-comment-input-send is-empty" aria-label="' + esc(tr('commentSubmit')) + '" data-comments-send>' +
       '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5L21 4l-7.5 17-2-7.5-7.5-2z"/></svg>' +
@@ -1335,16 +1378,80 @@ function commentsBlockHtml(entryId, composeOnly, opts) {
     formHtml +
     '</div>';
 }
-function renderCommentsInto(block,entryId) {
+function expandedThreads(list) {
+  return Array.from(list.querySelectorAll('[data-replies-of]:not([hidden])'),el=>el.dataset.repliesOf);
+}
+// Only send confirmed comment IDs that actually intersect the reading area.
+// The footer covers the bottom of the scroll container.
+let nameObserver, footerObserver, nameTimer, lastVisible = '';
+function stopObservingNames() {
+  nameObserver?.disconnect();
+  footerObserver?.disconnect();
+  clearTimeout(nameTimer);
+  nameObserver = footerObserver = null;
+}
+function observeNames(block) {
+  stopObservingNames();
+  const list = block.querySelector('[data-comments-list]');
+  if (!list || overlay.hidden || !state.rows?.length) { lastVisible = ''; return; }
+  const footer = block.querySelector('.ig-footer');
+  const confirmed = new Set(state.rows.map(row => row.id));
+  function watch() {
+    nameObserver?.disconnect();
+    clearTimeout(nameTimer);
+    const visible = new Set();
+    const covered = footer ? Math.max(0, list.getBoundingClientRect().bottom - footer.getBoundingClientRect().top) : 0;
+    const observer = nameObserver = new IntersectionObserver(entries => {
+      if (observer !== nameObserver || overlay.hidden) return;
+      for (const entry of entries) {
+        const id = entry.target.dataset.commentId;
+        if (entry.isIntersecting && entry.intersectionRect.height > 0) visible.add(id);
+        else visible.delete(id);
+      }
+      clearTimeout(nameTimer);
+      nameTimer = setTimeout(() => {
+        if (observer !== nameObserver || overlay.hidden) return;
+        const ids = [...visible].sort();
+        const key = ids.join(',');
+        if (key === lastVisible) return;
+        lastVisible = key;
+        const message = JSON.stringify({action:'visibleComments',request:0,ids,
+          version:state.discussionVersion,viewId:state.nameView});
+        if (window.flutter_inappwebview) window.flutter_inappwebview.callHandler('community',message);
+        else parent.postMessage(message,'*');
+      }, 45);
+    }, {root:list, rootMargin:'0px 0px -'+covered+'px 0px', threshold:[0,0.001]});
+    for (const row of list.querySelectorAll('[data-comment-id]')) {
+      if (confirmed.has(row.dataset.commentId)) observer.observe(row);
+    }
+  }
+  if (footer && window.ResizeObserver) {
+    footerObserver = new ResizeObserver((_, observer) => { if (observer === footerObserver) watch(); });
+    footerObserver.observe(footer);
+  } else watch();
+}
+function commentAuthor(data) {
+  // Null means the profile hasn't been resolved. Only a confirmed empty
+  // profile uses the anonymous label.
+  return data.displayName == null ? '' : String(data.displayName).trim() || tr('commentAnonymous');
+}
+function renderCommentsInto(block,entryId,restore) {
     const list=block.querySelector('[data-comments-list]');
     if(!list) return;
-    if(state.readError){list.innerHTML='<button data-retry>'+esc(tr('retry'))+'</button>';list.firstChild.onclick=()=>rpc('retry');return;}
-    if(!state.rows){list.textContent=tr('commentsLoading');return;}
-    const expanded=Array.from(list.querySelectorAll('[data-replies-of]:not([hidden])'),el=>el.dataset.repliesOf);
-    const scroll=list.scrollTop;
-      function avatarLetter(name) {
-    var s = String(name || '').trim();
-    return s ? s.charAt(0).toUpperCase() : '?';
+    const rows = new Map();
+    for (const doc of [...(state.rows || []), ...(state.local || [])]) {
+      staged.delete(doc.id);
+      if (!rows.has(doc.id)) rows.set(doc.id, doc);
+    }
+    for (const [id, doc] of staged) rows.set(id,doc);
+    block.refreshReplyName?.(rows);
+    const expanded = new Set(restore?.expanded ?? expandedThreads(list));
+    const scroll = restore?.scroll ?? list.scrollTop;
+    const target = rows.get(revealComment);
+    if (target?.data.parentCommentId) expanded.add(target.data.parentCommentId);
+  function authorIcon(name) {
+    if (name) return esc(Array.from(name)[0].toUpperCase());
+    return '<svg viewBox="0 0 24 24" width="60%" aria-hidden="true" fill="currentColor"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 5 0 0 1 16 0v2Z"/></svg>';
   }
   function commentTextHtml(comment) {
     var m = String(comment || '').match(/^(@\S+)(\s+|$)([\s\S]*)$/);
@@ -1354,54 +1461,64 @@ function renderCommentsInto(block,entryId) {
   function commentItemHtml(doc, isReply, threadRootId) {
     var composeEnabled = block.getAttribute('data-comments-compose-enabled') !== '0';
     var d = doc.data || {};
-    var name = String(d.username || d.displayName || '').trim() || tr('commentAnonymous');
+    var name = commentAuthor(d);
     var comment = String(d.comment || '').trim();
     if (d.replyToName != null) comment = '@' + (d.replyToName || tr('commentAnonymous')) + ' ' + comment;
     var created = d.createdAt ? new Date(d.createdAt) : null;
     
+    const saving = d.status === 'sending', failed = d.status === 'failed';
+    const report = state.reports?.[doc.id];
+    const reporting = report === 'sending' || report === 'sent';
+    const reportText = report === 'sending' ? tr('commentSending') :
+      report === 'sent' ? tr('reportSent') :
+      report === 'failed' ? tr('reportComment') + ' · ' + tr('tryAgain') : tr('reportComment');
+    const change = state.commentHearts?.[doc.id];
     var likes = d.hearts || 0;
+    if (change && likes === change.count) {
+      likes = Math.max(0, likes + (change.liked ? 1 : -1));
+    }
     var liked = isCommentLikedCached(entryId, doc.id);
     return '<div class="ig-comment' + (isReply ? ' is-reply' : '') + '" data-comment-id="' + esc(doc.id) + '" data-comment-name="' + esc(name) + '">' +
-      '<div class="ig-comment-avatar">' + esc(avatarLetter(name)) + '</div>' +
+      '<div class="ig-comment-avatar">' + authorIcon(name) + '</div>' +
       '<div class="ig-comment-body">' +
       '<span class="ig-comment-meta"><span class="ig-comment-name">' + esc(name) + '</span>' +
       '<span class="ig-comment-time">' + esc(relTime(created)) + '</span></span>' +
       '<span class="ig-comment-text">' + commentTextHtml(comment) + '</span>' +
-      '<div class="ig-comment-actions">' +
-      '<button type="button" class="ig-comment-reply" data-report-comment="'+esc(doc.id)+'">'+esc(tr('reportComment'))+'</button>'+
+      '<div class="ig-comment-actions" aria-live="polite">' +
+      (saving ? esc(tr('commentSending')) : failed ?
+        esc(tr('commentSendError')) + (composeEnabled ?
+          '<button type="button" class="ig-comment-reply" data-retry-comment="'+esc(doc.id)+'">'+esc(tr('tryAgain'))+'</button>' : '') :
+      '<button type="button" class="ig-comment-reply" data-report-comment="'+esc(doc.id)+'"'+(reporting?' disabled':'')+'>'+esc(reportText)+'</button>'+
       (composeEnabled
         ? '<button type="button" class="ig-comment-reply" data-reply-target="' + esc(doc.id) + '" data-reply-root="' + esc(threadRootId || doc.id) + '" data-reply-name="' + esc(name) + '">' +
           esc(tr('commentReplyAction')) +
           '</button>'
-        : '') +
+        : '')) +
       '</div>' +
       '</div>' +
-      '<div class="ig-comment-side">' +
-      '<button type="button" class="ig-comment-like' + (liked ? ' is-active' : '') + '" data-like-entry-id="' + esc(entryId) + '" data-like-comment-id="' + esc(doc.id) + '" aria-label="' + esc(tr('likeListing')) + '">' +
+      (saving || failed ? '' : '<div class="ig-comment-side">' +
+      '<button type="button" class="ig-comment-like' + (liked ? ' is-active' : '') + '" data-like-entry-id="' + esc(entryId) + '" data-like-comment-id="' + esc(doc.id) + '" aria-label="' + esc(tr('likeListing')) + '" aria-pressed="'+liked+'"'+(change?.saving?' disabled aria-busy="true"':'')+'>' +
       '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>' +
       '</button>' +
-      (likes > 0 ? '<span class="ig-comment-like-count">' + esc(formatLikeCount(likes)) + '</span>' : '') +
-      '</div>' +
+      '<span class="ig-comment-like-count" data-count="' + esc(likes) + '"' + (likes ? '' : ' hidden') + '>' +
+      (likes ? esc(formatLikeCount(likes)) : '') + '</span>' +
+      '</div>') +
       '</div>';
   }
 var roots=[];
     var childrenByParent = Object.create(null);
-    state.rows.forEach(function (doc) {
+    rows.forEach(function (doc) {
       var d = doc.data || {};
-      if (!String(d.comment || '').trim() && d.replyToName == null) return;
+      if (!String(d.comment || '').trim() && !d.parentCommentId && d.replyToName == null) return;
       var entry = { id: doc.id, data: d };
       var parent = String(d.parentCommentId || '').trim();
-      if (parent) {
+      if (parent && !(d.status && !rows.has(parent))) {
         if (!childrenByParent[parent]) childrenByParent[parent] = [];
         childrenByParent[parent].push(entry);
       } else {
         roots.push(entry);
       }
     });
-    if (!roots.length) {
-      list.innerHTML = '<div class="muted">' + esc(tr('commentsEmpty')) + '</div>';
-      return;
-    }
     function threadReplies(rootId) {
       var out = [];
       function addKids(parentId) {
@@ -1413,7 +1530,8 @@ var roots=[];
       addKids(rootId);
       return out;
     }
-    var html = '';
+    var html = roots.length || state.readError ? '' :
+      '<div class="muted">' + esc(tr(state.rows?'commentsEmpty':'commentsLoading')) + '</div>';
     roots.slice().reverse().forEach(function (root) {
       html += commentItemHtml(root, false, root.id);
       var kids = threadReplies(root.id);
@@ -1432,8 +1550,31 @@ var roots=[];
       const group=list.querySelector('[data-replies-of="'+id+'"]');
       if(group&&button){group.hidden=false;button.textContent=tr('commentRepliesHide');}
     }
-    if(state.more){const more=document.createElement('button');more.textContent=tr('more');more.onclick=()=>rpc('more');list.append(more);}
+    if (state.readError) {
+      const notice = document.createElement('div');
+      notice.className = 'err';
+      notice.textContent = tr('commentsUnavailable');
+      list.append(notice);
+    } else if (state.more) {
+      const more=document.createElement('button');
+      more.textContent=tr('more');
+      more.onclick=()=>{more.disabled=true;rpc('more').catch(()=>{more.disabled=false;});};
+      list.append(more);
+    }
     list.scrollTop=scroll;
+    if (target) {
+      const row = list.querySelector('[data-comment-id="'+target.id+'"]');
+      if (row) {
+        revealComment = '';
+        const top = row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        const footer = block.querySelector('.ig-footer')?.offsetHeight || 0;
+        if (!target.data.parentCommentId) list.scrollTop = 0;
+        else if (top < 0 || top + row.offsetHeight > list.clientHeight - footer) {
+          list.scrollTop += top - 8;
+        }
+      }
+    }
+    observeNames(block);
   }
 function wireCommentListClicks(listEl2, entryId, onReply) {
   if (!listEl2 || listEl2.dataset.commentListWired === '1') return;
@@ -1442,10 +1583,18 @@ function wireCommentListClicks(listEl2, entryId, onReply) {
     var t = ev.target;
     if (!t || !t.closest) return;
     var replyBtn = t.closest('[data-reply-target]');
+    const retry=t.closest('[data-retry-comment]');
+    if (retry) {
+      retry.disabled=true;
+      retry.textContent=tr('commentSending');
+      rpc('retryComment',{requestId:retry.dataset.retryComment}).catch(()=>renderCommentsInto(body,entryId));
+      return;
+    }
     var report=t.closest('[data-report-comment]');
     if(report){
       report.disabled=true;
-      rpc('report',{row:report.dataset.reportComment}).catch(()=>{}).finally(()=>{report.disabled=false;});
+      report.textContent=tr('commentSending');
+      rpc('report',{row:report.dataset.reportComment}).catch(()=>renderCommentsInto(body,entryId));
       return;
     }
     if (replyBtn && typeof onReply === 'function') {
@@ -1466,6 +1615,7 @@ function wireCommentListClicks(listEl2, entryId, onReply) {
         togBtn.textContent = hidden
           ? tr('commentRepliesHide')
           : tr('commentRepliesShow').replace('{n}', String(box.children.length));
+        rememberCommentView();
       }
       return;
     }
@@ -1477,7 +1627,7 @@ function wireCommentListClicks(listEl2, entryId, onReply) {
         var likeItem = likeBtn.closest('[data-comment-id]');
         cid = likeItem ? (likeItem.getAttribute('data-comment-id') || '') : '';
       }
-      toggleLikeComment(likeEntryId, cid);
+      toggleLikeComment(likeEntryId, cid,likeBtn);
       try { likeBtn.blur(); } catch (_) {}
     }
   });
@@ -1489,10 +1639,12 @@ function wireCommentsBlock(root) {
     var entryId = block.getAttribute('data-comments-entry-id') || '';
     if (!entryId || block.dataset.commentsWired === '1') return;
     block.dataset.commentsWired = '1';
-    renderCommentsInto(block, entryId);
     var formEl = block.querySelector('[data-comments-form]');
     var statusEl = block.querySelector('[data-comments-status]');
     var listEl2 = block.querySelector('[data-comments-list]');
+    readCommentView = () => ({scroll:listEl2.scrollTop,expanded:expandedThreads(listEl2),
+      draft:formEl?.elements.comment.value,reply:replyState});
+    listEl2.addEventListener('scrollend',rememberCommentView);
     if (!formEl) {
       wireCommentListClicks(listEl2, entryId, null);
       return;
@@ -1502,27 +1654,20 @@ function wireCommentsBlock(root) {
     var emojiMore = block.querySelector('[data-comment-emoji-more]');
     var mentionChip = block.querySelector('[data-reply-mention]');
     var sendBtn = block.querySelector('[data-comments-send]');
-    var inputAvatar = block.querySelector('[data-input-avatar]');
     var replyState = { commentId: '', rootId: '', name: '' };
-    function applyInputAvatar() {
-      if (!inputAvatar) return;
-      var letter = '';
-      try {
-        var n = state.initial || "";
-        letter = n ? String(n).trim().charAt(0).toUpperCase() : '';
-      } catch (_) {}
-      inputAvatar.textContent = letter || '•';
-    }
-    applyInputAvatar();
-    function setReplyTarget(commentId, name, rootId) {
+    block.refreshReplyName = rows => {
+      const target = rows.get(replyState.commentId);
+      if (target) setReplyTarget(target.id, commentAuthor(target.data), replyState.rootId, false);
+    };
+    function setReplyTarget(commentId, name, rootId, focus = true) {
       replyState.commentId = commentId || '';
       replyState.rootId = rootId || commentId || '';
       replyState.name = name || '';
       if (mentionChip) {
         mentionChip.classList.toggle('is-active', !!replyState.commentId);
-        mentionChip.textContent = replyState.commentId ? ('@' + (name || '')) : '';
+        mentionChip.textContent = replyState.commentId ? (name ? '@' + name : tr('commentReplyAction')) : '';
       }
-      if (replyState.commentId) {
+      if (focus && replyState.commentId) {
         var ta2 = formEl.elements.comment;
         if (ta2) { try { ta2.focus(); } catch (_) {} }
       }
@@ -1533,15 +1678,27 @@ function wireCommentsBlock(root) {
       var v = String((formEl.elements.comment && formEl.elements.comment.value) || '').trim();
       var hasContent = !!v || !!replyState.commentId;
       sendBtn.classList.toggle('is-empty', !hasContent);
+      sendBtn.disabled = !hasContent;
     }
     var ta = formEl.elements.comment;
-    if (ta) ta.addEventListener('input', syncSendBtn);
+    ta.value = state.view?.draft || '';
+    const savedReply = state.view?.reply;
+    setReplyTarget(savedReply?.commentId, savedReply?.name, savedReply?.rootId, false);
+    ta.addEventListener('input', () => {syncSendBtn();rememberCommentView();});
+    ta.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'Enter' || ev.defaultPrevented || ev.shiftKey || ev.ctrlKey ||
+          ev.altKey || ev.metaKey || ev.isComposing || ev.keyCode === 229) return;
+      ev.preventDefault();
+      if (!ev.repeat && ta.value.trim()) formEl.requestSubmit();
+    });
+    block.addEventListener('click',rememberCommentView);
     if (mentionChip) {
       mentionChip.addEventListener('click', function () { setReplyTarget('', ''); });
     }
     wireCommentListClicks(listEl2, entryId, setReplyTarget);
     if (emojiMore && emojiPopup) {
       emojiMore.addEventListener('click', function () {
+        if (!emojiPopup.hasChildNodes()) emojiPopup.innerHTML = emojiPickerHtml();
         emojiPopup.classList.toggle('open');
       });
     }
@@ -1580,37 +1737,26 @@ function wireCommentsBlock(root) {
     formEl.addEventListener('submit', function (ev) {
       ev.preventDefault();
       var rawText = String((formEl.elements.comment && formEl.elements.comment.value) || '').trim();
-      var comment = rawText;
-      if (replyState.commentId && replyState.name) {
-        comment = ('@' + replyState.name + (rawText ? ' ' + rawText : '')).trim();
-      }
-      if (!comment) {
+      if (!rawText && !replyState.commentId) {
         if (statusEl) statusEl.textContent = tr('commentRequired');
         return;
       }
-      if (statusEl) statusEl.textContent = tr('commentSending');
-
-      if (formEl.dataset.pending === '1') return;
-      formEl.dataset.pending = '1';
-      const key = JSON.stringify([rawText, replyState.rootId, replyState.commentId]);
-      if (formEl.dataset.draft !== key) {
-        formEl.dataset.draft = key;
-        formEl.dataset.request = Array.from(crypto.getRandomValues(new Uint8Array(20)), n => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[n%62]).join('');
-      }
-      ta.readOnly = true;
-      formEl.inert = true;
-      rpc('comment',{text:rawText, root:replyState.rootId, replyTo:replyState.commentId, requestId:formEl.dataset.request}).then(()=>{
-        formEl.reset();
-        delete formEl.dataset.draft;
-        setReplyTarget('','');
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(20)), n => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[n%62]).join('');
+      const intent = {text:rawText,root:replyState.rootId,replyTo:replyState.commentId,requestId:id};
+      staged.set(id, {id,data:{displayName:state.initial,comment:rawText,createdAt:Date.now(),
+        parentCommentId:intent.root,replyToName:intent.replyTo && replyState.name ? replyState.name : null,status:'sending'}});
+      ta.value = '';
+      setReplyTarget('','');
+      emojiPopup?.classList.remove('open');
+      if (statusEl) statusEl.textContent = '';
+      revealComment = id;
+      renderCommentsInto(block,entryId);
+      rememberCommentView();
+      rpc('comment',intent).catch(()=>{
+        if (!staged.delete(id)) return;
+        if (!ta.value && !replyState.commentId) ta.value=rawText;
         syncSendBtn();
-        if(statusEl) statusEl.textContent=tr('commentSent');
-      }).catch(()=>{
-        if(statusEl) statusEl.textContent=tr('commentSendError');
-      }).finally(()=>{
-        ta.readOnly=false;
-        formEl.inert=false;
-        delete formEl.dataset.pending;
+        renderCommentsInto(block,entryId);
       });
     });
   });
@@ -1690,7 +1836,8 @@ function paintFeedRail(rail, state) {
   like.setAttribute('aria-busy', String(waitingForHeart || state.pendingHeart != null));
   like.disabled = state.pendingHeart != null;
   const hearts = state.swipeCounts ? state.swipeCounts.hearts : !state.previewOnly ? state.hearts : null;
-  const replies = state.swipeCounts ? state.swipeCounts.comments : !state.previewOnly ? state.count : null;
+  const replies = state.swipeCounts ? state.swipeCounts.comments :
+    !state.previewOnly && Number.isFinite(state.count) ? Math.max(state.count,state.pendingCount ?? 0) : null;
   like.querySelector('.card-side-count').textContent = Number.isFinite(hearts) ? formatLikeCount(hearts) :
     state.signedIn && state.heartKnown !== undefined && !state.privateChat ? '…' : '';
   comments.querySelector('.card-side-count').textContent = Number.isFinite(replies) ? formatLikeCount(replies) : '';
@@ -1734,7 +1881,7 @@ rail.onclick=ev=>{
   if(act==='comments') rpc(currentUserUid?'open':'login').catch(()=>{});
   if(act==='share') rpc('share').catch(()=>{});
 };
-function closeSheet() { rpc('close').catch(()=>{}); }
+function closeSheet() { rpc('close',state.open ? {view:readCommentView?.()} : {}).catch(()=>{}); }
 document.getElementById('commentsSheetClose').onclick=closeSheet;
 overlay.onclick=ev=>{if(ev.target===overlay)closeSheet();};
 document.addEventListener('keydown',ev=>{if(ev.key==='Escape' && state.panel) closeSheet();});
@@ -1755,6 +1902,16 @@ closeMore.onclick = closeSheet;
 moreSheet.onclick = event => { if (event.target === moreSheet) closeSheet(); };
 
 function update(next) {
+  const entering = next.open && (!state.open || next.nameView !== state.nameView ||
+    next.discussionVersion !== state.discussionVersion || !state.visible);
+  if (entering || !next.open || !next.visible || !next.signedIn) {
+    stopObservingNames();
+    lastVisible = '';
+  }
+  if (next.open && state.open && state.discussionVersion !== next.discussionVersion) {
+    staged.clear();
+    shape='';
+  }
   state=next;
   currentUserUid=state.signedIn?'viewer':'';
   document.documentElement.lang=state.lang;
@@ -1782,19 +1939,28 @@ function update(next) {
   if(!rail.hidden) paintFeedRail(rail, state);
   overlay.hidden=!state.open || !state.visible;
   overlay.setAttribute('aria-hidden',String(overlay.hidden));
-  if(!state.visible){body.replaceChildren();shape='';previousRows='';return;}
+  if(!state.visible || !currentUserUid){body.replaceChildren();shape='';previousRows='';staged.clear();readCommentView=null;return;}
   if(overlay.hidden) return;
   const layout=JSON.stringify([currentUserUid,state.compose,state.lang]);
-  if(layout!==shape){
+  const rebuild=layout!==shape;
+  if(rebuild){
     shape=layout;previousRows='';
-    body.innerHTML=commentsBlockHtml('entry',false,{heading:state.heading,composeEnabled:state.compose});
+    body.innerHTML=commentsBlockHtml('entry',false,{composeEnabled:state.compose});
     wireCommentsBlock(body);
   }
-  const signature=JSON.stringify([state.rows,state.likes,state.more,state.readError]);
+  const inputAvatar = body.querySelector('[data-input-avatar]');
+  if(inputAvatar) {
+    const author = String(state.initial || '').trim();
+    inputAvatar.textContent = Array.from(author)[0]?.toUpperCase() || '•';
+    body.querySelector('textarea[name="comment"]').placeholder = author
+      ? tr('commentTextPlaceholderFor').replace('{name}', () => author)
+      : tr('commentTextPlaceholder');
+  }
+  const signature=JSON.stringify([state.rows,state.local,state.likes,state.commentHearts,state.reports,state.more,state.readError]);
   if(signature!==previousRows) {
     previousRows=signature;
-    renderCommentsInto(body.querySelector('[data-comments-entry-id]'),'entry');
-  }
+    renderCommentsInto(body.querySelector('[data-comments-entry-id]'),'entry',rebuild ? state.view : null);
+  } else if (entering) observeNames(body.querySelector('[data-comments-entry-id]'));
 }
 const initialState = document.getElementById('hauau-start-state');
 if (initialState) update(JSON.parse(initialState.textContent));

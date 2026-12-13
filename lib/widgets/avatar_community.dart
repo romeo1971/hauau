@@ -14,6 +14,9 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../services/localization_service.dart';
 import '../services/feed_count_window.dart';
+import '../services/comment_writes.dart';
+import '../services/comment_names.dart';
+import '../services/account_profile_documents.dart';
 import '../services/entry_heart_writes.dart';
 import '../services/ghost_avatar_share.dart';
 import '../screens/auth_screen.dart' show AuthScreen;
@@ -132,8 +135,20 @@ class _CommunityActionsState extends State<CommunityActions> {
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _summary, _heart;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _comments, _markers;
   Map<String, dynamic>? _data;
-  List<Map<String, Object?>>? _rows;
-  List<String> _likes = [];
+  Map<String, Map<String, Object?>>? _rows;
+  final _outsidePage = <String, Map<String, Object?>>{};
+  final _outsideWatches = <String, StreamSubscription>{};
+  final _discussion = CommentWrites();
+  StreamSubscription<AccountProfileDocument>? _profile;
+  String _commentName = '';
+  final _names = <String, Map>{};
+  final _loadingNames = <String>{};
+  Set<String> _inView = {};
+  int _nameView = 0;
+  Map? _commentView;
+  int? _pendingCount;
+  Set<String> _likes = {};
+  int _discussionVersion = 0;
   bool? _liked;
   int _limit = 120, _queryVersion = 0;
   bool _more = false,
@@ -172,6 +187,7 @@ class _CommunityActionsState extends State<CommunityActions> {
     super.initState();
     _rail?.retain();
     _liked = _rail?.liked;
+    _discussion.addListener(_writesChanged);
     _subscribe();
   }
 
@@ -288,6 +304,9 @@ class _CommunityActionsState extends State<CommunityActions> {
               _statsFailed = false;
               _data = doc.data() ?? {};
               _rail?.acceptTotals(_data);
+              if ((_data?['comments'] ?? 0) >= (_pendingCount ?? 0)) {
+                _pendingCount = null;
+              }
             });
             if (!_signed) return;
             if (_panel != 'caption' && (_data == null || !_visible && _open)) {
@@ -338,9 +357,184 @@ class _CommunityActionsState extends State<CommunityActions> {
     }
   }
 
-  void _readRows() {
+  Map<String, Object?> _row(Map<String, dynamic> data) => {
+    if (data['authorDeleted'] == true) 'displayName': data['displayName'] ?? '',
+    'comment': data['comment'],
+    'parentCommentId': data['parentCommentId'],
+    'hearts': data['hearts'] ?? 0,
+    'createdAt': (data['createdAt'] as Timestamp?)?.millisecondsSinceEpoch,
+  };
+
+  void _watchCommentName() {
+    if (_profile != null || !_signed) return;
+    final accounts = AccountProfileDocuments.instance;
+    final uid = _viewer!.uid;
+    final version = _discussionVersion;
+    _commentName = accounts.commentName(uid);
+    void refresh() {
+      if (!_current || version != _discussionVersion) return;
+      final name = accounts.commentName(uid);
+      if (_commentName != name) setState(() => _commentName = name);
+    }
+
+    _profile = accounts
+        .watch(uid)
+        .listen((_) => refresh(), onError: (Object _) => refresh());
+  }
+
+  String? _author(String id) {
+    final deleted = _confirmedRow(id)?['displayName'];
+    if (deleted is String) return deleted;
+    final label = _names[id];
+    if (label?['mine'] == true &&
+        AccountProfileDocuments.instance.confirmed(_viewer!.uid) != null) {
+      return _commentName;
+    }
+    return label?['displayName'] as String?;
+  }
+
+  Map<String, Object?> _presentRow(String id, Map<String, Object?> data) {
+    final label = _names[id];
+    return {
+      ...data,
+      'displayName': _author(id),
+      if (data['parentCommentId'] != null)
+        'replyToName':
+            label?['mentionsMe'] == true &&
+                AccountProfileDocuments.instance.confirmed(_viewer!.uid) != null
+            ? _commentName
+            : label?['replyToName'],
+    };
+  }
+
+  void _confirmLocal(String id) {
+    final local = _discussion.comments.remove(id);
+    if (local != null) {
+      _names[id] = {
+        'mine': true,
+        'displayName': local.name,
+        'replyToName': local.replyName,
+      };
+    }
+  }
+
+  Future<void> _visibleComments(Map message) async {
+    final view = _nameView;
+    bool current() =>
+        _current &&
+        _signed &&
+        _open &&
+        _visible &&
+        message['version'] == _discussionVersion &&
+        message['viewId'] == _nameView &&
+        view == _nameView;
+    if (!current()) return;
+    final next = (message['ids'] as List)
+        .whereType<String>()
+        .where((id) => _confirmedRow(id) != null)
+        .toSet();
+    final ids = next.difference(_inView).where(_loadingNames.add).toList();
+    _inView = next;
+    if (ids.isEmpty) return;
+    // Older nested replies included the target only in a digest.
+    // Supply sibling IDs as hints, without looking up their profiles.
+    final parents = ids
+        .map((id) => _confirmedRow(id)?['parentCommentId'])
+        .whereType<String>()
+        .toSet();
+    final hints = parents.isEmpty
+        ? const <String>[]
+        : [
+            for (final row in [...?_rows?.entries, ..._outsidePage.entries])
+              if (parents.contains(row.value['parentCommentId']) &&
+                  !ids.contains(row.key))
+                row.key,
+          ];
+    try {
+      final names = await visibleCommentNames(
+        {'avatarId': widget.avatarId},
+        ids,
+        isVisible: (id) =>
+            current() && _inView.contains(id) && _confirmedRow(id) != null,
+        candidates: hints,
+      );
+      if (!current()) return;
+      setState(() {
+        for (final id in ids) {
+          if (_confirmedRow(id) != null && names[id] is Map) {
+            _names[id] = names[id] as Map;
+          }
+        }
+      });
+    } catch (error) {
+      if (!current()) return;
+      if (error is FirebaseFunctionsException &&
+          (error.code == 'permission-denied' ||
+              error.code == 'unauthenticated')) {
+        _stopDiscussion();
+        _history?.remove();
+        return;
+      }
+      // Keep confirmed labels. A name lookup cannot invalidate the thread.
+      if (kDebugMode && error is FirebaseFunctionsException) {
+        debugPrint('visibleNames: ${error.code}');
+      }
+    } finally {
+      if (view == _nameView) _loadingNames.removeAll(ids);
+    }
+  }
+
+  void _writesChanged() {
+    if (!_current) return;
+    _watchOutsidePage();
+    setState(() {});
+  }
+
+  // The feed pages from the oldest thread. New comments beyond the loaded
+  // page must still follow moderation without downloading all older pages.
+  void _watchOutsidePage() {
+    if (!_more) return;
+    final version = _discussionVersion;
+    for (final item in _discussion.comments.values) {
+      final id = item.id;
+      if (item.status != CommentStatus.sent ||
+          _outsideWatches.containsKey(id)) {
+        continue;
+      }
+      bool current() =>
+          _current &&
+          version == _discussionVersion &&
+          _outsideWatches.containsKey(id);
+      void remove() {
+        if (!current()) return;
+        setState(() {
+          _outsideWatches.remove(id)?.cancel();
+          _outsidePage.remove(id);
+          _discussion.comments.remove(id);
+        });
+      }
+
+      _outsideWatches[id] = _document(_ref.collection('threads').doc(id))
+          .listen((doc) {
+            if (!current() || doc == null || doc.metadata.hasPendingWrites) {
+              return;
+            }
+            final data = doc.data();
+            if (data == null) return remove();
+            setState(() {
+              _confirmLocal(id);
+              _outsidePage[id] = _row(data);
+            });
+          }, onError: (Object _) => remove());
+    }
+  }
+
+  void _readRows({int attempt = 0}) {
+    _watchCommentName();
+    _watchMarkers();
     final generation = ++_queryVersion;
     _comments?.cancel();
+    var failures = attempt;
     _comments = _ref
         .collection('threads')
         .orderBy('createdAt')
@@ -348,34 +542,53 @@ class _CommunityActionsState extends State<CommunityActions> {
         .snapshots(includeMetadataChanges: true)
         .listen(
           (snap) {
-            if (!_current || generation != _queryVersion) return;
+            if (!_current ||
+                generation != _queryVersion ||
+                snap.metadata.isFromCache) {
+              return;
+            }
             setState(() {
+              failures = 0;
               _failed = false;
-              _more = !snap.metadata.isFromCache && snap.size > _limit;
-              _rows = snap.metadata.isFromCache
-                  ? null
-                  : snap.docs.take(_limit).map((doc) {
-                      final d = doc.data();
-                      return <String, Object?>{
-                        'id': doc.id,
-                        'data': {
-                          'displayName': d['displayName'],
-                          'comment': d['comment'],
-                          'replyToName': d['replyToName'],
-                          'parentCommentId': d['parentCommentId'],
-                          'hearts': d['hearts'] ?? 0,
-                          'createdAt': (d['createdAt'] as Timestamp?)
-                              ?.millisecondsSinceEpoch,
-                        },
-                      };
-                    }).toList();
+              _more = snap.size > _limit;
+              // Keep the last confirmed count only for the affected row.
+              // Other hearts and moderation updates can arrive independently.
+              _rows = {
+                for (final doc in snap.docs.take(_limit))
+                  if (doc.metadata.hasPendingWrites)
+                    doc.id: ?_confirmedRow(doc.id)
+                  else
+                    doc.id: _row(doc.data()),
+              };
+              for (final id in _rows!.keys) {
+                _confirmLocal(id);
+                _outsideWatches.remove(id)?.cancel();
+                _outsidePage.remove(id);
+              }
+              _watchOutsidePage();
             });
           },
-          onError: (Object _) {
+          onError: (Object e) {
             if (_current && generation == _queryVersion) {
-              setState(() {
-                _failed = true;
-                _rows = null;
+              _comments?.cancel();
+              _comments = null;
+              if (e is FirebaseException && e.code == 'permission-denied') {
+                _stopDiscussion();
+                _history?.remove();
+                return;
+              }
+              final delay = commentReadDelay(e, failures);
+              if (delay == null) {
+                setState(() => _failed = true);
+                return;
+              }
+              Future<void>.delayed(delay, () {
+                if (_current &&
+                    generation == _queryVersion &&
+                    _open &&
+                    _visible) {
+                  _readRows(attempt: failures + 1);
+                }
               });
             }
           },
@@ -412,8 +625,15 @@ class _CommunityActionsState extends State<CommunityActions> {
       _open = panel == 'comments';
     });
     if (!_open) return;
+    ++_nameView;
+    _inView.clear();
+    _loadingNames.clear();
     if (_comments == null) _readRows();
+  }
+
+  void _watchMarkers() {
     if (_signed && _markers == null) {
+      final version = _discussionVersion;
       _markers = _ref
           .collection('viewers')
           .doc(_viewer!.uid)
@@ -421,31 +641,56 @@ class _CommunityActionsState extends State<CommunityActions> {
           .snapshots(includeMetadataChanges: true)
           .listen(
             (snap) {
-              if (_current) {
-                setState(
-                  () => _likes = snap.metadata.isFromCache
-                      ? []
-                      : snap.docs.map((d) => d.id).toList(),
-                );
+              if (_current &&
+                  version == _discussionVersion &&
+                  !snap.metadata.isFromCache) {
+                setState(() {
+                  _likes = {
+                    for (final doc in snap.docs)
+                      if (!doc.metadata.hasPendingWrites ||
+                          _likes.contains(doc.id))
+                        doc.id,
+                  };
+                  _discussion.observeLikes(_likes);
+                });
               }
             },
             onError: (Object _) {
-              if (_current) setState(() => _likes = []);
+              if (_current && version == _discussionVersion) {
+                setState(() => _likes = {});
+              }
             },
           );
     }
   }
 
   void _stopDiscussion() {
+    ++_discussionVersion;
+    _profile?.cancel();
+    _profile = null;
+    _commentName = '';
+    ++_nameView;
+    _names.clear();
+    _inView.clear();
+    _loadingNames.clear();
+    _discussion.clear();
+    _commentView = null;
+    _pendingCount = null;
+    for (final watch in _outsideWatches.values) {
+      watch.cancel();
+    }
+    _outsideWatches.clear();
+    _outsidePage.clear();
     ++_queryVersion;
     _comments?.cancel();
     _comments = null;
     _markers?.cancel();
     _markers = null;
-    _likes = [];
+    _likes = {};
     _rows = null;
     _limit = 120;
     _more = false;
+    _failed = false;
   }
 
   @override
@@ -458,11 +703,88 @@ class _CommunityActionsState extends State<CommunityActions> {
     _summary?.cancel();
     _heart?.cancel();
     _stopDiscussion();
+    _discussion.dispose();
     final history = _history;
     if (history != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => history.remove());
     }
     super.dispose();
+  }
+
+  Map<String, Object?>? _confirmedRow(String id) =>
+      _rows?[id] ?? _outsidePage[id];
+
+  Future<void> _saveCommentHeart(String row, bool liked) async {
+    final uid = _viewer!.uid;
+    final version = _discussionVersion;
+    final avatar = widget.avatarId;
+    final marker = _ref
+        .collection('viewers')
+        .doc(uid)
+        .collection('hearts')
+        .doc(row);
+    final batch = _ref.firestore.batch();
+    if (liked) {
+      batch.set(marker, {'uid': uid, 'liked': true});
+    } else {
+      batch.delete(marker);
+    }
+    // Both changes must pass the rules together. Never recreate a removed row.
+    batch.update(_ref.collection('threads').doc(row), {
+      'hearts': FieldValue.increment(liked ? 1 : -1),
+    });
+    try {
+      await batch.commit();
+    } on FirebaseException catch (error) {
+      // Older deployed rules reject the entire batch. Only on a definitive
+      // denial can the existing idempotent callable recheck access safely.
+      if (error.code != 'permission-denied' ||
+          !_current ||
+          version != _discussionVersion ||
+          avatar != widget.avatarId ||
+          !_visible) {
+        rethrow;
+      }
+      await _write(avatar, {'action': 'heart', 'liked': liked, 'rootId': row});
+    }
+  }
+
+  Future<void> _submitComment(Map message) async {
+    final id = message['requestId'] as String;
+    if (_confirmedRow(id) != null) return;
+    final existing = _discussion.comments[id];
+    if (message['action'] == 'retryComment'
+        ? existing?.status != CommentStatus.failed
+        : existing != null) {
+      return;
+    }
+    final root = message['root'] as String? ?? '';
+    final reply = message['replyTo'] as String? ?? '';
+    final comment =
+        existing ??
+        LocalComment(
+          id: id,
+          text: message['text'] as String,
+          name: _commentName,
+          root: root.isEmpty ? null : root,
+          replyTo: reply.isEmpty ? null : reply,
+          replyName: reply.isEmpty
+              ? null
+              : _discussion.comments[reply]?.name ?? _author(reply),
+        );
+    final avatar = widget.avatarId;
+    // Keep provisional counts out of the confirmed rail and startup caches.
+    _pendingCount = (_pendingCount ?? _data?['comments'] as int? ?? 0) + 1;
+    await _discussion.send(comment, (data) => _write(avatar, data));
+    if (_current &&
+        _discussion.comments[id] == comment &&
+        comment.status == CommentStatus.failed &&
+        _pendingCount != null) {
+      setState(() {
+        final count = _pendingCount! - 1;
+        _pendingCount = count > (_data?['comments'] ?? 0) ? count : null;
+      });
+    }
   }
 
   Future<String> _message(String raw) async {
@@ -494,7 +816,17 @@ class _CommunityActionsState extends State<CommunityActions> {
           } else {
             _login(context);
           }
+        case 'visibleComments':
+          reportError = false;
+          await _visibleComments(m);
+          return '';
+        case 'commentView':
+          if (_open && _visible && _comments != null) {
+            _commentView = m['view'] as Map?;
+          }
+          return '';
         case 'close':
+          if (_open && _visible) _commentView = m['view'] as Map?;
           _history?.remove();
         case 'share':
           await _openSharePanel();
@@ -584,29 +916,31 @@ class _CommunityActionsState extends State<CommunityActions> {
             _more = false;
             _readRows();
           }
-        case 'retry':
-          if (_open && _visible) _readRows();
         case 'report':
-          if (!_signed || !_open || !_visible)
+          if (!_signed || !_open || !_visible) {
             throw StateError('Discussion closed');
-          await FirebaseFunctions.instance
-              .httpsCallable('moderateAvatar')
-              .call({
-                'avatarId': widget.avatarId,
-                'kind': 'text',
-                'id': m['row'],
-                'action': 'report',
-              });
-          if (mounted && _current)
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(_label(context, 'access.reportSent'))),
-            );
-        case 'heart':
+          }
+          final id = m['row'] as String;
+          await _discussion.report(id, () async {
+            await FirebaseFunctions.instance
+                .httpsCallable('moderateAvatar')
+                .call({
+                  'avatarId': widget.avatarId,
+                  'kind': 'text',
+                  'id': id,
+                  'action': 'report',
+                });
+          });
         case 'comment':
+        case 'retryComment':
+          if (!_signed || !_open || !_visible || _data?['compose'] == false) {
+            throw StateError('Discussion closed');
+          }
+          await _submitComment(m);
+        case 'heart':
           if (!_signed) throw StateError('Sign in');
-          final isHeart = m['action'] == 'heart';
-          final row = isHeart ? m['row'] as String : m['root'] as String;
-          if (isHeart && row == 'entry') {
+          final row = m['row'] as String;
+          if (row == 'entry') {
             final viewer = _heartLogin;
             if (viewer == null || viewer != currentOwnerLogin()) {
               throw StateError('Session ended');
@@ -631,28 +965,19 @@ class _CommunityActionsState extends State<CommunityActions> {
             break;
           }
           if (!_open || !_visible) throw StateError('Discussion closed');
-          final key = isHeart ? 'heart/$row' : 'compose';
-          if (!_writing.add(key)) throw StateError('Pending');
-          try {
-            if (isHeart) {
-              await _write(widget.avatarId, {
-                'action': 'heart',
-                'liked': m['liked'] as bool,
-                if (row != 'entry') 'rootId': row,
-              });
-            } else {
-              await _write(widget.avatarId, {
-                'action': 'comment',
-                'text': m['text'] as String,
-                'requestId': m['requestId'] as String,
-                if (row.isNotEmpty) 'rootId': row,
-                if ((m['replyTo'] as String).isNotEmpty)
-                  'replyTo': m['replyTo'] as String,
-              });
-            }
-          } finally {
-            _writing.remove(key);
+          final comment = _confirmedRow(row);
+          if (!RegExp(r'^[A-Za-z0-9]{20}$').hasMatch(row) ||
+              (comment == null &&
+                  _discussion.comments[row]?.status != CommentStatus.sent)) {
+            throw StateError('Comment unavailable');
           }
+          final liked = m['liked'] as bool;
+          await _discussion.heart(
+            row,
+            liked,
+            comment?['hearts'] as int? ?? 0,
+            () => _saveCommentHeart(row, liked),
+          );
       }
       return jsonEncode({'request': request});
     } catch (e) {
@@ -743,6 +1068,8 @@ class _CommunityActionsState extends State<CommunityActions> {
       'commentAnonymous': loc.t('feed.member'),
       'commentReplyAction': loc.t('feed.reply'),
       'reportComment': loc.t('access.report'),
+      'reportSent': loc.t('access.reportSent'),
+      'tryAgain': loc.t('campaignShop.retryTranslation'),
       'likeListing': loc.t('feed.heart'),
       'unlikeListing': loc.t('feed.heart'),
       'commentsEmpty': loc.t('sharedMoments.empty'),
@@ -751,11 +1078,11 @@ class _CommunityActionsState extends State<CommunityActions> {
       'commentSending': loc.t('feed.sending'),
       'commentSent': loc.t('feed.sent'),
       'commentRequired': loc.t('feed.write'),
-      'commentSendError': loc.t('campaignLook.designWaiting'),
+      'commentSendError': loc.t('avatars.details.saveFailed'),
       'shareListing': loc.t('campaignShop.share'),
       'favorite': loc.t('navigation.favorites'),
       'more': mat.nextPageTooltip,
-      'retry': loc.t('creatorLanding.retry'),
+      'commentsUnavailable': loc.t('access.unavailable'),
       'copy': loc.t('creatorLanding.copy'),
       'mail': loc.t('campaignShop.email'),
       'captionMore': mat.moreButtonTooltip,
@@ -789,9 +1116,10 @@ class _CommunityActionsState extends State<CommunityActions> {
       'signedIn': _signed,
       'compose': _data?['compose'] != false,
       'heading': widget.heading,
-      'initial': _viewer?.displayName ?? '',
+      'initial': _commentName,
       'hearts': _data == null ? null : (_data!['hearts'] ?? 0),
       'count': _data == null ? null : (_data!['comments'] ?? 0),
+      'pendingCount': ?_pendingCount,
       if (swipeCounts != null)
         'swipeCounts': {
           'hearts': swipeCounts.hearts,
@@ -800,10 +1128,48 @@ class _CommunityActionsState extends State<CommunityActions> {
       'liked': _liked == true,
       'favoriteStart': cssColor(favoriteColors.first),
       'favoriteEnd': cssColor(favoriteColors.last),
-      'rows': _rows,
-      'likes': _likes,
-      'more': _more,
       'readError': _failed,
+      if (_open) ...{
+        'discussionVersion': _discussionVersion,
+        'nameView': _nameView,
+        'view': _commentView,
+        'rows': _rows == null
+            ? null
+            : [
+                for (final row in [..._rows!.entries, ..._outsidePage.entries])
+                  {'id': row.key, 'data': _presentRow(row.key, row.value)},
+              ],
+        'local': [
+          for (final item in _discussion.comments.values)
+            {
+              'id': item.id,
+              'data': {
+                'displayName': _commentName,
+                'comment': item.text,
+                'replyToName':
+                    item.replyTo != null && _confirmedRow(item.replyTo!) != null
+                    ? _author(item.replyTo!)
+                    : item.replyName,
+                'parentCommentId': item.root,
+                'createdAt': item.createdAt,
+                'status': item.status.name,
+              },
+            },
+        ],
+        'reports': _discussion.reports.map(
+          (id, status) => MapEntry(id, status.name),
+        ),
+        'commentHearts': {
+          for (final entry in _discussion.hearts.entries)
+            entry.key: {
+              'liked': entry.value.liked,
+              'count': entry.value.count,
+              'saving': !entry.value.saved,
+            },
+        },
+        'likes': _likes.toList(),
+        'more': _more,
+      },
       'labels': labels,
       'lang': loc.activeCode,
       'rtl': Directionality.of(context) == TextDirection.rtl,
@@ -980,11 +1346,19 @@ class CommunitySettings extends StatefulWidget {
 }
 
 class _CommunitySettingsState extends State<CommunitySettings> {
-  late final _stream = _document(_feed(widget.avatarId));
-  bool _busy = false;
+  final _pending = <String, ({bool value, Object token})>{};
+  late final _stream = _document(_feed(widget.avatarId)).map((doc) {
+    if (doc != null) {
+      _pending.removeWhere(
+        (key, target) => (doc.data()?[key] != false) == target.value,
+      );
+    }
+    return doc;
+  });
   Future<void> _change(String setting, bool value) async {
-    if (_busy) return;
-    setState(() => _busy = true);
+    if (_pending.containsKey(setting)) return;
+    final change = (value: value, token: Object());
+    setState(() => _pending[setting] = change);
     try {
       await _write(widget.avatarId, {
         'action': 'settings',
@@ -992,9 +1366,10 @@ class _CommunitySettingsState extends State<CommunitySettings> {
         'value': value,
       });
     } catch (e) {
-      if (mounted) _error(context, e);
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted && _pending[setting] == change) {
+        setState(() => _pending.remove(setting));
+        _error(context, e);
+      }
     }
   }
 
@@ -1027,8 +1402,12 @@ class _CommunitySettingsState extends State<CommunitySettings> {
               ])
                 SwitchListTile(
                   title: Text(loc.t(label)),
-                  value: snap.data!.data()?[field] != false,
-                  onChanged: _busy ? null : (v) => _change(field, v),
+                  value:
+                      _pending[field]?.value ??
+                      (snap.data!.data()?[field] != false),
+                  onChanged: _pending.containsKey(field)
+                      ? null
+                      : (v) => _change(field, v),
                 ),
           ],
         ),

@@ -41,6 +41,7 @@ const https_1 = require("firebase-functions/v2/https");
 const avatarAccess_1 = require("./avatarAccess");
 const circles_1 = require("./circles");
 const mediaPricing_1 = require("./mediaPricing");
+const commentNames_1 = require("./commentNames");
 function commentKey(value) {
     return typeof value === 'string' && /^[A-Za-z0-9]{20}$/.test(value);
 }
@@ -51,7 +52,7 @@ function discussionScope(input) {
         throw new https_1.HttpsError('invalid-argument', 'Invalid post.');
     return 'post-' + (0, mediaPricing_1.mediaKey)([input.circleId, input.revision, String(input.index)]);
 }
-async function changeCommunity(db, uid, input, accountName) {
+async function changeCommunity(db, uid, input) {
     const { avatarId, action, rootId } = input;
     if (!(0, mediaPricing_1.validMediaId)(avatarId) || (rootId !== undefined && !commentKey(rootId))) {
         throw new https_1.HttpsError('invalid-argument', 'Invalid feed target.');
@@ -61,7 +62,7 @@ async function changeCommunity(db, uid, input, accountName) {
     const threads = feed.collection('threads');
     const root = rootId ? threads.doc(rootId) : undefined;
     return db.runTransaction(async (tx) => {
-        var _a, _b;
+        var _a;
         const profile = await tx.get(avatar);
         if (!profile.exists || profile.get('deleting'))
             throw new https_1.HttpsError('not-found', 'Avatar unavailable.');
@@ -78,6 +79,16 @@ async function changeCommunity(db, uid, input, accountName) {
         if (input.circleId)
             await (0, circles_1.fanPostAccess)(tx, profile, uid, input.circleId, input.index, input.revision);
         const settings = await tx.get(feed);
+        if (action === 'visibleNames' || action === 'resolveNames') {
+            if (settings.get('visible') === false)
+                throw new https_1.HttpsError('permission-denied', 'Comments are hidden.');
+            const { ids, candidates = [] } = input;
+            if (!Array.isArray(ids) || !ids.length || ids.length > 120 || !ids.every(commentKey) ||
+                !Array.isArray(candidates) || candidates.length > 120 || !candidates.every(commentKey)) {
+                throw new https_1.HttpsError('invalid-argument', 'Invalid comments.');
+            }
+            return { names: await (0, commentNames_1.resolveCommentNames)(tx, feed, [...new Set(ids)], uid, candidates) };
+        }
         if (action === 'list' && input.circleId) {
             if (settings.get('visible') === false)
                 throw new https_1.HttpsError('permission-denied', 'Comments hidden.');
@@ -91,17 +102,26 @@ async function changeCommunity(db, uid, input, accountName) {
                 q = q.startAfter(cursor);
             }
             const page = await tx.get(q.limit(31));
-            return { items: page.docs.slice(0, 30).map(d => ({ id: d.id, name: d.get('displayName'), text: d.get('comment') })), next: page.size > 30 ? page.docs[29].id : null };
+            const rows = page.docs.slice(0, 30);
+            return { items: rows.map(d => {
+                    var _a;
+                    return ({
+                        id: d.id,
+                        parentCommentId: (_a = d.get('parentCommentId')) !== null && _a !== void 0 ? _a : null,
+                        text: d.get('comment'),
+                    });
+                }), next: page.size > 30 ? page.docs[29].id : null };
         }
         if ((root || action === 'comment') && settings.get('visible') === false) {
             throw new https_1.HttpsError('permission-denied', 'Comments are hidden.');
         }
         const target = root !== null && root !== void 0 ? root : feed;
-        if (root && !(await tx.get(target)).exists)
-            throw new https_1.HttpsError('not-found', 'Comment unavailable.');
         if (action === 'heart' && typeof input.liked === 'boolean') {
             const heart = feed.collection('viewers').doc(uid).collection('hearts').doc(rootId !== null && rootId !== void 0 ? rootId : 'entry');
-            if ((await tx.get(heart)).exists === input.liked)
+            const [marker, comment] = await tx.getAll(heart, ...(root ? [root] : []));
+            if (root && !comment.exists)
+                throw new https_1.HttpsError('not-found', 'Comment unavailable.');
+            if (marker.exists === input.liked)
                 return;
             if (input.liked)
                 tx.create(heart, { liked: true, uid });
@@ -122,28 +142,21 @@ async function changeCommunity(db, uid, input, accountName) {
         // Keep login IDs out of public documents. The receipt also binds retries to their original content.
         const receipt = (0, mediaPricing_1.mediaKey)([uid, avatarId, input.requestId, text, rootId !== null && rootId !== void 0 ? rootId : '', (_a = input.replyTo) !== null && _a !== void 0 ? _a : '']);
         const privateReceipt = feed.collection('receipts').doc(input.requestId);
-        const previous = await tx.get(privateReceipt);
+        const parent = input.replyTo ? threads.doc(input.replyTo) : root;
+        const [previous, rootRow, nested] = await tx.getAll(privateReceipt, ...(root ? [root] : []), ...(parent && parent.id !== (root === null || root === void 0 ? void 0 : root.id) ? [parent] : []));
+        if (root && !rootRow.exists)
+            throw new https_1.HttpsError('not-found', 'Comment unavailable.');
         if (previous.exists) {
             if (previous.get('digest') === receipt)
                 return;
             throw new https_1.HttpsError('already-exists', 'Comment ID already used.');
         }
-        const person = await tx.get(db.collection('users').doc(uid));
-        const display = [person.get('displayName'), accountName].find(name => typeof name === 'string' && name.trim());
-        const author = display ? Array.from(display.trim()).slice(0, 80).join('') : '';
-        let replyToName;
-        if (root) {
-            const parent = input.replyTo ? threads.doc(input.replyTo) : root;
-            const parentRow = await tx.get(parent);
-            if (!parentRow.exists || (await tx.get(root)).get('parentCommentId') ||
-                (parent.id !== root.id && parentRow.get('parentCommentId') !== root.id)) {
-                throw new https_1.HttpsError('not-found', 'Reply target unavailable.');
-            }
-            replyToName = (_b = parentRow.get('displayName')) !== null && _b !== void 0 ? _b : '';
+        if (root && (rootRow.get('parentCommentId') || (nested && (!nested.exists || nested.get('parentCommentId') !== root.id)))) {
+            throw new https_1.HttpsError('not-found', 'Reply target unavailable.');
         }
-        tx.create(privateReceipt, { digest: receipt, uid });
-        tx.create(ref, { comment: text, displayName: author, createdAt: admin.firestore.FieldValue.serverTimestamp(),
-            ...(root ? { parentCommentId: root.id, replyToName } : {}) });
+        tx.create(privateReceipt, { digest: receipt, uid, ...(parent && { replyTo: parent.id }) });
+        tx.create(ref, { comment: text, createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            ...(root && { parentCommentId: root.id }) });
         tx.set(feed, { comments: admin.firestore.FieldValue.increment(1) }, { merge: true });
         return;
     });
@@ -152,6 +165,6 @@ exports.avatarCommunity = (0, https_1.onCall)({ region: 'us-central1' }, async (
     var _a, _b;
     if (!auth || ((_a = auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) === 'anonymous')
         throw new https_1.HttpsError('unauthenticated', 'Sign in.');
-    return (_b = await changeCommunity(admin.firestore(), auth.uid, data !== null && data !== void 0 ? data : {}, auth.token.name)) !== null && _b !== void 0 ? _b : { ok: true };
+    return (_b = await changeCommunity(admin.firestore(), auth.uid, data !== null && data !== void 0 ? data : {})) !== null && _b !== void 0 ? _b : { ok: true };
 });
 //# sourceMappingURL=avatarCommunity.js.map

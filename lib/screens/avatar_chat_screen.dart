@@ -5667,75 +5667,66 @@ class _ChatInputField extends StatelessWidget {
         if (draft.focused) state._messageFocus.requestFocus();
       });
     }
-    return Theme(
-      data: Theme.of(context).copyWith(
-        textSelectionTheme: const TextSelectionThemeData(
-          selectionColor: Colors.transparent,
-          selectionHandleColor: AppColors.magenta,
-          cursorColor: AppColors.magenta,
-        ),
-      ),
-      child: Focus(
-        onFocusChange: (hasFocus) {
-          state.setState(() => state._inputFocused = hasFocus);
-        },
-        child: TextField(
-          controller: controller,
-          focusNode: state._messageFocus,
-          enabled:
-              !((state._isGreetingInProgress && !state._sharedBackdrop) ||
-                  state._isProcessingResponse ||
-                  state._sendingTurn),
-          cursorColor: AppColors.magenta,
-          keyboardType: TextInputType.multiline,
-          textInputAction: TextInputAction.send,
-          textAlignVertical: TextAlignVertical.center,
-          // Saubere vertikale Zentrierung und feste Zeilenhöhe
-          strutStyle: const StrutStyle(height: 1.2, forceStrutHeight: true),
-          minLines: 1,
-          maxLines: null, // wächst bei Bedarf weiter
-          onSubmitted: (text) {
-            final locked =
-                state._isGreetingInProgress ||
+    return Focus(
+      onFocusChange: (hasFocus) {
+        state.setState(() => state._inputFocused = hasFocus);
+      },
+      child: TextField(
+        controller: controller,
+        focusNode: state._messageFocus,
+        enabled:
+            !((state._isGreetingInProgress && !state._sharedBackdrop) ||
                 state._isProcessingResponse ||
-                state._sendingTurn;
-            if (text.trim().isNotEmpty && !locked) {
-              state._sendMessage();
-            }
-          },
-          decoration: InputDecoration(
-            hintText: state._isGreetingInProgress
-                ? 'Avatar stellt sich vor...'
-                : state._isProcessingResponse
-                ? 'Bitte warten – wird vorgelesen...'
-                : 'Nachricht eingeben...',
-            hintStyle: TextStyle(
-              color: AppColors.darkGrey.withValues(alpha: 0.7), // GMBC 0.7
-              fontSize: 14,
-              height: 1.0,
-            ),
-            filled: true,
-            fillColor: Colors.transparent, // überschreibt grünes Theme-Fill
-            isDense: true,
-            isCollapsed: true,
-            border: InputBorder.none,
-            enabledBorder: InputBorder.none,
-            focusedBorder: InputBorder.none,
-            errorBorder: InputBorder.none,
-            disabledBorder: InputBorder.none,
-            // Symmetrisch, damit Text nie unter die Border rutscht
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 8,
-            ),
-          ),
-          style: const TextStyle(
-            color: Color(0xFF2E2E2E),
+                state._sendingTurn),
+        cursorColor: AppColors.magenta,
+        keyboardType: TextInputType.multiline,
+        textInputAction: TextInputAction.send,
+        textAlignVertical: TextAlignVertical.center,
+        // Saubere vertikale Zentrierung und feste Zeilenhöhe
+        strutStyle: const StrutStyle(height: 1.2, forceStrutHeight: true),
+        minLines: 1,
+        maxLines: null, // wächst bei Bedarf weiter
+        onSubmitted: (text) {
+          final locked =
+              state._isGreetingInProgress ||
+              state._isProcessingResponse ||
+              state._sendingTurn;
+          if (text.trim().isNotEmpty && !locked) {
+            state._sendMessage();
+          }
+        },
+        decoration: InputDecoration(
+          hintText: state._isGreetingInProgress
+              ? 'Avatar stellt sich vor...'
+              : state._isProcessingResponse
+              ? 'Bitte warten – wird vorgelesen...'
+              : 'Nachricht eingeben...',
+          hintStyle: TextStyle(
+            color: AppColors.darkGrey.withValues(alpha: 0.7), // GMBC 0.7
             fontSize: 14,
             height: 1.0,
           ),
-          // Return sendet; Shift+Return fügt Zeile ein
+          filled: true,
+          fillColor: Colors.transparent, // überschreibt grünes Theme-Fill
+          isDense: true,
+          isCollapsed: true,
+          border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          errorBorder: InputBorder.none,
+          disabledBorder: InputBorder.none,
+          // Symmetrisch, damit Text nie unter die Border rutscht
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: 8,
+          ),
         ),
+        style: const TextStyle(
+          color: Color(0xFF2E2E2E),
+          fontSize: 14,
+          height: 1.0,
+        ),
+        // Return sendet; Shift+Return fügt Zeile ein
       ),
     );
   }

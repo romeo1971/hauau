@@ -114,14 +114,41 @@ service cloud.firestore {
     match /avatars/{id}/commentReports/{report} { allow read: if managesCommunity(id); }
     match /avatars/{id}/memberIndex/favorites { allow get: if managesCommunity(id); }
 
-    // The callable owns all writes, author identities, receipts and counters.
+    // Comment hearts are one atomic pair. Each side requires the other side
+    // of the same user's change. The callable still owns all other writes.
     match /avatars/{id}/community/feed {
       allow get: if accessibleFeed(id);
       match /viewers/{viewer}/hearts/{target} {
         allow read: if signedIn() && request.auth.uid == viewer && accessibleFeed(id);
+        function pairedCounter(delta) {
+          let row = /databases/$(db)/documents/avatars/$(id)/community/feed/threads/$(target);
+          return registeredMember() && request.auth.uid == viewer
+            && target.matches('[a-zA-Z0-9]{20}')
+            && getAfter(row).data.hearts == get(row).data.get('hearts', 0) + delta;
+        }
+        allow create: if request.resource.data.keys().hasOnly(['uid','liked'])
+          && request.resource.data.uid == viewer && request.resource.data.liked == true
+          && pairedCounter(1);
+        allow delete: if pairedCounter(-1);
       }
       match /threads/{thread} {
         allow read: if registeredMember() && readableDiscussion(id);
+        function pairedHeart() {
+          let marker = /databases/$(db)/documents/avatars/$(id)/community/feed/viewers/$(request.auth.uid)/hearts/$(thread);
+          let before = resource.data.get('hearts', 0);
+          let after = request.resource.data.hearts;
+          return before is int && after is int && after >= 0
+            && ((after == before + 1 && !exists(marker) && existsAfter(marker))
+              || (after == before - 1 && exists(marker) && !existsAfter(marker)));
+        }
+        function validCommentOwner() {
+          let uid = get(/databases/$(db)/documents/avatars/$(id)).data.userId;
+          return uid is string && uid.matches('[^/]+') && uid != '.' && uid != '..'
+            && uid.toUtf8().size() <= 1500;
+        }
+        allow update: if registeredMember() && thread.matches('[a-zA-Z0-9]{20}')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hearts'])
+          && pairedHeart() && validCommentOwner() && readableDiscussion(id);
       }
     }
 
@@ -260,12 +287,19 @@ service cloud.firestore {
       allow get: if signedIn() && uid == request.auth.uid;
       // The server reserves this slot before contacting Stripe and releases it
       // only once the underlying checkout or subscription has been reconciled.
-      allow delete: if signedIn() && uid == request.auth.uid
-        && !resource.data.get('creditsFrozen',false) && !resource.data.get('payoutsFrozen',false)
-        && resource.data.get('pendingWithdrawal',null) == null && resource.data.get('sellerDebtCents',0) == 0
+      function canDeleteProfile(profile) {
+        return signedIn() && uid == request.auth.uid
+        && !profile.get('creditsFrozen',false) && !profile.get('payoutsFrozen',false)
+        && profile.get('pendingWithdrawal',null) == null && profile.get('sellerDebtCents',0) == 0
         && !exists(/databases/$(db)/documents/creditSubscriptions/$(uid))
         && (!exists(/databases/$(db)/documents/storageSubscriptions/$(uid))
           || get(/databases/$(db)/documents/storageSubscriptions/$(uid)).data.get('accountDeletionReady',false) == true);
+      }
+      allow delete: if canDeleteProfile(resource.data);
+      // Check the same restrictions without losing the profile before Auth confirms deletion.
+      match /accountChecks/deletion {
+        allow get: if resource == null && canDeleteProfile(get(/databases/$(db)/documents/users/$(uid)).data);
+      }
       allow create: if signedIn() && uid == request.auth.uid
         && request.resource.data.get('walletVersion',2)==2
         && !request.resource.data.keys().hasAny(serverProfileFields())

@@ -1480,6 +1480,11 @@
     const videoMode = choice ? choice === 'video' : resumeVideo(row);
     drawFeedCard(host, panel, row, controls, videoMode, (scope || guestReload) && row.id === selectedId(), drawRail);
     if (videoMode) {
+      // The loop can briefly seek while a portrait or the viewer state arrives.
+      // Only a player already displayed in this public card can keep its frame.
+      const visiblePlayer = memberHome && row.isPublic && !panel.hidden && img.hidden &&
+        reloadPlayer && panel.contains(reloadPlayer) && !reloadPlayer.error &&
+        owner === account() && allowed() && navigator.onLine ? reloadPlayer : null;
       delete img.dataset.heroPhoto;
       img.hidden = true;
       img.onload = null;
@@ -1493,8 +1498,9 @@
         img.hidden = panel.hidden = false;
         return;
       }
-      panel.hidden = player.readyState < 2 || (movingReload && (player.seeking || player.paused));
-      if (!panel.hidden) revealFeed(panel, player);
+      const ready = player.readyState >= 2 && (!movingReload || (!player.seeking && !player.paused));
+      panel.hidden = !ready && player !== visiblePlayer;
+      if (ready) revealFeed(panel, player);
       return;
     }
     delete host.dataset.coldGuestVideo;

@@ -1,110 +1,340 @@
 import 'dart:async';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
 import '../services/circle_service.dart';
+import '../services/comment_writes.dart';
+import '../services/comment_names.dart';
+import '../services/account_profile_documents.dart';
+import '../services/owner_start_session.dart';
+
+/// Kept by the post while the comments route is closed. List access is
+/// confirmed by the callable, independently of the membership revision.
+class CircleDiscussion {
+  CircleDiscussion(this.scope) : login = currentOwnerLogin();
+  final Map<String, dynamic> scope;
+  final OwnerLogin? login;
+  final writes = CommentWrites();
+  TextEditingValue draft = TextEditingValue.empty;
+  Future<HttpsCallableResult>? firstPage;
+  bool active = true;
+
+  void clear() {
+    active = false;
+    draft = TextEditingValue.empty;
+    firstPage = null;
+    writes.clear();
+  }
+}
 
 class CircleComments extends StatefulWidget {
-  const CircleComments({super.key, required this.scope});
-  final Map<String, dynamic> scope;
+  const CircleComments({super.key, required this.discussion});
+  final CircleDiscussion discussion;
   @override
   State<CircleComments> createState() => _CircleCommentsState();
 }
 
 class _CircleCommentsState extends State<CircleComments> {
-  final text = TextEditingController();
+  late final discussion = widget.discussion;
+  late final writes = discussion.writes;
+  late final text = TextEditingController.fromValue(discussion.draft);
+  final scroll = ScrollController();
   final rows = <Map>[];
-  String? next, requestId;
-  bool busy = false;
+  final names = <String, Map>{};
+  final visibleRows = <String, BuildContext>{};
+  final queued = <String>{};
+  final loadingNames = <String>{};
+  Timer? nameTimer;
+  String? next;
+  bool loading = false;
   final subscriptions = <StreamSubscription>[];
   bool revoked = false;
   Object? error;
-  late final login = FirebaseAuth.instance.currentUser?.uid;
+  late final login = discussion.login;
   bool get current =>
       mounted &&
       !revoked &&
+      discussion.active &&
       login != null &&
-      FirebaseAuth.instance.currentUser?.uid == login;
+      currentOwnerLogin() == login;
   void closeAccess() {
     if (!mounted || revoked) return;
     text.clear();
+    discussion.clear();
     setState(() {
       revoked = true;
       rows.clear();
+      nameTimer?.cancel();
+      names.clear();
+      visibleRows.clear();
+      queued.clear();
       next = null;
     });
   }
 
-  Future<void> run(Future<void> Function() work) async {
-    if (busy || !current) return;
+  Future<void> load({bool more = false, int attempt = 0}) async {
+    if (loading || !current) return;
     setState(() {
-      busy = true;
+      loading = true;
       error = null;
     });
     try {
-      await work();
+      Future<HttpsCallableResult> page() =>
+          FirebaseFunctions.instance.httpsCallable('avatarCommunity').call({
+            ...discussion.scope,
+            'action': 'list',
+            if (more) 'after': next,
+          });
+      final session = discussion;
+      // Only replace comments already acknowledged before this read. A
+      // later acknowledgement can belong to a newer post than this page.
+      final sentBeforeRead = {
+        if (!more && session.firstPage == null)
+          for (final item in writes.comments.values)
+            if (item.status == CommentStatus.sent) item.id,
+      };
+      final reply = await (more
+          ? page()
+          : session.firstPage ??= page().whenComplete(
+              () => session.firstPage = null,
+            ));
+      if (!current) return;
+      final items = (reply.data['items'] as List).cast<Map>();
+      for (final id in sentBeforeRead) {
+        writes.comments.remove(id);
+      }
+      for (final item in items) {
+        writes.comments.remove(item['id']);
+      }
+      if (!more) rows.clear();
+      rows.addAll(items);
+      next = reply.data['next'];
     } catch (e) {
-      if (current) setState(() => error = e);
+      if (current) {
+        if (e is FirebaseFunctionsException &&
+            (e.code == 'permission-denied' || e.code == 'unauthenticated')) {
+          closeAccess();
+        } else {
+          final delay = commentReadDelay(e, attempt);
+          if (delay == null) {
+            error = e;
+          } else {
+            await Future<void>.delayed(delay);
+            if (current) {
+              loading = false;
+              await load(more: more, attempt: attempt + 1);
+            }
+          }
+        }
+      }
     } finally {
-      if (current) setState(() => busy = false);
+      if (current) {
+        setState(() => loading = false);
+      }
     }
   }
 
-  Future<void> load({bool more = false}) async {
-    final reply = await FirebaseFunctions.instance
-        .httpsCallable('avatarCommunity')
-        .call({...widget.scope, 'action': 'list', if (more) 'after': next});
-    if (!current) return;
-    setState(() {
-      if (!more) rows.clear();
-      rows.addAll((reply.data['items'] as List).cast<Map>());
-      next = reply.data['next'];
+  // Re-entering the viewport mounts a new Builder. Rebuilding the same row
+  // (e.g. after a report) should not trigger another profile read.
+  void queueName(String id, BuildContext tile) {
+    if (!current || identical(visibleRows[id], tile)) return;
+    visibleRows.removeWhere((_, element) => !element.mounted);
+    visibleRows[id] = tile;
+    if (loadingNames.contains(id)) return;
+    queued.add(id);
+    nameTimer ??= Timer(const Duration(milliseconds: 45), () async {
+      nameTimer = null;
+      if (!current || queued.isEmpty) return;
+      final ids = queued
+          .where((key) => visibleRows[key]?.mounted == true)
+          .toList();
+      queued.clear();
+      if (ids.isEmpty) return;
+      loadingNames.addAll(ids);
+      try {
+        final parents = rows
+            .where((row) => ids.contains(row['id']))
+            .map((row) => row['parentCommentId'])
+            .whereType<String>()
+            .toSet();
+        final result = await visibleCommentNames(
+          discussion.scope,
+          ids,
+          isVisible: (key) => current && visibleRows[key]?.mounted == true,
+          candidates: [
+            if (parents.isNotEmpty)
+              for (final row in rows)
+                if (parents.contains(row['parentCommentId']) &&
+                    !ids.contains(row['id']))
+                  row['id'] as String,
+          ],
+        );
+        if (!current) return;
+        setState(() {
+          for (final id in ids) {
+            if (result[id] is Map) names[id] = result[id] as Map;
+          }
+        });
+      } catch (e) {
+        if (!current) return;
+        if (e is FirebaseFunctionsException &&
+            (e.code == 'permission-denied' || e.code == 'unauthenticated')) {
+          closeAccess();
+        } else if (kDebugMode && e is FirebaseFunctionsException) {
+          debugPrint('visibleNames: ${e.code}');
+        }
+      } finally {
+        loadingNames.removeAll(ids);
+      }
     });
   }
 
-  Future<void> post() async {
-    if (text.text.trim().isEmpty) return;
-    requestId ??= FirebaseFirestore.instance.collection('avatars').doc().id;
-    await FirebaseFunctions.instance.httpsCallable('avatarCommunity').call({
-      ...widget.scope,
-      'action': 'comment',
-      'requestId': requestId,
-      'text': text.text.trim(),
-    });
+  Widget savedComment(BuildContext tile, LocalizationService loc, Map row) {
+    final id = row['id'] as String;
+    queueName(id, tile);
+    final label = names[id];
+    final profiles = AccountProfileDocuments.instance;
+    String? name(String key, String own) =>
+        label?[own] == true && profiles.confirmed(login!.uid) != null
+        ? profiles.commentName(login!.uid)
+        : label?[key] as String?;
+    final reply = name('replyToName', 'mentionsMe');
+    final mention = row['parentCommentId'] == null || reply == null
+        ? ''
+        : '@${reply.isEmpty ? loc.t('feed.member') : reply} ';
+    return commentTile(
+      loc,
+      id,
+      name('displayName', 'mine'),
+      mention + (row['text'] ?? ''),
+    );
+  }
+
+  void send(LocalComment item) {
     if (!current) return;
-    requestId = null;
+    writes.send(item, (data) async {
+      await FirebaseFunctions.instance.httpsCallable('avatarCommunity').call({
+        ...discussion.scope,
+        ...data,
+      });
+    });
+  }
+
+  void post() {
+    final value = text.text.trim();
+    if (value.isEmpty || !current) return;
+    final item = LocalComment(
+      id: FirebaseFirestore.instance.collection('avatars').doc().id,
+      text: value,
+      name: AccountProfileDocuments.instance.commentName(login!.uid),
+    );
     text.clear();
-    await load();
+    if (scroll.hasClients) scroll.jumpTo(0);
+    send(item);
+  }
+
+  Widget commentTile(
+    LocalizationService loc,
+    String id,
+    String? name,
+    String value, [
+    LocalComment? local,
+  ]) {
+    final report = writes.reports[id];
+    final status = local?.status;
+    final failed = status == CommentStatus.failed;
+    final reporting = report == CommentStatus.sending;
+    final reported = report == CommentStatus.sent;
+    return ListTile(
+      key: ValueKey(id),
+      title: name == null
+          ? null
+          : Text(name.isEmpty ? loc.t('feed.member') : name),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(value),
+          if (failed || report == CommentStatus.failed)
+            Text(loc.t('avatars.details.saveFailed'))
+          else if (reporting || status == CommentStatus.sending)
+            Text(loc.t('feed.sending'))
+          else if (reported)
+            Text(loc.t('access.reportSent')),
+        ],
+      ),
+      trailing: failed
+          ? IconButton(
+              tooltip: loc.t('campaignShop.retryTranslation'),
+              onPressed: () => send(local!),
+              icon: const Icon(Icons.refresh),
+            )
+          : status == CommentStatus.sending
+          ? null
+          : IconButton(
+              icon: Icon(reported ? Icons.flag : Icons.flag_outlined),
+              tooltip: loc.t('access.report'),
+              onPressed: reporting || reported
+                  ? null
+                  : () {
+                      if (!current) return;
+                      writes.report(id, () async {
+                        await FirebaseFunctions.instance
+                            .httpsCallable('moderateAvatar')
+                            .call({
+                              ...discussion.scope,
+                              'kind': 'text',
+                              'id': id,
+                              'action': 'report',
+                            });
+                      });
+                    },
+            ),
+    );
+  }
+
+  void changed() {
+    if (current) setState(() {});
   }
 
   @override
   void initState() {
     super.initState();
-    if (login == null) {
+    if (!current) {
       revoked = true;
       return;
     }
+    writes.addListener(changed);
+    subscriptions.add(
+      AccountProfileDocuments.instance
+          .watch(login!.uid)
+          .listen((_) => changed(), onError: (Object _) => changed()),
+    );
     subscriptions.add(
       FirebaseAuth.instance.authStateChanges().listen((u) {
-        if (u?.uid != login) closeAccess();
+        if (ownerLoginFor(u) != login) closeAccess();
       }),
     );
-    final service = CircleService(widget.scope['avatarId']);
+    final service = CircleService(discussion.scope['avatarId']);
     subscriptions.add(
-      service.memberRevisions(widget.scope['circleId'], login!).listen((
+      service.memberRevisions(discussion.scope['circleId'], login!.uid).listen((
         revision,
       ) {
-        if (revision != widget.scope['revision']) closeAccess();
+        if (revision != discussion.scope['revision']) closeAccess();
       }, onError: (_) => closeAccess()),
     );
-    run(load);
+    load();
   }
 
   @override
   void dispose() {
+    nameTimer?.cancel();
+    writes.removeListener(changed);
+    if (current) discussion.draft = text.value;
+    scroll.dispose();
     for (final s in subscriptions) {
       s.cancel();
     }
@@ -115,57 +345,40 @@ class _CircleCommentsState extends State<CircleComments> {
   @override
   Widget build(BuildContext context) {
     final loc = context.watch<LocalizationService>();
-    if (revoked)
+    if (!current) {
       return Scaffold(
         appBar: AppBar(),
         body: Center(child: Text(loc.t('access.unavailable'))),
       );
+    }
     return Scaffold(
       appBar: AppBar(title: Text(loc.t('feed.comments'))),
       body: SafeArea(
         child: Column(
           children: [
-            if (busy) const LinearProgressIndicator(),
-            if (error != null)
-              TextButton(
-                onPressed: busy ? null : () => run(load),
-                child: Text(loc.t('creatorLanding.retry')),
-              ),
+            if (loading) const LinearProgressIndicator(),
+            if (error != null) Text(loc.t('access.unavailable')),
             Expanded(
               child: ListView(
+                controller: scroll,
+                cacheExtent: 0,
                 children: [
+                  for (final item in writes.comments.values.toList().reversed)
+                    commentTile(
+                      loc,
+                      item.id,
+                      AccountProfileDocuments.instance.commentName(login!.uid),
+                      item.text,
+                      item,
+                    ),
                   for (final r in rows)
-                    ListTile(
-                      title: Text(r['name'] ?? ''),
-                      subtitle: Text(r['text'] ?? ''),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.flag_outlined),
-                        tooltip: loc.t('access.report'),
-                        onPressed: busy
-                            ? null
-                            : () => run(() async {
-                                await FirebaseFunctions.instance
-                                    .httpsCallable('moderateAvatar')
-                                    .call({
-                                      ...widget.scope,
-                                      'kind': 'text',
-                                      'id': r['id'],
-                                      'action': 'report',
-                                    });
-                                if (current)
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text(loc.t('access.reportSent')),
-                                    ),
-                                  );
-                              }),
-                      ),
+                    Builder(
+                      key: ValueKey(r['id']),
+                      builder: (tile) => savedComment(tile, loc, r),
                     ),
                   if (next != null)
                     TextButton(
-                      onPressed: busy
-                          ? null
-                          : () => run(() => load(more: true)),
+                      onPressed: loading ? null : () => load(more: true),
                       child: Text(
                         MaterialLocalizations.of(context).nextPageTooltip,
                       ),
@@ -178,15 +391,16 @@ class _CircleCommentsState extends State<CircleComments> {
                 Expanded(
                   child: TextField(
                     controller: text,
-                    enabled: !busy,
                     maxLength: 1200,
-                    onChanged: (_) => requestId = null,
                     decoration: InputDecoration(labelText: loc.t('feed.write')),
                   ),
                 ),
-                IconButton(
-                  onPressed: busy ? null : () => run(post),
-                  icon: const Icon(Icons.send),
+                ValueListenableBuilder(
+                  valueListenable: text,
+                  builder: (_, value, _) => IconButton(
+                    onPressed: value.text.trim().isEmpty ? null : post,
+                    icon: const Icon(Icons.send),
+                  ),
                 ),
               ],
             ),

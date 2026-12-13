@@ -95,6 +95,25 @@ test('Home refresh uses the live login after sign-in and only resumes its select
   assert.equal(load('#/home').member, '');
 });
 
+test('a new member tab can start the app before the destination is known without requesting avatar media', () => {
+  const preload = html.slice(html.indexOf('    const avatarStartup ='),html.indexOf("    if (avatarStartupScope() || initialRoute === '#/explore')"));
+  const classes = new Set(), links = [], events = {};
+  vm.runInNewContext(preload,{
+    initialRoute:'#/home',holdInitialFeed:true,avatarStartupScope:()=>'',
+    window:{addEventListener:(name,fn)=>{events[name]=fn;}},
+    document:{
+      documentElement:{classList:{add:name=>classes.add(name),remove:name=>classes.delete(name)}},
+      getElementById:()=>({textContent:JSON.stringify({...binding,build:'release-102'})}),
+      createElement:()=>({}),head:{append:link=>links.push(link)}
+    }
+  });
+  assert.ok(classes.has('hauau-home-pending'));
+  assert.deepEqual(links.filter(link=>link.rel==='preload').map(link=>link.href),['main.dart.js?v=102']);
+  assert.ok(links.some(link=>link.rel==='modulepreload' && link.href.endsWith('/firebase-auth.js')));
+  events['flutter-first-frame']();
+  assert.equal(classes.size,0);
+});
+
 test('one Home reload wheel survives the router replacing its Home hash before Flutter mounts', () => {
   const capture = html.slice(html.indexOf('      const startHash = location.hash;'),html.indexOf('      const home = !!avatar'));
   for (const [hash,login,queued] of [['','#owner',true],['#/','#owner',true],['#/favorites','#owner',false],['','#other',false]]) {
@@ -300,6 +319,30 @@ test('only a matching guest clip or selected public photo can hold the first pai
         createElement:()=>({setAttribute(key,value){this[key]=value;}})},
     });
     assert.equal(scripts.some(script => script.blocking === 'render'), shouldBlock);
+  }
+});
+
+test('public Home releases the document if the card stalls and cancels that deadline on a fast reload', () => {
+  const script = fs.readFileSync(require.resolve('../web/hero-media-start.js'),'utf8');
+  for (const fast of [false,true]) {
+    const timers = new Map(), elements = new Map(), messages = [];
+    const window = {addEventListener(){},removeEventListener(){}};
+    const controller = {scriptURL:'https://example.test/hero-media-worker.js',postMessage:msg=>messages.push(msg)};
+    vm.runInNewContext(script,{window,URL,location:{hash:'#/home'},crypto:{randomUUID:()=>'ticket'},
+      performance:{getEntriesByType:()=>[{type:'reload'}]},
+      navigator:{onLine:true,serviceWorker:{controller,addEventListener(){},register:async()=>null}},
+      publicAvatarVisit:()=>'',avatarStartupScope:()=>'/home',avatarPlayback:{login:()=> 'viewer',read:()=>confirmed},
+      setTimeout:(fn,ms)=>{timers.set(ms,fn);return ms;},clearTimeout:id=>timers.delete(id),
+      document:{baseURI:'https://example.test/',
+        getElementById:id=>id==='hauau-firebase-release'?{textContent:JSON.stringify(binding)}:elements.get(id),
+        head:{append:node=>elements.set(node.id,node)},createElement:()=>({setAttribute(k,v){this[k]=v;},remove(){elements.delete(this.id);}})}});
+    assert.equal(elements.get('ticket')?.blocking,'render');
+    if (fast) window.hauauHeroMedia.reveal();
+    else timers.get(500)();
+    assert.equal(elements.size,0);
+    assert.equal(timers.size,0);
+    window.hauauHeroMedia.reveal();
+    assert.equal(messages.filter(m=>m.type==='hero-paint').length,1);
   }
 });
 
@@ -1111,6 +1154,24 @@ for (const scenario of ['guest discovery','member Home','public favorite']) {
     assert.equal(reveals, 1, 'the decoder has a frame even while initial paint is blocked');
   });
 }
+
+test('a public Home redraw keeps the same visible player during a loop, never an unready replacement', () => {
+  const v = visit('reload',{memberHome:true,storage:new Map(),configureVideo(video){video.readyState=1;}});
+  v.confirm(confirmed);
+  assert.equal(v.panel.hidden,true);
+  const video = v.video;
+  video.readyState = 4;
+  video.onplaying();
+  assert.equal(v.panel.hidden,false);
+  video.seeking = true;
+  video.readyState = 1;
+  v.confirm(confirmed);
+  assert.equal(v.panel.hidden,false,'a delayed portrait must not hide an already visible card');
+  assert.equal(v.videos.length,1);
+  v.confirm({...confirmed,revision:'10:0',version:3});
+  assert.equal(v.panel.hidden,true,'the new edition must have its own frame');
+  assert.equal(v.videos.length,2);
+});
 
 test('Home refresh saves the displayed swipe video when another decoder is parked', () => {
   const v = visit('reload',{memberHome:true});

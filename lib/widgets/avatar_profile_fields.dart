@@ -202,17 +202,20 @@ class _AvatarInfoFormState extends State<_AvatarInfoForm> {
               ),
           ],
         ),
-        const SizedBox(height: 14),
         if (draft.failed) Text(loc.t('avatars.details.saveFailed')),
-        if (draft.saving) const LinearProgressIndicator(),
-        Align(
-          alignment: Alignment.centerRight,
-          child: FilledButton.icon(
-            onPressed: draft.dirty && !draft.saving ? draft.save : null,
-            icon: const Icon(Icons.save_outlined),
-            label: Text(loc.t('avatars.details.saveTooltip')),
+        // The setup guide and crop dialog have no Datenwelt app bar.
+        if (widget.compact) ...[
+          const SizedBox(height: 14),
+          if (draft.saving) const LinearProgressIndicator(),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.icon(
+              onPressed: draft.dirty && !draft.saving ? draft.save : null,
+              icon: const Icon(Icons.save_outlined),
+              label: Text(loc.t('avatars.details.saveTooltip')),
+            ),
           ),
-        ),
+        ],
       ],
     ),
   );

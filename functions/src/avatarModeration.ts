@@ -5,6 +5,7 @@ import {onDocumentWritten} from 'firebase-functions/v2/firestore';
 import {assertCanParticipate,changeMemberBlock,memberRef} from './avatarAccess';
 import {fanPostAccess} from './circles';
 import {discussionScope} from './avatarCommunity';
+import {commentName} from './commentNames';
 import {mediaKey,validMediaId} from './mediaPricing';
 
 const denied=()=>new HttpsError('permission-denied','Moderation unavailable.');
@@ -47,6 +48,7 @@ export const moderateAvatar=onCall({region:'us-central1'},async({auth,data})=>{
       const marker=ticket.collection('reporters').doc(uid);
       if((await tx.get(marker)).exists)return;
       let author:string|null;
+      let name=comment.get('name') || '';
       const circleId=kind==='text'?data.circleId:comment.get('circleId');
       let circleTitle:string|null=null,postTitle:string|null=null;
       if(circleId){
@@ -61,15 +63,18 @@ export const moderateAvatar=onCall({region:'us-central1'},async({auth,data})=>{
       }else{
         if((await tx.get(feed)).get('visible')===false)throw denied();
         const receipt=await tx.get(feed.collection('receipts').doc(id));
-        author=receipt.get('uid')??await legacyAuthor(tx,avatar,comment,receipt.get('digest'));
+        const deleted=comment.get('authorDeleted')===true;
+        author=deleted?null:receipt.get('uid')??await legacyAuthor(tx,avatar,comment,receipt.get('digest'));
+        name=commentName(author?(await tx.get(db.doc('users/'+author))).get('displayName'):
+          deleted?comment.get('displayName'):null);
         if(author && !receipt.get('uid'))tx.set(receipt.ref,{uid:author},{merge:true});
-        if(!author && receipt.get('digest')){
+        if(!deleted && !author && receipt.get('digest')){
           const check=feed.collection('authorChecks').doc(id);
           if(!(await tx.get(check)).exists)tx.create(check,{comment:comment.get('comment'),parentCommentId:comment.get('parentCommentId')??'',cursor:null});
         }
       }
       tx.create(marker,{uid,at:FieldValue.serverTimestamp()});
-      tx.set(ticket,{id,kind,author:author??null,circleTitle,postTitle,name:comment.get(kind==='text'?'displayName':'name')||'',
+      tx.set(ticket,{id,kind,author:author??null,circleTitle,postTitle,name,
         excerpt:comment.get(kind==='text'?'comment':'title')||'',circleId:kind==='text'?data.circleId??null:comment.get('circleId')??null,
         revision:kind==='text'?data.revision??null:comment.get('revision')??null,
         index:kind==='text'?data.index??null:comment.get('index')??null,status:report.get('status')??'open',at:FieldValue.serverTimestamp()},{merge:true});
@@ -126,14 +131,18 @@ export const resolveReportedAuthor=onDocumentWritten({document:'avatars/{aid}/co
   const receipt=feed.collection('receipts').doc(id);
   const ticket=feed.parent.parent!.collection('commentReports').doc((scope==='feed'?'':scope+'-')+'text-'+id);
   const proof=await receipt.get();
+  if(proof.get('authorDeleted'))return;
   const replies=check.get('parentCommentId')?(await feed.collection('receipts').select().get()).docs.map(r=>r.id):[];
   const accounts=await admin.auth().listUsers(100,check.get('cursor')??undefined);
   const author=accounts.users.find(user=>legacyDigestMatches(user.uid,aid,id,check.data()!,proof.get('digest'),replies));
   await check.ref.firestore.runTransaction(async tx=>{
     const [current,report,original]=await tx.getAll(check.ref,ticket,receipt);
     if(!current.exists || current.get('cursor')!==check.get('cursor'))return;
-    if(!report.exists || !original.exists || original.get('uid')){tx.delete(check.ref);return;}
-    if(author){tx.update(receipt,{uid:author.uid});tx.update(ticket,{author:author.uid});}
+    if(!report.exists || !original.exists || original.get('uid') || original.get('authorDeleted')){tx.delete(check.ref);return;}
+    if(author){
+      const person=await tx.get(feed.firestore.doc('users/'+author.uid));
+      tx.update(receipt,{uid:author.uid});tx.update(ticket,{author:author.uid,name:commentName(person.get('displayName'))});
+    }
     if(author || !accounts.pageToken)tx.delete(check.ref);
     else tx.update(check.ref,{cursor:accounts.pageToken});
   });

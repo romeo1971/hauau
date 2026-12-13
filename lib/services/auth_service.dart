@@ -292,8 +292,17 @@ class AuthService {
     final user = currentUser;
     if (user == null) return;
     final profile = _firestore.collection('users').doc(user.uid);
+    // Keep the profile intact if Auth requires reauthentication. The Auth
+    // deletion handler captures the last display name before removing it.
+    Future<void> checkDeletion() async {
+      await profile
+          .collection('accountChecks')
+          .doc('deletion')
+          .get(const GetOptions(source: Source.server));
+    }
+
     try {
-      await profile.delete();
+      await checkDeletion();
     } on FirebaseException catch (error) {
       if (error.code != 'permission-denied' || currentUser?.uid != user.uid) {
         rethrow;
@@ -318,7 +327,7 @@ class AuthService {
       if (storage.data['status'] != 'none') {
         throw FirebaseAuthException(code: 'active-storage-subscription');
       }
-      await profile.delete();
+      await checkDeletion();
     }
     if (currentUser?.uid != user.uid) {
       throw FirebaseAuthException(code: 'user-mismatch');

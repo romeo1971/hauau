@@ -39,7 +39,8 @@ class UserService {
           'language': language
         else if (!snapshot.exists && registrationLanguage != null)
           'language': registrationLanguage,
-        if (displayName != null || current['displayName'] == null)
+        // A stored null is an intentionally cleared public display name.
+        if (displayName != null || !current.containsKey('displayName'))
           'displayName': displayName ?? u.displayName,
         if (current['createdAt'] == null)
           'createdAt': u.metadata.creationTime?.millisecondsSinceEpoch ?? now,

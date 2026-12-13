@@ -137,7 +137,8 @@ class _SurfaceState extends State<CommunitySurface> {
   }).toJS;
   Future<void> _handle(String value) async {
     final result = await widget.onMessage(value);
-    if (mounted) {
+    // Saving a local draft does not require sending the whole thread back.
+    if (mounted && result.isNotEmpty) {
       _send(widget.state);
       _send(result);
     }

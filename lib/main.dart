@@ -436,6 +436,12 @@ class HauauApp extends StatelessWidget {
             ),
             scaffoldBackgroundColor: AppColors.black,
             canvasColor: AppColors.black,
+            textSelectionTheme: const TextSelectionThemeData(
+              cursorColor: AppColors.magenta,
+              selectionHandleColor: AppColors.magenta,
+              // Keep both light and dark input text legible when selected.
+              selectionColor: Color(0xAA518FE0),
+            ),
             appBarTheme: const AppBarTheme(
               centerTitle: true,
               elevation: 0,

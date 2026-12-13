@@ -79,7 +79,7 @@ export async function removeChatMemory(uid:string, id:string) {
   await removeMemory(uid,id,pc,new Set((await pc.listIndexes()).indexes?.map(index=>index.name)));
 }
 
-export async function eraseOwnedAvatar(uid:string,id:string) {
+export async function eraseOwnedAvatar(uid:string,id:string,options:{retainComments?:boolean}={}) {
   const db = admin.firestore();
   const root = db.collection('avatars').doc(id);
   const done = await db.runTransaction(async tx => {
@@ -125,7 +125,19 @@ export async function eraseOwnedAvatar(uid:string,id:string) {
     await db.recursiveDelete(chats.doc(user + '_' + id));
   }
   for (const fact of facts.docs) await fact.ref.delete();
-  for (const collection of await root.listCollections()) await db.recursiveDelete(collection);
+  for (const collection of await root.listCollections()) {
+    // Account erasure leaves discussions under the inaccessible avatar marker.
+    // An explicitly requested avatar deletion still removes the entire tree.
+    if (options.retainComments && collection.id === 'community') {
+      for (const feed of await collection.listDocuments()) {
+        await db.recursiveDelete(feed.collection('viewers'));
+      }
+    } else if (options.retainComments && collection.id === 'commentReports') {
+      for (const report of (await collection.select('kind').get()).docs) {
+        if (report.get('kind') !== 'text') await db.recursiveDelete(report.ref);
+      }
+    } else await db.recursiveDelete(collection);
+  }
   const bucket = admin.storage().bucket();
   await bucket.deleteFiles({prefix:'avatars/' + id + '/'});
   await Promise.all(['fanMedia/','fanUploads/'].map(prefix=>bucket.deleteFiles({prefix:prefix+id+'/'})));

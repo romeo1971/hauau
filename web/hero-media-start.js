@@ -5,6 +5,7 @@
   const script = new URL('hero-media-worker.js', document.baseURI);
   const control = () => workers?.controller?.scriptURL === script.href ? workers.controller : null;
   let current, ticket, fenceWorker, expecting, entry, leave, mediaReload, waitingFavorites = false, waitingOwnerRows = false;
+  let homePaintDeadline;
   function watch(owner, url, receive, resuming = false, reuseCached = false, warmGuestResume = false) {
     if (!url && current?.owner !== owner) return;
     const changed = current?.url !== url || current?.owner !== owner || current?.resuming !== resuming ||
@@ -18,6 +19,10 @@
       warmGuestResume:current?.warmGuestResume});
   }
   function releasePaint() {
+    if (homePaintDeadline !== undefined) {
+      clearTimeout(homePaintDeadline);
+      homePaintDeadline = undefined;
+    }
     entry = undefined;
     if (leave) {
       window.removeEventListener?.('hashchange',leave);
@@ -124,6 +129,12 @@
     }
     mediaReload = navType === 'reload' && !waitingFavorites && !waitingOwnerRows &&
       (window.hauauPrivateGalleryStart?.pending || avatarStartupScope() || window.hauauOwnerPhoto?.returning() || route === '#/explore');
+    // Keep a fast reload seamless, but never block the whole Home document
+    // on a remote directory check or a stalled decoder. Media stays gated.
+    if (mediaReload && avatarStartupScope() === '/home' && !home?.pending &&
+        !home?.homeFrame && !window.privateHomeAvatar?.()) {
+      homePaintDeadline = setTimeout(releasePaint, 500);
+    }
     if ((mediaReload || waitingFavorites || waitingOwnerRows && navType === 'navigate') && workers && !control()) {
       // A returning tab may briefly have no controller after a release. Let
       // the active worker claim it while the real card template is parsing.

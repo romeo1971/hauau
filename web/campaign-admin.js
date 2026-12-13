@@ -878,7 +878,7 @@ el('accountErasure').append(button('Konto prüfen',async()=>{
   const email=el('eraseEmail').value.trim();
   const target=await invoke('manageAccountErasure',{action:'lookup',email});
   if(currentUser!==owner || el('eraseEmail').value.trim()!==email)return;
-  if(!window.confirm(`Konto ${target.email} (UID ${target.uid}) dauerhaft löschen? Eigene Avatare, Beiträge, Kommentare und weitere Aktivitäten werden gelöscht. Dieser Vorgang ist endgültig.`))return;
+  if(!window.confirm(`Konto ${target.email} (UID ${target.uid}) dauerhaft löschen? Eigene Avatare werden entfernt. Kommentare und Antworten bleiben mit dem letzten Anzeigenamen erhalten. Dieser Vorgang ist endgültig.`))return;
   await invoke('manageAccountErasure',{action:'erase',email,confirmedUid:target.uid});
   if(currentUser!==owner)return;
   el('eraseEmail').value='';
@@ -886,7 +886,7 @@ el('accountErasure').append(button('Konto prüfen',async()=>{
   el('accountErasure').append(button('Löschstatus prüfen',async b=>{
     const result=await invoke('manageAccountErasure',{action:'status',uid:target.uid});
     if(currentUser!==owner)return;
-    status(result.state==='done'?'Konto und Aktivitäten gelöscht.':'Löschung läuft.');
+    status(result.state==='done'?'Konto gelöscht.':'Löschung läuft.');
     if(result.state==='done')b.remove();
   }));
 }));
