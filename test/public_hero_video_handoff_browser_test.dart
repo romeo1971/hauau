@@ -472,6 +472,121 @@ void main() {
     );
   }
   testWidgets(
+    'Home after login waits for a laid-out slot and a presented video frame',
+    (tester) async {
+      const url = '/support/avatar_hero_media/wischtest-video.mp4';
+      final video = web.HTMLVideoElement()
+        ..muted = true
+        ..playsInline = true
+        ..dataset['feedReload'] = 'true'
+        ..dataset['homeLoginVideo'] = 'true';
+      final registry = _VideoSlotRegistry();
+      registry.slot.style.cssText = 'height:160px;width:160px';
+      ui_web.debugOverridePlatformViewRegistry(registry);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (_) async => null,
+      );
+      const lookup = 'hauauGuestReloadPlayer';
+      final previous = globalContext[lookup];
+      globalContext[lookup] =
+          ((JSString id, JSString url, JSString? scope) => video).toJS;
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+        ui_web.debugOverridePlatformViewRegistry(null);
+        registry.slot.remove();
+        if (previous != null) {
+          globalContext[lookup] = previous;
+        } else {
+          globalContext.delete(lookup.toJS);
+        }
+        video.removeAttribute('src');
+        video.load();
+      });
+      await tester.runAsync(() async {
+        final loaded = video.onLoadedData.first;
+        video.src = url;
+        await loaded.timeout(const Duration(seconds: 5));
+      });
+      const poster = ValueKey('login poster');
+      final reports = <bool>[];
+      Widget home(bool paused) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: reloadHeroVideo(
+          'avatar',
+          url,
+          scope: '/home',
+          privateChat: false,
+          active: true,
+          paused: paused,
+          modeReady: true,
+          fallback: const SizedBox(key: poster),
+          onPlayableChanged: reports.add,
+        )!,
+      );
+      await tester.pumpWidget(home(false));
+      video.dispatchEvent(web.Event('loadeddata'));
+      await tester.pump();
+      expect(video.paused, isTrue);
+      expect(reports, isEmpty);
+      expect(find.byKey(poster), findsOneWidget);
+      await tester.runAsync(() async {
+        web.document.body!.appendChild(registry.slot);
+        for (var i = 0; i < 90 && reports.isEmpty; i++) {
+          await _browserFrame();
+        }
+        expect(registry.slot.firstElementChild, video);
+        expect(video.clientWidth, 160);
+        expect(video.paused, isFalse);
+        expect(reports, [true]);
+        final canvas = web.HTMLCanvasElement()
+          ..width = 1
+          ..height = 1;
+        canvas.context2D.drawImage(video, 0, 0, 1, 1);
+        final pixel = canvas.context2D.getImageData(0, 0, 1, 1).data.toDart;
+        expect(pixel[1] + pixel[2], greaterThan(180));
+      });
+      await tester.pump();
+      expect(find.byKey(poster), findsNothing);
+      await tester.pumpWidget(home(true));
+      expect(video.paused, isTrue);
+      final position = video.currentTime;
+      registry.slot.style.display = 'none';
+      await tester.pumpWidget(home(false));
+      expect(video.paused, isTrue);
+      await tester.runAsync(() async {
+        registry.slot.style.display = '';
+        for (var i = 0; i < 90 && video.paused; i++) {
+          await _browserFrame();
+        }
+      });
+      expect(registry.slot.firstElementChild, video);
+      expect(video.currentTime, greaterThanOrEqualTo(position));
+      expect(video.paused, isFalse);
+      expect(reports, [true]);
+      await tester.pumpWidget(const SizedBox());
+      // The initial Home view can be replaced while the same clip is active.
+      registry.slot.remove();
+      video.remove();
+      reports.clear();
+      await tester.pumpWidget(home(false));
+      await tester.pump();
+      expect(video.paused, isTrue);
+      expect(reports, isEmpty);
+      await tester.runAsync(() async {
+        web.document.body!.appendChild(registry.slot);
+        for (var i = 0; i < 90 && reports.isEmpty; i++) {
+          await _browserFrame();
+        }
+      });
+      expect(registry.slot.firstElementChild, video);
+      expect(video.currentTime, greaterThanOrEqualTo(position));
+      expect(reports, [true]);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
     'a cold public neighbor has its own drawable pixels through swipe and release',
     (tester) async {
       final video = web.HTMLVideoElement()

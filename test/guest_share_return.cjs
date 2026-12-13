@@ -681,10 +681,13 @@ test('the login form, Home and the next swipe use their prepared video elements'
   assert.equal(v.sent.at(-1).account,v.login);
   assert.equal(v.window.hauauGuestResume(second.id,'/home'),'');
   assert.equal(v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl,'/home'),decoder);
+  assert.equal(decoder.dataset.homeLoginVideo,'true');
   const neighbor = v.window.hauauGuestReloadPlayer(second.id,second.feedVideoUrl,'/home');
   assert.ok(neighbor && neighbor !== decoder);
+  assert.equal(neighbor.dataset.homeLoginVideo,undefined);
   decoder.currentTime = 2.5;
   v.confirm({...confirmed,selected:second.id,active:{cursor:'',page}});
+  assert.equal(decoder.dataset.homeLoginVideo,undefined);
   assert.equal(v.window.hauauGuestReloadPlayer(second.id,second.feedVideoUrl,'/home'),neighbor);
   const release = v.window.hauauPrepareUpcomingVideo(row.id,row.feedVideoUrl);
   assert.equal(v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl,'/home'),decoder);
@@ -695,6 +698,7 @@ test('the login form, Home and the next swipe use their prepared video elements'
   assert.equal(v.videos.length,2);
   v.confirm({...confirmed,version:3,revision:'10:0',active:{cursor:'',page}});
   assert.notEqual(v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl,'/home'),decoder);
+  assert.equal(v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl,'/home').dataset.homeLoginVideo,undefined);
 });
 
 test('a middle owner portrait waits for its own decoded clip and Home adopts that exact player', async () => {

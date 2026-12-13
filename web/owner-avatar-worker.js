@@ -68,7 +68,11 @@ self.onconnect = ({ports: [port]}) => {
     lastRows = ownerProfile = favoriteMembership = undefined;
     port.close();
   }
-  const receive = ({data}) => {
+  const receive = ({data, ports}) => {
+    if (data?.homeComments && ports?.length === 1) {
+      watchHomeComments(ports[0], data.homeComments);
+      return;
+    }
     if (data?.railViewer) {
       // Only a warm SDK instance can confirm the previous page's marks.
       // A cold replacement leaves confirmation to the normal page Auth.
@@ -261,6 +265,80 @@ self.onconnect = ({ports: [port]}) => {
   };
   port.onmessage = receive;
 };
+
+// The rail worker survives a short reload. The same listener keeps receiving
+// removals and revocations during handoff. No rows go to browser storage.
+const discussions = new Map();
+function watchHomeComments(port, {project, uid, login, id, epoch, limit}) {
+  const key = JSON.stringify([project, uid, login, id, epoch, limit]);
+  const auth = app?.auth();
+  const matches = () => {
+    const user = auth?.currentUser;
+    return user && !user.isAnonymous && user.uid === uid &&
+      Date.parse(user.metadata.lastSignInTime) === login && app.options.projectId === project;
+  };
+  let stopAuth, stopRows, expiry, client, latest, closed = false;
+  function close(reason) {
+    if (closed) return;
+    closed = true;
+    latest = undefined;
+    clearTimeout(expiry);
+    if (discussions.get(key) === attach) discussions.delete(key);
+    stopRows?.();
+    stopAuth?.();
+    if (reason) client?.postMessage(reason);
+    client?.close();
+  }
+  function attach(next) {
+    clearTimeout(expiry);
+    client?.postMessage('fallback');
+    client?.close();
+    client = next;
+    next.onmessage = ({data}) => {
+      if (client !== next || closed) return;
+      if (data !== 'detach') return close();
+      next.close();
+      client = null;
+      expiry = setTimeout(close, 5000);
+    };
+    if (latest !== undefined && matches()) next.postMessage(latest);
+  }
+  if (!auth || !Number.isSafeInteger(login) || !uid || typeof id !== 'string' ||
+      !id || id.includes('/') || !Number.isSafeInteger(epoch) || limit !== 121) {
+    port.postMessage('fallback');
+    return port.close();
+  }
+  if (discussions.has(key)) return discussions.get(key)(port);
+  discussions.set(key,attach);
+  attach(port);
+  try {
+    if (!firebase.firestore) importScripts(base + 'firestore-compat.js');
+    stopAuth = auth.onAuthStateChanged(() => {
+      if (closed) return;
+      if (!matches()) return close('fallback');
+      if (stopRows) return;
+      const query = app.firestore().collection('avatars').doc(id).collection('community')
+        .doc('feed').collection('threads').orderBy('createdAt').limit(limit);
+      stopRows = query.onSnapshot({includeMetadataChanges:true}, snap => {
+        if (closed) return;
+        if (!matches()) return close('fallback');
+        if (snap.metadata.fromCache || snap.metadata.hasPendingWrites) {
+          latest = undefined;
+          client?.postMessage('pending');
+          return;
+        }
+        const rows = snap.docs.map(doc => {
+          const row = doc.data();
+          return [doc.id, {comment:row.comment, parentCommentId:row.parentCommentId,
+            hearts:row.hearts, createdAt:Math.floor(row.createdAt?.toMillis?.()),
+            ...(row.authorDeleted === true && {authorDeleted:true,displayName:row.displayName})}];
+        });
+        latest = JSON.stringify(rows);
+        client?.postMessage(latest);
+      }, error => close(error.code === 'permission-denied' ? 'denied' : 'fallback'));
+    }, () => close('fallback'));
+  } catch (_) { close('fallback'); }
+}
 
 // Keep this tab's single, authenticated document watch alive across reload.
 // Only the random port name crosses documents. Rows stay in worker memory.

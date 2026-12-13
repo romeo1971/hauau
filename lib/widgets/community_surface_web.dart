@@ -192,7 +192,9 @@ class _SurfaceState extends State<CommunitySurface> {
       }
       intent['liked'] = shown['liked'] != true;
     }
-    if (intent['action'] != 'heart' && current['ready'] != true ||
+    final readable =
+        intent['action'] == 'open' && current['commentsReady'] == true;
+    if (intent['action'] != 'heart' && !readable && current['ready'] != true ||
         intent['action'] == 'favorite' && current['favoriteEnabled'] != true) {
       return;
     }
@@ -265,6 +267,7 @@ class _SurfaceState extends State<CommunitySurface> {
     if (signed &&
         action != 'favorite' &&
         action != 'like' &&
+        !(action == 'comments' && state['commentsReady'] == true) &&
         state['ready'] != true) {
       _pendingRailAction ??= action;
       return;

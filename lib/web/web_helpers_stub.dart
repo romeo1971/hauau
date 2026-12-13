@@ -411,6 +411,12 @@ VoidCallback? bindPublicFavoriteMarks(
 ) => null;
 Future<void> prepareGuestPhoto(String id, String url) async {}
 String? guestFeedInitial([String? avatar]) => null;
+Stream<String>? watchHomeComments(
+  String login,
+  String id,
+  int epoch,
+  int limit,
+) => null;
 String? guestFeedSelected([String? avatar]) => null;
 String? publicFavoritePortrait(String id, String url) => null;
 bool openGuestShare(String id, Uri url, VoidCallback returned) => false;

@@ -361,6 +361,13 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
   bool? _playable;
   bool _visible = false;
   bool _slotReady = false;
+  int? _loginFrame;
+  // Home can replace its initial platform view as the account finishes
+  // loading. A frame presented in the old slot cannot confirm the new one.
+  bool get _loginVideo => widget.video.hasAttribute('data-home-login-video');
+  bool get _waitingForLoginFrame => _playable != true && _loginVideo;
+  bool get _canPresentLoginFrame =>
+      mounted && _owns && _play && widget.modeReady && widget.video.isConnected;
   int? _neighborFrame;
   Timer? _neighborDeadline;
   bool _neighborAttempted = false;
@@ -384,7 +391,13 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         _slotReady = true;
       }
     }
-    void ready(web.Event _) {
+    void ready(web.Event event) {
+      if (_waitingForLoginFrame &&
+          (event.type != 'playing' ||
+              video.has('requestVideoFrameCallback') ||
+              !_canPresentLoginFrame)) {
+        return;
+      }
       _report(true);
     }
 
@@ -413,7 +426,10 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
   void _readDecoderState() {
     final video = widget.video;
     final playable = video.error == null;
-    if ((playable && video.readyState < 2) || playable == _playable) return;
+    if ((playable && (video.readyState < 2 || _waitingForLoginFrame)) ||
+        playable == _playable) {
+      return;
+    }
     // The list can receive loadeddata before the element moves. On attachment
     // or a mode change the decoder may already have recovered its current frame.
     scheduleMicrotask(() => _report(video.error == null));
@@ -424,6 +440,24 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     setState(() => _playable = playable);
     if (playable) _sync();
     widget.onPlayableChanged(playable);
+  }
+
+  void _waitForLoginFrame() {
+    final video = widget.video;
+    if (_loginFrame != null || !video.isConnected) return;
+    // loadeddata may have fired in the sign-in form, before this player had
+    // a render surface. Only a frame in the current slot can retire the poster.
+    _loginFrame = video.requestVideoFrameCallback(
+      ((num _, JSObject _) {
+        _loginFrame = null;
+        if (!_canPresentLoginFrame || video.error != null) return;
+        if (video.seeking || video.readyState < 2 || video.videoWidth == 0) {
+          _waitForLoginFrame();
+          return;
+        }
+        _report(true);
+      }).toJS,
+    );
   }
 
   void _sync() {
@@ -438,6 +472,19 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
       _stopPreparingNeighbor();
     }
     if (!widget.modeReady) return;
+    if (_play && _loginVideo) {
+      // The same slot may still be hidden for a frame when Home reappears.
+      if (video.paused &&
+          (!video.isConnected ||
+              video.clientWidth == 0 ||
+              video.clientHeight == 0)) {
+        _waitForLayout(_slot!);
+        return;
+      }
+      if (_playable != true && video.has('requestVideoFrameCallback')) {
+        _waitForLoginFrame();
+      }
+    }
     if (!_neighborAttempted &&
         widget.prepareNeighbor &&
         widget.publicFeed &&
@@ -516,17 +563,32 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     // A buffered swipe player can be installed before the platform view's
     // resize notification. A reload cover still owns its video until layout.
     final video = widget.video;
-    if (!video.isConnected) {
+    if (!video.isConnected && !_loginVideo) {
       _slotReady = true;
       _present();
       return;
     }
+    _waitForLayout(slot);
+  }
+
+  void _waitForLayout(web.HTMLElement slot) {
+    if (_layout != null) return;
     _layout = web.ResizeObserver(
       (() {
-        if (!mounted || !slot.isConnected || slot.clientHeight == 0) return;
+        if (!mounted ||
+            !slot.isConnected ||
+            slot.clientHeight == 0 ||
+            (_loginVideo && slot.clientWidth == 0)) {
+          return;
+        }
         _layout?.disconnect();
+        _layout = null;
         _slotReady = true;
-        _present();
+        if (_owns) {
+          _sync();
+        } else {
+          _present();
+        }
       }).toJS,
     )..observe(slot);
   }
@@ -600,6 +662,9 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
 
   @override
   void dispose() {
+    if (_loginFrame case final frame?) {
+      widget.video.cancelVideoFrameCallback(frame);
+    }
     _stopPreparingNeighbor();
     WidgetsBinding.instance.removeObserver(this);
     _layout?.disconnect();

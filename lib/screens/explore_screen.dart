@@ -2806,13 +2806,40 @@ class ExploreScreenState extends State<ExploreScreen> {
       if (grant == null) {
         _openTimelineOverlay(current, _publicName(current));
       } else if (view != null) {
-        Scaffold.of(feedContext!).showBottomSheet(
-          (_) => TimelineItemsSheet(
-            avatarId: current.id,
-            avatarName: current.firstName,
-            view: view,
+        // Keep this sheet on the grant's Scaffold so revocation removes it.
+        // A persistent sheet has no modal barrier of its own.
+        late final PersistentBottomSheetController sheet;
+        sheet = Scaffold.of(feedContext!).showBottomSheet(
+          (context) => Stack(
+            fit: StackFit.expand,
+            children: [
+              ModalBarrier(
+                color: Colors.transparent,
+                onDismiss: () => sheet.close(),
+                semanticsLabel: MaterialLocalizations.of(
+                  context,
+                ).modalBarrierDismissLabel,
+              ),
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: Material(
+                  color: const Color(0xFF121212),
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(28),
+                  ),
+                  child: TimelineItemsSheet(
+                    avatarId: current.id,
+                    avatarName: current.firstName,
+                    view: view,
+                    onClose: () => sheet.close(),
+                  ),
+                ),
+              ),
+            ],
           ),
-          backgroundColor: const Color(0xFF121212),
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          showDragHandle: false,
         );
       }
     }
@@ -2833,8 +2860,13 @@ class ExploreScreenState extends State<ExploreScreen> {
       }
     }
 
+    final discussionScope = current.isPublic == true
+        ? 'public:${current.publicationEpoch}'
+        : grant?.accessScope ??
+              'private:${current.updatedAt.millisecondsSinceEpoch}';
     return CommunityActions(
-      key: ValueKey((current.id, _accountVersion, current.isPublic)),
+      key: ValueKey((current.id, _accountVersion, discussionScope)),
+      discussionScope: discussionScope,
       avatarId: current.id,
       publicationEpoch: current.isPublic == true
           ? current.publicationEpoch

@@ -16,6 +16,7 @@ import '../services/localization_service.dart';
 import '../services/feed_count_window.dart';
 import '../services/comment_writes.dart';
 import '../services/comment_names.dart';
+import '../services/avatar_comment_page.dart';
 import '../services/account_profile_documents.dart';
 import '../services/entry_heart_writes.dart';
 import '../services/ghost_avatar_share.dart';
@@ -67,6 +68,7 @@ class CommunityActions extends StatefulWidget {
   const CommunityActions({
     super.key,
     required this.avatarId,
+    this.discussionScope = 'isolated',
     this.publicationEpoch,
     required this.heading,
     this.inSwipeFeed = false,
@@ -86,6 +88,7 @@ class CommunityActions extends StatefulWidget {
   final bool privateVisitor;
   static const double captionHeight = 78;
   final String avatarId, heading, bio;
+  final String discussionScope;
   final int? publicationEpoch;
   final bool inSwipeFeed;
   final VoidCallback? openTimeline, openFanclub;
@@ -114,7 +117,8 @@ class _CommunityActionsState extends State<CommunityActions> {
   final _heartLogin = currentOwnerLogin();
   static final _entryHearts = EntryHeartWrites();
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _summary, _heart;
-  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _comments, _markers;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _markers;
+  StreamSubscription<CommentRows?>? _comments;
   Map<String, dynamic>? _data;
   Map<String, Map<String, Object?>>? _rows;
   final _outsidePage = <String, Map<String, Object?>>{};
@@ -122,9 +126,9 @@ class _CommunityActionsState extends State<CommunityActions> {
   final _discussion = CommentWrites();
   StreamSubscription<AccountProfileDocument>? _profile;
   String _commentName = '';
-  final _names = <String, Map>{};
-  final _loadingNames = <String>{};
-  Set<String> _inView = {};
+  AvatarCommentPage? _page;
+  Timer? _prepareTimer;
+  final _nameFailures = <String>{};
   int _nameView = 0;
   Map? _commentView;
   int? _pendingCount;
@@ -163,6 +167,16 @@ class _CommunityActionsState extends State<CommunityActions> {
             FeedCountWindow.confirmed(widget.avatarId, private: true),
           ));
   bool get _visible => _data != null && _data!['visible'] != false;
+  // The threads query itself enforces visibility AND membership. A live page
+  // may be read before the counters arrive. Writes still need the summary.
+  bool get _readable =>
+      _visible ||
+      (kIsWeb &&
+          _data == null &&
+          !widget.privateVisitor &&
+          widget.publicationEpoch != null &&
+          _rows != null &&
+          _page?.current == true);
   @override
   void initState() {
     super.initState();
@@ -270,6 +284,14 @@ class _CommunityActionsState extends State<CommunityActions> {
 
   void _subscribe() {
     if (!_signed && (widget.privateChat || widget.privateVisitor)) return;
+    // On reload, start a previously opened thread alongside the counters.
+    // The thread query checks membership separately from the public summary.
+    if (_signed &&
+        _heartLogin != null &&
+        !widget.privateChat &&
+        _acquirePage().visited) {
+      _readRows();
+    }
     _summary?.cancel();
     _heart?.cancel();
     _summary = _ref
@@ -293,7 +315,8 @@ class _CommunityActionsState extends State<CommunityActions> {
             if (_panel != 'caption' && (_data == null || !_visible && _open)) {
               _history?.remove();
             }
-            if (!_visible && _comments != null) _stopDiscussion();
+            if (!_visible && _page != null) _stopDiscussion();
+            if (_visible && !widget.privateChat) _prepareComments();
           },
           onError: (Object error) {
             if (!_current) return;
@@ -338,12 +361,51 @@ class _CommunityActionsState extends State<CommunityActions> {
     }
   }
 
+  AvatarCommentPage _acquirePage() {
+    final page = _page ??= AvatarCommentPage.acquire(
+      owner: _heartLogin!,
+      avatar: widget.avatarId,
+      version: widget.discussionScope,
+      grant: widget.privateVisitor ? _rail : null,
+    );
+    _commentView ??= page.view;
+    return page;
+  }
+
+  void _prepareComments() {
+    if (_comments != null || _prepareTimer != null || _heartLogin == null) {
+      return;
+    }
+    final count = _data?['comments'] as int? ?? 0;
+    if (count == 0) return;
+    final page = _acquirePage();
+    if (count <= 12) {
+      // Don't start a full page of reads while swiping past a busy discussion.
+      _prepareTimer = Timer(const Duration(milliseconds: 180), () {
+        _prepareTimer = null;
+        if (_current &&
+            page.current &&
+            _visible &&
+            _comments == null &&
+            !widget.privateChat &&
+            (_data?['comments'] ?? 0) > 0 &&
+            (_data?['comments'] ?? 0) <= 12) {
+          _readRows();
+        }
+      });
+    }
+  }
+
   Map<String, Object?> _row(Map<String, dynamic> data) => {
     if (data['authorDeleted'] == true) 'displayName': data['displayName'] ?? '',
     'comment': data['comment'],
     'parentCommentId': data['parentCommentId'],
     'hearts': data['hearts'] ?? 0,
-    'createdAt': (data['createdAt'] as Timestamp?)?.millisecondsSinceEpoch,
+    'createdAt': switch (data['createdAt']) {
+      Timestamp stamp => stamp.millisecondsSinceEpoch,
+      int ms => ms,
+      _ => null,
+    },
   };
 
   void _watchCommentName() {
@@ -366,7 +428,7 @@ class _CommunityActionsState extends State<CommunityActions> {
   String? _author(String id) {
     final deleted = _confirmedRow(id)?['displayName'];
     if (deleted is String) return deleted;
-    final label = _names[id];
+    final label = _page?.labels[id];
     if (label?['mine'] == true &&
         AccountProfileDocuments.instance.confirmed(_viewer!.uid) != null) {
       return _commentName;
@@ -375,10 +437,13 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   Map<String, Object?> _presentRow(String id, Map<String, Object?> data) {
-    final label = _names[id];
+    final label = _page?.labels[id];
+    final author = _author(id);
     return {
       ...data,
-      'displayName': _author(id),
+      'displayName': author,
+      if (author == null || data['parentCommentId'] != null && label == null)
+        'namePending': !_nameFailures.contains(id),
       if (data['parentCommentId'] != null)
         'replyToName':
             label?['mentionsMe'] == true &&
@@ -391,31 +456,55 @@ class _CommunityActionsState extends State<CommunityActions> {
   void _confirmLocal(String id) {
     final local = _discussion.comments.remove(id);
     if (local != null) {
-      _names[id] = {
+      _page!.confirmLocal(id, _confirmedRow(id)?['createdAt'] as int?, {
         'mine': true,
         'displayName': local.name,
         'replyToName': local.replyName,
-      };
+      });
     }
   }
 
   Future<void> _visibleComments(Map message) async {
-    final view = _nameView;
-    bool current() =>
-        _current &&
-        _signed &&
-        _open &&
-        _visible &&
-        message['version'] == _discussionVersion &&
-        message['viewId'] == _nameView &&
-        view == _nameView;
-    if (!current()) return;
-    final next = (message['ids'] as List)
-        .whereType<String>()
-        .where((id) => _confirmedRow(id) != null)
-        .toSet();
-    final ids = next.difference(_inView).where(_loadingNames.add).toList();
-    _inView = next;
+    if (!_current ||
+        !_signed ||
+        !_open ||
+        !_readable ||
+        message['version'] != _discussionVersion ||
+        message['viewId'] != _nameView) {
+      return;
+    }
+    await _resolveNames((message['ids'] as List).whereType<String>());
+  }
+
+  void _prepareNames() {
+    // The panel renders roots newest first. Replies are looked up when expanded.
+    final rows = _rows;
+    if (rows == null) return;
+    unawaited(
+      _resolveNames(
+        rows.keys
+            .toList()
+            .reversed
+            .where((id) => rows[id]!['parentCommentId'] == null)
+            .take(8),
+      ),
+    );
+  }
+
+  Future<void> _resolveNames(Iterable<String> requested) async {
+    final page = _page;
+    if (page == null || !page.current) return;
+    bool current() => _current && page == _page && page.current;
+    final ids = requested
+        .where((id) {
+          final row = _confirmedRow(id);
+          return row != null &&
+              !page.fresh(id) &&
+              (row['displayName'] == null || row['parentCommentId'] != null);
+        })
+        .toSet()
+        .take(120)
+        .toList();
     if (ids.isEmpty) return;
     // Older nested replies included the target only in a digest.
     // Supply sibling IDs as hints, without looking up their profiles.
@@ -432,20 +521,11 @@ class _CommunityActionsState extends State<CommunityActions> {
                 row.key,
           ];
     try {
-      final names = await visibleCommentNames(
-        {'avatarId': widget.avatarId},
-        ids,
-        isVisible: (id) =>
-            current() && _inView.contains(id) && _confirmedRow(id) != null,
-        candidates: hints,
-      );
+      await page.resolve(ids, hints);
       if (!current()) return;
       setState(() {
-        for (final id in ids) {
-          if (_confirmedRow(id) != null && names[id] is Map) {
-            _names[id] = names[id] as Map;
-          }
-        }
+        _nameFailures.removeAll(ids);
+        _nameFailures.addAll(ids.where((id) => page.labels[id] == null));
       });
     } catch (error) {
       if (!current()) return;
@@ -453,15 +533,14 @@ class _CommunityActionsState extends State<CommunityActions> {
           (error.code == 'permission-denied' ||
               error.code == 'unauthenticated')) {
         _stopDiscussion();
-        _history?.remove();
+        if (_open) _history?.remove();
         return;
       }
       // Keep confirmed labels. A name lookup cannot invalidate the thread.
+      setState(() => _nameFailures.addAll(ids));
       if (kDebugMode && error is FirebaseFunctionsException) {
         debugPrint('visibleNames: ${error.code}');
       }
-    } finally {
-      if (view == _nameView) _loadingNames.removeAll(ids);
     }
   }
 
@@ -503,77 +582,72 @@ class _CommunityActionsState extends State<CommunityActions> {
             final data = doc.data();
             if (data == null) return remove();
             setState(() {
-              _confirmLocal(id);
               _outsidePage[id] = _row(data);
+              _confirmLocal(id);
             });
           }, onError: (Object _) => remove());
     }
   }
 
   void _readRows({int attempt = 0}) {
-    _watchCommentName();
-    _watchMarkers();
+    final page = _acquirePage();
     final generation = ++_queryVersion;
     _comments?.cancel();
     var failures = attempt;
-    _comments = _ref
-        .collection('threads')
-        .orderBy('createdAt')
-        .limit(_limit + 1)
-        .snapshots(includeMetadataChanges: true)
-        .listen(
-          (snap) {
-            if (!_current ||
-                generation != _queryVersion ||
-                snap.metadata.isFromCache) {
-              return;
-            }
-            setState(() {
-              failures = 0;
-              _failed = false;
-              _more = snap.size > _limit;
-              // Keep the last confirmed count only for the affected row.
-              // Other hearts and moderation updates can arrive independently.
-              _rows = {
-                for (final doc in snap.docs.take(_limit))
-                  if (doc.metadata.hasPendingWrites)
-                    doc.id: ?_confirmedRow(doc.id)
-                  else
-                    doc.id: _row(doc.data()),
-              };
-              for (final id in _rows!.keys) {
-                _confirmLocal(id);
-                _outsideWatches.remove(id)?.cancel();
-                _outsidePage.remove(id);
-              }
-              _watchOutsidePage();
-            });
-          },
-          onError: (Object e) {
-            if (_current && generation == _queryVersion) {
-              _comments?.cancel();
-              _comments = null;
-              if (e is FirebaseException && e.code == 'permission-denied') {
-                _stopDiscussion();
-                _history?.remove();
-                return;
-              }
-              final delay = commentReadDelay(e, failures);
-              if (delay == null) {
-                setState(() => _failed = true);
-                return;
-              }
-              Future<void>.delayed(delay, () {
-                if (_current &&
-                    generation == _queryVersion &&
-                    _open &&
-                    _visible) {
-                  _readRows(attempt: failures + 1);
-                }
-              });
-            }
-          },
-        );
+    final query = _ref.collection('threads').orderBy('createdAt');
+    void accept(CommentRows? rows) {
+      if (!_current || generation != _queryVersion) return;
+      if (rows == null) {
+        if (_rows != null) setState(() => _rows = null);
+        return;
+      }
+      setState(() {
+        failures = 0;
+        _failed = false;
+        _limit = page.limit;
+        _more = rows.length > _limit;
+        // Keep the last confirmed count only for the affected row.
+        // Other hearts and moderation updates can arrive independently.
+        _rows = {
+          for (final entry in rows.entries.take(_limit))
+            entry.key: ?(entry.value == null
+                ? _confirmedRow(entry.key)
+                : _row(entry.value!)),
+        };
+        for (final id in _rows!.keys) {
+          _confirmLocal(id);
+          _outsideWatches.remove(id)?.cancel();
+          _outsidePage.remove(id);
+        }
+        page.acceptRows({..._rows!, ..._outsidePage});
+        _watchOutsidePage();
+      });
+      _prepareNames();
+    }
+
+    void fail(Object e) {
+      if (_current && generation == _queryVersion) {
+        _comments?.cancel();
+        _comments = null;
+        if (e is FirebaseException && e.code == 'permission-denied') {
+          _stopDiscussion();
+          if (_open) _history?.remove();
+          return;
+        }
+        final delay = commentReadDelay(e, failures);
+        if (delay == null) {
+          setState(() => _failed = true);
+          return;
+        }
+        Future<void>.delayed(delay, () {
+          if (_current && generation == _queryVersion && _open && _visible) {
+            _readRows(attempt: failures + 1);
+          }
+        });
+      }
+    }
+
+    _comments = page.watchRows(query, accept, fail, rowLimit: _limit);
   }
 
   Future<void> _login({bool forHeart = false}) async {
@@ -586,8 +660,9 @@ class _CommunityActionsState extends State<CommunityActions> {
   void _showPanel(String panel) {
     if (_history != null ||
         widget.privateChat ||
-        (panel == 'caption' ? widget.bio.isEmpty : _signed && _data == null) ||
-        (panel == 'comments' && (!_signed || !_visible))) {
+        (panel == 'caption' && widget.bio.isEmpty) ||
+        (panel == 'share' && _signed && _data == null) ||
+        (panel == 'comments' && (!_signed || !_readable))) {
       return;
     }
     _history = LocalHistoryEntry(
@@ -599,7 +674,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         if (!mounted) return;
         if (returningFromComposer && _current) widget.onComposerReturn?.call();
         widget.onPanel(null);
-        if (!_visible) _stopDiscussion();
+        if (!_readable) _stopDiscussion();
         setState(() {
           _open = false;
           _panel = null;
@@ -614,53 +689,65 @@ class _CommunityActionsState extends State<CommunityActions> {
     });
     if (!_open) return;
     ++_nameView;
-    _inView.clear();
-    _loadingNames.clear();
+    _prepareTimer?.cancel();
+    _prepareTimer = null;
+    _acquirePage().markOpened();
+    _watchCommentName();
+    _watchMarkers();
     if (_comments == null) _readRows();
+    if (_rows != null) _prepareNames();
   }
 
   void _watchMarkers() {
     if (_signed && _markers == null) {
       final version = _discussionVersion;
-      _markers = _ref
-          .collection('viewers')
-          .doc(_viewer!.uid)
-          .collection('hearts')
-          .snapshots(includeMetadataChanges: true)
-          .listen(
-            (snap) {
-              if (_current &&
-                  version == _discussionVersion &&
-                  !snap.metadata.isFromCache) {
-                setState(() {
-                  _likes = {
-                    for (final doc in snap.docs)
-                      if (!doc.metadata.hasPendingWrites ||
-                          _likes.contains(doc.id))
-                        doc.id,
-                  };
-                  _discussion.observeLikes(_likes);
-                });
-              }
-            },
-            onError: (Object _) {
-              if (_current && version == _discussionVersion) {
-                setState(() => _likes = {});
-              }
-            },
-          );
+      _markers = _page!.watchHearts(
+        _ref.collection('viewers').doc(_viewer!.uid).collection('hearts'),
+        (snap) {
+          if (_current &&
+              version == _discussionVersion &&
+              !snap.metadata.isFromCache) {
+            setState(() {
+              _likes = {
+                for (final doc in snap.docs)
+                  if (!doc.metadata.hasPendingWrites || _likes.contains(doc.id))
+                    doc.id,
+              };
+              _discussion.observeLikes(_likes);
+            });
+          }
+        },
+        (Object error) {
+          if (_current && version == _discussionVersion) {
+            if (error is FirebaseException &&
+                error.code == 'permission-denied') {
+              _stopDiscussion();
+              if (_open) _history?.remove();
+              return;
+            }
+            setState(() => _likes = {});
+          }
+        },
+      );
     }
   }
 
-  void _stopDiscussion() {
+  void _stopDiscussion({bool leaving = false}) {
     ++_discussionVersion;
+    _prepareTimer?.cancel();
+    _prepareTimer = null;
     _profile?.cancel();
     _profile = null;
     _commentName = '';
     ++_nameView;
-    _names.clear();
-    _inView.clear();
-    _loadingNames.clear();
+    _nameFailures.clear();
+    if (leaving) {
+      _page?.view = _commentView;
+      _page?.release();
+    } else {
+      _page?.discard();
+    }
+    _page = null;
     _discussion.clear();
     _commentView = null;
     _pendingCount = null;
@@ -690,7 +777,7 @@ class _CommunityActionsState extends State<CommunityActions> {
     _composerReturn = null;
     _summary?.cancel();
     _heart?.cancel();
-    _stopDiscussion();
+    _stopDiscussion(leaving: true);
     _discussion.dispose();
     final history = _history;
     if (history != null) {
@@ -809,12 +896,12 @@ class _CommunityActionsState extends State<CommunityActions> {
           await _visibleComments(m);
           return '';
         case 'commentView':
-          if (_open && _visible && _comments != null) {
+          if (_open && _readable && _comments != null) {
             _commentView = m['view'] as Map?;
           }
           return '';
         case 'close':
-          if (_open && _visible) _commentView = m['view'] as Map?;
+          if (_open && _readable) _commentView = m['view'] as Map?;
           _history?.remove();
         case 'share':
           await _openSharePanel();
@@ -1056,7 +1143,7 @@ class _CommunityActionsState extends State<CommunityActions> {
       'common.close': mat.closeButtonTooltip,
       'commentSubmit': loc.t('feed.write'),
       'commentsTitle': loc.t('feed.comments'),
-      'commentsLoading': loc.t('campaignAdmin.previewLoading'),
+      'commentsLoading': loc.t('creatorAd.loading'),
       'commentAnonymous': loc.t('feed.member'),
       'commentReplyAction': loc.t('feed.reply'),
       'reportComment': loc.t('access.report'),
@@ -1095,6 +1182,8 @@ class _CommunityActionsState extends State<CommunityActions> {
         '#${color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
     final state = {
       'ready': !_signed || _data != null,
+      'commentsReady': _signed && _readable,
+      'preparedComments': kIsWeb && _open && _rows != null,
       if (kIsWeb && widget.inSwipeFeed && !_signed)
         'loginPromptReady': loc.hasLoaded(loc.activeCode),
       'privateVisitor': widget.privateVisitor,
@@ -1108,7 +1197,7 @@ class _CommunityActionsState extends State<CommunityActions> {
       'privateChat': widget.privateChat,
       'visible': _data == null || _visible,
       'signedIn': _signed,
-      'compose': _data?['compose'] != false,
+      'compose': _data != null && _data?['compose'] != false,
       'heading': widget.heading,
       'initial': _commentName,
       'hearts': _data == null ? null : (_data!['hearts'] ?? 0),
@@ -1128,7 +1217,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         'nameView': _nameView,
         'view': _commentView,
         'rows': _rows == null
-            ? null
+            ? (_visible && (_data!['comments'] ?? 0) == 0 ? const [] : null)
             : [
                 for (final row in [..._rows!.entries, ..._outsidePage.entries])
                   {'id': row.key, 'data': _presentRow(row.key, row.value)},

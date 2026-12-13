@@ -154,12 +154,14 @@ class TimelineItemsSheet extends StatefulWidget {
   final String avatarName;
   final String? avatarPhoto;
   final AvatarTimelineView? view;
+  final VoidCallback? onClose;
   const TimelineItemsSheet({
     super.key,
     required this.avatarId,
     required this.avatarName,
     this.view,
     this.avatarPhoto,
+    this.onClose,
   });
 
   @override
@@ -476,18 +478,30 @@ class _TimelineItemsSheetState extends State<TimelineItemsSheet> {
                       tooltip: loc.t('campaignShop.privacy'),
                       onPressed: () => showGuestMeasurement(context),
                     ),
-                  Flexible(
+                  Expanded(
                     flex: 2,
-                    child: TextButton.icon(
-                      icon: const Icon(Icons.shopping_cart_outlined),
-                      label: Text(
-                        count,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      onPressed: _openCart,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final compact = constraints.maxWidth < 144;
+                        return Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Tooltip(
+                            message: count,
+                            child: TextButton.icon(
+                              icon: const Icon(Icons.shopping_cart_outlined),
+                              label: Text(
+                                compact ? '(${_cart.count})' : count,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              onPressed: _openCart,
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
+                  CloseButton(color: Colors.white, onPressed: widget.onClose),
                 ],
               ),
             ),

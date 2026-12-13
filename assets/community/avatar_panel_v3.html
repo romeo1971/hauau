@@ -368,6 +368,7 @@
       position: relative;
       animation: feedSheetSlideUp 0.28s cubic-bezier(0.4, 0, 0.2, 1) forwards;
     }
+    #overlayComments.prepared .sheet.sheet-comments { animation: none; }
     #overlayComments .comments-sheet-handle {
       position: absolute;
       top: 8px;
@@ -438,6 +439,12 @@
     #overlayComments .ig-comment.is-reply {
       padding-left: 36px;
       grid-template-columns: 28px 1fr 36px;
+    }
+    #overlayComments .ig-comment-body[aria-busy] {
+      grid-column: 2;
+      min-height: 60px;
+      background: linear-gradient(#eee 0 0) 0 6px / 28% 10px no-repeat,
+                  linear-gradient(#eee 0 0) 0 22px / 60% 10px no-repeat;
     }
     #overlayComments .ig-comment-avatar {
       width: 36px;
@@ -1383,7 +1390,7 @@ function expandedThreads(list) {
 }
 // Only send confirmed comment IDs that actually intersect the reading area.
 // The footer covers the bottom of the scroll container.
-let nameObserver, footerObserver, nameTimer, lastVisible = '';
+let nameObserver, footerObserver, nameTimer, lastVisible = new Set();
 function stopObservingNames() {
   nameObserver?.disconnect();
   footerObserver?.disconnect();
@@ -1393,7 +1400,7 @@ function stopObservingNames() {
 function observeNames(block) {
   stopObservingNames();
   const list = block.querySelector('[data-comments-list]');
-  if (!list || overlay.hidden || !state.rows?.length) { lastVisible = ''; return; }
+  if (!list || overlay.hidden || !state.rows?.length) { lastVisible.clear(); return; }
   const footer = block.querySelector('.ig-footer');
   const confirmed = new Set(state.rows.map(row => row.id));
   function watch() {
@@ -1412,15 +1419,17 @@ function observeNames(block) {
       nameTimer = setTimeout(() => {
         if (observer !== nameObserver || overlay.hidden) return;
         const ids = [...visible].sort();
-        const key = ids.join(',');
-        if (key === lastVisible) return;
-        lastVisible = key;
+        // A resolved name can push a row below the fold. A smaller subset
+        // contains no new names to resolve.
+        const added = ids.some(id => !lastVisible.has(id));
+        lastVisible = new Set(ids);
+        if (!added) return;
         const message = JSON.stringify({action:'visibleComments',request:0,ids,
           version:state.discussionVersion,viewId:state.nameView});
         if (window.flutter_inappwebview) window.flutter_inappwebview.callHandler('community',message);
         else parent.postMessage(message,'*');
       }, 45);
-    }, {root:list, rootMargin:'0px 0px -'+covered+'px 0px', threshold:[0,0.001]});
+    }, {root:list, rootMargin:'0px 0px '+(160-covered)+'px 0px', threshold:[0,0.001]});
     for (const row of list.querySelectorAll('[data-comment-id]')) {
       if (confirmed.has(row.dataset.commentId)) observer.observe(row);
     }
@@ -1461,6 +1470,14 @@ function renderCommentsInto(block,entryId,restore) {
   function commentItemHtml(doc, isReply, threadRootId) {
     var composeEnabled = block.getAttribute('data-comments-compose-enabled') !== '0';
     var d = doc.data || {};
+    // Keep an observable row for cold or newly expanded comments. Never paint
+    // the text with an empty author while the profile batch is outstanding.
+    if (d.namePending != null) {
+      const content = d.namePending
+        ? '<div class="ig-comment-body" aria-busy="true"></div>'
+        : '<div class="err" style="grid-column:1/-1">'+esc(tr('commentsUnavailable'))+'</div>';
+      return '<div class="ig-comment'+(isReply?' is-reply':'')+'" data-comment-id="'+esc(doc.id)+'">'+content+'</div>';
+    }
     var name = commentAuthor(d);
     var comment = String(d.comment || '').trim();
     if (d.replyToName != null) comment = '@' + (d.replyToName || tr('commentAnonymous')) + ' ' + comment;
@@ -1906,7 +1923,7 @@ function update(next) {
     next.discussionVersion !== state.discussionVersion || !state.visible);
   if (entering || !next.open || !next.visible || !next.signedIn) {
     stopObservingNames();
-    lastVisible = '';
+    lastVisible.clear();
   }
   if (next.open && state.open && state.discussionVersion !== next.discussionVersion) {
     staged.clear();
@@ -1937,12 +1954,14 @@ function update(next) {
   rail.hidden=!!state.panel;
   updateShare();
   if(!rail.hidden) paintFeedRail(rail, state);
+  if (entering) overlay.classList.toggle('prepared', state.preparedComments === true);
   overlay.hidden=!state.open || !state.visible;
   overlay.setAttribute('aria-hidden',String(overlay.hidden));
   if(!state.visible || !currentUserUid){body.replaceChildren();shape='';previousRows='';staged.clear();readCommentView=null;return;}
   if(overlay.hidden) return;
   const layout=JSON.stringify([currentUserUid,state.compose,state.lang]);
   const rebuild=layout!==shape;
+  const view = rebuild && !entering && state.open ? readCommentView?.() : null;
   if(rebuild){
     shape=layout;previousRows='';
     body.innerHTML=commentsBlockHtml('entry',false,{composeEnabled:state.compose});
@@ -1956,10 +1975,13 @@ function update(next) {
       ? tr('commentTextPlaceholderFor').replace('{name}', () => author)
       : tr('commentTextPlaceholder');
   }
-  const signature=JSON.stringify([state.rows,state.local,state.likes,state.commentHearts,state.reports,state.more,state.readError]);
+  const signature=JSON.stringify([state.rows,state.local,state.likes,state.commentHearts,state.reports,state.more,state.readError,state.ready]);
   if(signature!==previousRows) {
     previousRows=signature;
-    renderCommentsInto(body.querySelector('[data-comments-entry-id]'),'entry',rebuild ? state.view : null);
+    renderCommentsInto(body.querySelector('[data-comments-entry-id]'),'entry',rebuild ? (view ?? state.view) : null);
+    if (state.ready === false) {
+      for (const button of body.querySelectorAll('button:not([data-toggle-replies])')) button.disabled = true;
+    }
   } else if (entering) observeNames(body.querySelector('[data-comments-entry-id]'));
 }
 const initialState = document.getElementById('hauau-start-state');

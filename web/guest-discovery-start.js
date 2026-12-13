@@ -708,6 +708,7 @@
   function releasePlayer(keep = false) {
     if (!reloadPlayer) return;
     const video = reloadPlayer;
+    delete video.dataset.homeLoginVideo;
     firstFramePlayer = null;
     reloadPlayer = null;
     video.onplaying = video.onloadeddata = video.onloadedmetadata = video.onseeked = video.onerror = null;
@@ -945,6 +946,48 @@
           Array.isArray(saved.cards) && saved.cards.length <= limit) handoff = saved;
     } catch (_) {}
     api.HomeMarksViewer = () => handoff?.viewerWorker;
+    api.watchDiscussion = (login, id, epoch, limit, emit) => {
+      const row = homeRow(id);
+      if (!foreground() || !allowed() || !navigator.onLine || login !== owner ||
+          login !== window.hauauAvatarViewer?.() || row?.isPublic !== true ||
+          (row.publicationEpoch ?? 0) !== epoch || typeof MessageChannel !== 'function') return null;
+      watchRailViewer(login);
+      const reader = viewerPort;
+      if (!reader || reader.confirmed === false) return null;
+      const {port1,port2} = new MessageChannel();
+      const {uid,login:stamp} = JSON.parse(login);
+      let stopped = false;
+      const stop = (mode = 'stop') => {
+        if (stopped) return;
+        stopped = true;
+        clearTimeout(deadline);
+        window.removeEventListener('pagehide',detach);
+        reader.worker.removeEventListener('error',fail);
+        port1.postMessage(mode);
+        port1.close();
+      };
+      const detach = event => {
+        if (!event.persisted) stop(foreground() && selectedId() === id ? 'detach' : 'stop');
+      };
+      const fail = () => { if (!stopped) { stop(); emit('fallback'); } };
+      const deadline = setTimeout(fail,2500);
+      port1.onmessage = ({data}) => {
+        if (stopped) return;
+        if (login !== window.hauauAvatarViewer?.() || !allowed()) return fail();
+        if (data !== 'pending') clearTimeout(deadline);
+        emit(data);
+      };
+      port1.onmessageerror = fail;
+      reader.worker.addEventListener('error',fail);
+      window.addEventListener('pagehide',detach);
+      try {
+        reader.port.postMessage({homeComments:{project,uid,login:stamp,id,epoch,limit}},[port2]);
+      } catch (_) {
+        stop();
+        return null;
+      }
+      return () => stop();
+    };
     api.ClearHomeMarks = () => {
       marks.clear();
       handoff = null;
@@ -1719,6 +1762,7 @@
       }
       ({worker, port} = prepared || connectWorker(startupScript, upgrade?.worker || name || crypto.randomUUID()));
       preparedVideo = prepared?.video;
+      let firstLoginVideo = !!prepared;
       worker.onerror = fallback;
       port.onmessageerror = fallback;
       port.onmessage = ({data}) => {
@@ -1815,7 +1859,13 @@
           if ((movingReload && resumeVideo(selected)) ||
               guestVideo ||
               (scope && selectedId() === selected.id && !shell()) || guestLanding()) {
-            preparePlayer(selected);
+            const player = preparePlayer(selected);
+            if (firstLoginVideo && !shell()) {
+              // This player has no visible startup cover. Flutter must attach
+              // it to its laid-out Home slot before starting playback.
+              player.dataset.homeLoginVideo = 'true';
+              firstLoginVideo = false;
+            }
           }
         } else if (mediaOwner) {
           window.hauauHeroMedia?.watch(mediaOwner, null);
@@ -2359,6 +2409,7 @@
     visibleScope() === id && login === memberLogin() ? visits.get(id)?.ReadySwipePhoto(login,url) : null;
   window.hauauFavoriteSwipePreview = (id, slot, login, photos, handoffPhoto) =>
     login && login === memberLogin() ? visit(id).SwipePreview(slot, login, photos, handoffPhoto) : null;
+  window.hauauWatchHomeComments = (...args) => visits.get('/home')?.watchDiscussion?.(...args) ?? null;
   window.hauauPresentAvatarRail = (id, login, value) => {
     const owned = window.hauauOwnerPhoto?.rail?.(id, login, value);
     if (owned) return owned;

@@ -1242,6 +1242,39 @@ void rememberGuestClip(String id, String url, {String? scope}) {
   }
 }
 
+@JS('hauauWatchHomeComments')
+external JSFunction? _watchHomeComments(
+  JSString login,
+  JSString id,
+  JSNumber epoch,
+  JSNumber limit,
+  JSFunction emit,
+);
+
+Stream<String>? watchHomeComments(
+  String login,
+  String id,
+  int epoch,
+  int limit,
+) {
+  if (!globalContext.has('hauauWatchHomeComments')) return null;
+  final events = StreamController<String>();
+  final stop = _watchHomeComments(
+    login.toJS,
+    id.toJS,
+    epoch.toJS,
+    limit.toJS,
+    ((JSString event) {
+      if (events.isClosed) return;
+      events.add(event.toDart);
+      if (event.toDart == 'fallback') events.close();
+    }).toJS,
+  );
+  if (stop == null) return null;
+  events.onCancel = () => stop.callAsFunction();
+  return events.stream;
+}
+
 Stream<bool>? watchGuestFeed(String project, [String? avatar]) {
   if (!globalContext.has('hauauGuestWatch')) return null;
   final events = StreamController<bool>();
