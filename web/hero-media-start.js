@@ -92,7 +92,7 @@
         !!avatarPlayback.read(config,id,avatarPlayback.login(config.options.projectId));
       if (route === '#/explore') {
         const project = config.options.projectId;
-        if (!sessionStorage.getItem('hauau.guest.discovery.v1.' + project + '.tab')) return false;
+        if (!sessionStorage.getItem('hauau.guest.discovery.v1.' + project + '.tab.public')) return false;
         const login = avatarPlayback.login(project);
         if (!login) {
           const saved = avatarPlayback.read(config, '', null);
@@ -129,9 +129,9 @@
     }
     mediaReload = navType === 'reload' && !waitingFavorites && !waitingOwnerRows &&
       (window.hauauPrivateGalleryStart?.pending || avatarStartupScope() || window.hauauOwnerPhoto?.returning() || route === '#/explore');
-    // Keep a fast reload seamless, but never block the whole Home document
+    // Keep a fast reload seamless, but never block the whole feed
     // on a remote directory check or a stalled decoder. Media stays gated.
-    if (mediaReload && avatarStartupScope() === '/home' && !home?.pending &&
+    if (mediaReload && (avatarStartupScope() === '/home' || route === '#/explore') && !home?.pending &&
         !home?.homeFrame && !window.privateHomeAvatar?.()) {
       homePaintDeadline = setTimeout(releasePaint, 500);
     }

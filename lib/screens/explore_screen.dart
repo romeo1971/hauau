@@ -677,7 +677,7 @@ class ExploreScreenState extends State<ExploreScreen> {
     _visibleSwipe.value = null;
     _incomingHomeAvatar = null;
     _socialOverlayUrl = null;
-    _panelAvatarId = null;
+    _activePanel = null;
     _pendingHomeId = id;
     // A previous wheel glide may still belong to the offstage pager.
     // Resolve the ID again at layout if a grant has changed the order.
@@ -1127,7 +1127,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   final Map<String, String?> _currentImage =
       {}; // avatarId -> current image URL
   String? _socialOverlayUrl; // aktives iFrame
-  String? _panelAvatarId;
+  ({String avatarId, bool pausesVideo})? _activePanel;
   String? _fanclubAvatarId;
 
   // LRU Cache: Behalte letzte 5 Avatare im Speicher
@@ -1309,7 +1309,7 @@ class ExploreScreenState extends State<ExploreScreen> {
     closePrivate();
     _keptChatId = null;
     _privateDrafts.clear();
-    _panelAvatarId = null;
+    _activePanel = null;
     _favoriteChanges?.cancel();
     final session = user == null ? null : OwnerStartSession.forOwner(user.uid);
     _favorites.bind(user);
@@ -1883,7 +1883,7 @@ class ExploreScreenState extends State<ExploreScreen> {
     _prepareTimeline(null);
     _timelines.clear();
     _chatExpiry.cancel();
-    _panelAvatarId = null;
+    _activePanel = null;
     _restoreAvatarId ??= _currentAvatarId;
     _currentAvatarId = null;
     _cachedAvatars = [];
@@ -2597,7 +2597,7 @@ class ExploreScreenState extends State<ExploreScreen> {
               }
               if (_photoBeforeVideo?.id != avatarId) _photoBeforeVideo = null;
             }
-            _panelAvatarId = null;
+            _activePanel = null;
             _currentAvatarId = avatarId;
             _circleNav.value = _signedIn && _cachedAvatars[index].hasCircles
                 ? avatarId
@@ -2680,7 +2680,7 @@ class ExploreScreenState extends State<ExploreScreen> {
               alignment: Alignment.bottomCenter,
               child: CircleNavigation(avatar: _localCircleAvatar),
             ),
-            if (!_privateOpen && _panelAvatarId == null && !_searchOpen)
+            if (!_privateOpen && _activePanel == null && !_searchOpen)
               PositionedDirectional(
                 start: 0,
                 top: 0,
@@ -2710,7 +2710,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         fit: StackFit.expand,
         children: [
           directory,
-          if (_panelAvatarId == null && !_searchOpen)
+          if (_activePanel == null && !_searchOpen)
             PositionedDirectional(
               top: 0,
               start: 0,
@@ -2771,7 +2771,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   }) => Stack(
     fit: StackFit.expand,
     children: [
-      ExcludeSemantics(excluding: _panelAvatarId != null, child: content),
+      ExcludeSemantics(excluding: _activePanel != null, child: content),
       if (_socialOverlayUrl == null)
         Builder(
           builder: (feedContext) {
@@ -2870,9 +2870,13 @@ class ExploreScreenState extends State<ExploreScreen> {
                 web.reattachComposerVideo(current.id, _heroUrl(current));
               }
             },
-      onPanel: (open) {
+      onPanel: (panel) {
         if (mounted && (grant != null || _currentAvatarId == current.id)) {
-          setState(() => _panelAvatarId = open ? current.id : null);
+          setState(() {
+            _activePanel = panel == null
+                ? null
+                : (avatarId: current.id, pausesVideo: panel != 'caption');
+          });
         }
       },
     );

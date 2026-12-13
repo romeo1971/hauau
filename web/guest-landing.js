@@ -56,6 +56,8 @@
         state.dispatch(action);
       } else if (!state.pending) {
         state.pending = action;
+        // A click can precede Flutter's first frame. Acknowledge it immediately.
+        if (action === 'discover') control.setAttribute('aria-busy', 'true');
       }
     });
     return page;
@@ -81,7 +83,13 @@
     if (state.pending) {
       const action = state.pending;
       state.pending = null;
-      queueMicrotask(() => { if (page.isConnected && !page.inert) dispatch(action); });
+      queueMicrotask(() => {
+        // Flutter can be moving the landing page into its slot on first click.
+        if (action === 'discover') {
+          page.querySelector('[data-action="discover"]').removeAttribute('aria-busy');
+        } else if (!page.isConnected) return;
+        if (!page.inert) dispatch(action);
+      });
     }
     return page;
   };

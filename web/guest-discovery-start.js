@@ -253,7 +253,7 @@
   function workerUrl(scope) {
     const url = new URL('guest-discovery-worker.js', document.baseURI);
     url.searchParams.set('sdk', binding.sdk);
-    url.searchParams.set('protocol', !scope ? 'guest-photos-v2' : 'playback-v2');
+    url.searchParams.set('protocol', !scope ? 'guest-public-v3' : 'playback-v2');
     if (scope === '/home') url.searchParams.set('home', homeWorkerProtocol);
     else if (scope) url.searchParams.set('avatar', scope);
     return url;
@@ -607,8 +607,8 @@
   const guestReload = !scope && navType === 'reload' && avatarRoute() && !account();
   const coldGuest = !scope && navType === 'navigate' && avatarRoute() && !account();
   const movingReload = (!!scope && scope === initialScope && navType === 'reload') || guestReload;
-  const guestLanding = () => !scope &&
-    ['', '#', '#/'].includes(location.hash) && !returningOwnerShell;
+  const guestLanding = () => !scope && !owner &&
+    ['', '#', '#/', '#/home'].includes(location.hash.split('?')[0]) && !account() && !memberLogin();
   const backToFeed = navType === 'back_forward' && location.hash.split('?')[0] === '#/explore';
   const restoring = navType === 'reload' || backToFeed;
   function resumeVideo(row) {
@@ -754,9 +754,7 @@
     return state?.active?.page.items.find(item => item.id === id) || nextPage?.page.items.find(item => item.id === id);
   }
   api.NoteUpcomingClip = (id,url) => {
-    const openingDiscovery = !scope && !owner && !account() && !memberLogin() &&
-      (guestLanding() || location.hash.split('?')[0] === '#/home');
-    if (!state?.revision || !(foreground() || preparingHome()) || !(guestDirectory() || openingDiscovery ||
+    if (!state?.revision || !(foreground() || preparingHome()) || !(guestDirectory() || guestLanding() ||
         (memberHome && owner && owner === memberLogin()))) return;
     const row = homeRow(id);
     prepareHomePortrait(row);
@@ -815,10 +813,12 @@
     if (memberHome && state?.active && (foreground() || preparingHome())) {
       for (const row of neighborRows(state.selected,state.active)) prepareHomePortrait(row);
     }
-    if (!memberHome || !state?.active || !state.revision || !(foreground() || preparingHome()) ||
-        !owner || owner !== account() || document.querySelector('flutter-view')) return;
-    // Before Flutter mounts, an early Home swipe can go in either direction.
-    const rows = neighborRows(state.selected,state.active).filter(row => row.feedVideoUrl);
+    if (!state?.active || !(foreground() || preparingHome())) return;
+    const landing = guestLanding();
+    if (!landing && (!memberHome || !state.revision || !owner || owner !== account() || document.querySelector('flutter-view'))) return;
+    // The landing and the swipe feed use the very same paused video elements.
+    const neighbors = neighborRows(state.selected,state.active);
+    const rows = neighbors.filter(row => row.feedVideoUrl && (!landing || resumeVideo(row)));
     for (const [id,video] of preparedNeighbors) {
       if (state.selected === id && homeRow(id)?.feedVideoUrl === video.dataset.source) continue;
       if (rows.some(row => row.id === id && row.feedVideoUrl === video.dataset.source)) continue;
@@ -1294,6 +1294,7 @@
     if (state?.revision) discardFeedUpcoming(api,state.revision);
     releasePlayer();
     clearRecentVideos();
+    clearPreparedNeighbors();
   });
   if (scope) window.addEventListener('hauau-avatar-viewer', () => {
     const current = account();
@@ -1582,14 +1583,17 @@
     mediaOwner = 'guest/' + scope + '/' + version + '/' + id;
     const row = state.active?.page.items.find(item => item.id === id);
     const saved = restoredMedia(row);
+    // A guest reloading in photo mode also needs a seekable video response.
+    const resuming = (saved?.video === url && saved.seconds > 0) ||
+      (guestReload && saved?.photos === true && saved.pausedClip?.url === url && saved.pausedClip.seconds > 0);
     window.hauauHeroMedia?.watch(mediaOwner, url, blob => {
       port?.postMessage({type:'clipBytes', version, id, url, blob});
       if (successor?.revision === state?.revision && successor.id === id) {
         successor.port.postMessage({type:'clipBytes',version:successor.version,id,url,blob});
       }
-    }, !!(scope || backToFeed || guestReload) && saved?.video === url && saved.seconds > 0,
+    }, !!(scope || backToFeed || guestReload) && resuming,
       !!scope && previousClip?.revision === state.revision && previousClip.url === url,
-      movingReload && saved?.video === url && saved.seconds > 0);
+      movingReload && resuming);
   }
   function disconnect(returningFromShare = false) {
     if (state?.revision) discardFeedUpcoming(api,state.revision);
@@ -1692,7 +1696,7 @@
           earlyImage.src = early;
           earlyImage.decode().catch(() => {});
         }
-        const tabKey = key + '.tab' + (memberHome ? '.' + homeWorkerProtocol + '.' + owner : '');
+        const tabKey = key + '.tab' + (memberHome ? '.' + homeWorkerProtocol + '.' + owner : !scope ? '.public' : '');
         if (memberHome && loginFeed && !saved) {
           prepared = loginFeed;
           loginFeed = null;
@@ -1768,6 +1772,17 @@
         }
         state = data;
         const selected = data.active?.page.items.find(row => row.id === data.selected);
+        // Before Flutter mounts, start the same public cover requests it will
+        // decode. The worker already fetches the selected card's portrait.
+        if (selected && !hadResult && guestLanding() && !document.querySelector('flutter-view')) {
+          for (const neighbor of neighborRows(selected.id, data.active)) {
+            const url = publicPortraitUrl(neighbor);
+            if (!url) continue;
+            const image = new Image();
+            image.crossOrigin = 'anonymous';
+            image.src = url;
+          }
+        }
         if (pendingHomeMedia && !matchesHomeMedia(pendingHomeMedia, selected)) pendingHomeMedia = null;
         if (upgrade && !successor && selected?.feedVideoUrl && data.revision) {
           // Prime the build-independent owner after the old one confirms publication.
@@ -2119,7 +2134,7 @@
   try {
     if (!restoring && !scope) {
       store(null);
-      sessionStorage.removeItem(key + '.tab');
+      sessionStorage.removeItem(key + '.tab.public');
     }
     if (avatarRoute() || (foreground() && guestLanding()) || (memberHome && loginFeed)) open();
   } catch (_) {}

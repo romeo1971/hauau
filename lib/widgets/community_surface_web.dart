@@ -178,6 +178,12 @@ class _SurfaceState extends State<CommunitySurface> {
     if (pending == null) return;
     final current = jsonDecode(widget.state) as Map;
     final intent = jsonDecode(pending) as Map;
+    // An early guest tap needs the translations when the sign-in form opens.
+    if (intent['action'] == 'login' &&
+        intent['reason'] != 'heart' &&
+        current['loginPromptReady'] == false) {
+      return;
+    }
     if (intent['action'] == 'heart' && intent['liked'] == null) {
       final shown = jsonDecode(_presentedState(widget.state)) as Map;
       if ((shown['heartKnown'] ?? shown['heartConfirmed']) != true ||
@@ -252,6 +258,10 @@ class _SurfaceState extends State<CommunitySurface> {
       return;
     }
     if (action == 'like' && state['pendingHeart'] != null) return;
+    if (!signed && action == 'comments' && state['loginPromptReady'] == false) {
+      _pending ??= '{"action":"login","request":-1}';
+      return;
+    }
     if (signed &&
         action != 'favorite' &&
         action != 'like' &&

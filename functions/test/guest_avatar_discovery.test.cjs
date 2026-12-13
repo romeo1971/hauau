@@ -29,6 +29,8 @@ test('guest discovery wraps once, respects publication and serves five cards per
   assert.deepEqual((await memberPage(home.next)).items.map(card => card.id), Array.from('FGHIJ'));
   const third = await memberPage('J');
   assert.deepEqual(third.items.find(card=>card.id==='K'),{id:'K',isPublic:false,guestVisible:true});
+  const legacyDiscovery = await getPublicAvatars.run({data:{discoverFrom:'J',guestGalleries:true}});
+  assert.ok(legacyDiscovery.items.every(card => card.isPublic === true && card.id !== 'K'));
   await db.doc('avatars/K/privateAccess/password').set({hash:'protected-fixture'});
   assert.equal((await memberPage('J')).items.some(card=>card.id==='K'),false);
   const first = await discover('E');
@@ -54,7 +56,7 @@ test('guest discovery wraps once, respects publication and serves five cards per
   assert.ok(!(await discover('E')).items.some(card => card.id === 'F'));
 });
 
-test('empty discovery pages stop at the scan budget and continue in order across the guest pivot', async () => {
+test('only Home includes passwordless galleries, even with a legacy discovery cursor', async () => {
   const db = admin.firestore();
   const id = number => '0-sparse-' + String(number).padStart(2, '0');
   const seed = db.batch();
@@ -68,21 +70,22 @@ test('empty discovery pages stop at the scan budget and continue in order across
   const guest = after => getPublicAvatars.run({data:{discoverFrom:'Z',guestGalleries:true,after}});
   const home = after => getPublicAvatars.run({data:{memberHome:true,after}});
   const ids = result => result.items.map(card => card.id);
-  for (const read of [guest,home]) {
-    const empty = await read();
-    assert.deepEqual(empty,{items:[],next:id(15)});
-    const legacy = await read(empty.next);
-    assert.deepEqual(legacy,{items:[{id:id(18),isPublic:false,guestVisible:true}],next:id(20)});
-    const released = await read(legacy.next);
-    assert.deepEqual(ids(released),[id(22)]);
-    assert.equal(released.next,id(25));
-  }
+  const empty = await home();
+  assert.deepEqual(empty,{items:[],next:id(15)});
+  const legacy = await home(empty.next);
+  assert.deepEqual(legacy,{items:[{id:id(18),isPublic:false,guestVisible:true}],next:id(20)});
+  const released = await home(legacy.next);
+  assert.deepEqual(ids(released),[id(22)]);
+  assert.equal(released.next,id(25));
   const continued = await guest(id(7)); // A cursor issued by an older, single-page reader.
-  assert.deepEqual(ids(continued),[id(18),id(22)]);
-  assert.equal(continued.next,id(22));
+  assert.equal(continued.items[0].id,id(22));
+  assert.equal(continued.items.length,5);
+  assert.ok(continued.items.every(card=>card.isPublic === true));
+  assert.equal(continued.next,continued.items.at(-1).id);
   const secret = db.doc('avatars/'+id(18)+'/privateAccess/password');
   await secret.set({hash:'now-protected'});
-  for (const read of [guest,home]) assert.deepEqual(ids(await read(id(15))),[id(22)]);
+  assert.deepEqual(ids(await home(id(15))),[id(22)]);
+  assert.deepEqual(ids(await guest(id(15))),ids(continued));
   await secret.delete();
   const wrapped = [];
   let after;
@@ -92,6 +95,6 @@ test('empty discovery pages stop at the scan budget and continue in order across
     wrapped.push(...ids(result));
     after = result.next;
   } while (after);
-  assert.deepEqual(wrapped.filter(value => value.startsWith('0-sparse-')),[id(22),id(18)]);
+  assert.deepEqual(wrapped.filter(value => value.startsWith('0-sparse-')),[id(22)]);
   assert.equal(wrapped.length,new Set(wrapped).size);
 });

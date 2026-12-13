@@ -74,7 +74,9 @@ extension _ExploreAvatarCard on ExploreScreenState {
     bool showVideo,
   })
   _buildAvatarPage(AvatarData avatar, {PrivateAvatarFeed? grant}) {
-    final panelOpen = _panelAvatarId == avatar.id;
+    final panel = _activePanel;
+    final panelOpen = panel != null && panel.avatarId == avatar.id;
+    final pauseForPanel = panelOpen && panel.pausesVideo;
     final photos = grant?.photos ?? _showsPhotos(avatar);
     final current = _currentAvatarId == avatar.id;
     final visit =
@@ -146,7 +148,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
           ModalRoute.isCurrentOf(context) != true ||
           _privateOpen ||
           _searchOpen ||
-          _panelAvatarId != null) {
+          _activePanel != null) {
         return;
       }
       final tab = HomeTabBar.routes.indexOf(action);
@@ -207,7 +209,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
         _incomingHomeAvatar == avatar.id;
     if ((current || homeSwipe || (swipeFeed && mediaReady && !photos)) &&
         visible &&
-        !panelOpen &&
+        !pauseForPanel &&
         !liveVoiceChat &&
         grant == null &&
         avatar.hasFeedVideo &&
@@ -295,7 +297,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                     ModalRoute.isCurrentOf(context) != true ||
                     (!settled && _privateOpen) ||
                     _searchOpen ||
-                    _panelAvatarId != null) {
+                    _activePanel != null) {
                   return;
                 }
                 if (action != 'photos' && action != 'video') {
@@ -361,11 +363,16 @@ extension _ExploreAvatarCard on ExploreScreenState {
                         discovery?.portrait(avatar, portrait) ?? portrait;
                     return Image.network(
                       source,
-                      key: ValueKey((avatar.id, avatar.publicationEpoch, source)),
+                      key: ValueKey((
+                        avatar.id,
+                        avatar.publicationEpoch,
+                        source,
+                      )),
                       fit: BoxFit.cover,
                       errorBuilder: (_, _, _) => _openingPortrait(),
                     );
                   }
+
                   final ownerPhoto =
                       widget.ownerPreview &&
                       avatar.isPublic != true &&
@@ -428,7 +435,9 @@ extension _ExploreAvatarCard on ExploreScreenState {
                             if (frame == null && !synchronous) {
                               // Keep the original in the same Image during a
                               // source handoff. Portraits belong to list slots.
-                              if (discovery != null && photos) return child;
+                              if (discovery != null && photos && !guestFeed) {
+                                return child;
+                              }
                               return placeholder();
                             }
                             if (private && visible)
@@ -472,7 +481,8 @@ extension _ExploreAvatarCard on ExploreScreenState {
                     ],
                   );
                   final heroFallback =
-                      (widget.inHomeNavigation ||
+                      !guestFeed &&
+                          (widget.inHomeNavigation ||
                               widget.publicEntry ||
                               (kIsWeb && _guestVisit != null)) &&
                           widget.ownerCard == null &&
@@ -480,9 +490,9 @@ extension _ExploreAvatarCard on ExploreScreenState {
                           !private
                       ? Offstage(
                           offstage:
-                              !photos &&
-                              !identical(_photoBeforeVideo, avatar),
-                          child: photos ||
+                              !photos && !identical(_photoBeforeVideo, avatar),
+                          child:
+                              photos ||
                                   (swipeFeed && avatar.isPublic == true) ||
                                   (visible && (current || homeSwipe))
                               ? photo
@@ -492,7 +502,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                   final paused =
                       (!current && !homeSwipe) ||
                       waitingForPhoto ||
-                      panelOpen ||
+                      pauseForPanel ||
                       _fanclubAvatarId == avatar.id;
                   bool keepSwipePlayer(String url) =>
                       swipeFeed &&

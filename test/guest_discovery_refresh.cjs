@@ -123,6 +123,21 @@ test('worker restart restores the selected page only after matching the server r
   assert.equal(w.calls.pages,1);
 });
 
+test('discovery rejects private hints from both a legacy checkpoint and the server', async () => {
+  const hint = {id:'private', isPublic:false, guestVisible:true};
+  const saved = {revision:'12:0',pivot:'pivot',selected:hint.id,active:{cursor:'',page:{items:[hint]}}};
+  const w = worker((_,request) => {
+    assert.deepEqual(request,{discoverFrom:'pivot'});
+    return {items:[hint, row('public')],next:null};
+  });
+  const landing = w.open(saved);
+  w.revision(12);
+  await flush();
+  assert.equal(landing.ready().selected,'public');
+  assert.deepEqual(landing.ready().active.page.items.map(item => item.id),['public']);
+  assert.equal(w.calls.pages,1);
+});
+
 test('Home and direct reads include only server-listed passwordless gallery hints alongside public cards', async () => {
   const hint = {id:'private', isPublic:false, guestVisible:true};
   const closed = {id:'closed', isPublic:false};

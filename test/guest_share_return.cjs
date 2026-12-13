@@ -1231,6 +1231,20 @@ test('signed-out discovery preloads on the guest landing and resumes the decoder
   assert.equal(reload.img.hidden, true);
 });
 
+test('landing warms five random public players once and Explore adopts the same elements', () => {
+  const guest = visit('navigate',{guestHome:true});
+  const items = Array.from('ABCDE', id => ({...row,id,feedVideoUrl:'https://example.test/'+id+'.mp4'}));
+  const state = {...confirmed,selected:'A',active:{cursor:'',page:{items,next:null}}};
+  guest.confirm(state);
+  guest.confirm(state);
+  assert.equal(guest.videos.length,5);
+  guest.location.hash = '#/explore';
+  for (const [i,card] of items.entries()) {
+    assert.equal(guest.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl),guest.videos[i]);
+  }
+  assert.equal(guest.videos.length,5);
+});
+
 test('guest discovery adopts the public neighbor warmed on the landing page before its first swipe', () => {
   const guest = visit('navigate',{guestHome:true});
   const neighbor = {...row,id:'neighbor'};

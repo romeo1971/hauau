@@ -488,6 +488,7 @@ class _MemberPasswordDialog extends StatefulWidget {
 
 class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
   String draft = '';
+  bool passwordVisible = false;
   String? version;
   Object? error;
   bool saving = false;
@@ -557,11 +558,25 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
           children: [
             TextField(
               autofocus: true,
-              obscureText: true,
+              obscureText: !passwordVisible,
+              autocorrect: false,
+              enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
               enabled: !saving,
               onChanged: (value) => draft = value,
               decoration: InputDecoration(
                 hintText: loc.t('access.optionalPassword'),
+                hintMaxLines: 2,
+                suffixIcon: IconButton(
+                  tooltip: loc.t('auth.password'),
+                  isSelected: passwordVisible,
+                  icon: const Icon(Icons.visibility_outlined),
+                  selectedIcon: const Icon(Icons.visibility_off_outlined),
+                  onPressed: saving
+                      ? null
+                      : () =>
+                            setState(() => passwordVisible = !passwordVisible),
+                ),
               ),
             ),
             if (error != null)

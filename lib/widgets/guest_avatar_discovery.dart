@@ -204,7 +204,7 @@ class GuestAvatarDiscovery {
     }
     final selected = cards.indexWhere((card) => card.id == avatarId);
     final index = selected < 0 ? 0 : selected;
-    final next = cards.skip(index).take(feedWindow ? 1 : 5);
+    final next = cards.skip(index).take(feedWindow ? 1 : feedHeroCardCount);
     final urls = next
         .map((card) => card.setupPhotoUrl)
         .whereType<String>()
@@ -216,7 +216,9 @@ class GuestAvatarDiscovery {
               ? restored
               : card.imageUrls.firstOrNull)
         : null;
-    if (card.isPublic == true && !feedWindow) urls.addAll(card.imageUrls);
+    if (directAvatar != null && card.isPublic == true && !feedWindow) {
+      urls.addAll(card.imageUrls);
+    }
     if (galleryPhoto != null) urls.add(galleryPhoto);
     _posters.retainAll(urls);
     for (final url in urls) {
@@ -282,12 +284,6 @@ class GuestAvatarDiscovery {
         }).ignore();
       }
     }
-  }
-
-  Future<void> readyForEntry(BuildContext context) async {
-    // prepare() is already warming the images independently of navigation.
-    if (pages.initialData?.isNotEmpty == true) return;
-    await pages.results.firstWhere((rows) => rows != null);
   }
 
   void dispose() {

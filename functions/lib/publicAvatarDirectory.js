@@ -232,9 +232,8 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
             throw new https_1.HttpsError('invalid-argument', 'Invalid discovery cursor.');
         }
         const db = admin.firestore();
-        const avatars = db.collection('avatars');
-        const includeGuestGalleries = data.guestGalleries === true;
-        const directory = (includeGuestGalleries ? avatars : avatars.where('isPublic', '==', true))
+        // Random discovery is public-only, including requests from older clients.
+        const directory = db.collection('avatars').where('isPublic', '==', true)
             .select(...displayFields).orderBy(firestore_1.FieldPath.documentId());
         const size = 5;
         return skipEmptyDiscoveryPages(after, async (cursor) => {
@@ -245,12 +244,7 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
             if (!wrapped && docs.length < size) {
                 docs.push(...(await directory.endAt(discoverFrom).limit(size - docs.length).get()).docs);
             }
-            const openGalleries = includeGuestGalleries ? await openGalleryIds(docs, uid) : new Set();
             const items = docs.map(doc => {
-                // Only a reference goes to the directory cache. The gallery authorizes
-                // the actual profile and every media request against the current password.
-                if (openGalleries.has(doc.id))
-                    return galleryReference(doc);
                 if (!(0, avatarPublication_1.isLiveAvatar)(doc))
                     return null;
                 const profile = projectPublicAvatar(doc.id, doc.data(), true);

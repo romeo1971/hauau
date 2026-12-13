@@ -412,7 +412,6 @@ class PublicAvatarService {
       'after': ?after,
       'search': ?search,
       'discoverFrom': ?discoverFrom,
-      if (discoverFrom != null) 'guestGalleries': true,
       if (playback) 'playback': true,
       if (feedVideo) 'feedVideo': true,
       if (favorite) 'favorite': true,
@@ -523,7 +522,8 @@ class PublicAvatarService {
 
     List<AvatarData> browserCards(Map<String, dynamic> page) => [
       for (final row in page['items'] as List)
-        card(_normalizeProfile(Map<String, dynamic>.from(row as Map))),
+        if (start == null || row['isPublic'] == true)
+          card(_normalizeProfile(Map<String, dynamic>.from(row as Map))),
     ];
     return PublicAvatarPages(
       changes,
@@ -538,7 +538,10 @@ class PublicAvatarService {
           after: after,
           memberHome: memberHome,
         );
-        final cards = page.items.map(card).toList();
+        final cards = [
+          for (final row in page.items)
+            if (start == null || row['isPublic'] == true) card(row),
+        ];
         if (start != null) cards.shuffle();
         return (items: cards, next: page.next);
       },

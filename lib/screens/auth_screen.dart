@@ -59,23 +59,11 @@ class _AuthScreenState extends State<AuthScreen> {
   bool _inDiscovery = false;
 
   Future<void> _openDiscovery() async {
-    if (_inDiscovery) return;
+    if (_inDiscovery || ModalRoute.isCurrentOf(context) != true) return;
     _inDiscovery = true;
     try {
-      final visit = _discovery;
-      if (visit != null) {
-        try {
-          await visit.readyForEntry(context);
-        } catch (_) {
-          // The feed exposes its normal retry action if the directory failed.
-        }
-      }
-      if (!mounted ||
-          visit != _discovery ||
-          ModalRoute.isCurrentOf(context) != true) {
-        return;
-      }
-      await Navigator.pushNamed(context, '/explore', arguments: visit);
+      // Explore adopts the landing page's in-flight request or its ready cards.
+      await Navigator.pushNamed(context, '/explore', arguments: _discovery);
     } finally {
       _inDiscovery = false;
     }

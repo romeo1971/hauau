@@ -63,25 +63,6 @@ void _error(BuildContext context, Object e) {
   );
 }
 
-Future<void> _login(BuildContext context, {bool forHeart = false}) async {
-  if (forHeart) {
-    if (ModalRoute.isCurrentOf(context) == false) return;
-    await Navigator.of(
-      context,
-    ).pushNamed('/sign-in', arguments: AuthScreen.votePrompt);
-    return;
-  }
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      content: Text(_label(context, 'campaign.signIn')),
-      action: SnackBarAction(
-        label: _label(context, 'campaignShop.signIn'),
-        onPressed: () => Navigator.of(context).pushNamed('/sign-in'),
-      ),
-    ),
-  );
-}
-
 class CommunityActions extends StatefulWidget {
   const CommunityActions({
     super.key,
@@ -112,7 +93,7 @@ class CommunityActions extends StatefulWidget {
   final Widget? timeline, socialButton, fanclubButton;
   final Widget? whiteLabels;
   final AvatarFavoriteButton favorite;
-  final ValueChanged<bool> onPanel;
+  final ValueChanged<String?> onPanel;
   final VoidCallback? onComposerReturn;
   @override
   State<CommunityActions> createState() => _CommunityActionsState();
@@ -595,6 +576,13 @@ class _CommunityActionsState extends State<CommunityActions> {
         );
   }
 
+  Future<void> _login({bool forHeart = false}) async {
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    await Navigator.of(
+      context,
+    ).pushNamed('/sign-in', arguments: forHeart ? AuthScreen.votePrompt : null);
+  }
+
   void _showPanel(String panel) {
     if (_history != null ||
         widget.privateChat ||
@@ -610,7 +598,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         _composerReturn = null;
         if (!mounted) return;
         if (returningFromComposer && _current) widget.onComposerReturn?.call();
-        widget.onPanel(false);
+        widget.onPanel(null);
         if (!_visible) _stopDiscussion();
         setState(() {
           _open = false;
@@ -619,7 +607,7 @@ class _CommunityActionsState extends State<CommunityActions> {
       },
     );
     ModalRoute.of(context)?.addLocalHistoryEntry(_history!);
-    widget.onPanel(true);
+    widget.onPanel(panel);
     setState(() {
       _panel = panel;
       _open = panel == 'comments';
@@ -808,13 +796,13 @@ class _CommunityActionsState extends State<CommunityActions> {
             await widget.favorite.onPressed();
           }
         case 'login':
-          if (!_signed) await _login(context, forHeart: m['reason'] == 'heart');
+          if (!_signed) await _login(forHeart: m['reason'] == 'heart');
         case 'open':
           if (widget.privateChat) break;
           if (_signed) {
             _showPanel('comments');
           } else {
-            _login(context);
+            await _login();
           }
         case 'visibleComments':
           reportError = false;
@@ -909,6 +897,10 @@ class _CommunityActionsState extends State<CommunityActions> {
             }
           }
         case 'caption':
+          // Ignore delayed browser events once the sign-in form is open.
+          if (kIsWeb && !_signed && ModalRoute.of(context)?.isCurrent != true) {
+            break;
+          }
           _showPanel('caption');
         case 'more':
           if (_open && _visible && _more) {
@@ -1103,6 +1095,8 @@ class _CommunityActionsState extends State<CommunityActions> {
         '#${color.toARGB32().toRadixString(16).padLeft(8, '0').substring(2)}';
     final state = {
       'ready': !_signed || _data != null,
+      if (kIsWeb && widget.inSwipeFeed && !_signed)
+        'loginPromptReady': loc.hasLoaded(loc.activeCode),
       'privateVisitor': widget.privateVisitor,
       if (widget.publicationEpoch != null)
         'publicationEpoch': widget.publicationEpoch,

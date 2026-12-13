@@ -565,14 +565,16 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
       shell.dispatchEvent(web.Event('hauau-video-adopted'));
     } else if (shell?.hasAttribute('data-owner-avatar') == true) {
       _ownerAdopted();
-    } else if (_play &&
+    } else if (shell != null &&
+        _play &&
         _playable == true &&
-        shell?.querySelector('img[data-video-frame]:not([hidden])') == null) {
-      if (shell != null && shell.hasAttribute('data-public-avatar')) {
-        handoffAvatarStart(shell);
-      } else {
-        shell?.style.visibility = 'hidden';
+        shell.querySelector('img[data-video-frame]:not([hidden])') == null) {
+      // Guest Explore hides its cover inline, but its controls still need
+      // the same handoff as a public avatar opened directly.
+      if (!shell.hasAttribute('data-public-avatar')) {
+        shell.style.visibility = 'hidden';
       }
+      handoffAvatarStart(shell);
     }
     _sync();
     setState(() {});

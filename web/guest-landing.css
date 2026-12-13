@@ -29,6 +29,7 @@
   display:flex; align-items:center; justify-content:center; gap:8px; min-height:44px;
   width:100%; border-radius:32px; background:#95b4f7; color:#000; font-size:14px;
 }
+.hauau-guest-page [data-action=discover][aria-busy=true] { cursor:progress; opacity:.7; }
 .hauau-guest-page h1 { font-size:min(24px,5.7cqw); line-height:1.1; font-weight:300; letter-spacing:.4px; margin:24px 0 8px; }
 .hauau-guest-page p { margin:0; }
 .hauau-guest-page .guest-hint { color:#bbb; font-size:clamp(14px,3.5vw,18px); line-height:1.2; }
