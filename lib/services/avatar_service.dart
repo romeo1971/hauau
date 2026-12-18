@@ -452,11 +452,12 @@ class AvatarService {
   }
 
   // The owner list listener persists the new status with the existing portraits.
-  Future<void> updateVisibility(String id, bool visible) =>
-      _avatarsCollection.doc(id).update({
-        'isPublic': visible,
-        'updatedAt': DateTime.now().millisecondsSinceEpoch,
-      });
+  Future<void> updateVisibility(String id, bool visible) async {
+    final result = await FirebaseFunctions.instance
+        .httpsCallable('avatarAccess')
+        .call({'action': 'visibility', 'avatarId': id, 'visible': visible});
+    if (result.data['state'] != 'saved') throw StateError('Avatar unavailable');
+  }
 
   Future<void> updateGreeting(String id, String greeting) =>
       _avatarsCollection.doc(id).update({
@@ -520,60 +521,38 @@ class AvatarService {
   }
 
   /// Aktualisiere einen Avatar
-  Future<bool> updateAvatar(AvatarData avatar) async {
+  Future<bool> updateAvatar(
+    AvatarData avatar, {
+    required Set<String> fields,
+    AvatarData? previous,
+  }) async {
     try {
       final user = _auth.currentUser;
       if (user == null || avatar.userId != user.uid) return false;
       final session = OwnerStartSession.forOwner(user.uid);
 
-      final updatedAvatar = avatar.copyWith(updatedAt: DateTime.now());
-      final payload = updatedAvatar.toMap()
-        ..remove(
-          'shortBio',
-        ) // The profile editor saves this field independently.
-        ..remove('isPublic')
-        ..remove('publicationEpoch');
-
-      // Wenn greetingText geleert wurde, Feld in Firestore entfernen → Standard greift
-      try {
-        if ((updatedAvatar.greetingText != null) &&
-            updatedAvatar.greetingText!.trim().isEmpty) {
-          payload['greetingText'] = FieldValue.delete();
+      // Write only the edited leaves. Generation results, grants and media
+      // owned by other editors must survive even a stale profile snapshot.
+      final values = avatar.toMap();
+      final original = previous?.toMap();
+      Object? leaf(Map<String, dynamic> data, String path) => path
+          .split('.')
+          .fold<Object?>(data, (node, key) => node is Map ? node[key] : null);
+      final payload = <String, dynamic>{};
+      for (final field in fields) {
+        final value = leaf(values, field);
+        if (original != null) {
+          final old = leaf(original, field);
+          if (value == old ||
+              (value is List && old is List && listEquals(value, old)))
+            continue;
         }
-        // Falls das Hero-Image entfernt wurde, Feld löschen
-        if (updatedAvatar.avatarImageUrl == null ||
-            (updatedAvatar.avatarImageUrl?.isEmpty ?? true)) {
-          payload['avatarImageUrl'] = FieldValue.delete();
-        }
-        // WICHTIG: heroVideoUrl NIEMALS implizit löschen.
-        // Löschung darf nur explizit per update({'training.heroVideoUrl': FieldValue.delete()}) erfolgen.
-      } catch (_) {}
-
-      // Schutz: heroVideoUrl niemals unbeabsichtigt löschen
-      try {
-        final curSnap = await _avatarsCollection.doc(avatar.id).get();
-        final cur = curSnap.data();
-        if (cur != null) {
-          final curTraining = cur['training'] as Map<String, dynamic>?;
-          final curHero = curTraining != null
-              ? (curTraining['heroVideoUrl'] as String?)
-              : null;
-          if (payload['training'] is Map &&
-              curHero != null &&
-              curHero.isNotEmpty) {
-            final t = payload['training'] as Map<String, dynamic>;
-            // Wenn kein neuer heroVideoUrl gesetzt wurde, bestehenden Wert beibehalten
-            if (!t.containsKey('heroVideoUrl') || (t['heroVideoUrl'] == null)) {
-              t['heroVideoUrl'] = curHero;
-            }
-          }
-        }
-      } catch (_) {}
-
+        payload[field] = value ?? FieldValue.delete();
+      }
+      if (payload.isEmpty) return true;
+      payload['updatedAt'] = DateTime.now().millisecondsSinceEpoch;
       session?.invalidateList(keepPortraits: true);
-      await _avatarsCollection
-          .doc(avatar.id)
-          .set(payload, SetOptions(merge: true));
+      await _avatarsCollection.doc(avatar.id).update(payload);
 
       return true;
     } catch (e) {
@@ -645,7 +624,11 @@ class AvatarService {
         updatedAt: now,
       );
 
-      return await updateAvatar(updatedAvatar);
+      return await updateAvatar(
+        updatedAvatar,
+        previous: avatar,
+        fields: const {'imageUrls', 'videoUrls', 'textFileUrls'},
+      );
     } catch (e) {
       debugPrint('Fehler beim Hinzufügen von Medien: $e');
       return false;
@@ -839,16 +822,17 @@ class AvatarService {
       final query = _avatarsCollection
           .where('userId', isEqualTo: owner.uid)
           .where(FieldPath.documentId, whereIn: ids);
-      await for (final snapshot in query.snapshots(
-        includeMetadataChanges: true,
-      )) {
-        yield snapshot.metadata.isFromCache ||
-                snapshot.metadata.hasPendingWrites
-            ? null
-            : project(
-                snapshot.docs.map((doc) => {...doc.data(), 'id': doc.id}),
-              );
-      }
+      yield* query
+          .snapshots(includeMetadataChanges: true)
+          .map(
+            (snapshot) =>
+                snapshot.metadata.isFromCache ||
+                    snapshot.metadata.hasPendingWrites
+                ? null
+                : project(
+                    snapshot.docs.map((doc) => {...doc.data(), 'id': doc.id}),
+                  ),
+          );
     }
 
     return kIsWeb

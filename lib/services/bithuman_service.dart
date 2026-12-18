@@ -10,12 +10,18 @@ class LiveAvatarGeneration {
     dynamic data, {
     String? fallbackId,
   }) {
+    if (data['status'] == 'superseded') {
+      return const LiveAvatarGeneration('superseded', null);
+    }
     final id = data['agentId'] as String? ?? fallbackId;
     return LiveAvatarGeneration(data['status'] as String? ?? 'submitted', id);
   }
 
   bool get terminal =>
-      status == 'ready' || status == 'failed' || status == 'refunded';
+      status == 'ready' ||
+      status == 'failed' ||
+      status == 'refunded' ||
+      status == 'superseded';
 }
 
 class BitHumanService {

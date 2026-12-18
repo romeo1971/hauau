@@ -66,7 +66,12 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
     if (_filter == 'media') {
       query = query.where(
         'type',
-        whereIn: ['media_purchase', 'credit_spent', 'media_purchase_duplicate'],
+        whereIn: [
+          'media_purchase',
+          'credit_spent',
+          'media_purchase_duplicate',
+          'media_purchase_refund',
+        ],
       );
     }
     final after = _pages.last;
@@ -173,6 +178,10 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
         return Icons.credit_card;
       case app.TransactionType.creditGift:
         return Icons.card_giftcard;
+      case app.TransactionType.mediaDirectSale:
+      case app.TransactionType.mediaConnectSale:
+      case app.TransactionType.mediaDirectAdjustment:
+      case app.TransactionType.mediaConnectAdjustment:
       case app.TransactionType.walletAdjustment:
         return Icons.receipt_long;
       case app.TransactionType.sellerWithdrawal:
@@ -319,6 +328,11 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
 
   /// Transaktionskarte
   Widget _buildTransactionCard(app.Transaction transaction) {
+    final sellerCents = transaction.isSellerSale
+        ? transaction.grossCents
+        : transaction.isSellerAdjustment
+        ? transaction.sellerAdjustmentCents
+        : null;
     return Container(
       margin: const EdgeInsets.only(bottom: 16),
       decoration: BoxDecoration(
@@ -391,9 +405,11 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
-                        if (transaction.amount != null)
+                        if (sellerCents != null || transaction.amount != null)
                           Text(
-                            transaction.formattedAmount,
+                            sellerCents == null
+                                ? transaction.formattedAmount
+                                : _euro(sellerCents),
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 18,
@@ -500,10 +516,12 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
         color = Colors.blue;
         label = 'Rückerstattet';
         break;
+      case 'refund_pending':
       case 'duplicate_refund_pending':
         color = Colors.orange;
         label = 'Rückerstattung ausstehend';
         break;
+      case 'refund_review':
       case 'duplicate_review':
         color = Colors.orange;
         label = 'In Prüfung';
@@ -533,43 +551,8 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
 
   /// Zeigt Transaktions-Details
   Future<void> _showTransactionDetails(app.Transaction transaction) async {
-    // Öffne Details SOFORT, Status wird im Hintergrund aktualisiert
-    // Background fetch nur, wenn nicht bereits in Flight
-    if (transaction.hasPurchaseInvoice &&
-        !_anchorFetchInFlight.contains(transaction.id)) {
-      _anchorFetchInFlight.add(transaction.id);
-      _fns
-          .httpsCallable('getInvoiceAnchorStatus')
-          .call({'transactionId': transaction.id})
-          .then((res) async {
-            if (!_current) return;
-            final data = Map<String, dynamic>.from(res.data as Map);
-            final status = (data['status'] as String?) ?? 'unknown';
-            if (mounted) {
-              setState(() {
-                _anchorStatus[transaction.id] = status;
-                if (status == 'stamped') _anchorStamped.add(transaction.id);
-              });
-            }
-            // spiegeln
-            try {
-              final uid = FirebaseAuth.instance.currentUser?.uid;
-              if (uid == transaction.userId && _current) {
-                await FirebaseFirestore.instance
-                    .collection('users')
-                    .doc(uid)
-                    .collection('transactions')
-                    .doc(transaction.id)
-                    .set({'anchorStatus': status}, SetOptions(merge: true));
-              }
-            } catch (_) {}
-          })
-          .catchError((_) {})
-          .whenComplete(() {
-            _anchorFetchInFlight.remove(transaction.id);
-          });
-    }
-
+    // The signed-in ledger already contains the invoice number and status.
+    // Opening details must never issue a write to a financial record.
     await showDialog(
       context: context,
       builder: (context) => StreamBuilder<User?>(
@@ -624,6 +607,12 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
                       ),
                       if (transaction.amount != null)
                         _buildDetailRow('Betrag', transaction.formattedAmount),
+                      if (transaction.isSellerSale &&
+                          transaction.grossCents != null)
+                        _buildDetailRow(
+                          _transactionTitle(transaction),
+                          _euro(transaction.grossCents!),
+                        ),
                       if (transaction.reason?.isNotEmpty == true &&
                           transaction.action != 'sale_reversal' &&
                           transaction.action != 'sale_reinstated')
@@ -879,18 +868,6 @@ class _TransactionsScreenState extends State<_TransactionHistory> {
         if (status == 'stamped') _anchorStamped.add(transaction.id);
       });
       _dialogSetState?.call(() {});
-      // Persistiere Status in der Transaktion (vermeidet Flackern beim erneuten Laden)
-      try {
-        final uid = FirebaseAuth.instance.currentUser?.uid;
-        if (uid == transaction.userId && _current) {
-          await FirebaseFirestore.instance
-              .collection('users')
-              .doc(uid)
-              .collection('transactions')
-              .doc(transaction.id)
-              .set({'anchorStatus': status}, SetOptions(merge: true));
-        }
-      } catch (_) {}
       final msg = status == 'stamped'
           ? 'Echtheitsnachweis verifiziert'
           : (status == 'pending'

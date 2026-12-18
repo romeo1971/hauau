@@ -40,6 +40,7 @@ exports.refundLiveAvatar = refundLiveAvatar;
 const centWallet_1 = require("./centWallet");
 const marketWallet_1 = require("./marketWallet");
 const chatCapabilities_1 = require("./chatCapabilities");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 exports.liveAvatarCost = 250;
@@ -49,11 +50,18 @@ function generationRef(uid, id) {
     }
     return admin.firestore().collection('liveAvatarPayments').doc(uid).collection('requests').doc(id);
 }
-async function ownedAvatar(tx, uid, avatarId) {
+async function ownedAvatar(tx, uid, avatarId, operation = 'claim') {
     if (typeof avatarId !== 'string' || !avatarId || avatarId.includes('/') || ['.', '..'].includes(avatarId)) {
         throw new https_1.HttpsError('invalid-argument', 'Invalid avatar.');
     }
-    const avatar = await tx.get(admin.firestore().collection('avatars').doc(avatarId));
+    const db = admin.firestore();
+    // The reversible preflight blocks new work. Only a committed erasure can
+    // invalidate an existing result while it is being settled.
+    const deleting = operation === 'claim' ? await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) :
+        (await tx.get(db.collection('accountErasures').doc(uid))).exists;
+    if (deleting)
+        throw new https_1.HttpsError('failed-precondition', 'Account unavailable.');
+    const avatar = await tx.get(db.collection('avatars').doc(avatarId));
     if (avatar.get('userId') !== uid)
         throw new https_1.HttpsError('permission-denied', 'Avatar access denied.');
     if (avatar.get('deleting'))
@@ -83,7 +91,7 @@ async function refundLiveAvatar(tx, receipt, reason) {
         avatarId: receipt.get('avatarId'), generationRequestId: receipt.id, originalTransactionId: debitId,
         status: 'completed', createdAt: now, reason });
     tx.update(debit.ref, { status: 'refunded', refundTransactionId: refund.id });
-    tx.update(user, { redeemableCredits: admin.firestore.FieldValue.increment((_a = debit.get('earnedUsed')) !== null && _a !== void 0 ? _a : 0), ...(0, centWallet_1.walletChanges)(profile, { credits: amount, creditsSpent: -amount }) });
+    tx.update(user, (0, marketWallet_1.refundServiceFunds)(profile, amount, (_a = debit.get('earnedUsed')) !== null && _a !== void 0 ? _a : 0));
     tx.update(receipt.ref, { state: 'refunded', refundTransactionId: refund.id, refundedAt: now, reason });
     return { status: 'refunded' };
 }
@@ -134,6 +142,9 @@ exports.spendServiceCredits = (0, https_1.onCall)({ region: 'us-central1' }, asy
                 }
                 return { ok: true, remaining: previous.get('remaining') };
             }
+        }
+        else if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid)) {
+            throw new https_1.HttpsError('failed-precondition', 'Account unavailable.');
         }
         const snap = await tx.get(userRef);
         const data = snap.data() || {};

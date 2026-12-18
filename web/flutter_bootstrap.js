@@ -6,12 +6,20 @@ if (/^\d+$/.test(release) && _flutter.buildConfig.builds.some(build =>
     build.compileTarget === 'dart2js' || build.compileTarget === 'dart2wasm')) {
   document.documentElement.dataset.hauauRelease = release;
 }
-// Load the entry point from the same build as the HTML and bootstrap.
-for (const build of _flutter.buildConfig.builds) {
-  if (build.mainJsPath) build.mainJsPath += '?v=' + encodeURIComponent(release);
+// Match the preload even when only the startup scripts or labels changed.
+{
+  const config = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
+  for (const build of _flutter.buildConfig.builds) {
+    if (!build.mainJsPath) continue;
+    const version = build.mainJsPath === 'main.dart.js' && config?.build === 'release-' + release
+      ? config.entryVersion || release : release;
+    build.mainJsPath += '?v=' + encodeURIComponent(version);
+  }
 }
-if (typeof homeVideoStarting !== 'undefined' && homeVideoStarting) {
-  homeVideoStarting.then(() => _flutter.loader.load());
+const firstHomeVideo = (typeof homeVideoStarting !== 'undefined' && homeVideoStarting) ||
+  globalThis.hauauHeroMedia?.homeVideoReady;
+if (firstHomeVideo) {
+  firstHomeVideo.then(() => _flutter.loader.load());
 } else {
   _flutter.loader.load();
 }

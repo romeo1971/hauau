@@ -143,7 +143,13 @@ async function projectArtistFavorites(uid, touched = []) {
             const refs = page.map(id => db().collection('avatars').doc(id));
             const members = await tx.getAll(...refs.map(ref => ref.collection('avatarMembers').doc(uid)));
             const additions = refs.filter(ref => wanted.has(ref.id));
-            const roots = additions.length ? await tx.getAll(...additions, { fieldMask: ['userId', 'deleting'] }) : [];
+            const roots = additions.length ? await tx.getAll(...additions, { fieldMask: ['userId', 'deleting', 'deletionReceipt'] }) : [];
+            const retired = roots.filter(doc => doc.get('deleting') || doc.get('deletionReceipt')).map(doc => doc.id);
+            if (retired.length) {
+                tx.update(source, { favoriteAvatarIds: admin.firestore.FieldValue.arrayRemove(...retired) });
+                for (const id of retired)
+                    wanted.delete(id);
+            }
             const existing = new Set(roots.filter(exports.eligible).map(doc => doc.id));
             let countsChanged = false;
             for (const [index, id] of page.entries()) {

@@ -59,30 +59,41 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
     builder: (_) => _MemberPasswordDialog(section: section),
   );
 
-  Future<void> moderate(Map<String, dynamic> row, String action) async {
-    if (action == 'delete') {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(
-            ctx.read<LocalizationService>().t('access.deleteComment'),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(MaterialLocalizations.of(ctx).cancelButtonLabel),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(
-                ctx.read<LocalizationService>().t('avatars.details.delete'),
+  Future<bool> confirmAction(String action, String? subject) async {
+    final loc = context.read<LocalizationService>();
+    final deleting = action == 'delete';
+    final label = loc.t(deleting ? 'avatars.details.delete' : 'access.$action');
+    return await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(deleting ? loc.t('access.deleteComment') : label),
+            content: subject == null || subject.isEmpty ? null : Text(subject),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(MaterialLocalizations.of(ctx).cancelButtonLabel),
               ),
-            ),
-          ],
-        ),
-      );
-      if (ok != true || !mounted) return;
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(label),
+              ),
+            ],
+          ),
+        ) ==
+        true;
+  }
+
+  bool get sessionActive =>
+      mounted && identical(AvatarSectionSession.lookup(widget.id), section);
+
+  Future<void> moderate(Map<String, dynamic> row, String action) async {
+    if (action == 'delete' || action == 'block' || action == 'hold') {
+      final subject = action == 'block'
+          ? row['name']
+          : row['excerpt'] ?? row['name'];
+      if (!await confirmAction(action, subject)) return;
     }
+    if (!sessionActive) return;
     await FirebaseFunctions.instance.httpsCallable('moderateAvatar').call({
       'avatarId': widget.id,
       'id': row['id'],
@@ -118,6 +129,11 @@ class _AvatarAccessManagementState extends State<AvatarAccessManagement> {
           onPressed: pending || row.id == section.uid
               ? null
               : () => run(() async {
+                  if (!blocked &&
+                      !await confirmAction('block', r['name'] ?? row.id)) {
+                    return;
+                  }
+                  if (!sessionActive) return;
                   await avatarAccess(widget.id, 'block', {
                     'uid': row.id,
                     'blocked': !blocked,
@@ -489,6 +505,7 @@ class _MemberPasswordDialog extends StatefulWidget {
 class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
   String draft = '';
   bool passwordVisible = false;
+  bool protected = false;
   String? version;
   Object? error;
   bool saving = false;
@@ -510,7 +527,10 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
     try {
       final settings = await avatarAccess(widget.section.avatarId, 'settings');
       if (mounted && current) {
-        setState(() => version = settings['version'] as String);
+        setState(() {
+          version = settings['version'] as String;
+          protected = settings['protected'] == true;
+        });
       }
     } catch (e) {
       if (mounted) setState(() => error = e);
@@ -526,6 +546,32 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
       error = null;
     });
     try {
+      if (protected && draft.isEmpty) {
+        final loc = context.read<LocalizationService>();
+        final remove = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            icon: const Icon(Icons.lock_open),
+            title: Text(loc.t('auth.password')),
+            content: Text(loc.t('access.optionalPassword')),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog, false),
+                child: Text(MaterialLocalizations.of(dialog).cancelButtonLabel),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: Text(loc.t('profile.remove')),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return;
+        if (remove != true || !current) {
+          setState(() => saving = false);
+          return;
+        }
+      }
       await avatarAccess(widget.section.avatarId, 'setPassword', {
         'password': draft,
         'version': version,
@@ -565,6 +611,7 @@ class _MemberPasswordDialogState extends State<_MemberPasswordDialog> {
               enabled: !saving,
               onChanged: (value) => draft = value,
               decoration: InputDecoration(
+                prefixIcon: protected ? const Icon(Icons.lock_outline) : null,
                 hintText: loc.t('access.optionalPassword'),
                 hintMaxLines: 2,
                 suffixIcon: IconButton(

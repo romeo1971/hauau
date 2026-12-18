@@ -1,13 +1,172 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
-const {generateAvatarTraining,reconcileTraining} = require('../lib/avatarTraining');
+const {generateAvatarTraining,reconcileTraining,retireAvatarVoices} = require('../lib/avatarTraining');
 const {PineconeService} = require('../lib/pinecone_service');
 const {avatarPreparedContent} = require('../lib/preparedContent');
 const {listAvatarVoices} = require('../lib/providerMedia');
 const {syncPreparedAnswer} = require('../lib/preparedAnswerIndex');
 const {mediaKey} = require('../lib/mediaPricing');
 const {spendServiceCredits} = require('../lib/serviceCredits');
+const {cleanupDeletedMedia} = require('../lib/mediaDeletion');
+
+test('removing a voice sample also repairs candidates and active choice without resetting another selection', {
+  skip:!process.env.FIREBASE_STORAGE_EMULATOR_HOST,
+},async t=>{
+  for (const key of ['FIRESTORE_EMULATOR_HOST','FIREBASE_STORAGE_EMULATOR_HOST']) {
+    assert.match(process.env[key] || '',/^127\.0\.0\.1:\d+$/);
+  }
+  const project='demo-voice-cleanup';
+  const app=admin.initializeApp({projectId:project,storageBucket:project+'.appspot.com'});
+  t.after(()=>app.delete());
+  const bucket=app.storage().bucket(), db=app.firestore();
+  for (const chosen of ['removed','kept','last']) {
+    const avatar=db.collection('avatars').doc(), item=avatar.collection('audios').doc('sample');
+    const base='https://storage.googleapis.com/'+bucket.name+'/avatars/'+avatar.id+'/audio/';
+    const removed=base+'removed.m4a', second=base+'second.m4a', third=base+'third.m4a';
+    const keep=chosen==='last' ? [] : [second,third];
+    const audioUrls=[removed+'?token=rotated',...keep];
+    await avatar.set({userId:'owner',audioUrls,training:{voice:{
+      activeUrl:chosen==='kept'?third:audioUrls[0], candidates:audioUrls, lastCloneFailure:{sampleKey:removed},cloneVoiceId:'prior',
+    }}});
+    await item.set({url:removed,voiceClone:true});
+    const snapshot=await item.get();
+    const deletion=await item.delete();
+    await cleanupDeletedMedia(snapshot,bucket,deletion.writeTime.toMillis());
+    const current=await avatar.get();
+    assert.deepEqual(current.get('audioUrls'),keep);
+    assert.deepEqual(current.get('training.voice.candidates'),keep);
+    assert.equal(current.get('training.voice.activeUrl'),chosen==='kept'?third:keep[0]);
+    assert.equal(current.get('training.voice.lastCloneFailure'),undefined);
+    assert.equal(current.get('training.voice.cloneVoiceId'),'prior');
+  }
+});
+
+test('private sample removal commits first, resumes after failure and protects a replacement', {
+  skip:!process.env.FIREBASE_STORAGE_EMULATOR_HOST,
+},async t=>{
+  for (const key of ['FIRESTORE_EMULATOR_HOST','FIREBASE_STORAGE_EMULATOR_HOST']) {
+    assert.match(process.env[key] || '',/^127\.0\.0\.1:\d+$/);
+  }
+  const {removePrivateVoiceSample,cleanupPrivateVoiceSample}=require('../lib/avatarTraining');
+  const project='demo-voice-removal';
+  const app=admin.initializeApp({projectId:project,storageBucket:project+'.appspot.com'});
+  t.after(()=>app.delete());
+  const db=app.firestore(), bucket=app.storage().bucket(), uid='owner';
+  const avatar=db.collection('avatars').doc(), jobs=avatar.collection('voiceSampleRemovals');
+  const digest='a'.repeat(64), path=avatar.path+'/audio/sample_'+digest+'.wav';
+  const sample='gs://'+bucket.name+'/'+path, kept='gs://'+bucket.name+'/'+avatar.path+'/audio/other.wav';
+  const file=bucket.file(path);
+  const save=async()=>{
+    await file.save('original',{metadata:{contentType:'audio/wav',metadata:{voiceSample:digest,storageOwner:uid}}});
+    const generation=String((await file.getMetadata())[0].generation);
+    await avatar.set({userId:uid,audioUrls:[sample,kept],training:{voice:{
+      activeUrl:sample,candidates:[sample,kept],sampleInfo:{[digest]:{generation}},lastCloneFailure:{sampleKey:sample},
+    }}});
+    return generation;
+  };
+  const remove=(generation,user=uid)=>removePrivateVoiceSample.run({auth:{uid:user},data:{avatarId:avatar.id,sample,generation}});
+  const release=data=>cleanupPrivateVoiceSample.run({data});
+  const generation=await save();
+  await assert.rejects(remove(generation,'stranger'),{code:'permission-denied'});
+  await assert.rejects(remove('stale'),{code:'failed-precondition'});
+  const prototype=await db.runTransaction(async tx=>Object.getPrototypeOf(tx));
+  const abort=t.mock.method(prototype,'update',()=>{throw Error('interrupted profile write');});
+  await assert.rejects(remove(generation),/interrupted profile write/);
+  abort.mock.restore();
+  assert.equal((await jobs.get()).size,0);
+  assert.equal((await avatar.get()).get('training.voice.activeUrl'),sample);
+  assert.equal((await file.exists())[0],true);
+  await remove(generation);
+  await remove(generation);
+  const pending=await jobs.get(), job=pending.docs[0];
+  assert.equal(pending.size,1);
+  assert.equal(job.get('generation'),generation);
+  const current=await avatar.get();
+  assert.deepEqual(current.get('audioUrls'),[kept]);
+  assert.deepEqual(current.get('training.voice.candidates'),[kept]);
+  assert.equal(current.get('training.voice.activeUrl'),kept);
+  assert.equal(current.get('training.voice.sampleInfo.'+digest),undefined);
+  assert.equal(current.get('training.voice.lastCloneFailure'),undefined);
+  assert.equal(current.get('training.voice.removing.'+digest),generation);
+  const unavailable=t.mock.method(Object.getPrototypeOf(file),'getMetadata',async()=>{throw Error('offline');});
+  await assert.rejects(release(job),/offline/);
+  unavailable.mock.restore();
+  assert.equal((await job.ref.get()).exists,true);
+  await release(job);
+  await release(job);
+  assert.equal((await file.exists())[0],false);
+  assert.equal((await job.ref.get()).exists,false);
+  assert.equal((await avatar.get()).get('training.voice.removing.'+digest),undefined);
+  await remove(await save());
+  const delayed=(await jobs.get()).docs[0];
+  await file.save('replacement');
+  await release(delayed);
+  assert.equal(String((await file.download())[0]),'replacement');
+  assert.equal((await jobs.get()).size,0);
+  const legacy=bucket.file('users/'+uid+'/uploads/audio/legacy.m4a');
+  const shared='gs://'+bucket.name+'/'+legacy.name;
+  await legacy.save('shared');
+  await avatar.update({audioUrls:[shared,kept],'training.voice.activeUrl':kept});
+  await db.collection('avatars').doc().set({userId:uid,audioUrls:[shared]});
+  await removePrivateVoiceSample.run({auth:{uid},data:{avatarId:avatar.id,sample:shared}});
+  const historical=(await jobs.get()).docs[0];
+  assert.equal(historical.get('generation'),String((await legacy.getMetadata())[0].generation));
+  await release(historical);
+  assert.equal((await legacy.exists())[0],true);
+  assert.equal((await avatar.get()).get('training.voice.activeUrl'),kept);
+  assert.equal((await jobs.get()).size,0);
+});
+
+test('private recording keeps its reserved generation and never creates a gallery or a second charge', {
+  skip:!process.env.FIREBASE_STORAGE_EMULATOR_HOST,
+},async t=>{
+  for (const key of ['FIRESTORE_EMULATOR_HOST','FIREBASE_STORAGE_EMULATOR_HOST']) {
+    assert.match(process.env[key] || '',/^127\.0\.0\.1:\d+$/);
+  }
+  const project='demo-voice-sample';
+  const app=admin.initializeApp({projectId:project,storageBucket:project+'.appspot.com'});
+  t.after(()=>app.delete());
+  const {createHash}=require('node:crypto');
+  const {reserveOwnerStorage}=require('../lib/ownerStorage');
+  const {silentWav}=require('./music_rights_fixture.cjs');
+  const bucket=app.storage().bucket(), db=app.firestore();
+  const avatar=db.collection('avatars').doc(), owner=db.collection('users').doc();
+  const uid=owner.id, auth={uid};
+  await owner.set({credits:100,walletVersion:2});
+  await db.doc('ownerStorage/'+uid).set({initialized:true,plan:'month',paidUntil:Date.now()+60_000});
+  await avatar.set({userId:uid});
+  const publish=async bytes=>{
+    const digest=createHash('sha256').update(bytes).digest('hex');
+    const path='avatars/'+avatar.id+'/audio/sample_'+digest+'.wav';
+    const permit=await reserveOwnerStorage.run({auth,data:{path,size:bytes.length}});
+    const file=bucket.file(path);
+    await file.save(bytes,{metadata:{contentType:'audio/wav',metadata:{voiceSample:digest,storageKey:permit.key,
+      storageOwner:uid,storageToken:permit.token}}});
+    const [meta]=await file.getMetadata(), sample='gs://'+bucket.name+'/'+path;
+    await avatar.update({audioUrls:[sample],'training.voice.activeUrl':sample,'training.voice.candidates':[sample],
+      ['training.voice.sampleInfo.'+digest]:{generation:String(meta.generation),size:bytes.length,name:'sample.wav'}});
+    return {sample,digest};
+  };
+  const run=(sample,requestId)=>generateAvatarTraining.run({auth,data:{avatarId:avatar.id,requestId,
+    sample,service:'voiceClone',maxCredits:10,creditUnit:'cent',voiceConsentVersion:'own-voice-v1'}});
+  const provider=t.mock.method(global,'fetch',async url=>{
+    assert.equal(url,'https://api.elevenlabs.io/v1/voices/add');
+    return Response.json({voice_id:'fixture-voice'});
+  });
+  const bad=await publish(Buffer.from('not an audio stream'));
+  assert.equal((await run(bad.sample,'unreadable')).status,'refunded');
+  const old=await publish(silentWav(1100));
+  await avatar.update({['training.voice.sampleInfo.'+old.digest+'.generation']:'stale'});
+  assert.equal((await run(old.sample,'changed')).status,'refunded');
+  assert.equal(provider.mock.callCount(),0);
+  const accepted=await publish(silentWav(1000));
+  assert.equal((await run(accepted.sample,'valid')).status,'ready');
+  assert.equal((await run(accepted.sample,'valid')).status,'ready');
+  assert.equal(provider.mock.callCount(),1);
+  assert.equal((await owner.get()).get('credits'),90);
+  assert.equal((await avatar.collection('audios').get()).size,0);
+});
 
 test('avatar training uses owned inputs and one durable reservation', {skip:!process.env.FIRESTORE_EMULATOR_HOST}, async t => {
   assert.match(process.env.FIRESTORE_EMULATOR_HOST,/^(localhost|127\.0\.0\.1):\d+$/);
@@ -32,6 +191,15 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     return {profile,avatar,run,receipt,balance,ledger,term};
   }
 
+  async function completeCircle(f,uid) {
+    const circle=f.avatar.collection('circles').doc('lesson');
+    await Promise.all([
+      circle.set({ownerId:f.profile.id,active:true,revision:'v1',title:'Lesson',posts:[{title:'Post',caption:''}]}),
+      circle.collection('members').doc(uid).set({revision:'v1',next:1,answers:0}),
+      db.doc('avatarUserChats/'+uid+'_'+f.avatar.id).set({userId:uid,avatarId:f.avatar.id,circleId:circle.id}),
+    ]);
+  }
+
   async function publish(f) {
     const publicationEpoch = Date.now();
     await db.doc('ownerStorage/'+f.profile.id).set({plan:'month',paidUntil:publicationEpoch+86400000,publicationEpoch});
@@ -50,6 +218,58 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     assert.equal(await f.balance(),100);
     assert.equal(fetch.mock.callCount(),0);
   });
+  await t.test('an erasure blocks training and retires a clone confirmed after the deletion request',async t=>{
+    const f=await fixture();
+    const guard=db.doc('creditPackageOrders/'+f.profile.id);
+    const erasure=db.doc('accountErasures/'+f.profile.id);
+    const calls=t.mock.method(global,'fetch',async()=>{
+      await erasure.set({phase:'authentication'});
+      return Response.json({voice_id:'late-clone'});
+    });
+    await guard.set({deletionUntil:Date.now()+60_000});
+    await assert.rejects(f.run({}),{code:'failed-precondition'});
+    assert.equal((await f.ledger()).length,0);
+    await guard.delete();
+    const result=await f.run({});
+    assert.equal(result.status,'refunded');
+    await assert.rejects(f.run({requestId:'two'}),{code:'failed-precondition'});
+    assert.equal((await reconcileTraining(await f.receipt('one').get(),Date.now())).status,'refunded');
+    const slot=await db.doc('avatarTrainingSlots/'+mediaKey([f.profile.id,f.avatar.id,'voiceClone'])).get();
+    assert.equal(slot.get('active'),undefined);
+    assert.deepEqual(slot.get('retiredVoices'),['late-clone']);
+    assert.equal((await f.avatar.get()).get('training.voice'),undefined);
+    assert.equal(await f.balance(),100);
+    assert.equal((await f.ledger()).length,2);
+    assert.equal(calls.mock.callCount(),1);
+  });
+  for (const change of ['remove','deselect','select another sample','switch voices']) {
+    await t.test('late clone refunds when the owner chooses to '+change,async t=>{
+      const f=await fixture({voice:{useOwnVoice:true,cloneVoiceId:'prior'}});
+      const [sample]=(await f.avatar.get()).get('audioUrls');
+      const second=sample.replace('voice.m4a','next.m4a');
+      await f.avatar.update({audioUrls:[sample,second],'training.voice.activeUrl':sample});
+      const calls=t.mock.method(global,'fetch',async()=>{
+        await f.avatar.update(change==='remove' ? {audioUrls:[second]} :
+          change==='deselect' ? {'training.voice.activeUrl':admin.firestore.FieldValue.delete()} :
+          change==='switch voices' ? {'training.voice.useOwnVoice':false,'training.voice.elevenVoiceId':'external'} :
+            {'training.voice.activeUrl':second});
+        return Response.json({voice_id:'late-clone'});
+      });
+      await assert.rejects(f.run({sample:second}),{code:'failed-precondition'});
+      assert.equal((await f.run({})).status,'refunded');
+      assert.equal((await f.run({})).status,'refunded');
+      const slot=await db.doc('avatarTrainingSlots/'+mediaKey([f.profile.id,f.avatar.id,'voiceClone'])).get();
+      assert.deepEqual(slot.get('retiredVoices'),['late-clone']);
+      const voice=(await f.avatar.get()).get('training.voice');
+      assert.equal(voice.cloneVoiceId,'prior');
+      assert.equal(voice.lastCloneFailure,undefined);
+      assert.equal(voice.useOwnVoice,change!=='switch voices');
+      assert.equal(voice.activeUrl,change==='select another sample' ? second : change==='deselect' ? undefined : sample);
+      assert.equal(await f.balance(),100);
+      assert.equal((await f.ledger()).length,2);
+      assert.equal(calls.mock.callCount(),1);
+    });
+  }
   await t.test('first and replacement clones each cost ten credits and require Premium and fresh consent',async t=>{
     for (const used of [false,true]) {
       const f=await fixture({voiceCloneFreeUsed:used});
@@ -81,12 +301,67 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
       const original=(await f.avatar.get()).get('audioUrls')[0];
       await assert.rejects(call({sample:original.replace('voice.m4a','other.m4a')}),{code:'already-exists'});
       assert.equal((await call({sample:original+'?v=1'})).status,'ready');
+      await f.avatar.update({audioUrls:[]});
+      assert.deepEqual(await call(),{status:'superseded',voiceId:null});
       assert.equal(await f.balance(),90);
       assert.equal((await f.receipt('one').get()).get('credits'),10);
       assert.equal((await f.ledger()).length,1);
       assert.equal(provider.mock.callCount(),1);
       provider.mock.restore();
     }
+  });
+  await t.test('lost clone reply reconciles only the unique job and preserves the active voice', async t => {
+    // The cleanup worker requires a configured provider even for a mocked request.
+    const previousKey=process.env.ELEVENLABS_API_KEY;
+    process.env.ELEVENLABS_API_KEY='local-test-only';
+    t.after(()=>{
+      if (previousKey===undefined) delete process.env.ELEVENLABS_API_KEY;
+      else process.env.ELEVENLABS_API_KEY=previousKey;
+    });
+    const f = await fixture();
+    const marker = db.collection('avatarTrainingSlots').doc(mediaKey([f.profile.id,f.avatar.id,'voiceClone']));
+    await marker.set({used:true,voiceId:'active'});
+    const before = await marker.get();
+    let name, candidates = [], creates = 0;
+    const removed = [];
+    t.mock.method(global,'fetch',async (url,options) => {
+      if (options.method === 'POST') {
+        creates++;
+        name = options.body.get('name');
+        throw Error('reply lost');
+      }
+      if (options.method === 'DELETE') {
+        removed.push(url.split('/').pop());
+        return new Response('ok');
+      }
+      return new Response(JSON.stringify({voices:candidates}));
+    });
+    const first = await f.run({});
+    assert.equal(first.status,'refunded');
+    assert.equal(await f.balance(),100);
+    assert.deepEqual(await f.run({}),first);
+    assert.equal(creates,1);
+    assert.match(name,/^hauau_[a-f0-9]{32}$/);
+    const after = await marker.get();
+    assert.deepEqual(after.get('unconfirmedClones'),[name]);
+    const reconcile = () => retireAvatarVoices.run({data:{before,after}});
+    const clone = {name,category:'cloned',voice_id:'lost'};
+    for (const choices of [[],[clone,{...clone,voice_id:'other'}],[{...clone,category:'premade'}],
+                           [{...clone,voice_id:'active'}],[{...clone,name:'other'}]]) {
+      candidates = choices;
+      await assert.rejects(reconcile());
+      assert.equal((await marker.get()).get('retiredVoices'),undefined);
+    }
+    assert.deepEqual(removed,[]);
+    candidates = [clone,{...clone,name:'other',voice_id:'unrelated'}];
+    await reconcile();
+    const resolved = await marker.get();
+    assert.deepEqual(resolved.get('unconfirmedClones'),[]);
+    assert.deepEqual(resolved.get('retiredVoices'),['lost']);
+    await retireAvatarVoices.run({data:{before:after,after:resolved}});
+    await reconcile();
+    assert.deepEqual(removed,['lost']);
+    assert.equal((await marker.get()).get('voiceId'),'active');
   });
   await t.test('a failed replacement refunds ten credits once and preserves the prior clone',async t => {
     const f = await fixture({voice:{dialect:'de-DE',tempo:1,similarity:0.9}});
@@ -146,6 +421,15 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     assert.equal(await f.balance(),100);
     assert.equal((await f.receipt('one').get()).exists,false);
     assert.equal(provider.mock.callCount(),2);
+    name='avatar_'+f.avatar.id;
+    const slot=db.collection('avatarTrainingSlots').doc(mediaKey([f.profile.id,f.avatar.id,'voiceClone']));
+    await slot.set({used:true,voiceId:'replacement'});
+    await assert.rejects(prepare(),{code:'permission-denied'});
+    await slot.update({retiredVoices:['legacy']});
+    await assert.rejects(prepare(),{code:'permission-denied'});
+    assert.equal(provider.mock.callCount(),3);
+    assert.equal(await f.balance(),100);
+    assert.equal((await f.receipt('one').get()).exists,false);
   });
   await t.test('the shared catalog omits private clones',async t=>{
     const voices=['cloned','premade',null].map((category,i)=>({voice_id:String(i),name:'voice',category}));
@@ -153,6 +437,27 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     const result=await listAvatarVoices.run({auth:{uid:'subscriber'},data:{}});
     assert.deepEqual(result.voices.map(v=>v.voice_id),['1']);
   });
+  for (const step of ['synthesis','upload']) {
+    await t.test('erasure during '+step+' refunds the preview without publishing it',async t=>{
+      const f=await fixture({voice:{cloneVoiceId:'mine'}});
+      await db.doc('avatarTrainingSlots/'+mediaKey([f.profile.id,f.avatar.id,'voiceClone'])).set({used:true,voiceId:'mine'});
+      const erase=()=>db.doc('accountErasures/'+f.profile.id).set({phase:'authentication'});
+      t.mock.method(global,'fetch',async()=>{
+        if (step === 'synthesis') await erase();
+        return new Response('audio',{headers:{'content-type':'audio/mpeg'}});
+      });
+      const save=t.mock.method(Object.getPrototypeOf(app.storage().bucket().file('x')),'save',erase);
+      const parameters={voiceId:'mine',text:'Greeting',stability:0.5,similarity:0.75};
+      const result=await f.run({service:'voiceClonePreview',maxCredits:2,parameters});
+      assert.equal(result.status,'refunded');
+      assert.equal(result.reason,'avatar_unavailable');
+      assert.equal(save.mock.callCount(),step === 'synthesis'?0:1);
+      assert.equal((await f.avatar.get()).get('greetingText'),undefined);
+      assert.equal((await f.avatar.collection('preparedAudio').get()).size,0);
+      assert.equal(await f.balance(),100);
+      assert.equal((await f.ledger()).length,2);
+    });
+  }
   await t.test('a long recording costs two credits once and replays for free',async t=>{
     const f=await fixture({voice:{elevenVoiceId:'saved'}});
     await f.term.delete();
@@ -313,6 +618,8 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     await assert.rejects(call(fan,'save',entry),{code:'permission-denied'});
     assert.equal((await call(owner,'save',entry)).revision,1);
     assert.equal((await call(owner,'save',entry)).revision,1);
+    await assert.rejects(call(fan,'list'),{code:'permission-denied'});
+    await completeCircle(f,fan);
     assert.equal((await call(fan,'list')).items[0].answer,'Thursday');
     await db.collection('avatarTrainingSlots').doc(mediaKey([owner,f.avatar.id,'voiceClone'])).set({used:true,voiceId:'voice'});
     const provider=t.mock.method(global,'fetch',async()=>new Response('mp3',{headers:{'content-type':'audio/mpeg'}}));
@@ -395,6 +702,8 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     assert.equal(download.mock.callCount(),0);
     const audioUrl='data:audio/mpeg;base64,c2FtcGxl';
     assert.equal((await call(uid,'legacy',{chunked:true})).url,audioUrl);
+    await assert.rejects(call('fan','audio'),{code:'permission-denied'});
+    await completeCircle(f,'fan');
     assert.equal((await call('fan','audio')).available,false);
     await assert.rejects(call(uid,'adopt',{requestId:row.id,text:'Outdated',voice:'voice'}),{code:'aborted'});
     assert.equal((await call(uid,'adopt',{requestId:row.id,text:'Hello',voice:'voice'})).url,undefined);
@@ -455,6 +764,116 @@ test('avatar training uses owned inputs and one durable reservation', {skip:!pro
     assert.equal((await first).status,'ready');
     assert.equal((await f.ledger()).length,1);
     assert.equal(fetch.mock.callCount(),1);
+  });
+  await t.test('stop refunds once before upload and leaves a publishing order intact',async t => {
+    const f = await fixture({dynamicsFreeUsed:true});
+    t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+    const fetch = t.mock.method(global,'fetch',async () => new Response('{}'));
+    const run = (requestId,cancel=false) => f.run({service:'dynamics',dynamicsId:'basic',maxCredits:50,requestId,cancel});
+    await assert.rejects(run('absent',true),{code:'failed-precondition'});
+    await run('one');
+    await f.receipt('one').update({workerStarted:true,cancelBeforeUpload:true});
+    for (const result of await Promise.all([run('one',true),run('one',true)])) {
+      assert.equal(result.status,'refunded');
+      assert.equal(result.reason,'cancelled');
+    }
+    assert.equal((await run('one')).status,'refunded');
+    assert.equal(await f.balance(),100);
+    assert.equal((await f.ledger()).length,2);
+    await run('two');
+    await f.receipt('two').update({workerStarted:true,cancelBeforeUpload:true,uploadStarted:true});
+    assert.equal((await run('two',true)).status,'trainingRunning');
+    await f.receipt('two').update({providerStatus:'ready'});
+    assert.equal((await run('two',true)).status,'ready');
+    assert.equal(await f.balance(),50);
+    assert.equal(fetch.mock.callCount(),2);
+  });
+  await t.test('a Dynamics timeout before a claim keeps the ticket and a first definitive rejection refunds once',async t=>{
+    const f=await fixture({dynamicsFreeUsed:true}),calls=[];
+    t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+    t.mock.method(global,'fetch',async (_,options)=>{
+      calls.push(JSON.parse(options.body));
+      return new Response(null,{status:calls.length===1?408:403});
+    });
+    const run=requestId=>f.run({service:'dynamics',dynamicsId:'basic',maxCredits:50,requestId});
+    assert.equal((await run('one')).status,'trainingRunning');
+    assert.equal(calls.length,2);
+    assert.deepEqual(calls[0],calls[1]);
+    assert.equal(await f.balance(),50);
+    await f.receipt('one').update({providerStatus:'ready'});
+    assert.equal((await run('one')).status,'ready');
+    for(let i=0;i<2;i++)assert.equal((await run('two')).status,'refunded');
+    assert.equal(calls.length,3);
+    assert.equal(await f.balance(),50);
+    assert.equal((await f.ledger()).length,3);
+  });
+  await t.test('a crashed Dynamics dispatch is retried only after the lease, without another debit or an early refund',async t=>{
+    const f=await fixture({dynamicsFreeUsed:true}),ref=f.receipt('one');
+    const parameters={scale:2.1},calls=[];
+    t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+    t.mock.method(global,'fetch',async (_,options)=>{
+      calls.push(JSON.parse(options.body));
+      await ref.update({dispatchClaim:'unconfirmed',dispatchAt:admin.firestore.Timestamp.now()});
+      return new Response(null,{status:calls.length===1?503:403});
+    });
+    const run=(settings=parameters)=>f.run({service:'dynamics',dynamicsId:'basic',maxCredits:50,parameters:settings});
+    assert.equal((await run()).status,'trainingRunning');
+    const first=await ref.get();
+    await reconcileTraining(first,first.get('dispatchAt').toMillis()+29_999);
+    await run();
+    assert.equal(calls.length,1);
+    const old=admin.firestore.Timestamp.fromMillis(Date.now()-31_000);
+    await ref.update({dispatchAt:old});
+    await assert.rejects(run({scale:1}),{code:'already-exists'});
+    assert.equal(calls.length,1);
+    const expired=await ref.get();
+    await Promise.all([run(),run(),reconcileTraining(expired,Date.now())]);
+    assert.equal(calls.length,2);
+    assert.notEqual(calls[0].ticket,calls[1].ticket);
+    assert.deepEqual({...calls[1],ticket:calls[0].ticket},calls[0]);
+    assert.deepEqual(calls[1].parameters,parameters);
+    assert.equal((await ref.get()).get('ticketHash'),mediaKey([calls[1].ticket]));
+    await ref.update({dispatchAt:old});
+    assert.equal((await run()).status,'trainingRunning');
+    assert.equal(calls.length,2);
+    assert.equal(await f.balance(),50);
+    assert.equal((await f.ledger()).length,1);
+    await ref.update({workerStarted:true,providerStatus:'ready'});
+    assert.equal((await run()).status,'ready');
+    assert.equal((await f.ledger()).length,1);
+  });
+  await t.test('scheduled Dynamics recovery respects a delayed acknowledgement, cancellation, erasure and changed inputs',async t=>{
+    const {reconcileLiveAvatarPayments}=require('../lib/liveAvatarGeneration');
+    t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
+    const calls=[],fixtures=new Map();
+    t.mock.method(global,'fetch',async (_,options)=>{
+      const {user_id:uid}=JSON.parse(options.body);
+      calls.push(uid);
+      await fixtures.get(uid).receipt('one').update({dispatchClaim:'crashed',dispatchAt:admin.firestore.Timestamp.now()});
+      throw Error('lost response');
+    });
+    const run=(f,cancel=false)=>f.run({service:'dynamics',dynamicsId:'basic',maxCredits:50,cancel});
+    const active=await fixture({dynamicsFreeUsed:true});
+    for (const phase of ['active','workerStarted','dispatchAccepted','cancelled','changed','deleting']) {
+      const f=phase==='active'?active:await fixture({dynamicsFreeUsed:true});
+      fixtures.set(f.profile.id,f);
+      await run(f);
+      if (phase==='workerStarted'||phase==='dispatchAccepted')await f.receipt('one').update({[phase]:true});
+      if (phase==='cancelled')assert.equal((await run(f,true)).status,'refunded');
+      if (phase==='changed')await f.avatar.update({avatarImageUrl:'replacement'});
+      if (phase==='deleting')await db.doc('accountErasures/'+f.profile.id).set({phase:'authentication'});
+    }
+    assert.equal(calls.length,fixtures.size);
+    const later=Date.now()+31_000;
+    await reconcileLiveAvatarPayments(later);
+    await reconcileLiveAvatarPayments(later);
+    assert.deepEqual(calls.slice(fixtures.size),[active.profile.id]);
+    assert.equal(await active.balance(),50);
+    await reconcileLiveAvatarPayments(later+31*60_000);
+    for (const f of fixtures.values()) {
+      assert.equal(await f.balance(),100);
+      assert.equal((await f.ledger()).length,2);
+    }
   });
   await t.test('worker status, rejected orders and abandoned jobs settle without Flutter',async t => {
     const f = await fixture({dynamicsFreeUsed:true});

@@ -11,6 +11,7 @@ import 'circles_screen.dart';
 import '../widgets/storage_plan_card.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
+import '../services/owner_start_session.dart';
 
 /// Zahlungs-Übersicht: Credits, Transaktionen, Zahlungsmethoden, Warenkorb
 class PaymentOverviewScreen extends StatefulWidget {
@@ -22,6 +23,7 @@ class PaymentOverviewScreen extends StatefulWidget {
 
 class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
   bool _checkingReturn = false;
+  OwnerLogin? _returnBuyer;
   StreamSubscription<User?>? _accounts;
 
   Widget _gmbcSpinner({double size = 32, double strokeWidth = 3}) {
@@ -61,8 +63,8 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
 
   Future<void> _checkSuccessArgOrUrl() async {
     if (_checkingReturn) return;
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    final buyer = currentOwnerLogin();
+    if (buyer == null) return;
     final args = ModalRoute.of(context)?.settings.arguments as Map?;
     final uri = Uri.base;
     final sessionId =
@@ -71,16 +73,20 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
             ? uri.queryParameters['session_id']
             : null);
     if (sessionId == null || sessionId.isEmpty) return;
+    _returnBuyer ??= buyer;
+    if (_returnBuyer != buyer) return;
     _checkingReturn = true;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final key = 'stripe_return:$uid:$sessionId';
+      final key = 'stripe_return:${buyer.uid}:$sessionId';
       if (prefs.getBool(key) == true ||
           !mounted ||
-          FirebaseAuth.instance.currentUser?.uid != uid) {
+          currentOwnerLogin() != buyer) {
         return;
       }
-      if (await _showSuccessDialog(sessionId, uid)) {
+      if (await _showSuccessDialog(sessionId, buyer) &&
+          mounted &&
+          currentOwnerLogin() == buyer) {
         await prefs.setBool(key, true);
       }
     } finally {
@@ -88,7 +94,7 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
     }
   }
 
-  Future<bool> _showSuccessDialog(String sessionId, String uid) async {
+  Future<bool> _showSuccessDialog(String sessionId, OwnerLogin buyer) async {
     try {
       final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
       final fn = fns.httpsCallable('getCreditsCheckoutDetails');
@@ -97,52 +103,81 @@ class _PaymentOverviewScreenState extends State<PaymentOverviewScreen> {
       final credits = data['credits'] as int? ?? 0;
       final amountTotal = (data['amountTotal'] as int? ?? 0) / 100.0;
       final currency = (data['currency'] as String? ?? 'eur').toUpperCase();
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) {
+      if (!mounted || currentOwnerLogin() != buyer) {
         return false;
       }
-      await showDialog(
+      final refund = data['packageRefundStatus'];
+      if (refund == 'refunded' || refund == 'refund_review') {
+        final loc = context.read<LocalizationService>();
+        final message = loc.t(
+          refund == 'refunded'
+              ? 'creatorAd.refunded'
+              : 'creatorAd.refundReview',
+        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+        return refund == 'refunded';
+      }
+      final navigator = Navigator.of(context, rootNavigator: true);
+      final receipt = DialogRoute<void>(
         context: context,
-        builder: (context) => AlertDialog(
-          backgroundColor: const Color(0xFF1A1A1A),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          title: Row(
-            children: const [
-              Icon(Icons.check_circle, color: Colors.white, size: 28),
-              SizedBox(width: 12),
-              Text(
-                'Zahlung erfolgreich',
-                style: TextStyle(color: Colors.white, fontSize: 18),
+        themes: InheritedTheme.capture(from: context, to: navigator.context),
+        builder: (context) => currentOwnerLogin() != buyer
+            ? const SizedBox.shrink()
+            : AlertDialog(
+                backgroundColor: const Color(0xFF1A1A1A),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                title: Row(
+                  children: const [
+                    Icon(Icons.check_circle, color: Colors.white, size: 28),
+                    SizedBox(width: 12),
+                    Text(
+                      'Zahlung erfolgreich',
+                      style: TextStyle(color: Colors.white, fontSize: 18),
+                    ),
+                  ],
+                ),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Credits: $credits',
+                      style: const TextStyle(color: Colors.white, fontSize: 16),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Betrag: ${amountTotal.toStringAsFixed(2)} $currency',
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Okay'),
+                  ),
+                ],
               ),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Credits: $credits',
-                style: const TextStyle(color: Colors.white, fontSize: 16),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Betrag: ${amountTotal.toStringAsFixed(2)} $currency',
-                style: const TextStyle(color: Colors.white70),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Okay'),
-            ),
-          ],
-        ),
       );
-      return true;
+      // The root dialog can outlive the overview that opened it.
+      final closed = navigator.push(receipt);
+      final session = FirebaseAuth.instance.authStateChanges().listen((user) {
+        if (ownerLoginFor(user) != buyer && receipt.isActive) {
+          navigator.removeRoute(receipt);
+        }
+      });
+      try {
+        await closed;
+        return mounted && currentOwnerLogin() == buyer;
+      } finally {
+        unawaited(session.cancel());
+      }
     } catch (_) {
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) {
+      if (!mounted || currentOwnerLogin() != buyer) {
         return false;
       }
       ScaffoldMessenger.of(context).showSnackBar(

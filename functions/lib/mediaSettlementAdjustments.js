@@ -33,10 +33,13 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.reconcilePackageRefund = reconcilePackageRefund;
 exports.reconcileSaleEvent = reconcileSaleEvent;
 const admin = __importStar(require("firebase-admin"));
 const campaignCartAmounts_1 = require("./campaignCartAmounts");
 const marketWallet_1 = require("./marketWallet");
+const centWallet_1 = require("./centWallet");
+const stripeEnvironment_1 = require("./stripeEnvironment");
 const mediaConnectSettlement_1 = require("./mediaConnectSettlement");
 const mediaDuplicatePayment_1 = require("./mediaDuplicatePayment");
 const mediaDirectAdjustments_1 = require("./mediaDirectAdjustments");
@@ -163,8 +166,61 @@ async function applyDispute(stripe, route, id) {
 }
 /** Both supported signed webhook endpoints share the same immutable movement IDs.
  * A reversal may arrive before its checkout webhook, in which case Stripe retries. */
+// Both signed webhooks can see the same refund. Keep the original invoice and
+// record one compensating entry per fully refunded package, in its booked unit.
+async function reconcilePackageRefund(session, charge) {
+    const md = session.metadata;
+    if ((md === null || md === void 0 ? void 0 : md.type) !== 'credits_purchase' || session.mode !== 'payment' ||
+        !md.userId || md.userId.includes('/') || session.client_reference_id !== md.userId ||
+        !/^cs_[A-Za-z0-9_]+$/.test(session.id) || !charge.paid || !charge.refunded ||
+        !charge.amount || charge.amount_refunded !== charge.amount ||
+        session.amount_total !== charge.amount || session.currency !== charge.currency ||
+        !charge.payment_intent || idOf(session.payment_intent) !== idOf(charge.payment_intent))
+        return;
+    const db = admin.firestore(), user = db.collection('users').doc(md.userId);
+    const transactions = user.collection('transactions');
+    const adjustment = transactions.doc('adj_refund_' + session.id);
+    const review = db.collection('creditBookingReviews').doc(adjustment.id);
+    await db.runTransaction(async (tx) => {
+        const [receipt, prior, pending, profile] = await tx.getAll(transactions.doc(session.id), adjustment, review, user);
+        if (prior.exists) {
+            if (prior.get('type') !== 'wallet_adjustment' || prior.get('action') !== 'package_refund' ||
+                prior.get('userId') !== user.id || prior.get('stripeSessionId') !== session.id ||
+                prior.get('chargeId') !== charge.id)
+                throw Error('Package adjustment mismatch');
+            return;
+        }
+        if (pending.exists)
+            return;
+        if (!receipt.exists && ['2', '3'].includes(md.bookingVersion))
+            throw Error('Awaiting package booking');
+        const cents = receipt.get('credits') * (receipt.get('creditUnit') === 'cent' ? 1 : 10);
+        const data = profile.data();
+        const stamp = admin.firestore.FieldValue.serverTimestamp();
+        const audit = { userId: user.id, stripeSessionId: session.id, chargeId: charge.id, createdAt: stamp };
+        const matches = receipt.exists && receipt.get('type') === 'credit_purchase' &&
+            receipt.get('userId') === user.id && receipt.get('stripeSessionId') === session.id &&
+            receipt.get('status') === 'completed' && receipt.get('paymentIntent') &&
+            idOf(receipt.get('paymentIntent')) === idOf(charge.payment_intent) &&
+            receipt.get('currency') === charge.currency && receipt.get('amount') === charge.amount &&
+            receipt.get('credits') === Number(md.credits) && Number.isSafeInteger(cents) && cents > 0;
+        if (!matches || !data || (0, centWallet_1.walletAmount)(data) - (0, marketWallet_1.earnedBalance)(data) < cents ||
+            (0, centWallet_1.walletAmount)(data, 'creditsPurchased') < cents) {
+            // No automatic debit of seller earnings or an ambiguous historical wallet.
+            tx.create(review, { ...audit, sessionId: session.id, reason: matches ? 'refund_balance_review' : 'refund_receipt_review' });
+            if (receipt.get('type') === 'credit_purchase' && receipt.get('stripeSessionId') === session.id &&
+                receipt.get('status') === 'completed')
+                tx.update(receipt.ref, { packageRefundStatus: 'refund_review' });
+            return;
+        }
+        tx.update(user, (0, centWallet_1.walletChanges)(data, { credits: -cents, creditsPurchased: -cents }));
+        tx.create(adjustment, { ...audit, type: 'wallet_adjustment', action: 'package_refund',
+            status: 'refunded', credits: -cents, creditUnit: 'cent' });
+        tx.update(receipt.ref, { packageRefundStatus: 'refunded', refundAdjustment: adjustment.id, refundedAt: stamp });
+    });
+}
 async function reconcileSaleEvent(event, stripe) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d, _e, _f;
     const object = event.data.object;
     const account = event.account;
     if (object.object === 'refund' && ((_a = object.metadata) === null || _a === void 0 ? void 0 : _a.musicSessionId)) {
@@ -215,21 +271,38 @@ async function reconcileSaleEvent(event, stripe) {
         if (!intent)
             return;
         const session = (await stripe.checkout.sessions.list({ payment_intent: intent, limit: 1 }, account ? { stripeAccount: account } : undefined)).data[0];
-        const orderKey = (_b = session === null || session === void 0 ? void 0 : session.metadata) === null || _b === void 0 ? void 0 : _b.orderKey;
-        if (((_c = session === null || session === void 0 ? void 0 : session.metadata) === null || _c === void 0 ? void 0 : _c.type) === 'campaign_cart' && orderKey) {
+        if (!account && ((_b = session === null || session === void 0 ? void 0 : session.metadata) === null || _b === void 0 ? void 0 : _b.type) === 'credits_purchase' &&
+            (event.type === 'charge.refunded' || object.object === 'refund' && object.status === 'succeeded')) {
+            if (await (0, stripeEnvironment_1.ownsStripeSession)(session, stripe)) {
+                const current = await stripe.charges.retrieve(charge);
+                if (current.refunded) {
+                    let confirmed = 0;
+                    for await (const refund of stripe.refunds.list({ charge, limit: 100 })) {
+                        if (refund.status === 'succeeded' && refund.currency === current.currency)
+                            confirmed += refund.amount;
+                    }
+                    if (confirmed !== current.amount)
+                        throw Error('Package refund pending');
+                    await reconcilePackageRefund(session, current);
+                }
+            }
+            return;
+        }
+        const orderKey = (_c = session === null || session === void 0 ? void 0 : session.metadata) === null || _c === void 0 ? void 0 : _c.orderKey;
+        if (((_d = session === null || session === void 0 ? void 0 : session.metadata) === null || _d === void 0 ? void 0 : _d.type) === 'campaign_cart' && orderKey) {
             const cart = await db.collection('campaignMediaOrders').doc(orderKey).get();
             if (!cart.exists || cart.get('stripeAccount') !== account || account && cart.get('session') !== session.id ||
                 ['refunding', 'refunded', 'review'].includes(cart.get('state')))
                 return;
             throw Error('Awaiting cart settlement');
         }
-        if (((_d = session === null || session === void 0 ? void 0 : session.metadata) === null || _d === void 0 ? void 0 : _d.type) === 'ghost_cash' && orderKey) {
+        if (((_e = session === null || session === void 0 ? void 0 : session.metadata) === null || _e === void 0 ? void 0 : _e.type) === 'ghost_cash' && orderKey) {
             const order = await db.collection('ghostCashOrders').doc(orderKey).get();
             if (order.exists && order.get('state') === 'pending')
                 throw Error('Awaiting GHOST settlement');
             return;
         }
-        if (((_e = session === null || session === void 0 ? void 0 : session.metadata) === null || _e === void 0 ? void 0 : _e.type) !== 'media_purchase' || !orderKey)
+        if (((_f = session === null || session === void 0 ? void 0 : session.metadata) === null || _f === void 0 ? void 0 : _f.type) !== 'media_purchase' || !orderKey)
             return;
         const order = await db.collection('mediaCheckoutOrders').doc(orderKey).get();
         if (!order.exists || order.get('stripeAccount') !== account || account && order.get('sessionId') !== session.id ||

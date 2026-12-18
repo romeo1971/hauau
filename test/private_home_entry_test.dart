@@ -9,21 +9,33 @@ import 'package:firebase_storage/firebase_storage.dart';
 import 'package:sunriza26/services/user_service.dart';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions_platform_interface/cloud_functions_platform_interface.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_auth_platform_interface/firebase_auth_platform_interface.dart'
     as auth_platform;
 import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart'
     as store;
 import 'package:firebase_core_platform_interface/test.dart';
+import 'package:firebase_core_platform_interface/firebase_core_platform_interface.dart'
+    show MethodChannelFirebase, MethodChannelFirebaseApp;
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart'
+    show
+        InAppWebViewPlatform,
+        PlatformInAppWebViewWidget,
+        PlatformInAppWebViewWidgetCreationParams;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:sunriza26/auth_gate.dart';
 import 'package:sunriza26/screens/auth_screen.dart';
 import 'package:sunriza26/screens/home_navigation_screen.dart';
+import 'package:sunriza26/screens/avatar_list_screen.dart'
+    show AvatarListScreen;
+import 'package:sunriza26/screens/moments_screen.dart' show MomentsScreen;
+import 'package:sunriza26/widgets/home_tab_bar.dart';
 import 'package:sunriza26/screens/explore_screen.dart' show ExploreScreen;
 import 'package:sunriza26/screens/deferred_avatar_chat.dart'
     show publicFeedRoute;
@@ -74,6 +86,26 @@ class _LoginMetadata extends Fake implements UserMetadata {
   _LoginMetadata([this.lastSignInTime]);
   @override
   final DateTime? lastSignInTime;
+}
+
+// Keep the real community widget and its Firestore listeners, omit native HTML.
+class _TabWebView extends InAppWebViewPlatform {
+  @override
+  PlatformInAppWebViewWidget createPlatformInAppWebViewWidget(
+    PlatformInAppWebViewWidgetCreationParams params,
+  ) => _TabSurface(params);
+}
+
+class _TabSurface extends PlatformInAppWebViewWidget {
+  _TabSurface(super.params) : super.implementation();
+
+  @override
+  T controllerFromPlatform<T>(Object controller) =>
+      throw UnsupportedError('native HTML');
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+  @override
+  void dispose() {}
 }
 
 class _FeedAuth extends _SignedOutAuth {
@@ -189,7 +221,101 @@ class _RestoringHomeAuth extends _HomeAuth {
       const Stream.empty();
 }
 
+Future<void> _selectFavoriteOption(WidgetTester tester, String label) async {
+  final menu = find.byKey(const ValueKey('favorite-options'));
+  await tester.tap(menu);
+  await tester.pumpAndSettle();
+  final option = find.widgetWithText(TextButton, label);
+  final stars = find.byWidgetPredicate(
+    (w) => w is IconButton && w.tooltip == 'avatars.details.removeTooltip',
+  );
+  expect(tester.getRect(option).bottom, lessThanOrEqualTo(kToolbarHeight));
+  if (stars.evaluate().isNotEmpty) {
+    expect(
+      tester.getRect(option).bottom,
+      lessThan(tester.getRect(stars.first).top),
+    );
+  }
+  await tester.tap(option);
+  await tester.pumpAndSettle();
+  expect(menu, findsOneWidget);
+}
+
+class _FavoriteFunctions extends FirebaseFunctionsPlatform {
+  _FavoriteFunctions(this.rows) : super(null, 'us-central1');
+  final List<AvatarData> rows;
+  final batches = <List<String>>[];
+  final answers = <String, Map<String, dynamic>>{};
+
+  @override
+  FirebaseFunctionsPlatform delegateFor({
+    FirebaseApp? app,
+    required String region,
+  }) => this;
+
+  @override
+  HttpsCallablePlatform httpsCallable(
+    String? origin,
+    String name,
+    HttpsCallableOptions options,
+  ) {
+    // FlutterFire caches its app delegate beyond a test's teardown.
+    final active = FirebaseFunctionsPlatform.instance;
+    if (!identical(active, this)) {
+      return active
+          .delegateFor(app: Firebase.app(), region: 'us-central1')
+          .httpsCallable(origin, name, options);
+    }
+    if (!answers.containsKey(name)) expectSync(name, 'getPublicAvatars');
+    return _FavoriteCall(this, name, options);
+  }
+}
+
+class _FavoriteCall extends HttpsCallablePlatform {
+  _FavoriteCall(this.backend, String name, HttpsCallableOptions options)
+    : super(backend, null, name, options, null);
+  final _FavoriteFunctions backend;
+
+  @override
+  Future<dynamic> call([dynamic parameters]) async {
+    if (backend.answers[name] case final answer?) return answer;
+    expectSync(parameters['favorite'], true);
+    final ids = List<String>.from(parameters['id'] as List);
+    backend.batches.add(ids);
+    return {
+      'labels': [
+        for (final row in backend.rows)
+          if (ids.contains(row.id))
+            {'id': row.id, 'isPublic': row.isPublic, 'name': row.displayName},
+      ],
+    };
+  }
+}
+
 class _HomeData extends store.FirebaseFirestorePlatform {
+  _HomeData({this.active});
+  final Map<String, int>? active;
+  int subscriptions = 0;
+
+  // Keep the first snapshot live until the real widget subscription cancels.
+  Stream<T> snapshot<T>(String path, T first) {
+    final counts = active;
+    if (counts == null) return Stream.value(first);
+    return Stream.multi((sink) {
+      subscriptions++;
+      counts[path] = (counts[path] ?? 0) + 1;
+      sink.onCancel = () {
+        final left = counts[path]! - 1;
+        if (left == 0) {
+          counts.remove(path);
+        } else {
+          counts[path] = left;
+        }
+      };
+      sink.add(first);
+    });
+  }
+
   bool cached = false, pending = false;
   int profileWatches = 0;
   int avatarQueries = 0;
@@ -247,7 +373,16 @@ class _HomeCollection extends store.CollectionReferencePlatform {
     if (path == 'avatars' && id == null) {
       return _HomeDocument(backend, 'avatars/guest-discovery-cursor');
     }
-    expectSync(path, anyOf('users', 'ghostWallets'));
+    expectSync(
+      path,
+      anyOf(
+        'users',
+        'ghostWallets',
+        'ownerAvatarLists',
+        'ownerStorage',
+        'avatars',
+      ),
+    );
     return _HomeDocument(backend, '$path/$id');
   }
 
@@ -269,7 +404,8 @@ class _HomeCollection extends store.CollectionReferencePlatform {
   Stream<store.QuerySnapshotPlatform> snapshots({
     bool includeMetadataChanges = false,
     required store.ListenSource listenSource,
-  }) => Stream.value(
+  }) => backend.snapshot(
+    path,
     _NoAvatars([
       if (path == 'avatars')
         for (final row in backend.favoriteRows)
@@ -294,6 +430,9 @@ class _HomeCollection extends store.CollectionReferencePlatform {
   Future<store.QuerySnapshotPlatform> get([
     store.GetOptions options = const store.GetOptions(),
   ]) async {
+    if (path.endsWith('/moments') || path.endsWith('/purchased_media')) {
+      return _NoAvatars();
+    }
     expect(path, 'avatars');
     backend.avatarQueries++;
     return _NoAvatars();
@@ -322,6 +461,25 @@ class _HomeDocument extends store.DocumentReferencePlatform {
     bool includeMetadataChanges = false,
     required store.ListenSource listenSource,
   }) {
+    if (backend.active != null || path == 'publicAvatarDirectory/changes') {
+      return backend.snapshot(
+        path,
+        store.DocumentSnapshotPlatform(
+          backend,
+          path,
+          switch (path) {
+            'publicAvatarDirectory/changes' => {'revision': Timestamp(1, 0)},
+            'users/new-profile-owner' => Map.of(backend.document),
+            'avatars/test-avatar/community/feed' => {'comments': 1},
+            _ => null,
+          },
+          store.InternalSnapshotMetadata(
+            hasPendingWrites: false,
+            isFromCache: false,
+          ),
+        ),
+      );
+    }
     if (!path.startsWith('users/')) return const Stream.empty();
     backend.profileWatches++;
     store.DocumentSnapshotPlatform current() => store.DocumentSnapshotPlatform(
@@ -711,6 +869,39 @@ void main() {
       expect(find.text('Private favorite name'), findsOneWidget);
       final publicRow = find.byKey(const ValueKey('published'));
       final displayedRow = tester.element(publicRow);
+      final writesBeforeFiltering = homeBackend.writes.length;
+      Future<void> select(String label) => _selectFavoriteOption(tester, label);
+
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      for (final width in [320.0, 430.0, 1440.0]) {
+        await tester.binding.setSurfaceSize(Size(width, 900));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('favorite-options')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.close));
+        await tester.pumpAndSettle();
+        expect(find.text('Visible favorite'), findsOneWidget);
+        await select('feed.private');
+        expect(find.text('Visible favorite'), findsNothing);
+        expect(find.text('Private favorite name'), findsOneWidget);
+        await select('feed.public');
+        expect(find.text('Private favorite name'), findsNothing);
+        expect(find.text('Visible favorite'), findsOneWidget);
+        await select('access.all');
+        await select('Z–A');
+        expect(
+          tester.getTopLeft(publicRow).dy,
+          lessThan(tester.getTopLeft(find.text('Private favorite name')).dy),
+        );
+        await select('A–Z');
+        expect(
+          tester.getTopLeft(publicRow).dy,
+          greaterThan(tester.getTopLeft(find.text('Private favorite name')).dy),
+        );
+        await select('A–Z');
+        expect(tester.element(publicRow), same(displayedRow));
+      }
+      expect(homeBackend.writes, hasLength(writesBeforeFiltering));
       final previousClick = tester.widget<IconButton>(remove.first).onPressed!;
       final writes = homeBackend.writes.length;
       updates.addError(
@@ -741,8 +932,152 @@ void main() {
       );
       await tester.pump();
       expect(find.text('Visible favorite'), findsNothing);
-      expect(find.textContaining('permission-denied'), findsOneWidget);
+      // This fixture uses untranslated keys. A denied profile shows the
+      // localized retry state and must never leak the Firebase error code.
+      expect(find.text('avatars.errorLoad'), findsOneWidget);
+      expect(find.textContaining('permission-denied'), findsNothing);
       expect(find.byIcon(Icons.refresh), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await updates.close();
+    },
+  );
+  testWidgets(
+    'Favorites filters and sorts all three pages before paging the matches',
+    (tester) async {
+      setupFirebaseCoreMocks();
+      await Firebase.initializeApp();
+      auth_platform.FirebaseAuthPlatform.instance = _HomeAuth();
+      store.FirebaseFirestorePlatform.instance = homeBackend;
+      final rows = [
+        for (var i = 0; i < 23; i++)
+          AvatarData.fromMap({
+            'id': 'id${i.toString().padLeft(2, '0')}',
+            'userId': currentOwnerLogin()!.uid,
+            'firstName': 'Name ${(22 - i).toString().padLeft(2, '0')}',
+            'isPublic': i < 11,
+          }),
+      ];
+      final published = rows.take(11).toList();
+      final backend = _FavoriteFunctions(rows);
+      final previous = FirebaseFunctionsPlatform.instance;
+      FirebaseFunctionsPlatform.instance = backend;
+      homeBackend.favoriteRows = [
+        for (final row in rows.skip(11))
+          {
+            'id': row.id,
+            'userId': row.userId,
+            'firstName': row.firstName,
+            'isPublic': false,
+            'createdAt': 1000,
+            'updatedAt': 1000,
+          },
+      ];
+      addTearDown(() {
+        homeBackend.favoriteRows = const [];
+        FirebaseFunctionsPlatform.instance = previous;
+      });
+      final directory = PublicAvatarPages(
+        () => Stream.value(true),
+        (_) async => (items: published, next: null),
+        startupPage: () => published,
+      );
+      final updates = StreamController<AccountProfileDocument>.broadcast();
+      final documents = AccountProfileDocuments.bound(
+        current: currentOwnerLogin,
+        accounts: const Stream.empty(),
+        documents: (_) => updates.stream,
+      );
+      addTearDown(documents.dispose);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.binding.setSurfaceSize(const Size(320, 900));
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            home: TickerMode(
+              enabled: false,
+              child: FavoritesScreen(
+                documents: documents,
+                directory: () => directory,
+              ),
+            ),
+          ),
+        ),
+      );
+      void confirm(Iterable<AvatarData> items) => updates.add(
+        _LanguageSnapshot(
+          null,
+          fields: {'favoriteAvatarIds': items.map((row) => row.id).toList()},
+        ),
+      );
+      Future<void> select(String label) => _selectFavoriteOption(tester, label);
+
+      Future<void> next() async {
+        await tester.tap(find.byIcon(Icons.chevron_right));
+        await tester.pumpAndSettle();
+      }
+
+      void first(String name) {
+        expect(find.text(name), findsOneWidget);
+        expect(tester.getTopLeft(find.text(name)).dy, lessThan(125));
+      }
+
+      final writes = homeBackend.writes.length;
+      confirm(rows);
+      await tester.pumpAndSettle();
+      expect(backend.batches, isEmpty);
+      expect(find.text('1 / 3'), findsOneWidget);
+      first('Name 22');
+      await select('feed.private');
+      expect(find.text('1 / 2'), findsOneWidget);
+      expect(find.text('Name 22'), findsNothing);
+      first('Name 11');
+      await select('A–Z');
+      first('Name 00');
+      await next();
+      expect(find.text('2 / 2'), findsOneWidget);
+      first('Name 10');
+      expect(find.text('Name 11'), findsOneWidget);
+      await tester.binding.setSurfaceSize(const Size(1440, 900));
+      await tester.pumpAndSettle();
+      first('Name 10');
+      await select('Z–A');
+      first('Name 11');
+      await select('feed.public');
+      expect(find.text('1 / 2'), findsOneWidget);
+      first('Name 22');
+      await next();
+      first('Name 12');
+      await select('access.all');
+      await select('A–Z');
+      expect(find.text('1 / 3'), findsOneWidget);
+      first('Name 00');
+      await next();
+      first('Name 10');
+      await next();
+      first('Name 20');
+      expect(backend.batches, [rows.skip(11).map((row) => row.id).toList()]);
+      await select('A–Z');
+      first('Name 22');
+      await next();
+      await select('feed.private');
+      first('Name 11');
+      await select('access.all');
+      expect(find.text('2 / 3'), findsOneWidget);
+      first('Name 12');
+      await select('feed.private');
+      await next();
+      confirm(rows.take(21));
+      await tester.pumpAndSettle();
+      expect(find.text('1 / 1'), findsOneWidget);
+      first('Name 11');
+      confirm(rows.take(11));
+      await tester.pumpAndSettle();
+      expect(find.text('moments.noMatchesYet'), findsOneWidget);
+      await select('access.all');
+      expect(find.text('2 / 2'), findsOneWidget);
+      first('Name 12');
+      expect(homeBackend.writes, hasLength(writes));
       await tester.pumpWidget(const SizedBox());
       await updates.close();
     },
@@ -950,6 +1285,7 @@ void main() {
       }
 
       await switchAccount('fresh');
+      expect(languages.languageCode, 'en');
       String? chosen;
       final waiting = languages
           .languageForOwnerPage('fresh')
@@ -971,6 +1307,12 @@ void main() {
       profiles['offline']!.addError(StateError('offline'));
       await Future<void>.delayed(Duration.zero);
       expect(await offline, 'en');
+      await switchAccount('unsupported');
+      profiles['unsupported']!.add(_LanguageSnapshot('ta'));
+      expect(await languages.languageForOwnerPage('unsupported'), 'en');
+      expect(languages.languageCode, 'en');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('language_code.$project.unsupported'), isNull);
     },
   );
 
@@ -1591,6 +1933,7 @@ void main() {
       final service = UserService(storage: storage);
       Future<void> save(bool Function() current) =>
           service.saveCroppedProfilePhoto(
+            previousUrl: backend.document['profileImageUrl'] as String?,
             bytes: Uint8List.fromList([1, 2, 3]),
             isCurrent: current,
           );
@@ -1614,6 +1957,19 @@ void main() {
       await save(() => true);
       expect(storage.uploads.last.deletions, 0);
       expect(backend.photoCommits, beforeCancel + 1);
+      final previous = backend.document['profileImageUrl'] as String;
+      const newer = 'gs://example.local/profile_newer.jpg';
+      await expectLater(
+        service.saveCroppedProfilePhoto(
+          previousUrl: previous,
+          bytes: Uint8List.fromList([4, 5]),
+          isCurrent: () => true,
+          onUploaded: (_) => backend.document['profileImageUrl'] = newer,
+        ),
+        throwsStateError,
+      );
+      expect(backend.document['profileImageUrl'], newer);
+      expect(storage.uploads.last.deletions, 1);
     },
   );
 
@@ -1914,6 +2270,158 @@ void main() {
     strings.complete();
     await tester.pump();
     expect(handoff, isTrue);
+  });
+
+  testWidgets('five Home tab rounds keep the same Firestore subscriptions', (
+    tester,
+  ) async {
+    const uid = 'new-profile-owner';
+    const feed = 'avatars/test-avatar/community/feed';
+    const directory = 'publicAvatarDirectory/changes';
+    const profile = {'users/$uid': 1};
+    final previousWebView = InAppWebViewPlatform.instance;
+    InAppWebViewPlatform.instance = _TabWebView();
+    if (previousWebView != null) {
+      addTearDown(() => InAppWebViewPlatform.instance = previousWebView);
+    }
+    setupFirebaseCoreMocks();
+    final app = await Firebase.initializeApp();
+    // Isolate cached FlutterFire delegates and give Moments a dummy bucket.
+    final apps = MethodChannelFirebase.appInstances;
+    final core = apps[app.name]!;
+    apps[app.name] = MethodChannelFirebaseApp(
+      'home-tabs',
+      app.options.copyWith(storageBucket: 'test.invalid'),
+    );
+    addTearDown(() => apps[app.name] = core);
+    final previousAuth = auth_platform.FirebaseAuthPlatform.instance;
+    final previousLogin = _HomeUser.login;
+    auth_platform.FirebaseAuthPlatform.instance = _HomeAuth(
+      login: DateTime.utc(2026, 12, 15),
+    );
+    final active = <String, int>{};
+    final backend = _HomeData(active: active);
+    final previousStore = store.FirebaseFirestorePlatform.instance;
+    store.FirebaseFirestorePlatform.instance = backend;
+    SharedPreferences.setMockInitialValues({});
+    final previous = FirebaseFunctionsPlatform.instance;
+    final row = {
+      'id': 'test-avatar',
+      'userId': uid,
+      'firstName': 'Sample',
+      'isPublic': true,
+      'createdAt': 1000,
+      'updatedAt': 1000,
+    };
+    backend.favoriteRows = [row];
+    backend.document.addAll({
+      'isOnboarded': true,
+      'favoriteAvatarIds': ['test-avatar'],
+    });
+    FirebaseFunctionsPlatform.instance = _FavoriteFunctions(const [])
+      ..answers.addAll({
+        'getPublicAvatars': {
+          'items': [row],
+        },
+        'ghostCreditOverview': {'status': 'ready'},
+        'avatarAccess': {'state': 'public'},
+      });
+    addTearDown(() {
+      FirebaseFunctionsPlatform.instance = previous;
+      store.FirebaseFirestorePlatform.instance = previousStore;
+      auth_platform.FirebaseAuthPlatform.instance = previousAuth;
+      _HomeUser.login = previousLogin;
+      AccountProfileDocuments.instance.confirmed(uid);
+    });
+    final navigation = MultiProvider(
+      providers: [
+        Provider<AuthService>(create: (_) => AuthService()),
+        ChangeNotifierProvider<LocalizationService>(
+          create: (_) => _DelayedTranslations()..complete(),
+        ),
+        ChangeNotifierProvider<LanguageService>(
+          create: (_) => _SelectedLanguage(),
+        ),
+      ],
+      child: MaterialApp(
+        theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+        home: HomeNavigationScreen(checkAdminRole: () async => false),
+      ),
+    );
+    // Let cancellations that await FlutterFire futures finish outside the fake clock.
+    Future<void> drain() async {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+    }
+
+    const initial = {
+      ...profile,
+      'avatars':
+          2, // Home owner range and the independently ordered owner list.
+      'ownerStorage/$uid': 1,
+      directory: 1,
+      feed: 1,
+      '$feed/threads': 1,
+      '$feed/viewers/$uid/hearts/entry': 1,
+      'avatars/test-avatar/social_updates/current': 1,
+    };
+    Future<void> open() async {
+      await tester.pumpWidget(navigation);
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
+      await drain();
+      expect(find.byType(ExploreScreen), findsOneWidget);
+      expect(active, initial);
+    }
+
+    Future<void> close() async {
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(minutes: 3)); // Comment-page expiry.
+      await drain();
+      expect(active, profile); // The signed-in profile spans the whole login.
+    }
+
+    await open();
+    final expected = Map.of(initial);
+    int? warmed;
+    for (var round = 1; round <= 5; round++) {
+      for (final (label, screen) in [
+        ('avatars.title', AvatarListScreen),
+        ('navigation.favorites', FavoritesScreen),
+        ('navigation.moments', MomentsScreen),
+        ('navigation.home', ExploreScreen),
+      ]) {
+        await tester.tap(
+          find.descendant(
+            of: find.byType(HomeTabBar),
+            matching: find.text(label),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        await drain();
+        expect(find.byType(screen), findsOneWidget);
+        if (screen == FavoritesScreen) {
+          expected['ghostWallets/$uid/avatars'] = 1;
+        }
+        if (screen == MomentsScreen) {
+          expected['users/$uid/ghostReveals'] = 1;
+          expected[directory] = 2;
+        }
+        expect(active, expected, reason: '$label in round $round');
+        if (round > 1) {
+          expect(
+            backend.subscriptions,
+            warmed,
+            reason: '$label in round $round',
+          );
+        }
+      }
+      warmed ??= backend.subscriptions;
+    }
+    await close();
+    await open();
+    await close();
   });
 
   for (final entry in [

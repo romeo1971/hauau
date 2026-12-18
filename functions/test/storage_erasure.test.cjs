@@ -1,0 +1,146 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {createHash}=require('node:crypto');
+const {createMockUserToken}=require('@firebase/util');
+const admin=require('firebase-admin');
+const local=process.env.FIRESTORE_EMULATOR_HOST && process.env.FIREBASE_STORAGE_EMULATOR_HOST;
+
+test('account erasure revokes live permits, including finalized jobs and historical profiles',
+  {skip:!local},async t=>{
+    for(const key of ['FIRESTORE_EMULATOR_HOST','FIREBASE_STORAGE_EMULATOR_HOST']) {
+      assert.match(process.env[key],/^127\.0\.0\.1:\d+$/);
+    }
+    const projectId=process.env.GCLOUD_PROJECT;
+    assert.match(projectId,/^demo-[a-z0-9-]+$/);
+    const app=admin.initializeApp({projectId,storageBucket:projectId+'.appspot.com'});
+    t.after(()=>app.delete());
+    const {manageAccountErasure,onHauauAccountDeleted,processAccountErasure}=require('../lib/accountErasure');
+    const {reserveOwnerStorage,ownerObjectFinalized}=require('../lib/ownerStorage');
+    const db=app.firestore(),bucket=app.storage().bucket(),user=db.collection('users').doc(),uid=user.id;
+    const other=db.collection('users').doc().id;
+    const root=db.collection('avatars').doc(),legacy=user.collection('avatars').doc();
+    const store=db.doc('ownerStorage/'+uid),jobs=store.collection('reservations');
+    await store.set({initialized:true});
+    await root.set({id:root.id,userId:uid});
+    await legacy.set({id:legacy.id,userId:uid});
+    const data='abcd',size=data.length,contentMd5=createHash('md5').update(data).digest('base64');
+    async function reserve(path,params={}) {
+      const {key,token}=await reserveOwnerStorage.run({auth:{uid},data:{path,size,...params}});
+      return {storageKey:key,storageToken:token,storageOwner:uid};
+    }
+    async function upload(name,metadata={},as=uid) {
+      const boundary='upload-erasure';
+      const info=JSON.stringify({name,contentType:'image/jpeg',metadata});
+      const body='--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+info+
+        '\r\n--'+boundary+'\r\nContent-Type: image/jpeg\r\n\r\n'+data+'\r\n--'+boundary+'--\r\n';
+      const token=createMockUserToken({sub:as},projectId);
+      const url='http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+'/v0/b/'+bucket.name+'/o?name='+encodeURIComponent(name);
+      const result=await fetch(url,{method:'POST',headers:{authorization:'Firebase '+token,
+        'x-goog-upload-protocol':'multipart','content-type':'multipart/related; boundary='+boundary},body});
+      return result.status;
+    }
+    const file=root.path+'/images/normal.jpg',plain=await reserve(file);
+    const old='avatars/'+legacy.id+'/images/old.jpg',oldPermit=await reserve(old);
+    const chat='chats/'+legacy.id+'/files/past.jpg';
+    const gallery=db.collection('avatars').doc(legacy.id).collection('galleryUploads').doc();
+    const original='avatars/'+legacy.id+'/images/original.jpg';
+    await gallery.set({ownerUid:uid,type:'image',state:'pending',storagePath:original,byteLength:size,contentMd5});
+    const photo={...await reserve(original,{mediaId:gallery.id}),mediaId:gallery.id,type:'image',ownerUid:uid};
+    const revision=root.collection('mediaRevisionJobs').doc();
+    const paths=['crop','thumb'].map(name=>root.path+'/images/'+name+'.jpg');
+    await revision.set({ownerUid:uid,state:'pending',paths,expiresAt:new Date(Date.now()+86400000)});
+    const edit=await Promise.all(paths.map(async path=>({...await reserve(path,{revision:revision.id}),mediaRevision:revision.id})));
+    const otherJob=root.collection('mediaRevisionJobs').doc();
+    await otherJob.set({ownerUid:other,state:'pending',storagePermits:{unrelated:true}});
+    const mismatched=user.collection('avatars').doc();
+    await mismatched.set({userId:uid,id:legacy.id});
+    await assert.rejects(reserve('avatars/'+mismatched.id+'/images/old.jpg'),{code:'permission-denied'});
+    assert.equal(await upload(chat),200);
+    assert.equal(await upload(old,oldPermit),200);
+    assert.equal(await upload(file,plain,other),403);
+    await root.update({userId:other});
+    assert.equal(await upload(file,plain),403);
+    assert.equal(await upload(paths[0],edit[0]),403);
+    await root.update({userId:uid});
+    assert.equal(await upload(file,plain),200);
+    assert.equal(await upload(original,photo),200);
+    assert.equal(await upload(paths[0],edit[0]),200);
+    // Both job types can outlive the corresponding quota hold. Remove the
+    // original so that the repeated gallery request exercises the create rule.
+    for(const [name,metadata] of [[original,photo],[paths[0],edit[0]]]) {
+      const [m]=await bucket.file(name).getMetadata();
+      await ownerObjectFinalized.run({data:{bucket:bucket.name,name,generation:m.generation,size,metadata}});
+      assert.equal((await jobs.doc(metadata.storageKey).get()).exists,false);
+    }
+    await bucket.file(original).delete();
+    const signal=()=>onHauauAccountDeleted.run({uid,email:'test@example.invalid',providerData:[]},{});
+    await signal();
+    const marker=await db.doc('accountErasures/'+uid).get();
+    assert.equal(marker.get('uploadsRevoked'),true);
+    for(const row of await db.getAll(legacy,gallery,revision,jobs.doc(plain.storageKey),jobs.doc(oldPermit.storageKey))) {
+      assert.ok(row.updateTime.isEqual(marker.updateTime),row.ref.path);
+    }
+    await signal();
+    assert.equal((await gallery.get()).get('storagePermit'),undefined);
+    assert.equal((await revision.get()).get('storagePermits'),undefined);
+    assert.equal((await revision.get()).get('state'),'pending');
+    assert.equal((await otherJob.get()).get('storagePermits.unrelated'),true);
+    assert.equal((await mismatched.get()).get('deleting'),undefined);
+    assert.equal(await upload(chat),403);
+    assert.equal(await upload(file,plain),403);
+    assert.equal(await upload(old,oldPermit),403);
+    assert.equal(await upload(original,photo),403);
+    assert.equal(await upload(paths[0],edit[0]),403);
+    assert.equal(await upload(paths[1],edit[1]),403);
+    assert.equal(await upload('analytics/'+uid+'/report.jpg'),403);
+    await assert.rejects(reserve(file),{code:'permission-denied'});
+    await assert.rejects(reserve(original,{mediaId:gallery.id}),{code:'permission-denied'});
+    await assert.rejects(reserve(paths[0],{revision:revision.id}),{code:'permission-denied'});
+
+    // A cached admin session must lose access when its own erasure starts.
+    t.mock.method(admin.auth(),'getUser',async uid=>({uid,customClaims:{isAdmin:true}}));
+    const status=actor=>manageAccountErasure.run({auth:{uid:actor},data:{action:'status',uid}});
+    assert.equal((await status(other)).state,'pending');
+    await assert.rejects(status(uid),{code:'permission-denied'});
+
+    // An earlier release may have reached a later step before the change.
+    const queued=db.doc('accountErasures/'+other),seed=db.batch();
+    const holds=db.doc('ownerStorage/'+other).collection('reservations');
+    const deadline=new Date(Date.now()+3600000);
+    for(let i=0;i<101;i++)seed.set(holds.doc(),{ownerUid:other,writeUntil:deadline});
+    seed.create(queued,{phase:'feeds',step:4,avatar:root.id});
+    await seed.commit();
+    const event={params:{uid:other},data:{after:await queued.get()}};
+    await processAccountErasure.run(event);
+    await processAccountErasure.run(event);
+    assert.equal((await queued.get()).get('step'),5);
+    assert.equal((await holds.where('writeUntil','>',new Date()).get()).size,0);
+    assert.equal((await otherJob.get()).get('storagePermits'),undefined);
+
+    // The final phase is retryable. Never drop quota holds before Storage
+    // cleanup, or remove another account's records or billing information.
+    const {PineconeService}=require('../lib/pinecone_service');
+    process.env.PINECONE_API_KEY='local-fixture';
+    t.mock.method(PineconeService.prototype,'deleteAccountImports',async id=>assert.equal(id,other));
+    const usage=db.doc('ownerStorage/'+other);
+    await usage.set({plan:'year',paidUntil:123});
+    const accountHolds=(await jobs.get()).size;
+    assert.ok(accountHolds>0);
+    await queued.set({phase:'profile',step:6,uploadsRevoked:true});
+    const finalEvent={params:{uid:other},data:{after:await queued.get()}};
+    const cleanup=t.mock.method(Object.getPrototypeOf(bucket),'deleteFiles',async()=>{throw Error('interrupted');});
+    await assert.rejects(processAccountErasure.run(finalEvent),/interrupted/);
+    assert.equal((await holds.get()).size,101);
+    assert.equal((await queued.get()).get('phase'),'profile');
+    cleanup.mock.restore();
+    await processAccountErasure.run(finalEvent);
+    await processAccountErasure.run(finalEvent);
+    assert.equal((await queued.get()).get('phase'),'done');
+    assert.equal((await holds.get()).size,0);
+    assert.equal((await jobs.get()).size,accountHolds);
+    assert.deepEqual((await usage.get()).data(),{plan:'year',paidUntil:123});
+    await assert.rejects(reserveOwnerStorage.run({auth:{uid:other},
+      data:{path:'users/'+other+'/uploads/audio/after.mp3',size}}),{code:'permission-denied'});
+    assert.equal((await holds.get()).size,0);
+    assert.deepEqual((await usage.get()).data(),{plan:'year',paidUntil:123});
+  });

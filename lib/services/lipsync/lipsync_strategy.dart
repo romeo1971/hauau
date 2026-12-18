@@ -2,7 +2,7 @@ import 'dart:async';
 
 /// Lipsync Strategy Interface
 abstract class LipsyncStrategy {
-  Future<void> speak(String text, String voiceId);
+  Future<void> speak(String text, String voiceId, Map<String, String?> context);
   Future<void> stop();
   Future<void> warmUp() async {}
   void dispose();

@@ -1,6 +1,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.memorySourceId = memorySourceId;
+exports.profileFile = profileFile;
+exports.reviewedFact = reviewedFact;
 exports.rawFileGuards = rawFileGuards;
 exports.legacyFileMemory = legacyFileMemory;
 exports.visibleAvatarMemory = visibleAvatarMemory;
@@ -9,6 +11,14 @@ const firestore_1 = require("firebase-admin/firestore");
 const avatarProfileFacts_1 = require("./avatarProfileFacts");
 function memorySourceId(path) {
     return (0, node_crypto_1.createHash)('sha256').update(path).digest('hex');
+}
+function profileFile(meta) {
+    return meta.source === 'profile' || meta.file_name === 'profile.txt' ||
+        (typeof meta.file_path === 'string' && meta.file_path.endsWith('/profile.txt'));
+}
+function reviewedFact(meta) {
+    return meta.source === 'fact_review' || (meta.type === 'approved_fact' &&
+        ('text' in meta || 'description' in meta || 'fact_id' in meta));
 }
 function rawFileGuards(meta) {
     const path = typeof meta.file_path === 'string' ? meta.file_path : '';
@@ -35,11 +45,15 @@ async function visibleAvatarMemory(uid, avatarId, matches) {
     const avatar = (0, firestore_1.getFirestore)().collection('avatars').doc(avatarId);
     const docs = avatar.collection('memorySources');
     const ids = new Set();
+    const facts = new Set();
     let hasProfileHit = false;
     for (const item of matches) {
         const meta = (item.metadata || {});
-        if (meta.source === 'avatar_profile')
+        if (meta.source === 'avatar_profile' || profileFile(meta))
             hasProfileHit = true;
+        if (reviewedFact(meta) && typeof meta.fact_id === 'string' && meta.fact_id &&
+            !meta.fact_id.includes('/') && !['.', '..'].includes(meta.fact_id))
+            facts.add(meta.fact_id);
         if (typeof meta.source_id === 'string' && /^[0-9a-f]{64}$/.test(meta.source_id))
             ids.add(meta.source_id);
         if ((!meta.source_id || meta.legacy_mixed === true) && legacyFileMemory(meta))
@@ -49,15 +63,30 @@ async function visibleAvatarMemory(uid, avatarId, matches) {
         for (const key of rawFileGuards(meta))
             ids.add(key);
     }
-    const [states, profile] = await Promise.all([
+    const queue = avatar.firestore.collection('avatarFactsQueue');
+    const [states, profile, decisions] = await Promise.all([
         ids.size ? docs.firestore.getAll(...Array.from(ids, key => docs.doc(key))) : [],
-        hasProfileHit ? avatar.get() : undefined,
+        hasProfileHit || facts.size ? avatar.get() : undefined,
+        facts.size ? avatar.firestore.getAll(...Array.from(facts, key => queue.doc(key))) : [],
     ]);
-    const profileText = (profile === null || profile === void 0 ? void 0 : profile.get('userId')) === uid ? (0, avatarProfileFacts_1.avatarProfileFacts)(profile.data()) : '';
+    const owner = (profile === null || profile === void 0 ? void 0 : profile.get('deleting')) ? undefined : profile === null || profile === void 0 ? void 0 : profile.get('userId');
+    const profileText = owner === uid ? (0, avatarProfileFacts_1.avatarProfileFacts)(profile === null || profile === void 0 ? void 0 : profile.data()) : '';
+    const reviewed = new Map(decisions.map(s => [s.id, s.data()]));
     const byId = new Map(states.map(s => [s.id, s.data()]));
     return matches.filter(item => {
         var _a;
         const meta = (item.metadata || {});
+        if (meta.source === 'chat' || meta.type === 'chat_conversation' || meta.type === 'user_daily_summary')
+            return false;
+        if (profileFile(meta) && uid !== owner)
+            return false;
+        if (reviewedFact(meta)) {
+            const fact = reviewed.get(String(meta.fact_id));
+            if (!owner || meta.avatar_id !== avatarId || meta.user_id !== owner || (fact === null || fact === void 0 ? void 0 : fact.avatar_id) !== avatarId ||
+                fact.user_id !== owner || fact.status !== 'approved' || !fact.fact_text || fact.fact_text !== meta.text ||
+                (uid !== owner && fact.scope !== 'avatar'))
+                return false;
+        }
         if (meta.source === 'avatar_profile') {
             return !!profileText && meta.avatar_id === avatarId && meta.user_id === uid && meta.text === profileText;
         }

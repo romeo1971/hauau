@@ -11,7 +11,7 @@ const {fanVideoAction}=require('../lib/fanVideos');
 const {localSaleRights}=require('./localMediaStripe.cjs');
 const sharp=require('sharp');
 const {moderateAvatar}=require('../lib/avatarModeration');
-const {manageAccountErasure,processAccountErasure,onHauauAccountDeleted}=require('../lib/accountErasure');
+const {manageAccountErasure,processAccountErasure,onHauauAccountDeleted,retireProfileImage}=require('../lib/accountErasure');
 
 const project='demo-hauau-access';
 assert.equal(process.env.GCLOUD_PROJECT,project);
@@ -286,6 +286,53 @@ test('private grant, account-bound favorites, moderation and resumable administr
   await write(reporter,{action:'comment',requestId:keep,text:'preserve this'});
   const authorProfile=db.doc('users/'+member.uid);
   await authorProfile.set({displayName:'Earlier'},{merge:true});
+  const profileBucket=admin.storage().bucket();
+  const {ownerObjectFinalized}=require('../lib/ownerStorage');
+  const {reconcileProfileUploads}=require('../lib/accountErasure');
+  async function pendingPhoto() {
+    const file=profileBucket.file('users/'+member.uid+'/images/profileImage/profile_'+db.collection('users').doc().id+'.jpg');
+    await file.save('crop',{metadata:{metadata:{profileUpload:'pending-v1'}}});
+    const [meta]=await file.getMetadata();
+    await ownerObjectFinalized.run({data:{bucket:profileBucket.name,name:file.name,generation:meta.generation,metadata:meta.metadata}});
+    return file;
+  }
+  const orphan=await pendingPhoto(),saved=await pendingPhoto(),reused=await pendingPhoto();
+  const readPhoto=async (file,who)=> (await fetch('http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+
+    '/v0/b/'+profileBucket.name+'/o/'+encodeURIComponent(file.name),{headers:who?{authorization:'Bearer '+who.idToken}:{}})).status;
+  assert.equal(await readPhoto(orphan,member),200);
+  assert.ok([401,403].includes(await readPhoto(orphan,reporter)));
+  assert.ok([401,403].includes(await readPhoto(orphan,null)));
+  await authorProfile.update({profileImageUrl:'gs://'+profileBucket.name+'/'+saved.name});
+  await reused.save('later');
+  await reconcileProfileUploads(Date.now());
+  assert.equal((await orphan.exists())[0],true);
+  await reconcileProfileUploads(Date.now()+90000000);
+  assert.equal((await orphan.exists())[0],false);
+  assert.equal((await saved.exists())[0],true);
+  assert.equal((await reused.download())[0].toString(),'later');
+  const oldPhoto=profileBucket.file('users/'+member.uid+'/images/profileImage/profile_old.jpg');
+  const currentPhoto=profileBucket.file('users/'+member.uid+'/images/profileImage/profile_new.jpg');
+  const foreignPhoto=profileBucket.file('users/'+owner.uid+'/images/profileImage/profile_other.jpg');
+  await Promise.all([oldPhoto.save('old'),currentPhoto.save('current'),foreignPhoto.save('other')]);
+  const setPhoto=async file=>{
+    await authorProfile.update({profileImageUrl:'gs://'+profileBucket.name+'/'+file.name});
+    return authorProfile.get();
+  };
+  assert.equal(await readPhoto(oldPhoto,null),200);
+  const replaced=await setPhoto(oldPhoto);
+  const updated=await setPhoto(currentPhoto);
+  const retire=(before,after)=>retireProfileImage.run({params:{uid:member.uid},data:{before,after}});
+  await setPhoto(oldPhoto);
+  await retire(replaced,updated);
+  assert.equal((await oldPhoto.exists())[0],true);
+  await setPhoto(currentPhoto);
+  await retire(replaced,updated);
+  await retire(replaced,updated);
+  assert.equal((await oldPhoto.exists())[0],false);
+  assert.equal((await currentPhoto.exists())[0],true);
+  const wrongOwner=await setPhoto(foreignPhoto);
+  await retire(wrongOwner,await setPhoto(currentPhoto));
+  assert.equal((await foreignPhoto.exists())[0],true);
   const reply=feed.collection('threads').doc(),held=feed.collection('threads').doc();
   await write(member,{action:'comment',requestId:reply.id,text:'Reply',rootId:keep});
   await write(reporter,{action:'heart',rootId:reply.id,liked:true});
@@ -299,6 +346,11 @@ test('private grant, account-bound favorites, moderation and resumable administr
   const gate=authorProfile.path+'/accountChecks/deletion';
   assert.equal(await ruleRead(gate,member),404);
   assert.equal(await ruleRead(gate,reporter),403);
+  const packages=db.doc('creditPackageOrders/'+member.uid);
+  await packages.set({pending:['fixture']});
+  assert.equal(await ruleRead(gate,member),403);
+  await packages.set({pending:[]});
+  assert.equal(await ruleRead(gate,member),404);
   await authorProfile.update({creditsFrozen:true});
   assert.equal(await ruleRead(gate,member),403);
   await authorProfile.update({creditsFrozen:false});
@@ -306,6 +358,16 @@ test('private grant, account-bound favorites, moderation and resumable administr
   await feed.collection('receipts').doc(other).update({uid:admin.firestore.FieldValue.delete()});
   const owned=db.collection('avatars').doc();
   await owned.set({userId:member.uid,isPublic:true});
+  const legacyOnly=authorProfile.collection('avatars').doc();
+  await legacyOnly.set({id:legacyOnly.id,userId:member.uid});
+  const oldUpload=profileBucket.file('avatars/'+legacyOnly.id+'/images/old.jpg');
+  const oldChat=profileBucket.file('chats/'+legacyOnly.id+'/files/past.mp3');
+  await Promise.all([oldUpload.save('old'),oldChat.save('old')]);
+  const conflict=db.doc('users/'+reporter.uid+'/avatars/'+legacyOnly.id);
+  await conflict.set({id:legacyOnly.id,userId:reporter.uid});
+  const legacyChat=admin.storage().bucket().file('chats/'+owned.id+'/files/past.mp3');
+  const otherChat=admin.storage().bucket().file('chats/'+owned.id+'2/files/keep.mp3');
+  await Promise.all([legacyChat.save('fixture'),otherChat.save('other')]);
   const ownComment=owned.collection('community').doc('feed').collection('threads').doc();
   await write(member,{avatarId:owned.id,action:'comment',requestId:ownComment.id,text:'Own discussion'});
   t.mock.method(Pinecone.prototype,'listIndexes',async()=>({indexes:[]}));
@@ -315,6 +377,18 @@ test('private grant, account-bound favorites, moderation and resumable administr
   const request={email:member.email,action:'erase',confirmedUid:member.uid};
   await assert.rejects(call(manageAccountErasure,reporter,request));
   await assert.rejects(call(manageAccountErasure,principal,{...request,confirmedUid:owner.uid}));
+  await assert.rejects(call(manageAccountErasure,principal,request),/Ambiguous historical avatar/);
+  assert.equal((await oldUpload.exists())[0],true);
+  await conflict.delete();
+  const packageSlot=packages.collection('slots').doc('open');
+  await packageSlot.set({orderId:'pending'});
+  await assert.rejects(call(manageAccountErasure,principal,request),{code:'failed-precondition'});
+  await packageSlot.delete();
+  const openGhost=db.collection('ghostCashOrders').doc();
+  await openGhost.create({uid:member.uid,state:'pending'});
+  await assert.rejects(call(manageAccountErasure,principal,request),{code:'failed-precondition'});
+  assert.equal((await db.doc('accountErasures/'+member.uid).get()).exists,false);
+  await openGhost.update({state:'expired'});
   await call(manageAccountErasure,principal,request);
   const job=db.doc('accountErasures/'+member.uid);
   await onHauauAccountDeleted.run({uid:member.uid,email:member.email,providerData:[]},{});
@@ -329,6 +403,11 @@ test('private grant, account-bound favorites, moderation and resumable administr
   }
   assert.equal((await job.get()).get('phase'),'done');
   assert.equal((await job.get()).get('commentDisplayName'),undefined);
+  assert.equal((await legacyChat.exists())[0],false,'legacy file remained');
+  assert.equal((await oldUpload.exists())[0],false);
+  assert.equal((await oldChat.exists())[0],false);
+  assert.ok((await db.doc('avatars/'+legacyOnly.id).get()).get('deletionReceipt'));
+  assert.equal((await otherChat.exists())[0],true,'another avatar was affected');
   const historical=await feed.collection('threads').doc(other).get();
   assert.equal(historical.get('displayName'),'Final alias');
   assert.equal(historical.get('comment'),'legacy text');
@@ -401,17 +480,50 @@ test('direct Auth deletion keeps multiple pages, old nested mentions and subsequ
   }
   batch.update(feed,{comments:78});
   await batch.commit();
+  const {runAccountDocumentImport}=require('../lib/accountErasure');
+  process.env.PINECONE_API_KEY='local-emulator-test';
+  const imported=[],indexName=process.env.PINECONE_INDEX||'avatars-index';
+  t.mock.method(Pinecone.prototype,'listIndexes',async()=>({indexes:[{name:indexName}]}));
+  t.mock.method(Pinecone.prototype,'index',name=>({namespace:scope=>({
+    async deleteMany(filter){
+      assert.equal(name,indexName);
+      assert.equal(scope,author.uid);
+      assert.deepEqual(filter,{userId:{$eq:author.uid}});
+      imported.push(scope);
+      if(imported.length===1)throw Error('Local provider unavailable');
+    },
+  })}));
+  const guard=db.doc('creditPackageOrders/'+author.uid);
+  const denied=()=>runAccountDocumentImport(author.uid,async()=>assert.fail('write after erasure'));
+  await guard.set({deletionUntil:Date.now()+60000});
+  assert.equal(await denied(),false);
+  await guard.delete();
+  let started,finish;
+  const ready=new Promise(resolve=>started=resolve),pending=new Promise(resolve=>finish=resolve);
+  const inFlight=runAccountDocumentImport(author.uid,async()=>{started();await pending;});
+  await ready;
   await admin.auth().deleteUser(author.uid);
   await onHauauAccountDeleted.run({uid:author.uid,email:author.email,providerData:[]},{});
   const job=db.doc('accountErasures/'+author.uid);
+  assert.equal(await denied(),false);
   let pages=0;
   for(let i=0;i<200;i++){
     const snapshot=await job.get();
     if(snapshot.get('phase')==='done')break;
     if(snapshot.get('avatar')===avatar.id && snapshot.get('afterReceipt'))pages++;
-    await processAccountErasure.run({params:{uid:author.uid},data:{after:snapshot}});
+    const run=()=>processAccountErasure.run({params:{uid:author.uid},data:{after:snapshot}});
+    if(snapshot.get('phase')==='profile'&&!imported.length){
+      await assert.rejects(run(),/Document import pending/);
+      assert.deepEqual(imported,[]);
+      finish();
+      assert.equal(await inFlight,true);
+      await assert.rejects(run(),/Local provider unavailable/);
+      assert.equal((await job.get()).get('phase'),'profile');
+    }
+    await run();
   }
   assert.equal((await job.get()).get('phase'),'done');
+  assert.deepEqual(imported,[author.uid,author.uid]);
   assert.ok(pages>0);
   assert.ok((await db.getAll(...more,root,nested)).every(row=>row.get('displayName')==='Last name'));
   assert.equal((await feed.get()).get('comments'),78);

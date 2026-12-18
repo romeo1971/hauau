@@ -1674,7 +1674,8 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
       final source = files[i];
       _uploadStatusNotifier.value =
           'Lade Bild ${i + 1} von ${files.length} hoch...';
-      final tags = await _nativeImageTags(source.path);
+      final tags = await _nativeImageTags(source.path, generation);
+      if (!_currentLoad(generation)) return;
       final ratio = await _calculateAspectRatio(File(source.path));
       final saved = await _persistGalleryFile(
         source,
@@ -1701,9 +1702,12 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     }
   }
 
-  Future<List<String>?> _nativeImageTags(String path) async {
+  Future<List<String>?> _nativeImageTags(String path, int generation) async {
     try {
-      final tags = await _visionSvc.analyzeImage(path);
+      final tags = await _visionSvc.analyzeImage(
+        path,
+        current: () => _currentLoad(generation) && _galleryUid != null,
+      );
       return tags.isEmpty ? null : tags;
     } catch (_) {
       return null;
@@ -2001,7 +2005,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         temporary = await dir.createTemp('gallery-crop-');
         final file = File(p.join(temporary.path, 'crop$safeExt'));
         await file.writeAsBytes(bytes, flush: true);
-        tags = await _nativeImageTags(file.path);
+        if (!_currentLoad(generation)) return false;
+        tags = await _nativeImageTags(file.path, generation);
+        if (!_currentLoad(generation)) return false;
         source = XFile(file.path);
       }
       final media = await _persistGalleryFile(
@@ -2439,7 +2445,9 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           ),
           IconButton(
             tooltip: 'Tags aktualisieren',
-            onPressed: _updateExistingImageTags,
+            onPressed: _taggingGeneration == _loadGeneration
+                ? null
+                : _updateExistingImageTags,
             icon: ShaderMask(
               shaderCallback: (bounds) => const LinearGradient(
                 colors: [AppColors.magenta, AppColors.lightBlue],
@@ -6173,16 +6181,29 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
     );
   }
 
+  int? _taggingGeneration;
+
   /// Aktualisiert Tags für bestehende Bilder ohne Tags
   Future<void> _updateExistingImageTags() async {
     final generation = _loadGeneration;
     final avatarId = _effectiveAvatarId;
-    if (avatarId.isEmpty) return;
+    if (avatarId.isEmpty || generation == _taggingGeneration) return;
+    setState(() => _taggingGeneration = generation);
     try {
       await _loadTab(AvatarMediaType.image);
       if (!_currentLoad(generation)) return;
       final visit = AvatarSectionSession.lookup(avatarId);
       final updatedTags = <(String, String), List<String>>{};
+      bool currentImage(AvatarMedia image) =>
+          _currentLoad(generation) &&
+          _galleryUid != null &&
+          identical(AvatarSectionSession.lookup(avatarId), visit) &&
+          _items.any(
+            (row) =>
+                row.id == image.id &&
+                row.url == image.url &&
+                (row.tags == null || row.tags!.isEmpty),
+          );
       // Finde Bilder ohne Tags
       final imagesWithoutTags = _items
           .where(
@@ -6211,17 +6232,24 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           );
 
           Future<List<String>> analyze() async {
+            if (!currentImage(image)) throw StateError('Gallery changed');
             if (kIsWeb) {
               final response = await http.get(
                 Uri.parse(_resolveStorageUrl(image.url)),
               );
-              if (response.statusCode != 200) return [];
+              if (!currentImage(image)) throw StateError('Gallery changed');
+              if (response.statusCode != 200)
+                throw StateError('Download failed');
               return _visionSvc.analyzeImageBytes(response.bodyBytes);
             }
             final file = await _downloadToTemp(image.url, suffix: '.jpg');
-            if (file == null) return [];
+            if (file == null) throw StateError('Download failed');
             try {
-              return await _visionSvc.analyzeImage(file.path);
+              if (!currentImage(image)) throw StateError('Gallery changed');
+              return await _visionSvc.analyzeImage(
+                file.path,
+                current: () => currentImage(image),
+              );
             } finally {
               await file.delete();
             }
@@ -6230,21 +6258,16 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
           final tags =
               await (visit?.value(('tags', image.id, image.url), analyze) ??
                   analyze());
-          debugPrint('🔍 Gefundene Tags: $tags');
-
-          if (tags.isNotEmpty && _currentLoad(generation)) {
+          if (tags.isNotEmpty && currentImage(image)) {
             // Aktualisiere in Firestore
             await _mediaSvc.updateGalleryMetadata(image, tags: tags);
             updatedTags[(image.id, image.url)] = tags;
-            debugPrint('✅ Tags für Bild ${image.id} gespeichert: $tags');
-          } else {
-            debugPrint('⚠️ Keine Tags für Bild ${image.id} gefunden');
           }
 
           // Kurze Pause zwischen den Bildern
           await Future.delayed(const Duration(milliseconds: 500));
         } catch (e) {
-          debugPrint('❌ Fehler bei Tag-Update für Bild ${image.id}: $e');
+          debugPrint('Tag update failed: ${e.runtimeType}');
         }
       }
 
@@ -6265,7 +6288,10 @@ class _MediaGalleryScreenState extends State<MediaGalleryScreen>
         '🎉 Tag-Update abgeschlossen! ${_items.where((i) => i.tags != null && i.tags!.isNotEmpty).length} Bilder haben jetzt Tags',
       );
     } catch (e) {
-      debugPrint('❌ Fehler beim Tag-Update: $e');
+      debugPrint('Tag update failed: ${e.runtimeType}');
+    } finally {
+      if (mounted && _taggingGeneration == generation)
+        setState(() => _taggingGeneration = null);
     }
   }
 }
@@ -6369,7 +6395,7 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
               child: widget.buildPreview(_currentMedia),
             )
           else
-            _VideoDialog(
+            GalleryVideoDialog(
               key: ValueKey((_currentMedia.id, _currentMedia.url)),
               url: _currentMedia.url,
               aspectRatio: _currentMedia.aspectRatio ?? 16 / 9,
@@ -6474,23 +6500,26 @@ class _MediaViewerDialogState extends State<_MediaViewerDialog> {
   }
 }
 
-class _VideoDialog extends StatefulWidget {
+@visibleForTesting
+class GalleryVideoDialog extends StatefulWidget {
   final String url;
   final double aspectRatio;
   final Widget poster;
-  const _VideoDialog({
+  const GalleryVideoDialog({
     super.key,
     required this.url,
     required this.aspectRatio,
     required this.poster,
   });
   @override
-  State<_VideoDialog> createState() => _VideoDialogState();
+  State<GalleryVideoDialog> createState() => _VideoDialogState();
 }
 
-class _VideoDialogState extends State<_VideoDialog> {
+class _VideoDialogState extends State<GalleryVideoDialog> {
   VideoPlayerController? _ctrl;
   bool _ready = false;
+  bool _failed = false;
+  bool _playWhenCurrent = false;
 
   @override
   void initState() {
@@ -6498,28 +6527,62 @@ class _VideoDialogState extends State<_VideoDialog> {
     _initializeVideo();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (_ready && route != null) unawaited(_syncPlayback(route.isCurrent));
+  }
+
+  Future<void> _syncPlayback(bool current) async {
+    final ctrl = _ctrl!;
+    try {
+      if (current && _playWhenCurrent) {
+        _playWhenCurrent = false;
+        await ctrl.play();
+      } else if (!current && ctrl.value.isPlaying) {
+        _playWhenCurrent = true;
+        await ctrl.pause();
+      }
+    } catch (_) {
+      if (mounted && _ctrl == ctrl) await _videoFailed();
+    }
+  }
+
   Future<void> _initializeVideo() async {
+    final url = widget.url;
     try {
       // Frische URL holen falls abgelaufen (wie in avatar_details_screen)
-      final fresh = await _refreshDownloadUrl(widget.url) ?? widget.url;
+      final fresh = await _refreshDownloadUrl(url) ?? url;
+      if (!mounted) return;
+      // Der Preisdialog verdeckt den Viewer, beendet ihn aber nicht.
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isActive) return;
       final ctrl = VideoPlayerController.networkUrl(Uri.parse(fresh));
+      _ctrl = ctrl;
       await ctrl.initialize();
-      if (!mounted) {
+      if (!mounted) return;
+      if (!route.isActive) {
+        _ctrl = null;
         await ctrl.dispose();
         return;
       }
-      setState(() {
-        _ctrl = ctrl;
-        _ready = true;
-      });
-      // Auto-play wie in avatar_details_screen
-      await ctrl.play();
-    } catch (e) {
-      debugPrint('❌ Video-Fehler: $e');
-      if (mounted) {
-        setState(() => _ready = false);
-      }
+      setState(() => _ready = true);
+      _playWhenCurrent = true;
+      await _syncPlayback(route.isCurrent);
+    } catch (_) {
+      if (mounted) await _videoFailed();
     }
+  }
+
+  Future<void> _videoFailed() async {
+    final failed = _ctrl;
+    setState(() {
+      _ctrl = null;
+      _ready = false;
+      _failed = true;
+    });
+    await failed?.dispose();
   }
 
   Future<String?> _refreshDownloadUrl(String maybeExpiredUrl) async {
@@ -6577,7 +6640,21 @@ class _VideoDialogState extends State<_VideoDialog> {
               if (_ready && _ctrl != null)
                 Positioned.fill(child: VideoPlayerWidget(controller: _ctrl!)),
               if (!_ready) Positioned.fill(child: widget.poster),
-              if (!_ready)
+              if (_failed)
+                Center(
+                  child: IconButton(
+                    tooltip: MaterialLocalizations.of(
+                      context,
+                    ).refreshIndicatorSemanticLabel,
+                    icon: const Icon(Icons.refresh, color: Colors.white),
+                    onPressed: () {
+                      if (!_failed) return;
+                      setState(() => _failed = false);
+                      _initializeVideo();
+                    },
+                  ),
+                )
+              else if (!_ready)
                 const Center(
                   child: CircularProgressIndicator(color: Colors.white),
                 ),

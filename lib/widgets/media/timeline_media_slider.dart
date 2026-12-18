@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../../models/media_money.dart';
 import 'package:flutter/material.dart';
 import '../../models/media_models.dart';
@@ -31,66 +33,85 @@ class TimelineMediaSlider extends StatefulWidget {
 }
 
 class _TimelineMediaSliderState extends State<TimelineMediaSlider>
-    with TickerProviderStateMixin {
-  late AnimationController _slideController;
-  late Animation<double> _slideAnimation; // 0..1: Slide-In binnen 600ms
-  late AnimationController _driftController; // ungenutzt (alt)
-  late Animation<double> _driftAnimation;
-  late AnimationController _oscController; // Oszillation um die Mitte
-  late Animation<double> _oscAnimation; // -100 → 0 → +100 → 0 (px)
+    with WidgetsBindingObserver {
+  final _offset = ValueNotifier<double>(0);
+  Timer? _motion;
+  double? _scale;
+  int _elapsedMs = 0;
   List<AudioCoverImage>? _covers; // lazy-geladene Cover für Audio
   bool _loadingCovers = false;
+
+  static final _path = TweenSequence<double>([
+    TweenSequenceItem(
+      tween: Tween(
+        begin: 0.0,
+        end: -100.0,
+      ).chain(CurveTween(curve: Curves.easeInOut)),
+      weight: 1,
+    ), // Mitte → oben
+    TweenSequenceItem(
+      tween: Tween(
+        begin: -100.0,
+        end: 0.0,
+      ).chain(CurveTween(curve: Curves.easeInOut)),
+      weight: 1,
+    ), // oben → Mitte
+    TweenSequenceItem(
+      tween: Tween(
+        begin: 0.0,
+        end: 100.0,
+      ).chain(CurveTween(curve: Curves.easeInOut)),
+      weight: 1,
+    ), // Mitte → unten
+    TweenSequenceItem(
+      tween: Tween(
+        begin: 100.0,
+        end: 0.0,
+      ).chain(CurveTween(curve: Curves.easeInOut)),
+      weight: 1,
+    ), // unten → Mitte
+  ]);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _scale = TickerMode.valuesOf(context).enabled
+        ? MediaQuery.devicePixelRatioOf(context)
+        : null;
+    _syncMotion(WidgetsBinding.instance.lifecycleState);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _syncMotion(state);
+
+  void _syncMotion(AppLifecycleState? state) {
+    _motion?.cancel();
+    final scale = _scale;
+    if (scale == null ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      return;
+    }
+
+    // At 100 logical pixels per 40 s, even the steepest part of the curve
+    // travels less than one physical pixel per sample.
+    final interval = Duration(
+      milliseconds: (200 / scale).floor().clamp(16, 200),
+    );
+    final start = _elapsedMs;
+    _motion = Timer.periodic(interval, (timer) {
+      _elapsedMs = (start + timer.tick * interval.inMilliseconds) % 160000;
+      final dy = _path.transform(_elapsedMs / 160000);
+      _offset.value = (dy * scale).round() / scale;
+    });
+  }
 
   @override
   void initState() {
     super.initState();
-
-    // Schnelles Slide-In (600ms), dann stehen bleiben bis Overlay entfernt wird
-    _slideController = AnimationController(
-      duration: const Duration(milliseconds: 600),
-      vsync: this,
-    );
-    _slideAnimation = Tween<double>(
-      begin: 0.0,
-      end: 1.0,
-    ).animate(CurvedAnimation(parent: _slideController, curve: Curves.easeOut));
-    _slideController.forward();
-
-    // Oszillation: Mitte → +100px (oben) → Mitte → -100px (unten) → Mitte (loop)
-    _oscController = AnimationController(
-      duration: const Duration(seconds: 160), // 4 Phasen × 40s
-      vsync: this,
-    )..repeat();
-    _oscAnimation = TweenSequence<double>([
-      TweenSequenceItem(
-        tween: Tween(
-          begin: 0.0,
-          end: -100.0,
-        ).chain(CurveTween(curve: Curves.easeInOut)),
-        weight: 1,
-      ), // Mitte → oben
-      TweenSequenceItem(
-        tween: Tween(
-          begin: -100.0,
-          end: 0.0,
-        ).chain(CurveTween(curve: Curves.easeInOut)),
-        weight: 1,
-      ), // oben → Mitte
-      TweenSequenceItem(
-        tween: Tween(
-          begin: 0.0,
-          end: 100.0,
-        ).chain(CurveTween(curve: Curves.easeInOut)),
-        weight: 1,
-      ), // Mitte → unten
-      TweenSequenceItem(
-        tween: Tween(
-          begin: 100.0,
-          end: 0.0,
-        ).chain(CurveTween(curve: Curves.easeInOut)),
-        weight: 1,
-      ), // unten → Mitte
-    ]).animate(_oscController);
+    WidgetsBinding.instance.addObserver(this);
 
     // Audio-Cover ggf. lazy laden
     if (widget.media.type == AvatarMediaType.audio) {
@@ -105,19 +126,14 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
 
   @override
   void dispose() {
-    _slideController.dispose();
-    try {
-      _driftController.dispose();
-    } catch (_) {}
-    _oscController.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    _motion?.cancel();
+    _offset.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final screenWidth = MediaQuery.of(context).size.width;
-    final screenHeight = MediaQuery.of(context).size.height;
-
     // Feste Breite: 80px
     final double panelWidth = 80.0;
 
@@ -149,22 +165,22 @@ class _TimelineMediaSliderState extends State<TimelineMediaSlider>
     // Panelhöhe ausschließlich aus Breite/AR
     final double panelHeight = panelWidth / targetAspectRatio;
 
-    return AnimatedBuilder(
-      animation: Listenable.merge([_slideController, _oscController]),
-      builder: (context, child) {
-        // Exakt links an den Rand, vertikal um Mitte oszillieren
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: Transform.translate(
-            offset: Offset(0, _oscAnimation.value),
-            child: SizedBox(
-              width: panelWidth,
-              height: panelHeight,
-              child: _buildMediaContent(),
-            ),
+    // Only the position changes. Keep the artwork, clip and shadow together
+    // until the offer or its cover changes.
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ValueListenableBuilder<double>(
+        valueListenable: _offset,
+        builder: (context, dy, child) =>
+            Transform.translate(offset: Offset(0, dy), child: child),
+        child: RepaintBoundary(
+          child: SizedBox(
+            width: panelWidth,
+            height: panelHeight,
+            child: _buildMediaContent(),
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 

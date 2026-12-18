@@ -6,6 +6,29 @@ import 'package:sunriza26/services/private_favorite_access.dart';
 
 void main() {
   test(
+    'warming another gallery key leaves one check for the selected file',
+    () {
+      final check = PrivateGalleryFileCheck('video', 'g1');
+      expect(check.take('photo', 'g1'), isFalse);
+      expect(check.take('video', 'g1'), isTrue);
+      expect(check.take('video', 'g1'), isFalse);
+      final replaced = PrivateGalleryFileCheck('video', 'g1');
+      expect(replaced.take('video', 'g2'), isFalse);
+      expect(replaced.take('video', 'g1'), isFalse);
+    },
+  );
+
+  test(
+    'a different gallery key cannot extend the two-second file check',
+    () async {
+      final check = PrivateGalleryFileCheck('video', 'g1');
+      await Future<void>.delayed(const Duration(seconds: 2));
+      expect(check.take('photo', 'g2'), isFalse);
+      expect(check.take('video', 'g1'), isFalse);
+    },
+  );
+
+  test(
     'Home uses the media window for private gallery details and reuses them on reverse swipes',
     () async {
       AvatarData public(String id) =>

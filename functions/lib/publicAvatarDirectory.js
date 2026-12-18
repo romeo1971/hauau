@@ -38,16 +38,18 @@ exports.projectPublicAvatar = projectPublicAvatar;
 exports.releasedAvatarName = releasedAvatarName;
 exports.projectChatPlayback = projectChatPlayback;
 exports.searchPublicNames = searchPublicNames;
+exports.favoriteLabels = favoriteLabels;
 const searchGrams_1 = require("./searchGrams");
 const avatarPublication_1 = require("./avatarPublication");
 const avatarAccess_1 = require("./avatarAccess");
 const chatCapabilities_1 = require("./chatCapabilities");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const admin = __importStar(require("firebase-admin"));
 const firestore_1 = require("firebase-admin/firestore");
 const firestore_2 = require("firebase-functions/v2/firestore");
 const https_1 = require("firebase-functions/v2/https");
 const region = 'us-central1';
-const displayFields = ['ghostGallery', 'publishedCircleCount', 'userId', 'deleting', 'isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
+const displayFields = ['publicationEpoch', 'ghostGallery', 'publishedCircleCount', 'userId', 'deleting', 'isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
     'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline', 'training.heroVideoUrl'];
 /** This is the complete public schema, including for avatars created before the projection existed. */
 function projectPublicAvatar(id, data, includeHeroDurations = false) {
@@ -68,6 +70,7 @@ function projectPublicAvatar(id, data, includeHeroDurations = false) {
     }
     return {
         id, isPublic: true, firstNamePublic: data.firstNamePublic === true,
+        ...(Number.isSafeInteger(data.publicationEpoch) && data.publicationEpoch >= 0 && { publicationEpoch: data.publicationEpoch }),
         ...(data.publishedCircleCount > 0 && { hasCircles: true }),
         ...(data.ghostGallery === true && { ghostGallery: true }),
         firstName: data.firstNamePublic === true && typeof data.firstName === 'string' && data.firstName ? data.firstName : 'Avatar',
@@ -211,15 +214,88 @@ async function searchPublicNames(db, term, after, uid) {
     const avatars = db.collection('avatars');
     // Resolve every candidate against the current publication and field visibility.
     const profiles = hits.empty ? [] : await db.getAll(...hits.docs.map(doc => avatars.doc(doc.id)), { fieldMask: displayFields });
-    const [published, open] = await Promise.all([visibleProfiles(profiles), openGalleryIds(profiles, uid)]);
+    const [published, open, owners] = await Promise.all([
+        visibleProfiles(profiles), openGalleryIds(profiles, uid), (0, stripeAccountOwner_1.activeAccountOwners)(db, profiles.map(doc => doc.get('userId'))),
+    ]);
     const byId = new Map(published.map(row => [row.id, row]));
-    const items = profiles.filter(doc => { var _a; return (_a = directoryName(doc)) === null || _a === void 0 ? void 0 : _a.includes(term); }).map(doc => open.has(doc.id) ? { ...galleryReference(doc), firstName: (0, avatarAccess_1.guestGalleryName)(doc), firstNamePublic: true } : byId.get(doc.id)).filter(Boolean);
+    const items = profiles.filter(doc => { var _a; return owners.has(doc.get('userId')) && ((_a = directoryName(doc)) === null || _a === void 0 ? void 0 : _a.includes(term)); }).map(doc => open.has(doc.id) ? { ...galleryReference(doc), firstName: (0, avatarAccess_1.guestGalleryName)(doc), firstNamePublic: true } : byId.get(doc.id)).filter(Boolean);
     return { items, next: hits.size === pageSize ? hits.docs[pageSize - 1].id : coverage.complete ? null : coverage.through };
+}
+// Only for an explicit filter/sort across pages. Do not fetch chat, credits or
+// media for the other pages. The labels follow the single favorite's visibility.
+async function favoriteLabels(db, uid, ids) {
+    const avatars = db.collection('avatars');
+    const docs = await db.getAll(...ids.map(id => avatars.doc(id)), { fieldMask: nameFields });
+    const candidates = docs.filter(doc => doc.exists && !doc.get('deleting') &&
+        doc.get('isPublic') !== true && doc.get('userId') !== uid);
+    const [members, credentials, owners] = await Promise.all([
+        candidates.length ? db.getAll(...candidates.map(doc => (0, avatarAccess_1.memberRef)(doc, uid)), { fieldMask: ['joined', 'blocked', 'version'] }) : [],
+        candidates.length ? db.getAll(...candidates.map(doc => doc.ref.collection('privateAccess').doc('password')), { fieldMask: ['hash', 'version'] }) : [],
+        (0, stripeAccountOwner_1.activeAccountOwners)(db, [...docs.map(doc => doc.get('userId')), uid]),
+    ]);
+    // Membership cleanup can lag behind the reader's deletion request.
+    if (!owners.has(uid))
+        return [];
+    const labels = [];
+    for (const doc of docs) {
+        if (!doc.exists || doc.get('deleting') || !owners.has(doc.get('userId')))
+            continue;
+        if (doc.get('isPublic') === true) {
+            if (!(0, avatarPublication_1.isLiveAvatar)(doc))
+                continue;
+            const profile = projectPublicAvatar(doc.id, doc.data());
+            labels.push({ id: doc.id, isPublic: true, name: profile.nickname || profile.firstName });
+            continue;
+        }
+        const name = doc.get('nickname') || doc.get('firstName') || 'Avatar';
+        if (doc.get('userId') === uid) {
+            labels.push({ id: doc.id, isPublic: false, name });
+            continue;
+        }
+        const i = candidates.indexOf(doc);
+        const member = members[i], credential = credentials[i];
+        if (!member.get('blocked') && (0, avatarAccess_1.allowsPasswordlessAvatarAccess)(doc, credential)) {
+            labels.push({ id: doc.id, isPublic: false, name: (0, avatarAccess_1.guestGalleryName)(doc) });
+        }
+        else if (member.get('joined') === true) {
+            const granted = !member.get('blocked') && member.get('version') === (credential.get('version') || 'initial');
+            labels.push({ id: doc.id, isPublic: false, name: granted ? name : 'Avatar' });
+        }
+    }
+    return labels;
 }
 exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }) => {
     var _a, _b, _c, _d, _e;
     const { id, slug, after, playback, feedVideo, search, discoverFrom } = data !== null && data !== void 0 ? data : {};
     const uid = ((_b = (_a = auth === null || auth === void 0 ? void 0 : auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous' ? undefined : auth === null || auth === void 0 ? void 0 : auth.uid;
+    if ((data === null || data === void 0 ? void 0 : data.checkpointIds) !== undefined) {
+        const ids = data.checkpointIds;
+        if (!Array.isArray(ids) || !ids.length || ids.length > 5 || !ids.every(validKey) ||
+            new Set(ids).size !== ids.length || Object.keys(data).length !== 1) {
+            throw new https_1.HttpsError('invalid-argument', 'Invalid discovery checkpoint.');
+        }
+        const db = admin.firestore();
+        return db.runTransaction(async (tx) => {
+            const [changes, ...docs] = await tx.getAll(db.doc('publicAvatarDirectory/changes'), ...ids.map(id => db.collection('avatars').doc(id)), { fieldMask: ['revision', ...displayFields] });
+            const stamp = changes.get('revision');
+            const live = docs.filter(avatarPublication_1.isLiveAvatar);
+            const owners = await (0, stripeAccountOwner_1.activeAccountOwners)(db, live.map(doc => doc.get('userId')), tx);
+            const items = live.filter(doc => owners.has(doc.get('userId'))).map(doc => {
+                const row = projectPublicAvatar(doc.id, doc.data(), true);
+                return row.hasFeedVideo ? { ...row, feedVideoUrl: doc.get('training.heroVideoUrl') } : row;
+            });
+            return { revision: stamp ? stamp.seconds + ':' + stamp.nanoseconds : null, items };
+        }, { readOnly: true });
+    }
+    if ((data === null || data === void 0 ? void 0 : data.favorite) === true && Array.isArray(id)) {
+        if (!uid)
+            throw new https_1.HttpsError('unauthenticated', 'Sign in for favorites.');
+        if (!id.length || id.length > pageSize || !id.every(validKey) || slug || after || playback ||
+            feedVideo || search !== undefined || discoverFrom !== undefined) {
+            throw new https_1.HttpsError('invalid-argument', 'Invalid favorite selection.');
+        }
+        return { labels: await favoriteLabels(admin.firestore(), uid, [...new Set(id)]) };
+    }
     if (playback && (!auth || ((_d = (_c = auth.token) === null || _c === void 0 ? void 0 : _c.firebase) === null || _d === void 0 ? void 0 : _d.sign_in_provider) === 'anonymous'))
         throw new https_1.HttpsError('unauthenticated', 'Sign in for live playback.');
     if ((playback || feedVideo) && (!validKey(id) || slug || after || (playback && feedVideo)))
@@ -244,15 +320,17 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
             if (!wrapped && docs.length < size) {
                 docs.push(...(await directory.endAt(discoverFrom).limit(size - docs.length).get()).docs);
             }
+            const owners = await (0, stripeAccountOwner_1.activeAccountOwners)(db, docs.map(doc => doc.get('userId')));
             const items = docs.map(doc => {
-                if (!(0, avatarPublication_1.isLiveAvatar)(doc))
+                if (!(0, avatarPublication_1.isLiveAvatar)(doc) || !owners.has(doc.get('userId')))
                     return null;
                 const profile = projectPublicAvatar(doc.id, doc.data(), true);
                 return profile.hasFeedVideo
                     ? { ...profile, feedVideoUrl: doc.get('training.heroVideoUrl') }
                     : profile;
             }).filter(row => row !== null);
-            return { items, next: docs.length === size ? docs[size - 1].id : null };
+            return { items, next: docs.length === size ? docs[size - 1].id : null,
+                ...(data.checkpointVersion === 1 && { checkpointVersion: 1 }) };
         });
     }
     if (search !== undefined) {
@@ -268,13 +346,28 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
         const fields = playback ? [...new Set([...displayFields, ...playbackFields])] : displayFields;
         const [doc] = await admin.firestore().getAll(avatars.doc(id), { fieldMask: fields });
         const source = doc.data();
-        if (data.favorite === true && !(0, avatarPublication_1.isLiveAvatar)(doc) && source && !source.deleting && auth && uid) {
-            if (source.userId === auth.uid && source.isPublic !== true) {
-                return { items: [{ id, isPublic: false, userId: auth.uid,
-                            firstName: source.nickname || source.firstName || 'Avatar',
-                            avatarImageUrl: source.avatarImageUrl || (Array.isArray(source.imageUrls) && source.imageUrls.find(Boolean)) || null }], next: null };
-            }
-            const [membership, credential] = await doc.ref.firestore.getAll((0, avatarAccess_1.memberRef)(doc, auth.uid), doc.ref.collection('privateAccess').doc('password'));
+        const checkpoint = !playback && !feedVideo && data.checkpointVersion === 1 ? { checkpointVersion: 1 } : {};
+        if (!source || source.deleting)
+            return { items: [], next: null, ...checkpoint };
+        const favoriteReader = data.favorite === true ? uid : undefined;
+        const privateFavorite = data.favorite === true && source.isPublic !== true;
+        const [owners, access, open, [profile]] = await Promise.all([
+            (0, stripeAccountOwner_1.activeAccountOwners)(avatars.firestore, [source.userId, favoriteReader]),
+            privateFavorite && uid && source.userId !== uid
+                ? avatars.firestore.getAll((0, avatarAccess_1.memberRef)(doc, uid), doc.ref.collection('privateAccess').doc('password')) : null,
+            !feedVideo && !playback && !data.favorite ? openGalleryIds([doc], uid) : null,
+            feedVideo ? [] : visibleProfiles([doc], true),
+        ]);
+        if (!owners.has(source.userId) || (favoriteReader && !owners.has(favoriteReader))) {
+            return { items: [], next: null, ...checkpoint };
+        }
+        if (privateFavorite && uid && source.userId === uid) {
+            return { items: [{ id, isPublic: false, userId: uid,
+                        firstName: source.nickname || source.firstName || 'Avatar',
+                        avatarImageUrl: source.avatarImageUrl || (Array.isArray(source.imageUrls) && source.imageUrls.find(Boolean)) || null }], next: null };
+        }
+        if (access) {
+            const [membership, credential] = access;
             if ((0, avatarAccess_1.allowsPasswordlessAvatarAccess)(doc, credential) && !membership.get('blocked')) {
                 return { items: [{ ...galleryReference(doc), firstName: (0, avatarAccess_1.guestGalleryName)(doc), firstNamePublic: true }], next: null };
             }
@@ -284,14 +377,14 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
             }
         }
         if (feedVideo) {
-            const url = (_e = source === null || source === void 0 ? void 0 : source.training) === null || _e === void 0 ? void 0 : _e.heroVideoUrl;
+            const url = (_e = source.training) === null || _e === void 0 ? void 0 : _e.heroVideoUrl;
             return { items: (0, avatarPublication_1.isLiveAvatar)(doc) && typeof url === 'string' && url.trim() ? [{ id, feedVideoUrl: url }] : [], next: null };
         }
-        if (!playback && !data.favorite && (await openGalleryIds([doc], uid)).has(id)) {
+        if (open === null || open === void 0 ? void 0 : open.has(id)) {
             return { items: [galleryReference(doc)], next: null };
         }
-        const [profile] = await visibleProfiles([doc], true);
-        return { items: profile && source && (!playback || profile.privateChatForMs > 0) ? [playback ? { ...profile, playback: projectChatPlayback(source) } : profile] : [], next: null };
+        return { items: profile && (!playback || profile.privateChatForMs > 0) ? [playback ? { ...profile, playback: projectChatPlayback(source) } : profile] : [], next: null,
+            ...checkpoint };
     }
     if (slug)
         query = query.where('slug', '==', slug);
@@ -300,18 +393,48 @@ exports.getPublicAvatars = (0, https_1.onCall)({ region }, async ({ data, auth }
     async function readPage(cursor) {
         const range = cursor ? query.startAfter(cursor) : query;
         const page = await range.limit(limit).get();
-        const [published, open] = await Promise.all([visibleProfiles(page.docs, memberHome, memberHome),
-            memberHome || slug ? openGalleryIds(page.docs, uid) : Promise.resolve(new Set())]);
+        const [published, open, owners] = await Promise.all([visibleProfiles(page.docs, memberHome, memberHome),
+            memberHome || slug ? openGalleryIds(page.docs, uid) : Promise.resolve(new Set()),
+            (0, stripeAccountOwner_1.activeAccountOwners)(avatars.firestore, page.docs.map(doc => doc.get('userId')))]);
         const profiles = new Map(published.map(row => [row.id, row]));
-        return { items: page.docs.map(doc => open.has(doc.id) ? galleryReference(doc) : profiles.get(doc.id)).filter(Boolean),
+        return { items: page.docs.filter(doc => owners.has(doc.get('userId')))
+                .map(doc => open.has(doc.id) ? galleryReference(doc) : profiles.get(doc.id)).filter(Boolean),
+            ...(memberHome && data.checkpointVersion === 1 && { checkpointVersion: 1 }),
             next: !slug && page.size === limit ? page.docs[limit - 1].id : null };
     }
     return memberHome ? skipEmptyDiscoveryPages(after, readPage) : readPage(after);
 });
+// Only a server-issued, completed run owns this prefix. An older reset
+// event must never touch a current run, an uploaded original or a legacy URL.
+async function releaseDynamics(before, after) {
+    var _a, _b, _c, _d;
+    const previous = before.get('dynamics');
+    if (!previous || !validKey(before.get('userId')))
+        return;
+    for (const [id, output] of Object.entries(previous)) {
+        const run = output === null || output === void 0 ? void 0 : output.generationRequestId;
+        if (!validKey(id) || typeof run !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(run) ||
+            ((_b = (_a = after.get('dynamics')) === null || _a === void 0 ? void 0 : _a[id]) === null || _b === void 0 ? void 0 : _b.generationRequestId) === run)
+            continue;
+        const db = before.ref.firestore;
+        const ref = db.collection('avatarTrainingPayments').doc(before.get('userId')).collection('requests').doc(run);
+        const [order, current] = await db.getAll(ref, before.ref);
+        if (order.get('avatarId') !== before.id || order.get('dynamicsId') !== id ||
+            order.get('service') !== 'dynamics' || order.get('providerStatus') !== 'ready' ||
+            ((_d = (_c = current.get('dynamics')) === null || _c === void 0 ? void 0 : _c[id]) === null || _d === void 0 ? void 0 : _d.generationRequestId) === run)
+            continue;
+        const prefix = 'avatars/' + before.id + '/dynamics/' + id + '/runs/' + run + '/';
+        const bucket = admin.storage().bucket();
+        for (const file of ['idle.mp4', 'frames.zip', 'latents.pt', 'idle_chunks/heroImage_chunk.jpg',
+            'idle_chunks/idle_chunk1.mp4', 'idle_chunks/idle_chunk2.mp4', 'idle_chunks/idle_chunk3.mp4']) {
+            await bucket.file(prefix + file).delete({ ignoreNotFound: true });
+        }
+    }
+}
 exports.notifyPublicAvatarChange = (0, firestore_2.onDocumentWritten)({
     document: 'avatars/{avatarId}', region, retry: true,
 }, async (event) => {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d, _e, _f, _g;
     const id = event.params.avatarId;
     const oldNames = (0, avatarAccess_1.privateNames)((_a = event.data) === null || _a === void 0 ? void 0 : _a.before.data()), newNames = (0, avatarAccess_1.privateNames)((_b = event.data) === null || _b === void 0 ? void 0 : _b.after.data());
     const sourceKeys = [...nameFields, 'shortBio', 'greetingText', 'imageTimeline.explorerVisible', 'training.heroVideoUrl'];
@@ -339,11 +462,17 @@ exports.notifyPublicAvatarChange = (0, firestore_2.onDocumentWritten)({
         const db = admin.firestore();
         const changes = db.doc('publicAvatarDirectory/changes');
         const revision = { revision: firestore_1.FieldValue.serverTimestamp() };
-        if (!nameChanged) {
-            await changes.set(revision);
-            return;
-        }
         await db.runTransaction(async (tx) => {
+            var _a;
+            const stamp = (await tx.get(changes)).get('revision');
+            const update = (_a = event.data) === null || _a === void 0 ? void 0 : _a.after.updateTime;
+            const covered = update && stamp && (stamp.seconds > update.seconds ||
+                (stamp.seconds === update.seconds && stamp.nanoseconds >= update.nanoseconds));
+            if (!nameChanged) {
+                if (!covered)
+                    tx.set(changes, revision);
+                return;
+            }
             // Firestore can deliver updates out of order. Index the latest source revision.
             const doc = await tx.get(db.collection('avatars').doc(id));
             const name = directoryName(doc);
@@ -352,8 +481,12 @@ exports.notifyPublicAvatarChange = (0, firestore_2.onDocumentWritten)({
                 tx.set(target, { grams: (0, searchGrams_1.searchGrams)(name) });
             else
                 tx.delete(target);
-            tx.set(changes, revision);
+            if (!covered)
+                tx.set(changes, revision);
         });
+    }
+    if (((_g = event.data) === null || _g === void 0 ? void 0 : _g.before.exists) && event.data.after.exists && !event.data.after.get('deletionReceipt')) {
+        await releaseDynamics(event.data.before, event.data.after);
     }
 });
 //# sourceMappingURL=publicAvatarDirectory.js.map

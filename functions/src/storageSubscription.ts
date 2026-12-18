@@ -2,7 +2,7 @@ import * as admin from 'firebase-admin';
 import type Stripe from 'stripe';
 import {HttpsError, onCall} from 'firebase-functions/v2/https';
 import {getMediaStripe} from './mediaCheckout';
-import {customerForUser} from './stripeAccountOwner';
+import {accountDeletionPending,customerForUser} from './stripeAccountOwner';
 import {recoverShopCheckout} from './shopCheckoutRecovery';
 import {activeProjectId} from './config';
 import {galleryCapacity, storageUsage} from './ownerStorage';
@@ -163,6 +163,7 @@ export const manageStorageSubscription=onCall({region:'us-central1',timeoutSecon
     return {usedBytes:usage.get('bytes')??0,limitBytes:galleryCapacity(usage.data()),plans:storagePlans,
       ...(giftUntil > Date.now() && {giftUntil})};
   };
+  if(action==='start' && await slot.firestore.runTransaction(tx=>accountDeletionPending(tx,uid)))throw invalid();
   let orderId=(await slot.get()).get('orderId');
   if(!orderId && action!=='start')return {status:'none',...await summary()};
   const stripe=getMediaStripe();
@@ -170,6 +171,7 @@ export const manageStorageSubscription=onCall({region:'us-central1',timeoutSecon
     const customer=await customerForUser(stripe,uid,true);
     const newOrder=slot.collection('orders').doc();
     orderId=await slot.firestore.runTransaction(async tx=>{
+      if(await accountDeletionPending(tx,uid))throw invalid();
       const [active,profile]=await tx.getAll(slot,admin.firestore().collection('users').doc(uid));
       if(!profile.exists||profile.get('stripeCustomerId')!==customer.id)throw invalid();
       if(active.get('orderId'))return active.get('orderId');

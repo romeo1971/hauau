@@ -11,6 +11,7 @@ import 'owner_start_session.dart';
 import '../web/web_helpers.dart' as web_helpers;
 
 typedef PublicAvatarPage = ({List<AvatarData> items, String? next});
+typedef FavoriteLabel = ({bool published, String name});
 
 class PrivateChatUnavailable implements Exception {
   const PrivateChatUnavailable();
@@ -76,6 +77,8 @@ class PublicDirectoryEmptyHint {
 }
 
 /// A server revision invalidates every page, including requests still in flight.
+class _DirectoryHandoff implements Exception {}
+
 class PublicAvatarPages {
   PublicAvatarPages(
     this._changes,
@@ -130,6 +133,7 @@ class PublicAvatarPages {
   int _subscriptionVersion = 0, _revision = 0;
   int _wantedPages = 1, _loadedPages = 0;
   String? _next;
+  Completer<PublicAvatarPage?>? _stopRead;
   bool _busy = false;
   bool _refreshPending = false;
 
@@ -167,13 +171,14 @@ class PublicAvatarPages {
         if (version != _subscriptionVersion) return;
         _reset();
         if (!firstRevision) emptyHint?.clear();
-        if (!firstRevision ||
-            restored == null ||
-            (startupPage != null && startupPage!() == null)) {
-          _latest = null;
-          _results.add(null);
-        } else {
-          _latest = restored;
+        // The worker can confirm a different row between first paint and
+        // subscription. Only its current grant may bridge the async read.
+        final confirmed = firstRevision
+            ? (startupPage == null ? restored : startupPage!())
+            : null;
+        _latest = confirmed;
+        if (confirmed == null || !identical(confirmed, restored)) {
+          _results.add(confirmed);
         }
         firstRevision = false;
         _requestPage();
@@ -182,6 +187,10 @@ class PublicAvatarPages {
         if (version != _subscriptionVersion) return;
         firstRevision = false;
         _reset();
+        if (error is _DirectoryHandoff) {
+          _results.add(null);
+          return;
+        }
         _fail(error, stack);
       },
     );
@@ -215,6 +224,10 @@ class PublicAvatarPages {
 
   void _stop() {
     ++_subscriptionVersion;
+    // The transport can finish later. End its local timeout and release
+    // the reader now so reopening does not wait on the previous visit.
+    _stopRead?.complete(null);
+    _stopRead = null;
     unawaited(_live?.cancel());
     _live = null;
     unawaited(_subscription?.cancel());
@@ -255,8 +268,12 @@ class PublicAvatarPages {
     _busy = true;
     try {
       do {
-        final page = await _readPage(_next);
-        if (version != _revision) return;
+        final stopped = _stopRead = Completer<PublicAvatarPage?>();
+        final page = await Future.any<PublicAvatarPage?>([
+          _readPage(_next),
+          stopped.future,
+        ]).timeout(const Duration(seconds: 30));
+        if (page == null || version != _revision) return;
         final previousSize = _items.length;
         for (final item in page.items) {
           _items[item.id] = item;
@@ -284,10 +301,16 @@ class PublicAvatarPages {
       _results.add(_latest = List.unmodifiable(_items.values));
     } catch (error, stack) {
       if (version == _revision) {
+        if (_items.isNotEmpty && _next != null && error is TimeoutException) {
+          _wantedPages = _loadedPages;
+          _results.add(_latest = List.unmodifiable(_items.values));
+          return;
+        }
         _next = null;
         _fail(error, stack);
       }
     } finally {
+      _stopRead = null;
       _busy = false;
       if (_refreshPending && _results.hasListener) {
         _refreshPending = false;
@@ -305,6 +328,7 @@ class PublicFeedClip {
   String? _source;
   String? get source => _source;
   bool _failed = false;
+  bool get failed => _failed;
 
   Future<String?> resolve(Future<String?> Function() load) {
     final previous = _request;
@@ -508,8 +532,29 @@ class PublicAvatarService {
         scope,
       );
       browser = stream != null;
-      if (stream != null) yield* stream;
-      browser = false;
+      if (stream != null) {
+        yield* stream;
+        browser = false;
+        // Revoke the worker's page immediately. Wait for one authoritative
+        // directory event before loading, even when the SDK is reconnecting.
+        yield* Stream<bool>.error(_DirectoryHandoff());
+        var waiting = true;
+        yield* _revisions()
+            .map((value) {
+              waiting = false;
+              return value;
+            })
+            .timeout(
+              const Duration(seconds: 9),
+              onTimeout: (sink) {
+                if (waiting) {
+                  waiting = false;
+                  sink.addError(const PrivateChatOffline());
+                }
+              },
+            );
+        return;
+      }
       yield* _revisions();
     }
 
@@ -727,6 +772,61 @@ class PublicAvatarService {
   }
 
   static const favoritePageSize = 10;
+
+  /// Only requested by an explicit multi-page selection. The result is a
+  /// display index, never a source of profiles, permissions or reload rows.
+  static Future<Map<String, FavoriteLabel>> favoriteLabels(
+    List<String> ids, {
+    required OwnerLogin owner,
+    required bool Function() stillCurrent,
+  }) async {
+    final result = <String, FavoriteLabel>{};
+    final missing = ids.where(_validId).toSet().toList();
+    bool current() => stillCurrent() && currentOwnerLogin() == owner;
+    const batchSize = 50;
+    for (var start = 0; start < missing.length; start += batchSize) {
+      if (!current()) return const {};
+      final batch = missing.skip(start).take(batchSize).toList();
+      try {
+        final response = await FirebaseFunctions.instance
+            .httpsCallable('getPublicAvatars')
+            .call({'favorite': true, 'id': batch});
+        if (!current()) return const {};
+        for (final item in (response.data as Map)['labels'] as List) {
+          final row = item as Map;
+          final id = row['id'] as String;
+          if (!batch.contains(id)) continue;
+          result[id] = (
+            published: row['isPublic'] as bool,
+            name: row['name'] as String,
+          );
+        }
+      } on FirebaseFunctionsException catch (error) {
+        // An older deployment only accepts a single id. Reuse its bounded
+        // favorite lookup during rollout, never fall back on access errors.
+        if (error.code != 'invalid-argument') rethrow;
+        for (
+          var offset = start;
+          offset < missing.length;
+          offset += favoritePageSize
+        ) {
+          if (!current()) return const {};
+          final rows = await favoriteProfiles(
+            missing.skip(offset),
+            (id) => _favoriteProfile(owner, null, id),
+          );
+          if (!current()) return const {};
+          for (final row in rows) {
+            if (row.isPublic case final bool published) {
+              result[row.id] = (published: published, name: row.displayName);
+            }
+          }
+        }
+        break;
+      }
+    }
+    return result;
+  }
 
   static List<String> orderedFavoriteIds(Iterable<String> favorites) {
     final ids = favorites

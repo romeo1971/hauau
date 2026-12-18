@@ -158,21 +158,13 @@ class KnowledgeBase:
             return None
 
 
-def get_firebase_config(agent_id: str) -> Dict[str, Any]:
-    """
-    Holt Config aus Firebase für Agent ID.
-    
-    Returns:
-        {
-            'voice_id': str,
-            'namespace': str,
-            'instructions': str,
-        }
-    """
+def get_firebase_config(agent_id: str, room: str, participant) -> Dict[str, Any]:
+    if __package__:
+        from .app.voice_room import verified_config
+    else:
+        from app.voice_room import verified_config
     if not FIREBASE_AVAILABLE:
-        logger.warning("⚠️ Firebase nicht verfügbar")
-        return {}
-    
+        raise PermissionError("Voice authorization unavailable")
     try:
         if not firebase_admin._apps:
             # Initialize Firebase
@@ -184,45 +176,9 @@ def get_firebase_config(agent_id: str) -> Dict[str, Any]:
                 firebase_admin.initialize_app()
         
         db = firestore.client()
-        
-        # Suche Avatar mit agent_id
-        avatars_ref = db.collection('avatars')
-        query = avatars_ref.where('liveAvatar.agentId', '==', agent_id).limit(1)
-        docs = query.stream()
-        
-        for doc in docs:
-            data = doc.to_dict()
-            
-            # Voice ID
-            voice_data = data.get('training', {}).get('voice', {})
-            voice_id = voice_data.get('cloneVoiceId') or voice_data.get('elevenVoiceId')
-            if voice_id == '__CLONE__':
-                voice_id = None
-            
-            # Namespace für Pinecone
-            user_id = data.get('userId', '')
-            avatar_id = doc.id
-            namespace = f"{user_id}_{avatar_id}" if user_id else avatar_id
-            
-            # Instructions/Personality
-            instructions = data.get('personality') or data.get('description') or None
-            
-            config = {
-                'voice_id': voice_id.strip() if voice_id else None,
-                'namespace': namespace,
-                'instructions': instructions,
-                'avatar_name': data.get('name', 'Avatar'),
-            }
-            
-            logger.info(f"✅ Firebase Config: {config}")
-            return config
-        
-        logger.warning(f"⚠️ Kein Avatar mit agent_id={agent_id} gefunden")
-        return {}
-        
-    except Exception as e:
-        logger.error(f"❌ Firebase Config Fehler: {e}")
-        return {}
+        return verified_config(db, room, participant, agent_id)
+    except Exception:
+        raise PermissionError("Voice authorization unavailable") from None
 
 
 async def entrypoint(ctx: JobContext):
@@ -230,11 +186,7 @@ async def entrypoint(ctx: JobContext):
     LiveKit Agent Entrypoint - PRODUCTION VERSION
     """
     await ctx.connect()
-    logger.info(f"🚀 Agent connected to room: {ctx.room.name}")
-    
-    # Warte auf Participant
-    await ctx.wait_for_participant()
-    logger.info(f"✅ Participant joined")
+    participant = await ctx.wait_for_participant()
     
     # === ENVIRONMENT VARIABLES ===
     bithuman_api_secret = os.getenv("BITHUMAN_API_SECRET")
@@ -257,10 +209,7 @@ async def entrypoint(ctx: JobContext):
     if not agent_id:
         raise ValueError("BITHUMAN_AGENT_ID muss gesetzt sein!")
     
-    logger.info(f"🤖 Agent ID: {agent_id}")
-    
-    # === FIREBASE CONFIG LADEN ===
-    firebase_config = get_firebase_config(agent_id)
+    firebase_config = await asyncio.to_thread(get_firebase_config, agent_id, ctx.room.name, participant)
     voice_id = firebase_config.get('voice_id')
     namespace = firebase_config.get('namespace')
     custom_instructions = firebase_config.get('instructions')
@@ -272,8 +221,7 @@ async def entrypoint(ctx: JobContext):
         if not voice_id:
             logger.warning("⚠️ Keine Voice ID - nutze OpenAI Fallback")
     
-    logger.info(f"🎤 Voice ID: {voice_id}")
-    logger.info(f"📚 Pinecone Namespace: {namespace}")
+
     
     # === KNOWLEDGE BASE ===
     kb = None

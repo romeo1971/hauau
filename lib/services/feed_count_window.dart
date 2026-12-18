@@ -14,8 +14,63 @@ DocumentReference<Map<String, dynamic>> feedEntryHeart(String id, String uid) =>
 
 typedef FeedCounts = ({int hearts, int? comments});
 typedef _Key = ({String id, OwnerLogin? viewer, Object? grant});
+typedef _Snapshot = DocumentSnapshot<Map<String, dynamic>>;
+
+// The preloaded window and the mounted card read the same two documents.
+// Share only within a single viewer, avatar and grant, until the last reader leaves.
+class _FeedDocument {
+  final updates = StreamController<_Snapshot>.broadcast();
+  _Snapshot? latest;
+  StreamSubscription<_Snapshot>? source;
+}
+
+Stream<DocumentSnapshot<Map<String, dynamic>>> feedSnapshots(
+  DocumentReference<Map<String, dynamic>> doc,
+  ConfirmedFeedRail? rail,
+) {
+  Stream<_Snapshot> confirmed() => doc
+      .snapshots(includeMetadataChanges: true)
+      .where(
+        (value) =>
+            !value.metadata.isFromCache && !value.metadata.hasPendingWrites,
+      );
+  if (rail == null) return confirmed();
+  return Stream.multi((sink) {
+    final active = rail._documents.putIfAbsent(doc.path, _FeedDocument.new);
+    active.source ??= confirmed().listen(
+      (value) {
+        active.latest = value;
+        active.updates.add(value);
+      },
+      onError: (Object error, StackTrace stack) {
+        active.latest = null;
+        active.source = null;
+        active.updates.addError(error, stack);
+      },
+      cancelOnError: true,
+      onDone: active.updates.close,
+    );
+    final listener = active.updates.stream.listen(
+      sink.addSync,
+      onError: sink.addErrorSync,
+      onDone: sink.closeSync,
+    );
+    if (active.latest case final value?) sink.add(value);
+    sink.onCancel = () async {
+      final cancel = listener.cancel();
+      if (!active.updates.hasListener &&
+          identical(rail._documents[doc.path], active)) {
+        rail._documents.remove(doc.path);
+        await active.source?.cancel();
+        await active.updates.close();
+      }
+      await cancel;
+    };
+  }, isBroadcast: true);
+}
 
 class ConfirmedFeedRail extends ChangeNotifier {
+  final _documents = <String, _FeedDocument>{};
   FeedCounts? counts;
   bool? _liked;
   bool? get liked => _liked;
@@ -243,14 +298,12 @@ class _CountWatch {
   final ConfirmedFeedRail rail;
   _CountWatch(_Key key, this.rail) {
     final id = key.id;
-    subscription = FirebaseFirestore.instance
-        .doc('avatars/$id/community/feed')
-        .snapshots(includeMetadataChanges: true)
-        .listen(
+    subscription =
+        feedSnapshots(
+          FirebaseFirestore.instance.doc('avatars/$id/community/feed'),
+          rail,
+        ).listen(
           (doc) {
-            if (doc.metadata.isFromCache || doc.metadata.hasPendingWrites) {
-              return;
-            }
             countsConfirmed = true;
             rail.acceptTotals(doc.data());
           },
@@ -265,23 +318,18 @@ class _CountWatch {
     final viewer = key.viewer;
     if (viewer != null &&
         FirebaseAuth.instance.currentUser?.isAnonymous == false) {
-      heart = feedEntryHeart(id, viewer.uid)
-          .snapshots(includeMetadataChanges: true)
-          .listen(
-            (doc) {
-              if (!doc.metadata.isFromCache && !doc.metadata.hasPendingWrites) {
-                heartConfirmed = true;
-                rail.liked = doc.exists;
-              }
-            },
-            onError: (Object error) {
-              heartConfirmed = false;
-              if (error is FirebaseException &&
-                  error.code == 'permission-denied') {
-                rail.liked = null;
-              }
-            },
-          );
+      heart = feedSnapshots(feedEntryHeart(id, viewer.uid), rail).listen(
+        (doc) {
+          heartConfirmed = true;
+          rail.liked = doc.exists;
+        },
+        onError: (Object error) {
+          heartConfirmed = false;
+          if (error is FirebaseException && error.code == 'permission-denied') {
+            rail.liked = null;
+          }
+        },
+      );
     }
   }
 

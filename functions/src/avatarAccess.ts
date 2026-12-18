@@ -6,6 +6,7 @@ import {randomBytes, randomUUID, scrypt, timingSafeEqual} from 'crypto';
 import {promisify} from 'util';
 import {validMediaId, mediaKey} from './mediaPricing';
 import {storageObjectPath} from './mediaDeletion';
+import {accountDeletionPending,activeAccountOwners} from './stripeAccountOwner';
 
 type Doc = FirebaseFirestore.DocumentSnapshot;
 type Tx = FirebaseFirestore.Transaction;
@@ -24,8 +25,14 @@ export function privateNames(data?:FirebaseFirestore.DocumentData) {
   return [...new Set([data.nickname,data.firstName,[data.firstName,data.lastName].filter(Boolean).join(' '),data.slug]
     .filter((name):name is string => typeof name === 'string' && !!name.trim()).map(normalizeAvatarName))];
 }
+async function assertActiveOwner(tx:Tx, avatar:Doc) {
+  const owner=avatar.get('userId');
+  if (!avatar.exists || avatar.get('deleting') || !validMediaId(owner) || await accountDeletionPending(tx,owner)) {
+    throw denied();
+  }
+}
 export async function assertCanParticipate(tx:Tx, avatar:Doc, uid:string) {
-  if (!avatar.exists || avatar.get('deleting') || !validMediaId(avatar.get('userId'))) throw denied();
+  await assertActiveOwner(tx,avatar);
   const needsGrant = avatar.get('isPublic') !== true && avatar.get('userId') !== uid;
   const [member, deletion, credential] = await tx.getAll(memberRef(avatar, uid), avatar.ref.firestore.doc('accountErasures/'+uid),
     ...(needsGrant ? [avatar.ref.collection('privateAccess').doc('password')] : []));
@@ -40,8 +47,9 @@ function hasCurrentGrant(member:Doc, credential:Doc) {
 }
 /** Public browsing stays anonymous. A private read uses the same grant as the hero. */
 export async function assertAvatarViewer(tx:Tx, avatar:Doc, uid:string|null) {
-  if (avatar.exists && avatar.get('isPublic') === true && !avatar.get('deleting') && validMediaId(avatar.get('userId'))) return 'public';
-  if (uid) return assertCanParticipate(tx, avatar, uid);
+  if (uid && avatar.get('isPublic')!==true) return assertCanParticipate(tx, avatar, uid);
+  await assertActiveOwner(tx,avatar);
+  if (avatar.get('isPublic') === true) return 'public';
   if (guestGalleryCandidate(avatar) && allowsPasswordlessAvatarAccess(avatar, await tx.get(avatar.ref.collection('privateAccess').doc('password')))) {
     return 'passwordless';
   }
@@ -55,6 +63,51 @@ export async function changeMemberBlock(tx:Tx, avatar:Doc, uid:string, blocked:b
   tx.set(ref,{uid,blocked,updatedAt:time(),...(!old.get('joined') && {passwordJoined:false})},{merge:true});
   tx.create(ref.collection('history').doc(),{blocked,actor,at:time()});
 }
+const socialProviders=['instagram','linkedin','tiktok','x'];
+// Never pass an account row, arbitrary provider labels, embedded HTML, or
+// query credentials to another user. Only canonical profile/post paths leave.
+function socialLink(provider:string, raw:unknown) {
+  if (typeof raw!=='string' || raw.length>4096) return;
+  const value=raw.trim();
+  const candidate=provider==='linkedin' && value.startsWith('<')
+    ? value.match(/\b(?:src|href)=["'](https?:\/\/(?:www\.)?linkedin\.com\/[^"'<>\s]+)["']/i)?.[1] : value;
+  if (!candidate || !/^https?:\/\//i.test(candidate) || /[\s\\<>"']/.test(candidate)) return;
+  let url:URL;
+  try {url=new URL(candidate);} catch {return;}
+  if (url.username || url.password || url.port) return;
+  const host=url.hostname.replace(/^www\./,''), path=url.pathname;
+  if (provider==='instagram' && host==='instagram.com' && /^\/[a-z\d_.]{1,30}\/?$/i.test(path)) {
+    return 'https://www.instagram.com'+path.replace(/\/?$/,'/');
+  }
+  if (provider==='x' && ['x.com','twitter.com'].includes(host) && /^\/\w{1,32}\/status\/\d+\/?$/.test(path)) {
+    return 'https://x.com'+path;
+  }
+  if (provider==='tiktok' && host==='tiktok.com' && /^\/@[\w.]+\/(?:video|photo)\/\d+\/?$/.test(path)) {
+    return 'https://www.tiktok.com'+path;
+  }
+  if (provider==='linkedin' && host==='linkedin.com' &&
+      /^\/(?:embed\/)?(?:feed\/update\/urn:li:(?:activity|share|ugcPost):\d+|posts\/[\w.-]+)\/?$/.test(path)) {
+    return 'https://www.linkedin.com'+path;
+  }
+  return undefined;
+}
+
+async function socialLinks(tx:Tx,avatar:Doc,provider?:unknown) {
+  if (provider!==undefined && (typeof provider!=='string' || !socialProviders.includes(provider))) throw invalid();
+  const ids=typeof provider==='string' ? [provider] : socialProviders;
+  const rows=await tx.getAll(...ids.map(id=>avatar.ref.collection('social_accounts').doc(id)),
+    {fieldMask:['connected','manualUrls','profileUrl']});
+  const links:Record<string,string[]>={};
+  for (const row of rows) {
+    if (row.get('connected')!==true) continue;
+    const raw=row.id==='instagram' ? [row.get('profileUrl')] : row.get('manualUrls');
+    if (!Array.isArray(raw)) continue;
+    const safe=raw.slice(0,20).map(value=>socialLink(row.id,value)).filter((value):value is string=>!!value);
+    if (safe.length) links[row.id]=[...new Set(safe)];
+  }
+  return links;
+}
+
 function label(avatar:Doc) {
   return avatar.get('nickname') || avatar.get('firstName') || 'Avatar';
 }
@@ -64,8 +117,10 @@ export function guestGalleryCandidate(avatar: Doc): boolean {
   // The creation wizard saves an unfinished document before the first photo.
   if (visibility != null) return visibility === false;
   const photo = avatar.get('avatarImageUrl'), images = avatar.get('imageUrls');
+  // Legacy drafts have no visibility decision. Only the cover slot is
+  // published, matching visibleMedia and passwordlessFeed in the rules.
   return (typeof photo === 'string' && !!photo.trim()) ||
-    (Array.isArray(images) && images.some(url => typeof url === 'string' && !!url.trim()));
+    (Array.isArray(images) && typeof images[0] === 'string' && !!images[0].trim());
 }
 
 export function allowsPasswordlessAvatarAccess(avatar: Doc, credential: Doc) {
@@ -115,8 +170,12 @@ export async function privateSearch(db:FirebaseFirestore.Firestore, query:string
   if (!refs.size) return [];
   const matches = (await db.getAll(...refs.values(),{fieldMask:['userId','nickname','firstName','lastName','slug','deleting','isPublic']}))
     .filter(doc=>privateNames(doc.data()).includes(term));
-  const members = uid && matches.length ? await db.getAll(...matches.map(doc=>memberRef(doc,uid)),{fieldMask:['blocked']}) : [];
-  return matches.filter((_,i)=>members[i]?.get('blocked') !== true).map(doc=>({id:doc.id,name:text}));
+  const [members,active]=await Promise.all([
+    uid && matches.length ? db.getAll(...matches.map(doc=>memberRef(doc,uid)),{fieldMask:['blocked']}) : [],
+    activeAccountOwners(db,matches.map(doc=>doc.get('userId'))),
+  ]);
+  return matches.filter((doc,i)=>members[i]?.get('blocked') !== true && active.has(doc.get('userId')))
+    .map(doc=>({id:doc.id,name:text}));
 }
 // Index existing avatars in bounded batches. Re-read each source in the write transaction
 // so a simultaneous rename or visibility change cannot install an obsolete name.
@@ -146,7 +205,9 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
     if(!validMediaId(data.slug))throw invalid();
     const matches=await db.collection('avatars').where('slug','==',data.slug).select('userId','deleting').limit(2).get();
     const [match]=matches.docs;
-    return {id:matches.size===1 && validMediaId(match.get('userId')) && !match.get('deleting')?match.id:null};
+    if (matches.size!==1 || !validMediaId(match.get('userId')) || match.get('deleting')) return {id:null};
+    const active=await activeAccountOwners(db,[match.get('userId')]);
+    return {id:active.has(match.get('userId'))?match.id:null};
   }
   if (action==='search') {
     if (!uid || typeof data.name!=='string' || (await db.doc('accountErasures/'+uid).get()).exists) throw denied();
@@ -161,6 +222,25 @@ export const avatarAccess=onCall({region:'us-central1'},async({auth,data})=>{
   const result=await db.runTransaction(async tx=>{
     const avatar=await tx.get(ref);
     if (!avatar.exists || avatar.get('deleting') || !validMediaId(avatar.get('userId'))) return {state:'missing'};
+    if (action==='social') {
+      await assertAvatarViewer(tx,avatar,uid??null);
+      if (auth && (await tx.get(db.doc('accountErasures/'+auth.uid))).exists) throw denied();
+      const links=await socialLinks(tx,avatar,data.provider);
+      return {state:'social',providers:Object.keys(links),...(data.provider && {urls:links[data.provider]??[]})};
+    }
+    if (await accountDeletionPending(tx,avatar.get('userId'))) throw denied();
+    if (action === 'visibility') {
+      if (!auth || avatar.get('userId') !== auth.uid ||
+          (await tx.get(db.doc('accountErasures/'+auth.uid))).exists) throw denied();
+      if (typeof data.visible !== 'boolean') throw invalid();
+      if (avatar.get('isPublic') !== data.visible) {
+        const previous = avatar.get('publicationEpoch');
+        const epoch = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 0);
+        tx.update(ref, {isPublic:data.visible, publicationEpoch:epoch, updatedAt:Date.now()});
+        tx.set(db.doc('publicAvatarDirectory/changes'), {revision:time()});
+      }
+      return {state:'saved'};
+    }
     if (!uid) {
       if (avatar.get('isPublic') === true) return {state:'public'};
       if (!guestGalleryCandidate(avatar) || (action !== 'open' && action !== 'media')) return {state:'guest'};

@@ -26,8 +26,14 @@ export async function sellerDashboardUrl(stripe:Stripe, account:Stripe.Account) 
   return (await stripe.accounts.createLoginLink(account.id)).url;
 }
 
-export async function disconnectConnectedAccount(stripe:Stripe, account:Stripe.Account, clientId?:string) {
-  if(hasFullDashboard(account)){
+export function sellerDisconnectAction(account:Stripe.Account) {
+  return hasFullDashboard(account) ? 'unlink' : 'delete';
+}
+
+export async function disconnectConnectedAccount(stripe:Stripe, account:Stripe.Account, confirmation:unknown, clientId?:string) {
+  const action=sellerDisconnectAction(account);
+  if(confirmation!==action) throw new HttpsError('failed-precondition','Confirm the current account action.');
+  if(action==='unlink'){
     if(!clientId) throw new HttpsError('failed-precondition','Die Plattform muss für die Kontotrennung ihre Stripe Connect Client-ID hinterlegen.');
     await stripe.oauth.deauthorize({client_id:clientId,stripe_user_id:account.id});
     return;

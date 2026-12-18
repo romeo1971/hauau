@@ -51,10 +51,19 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
     await declareFixtureMusicRights({sellerId:seller.id,avatarId:avatar.id,mediaType:'image',documentId:media.id,expectedUrl:original},{kind:'noMusic'});
     await t.test('two request IDs share one payable session, paid return and original webhook retry',async()=>{
       const b=await buyer(), count=local.sessions.size;
+      const guard=db.doc('creditPackageOrders/'+b.user.id);
+      await guard.set({deletionUntil:Date.now()+60000});
+      await assert.rejects(b.card(),{code:'failed-precondition'});
+      await assert.rejects(b.credit(),{code:'failed-precondition'});
+      assert.equal(local.sessions.size,count);
+      await guard.delete();
       const [left,right]=await Promise.all([b.card({requestId:'one'}),b.card({requestId:'two'})]);
       assert.equal(left.sessionId,right.sessionId);
       assert.equal(left.orderKey,right.orderKey);
       assert.equal(local.sessions.size,count+1);
+      const {assertDeletableAccount}=require('../lib/avatarDeletion');
+      const check=()=>db.runTransaction(tx=>assertDeletableAccount(tx,b.user.id));
+      await assert.rejects(check(),{code:'failed-precondition'});
       const paid=local.pay(left.sessionId);
       const {ownsStripeSession}=require('../lib/stripeEnvironment');
       assert.equal(await ownsStripeSession(paid,local.adapter,account),true);
@@ -68,6 +77,7 @@ test('typed reservation across card and credits', {skip:!process.env.FIRESTORE_E
       assert.equal(receipt.url,null);
       assert.equal((await b.credit()).momentCreated,false);
       await Promise.all([complete(paid),complete(paid)]);
+      await check();
       assert.equal((await b.user.get()).get('credits'),2000);
       assert.equal((await b.user.collection('moments').get()).size,1);
       assert.equal((await b.user.collection('transactions').get()).size,1);

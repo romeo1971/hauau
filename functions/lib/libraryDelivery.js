@@ -37,6 +37,7 @@ exports.libraryRef = void 0;
 exports.libraryPage = libraryPage;
 exports.savedLibraryOriginal = savedLibraryOriginal;
 exports.registerLibraryOriginal = registerLibraryOriginal;
+exports.preserveHistoricalCopies = preserveHistoricalCopies;
 exports.libraryClaim = libraryClaim;
 exports.resolveLibraryFile = resolveLibraryFile;
 const admin = __importStar(require("firebase-admin"));
@@ -53,6 +54,7 @@ async function registerLibraryOriginal(uid, momentId, path, meta, name, basis, p
         throw Error('Unvollständige Dateiinformationen.');
     const ref = (0, exports.libraryRef)(uid, momentId);
     await ref.firestore.runTransaction(async (tx) => {
+        var _a;
         const saved = await tx.get(ref);
         if (saved.exists) {
             if (saved.get('uid') !== uid || saved.get('path') !== path || saved.get('crc32c') !== meta.crc32c || saved.get('size') !== Number(meta.size) ||
@@ -63,17 +65,64 @@ async function registerLibraryOriginal(uid, momentId, path, meta, name, basis, p
                 tx.update(ref, { generation: String(meta.generation) });
             return;
         }
+        if (basis === 'historical_copy' && !path.startsWith('users/' + uid + '/moments/')) {
+            if (!receiptId)
+                throw Error('Missing historical receipt');
+            const receipt = await tx.get(ref.firestore.doc('users/' + uid + '/purchased_media/' + receiptId));
+            const avatarId = receipt.get('avatarId');
+            if (!(0, mediaPricing_1.validMediaId)(avatarId))
+                throw Error('Invalid historical avatar');
+            const avatar = await tx.get(ref.firestore.doc('avatars/' + avatarId));
+            if (!avatar.exists || avatar.get('deleting') || avatar.get('deletionReceipt') ||
+                String((_a = receipt.get('restoredSourceGeneration')) !== null && _a !== void 0 ? _a : receipt.get('delivery.sourceGeneration')) !== String(meta.generation) ||
+                (0, mediaDeletion_1.storageObjectPath)(receipt.get('delivery.mediaUrl'), admin.storage().bucket().name) !== path) {
+                throw Error('Historical original unavailable');
+            }
+        }
         tx.create(ref, { uid, momentId, path, generation: String(meta.generation), size: Number(meta.size), crc32c: meta.crc32c, ...(meta.md5Hash && { md5Hash: meta.md5Hash }), name,
             basis, priorCount, maxDownloads, ...(receiptId && { receiptId }) });
     });
     return ref.id;
+}
+// Resolve every historical Moment associated with this receipt, including
+// legacy IDs which differ from both the checkout session and the receipt ID.
+async function preserveHistoricalCopies(uid, receiptId, avatarId, original, generation, copy) {
+    if (!copy.startsWith('users/' + uid + '/moments/' + avatarId + '/'))
+        throw Error('Invalid buyer copy');
+    const db = admin.firestore();
+    const records = await db.collection(collection).where('uid', '==', uid)
+        .where('receiptId', '==', receiptId).get();
+    const matches = records.docs.filter(row => row.get('uid') === uid &&
+        row.get('basis') === 'historical_copy' && row.get('path') === original);
+    if (!matches.length)
+        return;
+    const [meta] = await admin.storage().bucket().file(copy).getMetadata();
+    if (!meta.generation || !meta.crc32c || !generation)
+        throw Error('Missing historical file evidence');
+    await db.runTransaction(async (tx) => {
+        const current = await tx.getAll(...matches.map(row => row.ref));
+        for (const row of current) {
+            if (row.get('uid') !== uid || row.get('receiptId') !== receiptId ||
+                row.get('basis') !== 'historical_copy' || !(0, mediaPricing_1.validMediaId)(row.get('momentId')) ||
+                row.id !== (0, exports.libraryRef)(uid, row.get('momentId')).id || row.get('size') !== Number(meta.size) ||
+                row.get('crc32c') !== meta.crc32c || row.get('md5Hash') && row.get('md5Hash') !== meta.md5Hash) {
+                throw Error('Historical buyer copy mismatch');
+            }
+            if (row.get('path') === copy && row.get('generation') === String(meta.generation))
+                continue;
+            if (row.get('path') !== original || row.get('generation') !== String(generation)) {
+                throw Error('Historical source changed');
+            }
+            tx.update(row.ref, { path: copy, generation: String(meta.generation) });
+        }
+    });
 }
 async function libraryClaim(uid, id) {
     const row = await admin.firestore().collection(collection).doc(id).get();
     return row.get('uid') === uid ? { order: id, items: [{ index: 0, name: row.get('name'), ...(row.get('musicLicense.schema') === 'gema-single-v1' && { musicTdmReserved: true }) }] } : null;
 }
 async function resolveLibraryFile(uid, data) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o;
     if (!(0, mediaPricing_1.validMediaId)(data.id) || !['moments', 'purchased_media'].includes(String(data.collection)))
         return null;
     const buyer = admin.firestore().collection('users').doc(uid), receipts = buyer.collection('purchased_media');
@@ -90,8 +139,9 @@ async function resolveLibraryFile(uid, data) {
             if (!m || !(0, mediaPricing_1.validMediaId)(id))
                 return null;
             receipt = await receipts.doc(id).get();
+            const original = receipt.get('mediaUrl') || receipt.get('originalUrl');
             if (!receipt.exists || receipt.get('momentId') || receipt.get('avatarId') !== m.avatarId ||
-                ((_b = receipt.get('type')) !== null && _b !== void 0 ? _b : 'image') !== ((_c = m.type) !== null && _c !== void 0 ? _c : 'image') || !receipt.get('mediaUrl') || receipt.get('mediaUrl') !== m.originalUrl ||
+                ((_b = receipt.get('type')) !== null && _b !== void 0 ? _b : 'image') !== ((_c = m.type) !== null && _c !== void 0 ? _c : 'image') || !original || original !== m.originalUrl ||
                 (receipt.get('documentId') && m.documentId && receipt.get('documentId') !== m.documentId))
                 return null;
         }
@@ -120,13 +170,13 @@ async function resolveLibraryFile(uid, data) {
             if (link.pathname === '/promotion.html' && link.searchParams.get('order') === r.cartOrder && /^\d+$/.test(link.searchParams.get('file') || ''))
                 return link.pathname + link.search;
         }
-        catch (_k) { }
+        catch (_p) { }
         return null;
     }
     const moment = await buyer.collection('moments').doc(momentId).get(), m = moment.data() || {}, bucket = admin.storage().bucket();
     // Earlier receipts can point at a buyer copy or at a versioned original. A
     // client-editable Moment never grants access to another user's storage.
-    const path = [r.storedUrl, m.storedUrl, r.mediaUrl].map(url => (0, mediaDeletion_1.storageObjectPath)(url, bucket.name)).find(p => {
+    const path = [r.storedUrl, m.storedUrl, r.mediaUrl || r.originalUrl, (_h = r.delivery) === null || _h === void 0 ? void 0 : _h.mediaUrl].map(url => (0, mediaDeletion_1.storageObjectPath)(url, bucket.name)).find(p => {
         var _a;
         return p &&
             (p.startsWith('users/' + uid + '/moments/' + r.avatarId + '/') || ((_a = r.delivery) === null || _a === void 0 ? void 0 : _a.sourceGeneration) && (0, mediaDeletion_1.storageObjectPath)(r.delivery.mediaUrl, bucket.name) === p);
@@ -134,12 +184,31 @@ async function resolveLibraryFile(uid, data) {
     if (!path)
         return null;
     const buyerCopy = path.startsWith('users/' + uid + '/moments/' + r.avatarId + '/');
-    const version = (_h = r.delivery) === null || _h === void 0 ? void 0 : _h.sourceGeneration;
-    if (!buyerCopy && (!version || (0, mediaDeletion_1.storageObjectPath)((_j = r.delivery) === null || _j === void 0 ? void 0 : _j.mediaUrl, bucket.name) !== path))
+    const version = (_j = r.restoredSourceGeneration) !== null && _j !== void 0 ? _j : (_k = r.delivery) === null || _k === void 0 ? void 0 : _k.sourceGeneration;
+    if (!buyerCopy && (!version || (0, mediaDeletion_1.storageObjectPath)((_l = r.delivery) === null || _l === void 0 ? void 0 : _l.mediaUrl, bucket.name) !== path))
         return null;
     const [meta] = await bucket.file(path).getMetadata();
     if (!buyerCopy && String(meta.generation) !== String(version))
         return null;
+    if (buyerCopy) {
+        const source = (0, mediaDeletion_1.storageObjectPath)(((_m = r.delivery) === null || _m === void 0 ? void 0 : _m.mediaUrl) || r.mediaUrl || r.originalUrl, bucket.name);
+        if (source && (source.startsWith('avatars/' + r.avatarId + '/') ||
+            ((_o = r.delivery) === null || _o === void 0 ? void 0 : _o.sellerId) && source.startsWith('users/' + r.delivery.sellerId + '/uploads/'))) {
+            const original = await bucket.file(source).getMetadata().then(([info]) => info).catch(error => {
+                // Some historical receipts outlive their seller. This buyer-only
+                // fallback must never serve as independent proof during deletion.
+                if (Number(error.code) !== 404)
+                    throw error;
+                return null;
+            });
+            if (original && ((version ? String(original.generation) !== String(version) :
+                !(Date.parse(original.timeCreated || '') <= receipt.createTime.toMillis())) ||
+                !original.crc32c || original.crc32c !== meta.crc32c || Number(original.size) !== Number(meta.size) ||
+                original.md5Hash && original.md5Hash !== meta.md5Hash)) {
+                throw Error('Historical buyer copy mismatch');
+            }
+        }
+    }
     const count = [r.downloadCount, m.downloadCount].filter(n => Number.isSafeInteger(n) && n >= 0);
     const max = Number.isSafeInteger(r.maxDownloads) && r.maxDownloads > 0 ? r.maxDownloads : 5;
     return libraryPage(await registerLibraryOriginal(uid, momentId, path, meta, r.mediaName || 'Media', 'historical_copy', Math.max(0, ...count), max, receipt.id));

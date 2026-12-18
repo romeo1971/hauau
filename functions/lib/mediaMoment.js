@@ -41,6 +41,7 @@ exports.stageCheckoutOriginal = stageCheckoutOriginal;
 exports.creditSourceMetadata = creditSourceMetadata;
 exports.releaseCheckoutFiles = releaseCheckoutFiles;
 exports.invoicePreviewPath = invoicePreviewPath;
+exports.recoverPurchasedCopy = recoverPurchasedCopy;
 exports.copyPurchasedAsset = copyPurchasedAsset;
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
@@ -166,10 +167,28 @@ function invoicePreviewPath(uid, momentId, asset, stagedOrder) {
         return buyerCopyPath(uid, momentId, asset, asset.mediaName, 'original', stagedOrder);
     return undefined;
 }
-async function copyPurchasedAsset(ref, uid, asset, stagedOrder) {
+// A damaged buyer file is never overwritten or accepted as purchase proof.
+// The copied GCS generation is pinned, and retries use the same protected path.
+async function recoverPurchasedCopy(source, target, original, name) {
+    const file = await copyOnce(source, target, name.replace(/[\x00-\x1f/"\\]/g, '_'), original);
+    const [meta] = await file.getMetadata();
+    if (!meta.generation || !original.crc32c || original.crc32c !== meta.crc32c ||
+        Number(original.size) !== Number(meta.size) || original.md5Hash && original.md5Hash !== meta.md5Hash) {
+        throw Error('Recovered buyer copy differs from original');
+    }
+    return { meta, url: buyerDownloadUrl(file.bucket.name, file.name, meta) };
+}
+function buyerDownloadUrl(bucket, path, meta) {
+    var _a, _b;
+    const token = String((_b = (_a = meta.metadata) === null || _a === void 0 ? void 0 : _a.firebaseStorageDownloadTokens) !== null && _b !== void 0 ? _b : '').split(',')[0];
+    if (!token)
+        throw new Error('Missing download token on purchased copy');
+    const host = process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
+    return `${host}/v0/b/${bucket}/o/${encodeURIComponent(path)}?alt=media&token=${encodeURIComponent(token)}`;
+}
+async function copyPurchasedAsset(ref, uid, asset, stagedOrder, verifiedOriginal) {
     let downloadPage;
     async function copy(url, filename, slot) {
-        var _a, _b;
         const path = sourcePath(asset, url);
         if (!path)
             return url;
@@ -178,7 +197,7 @@ async function copyPurchasedAsset(ref, uid, asset, stagedOrder) {
         const destinationPath = buyerCopyPath(uid, ref.id, asset, filename, slot, stagedOrder);
         let file;
         try {
-            file = await copyOnce(source, destinationPath, safeName);
+            file = await copyOnce(source, destinationPath, safeName, slot === 'original' && !stagedOrder ? verifiedOriginal : undefined);
         }
         catch (error) {
             // After successful delivery the staging copy is released. A later repair
@@ -194,6 +213,12 @@ async function copyPurchasedAsset(ref, uid, asset, stagedOrder) {
             file = await copyOnce(path, destinationPath, safeName, current);
         }
         const [destination] = await file.getMetadata();
+        if (slot === 'original' && verifiedOriginal &&
+            (!verifiedOriginal.crc32c || verifiedOriginal.crc32c !== destination.crc32c ||
+                Number(verifiedOriginal.size) !== Number(destination.size) ||
+                verifiedOriginal.md5Hash && verifiedOriginal.md5Hash !== destination.md5Hash)) {
+            throw Error('Historical original and buyer copy differ');
+        }
         if (slot === 'original' && stagedOrder && (asset.price > 0 || asset.paymentMethod === 'ghost')) {
             const original = await file.bucket.file(source).getMetadata().then(([m]) => m).catch(async (error) => {
                 if (Number(error.code) !== 404)
@@ -209,11 +234,7 @@ async function copyPurchasedAsset(ref, uid, asset, stagedOrder) {
                 throw Error('Kaufkopie weicht vom bestätigten Original ab.');
             downloadPage = (0, libraryDelivery_1.libraryPage)(await (0, libraryDelivery_1.registerLibraryOriginal)(uid, ref.id, file.name, destination, filename, 'checkout_original'));
         }
-        const token = String((_b = (_a = destination.metadata) === null || _a === void 0 ? void 0 : _a.firebaseStorageDownloadTokens) !== null && _b !== void 0 ? _b : '').split(',')[0];
-        if (!token)
-            throw new Error('Missing download token on purchased copy');
-        const host = process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
-        return `${host}/v0/b/${file.bucket.name}/o/${encodeURIComponent(file.name)}?alt=media&token=${encodeURIComponent(token)}`;
+        return buyerDownloadUrl(file.bucket.name, file.name, destination);
     }
     const storedUrl = await copy(asset.mediaUrl, asset.mediaName, 'original');
     const thumbUrl = asset.thumbUrl ? await copy(asset.thumbUrl, 'thumbnail', 'thumbnail').catch(() => asset.thumbUrl) : null;

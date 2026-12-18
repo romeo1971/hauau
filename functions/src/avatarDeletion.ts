@@ -2,8 +2,11 @@ import * as admin from 'firebase-admin';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import { Pinecone } from '@pinecone-database/pinecone';
 import { mediaKey, validMediaId } from './mediaPricing';
-import { copyPurchasedAsset, PurchasedAsset } from './mediaMoment';
+import { copyPurchasedAsset, PurchasedAsset, recoverPurchasedCopy, sourcePath } from './mediaMoment';
+import { assertTrainingIdle, clearTrainingContent, removeOwnedClone } from './avatarTraining';
+import { libraryRef, preserveHistoricalCopies, savedLibraryOriginal } from './libraryDelivery';
 import { storageObjectPath } from './mediaDeletion';
+import { checkExpiredBuyerCheckouts, openBuyerCheckouts } from './mediaCheckoutReservation';
 
 // Receipts survive a seller deletion. Finish any delivery that still depends
 // on this avatar's Storage prefix before releasing that prefix.
@@ -14,41 +17,205 @@ async function protectPurchases(db: FirebaseFirestore.Firestore, id: string, own
     const buyer = row.ref.parent.parent;
     if (!buyer || buyer.parent.path !== 'users') continue;
     const data = row.data();
-    const original = data.delivery?.mediaUrl ?? data.mediaUrl;
-    const path = storageObjectPath(original, bucket.name);
+    const original = data.delivery?.mediaUrl || data.mediaUrl || data.originalUrl;
+    const version = data.restoredSourceGeneration ?? data.delivery?.sourceGeneration;
+    const path = sourcePath({avatarId:id, sellerId:owner}, original);
     const linked = data.momentId ?? data.stripeSessionId ?? row.id;
     if (!validMediaId(linked)) throw new Error('Invalid purchased moment reference');
     const moment = await buyer.collection('moments').doc(linked).get();
     const buyerCopy = async (url: unknown) => {
       const path = storageObjectPath(url, bucket.name);
-      return !!path?.startsWith('users/' + buyer.id + '/moments/' + id + '/') &&
-        (await bucket.file(path).exists())[0];
+      return path?.startsWith('users/' + buyer.id + '/moments/' + id + '/') &&
+        (await bucket.file(path).exists())[0] ? path : null;
     };
-    if (await buyerCopy(data.storedUrl) || await buyerCopy(moment.get('storedUrl'))) continue;
-    if (!path?.startsWith('avatars/' + id + '/')) {
+    const existing = await buyerCopy(data.storedUrl) || await buyerCopy(moment.get('storedUrl'));
+    if (existing && path) {
+      const library = await savedLibraryOriginal(buyer.id, linked);
+      const [copy] = await bucket.file(existing).getMetadata();
+      // A historical index can describe a file selected by the buyer. It is
+      // not independent evidence that the seller's original can be released.
+      const indexed = library?.basis === 'checkout_original' && library.uid === buyer.id &&
+        library.momentId === linked && library.path === existing && library.generation === String(copy.generation);
+      const proof = indexed ? library : (await bucket.file(path).getMetadata())[0];
+      if (!indexed && (version
+          ? String(proof.generation) !== String(version)
+          : !(Date.parse(proof.timeCreated || '') <= row.createTime.toMillis()))) {
+        throw Error('Purchased source generation changed');
+      }
+      if (!proof.crc32c || proof.crc32c !== copy.crc32c || Number(proof.size) !== Number(copy.size) ||
+          proof.md5Hash && proof.md5Hash !== copy.md5Hash) {
+        if (indexed || !proof.generation || !proof.crc32c ||
+            data.delivery?.sellerId && data.delivery.sellerId !== owner ||
+            data.delivery?.avatarId && data.delivery.avatarId !== id) {
+          throw Error('Invalid purchased copy');
+        }
+        const target='users/'+buyer.id+'/moments/'+id+'/verified/'+mediaKey([row.id,path,String(proof.generation)]);
+        const {meta,url}=await recoverPurchasedCopy(path,target,proof,String(data.mediaName||row.id));
+        await db.runTransaction(async tx=>{
+          const [current,active,record]=await tx.getAll(row.ref,moment.ref,libraryRef(buyer.id,linked));
+          if(!current.updateTime?.isEqual(row.updateTime))throw Error('Purchase changed during recovery');
+          const related=await tx.get(db.collection('mediaLibraryDeliveries')
+            .where('uid','==',buyer.id).where('receiptId','==',row.id));
+          const records=new Map<string,FirebaseFirestore.DocumentSnapshot>();
+          for(const entry of [...related.docs,record])if(entry.exists)records.set(entry.id,entry);
+          for(const entry of records.values()){
+            const key=entry.get('momentId');
+            if(entry.get('uid')!==buyer.id || !validMediaId(key) || entry.id!==libraryRef(buyer.id,key).id ||
+                !['checkout_original','historical_copy'].includes(entry.get('basis')) ||
+                entry.get('size')!==Number(meta.size) || entry.get('crc32c')!==meta.crc32c ||
+                entry.get('md5Hash') && entry.get('md5Hash')!==meta.md5Hash) {
+              throw Error('Historical buyer copy mismatch');
+            }
+            if(entry.get('path')===existing || entry.get('path')===path) {
+              tx.update(entry.ref,{path:target,generation:String(meta.generation)});
+            }
+          }
+          tx.update(row.ref,{storedUrl:url,copyPending:false});
+          if(active.get('avatarId')===id && active.get('originalUrl')===original &&
+              active.get('storedUrl')===moment.get('storedUrl'))tx.update(moment.ref,{storedUrl:url,copyPending:false});
+        });
+        continue;
+      }
+      if (version) {
+        await preserveHistoricalCopies(buyer.id, row.id, id, path, version, existing);
+      }
+      continue;
+    }
+    if (!path) {
       if (!original && !moment.get('storedUrl')) throw new Error('Historical delivery requires resolution');
       continue;
     }
-    const asset: PurchasedAsset = data.delivery ?? {
+    const asset: PurchasedAsset = data.delivery ? {...data.delivery, mediaUrl:original, sourceGeneration:version} : {
       avatarId:id, sellerId:owner, mediaUrl:original, mediaName:data.mediaName || row.id,
       mediaId:data.mediaId || row.id, mediaType:data.type, price:data.price ?? 0, currency:data.currency || 'EUR',
     };
     if (asset.avatarId !== id || (asset.sellerId && asset.sellerId !== owner)) {
       throw new Error('Ambiguous purchased media source');
     }
-    if (!data.stagedOrderKey) {
-      const [meta] = await bucket.file(path).getMetadata();
+    const meta = data.stagedOrderKey ? undefined : (await bucket.file(path).getMetadata())[0];
+    if (meta) {
       if (asset.sourceGeneration ? String(meta.generation) !== asset.sourceGeneration :
-          Date.parse(meta.timeCreated || '') > row.createTime.toMillis()) {
+          !(Date.parse(meta.timeCreated || '') <= row.createTime.toMillis())) {
         throw new Error('Purchased source generation changed');
       }
     }
     const ref = moment.exists && moment.get('avatarId') === id &&
       moment.get('originalUrl') === original ? moment.ref : row.ref;
-    const url = await copyPurchasedAsset(ref, buyer.id, asset, data.stagedOrderKey);
+    const url = await copyPurchasedAsset(ref, buyer.id, {...asset,sellerId:owner}, data.stagedOrderKey, meta);
+    const copy = await buyerCopy(url);
+    if (!copy) throw new Error('Purchased copy unavailable');
+    if (asset.sourceGeneration) {
+      await preserveHistoricalCopies(buyer.id, row.id, id, path, asset.sourceGeneration, copy);
+    }
     if (ref.path !== row.ref.path) await row.ref.update({storedUrl:url});
   }
 }
+
+// Apply the same legacy ownership test as Storage. Never remove a shared
+// prefix on the basis of an ambiguous mapping or override a canonical owner.
+async function legacyOwnership(db: FirebaseFirestore.Firestore, uid:string, id:string, lock:boolean) {
+  const root = db.collection('avatars').doc(id);
+  const legacy = db.doc('users/'+uid+'/avatars/'+id);
+  return db.runTransaction(async tx => {
+    const [existing, old] = await tx.getAll(root,legacy);
+    if (old.get('userId') !== uid || old.get('id') !== id) return false;
+    if (existing.exists) return lock && existing.get('userId') === uid;
+    const matches = await tx.get(db.collectionGroup('avatars').where('id','==',id).select('userId'));
+    const owners = matches.docs.filter(row => row.id === id && row.ref.parent.parent?.parent.path === 'users' &&
+      row.get('userId') === row.ref.parent.parent.id);
+    if (owners.length !== 1 || owners[0].ref.path !== legacy.path) throw Error('Ambiguous historical avatar');
+    await assertTrainingIdle(tx,uid,id);
+    if (lock) {
+      if (!(await tx.get(db.doc('accountErasures/'+uid))).exists) throw Error('Missing erasure request');
+      tx.create(root,{userId:uid,deleting:true,isPublic:false});
+    }
+    return true;
+  });
+}
+
+// Already running jobs can reach the profile step without an earlier check.
+// A deletion lock lets the normal avatar phase protect and release the files.
+export async function checkLegacyAvatars(uid:string, lock=false) {
+  const db = admin.firestore();
+  const old = db.collection('users').doc(uid).collection('avatars').where('userId','==',uid).select('id');
+  let found = false;
+  for await (const row of old.stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>) {
+    if (row.id !== row.get('id') || !await legacyOwnership(db,uid,row.id,lock)) continue;
+    if (!lock) await protectPurchases(db,row.id,uid);
+    found = true;
+  }
+  return found;
+}
+
+// Check the seller's existing deliveries before the client or dashboard
+// removes sign-in. Repeat under the deletion marker for concurrent purchases.
+export async function protectAccountPurchases(uid:string) {
+  const db = admin.firestore();
+  const owned = db.collection('avatars').where('userId','==',uid).select('deleting','buyerCopiesConfirmed');
+  for await (const avatar of owned.stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>) {
+    if (avatar.get('deleting') === true && avatar.get('buyerCopiesConfirmed') === mediaKey([uid,avatar.id])) continue;
+    await db.runTransaction(tx => assertTrainingIdle(tx,uid,avatar.id));
+    await protectPurchases(db, avatar.id, uid);
+  }
+  await checkLegacyAvatars(uid);
+}
+
+export async function checkPendingOrders(uid:string) {
+  await (await import('./stripeCheckout')).checkCreditPackages(uid);
+  await (await import('./ghostCash')).checkExpiredGhostOrders(uid);
+  await checkExpiredBuyerCheckouts(uid,(await import('./mediaCheckout')).getMediaStripe);
+}
+
+// Both the administrator job and the self-service guard must conflict with
+// a concurrent reservation. The client preflight alone cannot ensure that.
+export async function assertDeletableAccount(tx:FirebaseFirestore.Transaction,uid:string) {
+  const db=admin.firestore();
+  const [principal,profile,credits,storage]=await tx.getAll(db.doc('campaignSettings/principal'),
+    db.doc('users/'+uid),db.doc('creditSubscriptions/'+uid),db.doc('storageSubscriptions/'+uid));
+  if (principal.get('uid')===uid) {
+    throw new HttpsError('failed-precondition','Das Hauptkonto kann nicht gelöscht werden.');
+  }
+  const packages=await tx.get(db.collection('creditPackageOrders').doc(uid).collection('slots').limit(1));
+  const ghost=await tx.get(db.collection('ghostCashOrders').where('uid','==',uid).where('state','==','pending').limit(1));
+  if (!packages.empty || !ghost.empty || (await openBuyerCheckouts(uid,tx)).length || credits.exists || (storage.exists && storage.get('accountDeletionReady') !== true)) {
+    throw new HttpsError('failed-precondition','Bitte zuerst offene Abonnements und Bestellungen klären.');
+  }
+  if (profile.get('creditsFrozen') || profile.get('payoutsFrozen') ||
+      profile.get('pendingWithdrawal') != null || (profile.get('sellerDebtCents') ?? 0) !== 0) {
+    throw new HttpsError('failed-precondition','Bitte zuerst die offenen Zahlungsvorgänge klären.');
+  }
+}
+
+export const prepareAccountDeletion = onCall({region:'us-central1',timeoutSeconds:540}, async ({auth,data}) => {
+  if (!auth || auth.uid !== data?.uid || auth.token.firebase.sign_in_provider === 'anonymous') {
+    throw new HttpsError('permission-denied','Account confirmation required.');
+  }
+  const root = admin.firestore().collection('creditPackageOrders').doc(auth.uid);
+  if (data.cancel === true) {
+    await root.firestore.runTransaction(async tx => {
+      const current = await tx.get(root);
+      if (data.guard && current.get('deletionGuard') === data.guard) {
+        tx.update(root,{deletionUntil:admin.firestore.FieldValue.delete(),deletionGuard:admin.firestore.FieldValue.delete()});
+      }
+    });
+    return {ready:false};
+  }
+  await protectAccountPurchases(auth.uid);
+  await checkPendingOrders(auth.uid);
+  const guard = root.collection('requests').doc().id;
+  await root.firestore.runTransaction(async tx => {
+    const guardState = await tx.get(root);
+    if (guardState.get('deletionUntil') > Date.now()) {
+      throw new HttpsError('aborted','Account deletion already in progress');
+    }
+    if ((await tx.get(root.firestore.doc('accountErasures/'+auth.uid))).exists) {
+      throw new HttpsError('aborted','Account deletion already in progress');
+    }
+    await assertDeletableAccount(tx,auth.uid);
+    tx.set(root,{deletionGuard:guard,deletionUntil:Date.now()+540000},{merge:true});
+  });
+  return {ready:true,guard};
+});
 
 async function removeMemory(uid: string, id: string, pinecone: Pinecone, indexes: Set<string>) {
   const base = process.env.PINECONE_INDEX || 'avatars-index';
@@ -71,6 +238,10 @@ export const deleteOwnedAvatar = onCall({
   const id = data?.avatarId, uid = auth?.uid;
   if (!uid) throw new HttpsError('unauthenticated', 'Sign in first.');
   if (!validMediaId(id)) throw new HttpsError('invalid-argument', 'Invalid avatar.');
+  const avatar = await admin.firestore().collection('avatars').doc(id).get();
+  if (avatar.get('userId') === uid && !avatar.get('deleting')) {
+    await protectPurchases(admin.firestore(), id, uid);
+  }
   return eraseOwnedAvatar(uid,id);
 });
 
@@ -82,15 +253,45 @@ export async function removeChatMemory(uid:string, id:string) {
 export async function eraseOwnedAvatar(uid:string,id:string,options:{retainComments?:boolean}={}) {
   const db = admin.firestore();
   const root = db.collection('avatars').doc(id);
-  const done = await db.runTransaction(async tx => {
+  const receipt = mediaKey([uid,id]);
+  const phase = await db.runTransaction(async tx => {
     const current = await tx.get(root);
-    if (!current.get('userId') && current.get('deletionReceipt') === mediaKey([uid, id])) return true;
+    if (!current.get('userId') && current.get('deletionReceipt') === receipt) return 'done';
     if (!current.exists || current.get('userId') !== uid) throw new HttpsError('permission-denied', 'Owner required.');
+    if (current.get('deleting') === true && current.get('buyerCopiesConfirmed') === receipt) return 'release';
+    await assertTrainingIdle(tx,uid,id);
+    if (!(await tx.get(root.collection('imports').where('until','>',Date.now()).limit(1))).empty) {
+      throw new HttpsError('failed-precondition','Document import pending');
+    }
     tx.update(root, {deleting:true, isPublic:false});
-    return false;
+    if (current.get('isPublic') === true) {
+      tx.set(db.doc('publicAvatarDirectory/changes'), {revision:admin.firestore.FieldValue.serverTimestamp()});
+    }
+    return 'check';
   });
-  if (done) return {deleted:true};
+  // A slug can be reassigned concurrently. Never delete its new binding or
+  // replace a user's list with a stale snapshot.
+  const slugs = db.collection('slugs').where('avatarId','==',id).select();
+  for await (const row of slugs.stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>) {
+    await db.runTransaction(async tx => {
+      if ((await tx.get(row.ref)).get('avatarId') === id) tx.delete(row.ref);
+    });
+  }
+  const favorites = db.collection('users').where('favoriteAvatarIds','array-contains',id).select();
+  for await (const row of favorites.stream() as unknown as AsyncIterable<FirebaseFirestore.QueryDocumentSnapshot>) {
+    await db.runTransaction(async tx => {
+      const current = await tx.get(row.ref);
+      if (current.get('favoriteAvatarIds')?.includes(id)) {
+        tx.update(row.ref,{favoriteAvatarIds:admin.firestore.FieldValue.arrayRemove(id)});
+      }
+    });
+  }
+  if (phase === 'done') return {deleted:true};
+  if (phase === 'release') return releaseAvatarFiles(root,id,receipt);
+  // A missing historical file must not strand the server-owned voice.
+  await removeOwnedClone(uid, id);
   await protectPurchases(db, id, uid);
+  await clearTrainingContent(uid,id);
   const chats = db.collection('avatarUserChats');
   const users = new Set([uid]);
   const [camel, snake, messages, facts] = await Promise.all([
@@ -138,10 +339,27 @@ export async function eraseOwnedAvatar(uid:string,id:string,options:{retainComme
       }
     } else await db.recursiveDelete(collection);
   }
+  // Commit only after checking every receipt under the deletion lock and
+  // completing document cleanup. A partially deleted prefix cannot prove a
+  // historical purchase again. Never re-create a concurrently finished job.
+  const release = await db.runTransaction(async tx => {
+    const current = await tx.get(root);
+    if (!current.get('userId') && current.get('deletionReceipt') === receipt) return false;
+    if (current.get('userId') !== uid || current.get('deleting') !== true) throw Error('Deletion changed');
+    tx.update(root,{buyerCopiesConfirmed:receipt});
+    return true;
+  });
+  return release ? releaseAvatarFiles(root,id,receipt) : {deleted:true};
+}
+
+async function releaseAvatarFiles(root:FirebaseFirestore.DocumentReference,id:string,receipt:string) {
   const bucket = admin.storage().bucket();
   await bucket.deleteFiles({prefix:'avatars/' + id + '/'});
-  await Promise.all(['fanMedia/','fanUploads/'].map(prefix=>bucket.deleteFiles({prefix:prefix+id+'/'})));
+  // Legacy chat uploads are keyed by this same avatar ID (storage.rules).
+  // Keep the trailing slash so similarly named avatars cannot be matched.
+  await Promise.all(['fanMedia/'+id+'/', 'fanUploads/'+id+'/', 'chats/'+id+'/files/']
+    .map(prefix => bucket.deleteFiles({prefix})));
   // A minimal marker prevents a late retry or legacy mapping from claiming this ID.
-  await root.set({deletionReceipt:mediaKey([uid, id])});
+  await root.set({deletionReceipt:receipt});
   return {deleted:true};
 }

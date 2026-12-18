@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../theme/app_layout.dart';
 import '../../screens/avatar_chat_screen.dart';
 import '../hero_chat_icon_picker.dart';
 
@@ -33,7 +34,7 @@ class AvatarMessageBubble extends StatelessWidget {
         // Message Container
         Container(
           constraints: BoxConstraints(
-            maxWidth: MediaQuery.of(context).size.width * 0.75,
+            maxWidth: AppLayout.contentWidth(context) * 0.75,
           ),
           padding: const EdgeInsets.symmetric(
             horizontal: 8,

@@ -37,7 +37,9 @@ exports.reserveOwnerStorage = exports.ownerObjectDeleted = exports.ownerObjectFi
 exports.activeStorageSubscription = activeStorageSubscription;
 exports.ownerHasPremium = ownerHasPremium;
 exports.galleryCapacity = galleryCapacity;
+exports.revokeOwnerStorageWrites = revokeOwnerStorageWrites;
 exports.storageUsage = storageUsage;
+exports.reserveHeroReplacement = reserveHeroReplacement;
 const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const storage_1 = require("firebase-functions/v2/storage");
@@ -60,6 +62,47 @@ const hash = (path) => (0, node_crypto_1.createHash)('sha256').update(path).dige
 const fileRef = (key) => admin.firestore().collection('ownerStorageObjects').doc(key);
 const validId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 512 && !id.includes('/') && id !== '.' && id !== '..';
 const fields = admin.firestore.FieldValue;
+// Storage rules must spend their two document reads on ownership and the
+// permit (or on canonical and legacy ownership). Revoke all copies in the
+// transaction that creates accountErasures/{uid}. Finalization can consume
+// the quota hold while a gallery or revision job still carries a permit.
+async function revokeOwnerStorageWrites(tx, uid) {
+    const root = store(uid), db = root.firestore;
+    const changes = [];
+    async function collect(query, inspect) {
+        const batch = query.limit(100);
+        let page = await tx.get(batch);
+        for (;;) {
+            page.docs.forEach(inspect);
+            if (page.size < 100)
+                return;
+            page = await tx.get(batch.startAfter(page.docs[page.size - 1]));
+        }
+    }
+    function pending(group, field) {
+        const jobs = db.collectionGroup(group).where('ownerUid', '==', uid).where('state', '==', 'pending');
+        return collect(jobs.select(field), row => {
+            var _a;
+            if (((_a = row.ref.parent.parent) === null || _a === void 0 ? void 0 : _a.parent.path) === 'avatars' && row.get(field)) {
+                changes.push([row.ref, { [field]: fields.delete() }]);
+            }
+        });
+    }
+    await Promise.all([
+        collect(db.doc('users/' + uid).collection('avatars').where('userId', '==', uid).select('id', 'deleting'), row => {
+            if (row.id === row.get('id') && row.get('deleting') !== true)
+                changes.push([row.ref, { deleting: true }]);
+        }),
+        collect(root.collection('reservations').where('writeUntil', '>', admin.firestore.Timestamp.now()).select('writeUntil'), row => {
+            // Keep quota and token for late finalization and inventory accounting.
+            changes.push([row.ref, { writeUntil: admin.firestore.Timestamp.fromMillis(0) }]);
+        }),
+        pending('galleryUploads', 'storagePermit'),
+        pending('mediaRevisionJobs', 'storagePermits'),
+    ]);
+    for (const [ref, patch] of changes)
+        tx.update(ref, patch);
+}
 function scope(path) {
     const parts = path.split('/');
     if (!parts.every(validId))
@@ -80,25 +123,45 @@ async function observeObjects(uid, files) {
         return { file, item: fileRef(key), hold: root.collection('reservations').doc(key) };
     });
     await root.firestore.runTransaction(async (tx) => {
-        var _a, _b;
-        const snapshots = await tx.getAll(...entries.flatMap(({ file, item, hold }) => file.claim ? [item, hold] : [item]));
+        var _a, _b, _c, _d, _e;
+        const snapshots = await tx.getAll(...entries.flatMap(({ file, item, hold }) => file.claim || file.deleted ? [item, hold] : [item]));
         const current = new Map(snapshots.map(doc => [doc.ref.path, doc]));
         const changes = new Map();
         for (const { file, item, hold } of entries) {
-            const old = current.get(item.path);
+            const old = current.get(item.path), claim = current.get(hold.path);
+            const saved = old.exists ? BigInt(old.get('generation')) : undefined, incoming = BigInt(file.generation);
+            if (saved !== undefined && saved > incoming)
+                continue;
+            const first = saved !== incoming;
+            const issuedAt = (_a = claim === null || claim === void 0 ? void 0 : claim.get('issuedAt')) !== null && _a !== void 0 ? _a : claim === null || claim === void 0 ? void 0 : claim.updateTime;
+            // Both notifications may arrive after renewal of the same token.
+            const created = typeof file.timeCreated === 'string' ? Date.parse(file.timeCreated) : (_b = file.timeCreated) === null || _b === void 0 ? void 0 : _b.getTime();
+            const eligible = (claim === null || claim === void 0 ? void 0 : claim.exists) && (created === undefined
+                ? !claim.get('renewedToken')
+                : created >= Math.floor(issuedAt.toMillis()));
+            // A deletion can be the first proof of a completed upload. If its
+            // metadata is missing, the late finalize may release only the exact
+            // reservation that existed at deletion, never a later reuse of the path.
+            const matched = eligible && file.claim && file.claim === claim.get('token') &&
+                file.path === claim.get('path') && file.size === claim.get('size') &&
+                (!claim.get('heroReplacement') || file.heroReplacement) &&
+                (first || ((_c = old.get('pendingHoldVersion')) === null || _c === void 0 ? void 0 : _c.isEqual(issuedAt)));
+            if (matched)
+                tx.delete(hold);
+            if (!first && (old.get('deleted') || !file.deleted)) {
+                // A replay can also retire a path left by an older deletion handler.
+                if (old.get('deleted') && old.get('path') !== undefined)
+                    tx.update(item, { path: fields.delete() });
+                continue;
+            }
             if (old.exists) {
-                const saved = BigInt(old.get('generation')), incoming = BigInt(file.generation);
-                if (saved > incoming || (saved === incoming && (old.get('deleted') || !file.deleted)))
-                    continue;
                 const owner = old.get('uid');
-                changes.set(owner, ((_a = changes.get(owner)) !== null && _a !== void 0 ? _a : 0) - old.get('bytes'));
+                changes.set(owner, ((_d = changes.get(owner)) !== null && _d !== void 0 ? _d : 0) - old.get('bytes'));
             }
             const bytes = file.deleted ? 0 : file.size;
-            changes.set(uid, ((_b = changes.get(uid)) !== null && _b !== void 0 ? _b : 0) + bytes);
-            tx.set(item, { uid, path: file.path, generation: file.generation, bytes, deleted: file.deleted });
-            const claim = current.get(hold.path);
-            if (!file.deleted && (claim === null || claim === void 0 ? void 0 : claim.exists) && file.claim === claim.get('token') && file.size === claim.get('size'))
-                tx.delete(hold);
+            changes.set(uid, ((_e = changes.get(uid)) !== null && _e !== void 0 ? _e : 0) + bytes);
+            tx.set(item, { uid, ...(!file.deleted && { path: file.path }), generation: file.generation, bytes, deleted: file.deleted,
+                ...(first && file.deleted && eligible && !matched && { pendingHoldVersion: issuedAt }) });
         }
         for (const [owner, delta] of changes)
             if (delta)
@@ -128,10 +191,11 @@ async function storageUsage(uid) {
         do {
             const [files, next] = await bucket.getFiles({ prefix, autoPaginate: false, maxResults: 100, pageToken: page });
             await observeObjects(uid, files.flatMap(file => {
-                var _a, _b;
+                var _a, _b, _c;
                 const m = file.metadata;
                 return !scope(file.name) || !m.generation || m.size == null ? [] :
-                    [{ path: file.name, generation: String(m.generation), size: Number(m.size), deleted: false, claim: String((_b = (_a = m.metadata) === null || _a === void 0 ? void 0 : _a.storageToken) !== null && _b !== void 0 ? _b : '') }];
+                    [{ path: file.name, generation: String(m.generation), size: Number(m.size), deleted: false,
+                            claim: String((_b = (_a = m.metadata) === null || _a === void 0 ? void 0 : _a.storageToken) !== null && _b !== void 0 ? _b : ''), heroReplacement: !!((_c = m.metadata) === null || _c === void 0 ? void 0 : _c.heroSourceMd5), timeCreated: m.timeCreated }];
             }));
             page = next === null || next === void 0 ? void 0 : next.pageToken;
         } while (page);
@@ -141,7 +205,16 @@ async function storageUsage(uid) {
 }
 async function recordObject(event, deleted) {
     const { name, generation, size, metadata, bucket } = event.data, owner = scope(name);
-    if (!owner || !generation || admin.storage().bucket().name !== bucket)
+    if (!generation || admin.storage().bucket().name !== bucket)
+        return;
+    // Only new cropped profile uploads opt into delayed orphan cleanup.
+    if (!deleted && (metadata === null || metadata === void 0 ? void 0 : metadata.profileUpload) === 'pending-v1' &&
+        /^users\/[^/]+\/images\/profileImage\/profile_[a-zA-Z0-9]{20}\.jpg$/.test(name)) {
+        await admin.firestore().collection('pendingProfileUploads').doc(hash(JSON.stringify([name, String(generation)])))
+            .set({ path: name, generation: String(generation), observedAt: fields.serverTimestamp() });
+        return;
+    }
+    if (!owner)
         return;
     let uid = owner.uid;
     if (!uid) {
@@ -154,12 +227,37 @@ async function recordObject(event, deleted) {
         }
     }
     if (uid)
-        await observeObjects(uid, [{ path: name, generation: String(generation), size: Number(size !== null && size !== void 0 ? size : 0), deleted, claim: metadata === null || metadata === void 0 ? void 0 : metadata.storageToken }]);
+        await observeObjects(uid, [{ path: name, generation: String(generation), size: Number(size !== null && size !== void 0 ? size : 0), deleted,
+                claim: size == null ? undefined : metadata === null || metadata === void 0 ? void 0 : metadata.storageToken, heroReplacement: !!(metadata === null || metadata === void 0 ? void 0 : metadata.heroSourceMd5), timeCreated: event.data.timeCreated }]);
 }
 exports.ownerObjectFinalized = (0, storage_1.onObjectFinalized)({ region: 'us-central1', retry: true }, e => recordObject(e, false));
 exports.ownerObjectDeleted = (0, storage_1.onObjectDeleted)({ region: 'us-central1', retry: true }, e => recordObject(e, true));
+// The pending Hero is replaced at the same path. Its initial finalization
+// may already have consumed the original reservation or may still be queued.
+async function reserveHeroReplacement(tx, uid, path, size, token) {
+    var _a, _b;
+    const root = store(uid), key = hash(path), holds = root.collection('reservations');
+    const [usage, original, erasure] = await tx.getAll(root, fileRef(key), root.firestore.doc('accountErasures/' + uid));
+    if (erasure.exists)
+        throw new https_1.HttpsError('permission-denied', 'Upload unavailable.');
+    const active = await tx.get(holds);
+    const hold = active.docs.find(d => d.id === key);
+    if (!usage.get('initialized') || (original.exists && original.get('uid') !== uid) || (hold && hold.get('token') !== token))
+        throw new https_1.HttpsError('aborted', 'Hero reservation changed.');
+    const additional = Math.max(0, size - Number((_a = original.get('bytes')) !== null && _a !== void 0 ? _a : 0));
+    const reserved = active.docs.reduce((sum, d) => sum + (d.id === key ? 0 : d.get('additional')), 0);
+    if (additional > 0 && Number((_b = usage.get('bytes')) !== null && _b !== void 0 ? _b : 0) + reserved + additional > galleryCapacity(usage.data()))
+        throw new https_1.HttpsError('resource-exhausted', 'Storage quota reached.');
+    if (!hold && !additional)
+        return;
+    tx.set(holds.doc(key), { path, size, additional, token, uid, ownerUid: uid, issuedAt: fields.serverTimestamp(),
+        heroReplacement: true, renewedToken: (hold === null || hold === void 0 ? void 0 : hold.get('heroReplacement')) === true,
+        writeUntil: admin.firestore.Timestamp.now(),
+        until: Date.now() + 8 * 86400000 });
+    tx.set(root, { reservationRevision: fields.increment(1) }, { merge: true });
+}
 exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeoutSeconds: 300 }, async (req) => {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     const uid = (_a = req.auth) === null || _a === void 0 ? void 0 : _a.uid;
     if (!uid)
         throw new https_1.HttpsError('unauthenticated', 'Sign in.');
@@ -172,6 +270,11 @@ exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeo
     const avatar = owner.avatarId ? admin.firestore().collection('avatars').doc(owner.avatarId) : null;
     const job = revision ? avatar === null || avatar === void 0 ? void 0 : avatar.collection('mediaRevisionJobs').doc(revision) :
         mediaId ? avatar === null || avatar === void 0 ? void 0 : avatar.collection('galleryUploads').doc(mediaId) : null;
+    // Skip inventory and expired-permit reconciliation for a retired account.
+    // The transaction below still checks the marker to close races with erasure.
+    if ((await root.firestore.doc('accountErasures/' + uid).get()).exists) {
+        throw new https_1.HttpsError('permission-denied', 'Upload unavailable.');
+    }
     await storageUsage(uid);
     // A lost client releases its reservation after resumable uploads have expired.
     const expired = await reservations.where('until', '<=', Date.now()).get();
@@ -179,7 +282,8 @@ exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeo
         const file = admin.storage().bucket().file(doc.get('path'));
         try {
             const [m] = await file.getMetadata();
-            await observeObjects(uid, [{ path: file.name, generation: String(m.generation), size: Number(m.size), deleted: false, claim: String((_d = (_c = m.metadata) === null || _c === void 0 ? void 0 : _c.storageToken) !== null && _d !== void 0 ? _d : '') }]);
+            await observeObjects(uid, [{ path: file.name, generation: String(m.generation), size: Number(m.size), deleted: false,
+                    claim: String((_d = (_c = m.metadata) === null || _c === void 0 ? void 0 : _c.storageToken) !== null && _d !== void 0 ? _d : ''), heroReplacement: !!((_e = m.metadata) === null || _e === void 0 ? void 0 : _e.heroSourceMd5), timeCreated: m.timeCreated }]);
         }
         catch (e) {
             if (e.code !== 404)
@@ -192,11 +296,13 @@ exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeo
         });
     }
     return root.firestore.runTransaction(async (tx) => {
-        var _a, _b, _c, _d;
+        var _a, _b, _c, _d, _e;
+        let hasProfile = false;
         if (avatar) {
             const primary = await tx.get(avatar);
+            hasProfile = primary.exists;
             const account = primary.exists ? primary : await tx.get(admin.firestore().doc('users/' + uid + '/avatars/' + avatar.id));
-            if (account.get('userId') !== uid || account.get('deleting') === true)
+            if (account.get('userId') !== uid || account.get('deleting') === true || (!hasProfile && account.get('id') !== avatar.id))
                 throw new https_1.HttpsError('permission-denied', 'Avatar ownership changed.');
         }
         const [usage, original, prior] = await tx.getAll(root, item, ref);
@@ -205,6 +311,11 @@ exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeo
         if (job && (!(intent === null || intent === void 0 ? void 0 : intent.exists) || intent.get('ownerUid') !== uid || intent.get('state') !== 'pending' ||
             (revision ? !((_a = intent.get('paths')) === null || _a === void 0 ? void 0 : _a.includes(path)) : intent.get('storagePath') !== path || intent.get('byteLength') !== size)))
             throw new https_1.HttpsError('failed-precondition', 'Upload reservation changed.');
+        const hero = (intent === null || intent === void 0 ? void 0 : intent.get('convertHero')) === true && !revision;
+        if ((hero && !hasProfile) || (await tx.get(root.firestore.doc('accountErasures/' + uid))).exists)
+            throw new https_1.HttpsError('permission-denied', 'Upload unavailable.');
+        if (hero && ((intent === null || intent === void 0 ? void 0 : intent.get('heroLease')) || (intent === null || intent === void 0 ? void 0 : intent.get('heroResult')) || (intent === null || intent === void 0 ? void 0 : intent.get('heroOutput'))))
+            throw new https_1.HttpsError('aborted', 'Hero already transferred.');
         if (prior.exists && prior.get('size') !== size)
             throw new https_1.HttpsError('aborted', 'Upload already reserved.');
         const already = Number((_b = original.get('bytes')) !== null && _b !== void 0 ? _b : 0);
@@ -212,9 +323,11 @@ exports.reserveOwnerStorage = (0, https_1.onCall)({ region: 'us-central1', timeo
         const reserved = active.docs.reduce((sum, d) => sum + (d.id === key ? 0 : d.get('additional')), 0);
         if (additional > 0 && Number((_c = usage.get('bytes')) !== null && _c !== void 0 ? _c : 0) + reserved + additional > galleryCapacity(usage.data()))
             throw new https_1.HttpsError('resource-exhausted', 'Storage quota reached.');
-        const token = (_d = prior.get('token')) !== null && _d !== void 0 ? _d : root.collection('tokens').doc().id;
+        const token = (_e = (_d = (hero ? intent === null || intent === void 0 ? void 0 : intent.get('storagePermit.token') : null)) !== null && _d !== void 0 ? _d : prior.get('token')) !== null && _e !== void 0 ? _e : root.collection('tokens').doc().id;
         const now = Date.now(), writeUntil = admin.firestore.Timestamp.fromMillis(now + 60 * 60 * 1000);
-        tx.set(ref, { path, size, additional, token, uid, ownerUid: uid, writeUntil, until: now + 8 * 86400000 });
+        const renewedToken = token === prior.get('token') || (hero && token === (intent === null || intent === void 0 ? void 0 : intent.get('storagePermit.token')));
+        tx.set(ref, { path, size, additional, token, uid, ownerUid: uid, renewedToken,
+            issuedAt: fields.serverTimestamp(), writeUntil, until: now + 8 * 86400000 });
         // Force conflicting simultaneous reservations for different new files to retry.
         tx.set(root, { reservationRevision: fields.increment(1) }, { merge: true });
         if (job) {

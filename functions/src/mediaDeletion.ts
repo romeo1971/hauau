@@ -1,4 +1,4 @@
-import { Bucket } from '@google-cloud/storage';
+import { Bucket, File } from '@google-cloud/storage';
 import { DocumentData, DocumentReference, DocumentSnapshot, FieldPath, FieldValue, Firestore, QueryDocumentSnapshot, QuerySnapshot, Timestamp, Transaction } from 'firebase-admin/firestore';
 import { releaseMediaFiles } from './mediaFileRelease';
 import { offerPreviewPath } from './mediaPricing';
@@ -105,6 +105,60 @@ async function fileReferences(avatar: DocumentReference, bucket: string, tx: Tra
   return {owners, paths};
 }
 
+// Older purchases can rely on the seller's bytes before the buyer opens
+// the library for the first time. The existing group index scopes the check
+// to this avatar. Never infer a completed delivery from an editable Moment.
+async function hasHistoricalPurchase(avatar: DocumentReference, bucket: string, original: string, tx: Transaction) {
+  const query = avatar.firestore.collectionGroup('purchased_media').where('avatarId', '==', avatar.id)
+    .select('mediaUrl', 'originalUrl', 'delivery.mediaUrl', 'cartOrder', 'deliveryEvidenceVersion')
+    .orderBy(FieldPath.documentId()).limit(75);
+  let page = await tx.get(query);
+  for (;;) {
+    for (const receipt of page.docs) {
+      if (receipt.ref.parent.parent?.parent.path !== 'users' ||
+          receipt.get('cartOrder') || receipt.get('deliveryEvidenceVersion') === 1) continue;
+      const source = receipt.get('delivery.mediaUrl') || receipt.get('mediaUrl') || receipt.get('originalUrl');
+      if (storageObjectPath(source, bucket) === original) return true;
+    }
+    if (page.size < 75) return false;
+    page = await tx.get(query.startAfter(page.docs[page.size - 1]));
+  }
+}
+
+// A profile-only recording can share an old path with other media. Recheck
+// references around the version-specific release, including on redelivery.
+export async function releasePrivateRecording(job:DocumentSnapshot,bucket:Bucket) {
+  const avatar=job.ref.parent.parent!, uid=job.get('ownerUid');
+  const name=job.get('path'), generation=job.get('generation');
+  const legacy=name.startsWith('users/'+uid+'/uploads/audio/');
+  const available=()=>avatar.firestore.runTransaction(async tx=>{
+    const current=await tx.get(avatar);
+    // Account erasure may have removed the avatar during release. Its absence
+    // is not a new reference that should restore already deleted bytes.
+    if (current.exists && current.get('userId')!==uid) return new Set<string>();
+    const {paths}=await fileReferences(avatar,bucket.name,tx);
+    if (paths.has(name)) return new Set<string>();
+    if (legacy) {
+      const others=await tx.get(avatar.parent.where('userId','==',uid)
+        .select('audioUrls','training.voice.candidates','training.voice.activeUrl'));
+      if (others.docs.some(row=>profilePaths(row.data(),bucket.name).includes(name))) return new Set<string>();
+    }
+    const deliveries=await tx.get(avatar.firestore.collection('mediaLibraryDeliveries').where('path','==',name).limit(1));
+    if (!deliveries.empty || await hasHistoricalPurchase(avatar,bucket.name,name,tx)) return new Set<string>();
+    return new Set<string>([name]);
+  },{readOnly:true});
+  const versions=[];
+  if ((await job.ref.get()).createTime?.isEqual(job.createTime!)) {
+    try {
+      const [metadata]=await bucket.file(name).getMetadata();
+      if (String(metadata.generation)===generation && !metadata.metadata?.mediaId) versions.push({name,metadata});
+    } catch (error) {
+      if (Number((error as {code?:number}).code)!==404) throw error;
+    }
+  }
+  await releaseMediaFiles(bucket,[job.ref.path,generation],versions,available);
+}
+
 async function cleanupFiles(
   avatar: DocumentReference, bucket: Bucket, removed: MediaOwner, cutoff: number, deletedDocument?: DocumentReference,
 ) {
@@ -155,6 +209,15 @@ async function cleanupFiles(
     if (!deletedDocument && urlPath && (await bucket.file(urlPath).exists())[0]) return new Set();
     return avatar.firestore.runTransaction(async tx => {
       const {owners: rows, paths: protectedPaths} = await fileReferences(avatar, bucket.name, tx);
+      // Earlier purchases may still deliver the original by path. Check on
+      // every release pass, including retries restoring a protected backup.
+      if (original && names.includes(original)) {
+        const references = await tx.get(avatar.firestore.collection('mediaLibraryDeliveries')
+          .where('path','==',original).limit(1));
+        if (!references.empty || await hasHistoricalPurchase(avatar, bucket.name, original, tx)) {
+          protectedPaths.add(original);
+        }
+      }
       if (deletedDocument && (await tx.get(deletedDocument)).exists) return new Set<string>();
       if (!deletedDocument && urlPath && protectedPaths.has(urlPath)) return new Set<string>();
       const occupied = new Set<string>();
@@ -196,7 +259,51 @@ async function cleanupFiles(
       if (Number((error as {code?: number}).code) !== 404) throw error;
     }
   }
-  await releaseMediaFiles(bucket, [avatar.path, deletedDocument ? 'document' : 'object', removed.type || '', removed.docId, String(cutoff)], versions, releasable);
+  async function reconcileRestoredOriginal(name: string, generation: string, backup: File) {
+    if (name !== original) return;
+    const [meta] = await bucket.file(name).getMetadata();
+    if (!meta.generation || !meta.crc32c || !meta.md5Hash || String(meta.generation) === generation) return;
+    const [saved] = await backup.getMetadata();
+    if (saved.md5Hash !== meta.md5Hash || saved.crc32c !== meta.crc32c || Number(saved.size) !== Number(meta.size)) return;
+    // Keep the paid generation immutable. A verified replacement may be
+    // followed by a first download or an avatar deletion without a library row.
+    const purchases = avatar.firestore.collectionGroup('purchased_media').where('avatarId', '==', avatar.id)
+      .orderBy(FieldPath.documentId()).limit(75);
+    let receipts = await purchases.get();
+    while (!receipts.empty) {
+      const matched = (row: DocumentSnapshot) => row.ref.parent.parent?.parent.path === 'users' &&
+        row.get('avatarId') === avatar.id && !row.get('cartOrder') && !row.get('stagedOrderKey') &&
+        row.get('delivery.sourceGeneration') &&
+        String(row.get('restoredSourceGeneration') ?? row.get('delivery.sourceGeneration')) === generation &&
+        storageObjectPath(row.get('delivery.mediaUrl'), bucket.name) === name;
+      const candidates = receipts.docs.filter(matched);
+      if (candidates.length) await avatar.firestore.runTransaction(async tx => {
+        for (const row of await tx.getAll(...candidates.map(doc => doc.ref))) {
+          if (matched(row)) tx.update(row.ref, {restoredSourceGeneration:String(meta.generation)});
+        }
+      });
+      if (receipts.size < 75) break;
+      receipts = await purchases.startAfter(receipts.docs[receipts.size - 1]).get();
+    }
+    const refs = avatar.firestore.collection('mediaLibraryDeliveries').where('path', '==', name)
+      .orderBy(FieldPath.documentId()).limit(75);
+    let page = await refs.get();
+    while (!page.empty) {
+      await avatar.firestore.runTransaction(async tx => {
+        for (const row of await tx.getAll(...page.docs.map(doc => doc.ref))) {
+          if (row.get('basis') === 'historical_copy' && row.get('path') === name &&
+              row.get('generation') === generation && row.get('size') === Number(meta.size) &&
+              row.get('crc32c') === meta.crc32c && row.get('md5Hash') === meta.md5Hash) {
+            tx.update(row.ref, {generation:String(meta.generation)});
+          }
+        }
+      });
+      if (page.size < 75) return;
+      page = await refs.startAfter(page.docs[page.size - 1]).get();
+    }
+  }
+  await releaseMediaFiles(bucket, [avatar.path, deletedDocument ? 'document' : 'object', removed.type || '', removed.docId, String(cutoff)],
+    versions, releasable, reconcileRestoredOriginal);
 }
 
 async function currentOwners(avatar: DocumentReference, removed: MediaOwner, tx: Transaction) {
@@ -260,6 +367,18 @@ async function cleanupProfile(snap: DocumentSnapshot, removed: MediaOwner, bucke
     const changes: DocumentData = {};
     if (kept.length !== list.length) changes[listField] = kept;
     if (hero && matches(current.get(hero))) changes[hero] = kept.find(s => typeof s === 'string' && s) || FieldValue.delete();
+    if (removed.type === 'audio') {
+      const candidates = current.get('training.voice.candidates');
+      if (Array.isArray(candidates) && candidates.some(matches)) {
+        changes['training.voice.candidates'] = candidates.filter(url=>!matches(url));
+      }
+      if (matches(current.get('training.voice.activeUrl'))) {
+        changes['training.voice.activeUrl'] = kept.find(s=>typeof s === 'string' && s) || FieldValue.delete();
+      }
+      if (matches(current.get('training.voice.lastCloneFailure.sampleKey'))) {
+        changes['training.voice.lastCloneFailure'] = FieldValue.delete();
+      }
+    }
     if (!Object.keys(changes).length) return;
     const remaining = await inventory(avatar, tx);
     if (remaining.some(other => matches(other.data.url) || (path && ownedPaths(other.data, bucket).includes(path)))) return;
@@ -376,7 +495,7 @@ export async function cleanupRevisionJob(job: DocumentSnapshot, bucket: Bucket, 
 
 // Both cancellation and the later TTL event check the same upload identity.
 // An already-started transport may finish between these two events.
-function uploadSource(job: DocumentSnapshot, bucket: Bucket) {
+export function uploadSource(job: DocumentSnapshot, bucket: Bucket) {
   const data = job.data();
   const avatar = job.ref.parent.parent!;
   if (!data || data.id !== job.id || !job.createTime || !avatar || !/^avatars\/[^/]+$/.test(avatar.path) ||
@@ -399,9 +518,12 @@ async function uploadedGeneration(job: DocumentSnapshot, bucket: Bucket, source:
   const {name, data} = source;
   try {
     const [metadata] = await bucket.file(name).getMetadata();
+    const expected = data.convertHero === true && data.heroResult &&
+      String(metadata.generation) !== data.heroResult.sourceGeneration &&
+      metadata.metadata?.heroSourceMd5 === data.contentMd5 ? data.heroResult : data;
     if (metadata.generation && metadata.metadata?.mediaId === job.id && metadata.metadata?.ownerUid === data.ownerUid &&
-        metadata.metadata?.type === data.type && metadata.md5Hash === data.contentMd5 &&
-        Number(metadata.size) === data.byteLength && Date.parse(metadata.timeCreated || '') >= job.createTime!.toMillis()) {
+        metadata.metadata?.type === data.type && metadata.md5Hash === expected.contentMd5 &&
+        Number(metadata.size) === expected.byteLength && Date.parse(metadata.timeCreated || '') >= job.createTime!.toMillis()) {
       return {name, metadata};
     }
     return 'different';

@@ -1,4 +1,5 @@
 import type { Bucket, File } from '@google-cloud/storage';
+import { randomUUID } from 'node:crypto';
 import type { DocumentData, DocumentReference, DocumentSnapshot } from 'firebase-admin/firestore';
 import { FieldValue } from 'firebase-admin/firestore';
 import { storageObjectPath } from './mediaDeletion';
@@ -21,6 +22,29 @@ export async function updateUnchanged(row: DocumentSnapshot, fields: DocumentDat
     tx.update(row.ref, fields);
     return true;
   });
+}
+
+export async function publishImageThumbnail(row: DocumentSnapshot, bucket: Bucket, jpeg: Buffer, aspectRatio: number) {
+  const file = bucket.file(`${row.ref.parent.path}/thumbs/${row.id}_${randomUUID()}.jpg`);
+  await file.save(jpeg, {contentType:'image/jpeg', preconditionOpts:{ifGenerationMatch:0},
+    metadata:{cacheControl:'public,max-age=31536000,immutable'}});
+  // Capture the upload response. A later metadata lookup could see a replacement.
+  const generation = file.metadata.generation;
+  let writeAttempted = false;
+  try {
+    const [thumbUrl] = await file.getSignedUrl({action:'read', expires:Date.now()+365*24*3600*1000});
+    return await row.ref.firestore.runTransaction(async tx => {
+      if (!sameVersion(row, await tx.get(row.ref))) return false;
+      tx.update(row.ref, {thumbUrl, aspectRatio});
+      // A retry or a lost commit response cannot prove the first write failed.
+      writeAttempted = true;
+      return true;
+    });
+  } finally {
+    if (!writeAttempted && generation) {
+      await file.delete({ifGenerationMatch:generation, ignoreNotFound:true});
+    }
+  }
 }
 
 // Only the profile's ordered imageUrls represent an owner's publication choice.

@@ -234,7 +234,7 @@ async function settleCreditSubscriptionInvoice(stripe, invoice) {
         tx.update(user, { ...(restoreBinding && { stripeCustomerId: customer.id }),
             ...(0, centWallet_1.walletChanges)(profile.data(), { credits: credits * 10, creditsPurchased: credits * 10 }) });
         tx.create(receipt, { ...row, userId: uid, plan, orderId: order.id, stripeInvoiceId: invoice.id, stripeSubscriptionId: subscriptionId,
-            invoiceNumber, invoiceBasis: (0, invoiceBasis_1.invoiceBasis)(row, invoiceNumber, date, uid, profile.data()), priceIncludesVat: true, status: 'completed', createdAt: stamp() });
+            invoiceNumber, invoiceBasis: (0, invoiceBasis_1.invoiceBasis)({ ...row, credits: credits * 10 }, invoiceNumber, date, uid, profile.data()), priceIncludesVat: true, status: 'completed', createdAt: stamp() });
         if (previousReview.exists)
             tx.update(review, { resolvedAt: stamp() });
         return true;

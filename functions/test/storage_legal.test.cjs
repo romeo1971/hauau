@@ -4,7 +4,7 @@ const {randomUUID}=require('node:crypto');
 const admin=require('firebase-admin');
 const {submitLegalDeclaration,manageLegalDeclarations}=require('../lib/legalDeclarations');
 const {nextStorageYear,storagePeriodChanges,manageStorageSubscription,settleStorageYear,settleStorageInvoice,reconcileStorageEnd}=require('../lib/storageSubscription');
-const {galleryCapacity,reserveOwnerStorage,storageUsage,ownerObjectFinalized,ownerObjectDeleted}=require('../lib/ownerStorage');
+const {galleryCapacity,reserveOwnerStorage,reserveHeroReplacement,storageUsage,ownerObjectFinalized,ownerObjectDeleted}=require('../lib/ownerStorage');
 const {manageCreditPlan}=require('../lib/creditSubscriptions');
 const media=require('../lib/mediaCheckout');
 const catalog=require('../lib/campaignCatalog');
@@ -62,6 +62,12 @@ test('separate storage Checkout: annual payment never creates a subscription, mo
     const cfg=t.mock.method(require('../lib/config'),'activeProjectId',()=> 'hauau-dev');
     const call=action=>manageStorageSubscription.run({auth:{uid},data:{action,plan}});
     await assert.rejects(manageCreditPlan(stripe,uid,'start',plan));
+    const guard=db.doc('creditPackageOrders/'+uid);
+    await guard.set({deletionUntil:Date.now()+60000});
+    await assert.rejects(call('start'),{code:'failed-precondition'});
+    assert.equal((await db.doc('storageSubscriptions/'+uid).get()).exists,false);
+    assert.equal(session,undefined);
+    await guard.delete();
     const order=await call('start');
     assert.equal(order.status,'open');
     assert.equal(order.returnOrigin,new URL(params.success_url).origin);
@@ -115,6 +121,90 @@ test('concurrent uploads cannot both take the last space on an existing free gal
   assert.equal(results.find(x=>x.status==='rejected').reason.code,'resource-exhausted');
 });
 
+test('delete before finalize frees the matching hold without counting the deleted bytes again',{skip:!local},async()=>{
+  const db=admin.firestore(),size=90,bytes=250e6-size,bucket=admin.storage().bucket().name;
+  for(const withProof of [true,false]){
+    const uid=db.collection('users').doc().id,root=db.doc('ownerStorage/'+uid);
+    await root.set({initialized:true,bytes});
+    const name='users/'+uid+'/uploads/first';
+    const reserve=path=>reserveOwnerStorage.run({auth:{uid},data:{path,size}});
+    const permit=await reserve(name),hold=root.collection('reservations').doc(permit.key);
+    const data={bucket,name,size,generation:'9007199254740993',metadata:{storageToken:permit.token}};
+    await ownerObjectDeleted.run({data:withProof?data:{bucket,name,generation:data.generation}});
+    const object=db.doc('ownerStorageObjects/'+permit.key);
+    assert.equal((await object.get()).get('path'),undefined);
+    if(!withProof){
+      await ownerObjectFinalized.run({data:{...data,metadata:{storageToken:'wrong'}}});
+      await ownerObjectFinalized.run({data:{...data,size:size-1}});
+      assert.equal((await hold.get()).exists,true);
+      await assert.rejects(reserve(name+'-next'),{code:'resource-exhausted'});
+      await ownerObjectFinalized.run({data});
+    }
+    assert.equal((await hold.get()).exists,false);
+    await reserve(name+'-next');
+    await object.update({path:name}); // Replay against a historical tombstone.
+    await ownerObjectDeleted.run({data});
+    await ownerObjectFinalized.run({data});
+    assert.equal((await root.get()).get('bytes'),bytes);
+    const deleted=await object.get();
+    assert.equal(deleted.get('deleted'),true);
+    assert.equal(deleted.get('path'),undefined);
+  }
+});
+
+test('late events cannot consume a renewed hold at the same path even with the same token and size',{skip:!local},async()=>{
+  const db=admin.firestore(),uid=db.collection('users').doc().id,root=db.doc('ownerStorage/'+uid);
+  await root.set({initialized:true,bytes:0});
+  const name='users/'+uid+'/uploads/same',size=90,bucket=admin.storage().bucket().name;
+  const reserve=()=>reserveOwnerStorage.run({auth:{uid},data:{path:name,size}});
+  const first=await reserve(),hold=root.collection('reservations').doc(first.key);
+  const data={bucket,name,size,generation:'9007199254740992',metadata:{storageToken:first.token}};
+  await ownerObjectDeleted.run({data:{...data,metadata:{}}});
+  const second=await reserve();
+  assert.equal(second.token,first.token);
+  await ownerObjectFinalized.run({data});
+  await ownerObjectDeleted.run({data});
+  assert.equal((await hold.get()).exists,true);
+  const issued=(await hold.get()).get('issuedAt').toMillis();
+  const delayed={...data,generation:'9007199254740993',timeCreated:new Date(issued-1000).toISOString()};
+  await ownerObjectDeleted.run({data:delayed});
+  await ownerObjectFinalized.run({data:delayed});
+  assert.equal((await hold.get()).exists,true);
+  const undated={...data,generation:'9007199254740994'};
+  await ownerObjectDeleted.run({data:undated});
+  await ownerObjectFinalized.run({data:undated});
+  assert.equal((await hold.get()).exists,true);
+  const fresh={...data,generation:'9007199254740995',timeCreated:new Date(issued+1000)};
+  await ownerObjectFinalized.run({data:fresh});
+  assert.equal((await hold.get()).exists,false);
+  await ownerObjectDeleted.run({data});
+  await ownerObjectFinalized.run({data});
+  assert.equal((await db.doc('ownerStorageObjects/'+first.key).get()).get('path'),name);
+  assert.equal((await root.get()).get('bytes'),size);
+  await ownerObjectDeleted.run({data:fresh});
+  assert.equal((await db.doc('ownerStorageObjects/'+first.key).get()).get('path'),undefined);
+  assert.equal((await root.get()).get('bytes'),0);
+});
+
+test('a same-size Hero conversion keeps its hold through late source events',{skip:!local},async()=>{
+  const db=admin.firestore(),uid=db.collection('users').doc().id,root=db.doc('ownerStorage/'+uid);
+  const avatar=db.collection('avatars').doc(),size=90,name=avatar.path+'/videos/hero.mp4';
+  await root.set({initialized:true,bytes:0});
+  await avatar.set({userId:uid});
+  const {key,token}=await reserveOwnerStorage.run({auth:{uid},data:{path:name,size}});
+  const hold=root.collection('reservations').doc(key);
+  await db.runTransaction(tx=>reserveHeroReplacement(tx,uid,name,size,token));
+  const data={bucket:admin.storage().bucket().name,name,size,generation:'101',metadata:{storageToken:token}};
+  await ownerObjectFinalized.run({data});
+  await ownerObjectDeleted.run({data});
+  assert.equal((await hold.get()).exists,true);
+  const converted={...data,generation:'102',metadata:{storageToken:token,heroSourceMd5:'source'}};
+  await ownerObjectDeleted.run({data:converted});
+  await ownerObjectFinalized.run({data:converted});
+  assert.equal((await hold.get()).exists,false);
+  assert.equal((await root.get()).get('bytes'),0);
+});
+
 test('Storage Rules accept a bound permit, reject absent/wrong ones; inventory, finalize and delete count once', {
   skip:!local || !/^127\.0\.0\.1:\d+$/.test(process.env.FIREBASE_STORAGE_EMULATOR_HOST||'')
 }, async()=>{
@@ -128,14 +218,21 @@ test('Storage Rules accept a bound permit, reject absent/wrong ones; inventory, 
   const path=avatar.path+'/images/new.jpg', data=Buffer.from('abcd');
   const reserve=await reserveOwnerStorage.run({auth:{uid},data:{path,size:data.length}});
   const withPermit={storageKey:reserve.key,storageToken:reserve.token,storageOwner:uid};
-  async function upload(custom){
-    const boundary='hauau-test',meta=JSON.stringify({name:path,contentType:'image/jpeg',metadata:custom});
+  async function upload(custom,target=path,type='image/jpeg'){
+    const boundary='hauau-test',meta=JSON.stringify({name:target,contentType:type,metadata:custom});
     const body='--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+meta+
-      '\r\n--'+boundary+'\r\nContent-Type: image/jpeg\r\n\r\n'+data+'\r\n--'+boundary+'--\r\n';
-    const response=await fetch('http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+'/v0/b/'+bucket.name+'/o?name='+encodeURIComponent(path),
+      '\r\n--'+boundary+'\r\nContent-Type: '+type+'\r\n\r\n'+data+'\r\n--'+boundary+'--\r\n';
+    const response=await fetch('http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+'/v0/b/'+bucket.name+'/o?name='+encodeURIComponent(target),
       {method:'POST',headers:{authorization:'Firebase '+token,'x-goog-upload-protocol':'multipart','content-type':'multipart/related; boundary='+boundary},body});
     return response.status;
   }
+  const profile='users/'+uid+'/images/profileImage/';
+  assert.equal(await upload({},profile+'invalid.jpg','text/plain'),403);
+  assert.equal(await upload({profileUpload:'pending-v1'},profile+'photo.jpg'),200);
+  const moment='users/'+uid+'/moments/'+avatar.id+'/';
+  assert.equal(await upload({},moment+'verified/receipt'),403);
+  assert.equal(await upload({},moment+'personal.jpg'),200);
+  assert.equal(await upload({},moment+'personal.jpg'),403);
   assert.equal(await upload({}),403);
   assert.equal(await upload({...withPermit,storageToken:'different'}),403);
   assert.equal(await upload(withPermit),200);

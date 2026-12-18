@@ -311,7 +311,7 @@ class AuthService {
       // Der Statusabgleich kündigt ein laufendes Abo nicht.
       final result = await FirebaseFunctions.instance
           .httpsCallable('manageCreditSubscription')
-          .call({'action': 'status'});
+          .call({'action': 'status', 'accountDeletion': true});
       if (currentUser?.uid != user.uid) {
         throw FirebaseAuthException(code: 'user-mismatch');
       }
@@ -332,7 +332,34 @@ class AuthService {
     if (currentUser?.uid != user.uid) {
       throw FirebaseAuthException(code: 'user-mismatch');
     }
-    await user.delete();
+    final delivery = await FirebaseFunctions.instance
+        .httpsCallable('prepareAccountDeletion')
+        .call({'uid': user.uid});
+    if (delivery.data['ready'] != true || currentUser?.uid != user.uid) {
+      throw FirebaseAuthException(code: 'user-mismatch');
+    }
+    try {
+      await checkDeletion();
+      if (currentUser?.uid != user.uid) {
+        throw FirebaseAuthException(code: 'user-mismatch');
+      }
+      await user.delete();
+    } catch (_) {
+      if (delivery.data['guard'] != null && currentUser?.uid == user.uid) {
+        try {
+          await FirebaseFunctions.instance
+              .httpsCallable('prepareAccountDeletion')
+              .call({
+                'uid': user.uid,
+                'cancel': true,
+                'guard': delivery.data['guard'],
+              });
+        } catch (_) {
+          // The server also expires this guard if the device disconnects.
+        }
+      }
+      rethrow;
+    }
   }
 
   /// Deutsche Fehlermeldungen

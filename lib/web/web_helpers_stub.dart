@@ -6,6 +6,12 @@ import 'package:video_thumbnail/video_thumbnail.dart' as vt;
 import 'package:url_launcher/url_launcher.dart';
 
 void dismissLandingStart() {}
+VoidCallback? bindHeroSound(
+  String id,
+  ValueChanged<bool> changed,
+  Object? video,
+) => null;
+void toggleHeroSound(String id) {}
 bool get supportsPrivateGallerySurface => false;
 Future<Map<String, dynamic>?> takePrivateHomeNeighbor(
   String viewer,
@@ -28,6 +34,8 @@ class PrivateSwipeMedium {
   });
   Future<bool> get firstFrame => Future.value(false);
   bool get decoded => false;
+  bool get homeWheelReady => false;
+  void finishHomeWheel({required bool cancel}) {}
   int? get playbackMilliseconds => null;
   void setForeground(bool active) {}
   Future<bool> prepareListFrame(bool Function() current) async => false;
@@ -272,7 +280,11 @@ List<Map<String, dynamic>> ownedFavoriteRows(
   String? feedId,
 }) => const [];
 String? takeFavoriteOpen() => null;
-void Function()? prepareUpcomingVideo(String id, String url) => null;
+void Function()? prepareUpcomingVideo(
+  String id,
+  String url, {
+  bool inFeed = true,
+}) => null;
 Future<VoidCallback?> waitForUpcomingVideo(
   String id,
   String url,
@@ -402,6 +414,17 @@ void rememberGuestMedia(
 }) {}
 Map<String, dynamic>? guestFeedResume(String id, {String? scope}) => null;
 void markVisibleHomePage(String sessionKey, String publicId) {}
+double takeGuestWheel(String id, int epoch) => 0;
+bool get checksGuestWheelFrame => false;
+bool get primesGuestWheelVideo => false;
+bool wheelVideoLoading(String id, String? viewer) => false;
+void cancelGuestWheel() {}
+bool? guestWheelReady(String id, int epoch, String? url) => null;
+bool get checksHomeWheelFrame => false;
+bool? homeWheelReady(String id, int epoch, String url, String viewer) => null;
+void cancelHomeWheel() {}
+
+void markVisibleGuestPage(String id) {}
 VoidCallback? bindHomeReloadPage(
   String? Function(String login) read,
   String Function(String id, int epoch, String login) marks,
@@ -453,6 +476,7 @@ class BrowserAvatarTools extends StatelessWidget {
 void allowStartupFavoriteTaps(String id) {}
 bool hasStartupFavoriteSwipe(String id) => false;
 bool get browserIsOffline => false;
+bool get guestOpening => false;
 bool get hasHomeStart => false;
 String? get homeStartLogin => null;
 String avatarWheelPhase(Duration timeStamp) => '';
@@ -478,6 +502,7 @@ Widget? reloadHeroVideo(
   required bool paused,
   required bool modeReady,
   bool prepareNeighbor = false,
+  Object? playbackRow,
   required Widget fallback,
   required ValueChanged<bool> onPlayableChanged,
 }) => null;

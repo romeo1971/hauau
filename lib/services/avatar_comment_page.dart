@@ -6,6 +6,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 
 import '../web/web_helpers.dart' as web;
 import 'comment_names.dart';
+import 'comment_writes.dart';
 import 'owner_start_session.dart';
 
 typedef _Snapshot = QuerySnapshot<Map<String, dynamic>>;
@@ -83,6 +84,8 @@ class AvatarCommentPage {
   bool _opened = false;
   Map? view;
   final labels = <String, Map>{};
+  // Pending sends belong to this discussion and grant until it is discarded.
+  final submissions = CommentWrites();
   final _pending = <String, Future<void>>{};
   final _stamps = <String, int>{};
   final _created = <String, int>{};
@@ -141,6 +144,7 @@ class AvatarCommentPage {
     _rows.close();
     _hearts.close();
     labels.clear();
+    submissions.clear();
     view = null;
   }
 

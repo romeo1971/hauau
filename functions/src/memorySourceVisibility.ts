@@ -8,6 +8,16 @@ export function memorySourceId(path: string) {
 
 type Metadata = Record<string, unknown>;
 
+export function profileFile(meta: Metadata) {
+  return meta.source === 'profile' || meta.file_name === 'profile.txt' ||
+    (typeof meta.file_path === 'string' && meta.file_path.endsWith('/profile.txt'));
+}
+
+export function reviewedFact(meta: Metadata) {
+  return meta.source === 'fact_review' || (meta.type === 'approved_fact' &&
+    ('text' in meta || 'description' in meta || 'fact_id' in meta));
+}
+
 export function rawFileGuards(meta: Metadata) {
   const path = typeof meta.file_path === 'string' ? meta.file_path : '';
   const name = typeof meta.file_name === 'string' ? meta.file_name : '';
@@ -33,23 +43,38 @@ export async function visibleAvatarMemory<T extends {metadata: unknown}>(
   const avatar = getFirestore().collection('avatars').doc(avatarId);
   const docs = avatar.collection('memorySources');
   const ids = new Set<string>();
+  const facts = new Set<string>();
   let hasProfileHit = false;
   for (const item of matches) {
     const meta = (item.metadata || {}) as Metadata;
-    if (meta.source === 'avatar_profile') hasProfileHit = true;
+    if (meta.source === 'avatar_profile' || profileFile(meta)) hasProfileHit = true;
+    if (reviewedFact(meta) && typeof meta.fact_id === 'string' && meta.fact_id &&
+        !meta.fact_id.includes('/') && !['.', '..'].includes(meta.fact_id)) facts.add(meta.fact_id);
     if (typeof meta.source_id === 'string' && /^[0-9a-f]{64}$/.test(meta.source_id)) ids.add(meta.source_id);
     if ((!meta.source_id || meta.legacy_mixed === true) && legacyFileMemory(meta)) ids.add('legacy');
     if (typeof meta.file_path === 'string') ids.add(memorySourceId(meta.file_path));
     for (const key of rawFileGuards(meta)) ids.add(key);
   }
-  const [states, profile] = await Promise.all([
+  const queue = avatar.firestore.collection('avatarFactsQueue');
+  const [states, profile, decisions] = await Promise.all([
     ids.size ? docs.firestore.getAll(...Array.from(ids, key => docs.doc(key))) : [],
-    hasProfileHit ? avatar.get() : undefined,
+    hasProfileHit || facts.size ? avatar.get() : undefined,
+    facts.size ? avatar.firestore.getAll(...Array.from(facts, key => queue.doc(key))) : [],
   ]);
-  const profileText = profile?.get('userId') === uid ? avatarProfileFacts(profile.data()) : '';
+  const owner = profile?.get('deleting') ? undefined : profile?.get('userId');
+  const profileText = owner === uid ? avatarProfileFacts(profile?.data()) : '';
+  const reviewed = new Map(decisions.map(s => [s.id, s.data()]));
   const byId = new Map(states.map(s => [s.id, s.data()]));
   return matches.filter(item => {
     const meta = (item.metadata || {}) as Metadata;
+    if (meta.source === 'chat' || meta.type === 'chat_conversation' || meta.type === 'user_daily_summary') return false;
+    if (profileFile(meta) && uid !== owner) return false;
+    if (reviewedFact(meta)) {
+      const fact = reviewed.get(String(meta.fact_id));
+      if (!owner || meta.avatar_id !== avatarId || meta.user_id !== owner || fact?.avatar_id !== avatarId ||
+          fact.user_id !== owner || fact.status !== 'approved' || !fact.fact_text || fact.fact_text !== meta.text ||
+          (uid !== owner && fact.scope !== 'avatar')) return false;
+    }
     if (meta.source === 'avatar_profile') {
       return !!profileText && meta.avatar_id === avatarId && meta.user_id === uid && meta.text === profileText;
     }

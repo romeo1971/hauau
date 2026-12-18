@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import List, Dict, Optional
+from collections.abc import Sequence
+from typing import Optional
 import os
 
 
@@ -13,13 +14,37 @@ def _try_import_tiktoken():
         return None
 
 
+class _ChunkWindows(Sequence):
+    """Keep only the source and offsets, even for one-token steps."""
+
+    def __init__(self, source, decode, width, step, minimum):
+        self.source, self.decode = source, decode
+        self.width, self.step = width, step
+        # Stop on the first full window that covers the tail. Move the
+        # last start back until the merged tail meets the minimum size.
+        last = min((len(source) - width + step - 1) // step, (len(source) - minimum) // step)
+        self.count = max(0, last) + 1
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(self.count))]
+        index = range(self.count)[index]
+        start = index * self.step
+        end = len(self.source) if index == self.count - 1 else start + self.width
+        return {"index": index, "text": self.decode(self.source[start:end])}
+
+
 def chunk_text(
     text: str,
     target_tokens: int = 900,
     overlap: int = 100,
     *,
     min_chunk_tokens_override: Optional[int] = None,
-) -> List[Dict]:
+    lazy: bool = False,
+) -> Sequence[dict]:
     text = (text or "").strip()
     if not text:
         return []
@@ -53,15 +78,7 @@ def chunk_text(
         decode = encoding.decode
     if width < 1:
         return []
-    ranges = []
-    for start in range(0, len(source), step):
-        end = min(start + width, len(source))
-        ranges.append((start, end))
-        if end == len(source):
-            break
-    while len(ranges) > 1 and ranges[-1][1] - ranges[-1][0] < minimum:
-        _, end = ranges.pop()
-        ranges[-1] = (ranges[-1][0], end)
-    return [{"index": i, "text": decode(source[start:end])} for i, (start, end) in enumerate(ranges)]
+    windows = _ChunkWindows(source, decode, width, step, minimum)
+    return windows if lazy else list(windows)
 
 

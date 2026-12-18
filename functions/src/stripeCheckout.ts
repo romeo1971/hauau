@@ -12,7 +12,7 @@ import {reconcileSaleEvent} from './mediaSettlementAdjustments';
 
 import {mediaKey,runMediaTransaction} from './mediaPricing';
 import {recoverShopCheckout} from './shopCheckoutRecovery';
-import {customerForUser} from './stripeAccountOwner';
+import {accountDeletionPending,customerForUser} from './stripeAccountOwner';
 import {activeProjectId} from './config';
 import {ownsStripeSession, signingSecret, stripeKey, stripeModeMatches} from './stripeEnvironment';
 import {manageCreditPlan, settleCreditSubscriptionInvoice} from './creditSubscriptions';
@@ -70,6 +70,15 @@ export async function settleCreditsShopSession(session: Stripe.Checkout.Session)
       return;
     }
     const profile = (await tx.get(user)).data();
+    const erasure = await tx.get(user.firestore.doc('accountErasures/'+user.id));
+    if (erasure.exists || !profile) {
+      // A console deletion may race a paid webhook. Hold the payment for
+      // reconciliation without recreating the account or crediting a tombstone.
+      const review = user.firestore.collection('creditBookingReviews').doc(session.id);
+      if (!(await tx.get(review)).exists) tx.create(review, {userId:user.id,sessionId:session.id,...quote,
+        reason:'account_unavailable',createdAt:admin.firestore.FieldValue.serverTimestamp()});
+      return;
+    }
     if (md.orderId) {
       if (!/^[A-Za-z0-9]{20}$/.test(md.orderId)) throw new HttpsError('failed-precondition','Invalid package order');
       const root = user.firestore.collection('creditPackageOrders').doc(user.id);
@@ -81,11 +90,12 @@ export async function settleCreditsShopSession(session: Stripe.Checkout.Session)
         throw new HttpsError('failed-precondition','Package order mismatch');
       }
       if (slot.get('orderId') === order.id) tx.delete(slot.ref);
+      tx.set(root,{pending:admin.firestore.FieldValue.arrayRemove(order.id)},{merge:true});
       tx.update(order.ref,{closed:'complete',sessionId:session.id});
     }
     const number = 'D-' + mediaKey([session.id]).slice(0,24);
-    const basis = invoiceBasis({...quote, type:'credit_purchase'}, number, Date.now(), user.id, profile);
     const credited=centUnit?quote.credits:quote.credits*10;
+    const basis = invoiceBasis({...quote, credits:credited, type:'credit_purchase'}, number, Date.now(), user.id, profile);
     tx.update(user,walletChanges(profile,{credits:credited,creditsPurchased:credited}));
     tx.create(receipt, {userId: user.id, type: 'credit_purchase', ...quote, ...(centUnit && {creditUnit:'cent'}),
       stripeSessionId: session.id, paymentIntent: session.payment_intent, status: 'completed',
@@ -107,6 +117,9 @@ export async function startCreditsPackage(stripe: Stripe, uid: string, data: {cr
   const slot = root.collection('slots').doc(['cent',quote.currency,quote.credits,quote.amount].join('-'));
   const alias = data.requestId ? root.collection('requests').doc(data.requestId) : null;
   const ref = await runMediaTransaction(db,async tx => {
+    if (await accountDeletionPending(tx,uid)) {
+      throw new HttpsError('failed-precondition','Account unavailable');
+    }
     const prior = alias && await tx.get(alias);
     if (prior?.exists) {
       if (prior.get('package') !== slot.id) throw new HttpsError('already-exists','Different package');
@@ -117,6 +130,7 @@ export async function startCreditsPackage(stripe: Stripe, uid: string, data: {cr
     if (!pending) {
       tx.create(ref,{uid,...quote,slot:slot.id,creditUnit:'cent',priceRevision:tariff.revision,requiresCustomer:true,started:Math.floor(Date.now()/1000),returnBase:new URL(process.env.APP_URL || 'https://'+activeProjectId()+'.web.app').origin});
       tx.set(slot,{orderId:ref.id});
+      tx.set(root,{pending:admin.firestore.FieldValue.arrayUnion(ref.id)},{merge:true});
     }
     if (alias) tx.create(alias,{orderId:ref.id,package:slot.id});
     return ref;
@@ -149,6 +163,7 @@ export async function startCreditsPackage(stripe: Stripe, uid: string, data: {cr
     if (session?.status === 'complete') await settleCreditsShopSession(session);
     await runMediaTransaction(db,async tx => {
       if ((await tx.get(slot)).get('orderId') === ref.id) tx.delete(slot);
+      tx.set(root,{pending:admin.firestore.FieldValue.arrayRemove(ref.id)},{merge:true});
       tx.update(ref,{closed:session?.status ?? 'expired',sessionId:session?.id ?? null});
     });
     return {status:session?.status ?? 'expired',sessionId:session?.id ?? null};
@@ -157,8 +172,63 @@ export async function startCreditsPackage(stripe: Stripe, uid: string, data: {cr
   return {status:'open',sessionId:session.id,url:session.url};
 }
 
+// Check old reservations against their original order, independent of the
+// current package catalogue. This path may never create a checkout.
+export async function checkCreditPackages(uid:string, client?:Stripe) {
+  const root = admin.firestore().collection('creditPackageOrders').doc(uid);
+  const slots = await root.collection('slots').get();
+  for (const slot of slots.docs) {
+    const order = await root.collection('orders').doc(slot.get('orderId')).get();
+    const started = order.get('started');
+    if (!order.exists || order.get('uid') !== uid || !Number.isSafeInteger(started) ||
+        (order.get('slot') && order.get('slot') !== slot.id) ||
+        Date.now() < (started + 86400) * 1000) continue;
+    const customer = order.get('customerId');
+    const session = order.get('requiresCustomer') && !customer && !order.get('sessionId') ? null :
+      await recoverShopCheckout(client ?? getStripe(), order, {customer}, '', false);
+    if (session) {
+      if (session.client_reference_id !== uid || session.metadata?.orderId !== order.id ||
+          session.metadata.userId !== uid || session.metadata.type !== 'credits_purchase') continue;
+      if (session.status === 'expired') await expireCreditsPackage(session);
+      else if (session.status === 'complete' && session.payment_status === 'paid') {
+        await settleCreditsShopSession(session);
+      }
+      continue;
+    }
+    await runMediaTransaction(root.firestore,async tx => {
+      const [current, reservation] = await tx.getAll(order.ref,slot.ref);
+      if (reservation.get('orderId') !== order.id || !current.updateTime?.isEqual(order.updateTime!)) return;
+      tx.delete(slot.ref);
+      tx.set(root,{pending:admin.firestore.FieldValue.arrayRemove(order.id)},{merge:true});
+      tx.update(order.ref,{closed:'expired'});
+    });
+  }
+}
+
+export async function expireCreditsPackage(session: Stripe.Checkout.Session) {
+  const uid = session.client_reference_id, id = session.metadata?.orderId;
+  if (!uid || uid.includes('/') || !id || !/^[A-Za-z0-9]{20}$/.test(id) ||
+      session.metadata?.userId !== uid || session.metadata.type !== 'credits_purchase' ||
+      session.mode !== 'payment' || session.status !== 'expired' || session.payment_status !== 'unpaid') return;
+  const root = admin.firestore().collection('creditPackageOrders').doc(uid);
+  await runMediaTransaction(root.firestore,async tx => {
+    const order = await tx.get(root.collection('orders').doc(id));
+    if (!order.exists || order.get('closed') || order.get('uid') !== uid ||
+        (order.get('sessionId') && order.get('sessionId') !== session.id) ||
+        (order.get('requiresCustomer') && order.get('customerId') !== session.customer) ||
+        order.get('currency') !== session.currency || order.get('amount') !== session.amount_total) return;
+    const key = order.get('slot') ?? order.get('currency')+'-'+order.get('credits');
+    const slot = await tx.get(root.collection('slots').doc(key));
+    if (slot.get('orderId') === id) tx.delete(slot.ref);
+    tx.set(root,{pending:admin.firestore.FieldValue.arrayRemove(id)},{merge:true});
+    tx.update(order.ref,{closed:'expired',sessionId:session.id});
+  });
+}
+
 export const createCreditsCheckoutSession = onCall({region:'us-central1'}, async req => {
   if (!req.auth) throw new HttpsError('unauthenticated','Sign in to purchase credits');
+  if (req.data?.expectedBuyerId !== undefined && req.data.expectedBuyerId !== req.auth.uid)
+    throw new HttpsError('permission-denied','Account changed');
   return startCreditsPackage(getStripe(),req.auth.uid,req.data ?? {});
 });
 
@@ -167,6 +237,7 @@ export const manageCreditSubscription = onCall({region:'us-central1'}, async req
   if (!req.auth) throw new HttpsError('unauthenticated','Sign in to manage your subscription');
   const {action,plan,orderId} = req.data ?? {};
   if (!['start','status','cancel'].includes(action)) throw new HttpsError('invalid-argument','Unknown action');
+  if (action === 'status' && req.data.accountDeletion === true) await checkCreditPackages(req.auth.uid);
   return manageCreditPlan(getStripe(),req.auth.uid,action,plan,orderId);
 });
 
@@ -198,6 +269,8 @@ export async function confirmedCheckoutDetails(session: Stripe.Checkout.Session,
   if (!receipt?.exists || receipt.get('type') !== 'credit_purchase' || receipt.get('status') !== 'completed') {
     throw new HttpsError('unavailable','Awaiting confirmed credit booking');
   }
+  const refund = receipt.get('packageRefundStatus');
+  if (refund === 'refunded' || refund === 'refund_review') return {packageRefundStatus:refund};
   return {credits:receipt.get('credits')*(receipt.get('creditUnit')==='cent'?1:10),amountTotal:session.amount_total,currency:session.currency};
 }
 
@@ -253,6 +326,10 @@ export const stripeWebhook = functions
     if (event.type === 'invoice.payment_succeeded') {
       try { await settleCreditSubscriptionInvoice(stripe, event.data.object); await settleStorageInvoice(stripe, event.data.object); }
       catch { res.status(500).send('Subscription invoice pending'); return; }
+    }
+    if (event.type === 'checkout.session.expired' && event.data.object.metadata?.type === 'credits_purchase') {
+      try { await expireCreditsPackage(event.data.object); }
+      catch { res.status(500).send('Package reconciliation pending'); return; }
     }
     if (event.type === 'checkout.session.expired' && event.data.object.metadata?.type === 'media_purchase') {
       try { await expireMediaCheckout(event.data.object); }

@@ -9,10 +9,10 @@ Bereitstellt den Endpoint:
 Backend-Implementierung liegt in backend/liveportrait_stream_server.py
 
 Deployment (Beispiel):
-  modal deploy modal_liveportrait_ws.py::web
+  modal deploy modal_liveportrait_ws.py
 
 Nach dem Deploy lautet die WS-URL typischerweise:
-  wss://<workspace>--liveportrait-ws.modal.run/stream
+  wss://<workspace>--liveportrait-ws-asgi.modal.run/stream
 """
 
 import modal

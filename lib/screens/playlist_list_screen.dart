@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../services/playlist_service.dart';
+import '../services/owner_start_session.dart';
 import '../services/avatar_section_session.dart';
 import '../services/playlist_cover_draft.dart';
 import '../widgets/playlist_cover_image.dart';
@@ -36,12 +37,26 @@ class PlaylistListScreen extends StatefulWidget {
   State<PlaylistListScreen> createState() => _PlaylistListScreenState();
 }
 
+enum _CreationState { editing, saving, failed, confirmed }
+
 class _PlaylistListScreenState extends State<PlaylistListScreen> {
   final _svc = PlaylistService();
   List<Playlist> _items = [];
   bool _loading = true;
+  bool _creating = false;
+  final _name = TextEditingController();
+  final _creation = ValueNotifier(_CreationState.editing);
+  (String, OwnerLogin)? _draftOwner;
+  String? _draftId;
   int _loadVersion = 0;
   final _busyCovers = <(String, String)>{};
+
+  @override
+  void dispose() {
+    _creation.dispose();
+    _name.dispose();
+    super.dispose();
+  }
 
   /// Gibt die effektive avatarId zurück (Route-Argument oder SessionStorage-Fallback)
   String _getEffectiveAvatarId() {
@@ -210,47 +225,111 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
   }
 
   Future<void> _create() async {
-    final name = await _promptName();
-    if (name == null || name.trim().isEmpty) return;
-
+    if (_creating) return;
     final avatarId = _getEffectiveAvatarId();
-    if (avatarId.isEmpty) return;
-
-    await _svc.create(avatarId, name: name.trim(), showAfterSec: 0);
-    await _load(force: true);
+    final login = currentOwnerLogin();
+    if (avatarId.isEmpty || login == null) return;
+    if (_draftOwner != (avatarId, login) ||
+        _creation.value == _CreationState.confirmed) {
+      _draftOwner = (avatarId, login);
+      _draftId = null;
+      _name.clear();
+      _creation.value = _CreationState.editing;
+    }
+    setState(() => _creating = true);
+    try {
+      final discard = await _promptName(avatarId, login);
+      if (discard == true) _draftOwner = null;
+    } finally {
+      if (mounted) setState(() => _creating = false);
+    }
   }
 
-  Future<String?> _promptName() async {
-    final c = TextEditingController();
-    return showDialog<String>(
+  Future<bool?> _promptName(String avatarId, OwnerLogin login) {
+    final changes = Listenable.merge([_name, _creation]);
+    bool currentDraft() =>
+        mounted &&
+        _draftOwner == (avatarId, login) &&
+        currentOwnerLogin() == login &&
+        _getEffectiveAvatarId() == avatarId;
+    return showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) {
-          bool hasText = c.text.isNotEmpty;
+      builder: (ctx) => ListenableBuilder(
+        listenable: changes,
+        builder: (ctx, _) {
+          final loc = ctx.watch<LocalizationService>();
+          final saving = _creation.value == _CreationState.saving;
+          final failed = _creation.value == _CreationState.failed;
+          final hasText = _name.text.trim().isNotEmpty;
+          if (_creation.value == _CreationState.confirmed &&
+              ModalRoute.isCurrentOf(ctx) == true) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (ctx.mounted && ModalRoute.of(ctx)?.isCurrent == true) {
+                Navigator.pop(ctx);
+              }
+            });
+          }
+          Future<void> save() async {
+            if (!currentDraft() ||
+                _creation.value == _CreationState.saving ||
+                _creation.value == _CreationState.confirmed ||
+                ModalRoute.of(ctx)?.isCurrent != true) {
+              return;
+            }
+            final retry = _draftId != null;
+            _creation.value = _CreationState.saving;
+            try {
+              _draftId ??= _svc.newPlaylistId(avatarId);
+              await _svc.create(
+                avatarId,
+                name: _name.text.trim(),
+                playlistId: _draftId,
+                retry: retry,
+              );
+            } catch (_) {
+              if (currentDraft()) {
+                setState(() => _creation.value = _CreationState.failed);
+              }
+              return;
+            }
+            if (!currentDraft()) return;
+            setState(() => _creation.value = _CreationState.confirmed);
+            await _load(force: true);
+          }
+
           return AlertDialog(
-            title: Text(context.read<LocalizationService>().t('playlists.new')),
+            title: Text(loc.t('playlists.new')),
             content: SizedBox(
               width: double.maxFinite,
-              child: CustomTextField(
-                label: 'Name der Playlist',
-                controller: c,
-                onChanged: (value) {
-                  setState(() {
-                    hasText = value.isNotEmpty;
-                  });
-                },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CustomTextField(
+                    label: loc.t('common.name'),
+                    enabled: !saving,
+                    controller: _name,
+                  ),
+                  if (failed) Text(loc.t('avatars.details.saveFailed')),
+                ],
               ),
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.pop(ctx),
+                onPressed: () {
+                  if (ModalRoute.of(ctx)?.isCurrent == true) {
+                    Navigator.pop(
+                      ctx,
+                      _creation.value != _CreationState.saving,
+                    );
+                  }
+                },
                 style: TextButton.styleFrom(foregroundColor: Colors.white70),
                 child: Text(
-                  context.read<LocalizationService>().t('buttons.cancel'),
+                  loc.t(saving ? 'avatars.setup.back' : 'buttons.cancel'),
                 ),
               ),
               ElevatedButton(
-                onPressed: hasText ? () => Navigator.pop(ctx, c.text) : null,
+                onPressed: hasText && !saving ? save : null,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.white,
                   foregroundColor: Colors.white,
@@ -273,7 +352,11 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                         : [Colors.white24, Colors.white24],
                   ).createShader(bounds),
                   child: Text(
-                    context.read<LocalizationService>().t('playlists.create'),
+                    loc.t(
+                      saving
+                          ? 'avatars.details.savingTitle'
+                          : 'playlists.create',
+                    ),
                     style: const TextStyle(
                       color: Colors.white,
                       fontWeight: FontWeight.w600,
@@ -774,6 +857,14 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
   @override
   Widget build(BuildContext context) {
     final loc = context.read<LocalizationService>();
+    final showDraft =
+        !_creating &&
+        (_creation.value == _CreationState.saving ||
+            _creation.value == _CreationState.failed) &&
+        _draftOwner == (_getEffectiveAvatarId(), currentOwnerLogin());
+    final rows = showDraft
+        ? _items.where((p) => p.id != _draftId).toList()
+        : _items;
     return Scaffold(
       appBar: AppBar(
         title: Text(loc.t('playlists.title')),
@@ -1053,7 +1144,7 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
           ),
           IconButton(
             tooltip: loc.t('playlists.new'),
-            onPressed: _create,
+            onPressed: _creating ? null : _create,
             icon: Builder(
               builder: (context) {
                 final grad = Theme.of(
@@ -1083,12 +1174,26 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
           ? const Center(child: CircularProgressIndicator())
           : Column(
               children: [
-                // Bottom-Navigation aktiv – keine Top-Nav mehr
-                const SizedBox.shrink(),
+                if (showDraft)
+                  ListTile(
+                    title: Text(
+                      _name.text,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      loc.t(
+                        _creation.value == _CreationState.saving
+                            ? 'avatars.details.savingTitle'
+                            : 'avatars.details.saveFailed',
+                      ),
+                    ),
+                    onTap: _create,
+                  ),
                 Expanded(
                   child: RefreshIndicator(
                     onRefresh: () => _load(refresh: true),
-                    child: _items.isEmpty
+                    child: rows.isEmpty && !showDraft
                         ? ListView(
                             physics: const AlwaysScrollableScrollPhysics(),
                             children: const [
@@ -1102,11 +1207,11 @@ class _PlaylistListScreenState extends State<PlaylistListScreen> {
                             ],
                           )
                         : ListView.separated(
-                            itemCount: _items.length,
+                            itemCount: rows.length,
                             separatorBuilder: (context, index) =>
                                 const Divider(height: 1),
                             itemBuilder: (context, i) {
-                              final p = _items[i];
+                              final p = rows[i];
                               return Padding(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 16,

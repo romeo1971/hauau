@@ -21,12 +21,12 @@ function paymentDocumentLinks(result,labels){
   return links;
 }
 
-export function showPaymentDocuments(parent,labels,read,initial,stillHere=()=>true){
+export function showPaymentDocuments(parent,labels,read,initial,stillHere=()=>true,whenVisible){
   const section=document.createElement('div');
   parent.append(section);
   let busy=false,timer,retries=0;
   const active=()=>section.isConnected&&stillHere();
-  async function update(first){
+  async function update(first,poll=true){
     if(busy||!active())return;
     busy=true;clearTimeout(timer);
     const current=section.querySelector('button');if(current)current.disabled=true;
@@ -35,7 +35,7 @@ export function showPaymentDocuments(parent,labels,read,initial,stillHere=()=>tr
       if(!active())return;
       section.replaceChildren(paymentDocumentLinks(result,labels));
       if(!result.pending||!read)return;
-      if(retries<3)timer=setTimeout(()=>update(),[1000,3000,8000][retries++]);
+      if(poll&&retries<3)timer=setTimeout(()=>update(),[1000,3000,8000][retries++]);
     }catch{
       if(!active())return;
       current?.remove();
@@ -44,5 +44,8 @@ export function showPaymentDocuments(parent,labels,read,initial,stillHere=()=>tr
     retry.type='button';retry.textContent=labels['campaignShop.invoiceRetry'];retry.onclick=()=>update();
     section.append(retry);
   }
-  void update(initial);
+  // Browsing the library should not poll Stripe for every unfinished invoice.
+  // The existing retry button still requests the regular bounded follow-up.
+  if(whenVisible&&!initial)whenVisible(section,()=>update(undefined,false));
+  else void update(initial);
 }

@@ -109,7 +109,7 @@ exports.sellerWithdrawal = v1_1.https.onCall(async (input, ctx) => {
             tx.update(ref, { lease, leaseUntil: Date.now() + 5 * 60000 });
             return saved;
         }
-        if (!snap.exists || snap.get('pendingWithdrawal'))
+        if (!snap.exists || snap.get('pendingWithdrawal') || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
             throw pending();
         const profile = snap.data(), quote = terms(profile, policy.data());
         if (quote.gross !== input.gross || quote.fee !== input.fee || quote.direct !== input.direct)
@@ -179,7 +179,7 @@ exports.sellerWithdrawal = v1_1.https.onCall(async (input, ctx) => {
             const [saved, snap] = await tx.getAll(ref, user);
             if (saved.get('lease') !== lease || snap.get('pendingWithdrawal') !== ref.id || saved.get('leaseUntil') <= Date.now())
                 throw pending();
-            const ready = account.payouts_enabled && ((_a = account.capabilities) === null || _a === void 0 ? void 0 : _a.transfers) === 'active' &&
+            const ready = !await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid) && account.payouts_enabled && ((_a = account.capabilities) === null || _a === void 0 ? void 0 : _a.transfers) === 'active' &&
                 ((_d = (_c = (_b = account.settings) === null || _b === void 0 ? void 0 : _b.payouts) === null || _c === void 0 ? void 0 : _c.schedule) === null || _d === void 0 ? void 0 : _d.interval) !== 'manual' && snap.get('stripeConnectAccountId') === plan.destination &&
                 !snap.get('payoutsFrozen') && !snap.get('creditsFrozen') && !snap.get('sellerDebtCents');
             if (!ready)

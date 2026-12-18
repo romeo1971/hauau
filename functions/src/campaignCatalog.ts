@@ -7,10 +7,14 @@ import {mediaKey,mediaFolders, MediaType, validMediaId} from './mediaPricing';
 const rootEmail = 'struppilog@gmail.com';
 const roles = () => admin.firestore().collection('campaignAdmins');
 
+export function isPrincipalAddress(email: string | undefined) {
+  return email?.toLowerCase() === rootEmail;
+}
+
 export async function campaignRole(uid: string) {
   const user = await admin.auth().getUser(uid);
   if (user.disabled || !user.emailVerified) return 'none';
-  if (user.email?.toLowerCase() === rootEmail) {
+  if (isPrincipalAddress(user.email)) {
     const binding = admin.firestore().doc('campaignSettings/principal');
     const isRoot = await binding.firestore.runTransaction(async tx => {
       const saved = await tx.get(binding);

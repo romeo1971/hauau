@@ -40,10 +40,12 @@ class ImportLedger:
         self.uid, self.source = uid, source
         self.path, self.name = attrs.get("file_path"), attrs.get("file_name")
         self.writer = uuid.uuid4().hex
+        self.marker = self.avatar.collection("imports").document(self.writer)
 
     def _epoch(self, tx):
         profile = self.avatar.get(transaction=tx).to_dict() or {}
-        if profile.get("userId") != self.uid or profile.get("deleting"):
+        if (profile.get("userId") != self.uid or profile.get("deleting") or
+                self.db.collection("accountErasures").document(self.uid).get(transaction=tx).exists):
             raise ImportConflict("Avatar unavailable")
         def state(key):
             return self.sources.document(key).get(transaction=tx).to_dict() or {}
@@ -75,6 +77,8 @@ class ImportLedger:
             if same and row.get("leaseUntil", 0) > time.time():
                 raise ImportPending()
             offset = row.get("offset", 0) if same else 0
+            # Avatar deletion checks these deadlines in milliseconds in the same transaction.
+            tx.create(self.marker, {"until": int(time.time() * 1000) + 300_000})
             tx.set(self.ref, {"uid": self.uid, "writer": self.writer, "leaseUntil": time.time() + 300,
                               "staging": revision, "offset": offset}, merge=True)
             return epoch, revision, offset, False
@@ -90,28 +94,44 @@ class ImportLedger:
             if complete:
                 fields.update(revision=revision, count=count, revoked=False)
             tx.update(self.ref, fields)
+            tx.update(self.marker, {"until": int(time.time() * 1000) + 300_000})
         update(self.db.transaction())
 
-    def release(self):
+    def release(self, pending_epoch=None):
         @self.store.transactional
         def release(tx):
+            revoked = False
+            if pending_epoch is not None:
+                try:
+                    revoked = self._epoch(tx) != pending_epoch
+                except ImportConflict:
+                    revoked = True
             row = self.ref.get(transaction=tx).to_dict() or {}
             if row.get("writer") == self.writer:
                 tx.update(self.ref, {"leaseUntil": 0})
-        release(self.db.transaction())
+            return revoked
+        return release(self.db.transaction())
 
 
 def parse_input(body):
     uid, aid, text = (body.get(k) for k in ("user_id", "avatar_id", "full_text"))
     if not all(isinstance(value, str) and value.strip() for value in (uid, aid, text)) or len(text) > 5_000_000:
         raise InvalidImport("Invalid text or avatar")
-    try:
-        size, overlap, minimum = [int(body.get(k, d)) for k, d in
-                                  (("target_tokens", 900), ("overlap", 100), ("min_chunk_tokens", 630))]
-    except (ValueError, TypeError):
+    def integer(key, default):
+        value = body.get(key, default)
+        if type(value) is int or (isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}", value)):
+            return int(value)
         raise InvalidImport("Invalid chunk settings") from None
-    if size < 1 or not 0 <= overlap < size or minimum < 1:
+    size = integer("target_tokens", 900)
+    limit = size * 40 // 100
+    overlap = integer("overlap", min(100, limit))
+    minimum = integer("min_chunk_tokens", min(630, size))
+    if not 200 <= size <= 2000 or not 0 <= overlap <= limit or not 1 <= minimum <= size:
         raise InvalidImport("Invalid chunk settings")
+    width = max(2000, size * 4)
+    step = width - overlap * 4
+    if 1 + max(0, len(text) - width + step - 1) // step > 5120:
+        raise InvalidImport("Too many chunks")
     return uid, aid, text.strip(), size, overlap, minimum
 
 
@@ -160,6 +180,8 @@ def import_text(body, *, worker=False):
     result = {"ok": True, "namespace": ns, "index_name": index, "model": model, "only_embeddings": only_embed}
     if done:
         return {**result, "inserted": offset, "batches": 0}
+    pending_epoch = epoch if offset else None
+    host = None
     try:
         deadline = time.monotonic() + 65
         def timeout(normal):
@@ -169,7 +191,6 @@ def import_text(body, *, worker=False):
             if remaining < 1:
                 raise ImportPending()
             return min(normal, remaining)
-        host = None
         if ledger:
             lookup = requests.get(f"https://api.pinecone.io/indexes/{index}", headers={"Api-Key": pc_key}, timeout=timeout(15))
             lookup.raise_for_status()
@@ -193,6 +214,8 @@ def import_text(body, *, worker=False):
                 inserted += sum(key in known for key, _, _ in records)
             missing = iter(record for record in records if record[0] not in known)
             while part := list(islice(missing, 8)):
+                if ledger and batches:
+                    ledger.checkpoint(epoch, revision, offset)
                 r = requests.post("https://api.mistral.ai/v1/embeddings",
                                   headers={"Authorization": f"Bearer {embed_key}"},
                                   json={"model": model, "input": [record[2] for record in part]}, timeout=timeout(60))
@@ -211,10 +234,11 @@ def import_text(body, *, worker=False):
                         meta.update(source_id=ledger.key, revision=revision, raw_generation=epoch, legacy_mixed=source == "app")
                     vectors.append({"id": key, "values": v[:dim] + [0.0] * max(0, dim-len(v)), "metadata": meta})
                 if ledger:
-                    # Once embeddings are paid for, finish this batch even near the
-                    # admission deadline. A polling gateway can safely receive 202.
+                    # Check again after embedding. A timed-out POST can still commit.
+                    ledger.checkpoint(epoch, revision, offset)
+                    pending_epoch = epoch
                     up = requests.post(f"https://{host}/vectors/upsert", headers={"Api-Key": pc_key},
-                                       json={"namespace": ns, "vectors": vectors}, timeout=60)
+                                       json={"namespace": ns, "vectors": vectors}, timeout=timeout(60))
                     up.raise_for_status()
                     if up.json().get("upsertedCount") != len(part):
                         raise RuntimeError("Incomplete upsert")
@@ -228,4 +252,11 @@ def import_text(body, *, worker=False):
         return {**result, "inserted": inserted, "batches": batches}
     finally:
         if ledger:
-            ledger.release()
+            # A new writer for the same edition may reuse these vectors.
+            # Delete only if the underlying source was actually revoked.
+            if ledger.release(pending_epoch) is True and pending_epoch is not None and host:
+                cleanup = requests.post(f"https://{host}/vectors/delete", headers={"Api-Key": pc_key},
+                                        json={"namespace": ns, "filter": {"source_id": {"$eq": ledger.key},
+                                                                          "revision": {"$eq": revision}}}, timeout=30)
+                cleanup.raise_for_status()
+            ledger.marker.delete()

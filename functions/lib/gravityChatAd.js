@@ -40,6 +40,7 @@ const admin = __importStar(require("firebase-admin"));
 const https_1 = require("firebase-functions/v2/https");
 const avatarHttpAccess_1 = require("./avatarHttpAccess");
 const mediaPricing_1 = require("./mediaPricing");
+const config_1 = require("./config");
 const placement = 'hauau-web-chat-unter-eingabe';
 const gravity = new api_1.Gravity({ production: false, alwaysReturn: true, supportsSpec: false, enableFrames: false });
 function trackingUrl(value) {
@@ -57,6 +58,10 @@ exports.gravityChatAd = (0, https_1.onRequest)({ region: 'us-central1', cors: tr
     secrets: ['GRAVITY_API_KEY'] }, async (req, res) => {
     var _a, _b, _c, _d, _e, _f, _g;
     res.set('Cache-Control', 'no-store');
+    if ((0, config_1.activeProjectId)() !== 'hauau-dev') {
+        res.sendStatus(404);
+        return;
+    }
     if (req.method !== 'POST') {
         res.sendStatus(405);
         return;
@@ -89,25 +94,25 @@ exports.gravityChatAd = (0, https_1.onRequest)({ region: 'us-central1', cors: tr
         if (typeof content !== 'string' || (0, node_crypto_1.createHash)('sha256').update(content).digest('hex') !== receipt.get('digest'))
             return null;
         tx.create(reservation, { requestedAt: admin.firestore.FieldValue.serverTimestamp() });
-        return { content };
+        return { pending: false };
     });
     if (!input) {
         res.sendStatus(204);
         return;
     }
-    if ('pending' in input) {
+    if (input.pending) {
         res.status(202).json({ status: 'pending' });
         return;
     }
     const result = await gravity.getAds({
-        headers: req.headers, socket: req.socket,
+        headers: { 'user-agent': req.get('user-agent') || '' }, socket: req.socket,
         body: { gravity_context: {
                 user: { id: (0, mediaPricing_1.mediaKey)(['gravity-user', access.uid]) },
                 sessionId: (0, mediaPricing_1.mediaKey)(['gravity-chat', access.uid, avatarId]),
                 device: { ua: req.get('user-agent') || '', locale: typeof locale === 'string' ? locale.slice(0, 40) : '',
                     timezone: typeof timezone === 'string' ? timezone.slice(0, 80) : '' },
             } },
-    }, [{ role: 'user', content: input.content }], [{ placement: 'below_response', placement_id: placement }]);
+    }, [{ role: 'user', content: 'hauau test' }], [{ placement: 'below_response', placement_id: placement }]);
     const ad = result.ads[0];
     const clickUrl = trackingUrl(ad === null || ad === void 0 ? void 0 : ad.clickUrl), impressionUrl = trackingUrl(ad === null || ad === void 0 ? void 0 : ad.impUrl);
     const headline = ((_b = ad === null || ad === void 0 ? void 0 : ad.title) === null || _b === void 0 ? void 0 : _b.trim()) || ((_c = ad === null || ad === void 0 ? void 0 : ad.brandName) === null || _c === void 0 ? void 0 : _c.trim()) || ((_d = ad === null || ad === void 0 ? void 0 : ad.adText) === null || _d === void 0 ? void 0 : _d.trim());

@@ -5,20 +5,47 @@
   const script = new URL('hero-media-worker.js', document.baseURI);
   const control = () => workers?.controller?.scriptURL === script.href ? workers.controller : null;
   let current, ticket, fenceWorker, expecting, entry, leave, mediaReload, waitingFavorites = false, waitingOwnerRows = false;
-  let homePaintDeadline;
-  function watch(owner, url, receive, resuming = false, reuseCached = false, warmGuestResume = false) {
-    if (!url && current?.owner !== owner) return;
-    const changed = current?.url !== url || current?.owner !== owner || current?.resuming !== resuming ||
-      current?.reuseCached !== reuseCached || current?.warmGuestResume !== warmGuestResume;
-    current = url ? {owner, url, receive, resuming, reuseCached, warmGuestResume} : null;
+  let homePaintDeadline, releaseSafariHome, returningGuestVideo = false, safariHomeVideo = false;
+  const localRanges = () => navigator.vendor === 'Apple Computer, Inc.' && !!control();
+  function watch(owner, url, receive, resuming = false, reuseCached = false, warmGuestResume = false, cached, upcoming, context) {
+    if (!url && !upcoming && current?.owner !== owner) return;
+    // WebKit can issue thousands of small local reads per loop of a blob: URL.
+    // Use the existing range handler for a confirmed public Storage response.
+    const file = cached && localRanges() && cached.size > 0 && cached.size <= 50 * 1024 * 1024 &&
+      cached.type?.startsWith('video/') &&
+      url?.startsWith('https://firebasestorage.googleapis.com/v0/b/' + config.options.storageBucket + '/o/')
+      ? cached : null;
+    const neighbors = upcoming && localRanges() && owner?.startsWith('guest/')
+      ? upcoming.filter(source => source !== url &&
+        source.startsWith('https://firebasestorage.googleapis.com/v0/b/' + config.options.storageBucket + '/o/')).slice(0,4)
+      : [];
+    const changed = current?.url !== url || current?.owner !== owner || current?.context !== context || current?.resuming !== resuming ||
+      current.neighbors.length !== neighbors.length || neighbors.some((source,i) => source !== current.neighbors[i]) ||
+      current?.reuseCached !== reuseCached || current?.warmGuestResume !== warmGuestResume ||
+      !!current?.file !== !!file;
+    current = url || neighbors.length ? {owner, url, receive, resuming, reuseCached, warmGuestResume, file, neighbors, context} : null;
     if (changed) tellWorker();
+    return !!current?.file;
   }
   function tellWorker() {
-    control()?.postMessage({type:'hero-watch', url:current?.url, owner:current?.owner,
+    const worker = control();
+    if (!worker) return;
+    const url = current?.url?.startsWith('https://firebasestorage.googleapis.com/v0/b/' +
+      config.options.storageBucket + '/o/') ? current.url : undefined;
+    const message = {type:'hero-watch', url, owner:current?.owner, context:current?.context,
       bucket:config.options.storageBucket, resuming:current?.resuming, reuseCached:current?.reuseCached,
-      warmGuestResume:current?.warmGuestResume});
+      warmGuestResume:current?.warmGuestResume};
+    if ((url || current?.neighbors.length) && localRanges()) message.localRanges = true;
+    if (current?.neighbors.length) message.neighbors = current.neighbors;
+    if (current?.file) {
+      try { worker.postMessage({...message,cached:current.file}); return; }
+      catch (_) { current.file = null; }
+    }
+    worker.postMessage(message);
   }
   function releasePaint() {
+    releaseSafariHome?.();
+    releaseSafariHome = null;
     if (homePaintDeadline !== undefined) {
       clearTimeout(homePaintDeadline);
       homePaintDeadline = undefined;
@@ -33,7 +60,8 @@
     expecting?.remove();
     expecting = null;
     if (ticket) {
-      fenceWorker?.postMessage({type:'hero-paint', ticket});
+      try { fenceWorker?.postMessage({type:'hero-paint', ticket}); }
+      catch (_) { /* A replaced controller can no longer receive messages. */ }
       document.getElementById(ticket)?.remove();
       ticket = fenceWorker = null;
     }
@@ -47,7 +75,11 @@
     fence.id = ticket;
     fence.async = true;
     fence.setAttribute('blocking','render');
-    fence.src = 'hero-first-paint.js?ticket=' + ticket + (mediaReload || waitingOwnerRows || waitingFavorites ? '&publicReload=1' : '');
+    const gate = window.hauauPrivateGalleryConnection?.transferring ? '&publicReload=1' :
+      returningGuestVideo || safariHomeVideo ? '&guestVideo=1' :
+      homePaintDeadline !== undefined ? '&feedReload=1' :
+      mediaReload || waitingOwnerRows || waitingFavorites ? '&publicReload=1' : '';
+    fence.src = 'hero-first-paint.js?ticket=' + ticket + gate;
     document.head.append(fence);
     expecting?.remove();
     expecting = null;
@@ -56,18 +88,34 @@
     if (waitingFavorites || waitingOwnerRows || window.hauauPrivateGalleryStart?.pending) return;
     releasePaint();
   }
-  window.hauauHeroMedia = {watch, reveal, favoriteRowsReady() {
-    if (waitingFavorites) { waitingFavorites = false; reveal(); }
-  }, ownerRowsReady() {
-    if (waitingOwnerRows) { waitingOwnerRows = false; reveal(); }
-  }};
+  window.hauauHeroMedia = {watch, localRanges, preview:url=>current?.neighbors.includes(url), reveal,
+    cancelWheel(owner,context) {
+      if (current?.owner === owner && current.context === context && current.url && localRanges()) {
+        control().postMessage({type:'hero-cancel-wheel',owner,context,url:current.url});
+      }
+    },
+    guestPaintBlocked:()=>returningGuestVideo && !!ticket && !!document.getElementById(ticket)?.blocking,
+    privatePaintBlocked:()=>!!ticket && !!window.hauauPrivateGalleryConnection?.transferring &&
+      !!document.getElementById(ticket)?.blocking,
+    favoriteRowsReady() {
+      if (waitingFavorites) { waitingFavorites = false; reveal(); }
+    },
+    ownerRowsReady() {
+      if (waitingOwnerRows) { waitingOwnerRows = false; reveal(); }
+    }
+  };
   workers?.addEventListener('controllerchange', () => {
     attachFence();
     if (current) tellWorker();
   });
   workers?.addEventListener('message', ({source, data}) => {
+    if (source && source === control() && data?.type === 'hero-restore') {
+      if (current) tellWorker();
+      return;
+    }
     if (source !== control() || data?.type !== 'hero-bytes' ||
-      !current || current.owner !== data.owner || current.url !== data.url || !(data.blob instanceof Blob)) return;
+      !current || current.context !== data.context || current.owner !== data.owner ||
+      current.url !== data.url || !(data.blob instanceof Blob)) return;
     current.receive(data.blob);
   });
   const route = location.hash.split('?')[0];
@@ -88,8 +136,20 @@
       }
       if (window.hauauOwnerPhoto?.returning()) return true;
       const id = avatarStartupScope();
-      if (id) return navType === 'reload' &&
-        !!avatarPlayback.read(config,id,avatarPlayback.login(config.options.projectId));
+      if (id) {
+        if (navType !== 'reload') return false;
+        const viewer = avatarPlayback.login(config.options.projectId);
+        const saved = avatarPlayback.read(config,id,viewer);
+        const media = saved?.media;
+        // The signed-in Mac Safari feed also resumes without a poster.
+        // Reuse the bounded video deadline only for the matching public clip.
+        safariHomeVideo = id === '/home' && avatarPlayback.desktopSafari && !!viewer &&
+          saved?.account === viewer && media?.account === viewer && media.photos === false &&
+          !!saved.revision && media.revision === saved.revision && media.id === saved.selected &&
+          !!media.video && !!saved.active?.page?.items?.some(row => row.isPublic === true &&
+            row.id === media.id && row.hasFeedVideo && row.feedVideoUrl === media.video);
+        return !!saved;
+      }
       if (route === '#/explore') {
         const project = config.options.projectId;
         if (!sessionStorage.getItem('hauau.guest.discovery.v1.' + project + '.tab.public')) return false;
@@ -105,6 +165,19 @@
           }
           if (media?.photos !== false || !media.video || media.id !== saved.selected ||
               media.revision !== saved.revision) return false;
+          // A desktop cache miss can outlast the generic feed deadline.
+          // Keep the frame-driven release, including the guest video fail-safe,
+          // without enabling the Firefox/WebKit transparent shell on Blink.
+          const ua = navigator.userAgentData;
+          const desktopVideo = ua?.mobile === false && typeof Request !== 'undefined' &&
+            'isReloadNavigation' in Request.prototype && ua.brands.some(({brand}) =>
+              brand === 'Google Chrome' || brand === 'Opera' || (brand === 'Chromium' && ua.platform === 'macOS'));
+          returningGuestVideo = navType === 'reload' &&
+            (desktopVideo || document.documentElement?.classList?.contains?.('hauau-guest-reload') === true) &&
+            saved.account === null && media.account === null &&
+            !!saved.revision && saved.until > Date.now() &&
+            !!saved.active?.page?.items?.some(row => row.isPublic === true && row.id === media.id &&
+              row.hasFeedVideo && row.feedVideoUrl === media.video);
         }
         return true;
       }
@@ -125,7 +198,20 @@
       // including when decoding takes longer than Flutter's head start.
       // Never let a fresh network authorization hold that transition.
       home.homeFrame.then(releasePaint);
-      homeVideoStarting.then(() => { if (!home.hasLiveHomeFile) releasePaint(); });
+      const transfer = window.hauauPrivateGalleryConnection?.transferring;
+      // The service worker's generic feed deadline can expire during the
+      // four fresh permission checks. The transfer itself lasts at most 2.5 s.
+      if (transfer) homePaintDeadline = setTimeout(() => {
+        // A grant can arrive just before expiry. Only an already authorized
+        // file gets the remainder of its normal decoder budget. homeFrame
+        // still releases immediately on motion, failure or revocation.
+        const remaining = home.transferDecodeRemaining;
+        if (remaining > 0) homePaintDeadline = setTimeout(releasePaint,remaining);
+        else releasePaint();
+      },2500);
+      homeVideoStarting.then(() => {
+        if (!home.hasLiveHomeFile && !window.hauauPrivateGalleryConnection?.transferring) releasePaint();
+      });
     }
     mediaReload = navType === 'reload' && !waitingFavorites && !waitingOwnerRows &&
       (window.hauauPrivateGalleryStart?.pending || avatarStartupScope() || window.hauauOwnerPhoto?.returning() || route === '#/explore');
@@ -133,7 +219,14 @@
     // on a remote directory check or a stalled decoder. Media stays gated.
     if (mediaReload && (avatarStartupScope() === '/home' || route === '#/explore') && !home?.pending &&
         !home?.homeFrame && !window.privateHomeAvatar?.()) {
-      homePaintDeadline = setTimeout(releasePaint, 500);
+      // Release on the first decoded frame or explicit failure, with
+      // Flutter's slow-status deadline for video reloads without a poster.
+      homePaintDeadline = setTimeout(releasePaint, returningGuestVideo || safariHomeVideo ? 1200 : 500);
+      // A controlled Safari Home uses the range player, so there is no
+      // detached warmHomeClip. Keep Dart startup off the first decode path.
+      if (safariHomeVideo && control()) {
+        window.hauauHeroMedia.homeVideoReady = new Promise(resolve => { releaseSafariHome = resolve; });
+      }
     }
     if ((mediaReload || waitingFavorites || waitingOwnerRows && navType === 'navigate') && workers && !control()) {
       // A returning tab may briefly have no controller after a release. Let
@@ -144,14 +237,24 @@
       expecting.setAttribute('blocking','render');
       document.head.append(expecting);
     }
-    const checkRoute = () => { if (entry !== undefined && location.hash !== entry) releasePaint(); };
+    const privateTransfer = home?.homeFrame && window.hauauPrivateGalleryConnection?.transferring
+      ? window.privateHomeAvatar?.() : null;
+    const checkRoute = () => {
+      if (entry === undefined || location.hash === entry) return;
+      if (privateTransfer && home.pending && privateTransfer === window.privateHomeAvatar?.() &&
+          ['', '#', '#/', '#/home'].includes(entry) && ['', '#', '#/', '#/home'].includes(location.hash)) {
+        entry = location.hash;
+        return;
+      }
+      releasePaint();
+    };
     leave = event => {
       // Flutter replaces the entry with the empty base route and immediately
       // pushes its original hash while it initializes browser history.
       if (event?.navigationType === 'replace' && !location.hash) setTimeout(checkRoute,0);
       else checkRoute();
     };
-    window.addEventListener('hashchange',leave,{once:true});
+    window.addEventListener('hashchange',leave,{once:!privateTransfer});
     window.navigation?.addEventListener('currententrychange',leave);
     window.addEventListener('offline',releasePaint,{once:true});
     attachFence();

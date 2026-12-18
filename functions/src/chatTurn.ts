@@ -29,6 +29,7 @@ export async function beginChatTurn(chat: DocumentReference, userId: string, ava
     context = access.context;
     const now = Date.now();
     if (current.exists) {
+      if (!(await tx.get(question)).exists) throw new TurnError(410, 'Question removed');
       if (current.get('digest') !== digest || current.get('circleId') !== circleId || current.get('revision') !== revision) throw new TurnError(409, 'Turn ID already used');
       if (current.get('state') === 'done') {
         if (current.get('speechPendingUntil') > now) throw new TurnError(202, 'Confirming speech');
@@ -50,7 +51,8 @@ export async function beginChatTurn(chat: DocumentReference, userId: string, ava
     if (!current.exists) {
       tx.set(question, {sender:'user', content:message, text:message, timestamp:now, user_id:userId,
         avatar_id:avatarId, message_id:question.id, isUser:true});
-      tx.set(chat, {userId, avatarId, circleId, updatedAt:now}, {merge:true});
+      const sharedName = /\b(?:mein\s+name\s+ist|ich\s+hei(?:ss|ß)e?)\s+\S/i.test(message);
+      tx.set(chat, {userId, avatarId, circleId, updatedAt:now, ...(sharedName && {nameSource:question.id})}, {merge:true});
     }
     tx.set(receipt, {digest, claim, circleId, revision, state:'processing', leaseUntil:now + 15 * 60_000});
     return null;
@@ -60,6 +62,7 @@ export async function beginChatTurn(chat: DocumentReference, userId: string, ava
     async finish(answer: string, sources: string[], confidence: number, pendingSpeech = false) {
       await chat.firestore.runTransaction(async tx => {
         const [current, profile] = await Promise.all([tx.get(receipt), tx.get(avatar)]);
+        if (!(await tx.get(question)).exists) throw new TurnError(410, 'Question removed');
         const {member}=await chatMembership(tx,profile,userId,circleId,revision);
         const answers=member.get('answers')+1;
         if (member.get('lease')!==claim || answers>5 || !answer.trim()) throw new TurnError(409,'Circle changed');

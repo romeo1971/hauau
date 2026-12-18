@@ -8,21 +8,28 @@ import 'package:http/http.dart' as http;
 import 'env_service.dart';
 
 class SttService {
-  static Future<String?> transcribeFile(File audioFile) async {
-    return _transcribe(await audioFile.readAsBytes(), 'audio/wav');
+  static Future<String?> transcribeFile(
+    File audioFile, {
+    required bool Function() current,
+  }) async {
+    if (!current()) return null;
+    return _transcribe(await audioFile.readAsBytes(), 'audio/wav', current);
   }
 
   static Future<String?> transcribeWebBlob(
     Uint8List audioBytes, {
     String? filename,
-  }) => _transcribe(audioBytes, 'audio/webm');
+    required bool Function() current,
+  }) => _transcribe(audioBytes, 'audio/webm', current);
 
   static Future<String?> _transcribe(
     Uint8List audio,
     String contentType,
+    bool Function() current,
   ) async {
+    if (!current() || audio.isEmpty) return null;
     final token = await FirebaseAuth.instance.currentUser?.getIdToken();
-    if (token == null || audio.isEmpty) return null;
+    if (token == null || !current()) return null;
     final response = await http
         .post(
           Uri.parse(
@@ -35,7 +42,7 @@ class SttService {
           body: audio,
         )
         .timeout(const Duration(seconds: 120));
-    if (response.statusCode != 200) return null;
+    if (response.statusCode != 200 || !current()) return null;
     final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map;
     return (data['text'] as String?)?.trim();
   }

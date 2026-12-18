@@ -15,7 +15,7 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
   await assert.rejects(spendServiceCredits.run({auth:{uid:'paused'},data:{service:'liveAvatar'}}),{code:'unavailable'});
   await assert.rejects(createPaidLiveAvatar.run({auth:{uid:'paused'},data:{}}),{code:'unavailable'});
   process.env.LIVE_VOICE_CHAT='1';
-  async function fixture(quote={credits:250,creditUnit:'cent'}) {
+  async function fixture(quote={credits:250,creditUnit:'cent'}, pay=true) {
     const user = db.collection('users').doc(), avatar = db.collection('avatars').doc(), requestId = 'request';
     // A historical wallet is migrated on the first charge. Its 40 old units are 400 cent credits.
     await Promise.all([user.set({credits:40}), avatar.set({userId:user.id})]);
@@ -24,7 +24,7 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
     const payment = generationRef(user.id, requestId);
     const spend = () => spendServiceCredits.run(call({...quote, service:'liveAvatar', avatarId:avatar.id,
       metadata:{model:'expressive'}, generationRequestId:requestId}));
-    await spend();
+    if (pay) await spend();
     return {user, avatar, payment, spend,
       create: () => createPaidLiveAvatar.run(call({avatarId:avatar.id, requestId, imageUrl:asset+'image', audioUrl:asset+'audio'})),
       status: () => getPaidLiveAvatarStatus.run(call({avatarId:avatar.id, requestId})),
@@ -52,6 +52,64 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
     assert.equal(refund.get('originalTransactionId'), receipt.get('transactionId'));
     assert.equal(txs.docs.find(d => d.id !== refund.id).get('status'),'refunded');
   }
+  await t.test('deletion preflight and erasure block new debits and provider claims', async t => {
+    const calls = provider(t, () => { throw Error('unexpected provider request'); });
+    const unpaid = await fixture(undefined,false), paid = await fixture();
+    for (const [collection,data] of [['creditPackageOrders',{deletionUntil:Date.now()+60_000}],
+      ['accountErasures',{phase:'authentication'}]]) {
+      for (const f of [unpaid,paid]) await db.collection(collection).doc(f.user.id).set(data);
+      await assert.rejects(unpaid.spend(),{code:'failed-precondition'});
+      await assert.rejects(paid.create(),{code:'failed-precondition'});
+      assert.equal((await unpaid.payment.get()).exists,false);
+      assert.equal((await unpaid.user.collection('transactions').get()).size,0);
+      assert.equal((await unpaid.user.get()).get('credits'),40);
+      await reconcileLiveAvatarPayments(Date.now());
+      if (collection === 'creditPackageOrders') {
+        assert.equal((await paid.payment.get()).get('state'),'paid');
+        for (const f of [unpaid,paid]) await db.collection(collection).doc(f.user.id).delete();
+      }
+    }
+    await refunded(paid);
+    assert.equal(calls.mock.callCount(),0);
+  });
+  for (const step of ['submit','ready']) {
+    await t.test('erasure during ' + step + ' refunds once without publishing a late agent', async t => {
+      const f=await fixture();
+      if (step === 'ready') await f.payment.update({state:'submitted',agentId:'delayed'});
+      const calls=provider(t,async()=>{
+        await db.doc('accountErasures/'+f.user.id).set({phase:'authentication'});
+        return reply(step === 'ready' ? {data:{status:'ready'}} : {agent_id:'delayed'});
+      });
+      assert.deepEqual(await (step === 'ready' ? f.status() : f.create()),{status:'refunded'});
+      await assert.rejects(f.status(),{code:'failed-precondition'});
+      await reconcileLiveAvatarPayments(Date.now());
+      assert.equal((await f.avatar.get()).get('liveAvatar'),undefined);
+      if (step === 'submit') assert.equal((await f.payment.get()).get('agentId'),undefined);
+      assert.equal(calls.mock.callCount(),1);
+      await refunded(f);
+    });
+  }
+  await t.test('reconciliation skips erased accounts and an erasure blocks legacy ready publication',async t=>{
+    const running=await fixture(), old=await fixture();
+    await running.payment.update({state:'submitted',agentId:'active'});
+    await old.payment.update({state:'ready',agentId:'legacy'});
+    for (const f of [running,old]) await db.doc('accountErasures/'+f.user.id).set({phase:'done'});
+    const calls=provider(t,()=>{throw Error('unexpected provider request');});
+    await assert.rejects(old.status(),{code:'failed-precondition'});
+    await Promise.all([reconcileLiveAvatarPayments(Date.now()),reconcileLiveAvatarPayments(Date.now())]);
+    assert.equal(calls.mock.callCount(),0);
+    assert.equal((await old.avatar.get()).get('liveAvatar'),undefined);
+    await refunded(running);
+  });
+  await t.test('a temporary deletion preflight does not refund a completed job',async t=>{
+    const f=await fixture();
+    await f.payment.update({state:'submitted',agentId:'active'});
+    await db.doc('creditPackageOrders/'+f.user.id).set({deletionUntil:Date.now()+60_000});
+    provider(t,()=>reply({data:{status:'ready'}}));
+    assert.deepEqual(await f.status(),{status:'ready',agentId:'active'});
+    assert.equal((await f.avatar.get()).get('liveAvatar.agentId'),'active');
+    assert.equal((await f.user.get()).get('credits'),150);
+  });
   for (const error of ['lost response', 'HTTP error', 'missing id']) {
     await t.test(error + ' refunds the single debit and replays never send', async t => {
       const f = await fixture();
@@ -94,6 +152,22 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
     assert.deepEqual([submissions,polls],[1,1]);
     assert.equal((await f.user.get()).get('credits'),150);
     assert.equal((await f.user.collection('transactions').get()).size,1);
+  });
+  await t.test('concurrent status calls never return an agent replaced by a newer request', async t => {
+    const f = await fixture();
+    await f.payment.update({state:'submitted',agentId:'older'});
+    await f.avatar.update({liveAvatar:{agentId:'newer',createdAt:admin.firestore.Timestamp.fromMillis(Date.now()+60_000)}});
+    let responses = 0, release;
+    const both = new Promise(resolve => { release = resolve; });
+    provider(t, async () => {
+      if (++responses === 2) release();
+      await both;
+      return reply({data:{status:'ready'}});
+    });
+    const results = await Promise.all([f.status(),f.status()]);
+    for (const result of [...results,await f.status()]) assert.deepEqual(result,{status:'superseded'});
+    assert.equal((await f.avatar.get()).get('liveAvatar.agentId'),'newer');
+    assert.equal((await f.payment.get()).get('avatarPublished'),false);
   });
   await t.test('submitted orders publish or refund after the app closes', async t => {
     const ok = await fixture(), bad = await fixture(), old = await fixture(), gone = await fixture();
@@ -164,6 +238,33 @@ test('paid LiveAvatar handoff with simulated provider', {skip:!process.env.FIRES
     await refunded(claimed);
     assert.equal((await claimed.create()).status,'refunded');
     assert.equal(calls.mock.callCount(),0);
+  });
+  await t.test('slow status checks leave refunds independent and resume after the last group', async t => {
+    const jobs = await Promise.all(Array.from({length:9}, () => fixture()));
+    const abandoned = await fixture();
+    const now = Date.now();
+    await abandoned.payment.update({state:'submitting',
+      submittingAt:admin.firestore.Timestamp.fromMillis(now - 6*60_000)});
+    await Promise.all(jobs.map((job, i) => job.payment.update({state:'submitted', agentId:'resume-'+i,
+      submittedAt:admin.firestore.Timestamp.fromMillis(now)})));
+    let time = now;
+    const polled = [];
+    provider(t, url => {
+      time = now + 251_000;
+      polled.push(url.split('/').pop());
+      return reply({data:{status:'pending'}});
+    });
+    await reconcileLiveAvatarPayments(now, () => time);
+    await refunded(abandoned);
+    assert.equal(polled.length,8);
+    const checkpoint = db.doc('paymentReconciliation/poll');
+    assert.equal((await checkpoint.get()).exists,true);
+    await reconcileLiveAvatarPayments(time, () => time);
+    assert.equal(polled.length,9);
+    assert.equal(new Set(polled).size,9);
+    assert.equal((await checkpoint.get()).exists,false);
+    await reconcileLiveAvatarPayments(now + 31*60_000);
+    await Promise.all(jobs.map(refunded));
   });
   await t.test('a late confirmation cannot revive an already refunded claim', async t => {
     const f = await fixture();

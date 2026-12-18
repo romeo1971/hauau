@@ -283,6 +283,276 @@ for (const hash of ['#/home','#/feed/avatar?view=owner&from=favorites']) {
   });
 }
 
+test('a private Home reload without a checkpoint distinguishes an empty hash from a legacy marker', () => {
+  const script = fs.readFileSync(require.resolve('../web/private-gallery-start.js'),'utf8');
+  const viewer = JSON.stringify({project:'demo',uid:'owner',login:7});
+  const scope = JSON.stringify(['demo','owner',7,'avatar','v1']);
+  const file = {scope,key:'selected-video',generation:'g1',video:true,labels:{rtl:false}};
+  for (const [hash,route,expected] of [
+    ['', '', true],
+    ['', '#/home', false],
+    ['', '#/feed/avatar?view=owner&from=favorites', false],
+    [undefined, '', false],
+    [undefined, '#/home', true],
+  ]) {
+    const location = new URL('http://localhost:8080/' + route);
+    const marker = {scope,name:'worker',key:file.key,generation:file.generation,homeFile:{...file,hash}};
+    const storage = {
+      getItem:key => key === 'hauau.privateGallery.connection.v1' ? JSON.stringify(marker) : null,
+      removeItem(){},
+    };
+    const checks = [];
+    const window = {addEventListener(){},hauauAvatarViewer:()=>viewer,
+      privateHomeAvatar:()=>route.startsWith('#/feed/') ? null : 'avatar',
+      hauauPrivateGalleryConnection:{resume(...args){checks.push(args);return true;}}};
+    vm.runInNewContext(script,{window,URL,location,SharedWorker:class {},
+      document:{addEventListener(){},getElementById:()=>({textContent:'{"options":{"projectId":"demo"}}'})},
+      sessionStorage:storage,localStorage:storage,performance:{getEntriesByType:()=>[{type:'reload'}],now:()=>0},
+      navigator:{onLine:true,vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'}});
+    assert.equal(checks.length,expected ? 1 : 0,location.href);
+    if (expected) {
+      assert.deepEqual(checks[0].slice(0,4),[scope,'worker',file.key,file.generation]);
+      assert.equal(checks[0][7],true,'request verification of the private Home file');
+    }
+    assert.equal(window.hauauPrivateGalleryStart.pending,expected);
+  }
+});
+
+test('a pending Safari Home transfer shares only the confirmed file with Flutter',async()=>{
+  const script=fs.readFileSync(require.resolve('../web/private-gallery-start.js'),'utf8');
+  const scope=JSON.stringify(['demo','owner',7,'avatar','v1']);
+  const file={scope,key:'clip',generation:'g1',video:true,labels:{rtl:false},hash:''};
+  const viewer=JSON.stringify({project:'demo',uid:'owner',login:7});
+  for (const action of ['grant','checking','revoked','deadline','login','source','miss','other browser']) {
+    let receive, timer, account=viewer;
+    const storage={getItem:k=>k==='hauau.privateGallery.connection.v1' ?
+      JSON.stringify({...file,name:'worker',homeFile:file}) : null,removeItem(){},setItem(){}};
+    const window={addEventListener(){},privateHomeAvatar:()=>'avatar',hauauAvatarViewer:()=>account,
+      hauauPrivateGalleryConnection:{transferring:action!=='other browser',end(){},owns:()=>true,
+        resume(...args){receive=args[4];return true;}}};
+    const document={addEventListener(){},getElementById:id=>id==='hauau-firebase-release'?
+      {textContent:'{"options":{"projectId":"demo"}}'}:null,
+      createElement:()=>({style:{},play:async()=>{},pause(){},remove(){},addEventListener(){}})};
+    vm.runInNewContext(script,{window,document,URL,AbortController,SharedWorker:class {},
+      location:new URL('http://localhost:8080/'),sessionStorage:storage,localStorage:storage,
+      setTimeout(fn,ms){assert.equal(ms,1128);return timer=fn;},clearTimeout(){timer=null;},navigator:{onLine:true},
+      performance:{now:()=>1372,getEntriesByType:()=>[{type:'reload'}]}});
+    const take=window.hauauPrivateGalleryStart.takeNeighbor;
+    const profile={isOwner:true,media:[{type:'video'}],confirmedKey:'clip',generation:'g1',state:'granted'};
+    const grant={url:'blob:verified',sourceRevision:'source',profile};
+    assert.equal(await take(viewer,'other','v1','source'),'');
+    let settled=false;
+    const result=take(viewer,'avatar','v1',action==='source'?'different':'source').then(r=>{settled=true;return r;});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(settled,action==='other browser',action);
+    if (action==='checking') {
+      receive({...grant,homeCheck:'checking'});
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(settled,false);
+      receive({...grant,homeCheck:'confirmed'});
+    } else if (action==='deadline') timer();
+    else if (action==='miss') receive({homeWaiting:true});
+    else if (action==='revoked') receive({stop:true});
+    else {
+      receive(grant);
+      if (action==='login') account=null;
+    }
+    assert.equal(await result,['grant','checking'].includes(action)?JSON.stringify(profile):'',action);
+    assert.ok(!timer);
+  }
+});
+
+test('Safari private Home transfer waits for moving frames and cancels the active callback on revocation',async t=>{
+  const script=fs.readFileSync(require.resolve('../web/private-gallery-start.js'),'utf8');
+  const card=fs.readFileSync(require.resolve('../web/guest-discovery-start.js'),'utf8');
+  const scope=JSON.stringify(['demo','owner',7,'avatar','v1']);
+  const file={scope,key:'clip',generation:'g1',video:true,labels:{rtl:false},hash:''};
+  for (const action of ['present','revoke','adopt','adopt Home alias','revoke after adoption','autoplay denied','render blocked']) await t.test(action,async()=>{
+    const location=new URL('http://localhost:8080/');
+    const denied=action==='autoplay denied';
+    const values=new Map([
+      ['hauau.privateGallery.connection.v1',JSON.stringify({...file,name:'worker',homeFile:file})],
+      ['private.video.'+scope+'.clip',JSON.stringify(['g1',2400,true])],
+    ]);
+    const storage={getItem:key=>values.get(key)??null,setItem:(key,v)=>values.set(key,v),removeItem:key=>values.delete(key)};
+    const frames=new Map(), cancelled=[], timers=new Map(), events={}, main={style:{opacity:''}}, marks=[];
+    let receive, serial=0, bitmaps=0, settled=false, revealed=0, adopted=0, playCalls=0;
+    const video={style:{opacity:''},duration:8,currentTime:0,readyState:4,paused:denied,seeking:false,
+      closest:()=>null,remove(){this.parentNode=null;},pause(){this.paused=true;},
+      async play(){
+        playCalls++;
+        if (denied) throw Object.assign(new Error('Autoplay denied'),{name:'NotAllowedError'});
+      },
+      addEventListener(name,fn){events[name]=fn;},
+      requestVideoFrameCallback(fn){frames.set(++serial,fn);return serial;},
+      cancelVideoFrameCallback(id){cancelled.push(id);frames.delete(id);}};
+    const panel={hidden:true,querySelector:()=>({replaceWith(el){assert.equal(el,video);el.parentNode=panel;}})};
+    const shell={isConnected:true,dataset:{privateHomeStart:'avatar'},remove(){this.isConnected=false;},
+      querySelector:selector=>selector==='main'?main:selector==='[data-guest-preview]'?panel:{},
+      setAttribute(){},dispatchEvent(){}};
+    const document={body:{},readyState:'complete',
+      getElementById:id=>id==='home-start'?shell:id==='home-intro'?{}:{textContent:'{"options":{"projectId":"demo"}}'},
+      createElement(tag){assert.equal(tag,'video');return video;}};
+    const window={addEventListener(){},privateHomeAvatar:()=>'avatar',
+      hauauAvatarViewer:()=>JSON.stringify({project:'demo',uid:'owner',login:7}),
+      hauauPrivateGalleryConnection:{transferring:true,end(){},owns:()=>true,
+        resume(...args){receive=args[4];return true;}},
+      hauauHeroMedia:{privatePaintBlocked:()=>action==='render blocked',reveal(element){if(element===video) revealed++;}},
+      hauauFeedControls:()=>({drawToolbar(){},drawCaption(){},drawRail(){}})};
+    class ResizeObserver {
+      constructor(fn){this.layout=fn;}
+      observe(slot){slot.layout=this.layout;}
+      disconnect(){}
+    }
+    const createImageBitmap=async()=>{bitmaps++;return {close(){}};};
+    vm.runInNewContext(card,{window,document:{getElementById:()=>null},createImageBitmap});
+    vm.runInNewContext(script,{window,document,URL,URLSearchParams,Event,AbortController,ResizeObserver,
+      setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);},
+      createImageBitmap,SharedWorker:class {},localStorage:storage,sessionStorage:storage,
+      location,performance:{now:()=>2320,getEntriesByType:()=>[{type:'reload'}],mark:name=>marks.push(name)},
+      navigator:{onLine:true,vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'}});
+    const start=window.hauauPrivateGalleryStart;
+    start.homeFrame.then(()=>{settled=true;});
+    receive({url:'blob:verified',homeCheck:'confirmed',profile:{isOwner:true,media:[{type:'video'}]}});
+    await new Promise(resolve=>setImmediate(resolve));
+    events.loadedmetadata();
+    assert.equal(video.currentTime,2.4);
+    if (denied) {
+      events.loadeddata?.();
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.ok(playCalls>0);
+      assert.equal(video.paused,true);
+      assert.equal(video.parentNode,panel);
+      assert.equal(video.src,'blob:verified');
+      assert.equal(panel.hidden,false);
+      assert.notEqual(video.style.opacity,'0');
+      assert.equal(main.style.opacity,'','show the paused original when Safari refuses autoplay');
+      assert.equal(revealed,1);
+      assert.equal(settled,true);
+      assert.equal(start.pending,false);
+      assert.equal(frames.size,0);
+      return;
+    }
+    assert.equal(panel.hidden,false,'the decoder must be able to receive compositor frames');
+    assert.equal(start.transferDecodeRemaining,1200);
+    function frame(mediaTime) {
+      assert.equal(frames.size,1);
+      const callback=frames.get(serial);
+      frames.delete(serial);
+      callback(0,{mediaTime});
+    }
+    async function stillWaiting() {
+      await Promise.resolve();
+      assert.equal(main.style.opacity,'0');
+      assert.equal(start.pending,true);
+      assert.equal(settled,false);
+      assert.equal(revealed+adopted+bitmaps,0);
+      assert.deepEqual(marks,[]);
+    }
+    await stillWaiting();
+    if (action==='render blocked') {
+      video.videoWidth=1080;
+      video.videoHeight=1920;
+      video.played={length:0,start:()=>2.4,end:()=>video.currentTime};
+      events.seeking();
+      assert.equal(timers.size,0);
+      events.playing();
+      video.currentTime=2.5;
+      events.timeupdate();
+      await stillWaiting();
+      video.played.length=1;
+      video.seeking=true;
+      events.timeupdate();
+      await stillWaiting();
+      video.seeking=false;
+      events.playing();
+      events.timeupdate();
+      await stillWaiting();
+      video.currentTime=2.55;
+      assert.deepEqual([...timers.values()],[20]);
+      const sample=timers.keys().next().value;
+      timers.delete(sample);
+      sample();
+      await Promise.resolve();
+      assert.equal(timers.size,0);
+      assert.equal(revealed,1);
+      assert.equal(settled,true);
+      assert.equal(frames.size,0);
+      assert.equal(main.style.opacity,'');
+      return;
+    }
+    video.seeking=true;
+    frame(0);
+    video.seeking=false;
+    frame(2.4);
+    await stillWaiting();
+    video.currentTime=2.46;
+    frame(2.4);
+    await stillWaiting();
+    if (action!=='present') {
+      const id=serial, late=frames.get(id);
+      if (action==='revoke') receive({stop:true});
+      else {
+        const slot={isConnected:true,clientWidth:320,clientHeight:640,
+          append(el){assert.equal(el,video);el.parentNode=this;}};
+        const mounted=start.mount(slot,scope,file.key,file.generation,'blob:verified',true,{},()=>{},()=>assert.fail(),()=>{
+          assert.equal(video.style.opacity,'','onFrame must receive the visible player');
+          adopted++;
+        });
+        slot.layout();
+        assert.equal(video.style.opacity,'0','the adopted player must not expose the seek target');
+        if (action==='adopt Home alias') location.hash='#/home';
+        if (action==='revoke after adoption') {
+          const delayed=frames.get(serial);
+          receive({stop:true});
+          delayed(0,{mediaTime:2.48});
+          frames.get(serial)?.(0,{mediaTime:2.52});
+          mounted(true);
+          await Promise.resolve();
+          assert.equal(revealed+adopted,0);
+          assert.equal(video.paused,true);
+          assert.equal(video.parentNode,null);
+          assert.equal(frames.size,0);
+          assert.equal(settled,true);
+          mounted();
+          return;
+        }
+      }
+      assert.deepEqual(cancelled,[id]);
+      late(1,{mediaTime:2.44});
+      await Promise.resolve();
+      assert.equal(revealed+adopted+bitmaps,0);
+      assert.deepEqual(marks,[]);
+      assert.equal(main.style.opacity,'0');
+      if (action==='revoke') {
+        assert.equal(frames.size,0);
+        assert.equal(shell.isConnected,false);
+        assert.equal(video.paused,true);
+        assert.equal(settled,true,'revocation unblocks startup without showing the video');
+        return;
+      }
+      frame(2.44);
+      assert.equal(video.style.opacity,'0');
+      frame(2.44);
+      await stillWaiting();
+      assert.equal(video.style.opacity,'0','a repeated media timestamp cannot reveal the player');
+    }
+    frame(2.48);
+    await Promise.resolve();
+    assert.equal(bitmaps,0);
+    assert.equal(frames.size,0);
+    assert.equal(settled,true);
+    assert.equal(start.pending,false);
+    assert.equal(revealed,action==='present'?1:0);
+    assert.equal(adopted,action.startsWith('adopt')?1:0);
+    if (adopted) assert.ok(video.parentNode && !video.paused);
+    if (action==='present') {
+      assert.equal(main.style.opacity,'');
+      assert.deepEqual(marks,['hauau-private-gallery-ready']);
+    } else assert.equal(video.style.opacity,'','only forward motion reveals the adopted player');
+  });
+});
+
 test('Home lookahead can resume the same private file after reload without replacing another scope', async () => {
   const viewer = {project:'demo', uid:'member', login:7};
   const scope = JSON.stringify(['demo','member',7,'private','v1']);
@@ -404,9 +674,15 @@ test('public Home checks its private worker during reload and hands the exact li
   const hint = {scope, name:'worker', key:'clip', generation:'g1', protocol:3};
   const profile = {state:'granted',isOwner:true,media:[{key:'clip',type:'video'}],
     version:'v1',confirmedKey:'clip',generation:'g1'};
-  for (const change of ['none','revision','source','blocked','account','file','route']) {
+  for (const [hash,safari,change] of [
+    ...['none','revision','source','blocked','account','file','route'].map(change=>['#/home',false,change]),
+    ['',true,'none'],['#/',true,'none'],['',true,'route'],['',true,'account'],
+    ['',true,'login'],['',true,'private'],['',false,'skip'],['#/explore',true,'skip']
+  ]) {
     let reply, checks=0, releases=0, account=viewer;
-    const window = {addEventListener(){},hauauAvatarViewer:()=>account,
+    let login=viewer, selected=null;
+    const window = {addEventListener(){},hauauAvatarViewer:()=>account,privateHomeAvatar:()=>selected,
+      memberHomeLogin:()=>['','#/','#/home'].includes(location.hash) ? login : '',
       hauauPrivateGalleryConnection:{
         owns:()=>true,end:()=>{releases++;},
         resume(received,name,key,generation,send,neighbor) {
@@ -418,15 +694,19 @@ test('public Home checks its private worker during reload and hands the exact li
       }};
     const storage = {getItem:key=>key==='hauau.privateGallery.connection.v1'?JSON.stringify(hint):null,
       removeItem(){},setItem(){throw Error('warm check must not write');}};
-    const location = {hash:'#/home',origin:'https://demo.test'};
-    vm.runInNewContext(script,{window,URL,location,document:{getElementById:()=>({textContent:'{"options":{"projectId":"demo"}}'})},
+    const location = {hash,origin:'https://demo.test'};
+    vm.runInNewContext(script,{window,URL,location,avatarPlayback:{desktopSafari:safari},
+      document:{getElementById:()=>({textContent:'{"options":{"projectId":"demo"}}'})},
       performance:{getEntriesByType:()=>[{type:'reload'}]},navigator:{onLine:true},SharedWorker:class {},
       localStorage:storage,sessionStorage:storage,setTimeout,clearTimeout});
+    if (change==='skip') { assert.equal(checks,0); continue; }
     assert.equal(checks,1);
     const take = window.hauauPrivateGalleryStart.takeNeighbor;
     assert.equal(await take(viewer,'other','v1','src'),'');
     const pending = take(viewer,'private','v1','src');
     if (change==='account') account = null;
+    if (change==='login') login = '';
+    if (change==='private') selected = 'other';
     if (change==='route') location.hash = '#/avatar-list';
     reply(change==='blocked' ? {stop:true} : {profile:{...profile,
       version:change==='revision'?'v2':'v1',generation:change==='file'?'g2':'g1'},
@@ -541,6 +821,11 @@ test('Home transfers a continuously authorized file before the background genera
   assert.equal(replies.at(-1).stop,true);
   checks[1](profile,'s1');
   assert.equal(replies.length,2,'a late Storage response cannot reopen the card');
+  let cached;
+  next({key:file.key,generation:file.generation},[{postMessage:value=>{cached=value;}}]);
+  assert.equal(cached,null,'a revoked file no longer belongs to the live cache');
+  // A new foreground grant can supply the file again after a revocation.
+  next({...file,mime:'video/mp4',bytes:new Uint8Array([0])},[{postMessage(){}}]);
   next({resume:{...file,home:true,reportHomeMiss:true}});
   assert.equal(replies.length,3);
   assert.equal(replies.at(-1).homeWaiting,true,'let Home start immediately while waiting for a new grant');

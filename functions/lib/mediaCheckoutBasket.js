@@ -86,7 +86,7 @@ function authorize(basket, uid, token) {
 function childData(b, g) {
     return { action: b.source === 'campaign' ? 'start' : b.uid ? 'startAvatarCart' : 'startAvatarGuest',
         method: 'stripe', campaignId: b.campaignId, items: g.indexes.map(i => b.items[i]), origin: b.origin, requestId: g.requestId,
-        confirmRepeat: b.confirmRepeat, expectedTotal: g.total };
+        ...(b.source === 'campaign' ? { repeatConfirmations: b.repeatConfirmations } : { confirmRepeat: b.confirmRepeat }), expectedTotal: g.total };
 }
 async function groupItems(items, uid, campaignId) {
     const grouped = new Map(), free = [];
@@ -150,7 +150,7 @@ async function groupItems(items, uid, campaignId) {
     return { groups, requiresEuro };
 }
 async function checkoutBasket(uid, data, client, ip, origin, start) {
-    var _a, _b, _c, _d, _e, _f, _g;
+    var _a, _b, _c, _d, _e, _f;
     const token = (_a = data.resumeToken) !== null && _a !== void 0 ? _a : data.guestToken;
     let id, basket;
     if (data.action === 'basketStart' || data.action === 'basketQuote') {
@@ -171,8 +171,12 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
             Object.entries(totals).some(([currency, n]) => !(/^[a-z]{3}$/).test(currency) || typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0))
             throw invalid('Ungültige Währungssummen.');
         const ordered = Object.keys(totals).sort().map(c => [c, totals[c]]);
-        const signature = (0, mediaPricing_1.mediaKey)([source, (_b = data.campaignId) !== null && _b !== void 0 ? _b : '', JSON.stringify(items), JSON.stringify(ordered), String(data.confirmRepeat === true)]);
-        id = (0, mediaPricing_1.mediaKey)(['media-basket-v1', uid !== null && uid !== void 0 ? uid : 'guest', (_c = data.requestId) !== null && _c !== void 0 ? _c : 'quote']);
+        // Confirmation retries belong to the same attempt. Keep the legacy flag
+        // in the signature for existing baskets only, never as campaign consent.
+        const signatureFor = (flag) => { var _a; return (0, mediaPricing_1.mediaKey)([source, (_a = data.campaignId) !== null && _a !== void 0 ? _a : '', JSON.stringify(items), JSON.stringify(ordered), String(flag)]); };
+        const confirmRepeat = source === 'avatars' && data.confirmRepeat === true;
+        const signature = signatureFor(confirmRepeat);
+        id = (0, mediaPricing_1.mediaKey)(['media-basket-v1', uid !== null && uid !== void 0 ? uid : 'guest', (_b = data.requestId) !== null && _b !== void 0 ? _b : 'quote']);
         const ref = db().collection('mediaCheckoutBaskets').doc(id);
         basket = quoting ? undefined : (await ref.get()).data();
         const verifyQuote = async () => {
@@ -200,12 +204,13 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
         if (quoting)
             return verifyQuote();
         const initialize = async () => {
-            var _a;
+            var _a, _b;
             const price = await verifyQuote();
             if (price.reference && !data.quoteId)
                 throw new https_1.HttpsError('failed-precondition', 'Bitte den umgerechneten Gesamtpreis bestätigen.', { reason: 'quote_changed' });
             const planned = { source, uid: uid !== null && uid !== void 0 ? uid : null, items, signature, campaignId: (_a = data.campaignId) !== null && _a !== void 0 ? _a : null, tokenHash: key(token) ? digest(token) : null,
-                origin: (0, sellerOnboarding_1.appOrigin)(data.origin, origin), confirmRepeat: data.confirmRepeat === true, createdAt: Date.now(), groups: [], price };
+                origin: (0, sellerOnboarding_1.appOrigin)(data.origin, origin), confirmRepeat, createdAt: Date.now(), groups: [], price,
+                ...(source === 'campaign' && { repeatConfirmations: (_b = data.repeatConfirmations) !== null && _b !== void 0 ? _b : [] }) };
             const indexes = items.map((_, i) => i), total = price.chargeTotalMinor, requestId = (0, node_crypto_1.randomUUID)();
             const child = childData(planned, { indexes, total, requestId });
             const quote = await start(uid, child, client, ip, planned.origin, { id, price, quoteOnly: true });
@@ -232,8 +237,12 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
             }
         }
         authorize(basket, uid, token);
-        if (basket.signature !== signature || basket.price && data.chargeCurrency && basket.price.chargeCurrency !== data.chargeCurrency)
+        const legacy = source === 'campaign' && basket.confirmRepeat && basket.signature === signatureFor(true);
+        if (!legacy && basket.signature !== signature || basket.price && data.chargeCurrency && basket.price.chargeCurrency !== data.chargeCurrency)
             throw changed();
+        // A newer purchase may have appeared after the preview, before reservation.
+        if (source === 'campaign' && data.repeatConfirmations)
+            basket = { ...basket, repeatConfirmations: data.repeatConfirmations };
     }
     else {
         if (data.action !== 'basketNext' || !key(data.basket))
@@ -258,7 +267,7 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
             if (!state && Date.now() - basket.createdAt >= 86400000)
                 return { ...result, state: 'expired' };
             try {
-                const next = await start((_d = basket.uid) !== null && _d !== void 0 ? _d : undefined, childData(basket, g), client, ip, basket.origin, { id, snapshot: g.snapshot, price: basket.price });
+                const next = await start((_c = basket.uid) !== null && _c !== void 0 ? _c : undefined, childData(basket, g), client, ip, basket.origin, { id, snapshot: g.snapshot, price: basket.price });
                 if ('url' in next)
                     return { ...result, state: 'open', order: g.order, session: next.session, url: next.url, purchasePage: base + 'order=' + g.order };
                 if (!('ok' in next) || !next.ok)
@@ -266,12 +275,12 @@ async function checkoutBasket(uid, data, client, ip, origin, start) {
             }
             catch (error) {
                 const e = error;
-                if (((_e = e.details) === null || _e === void 0 ? void 0 : _e.reason) === 'checkout_expired')
+                if (((_d = e.details) === null || _d === void 0 ? void 0 : _d.reason) === 'checkout_expired')
                     return { ...result, state: 'expired', ...(0, mediaCardAuthentication_1.declinedMediaReason)((await order.get()).get('reason')) };
-                if (((_f = e.details) === null || _f === void 0 ? void 0 : _f.reason) === 'music_refund' || (await order.get()).get('state') === 'review')
+                if (((_e = e.details) === null || _e === void 0 ? void 0 : _e.reason) === 'music_refund' || (await order.get()).get('state') === 'review')
                     return { ...result, state: 'review' };
                 // Previous purchases are durable even when a remaining offer has changed.
-                if (paidOrders.length && ['failed-precondition', 'not-found', 'already-exists', 'permission-denied'].includes((_g = e.code) !== null && _g !== void 0 ? _g : '')) {
+                if (paidOrders.length && ['failed-precondition', 'not-found', 'already-exists', 'permission-denied'].includes((_f = e.code) !== null && _f !== void 0 ? _f : '')) {
                     const stopped = await db().runTransaction(async (tx) => {
                         if ((await tx.get(order)).exists)
                             return false;

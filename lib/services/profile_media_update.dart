@@ -2,6 +2,28 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../models/profile_media.dart';
 
+String? dynamicsVideoUrl(Map? data) =>
+    (data?['idleVideoUrl'] ?? data?['video_url']) as String?;
+
+const dynamicsOutputs = [
+  'generationRequestId',
+  'idleVideoUrl',
+  'video_url',
+  'idleChunk1Url',
+  'idleChunk2Url',
+  'idleChunk3Url',
+  'heroImageChunkUrl',
+  'framesZipUrl',
+  'latentsUrl',
+  'generatedAt',
+];
+
+Map<String, dynamic> resetDynamicsFields(String id) => {
+  for (final field in dynamicsOutputs)
+    'dynamics.$id.$field': FieldValue.delete(),
+  'dynamics.$id.status': 'pending',
+};
+
 typedef ProfileMediaUpdate = ({
   ProfileMedia media,
   Map<String, dynamic> training,
@@ -24,7 +46,7 @@ ProfileMediaUpdate profileMediaUpdate(
   if (video &&
       retrain &&
       previousSelection == null &&
-      data['dynamics']?['basic']?['video_url'] != null) {
+      dynamicsVideoUrl(data['dynamics']?['basic']) != null) {
     media.hero = null;
   }
   final resetDynamics =
@@ -44,11 +66,11 @@ ProfileMediaUpdate profileMediaUpdate(
       training['heroVideoUrl'] = media.hero;
     }
     if (resetDynamics) {
-      if (data['dynamics']?['basic']?['video_url'] != confirmedDynamicsUrl) {
+      if (dynamicsVideoUrl(data['dynamics']?['basic']) !=
+          confirmedDynamicsUrl) {
         throw StateError('Basic Dynamics video changed');
       }
-      update['dynamics.basic.video_url'] = FieldValue.delete();
-      update['dynamics.basic.status'] = 'pending';
+      update.addAll(resetDynamicsFields('basic'));
     }
   } else {
     update['imageUrls'] = media.urls;

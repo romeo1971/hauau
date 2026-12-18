@@ -43,9 +43,12 @@ class MemoryOperationsTest(unittest.TestCase):
 
     def test_embedding_diagnostic_requires_a_verified_admin(self):
         from fastapi import HTTPException
-        auth = Mock(InvalidIdTokenError=ValueError)
+        auth = Mock(InvalidIdTokenError=ValueError, UserNotFoundError=LookupError, UserDisabledError=PermissionError)
+        db = Mock()
+        db.collection.return_value.document.return_value.get.return_value.exists = False
+        auth.get_user.return_value = SimpleNamespace(custom_claims={"isAdmin": True}, disabled=False)
         scope = handlers({"verified_firebase_token", "authorize_diagnostics"},
-                         {"FIREBASE_AVAILABLE":True, "auth":auth, "Request":object, "HTTPException":HTTPException})
+                         {"FIREBASE_AVAILABLE":True, "auth":auth, "db":db, "Request":object, "HTTPException":HTTPException})
         check = scope["authorize_diagnostics"]
         for headers, token, error in [({}, {}, 401), ({"Authorization":"Bearer fixture"}, {}, 403)]:
             auth.verify_id_token.return_value = token
@@ -53,7 +56,16 @@ class MemoryOperationsTest(unittest.TestCase):
                 check(SimpleNamespace(headers=headers))
             self.assertEqual(result.exception.status_code, error)
         auth.verify_id_token.return_value = {"uid":"operator", "isAdmin":True}
-        check(SimpleNamespace(headers={"Authorization":"Bearer fixture"}))
+        request = SimpleNamespace(headers={"Authorization":"Bearer fixture"})
+        check(request)
+        auth.verify_id_token.assert_called_with("fixture", check_revoked=True)
+        auth.get_user.return_value.custom_claims = {}
+        with self.assertRaises(HTTPException):
+            check(request)
+        auth.get_user.return_value.custom_claims = {"isAdmin": True}
+        db.collection.return_value.document.return_value.get.return_value.exists = True
+        with self.assertRaises(HTTPException):
+            check(request)
         endpoint = next(item for item in ast.parse(SOURCE.read_text()).body if getattr(item, "name", "") == "debug_embedding")
         self.assertIn("Depends(authorize_diagnostics)", ast.unparse(endpoint.decorator_list[0]))
 
@@ -77,12 +89,13 @@ class MemoryOperationsTest(unittest.TestCase):
                 raise AssertionError("summary test timed out")
             return {"summary":"fixture summary", "sentiments":[], "topics":[]}
         build, upsert = Mock(side_effect=generate), Mock(side_effect=[RuntimeError("fixture"), None])
-        scope = handlers({"_maybe_generate_yesterday_summary", "_yyyymmdd", "_utc_midnight"}, {
+        scope = handlers({"_write_reviewed_vector", "_chat_vector_access", "_maybe_generate_yesterday_summary", "_yyyymmdd", "_utc_midnight"}, {
             "db":db, "firestore":firestore, "FIREBASE_AVAILABLE":True, "datetime":datetime, "timezone":timezone,
             "timedelta":timedelta, "time":time, "uuid":uuid, "logger":logging.getLogger(__name__),
             "can_read_avatar":can_read_avatar, "_build_day_summary_with_llm":build, "_create_embeddings_with_timeout":lambda *a, **kw: ([[1.0]], 1),
             "EMBEDDING_MODEL":"fixture", "PINECONE_CLOUD":"fixture", "PINECONE_REGION":"fixture", "pc":None,
-            "_pinecone_index_for":lambda *args: "fixture", "ensure_index_exists":lambda **kw:None, "upsert_vector":upsert})
+            "_pinecone_index_for":lambda *args: "fixture", "ensure_index_exists":lambda **kw:None,
+            "upsert_vector":upsert, "delete_by_filter":Mock()})
         run = scope["_maybe_generate_yesterday_summary"]
         with ThreadPoolExecutor() as pool:
             first = pool.submit(run, uid, aid)

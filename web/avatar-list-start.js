@@ -1139,7 +1139,7 @@
   let currentLabels = null;
   const labelKeys = [...(listTemplate.innerHTML + homeTemplate.innerHTML + document.getElementById('home-empty').innerHTML + nav.innerHTML).matchAll(/data-label="([^"]+)"/g)].map(m => m[1]);
   labelKeys.push('navigation.menu', 'avatars.setup.next', 'access.openAvatar', 'feed.public', 'feed.private');
-  labelKeys.push('avatars.details.prevPageTooltip','avatars.details.nextPageTooltip');
+  labelKeys.push('avatars.details.prevPageTooltip','avatars.details.nextPageTooltip','favorites.empty');
   labelKeys.push('creatorLanding.heading', 'campaign.offers', 'profile', 'avatars.setup.back',
     'profile.personalData', 'profile.edit', 'menu.paymentMethods', 'avatars.details.birthDateLabel',
     'profile.sellerDisconnected', 'profile.sellerConnected', 'seller.continue', 'seller.reconnectNotice', 'seller.confirmFees', 'seller.connect');
@@ -1396,7 +1396,7 @@
           const checkpoint = avatarPlayback.key(scope.project, visit, owner);
           const entry = json(storage('sessionStorage', checkpoint) || storage('localStorage', checkpoint));
           if (entry?.account === owner && entry.until > Date.now() && entry.selected === id && entry.thumb?.url === url &&
-              entry.thumb.revision === entry.revision && /^data:image\/(webp|jpeg);base64,/.test(entry.thumb.frame)) {
+              entry.thumb.revision === entry.revision && /^data:image\/(webp|png|jpeg);base64,/.test(entry.thumb.frame)) {
             source = entry.thumb.frame;
             break;
           }
@@ -1557,7 +1557,8 @@
     }
     if (favoriteReload.requestFavoritePage && favoriteReload.favorites.pages === 0) {
       const empty = document.createElement('p');
-      empty.textContent = 'Noch keine Favoriten';
+      empty.dataset.label = 'favorites.empty';
+      empty.textContent = currentLabels?.labels[empty.dataset.label] || '';
       panel.append(empty);
     }
     main.append(panel);

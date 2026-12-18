@@ -890,10 +890,35 @@ el('accountErasure').append(button('Konto prüfen',async()=>{
     if(result.state==='done')b.remove();
   }));
 }));
-adminSession(async (user,current)=>{
+let adminRights;
+let checkingRights;
+function verifyAdminRights(){
+  const saved=adminRights;
+  if(!saved||checkingRights||document.hidden)return;
+  checkingRights=saved.user.getIdTokenResult(true).then(async token=>{
+    if(adminRights!==saved)return;
+    const {role}=await call('role');
+    if(adminRights!==saved)return;
+    if(role!==saved.role || (role==='principal'||token.claims.isAdmin===true)!==saved.platformAdmin){
+      clearAdminSession();
+      location.reload();
+    }
+  }).catch(()=>{
+    if(adminRights!==saved)return;
+    clearAdminSession();
+    status(shopLabels['auth.errorNetworkFailed']);
+    el('status').append(button(shopLabels['campaignShop.retryTranslation'],()=>location.reload()));
+  }).finally(()=>{checkingRights=null;});
+}
+document.addEventListener('visibilitychange',verifyAdminRights);
+window.addEventListener('pageshow',event=>{if(event.persisted)verifyAdminRights();});
+adminSession(async (user,authenticated)=>{
+  let rights;
+  const current=()=>authenticated()&&(!rights || rights===adminRights);
   const {role}=await call('role');if(!current())return;
-  const platformAdmin=role==='principal'||(await user.getIdTokenResult()).claims.isAdmin===true;
+  const platformAdmin=role==='principal'||(await user.getIdTokenResult(true)).claims.isAdmin===true;
   if(!current())return;
+  rights=adminRights={user,role,platformAdmin};
   el('appoint').closest('.block').hidden=role!=='principal';
   if(role==='none' && platformAdmin){
     currentUser=user.uid;
@@ -932,7 +957,11 @@ adminSession(async (user,current)=>{
       showPreview(back.design||page(true),draftMedia.seats(count),count,back);
     }
   }
-},shopLabels,()=>{
+},shopLabels,clearAdminSession,verifyAdminRights);
+
+function clearAdminSession(){
+  adminRights=undefined;
+  el('desk').hidden=true;el('menuToggle').hidden=true;el('adminLabel').hidden=true;
   currentUser=undefined;ghostSession=null;el('userView').hidden=true;el('userView').onclick=null;
   el('timelinePackage').hidden=true;el('timelinePriceForm').reset();timelinePriceVersion=undefined;
   el('ghostAvatar').replaceChildren();el('ghostLabels').replaceChildren();
@@ -943,4 +972,4 @@ adminSession(async (user,current)=>{
   chatAdStats.reset();
   curator.resetPreview();clips.reset();connections.reset();
   for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
-});
+}

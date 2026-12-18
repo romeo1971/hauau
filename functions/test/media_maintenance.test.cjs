@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {attachVideoPoster, mediaDocuments, needsVideoPoster, repairDocumentThumbs,
+const {attachVideoPoster, mediaDocuments, needsVideoPoster, publishImageThumbnail, repairDocumentThumbs,
   repairOriginalName, repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged} = require('../lib/mediaMaintenance');
 
 const base = 'avatars/avatar';
@@ -239,6 +239,67 @@ test('rotated video URL placeholders accept actual posters and a concurrent crop
     assert.deepEqual(f.rows.get(path).data, changed);
   }
 });
+
+for (const state of ['success','deleted','manual crop','signing failed','create conflict',
+  'replaced object','unknown generation','lost commit reply','retry after commit']) {
+  test('image thumbnail cleanup respects the upload generation and commit state: '+state, async()=>{
+    const f=fixture(), path=base+'/images/photo', jpeg=Buffer.from('encoded jpeg');
+    f.put(path,{url:'original'});
+    const row=f.ref(path).get();
+    const actions=[];
+    let dest;
+    const bucket={file(name) {
+      assert.match(name,/^avatars\/avatar\/images\/thumbs\/photo_[0-9a-f-]{36}\.jpg$/);
+      dest=name;
+      return {
+        metadata:{},
+        async save(bytes,options) {
+          assert.equal(bytes,jpeg);
+          assert.deepEqual(options.preconditionOpts,{ifGenerationMatch:0});
+          assert.equal(options.contentType,'image/jpeg');
+          assert.equal(options.metadata.cacheControl,'public,max-age=31536000,immutable');
+          if(state==='create conflict')throw Error('already exists');
+          if(state!=='unknown generation')this.metadata.generation='1001';
+          actions.push('saved');
+        },
+        async getSignedUrl() {
+          if(state==='signing failed')throw Error('signing failed');
+          return [signed(name)];
+        },
+        async delete(options) {
+          assert.deepEqual(options,{ifGenerationMatch:'1001',ignoreNotFound:true});
+          if(state==='replaced object')throw Object.assign(Error('generation mismatch'),{code:412});
+          actions.push('removed');
+        },
+      };
+    }};
+    if(state==='deleted')f.race(()=>f.rows.delete(path));
+    if(['manual crop','replaced object','unknown generation'].includes(state)){
+      f.race(()=>f.put(path,{thumbUrl:'manual'}));
+    }
+    if(['lost commit reply','retry after commit'].includes(state)){
+      const commit=row.ref.firestore.runTransaction;
+      row.ref.firestore.runTransaction=async callback=>{
+        await commit(callback);
+        if(state==='lost commit reply')throw Error('lost commit reply');
+        return commit(callback);
+      };
+    }
+    const result=publishImageThumbnail(row,bucket,jpeg,9/16);
+    if(state==='create conflict')await assert.rejects(result,/already exists/);
+    else if(state==='signing failed')await assert.rejects(result,/signing failed/);
+    else if(state==='replaced object')await assert.rejects(result,{code:412});
+    else if(state==='lost commit reply')await assert.rejects(result,/lost commit reply/);
+    else assert.equal(await result,state==='success');
+    assert.deepEqual(actions,state==='create conflict'?[]:
+      ['deleted','manual crop','signing failed'].includes(state)?['saved','removed']:['saved']);
+    if(['success','lost commit reply','retry after commit'].includes(state)){
+      assert.deepEqual(f.rows.get(path).data,{url:'original',thumbUrl:signed(dest),aspectRatio:9/16});
+    }
+    if(state==='manual crop')assert.equal(f.rows.get(path).data.thumbUrl,'manual');
+    if(state==='deleted')assert.equal(f.rows.has(path),false);
+  });
+}
 
 test('dimension repair updates its inspected source and preserves the aspect ratio of a concurrent trim', async () => {
   const f = fixture(), path = base + '/videos/id';

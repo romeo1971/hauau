@@ -57,18 +57,13 @@ if env_path.exists():
     logger.info(f"✅ .env geladen: {env_path}")
 
 
-def get_voice_id_from_firebase(agent_id: str) -> Optional[str]:
-    """
-    Holt elevenVoiceId aus Firebase für gegebene agent_id.
-    
-    Firebase Struktur:
-    avatars/{id}/training/voice/elevenVoiceId
-    avatars/{id}/training/voice/cloneVoiceId
-    """
+def get_voice_id_from_firebase(agent_id: str, room: str, participant) -> Optional[str]:
+    if __package__:
+        from .app.voice_room import verified_config
+    else:
+        from app.voice_room import verified_config
     if not FIREBASE_AVAILABLE:
-        logger.warning("Firebase nicht verfügbar - nutze DEFAULT_VOICE_ID")
-        return None
-    
+        raise PermissionError("Voice authorization unavailable")
     try:
         # Initialize Firebase (falls noch nicht)
         if not firebase_admin._apps:
@@ -81,29 +76,9 @@ def get_voice_id_from_firebase(agent_id: str) -> Optional[str]:
                 firebase_admin.initialize_app()
         
         db = firestore.client()
-        
-        # Suche Avatar mit liveAvatar.agentId == agent_id
-        avatars_ref = db.collection('avatars')
-        query = avatars_ref.where('liveAvatar.agentId', '==', agent_id).limit(1)
-        docs = query.stream()
-        
-        for doc in docs:
-            data = doc.to_dict()
-            voice_data = data.get('training', {}).get('voice', {})
-            
-            # Priorität: cloneVoiceId > elevenVoiceId
-            voice_id = voice_data.get('cloneVoiceId') or voice_data.get('elevenVoiceId')
-            
-            if voice_id and voice_id != '__CLONE__':
-                logger.info(f"✅ Voice ID aus Firebase: {voice_id} für Agent: {agent_id}")
-                return voice_id.strip()
-        
-        logger.warning(f"⚠️ Kein Avatar mit agent_id={agent_id} gefunden in Firebase")
-        return None
-        
-    except Exception as e:
-        logger.error(f"❌ Firebase Voice ID Fehler: {e}")
-        return None
+        return verified_config(db, room, participant, agent_id)["voice_id"]
+    except Exception:
+        raise PermissionError("Voice authorization unavailable") from None
 
 
 async def entrypoint(ctx: JobContext):
@@ -111,10 +86,7 @@ async def entrypoint(ctx: JobContext):
     LiveKit Agent Entrypoint - wird vom Orchestrator gestartet.
     """
     await ctx.connect()
-    logger.info(f"🚀 Agent connected to room: {ctx.room.name}")
-    
-    # Warte auf Participant
-    await ctx.wait_for_participant()
+    participant = await ctx.wait_for_participant()
     logger.info(f"✅ Participant joined")
     
     # Credentials validieren
@@ -135,10 +107,8 @@ async def entrypoint(ctx: JobContext):
         logger.error("❌ BITHUMAN_AGENT_ID fehlt!")
         raise ValueError("BITHUMAN_AGENT_ID muss gesetzt sein")
     
-    logger.info(f"🤖 Using BitHuman Agent ID: {agent_id}")
-    
-    # Voice ID aus Firebase holen
-    voice_id = get_voice_id_from_firebase(agent_id)
+    import asyncio
+    voice_id = await asyncio.to_thread(get_voice_id_from_firebase, agent_id, ctx.room.name, participant)
     if not voice_id:
         # Fallback zu DEFAULT
         voice_id = os.getenv("ELEVEN_DEFAULT_VOICE_ID", "").strip()
@@ -146,7 +116,7 @@ async def entrypoint(ctx: JobContext):
             logger.error("❌ Keine Voice ID gefunden (weder Firebase noch DEFAULT)!")
             raise ValueError("Voice ID fehlt - Agent kann nicht starten")
     
-    logger.info(f"🎤 Using ElevenLabs Voice ID: {voice_id}")
+
     
     # BitHuman Avatar Session initialisieren
     try:

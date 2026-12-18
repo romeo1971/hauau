@@ -94,10 +94,28 @@ test('GHOST on an existing owner avatar, private review, zero-euro redemption an
     const start=(a)=>startGhostCash(stripe,buyerId,email,a,origin);
     await assert.rejects(start({...args,deliveryConsent:false}));
     await assert.rejects(start({...args,expectedCents:100}));
+    const guard=db.doc('creditPackageOrders/'+buyerId);
+    await guard.set({deletionUntil:Date.now()+60000});
+    await assert.rejects(start(args),{code:'failed-precondition'});
+    assert.equal(sessions.size,0);
+    await guard.delete();
     const reserve=await Promise.all([start(args),start(args)]);
     assert.equal(reserve[0].order,reserve[1].order);
     await assert.rejects(redeemWhiteLabel(buyerId,d));
     const order=db.doc('ghostCashOrders/'+reserve[0].order),sid=(await order.get()).get('session');
+    // The provider search misses a session while another callback binds it.
+    const listing=stripe.checkout.sessions.list;
+    await order.update({session:admin.firestore.FieldValue.delete(),expires:Math.floor(Date.now()/1000)+1200});
+    stripe.checkout.sessions.list=async function*(){await order.update({session:sid});};
+    try {
+      assert.equal((await start(args)).order,order.id);
+      assert.equal((await order.get()).get('state'),'pending');
+      assert.equal(sessions.size,1);
+    } finally {stripe.checkout.sessions.list=listing;}
+    const {prepareAccountDeletion}=require('../lib/avatarDeletion');
+    const deletion={auth:{uid:buyerId,token:{firebase:{sign_in_provider:'password'}}},data:{uid:buyerId}};
+    await assert.rejects(prepareAccountDeletion.run(deletion),{code:'failed-precondition'});
+    assert.equal((await guard.get()).get('deletionGuard'),undefined);
     const r=sessions.get(sid);
     Object.assign(r,{automatic_tax:{enabled:true,status:'complete',liability:{type:'self'}},customer_details:{name:'Test Buyer',address:{country:'DE',city:'Berlin'}}});
     r.total_details.amount_tax=64;r.total_details.breakdown={taxes:[{amount:64,rate:{percentage:19}}]};

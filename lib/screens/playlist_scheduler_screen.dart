@@ -19,7 +19,12 @@ import 'package:intl/intl.dart';
 
 class PlaylistSchedulerScreen extends StatefulWidget {
   final Playlist playlist;
-  const PlaylistSchedulerScreen({super.key, required this.playlist});
+  final PlaylistService? service;
+  const PlaylistSchedulerScreen({
+    super.key,
+    required this.playlist,
+    this.service,
+  });
 
   @override
   State<PlaylistSchedulerScreen> createState() =>
@@ -29,8 +34,8 @@ class PlaylistSchedulerScreen extends StatefulWidget {
 class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
   late TextEditingController _name;
   late TextEditingController _highlightTag;
-  final _svc = PlaylistService();
-  final _mediaSvc = MediaService();
+  late final _svc = widget.service ?? PlaylistService();
+  late final _mediaSvc = MediaService();
   List<PlaylistItem> _items = [];
   Map<String, AvatarMedia> _mediaMap = {};
   bool _saving = false; // verhindert doppelte Saves/Races beim Navigieren
@@ -43,6 +48,9 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
 
   // Auto-Save Debounce
   Timer? _autoSaveTimer;
+  Map<String, dynamic>? _autoDraft;
+  Future<void>? _autoWrite;
+  bool _autoSaving = false;
 
   // Weekly Schedule State: Map<Weekday, Set<TimeSlot>>
   final Map<int, Set<TimeSlot>> _weeklySchedule = {};
@@ -424,6 +432,17 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
     _load();
   }
 
+  @override
+  void dispose() {
+    _autoSaveTimer?.cancel();
+    _name.dispose();
+    _highlightTag.dispose();
+    _tgActiveDays.dispose();
+    _tgNewUserDays.dispose();
+    _tgPriority.dispose();
+    super.dispose();
+  }
+
   Future<void> _load() async {
     final visit = AvatarSectionSession.lookup(widget.playlist.avatarId);
     final items = await _svc.listItems(
@@ -601,9 +620,10 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
           ),
         )
         .toList();
+    // Historical days without slots are all-day entries on the server.
+    // Keep them in the change comparison until the day itself is removed.
     final special =
         _specialDaySlots.entries
-            .where((e) => e.value.isNotEmpty)
             .map(
               (e) => SpecialSchedule(
                 startDate: e.key.millisecondsSinceEpoch,
@@ -651,6 +671,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
 
   Future<void> _persist(Playlist playlist, Map<String, dynamic> fields) {
     final write = _pendingSave.then((_) async {
+      if (!mounted) return;
       await _svc.updateScheduler(playlist, _savedFields, fields);
       _savedFields.addAll(fields);
     });
@@ -658,46 +679,58 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
     return write;
   }
 
-  Future<void> _save() async {
+  Future<void> _save({bool includeDetails = true}) async {
     if (_saving) return;
     setState(() => _saving = true);
     _autoSaveTimer?.cancel();
     try {
-      await _persist(widget.playlist, _schedulerFields(includeDetails: true));
+      if (includeDetails) {
+        await _persist(widget.playlist, _schedulerFields(includeDetails: true));
+      } else {
+        // Back only commits the scheduled fields. Reuse an in-flight or
+        // confirmed write, or flush the debounce immediately.
+        await (_autoWrite ?? _persist(widget.playlist, _autoDraft!));
+      }
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
       if (mounted) {
+        setState(() {
+          _saving = false;
+          _autoSaving = false;
+        });
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('Speichern fehlgeschlagen: $e')));
       }
-    } finally {
-      if (mounted) setState(() => _saving = false);
     }
   }
 
   void _scheduleAutoSave() {
+    if (!mounted || _saving) return;
     _autoSaveTimer?.cancel();
-    final playlist = widget.playlist;
-    final fields = _schedulerFields(includeDetails: false);
-    _autoSaveTimer = Timer(
-      const Duration(milliseconds: 600),
-      () => _autoSaveNow(playlist, fields),
-    );
+    setState(() {
+      _isDirty = true;
+      _autoSaving = true;
+      _autoDraft = _schedulerFields(includeDetails: false);
+      _autoWrite = null;
+    });
+    _autoSaveTimer = Timer(const Duration(milliseconds: 600), _autoSaveNow);
   }
 
-  Future<void> _autoSaveNow(
-    Playlist playlist,
-    Map<String, dynamic> fields,
-  ) async {
+  Future<void> _autoSaveNow() async {
+    final write = _autoWrite = _persist(widget.playlist, _autoDraft!);
     try {
-      await _persist(playlist, fields);
-      if (!mounted) return;
+      await write;
+      if (!mounted || write != _autoWrite || _saving) return;
+      setState(() => _autoSaving = false);
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('Scheduler gespeichert')));
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || write != _autoWrite) return;
+      _autoWrite = null;
+      if (_saving) return;
+      setState(() => _autoSaving = false);
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('Auto-Save fehlgeschlagen: $e')));
@@ -779,12 +812,29 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PopScope<Object?>(
+    canPop: !_saving && _autoDraft == null,
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop && _autoDraft != null) {
+        unawaited(_save(includeDetails: false));
+      }
+    },
+    child: AbsorbPointer(absorbing: _saving, child: _buildScheduler(context)),
+  );
+
+  Widget _buildScheduler(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Scheduler'),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
+          if (_saving || _autoSaving)
+            const Center(
+              child: SizedBox.square(
+                dimension: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
           if (_isDirty)
             IconButton(
               onPressed: _saving ? null : _save,
@@ -1365,6 +1415,23 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
     );
   }
 
+  void _trimSpecialRange() {
+    final start = _specialStartDate;
+    final end = _specialEndDate;
+    if (start == null || end == null) return;
+    _specialDaySlots.removeWhere(
+      (day, _) => day.isBefore(start) || day.isAfter(end),
+    );
+    final selected = _selectedSpecialWeekday;
+    if (selected == null) return;
+    final first = DateTime(
+      start.year,
+      start.month,
+      start.day + (selected - start.weekday) % 7,
+    );
+    if (first.isAfter(end)) _selectedSpecialWeekday = start.weekday;
+  }
+
   Widget _buildSpecialScheduleEditor() {
     DateTime? selectedPredefinedDateTime() {
       if (_specialAnlass.isEmpty) return null;
@@ -1402,10 +1469,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
             SizedBox(
               height: 44,
               child: ElevatedButton(
-                onPressed: () async {
-                  await _showHighlightTagDialog();
-                  _scheduleAutoSave();
-                },
+                onPressed: _showHighlightTagDialog,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.transparent,
                   shadowColor: Colors.transparent,
@@ -1491,13 +1555,16 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
                       firstDate: DateTime(2020),
                       lastDate: DateTime(2030),
                     );
-                    if (picked != null) {
+                    if (mounted &&
+                        picked != null &&
+                        picked != _specialStartDate) {
                       setState(() {
                         _specialStartDate = picked;
                         if (_specialEndDate == null ||
                             _specialEndDate!.isBefore(picked)) {
                           _specialEndDate = picked;
                         }
+                        _trimSpecialRange();
                       });
                       _scheduleAutoSave();
                     }
@@ -1538,9 +1605,12 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
                       firstDate: _specialStartDate ?? DateTime(2020),
                       lastDate: DateTime(2030),
                     );
-                    if (picked != null) {
+                    if (mounted &&
+                        picked != null &&
+                        picked != _specialEndDate) {
                       setState(() {
                         _specialEndDate = picked;
+                        _trimSpecialRange();
                       });
                       _scheduleAutoSave();
                     }
@@ -1584,7 +1654,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
     DateTime c = DateTime(start.year, start.month, start.day);
     while (!c.isAfter(DateTime(end.year, end.month, end.day))) {
       days.add(c);
-      c = c.add(const Duration(days: 1));
+      c = DateTime(c.year, c.month, c.day + 1);
     }
 
     final ordered = <int>[]; // eindeutige Wochentage in Reihenfolge
@@ -1614,11 +1684,11 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
       setState(() {
         for (final d in rel) {
           final key = DateTime(d.year, d.month, d.day);
-          _specialDaySlots.putIfAbsent(key, () => <TimeSlot>{});
           if (makeActive) {
-            _specialDaySlots[key]!.add(slot);
+            _specialDaySlots.putIfAbsent(key, () => <TimeSlot>{}).add(slot);
           } else {
-            _specialDaySlots[key]!.remove(slot);
+            final slots = _specialDaySlots[key]!..remove(slot);
+            if (slots.isEmpty) _specialDaySlots.remove(key);
           }
         }
         _isDirty = true;
@@ -1802,7 +1872,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
                       );
                       for (final d in relevant) {
                         final key = DateTime(d.year, d.month, d.day);
-                        _specialDaySlots[key]?.clear();
+                        _specialDaySlots.remove(key);
                       }
                       _selectedSpecialWeekday = null;
                     });
@@ -1929,6 +1999,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
                           _selectedSpecialWeekday = null;
                           _specialDaySlots.clear();
                         });
+                        _scheduleAutoSave();
                         Navigator.pop(ctx);
                       }
                     },
@@ -2037,6 +2108,7 @@ class _PlaylistSchedulerScreenState extends State<PlaylistSchedulerScreen> {
                               _selectedSpecialWeekday = dt.weekday;
                             }
                           });
+                          _scheduleAutoSave();
                           Navigator.pop(ctx);
                         },
                       );

@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.recordMomentDownload = exports.purchaseMediaWithCredits = void 0;
 exports.buyMediaWithCredits = buyMediaWithCredits;
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const marketWallet_1 = require("./marketWallet");
 const mediaMusicLicense_1 = require("./mediaMusicLicense");
 const invoiceBasis_1 = require("./invoiceBasis");
@@ -59,6 +60,8 @@ exports.purchaseMediaWithCredits = functions.https.onCall(async (data, context) 
     if (!uid || ((_d = (_c = (_b = context.auth) === null || _b === void 0 ? void 0 : _b.token) === null || _c === void 0 ? void 0 : _c.firebase) === null || _d === void 0 ? void 0 : _d.sign_in_provider) === 'anonymous') {
         throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
     }
+    if ((data === null || data === void 0 ? void 0 : data.expectedBuyerId) !== undefined && data.expectedBuyerId !== uid)
+        throw new functions.https.HttpsError('permission-denied', 'Account changed');
     if ((data === null || data === void 0 ? void 0 : data.whiteLabelId) != null)
         return (0, ghostLabels_1.redeemWhiteLabel)(uid, data);
     return buyMediaWithCredits(uid, data, mediaCheckout_1.getMediaStripe, (0, purchaseConfirmation_1.confirmedOrderAddress)((_e = context.auth) === null || _e === void 0 ? void 0 : _e.token));
@@ -231,6 +234,8 @@ async function purchaseAction(uid, data, snapshot, orderEmail) {
         const credits = ghostPoints ? 0 : (0, mediaPricing_1.checkedCreditPrice)(offer, data.expectedCredits);
         if (credits && uid === offer.sellerId)
             throw new functions.https.HttpsError('failed-precondition', 'Keine Eigenkäufe.');
+        if ((credits || ghostPoints) && await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+            throw new functions.https.HttpsError('failed-precondition', 'Account unavailable');
         const sellerProfile = offer.sellerId === uid ? account : await tx.get(db.collection('users').doc(offer.sellerId));
         if (credits)
             (0, mediaTimeline_1.requireReadySeller)(sellerProfile.data(), offer);

@@ -107,6 +107,23 @@ test('no separate, mismatched, forged or extra writes and no recreation of remov
   assert.equal((await reply.get()).exists, false);
 });
 
+test('legacy gallery admission agrees with the feed rules on incomplete drafts and explicit visibility',async()=>{
+  const {guestGalleryCandidate} = require('../lib/avatarAccess');
+  const {avatar,visitor,root} = await fixture();
+  for (const [fields,allowed] of [
+    [{imageUrls:['','other.jpg']},false],
+    [{imageUrls:['   ','other.jpg']},false],
+    [{imageUrls:['cover.jpg']},true],
+    [{avatarImageUrl:'hero.jpg',imageUrls:['']},true],
+    [{isPublic:false,imageUrls:['','other.jpg']},true],
+  ]) {
+    await avatar.set({userId:'owner',...fields});
+    await commit(visitor,pair(root,visitor),allowed?200:403);
+    if (allowed) await commit(visitor,pair(root,visitor,false));
+    assert.equal(guestGalleryCandidate(await avatar.get()),allowed);
+  }
+});
+
 test('registered viewers only, visibility, passwordless and protected access, revocation and erasure', async () => {
   const {owner, visitor, avatar, feed, root} = await fixture();
   const anonymous = await viewer(true);

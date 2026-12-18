@@ -289,14 +289,20 @@ service cloud.firestore {
       // only once the underlying checkout or subscription has been reconciled.
       function canDeleteProfile(profile) {
         return signedIn() && uid == request.auth.uid
+        && (!exists(/databases/$(db)/documents/campaignSettings/principal)
+          || get(/databases/$(db)/documents/campaignSettings/principal).data.get('uid',null) != uid)
         && !profile.get('creditsFrozen',false) && !profile.get('payoutsFrozen',false)
         && profile.get('pendingWithdrawal',null) == null && profile.get('sellerDebtCents',0) == 0
         && !exists(/databases/$(db)/documents/creditSubscriptions/$(uid))
+        && (!exists(/databases/$(db)/documents/creditPackageOrders/$(uid))
+          || get(/databases/$(db)/documents/creditPackageOrders/$(uid)).data.get('pending',[]).size() == 0)
         && (!exists(/databases/$(db)/documents/storageSubscriptions/$(uid))
           || get(/databases/$(db)/documents/storageSubscriptions/$(uid)).data.get('accountDeletionReady',false) == true);
       }
-      allow delete: if canDeleteProfile(resource.data);
-      // Check the same restrictions without losing the profile before Auth confirms deletion.
+      // Only server-side erasure may retire the profile. It retains balances
+      // and provider references required by existing sales and receipts.
+      allow delete: if false;
+      // The app checks eligibility without deleting the profile before Auth confirms.
       match /accountChecks/deletion {
         allow get: if resource == null && canDeleteProfile(get(/databases/$(db)/documents/users/$(uid)).data);
       }
@@ -328,7 +334,9 @@ service cloud.firestore {
         // Media purchase and credit ledgers are written by the verified backend.
         allow create: if signedIn() && uid == request.auth.uid
           && !transactionId.matches('(cs|in|gift|sale|adj|withdraw|ghost)_.*')
-          && !(request.resource.data.get('type', '') in ['media_purchase', 'media_purchase_duplicate', 'credit_earned', 'credit_spent', 'credit_purchase', 'credit_gift', 'wallet_adjustment', 'seller_withdrawal', 'service_spent', 'service_refund']);
+          && !(request.resource.data.get('type', '') in ['media_purchase', 'media_purchase_duplicate', 'media_purchase_refund',
+            'media_direct_sale', 'media_connect_sale', 'media_direct_adjustment', 'media_connect_adjustment',
+            'credit_earned', 'credit_spent', 'credit_purchase', 'credit_gift', 'wallet_adjustment', 'seller_withdrawal', 'service_spent', 'service_refund']);
       }
       
       // Sales (Verkäufer-Verkäufe)
@@ -358,7 +366,7 @@ service cloud.firestore {
       // Receipts (Kauf-/Download-Belege)
       match /receipts/{receiptId} {
         allow read: if signedIn() && uid == request.auth.uid;
-        allow create: if signedIn() // Cloud Function kann schreiben
+        allow create: if signedIn() && uid == request.auth.uid
           && request.resource.data.keys().hasOnly(['id', 'userId', 'avatarId', 'momentId', 'price', 'currency', 'paymentMethod', 'createdAt', 'stripePaymentIntentId', 'metadata'])
           && request.resource.data.userId == uid
           && request.resource.data.paymentMethod in ['free', 'credits', 'stripe']
@@ -456,8 +464,9 @@ service cloud.firestore {
       allow update: if isOwner(resource.data)
           && !resource.data.get('deleting', false)
           && validGlobalPriceUpdate()
-          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPublic']) || request.resource.data.get('isPublic',false) is bool)
-          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['deleting','deletionReceipt','publishedCircleCount','ghostGallery'])
+          // avatarAccess changes visibility, epoch and directory revision together.
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'isPublic','publicationEpoch','deleting','deletionReceipt','buyerCopiesConfirmed','publishedCircleCount','ghostGallery'])
           && request.resource.data.userId == resource.data.userId
           && request.resource.data.id == resource.data.id
           && validString(request.resource.data.get('shortBio',''), 0, 2500)
@@ -481,7 +490,11 @@ service cloud.firestore {
         && request.resource.data.id == uploadId && request.resource.data.avatarId == avatarId
         && request.resource.data.type in ['image', 'video', 'document', 'audio']
         && (!request.resource.data.get('profile', false) || request.resource.data.type in ['image','video'])
-        && !request.resource.data.keys().hasAny(['expiresAt','storagePermit','storagePermits','verifiedTrack']);
+        && (!request.resource.data.get('convertHero',false) ||
+          (request.resource.data.type == 'video' && request.resource.data.get('profile',false)
+            && exists(/databases/$(db)/documents/avatars/$(avatarId))))
+        && !request.resource.data.keys().hasAny(['expiresAt','storagePermit','storagePermits','verifiedTrack',
+          'heroLease','heroResult','heroOutput']);
       allow update: if ownsAvatar(avatarId) && resource.data.ownerUid == request.auth.uid
         && resource.data.state == 'pending' && request.resource.data.state == 'cancelled'
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state','expiresAt'])
@@ -498,6 +511,8 @@ service cloud.firestore {
       let profile = /databases/$(db)/documents/avatars/$(avatarId);
       let slots = data.type == 'image' ? 'imageUrls' : 'videoUrls';
       return medium.storagePath == data.storagePath && medium.id == uploadId && medium.createdAt == data.createdAt
+        && (!data.get('convertHero',false) || (data.heroOutput.url == medium.url &&
+          data.heroOutput.durationMs == medium.durationMs && data.heroOutput.generation is string))
         && (!data.get('profile', false) || medium.url in getAfter(profile).data.get(slots, [])
           || (data.type == 'image' && data.get('guidePhotoBefore', null) is string
             && getAfter(profile).data.get('guidePhotoUploadId', null) != uploadId
@@ -558,11 +573,26 @@ service cloud.firestore {
     }
     // Legacy-Pfad entfernt: /avatars/{avatarId}/media/** ist obsolet
 
-    // Social Media Accounts je Avatar
+    // Historical records include private account data even when connected.
+    // Only avatarAccess projects verified links for visitors.
     match /avatars/{avatarId}/social_accounts/{docId} {
-      allow get, list: if accessibleFeed(avatarId) || ownsAvatar(avatarId);
-      // Schreiben: nur Owner
-      allow create, update, delete: if ownsAvatar(avatarId);
+      allow get, list, delete: if ownsAvatar(avatarId);
+      allow create: if ownsAvatar(avatarId) && request.resource.data.keys().hasOnly([
+        'providerName','profileUrl','manualUrls','connected','updatedAt']);
+      allow update: if ownsAvatar(avatarId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        'providerName','profileUrl','manualUrls','connected','updatedAt']);
+    }
+    match /avatars/{avatarId}/social_updates/current {
+      allow get: if accessibleFeed(avatarId) &&
+        (resource == null || (resource.data.keys().hasOnly(['revision']) && resource.data.revision is timestamp));
+      allow create, update: if ownsAvatar(avatarId) &&
+        request.resource.data.keys().hasOnly(['revision']) && request.resource.data.revision == request.time;
+    }
+
+    function currentPlaylist(avatarId, playlistId) {
+      let parent = /databases/$(db)/documents/avatars/$(avatarId)/playlists/$(playlistId);
+      return ownsAvatar(avatarId) && existsAfter(parent)
+        && !('deletingLinks' in getAfter(parent).data);
     }
 
     // Playlists
@@ -573,14 +603,16 @@ service cloud.firestore {
       // timelineAssets: Pool der auswählbaren Medien
       match /timelineAssets/{assetId} {
         allow get, list: if ownsAvatar(avatarId);
-        allow create, update, delete: if ownsAvatar(avatarId);
+        allow create, update: if currentPlaylist(avatarId, playlistId);
+        allow delete: if ownsAvatar(avatarId);
       }
 
       // timelineItems: geordnete Vorkommen in der Timeline
       match /timelineItems/{itemId} {
         allow get, list: if ownsAvatar(avatarId);
-        allow create, delete: if ownsAvatar(avatarId);
-        allow update: if ownsAvatar(avatarId)
+        allow create: if currentPlaylist(avatarId, playlistId);
+        allow delete: if ownsAvatar(avatarId);
+        allow update: if currentPlaylist(avatarId, playlistId)
           && request.resource.data.assetId == resource.data.assetId;
       }
     }
@@ -588,7 +620,8 @@ service cloud.firestore {
     // Playlist-Items
     match /avatars/{avatarId}/playlists/{playlistId}/items/{itemId} {
       allow get, list: if ownsAvatar(avatarId);
-      allow create, update, delete: if ownsAvatar(avatarId);
+      allow create, update: if currentPlaylist(avatarId, playlistId);
+      allow delete: if ownsAvatar(avatarId);
     }
 
     // Nutzergebundene Avatare (aktuelle App-Struktur: users/{uid}/avatars/{avatarId})
@@ -722,7 +755,10 @@ service cloud.firestore {
         && validTimestamp(request.resource.data.createdAt)
         && request.resource.data.read is bool;
 
-      allow get, list, update: if signedIn() && resource.data.userId == request.auth.uid;
+      allow get, list: if signedIn() && resource.data.userId == request.auth.uid;
+      allow update: if signedIn() && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read is bool;
       allow delete: if signedIn() && resource.data.userId == request.auth.uid;
     }
 

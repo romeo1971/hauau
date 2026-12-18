@@ -290,7 +290,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
     if (!firstAccount) _videos.clear();
     if (!firstAccount) _finishProvisionalNavigation(allow: false);
     final revision = ++_accountRevision;
-    if (_openingOwnerCard != null) web.removeSessionStorage('hauau.home.opening');
+    if (_openingOwnerCard != null) {
+      web.removeSessionStorage('hauau.home.opening');
+    }
     ++_ownerCardRequest;
     _openingOwnerCard = null;
     _preparingHomeTab = null;
@@ -454,11 +456,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
       unawaited(sub.cancel());
     }
     _receipts.clear();
-    if (user == null) return;
+    final buyer = ownerLoginFor(user, _auth);
+    if (user == null || buyer == null || _currentOwner != buyer) return;
     bool current() =>
-        mounted &&
-        version == _returnVersion &&
-        _auth.currentUser?.uid == user.uid;
+        mounted && version == _returnVersion && _currentOwner == buyer;
     final sessions = await MediaCheckoutReturn.pending();
     if (!current()) return;
     for (final session in sessions) {
@@ -500,9 +501,10 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
                     await _triggerBrowserDownload(url, filename: name);
                   }
                 } finally {
-                  if (mounted && _auth.currentUser?.uid == user.uid) {
+                  if (mounted && current()) {
                     await showPurchaseSuccessDialog(
                       context: context,
+                      buyer: buyer,
                       data: PurchaseSuccessData(
                         mediaName: name,
                         avatarName:
@@ -534,7 +536,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
   @override
   void dispose() {
-    if (_openingOwnerCard != null) web.removeSessionStorage('hauau.home.opening');
+    if (_openingOwnerCard != null) {
+      web.removeSessionStorage('hauau.home.opening');
+    }
     _circleAvatar.dispose();
     _favoriteReturn?.release();
     final navigator = _homeNavigator;
@@ -866,7 +870,9 @@ class HomeNavigationScreenState extends State<HomeNavigationScreen> {
 
   Future<void> _selectTab(int index, {bool selectingAvatar = false}) async {
     if (index == 0 && _preparingHomeTab != null && !selectingAvatar) return;
-    if (_openingOwnerCard != null) web.removeSessionStorage('hauau.home.opening');
+    if (_openingOwnerCard != null) {
+      web.removeSessionStorage('hauau.home.opening');
+    }
     final request = ++_ownerCardRequest;
     _preparingHomeTab = null;
     _openingOwnerCard = null;

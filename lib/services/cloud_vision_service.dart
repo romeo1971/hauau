@@ -9,8 +9,13 @@ class CloudVisionService {
   factory CloudVisionService() => _instance;
   CloudVisionService._internal();
 
-  Future<List<String>> analyzeImage(String imagePath) async {
-    return analyzeImageBytes(await File(imagePath).readAsBytes());
+  Future<List<String>> analyzeImage(
+    String imagePath, {
+    required bool Function() current,
+  }) async {
+    final bytes = await File(imagePath).readAsBytes();
+    if (!current()) throw StateError('Gallery changed');
+    return analyzeImageBytes(bytes);
   }
 
   Future<List<String>> analyzeImageBytes(Uint8List bytes) async {
@@ -23,7 +28,9 @@ class CloudVisionService {
         data,
       ).responses?.first;
 
-      if (annotations == null) return [];
+      if (annotations == null || annotations.error != null) {
+        throw StateError('Image analysis unavailable');
+      }
 
       final allTags = <String>[];
 
@@ -232,14 +239,10 @@ class CloudVisionService {
       }
 
       // Duplikate entfernen und zurückgeben
-      final uniqueTags = allTags.toSet().toList();
-      debugPrint(
-        '🔍 Cloud Vision API Tags gefunden: ${uniqueTags.length} - $uniqueTags',
-      );
-      return uniqueTags;
+      return allTags.toSet().toList();
     } catch (e) {
-      debugPrint('❌ Fehler bei Bildanalyse: $e');
-      return [];
+      debugPrint('Image analysis failed: ${e.runtimeType}');
+      rethrow;
     }
   }
 

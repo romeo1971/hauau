@@ -135,6 +135,15 @@ class GuestAvatarDiscovery {
     return url == null || url.isEmpty ? null : NetworkImage(url);
   }
 
+  // The Home rail has a separate portrait. Its hidden gallery should only
+  // request a full original on a photo selection or playback fallback.
+  bool needsGalleryPhoto(AvatarData row, {required bool photos}) =>
+      !memberHome ||
+      row.isPublic != true ||
+      photos ||
+      !row.hasFeedVideo ||
+      liveVoiceChat;
+
   NetworkImage fullPhoto(String url) {
     final original = NetworkImage(url);
     // The worker can supply a blob after Flutter has already decoded the URL.

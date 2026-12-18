@@ -229,6 +229,8 @@ exports.manageStorageSubscription = (0, https_1.onCall)({ region: 'us-central1',
         return { usedBytes: (_a = usage.get('bytes')) !== null && _a !== void 0 ? _a : 0, limitBytes: (0, ownerStorage_1.galleryCapacity)(usage.data()), plans: exports.storagePlans,
             ...(giftUntil > Date.now() && { giftUntil }) };
     };
+    if (action === 'start' && await slot.firestore.runTransaction(tx => (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid)))
+        throw invalid();
     let orderId = (await slot.get()).get('orderId');
     if (!orderId && action !== 'start')
         return { status: 'none', ...await summary() };
@@ -237,6 +239,8 @@ exports.manageStorageSubscription = (0, https_1.onCall)({ region: 'us-central1',
         const customer = await (0, stripeAccountOwner_1.customerForUser)(stripe, uid, true);
         const newOrder = slot.collection('orders').doc();
         orderId = await slot.firestore.runTransaction(async (tx) => {
+            if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+                throw invalid();
             const [active, profile] = await tx.getAll(slot, admin.firestore().collection('users').doc(uid));
             if (!profile.exists || profile.get('stripeCustomerId') !== customer.id)
                 throw invalid();

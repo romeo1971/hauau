@@ -79,7 +79,11 @@ test('published Circle, two ordered posts, five answers, one free redemption and
       assert.deepEqual(['reason','points','grossCents','platformFeeCents','sellerNetCents'].map(k=>entry.get(k)), ['share',5,0,0,0]);
     }
     await db.doc('avatars/' + otherAvatar).update({isPublic: false});
-    await assert.rejects(share(null, 'open', browser(), otherAvatar, forB.token), {code: 'not-found'});
+    // Unlisted shares remain readable without a password, even for a guest.
+    assert.equal((await share(null, 'open', guest, otherAvatar, forB.token)).credited, false);
+    await db.doc('avatars/' + otherAvatar + '/privateAccess/password').set({hash:'fixture',version:'protected'});
+    await assert.rejects(share(null, 'open', browser(), otherAvatar, forB.token), {code:'permission-denied'});
+    assert.equal(await balance(otherAvatar), 5);
     await assert.rejects(share(null, 'link', guest, aid), {code: 'unauthenticated'});
   });
   for(const [i,reward] of [6,9].entries()){

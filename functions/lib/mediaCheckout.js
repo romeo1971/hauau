@@ -41,6 +41,7 @@ exports.startMediaCheckout = startMediaCheckout;
 exports.cancelReservedCheckout = cancelReservedCheckout;
 exports.expireMediaCheckout = expireMediaCheckout;
 exports.handleMediaPurchaseWebhook = handleMediaPurchaseWebhook;
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const avatarAccess_1 = require("./avatarAccess");
 const mediaCardAuthentication_1 = require("./mediaCardAuthentication");
 const marketWallet_1 = require("./marketWallet");
@@ -78,6 +79,8 @@ exports.createMediaCheckoutSession = functions
     if (!context.auth || ((_b = (_a = context.auth.token) === null || _a === void 0 ? void 0 : _a.firebase) === null || _b === void 0 ? void 0 : _b.sign_in_provider) === 'anonymous') {
         throw new functions.https.HttpsError('unauthenticated', 'Nutzer muss angemeldet sein');
     }
+    if ((data === null || data === void 0 ? void 0 : data.expectedBuyerId) !== undefined && data.expectedBuyerId !== context.auth.uid)
+        throw new functions.https.HttpsError('permission-denied', 'Account changed');
     return startMediaCheckout(context.auth.uid, data, exports.getMediaStripe, (0, purchaseConfirmation_1.confirmedOrderAddress)(context.auth.token));
 });
 // An unpaid order created before music-rights classification may still point to
@@ -144,6 +147,8 @@ async function startMediaCheckout(uid, data, client, orderEmail) {
             if (promoted)
                 await (0, avatarAccess_1.assertAvatarViewer)(tx, offer.avatar, uid);
             const campaignEndsAt = promoted ? (await tx.get((0, campaignOffers_1.campaignRef)(data.campaignId))).get('end') : undefined;
+            if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+                throw new functions.https.HttpsError('failed-precondition', 'Account unavailable');
             const active = await (0, mediaCheckoutReservation_1.currentOrder)(tx, uid, offer);
             if (!active) {
                 const musicLicense = await (0, mediaMusicLicense_1.quoteMusicLicense)(tx, [offer], { buyerId: uid, grossCents: offer.cents, currency: offer.currency, method: 'stripe', bundle: false, sellerAccount: seller.stripeConnectAccountId });

@@ -81,6 +81,9 @@ void main() {
       expect(mediaCurrencySymbol(row['input']), row['symbol']);
     }
     expect(mediaCardAvailable(1.99, 'EUR'), isFalse);
+    expect(mediaCardAvailable(.50, 'EUR', campaign: true), isTrue);
+    expect(mediaCardAvailable(.49, 'EUR', campaign: true), isFalse);
+    expect(mediaCardAvailable(.50, 'USD', campaign: true), isFalse);
     expect(mediaCardAvailable(1.44, 'EUR', licensedMusic: true), isTrue);
     expect(mediaCardAvailable(0.50, 'EUR', licensedMusic: true), isTrue);
     expect(mediaCardAvailable(0.49, 'EUR', licensedMusic: true), isFalse);

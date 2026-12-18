@@ -38,12 +38,18 @@
             if (window.parent !== window) window.parent.postMessage('stripe-cancel', window.location.origin);
             else window.location.replace('/#/home');
         } else {
-            if (sessionId) {
+            let saved = false;
+            if (/^cs_[a-zA-Z0-9_]+$/.test(sessionId)) {
                 const key = 'stripe_media_return:' + sessionId;
-                if (sessionStorage.getItem(key) !== 'done') sessionStorage.setItem(key, 'pending');
+                try {
+                    if (sessionStorage.getItem(key) !== 'done') sessionStorage.setItem(key, 'pending');
+                    saved = ['pending','done'].includes(sessionStorage.getItem(key));
+                } catch (_) {}
             }
             if (window.parent !== window && sessionId) {
                 window.parent.postMessage('stripe-success:' + sessionId, window.location.origin);
+            } else if (!saved && /^cs_[a-zA-Z0-9_]+$/.test(sessionId)) {
+                window.location.replace('/#/media/checkout?session_id=' + encodeURIComponent(sessionId));
             } else {
                 window.location.replace('/#/home');
             }

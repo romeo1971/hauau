@@ -5,13 +5,20 @@ import {showPaymentDocuments} from './campaign-payment-documents.js';
 const crcTable=Uint32Array.from({length:256},(_,i)=>{
   let n=i;for(let k=0;k<8;k++)n=(n>>>1)^((n&1)?0x82f63b78:0);return n>>>0;
 });
-async function receive(order,item,feedback,stillHere,t){
+function revokeSaveLink(retry){
+  if(retry.url)URL.revokeObjectURL(retry.url);
+  retry.url=null;
+}
+async function receive(order,item,feedback,stillHere,t,retry){
+  if (!stillHere()) return;
+  if (retry.finish) return retry.finish();
   const input={order,index:item.index};
   const file=await invoke('campaignMediaDownload',{...input,action:'begin'});
   const parts=[];let crc=0xffffffff;
   for(let offset=0;offset<file.size;offset+=file.chunkSize){
     if(!stillHere())return;
     const {bytes}=await invoke('campaignMediaDownload',{...input,attempt:file.attempt,action:'chunk',offset});
+    if(!stillHere())return;
     const block=Uint8Array.from(atob(bytes),c=>c.charCodeAt(0));parts.push(block);
     for(const b of block)crc=(crc>>>8)^crcTable[(crc^b)&255];
     feedback.textContent=Math.min(100,Math.round((offset+block.length)/file.size*100))+' %';
@@ -19,26 +26,43 @@ async function receive(order,item,feedback,stillHere,t){
   if(!stillHere())return;
   const n=(crc^0xffffffff)>>>0;
   const crc32c=btoa(String.fromCharCode(n>>>24,(n>>>16)&255,(n>>>8)&255,n&255));
-  await invoke('campaignMediaDownload',{...input,attempt:file.attempt,action:'finish',crc32c});
-  if(!stillHere())return;
-  const url=URL.createObjectURL(new Blob(parts,{type:'application/octet-stream'}));
-  const a=actionLink(t('saveFile'),url);a.download=file.name;a.click();
-  feedback.replaceChildren(node('span',t('fullyReceived')+' '),a);
-  window.addEventListener('pagehide',()=>URL.revokeObjectURL(url),{once:true});
+  // A lost acknowledgement must reuse the server receipt and these bytes.
+  const blob=new Blob(parts,{type:'application/octet-stream'});
+  parts.length=0;
+  retry.finish=async()=>{
+    try{
+      const receipt=await invoke('campaignMediaDownload',{...input,attempt:file.attempt,action:'finish',crc32c});
+      if(receipt?.ok!==true)throw Error(t('unavailable'));
+    }catch(error){
+      // Only a definitive rejection invalidates the bytes. A completed
+      // receipt can still be acknowledged after the attempt itself expired.
+      if(/^(functions\/)?(permission-denied|unauthenticated)$/.test(error?.code))retry.finish=null;
+      throw error;
+    }
+    retry.finish=null;
+    if(!stillHere())return;
+    revokeSaveLink(retry);
+    const url=retry.url=URL.createObjectURL(blob);
+    const a=actionLink(t('saveFile'),url);a.download=file.name;a.click();
+    feedback.replaceChildren(node('span',t('fullyReceived')+' '),a);
+  };
+  return retry.finish();
 }
 export async function downloadPage(user,q,stillHere,labels){
+  if(!stillHere())return;
   const t=key=>labels['campaignShop.'+key];
+  const checkoutCall=input=>invoke('campaignMediaCheckout',{...input,expectedBuyer:user?.uid??null});
   const out=el('content'),order=q.get('order'),checkout=q.get('checkout');
   if(q.has('basket')){
     const basket=q.get('basket');
-    let active=true;
-    const current=()=>active&&stillHere();
-    window.addEventListener('pagehide',()=>{active=false;},{once:true});
+    let active=true,revision=0;
     const refresh=async(advance)=>{
+      if(!active||!stillHere())return;
+      const request=++revision,current=()=>active&&request===revision&&stillHere();
       out.replaceChildren(node('p',t('checkingOrder')));
       try{
         const resumeToken=sessionStorage.getItem('hauau.basket.resume.'+basket);
-        const result=await invoke('campaignMediaCheckout',{action:'basketNext',basket,...(resumeToken&&{resumeToken})});
+        const result=await checkoutCall({action:'basketNext',basket,...(resumeToken&&{resumeToken})});
         if(!current())return;
         if(result.basket!==basket||!Number.isInteger(result.totalGroups)||!Array.isArray(result.paidOrders)||
             !Array.isArray(result.paidItemIndexes)||!Array.isArray(result.purchasePages))throw Error(t('unavailable'));
@@ -54,6 +78,7 @@ export async function downloadPage(user,q,stillHere,labels){
           if(target.origin!=='https://checkout.stripe.com'||target.username||target.password)throw Error(t('unavailable'));
           const awaitingConfirmation=checkout&&result.order===order&&!result.paidOrders.includes(order);
           const resume=()=>{
+            if(!current())return;
             history.replaceState({...history.state,basketDeparted:basket},'',location.href);
             location.assign(target.href);
           };
@@ -75,7 +100,7 @@ export async function downloadPage(user,q,stillHere,labels){
           const row=node('article');
           row.append(actionLink(t('purchasedFiles')+(result.paidOrders.length>1?' · '+(index+1):''),target.href));
           out.append(row);
-          if(user)showPaymentDocuments(row,labels,()=>invoke('campaignMediaCheckout',{action:'documents',order:orderId}),undefined,current);
+          if(user)showPaymentDocuments(row,labels,()=>checkoutCall({action:'documents',order:orderId}),undefined,current);
         }
         if(!user&&result.paidOrders.length)out.append(node('p',t('claimInstructions')));
       }catch(error){
@@ -83,19 +108,46 @@ export async function downloadPage(user,q,stillHere,labels){
       }
     };
     el('heading').textContent=t('checkoutTitle');
-    // A real Stripe success navigates to a new history entry and is verified by the server.
+    // The browser can restore this page while the very first check is pending.
+    function detach(){
+      window.removeEventListener('pagehide',hide);
+      window.removeEventListener('pageshow',restore);
+    }
+    function hide(event){
+      active=false;
+      if(!event.persisted||!stillHere())detach();
+    }
+    function restore(event){
+      if(!stillHere()){detach();return;}
+      if(event.persisted){active=true;void refresh(false);}
+    }
+    window.addEventListener('pagehide',hide);
+    window.addEventListener('pageshow',restore);
+    // Only a new history entry can automatically resume a verified Stripe checkout.
     const advance=q.get('cancelled')!=='true'&&history.state?.basketDeparted!==basket;
     await refresh(advance);
-    // Browsers can restore the page from bfcache instead of re-running its modules.
-    const restore=event=>{
-      if(!stillHere()){window.removeEventListener('pageshow',restore);return;}
-      if(event.persisted){active=true;void refresh(false);}
-    };
-    window.addEventListener('pageshow',restore);
     return;
   }
+  const pendingDocuments=new WeakMap();
+  let visibility;
+  function whenVisible(section,read){
+    if(typeof IntersectionObserver==='undefined'){void read();return;}
+    visibility??=new IntersectionObserver(entries=>{
+      if(!stillHere()){visibility.disconnect();return;}
+      for(const {target,isIntersecting} of entries){
+        if(!isIntersecting&&target.isConnected)continue;
+        visibility.unobserve(target);
+        const start=pendingDocuments.get(target);
+        pendingDocuments.delete(target);
+        if(isIntersecting)void start?.();
+      }
+    });
+    pendingDocuments.set(section,read);
+    visibility.observe(section);
+  }
   function documents(group,proof){
-    showPaymentDocuments(out,labels,()=>invoke('campaignMediaCheckout',{action:'documents',order:group,...proof}),undefined,stillHere);
+    showPaymentDocuments(out,labels,()=>checkoutCall({action:'documents',order:group,...proof}),undefined,stillHere,
+      order?undefined:whenVisible);
   }
   el('heading').textContent=t('purchasedFiles');
   function remainingCart(){
@@ -107,7 +159,7 @@ export async function downloadPage(user,q,stillHere,labels){
       out.append(actionLink(t('checkoutTitle')+' · '+t('cart')+' ('+remaining.length+')','/kasse.html?campaign='+encodeURIComponent(campaign)));
   }
   if(checkout){
-    const r=await invoke('campaignMediaCheckout',{action:'return',order,session:checkout});
+    const r=await checkoutCall({action:'return',order,session:checkout});
     if(!stillHere())return;
     if(r.review){
       if(!r.refundStatus){out.replaceChildren(node('p',t('paymentReview')));return;}
@@ -138,31 +190,70 @@ export async function downloadPage(user,q,stillHere,labels){
     remainingCart();
     return;
   }
-  let orders;
-  try{
-    const result=await invoke('campaignMediaCheckout',order?{action:'claim',order}:{action:'library'});
-    orders=order?[result]:result.orders;
-  }catch(error){
-    if(!stillHere())return;
-    out.replaceChildren(node('p',error.message),button(t('retryClaim'),()=>downloadPage(user,q,stillHere,labels)));
-    return;
-  }
-  if(!stillHere())return;
-  out.replaceChildren();
-  for(const group of orders){
+  function appendOrder(group){
     if(group.stripeDocuments)documents(group.order);
     for(const item of group.items){
       const row=node('article'),feedback=node('small');feedback.setAttribute('role','status');
       const external=item.externalUrl&&new URL(item.externalUrl);
+      const retry={};
+      const current=()=>!retry.closed&&row.isConnected&&stillHere();
       const download=external&&['https:','http:'].includes(external.protocol)
         ?actionLink(t('downloadFile'),external.href)
-        :button(t('downloadFile'),async()=>{try{await receive(group.order,item,feedback,stillHere,t);}catch(e){feedback.textContent=e.message;}});
+        :button(t('downloadFile'),async()=>{
+          try{await receive(group.order,item,feedback,current,t,retry);}
+          catch(e){
+            if(!current())return;
+            // The error replaces any previous save link in this row.
+            revokeSaveLink(retry);
+            feedback.textContent=e.message;
+          }
+        });
+      if(!external){
+        // A sign-out or new order replaces the rows without leaving the document.
+        const release=event=>{
+          // A persisted page returns with this same DOM, link and observer.
+          if(event?.persisted&&current())return;
+          retry.closed=true;
+          observer.disconnect();
+          window.removeEventListener('pagehide',release);
+          retry.finish=null;
+          revokeSaveLink(retry);
+          feedback.replaceChildren();
+        };
+        const observer=new MutationObserver(()=>{if(!row.isConnected)release();});
+        observer.observe(out,{childList:true});
+        window.addEventListener('pagehide',release);
+      }
       if(download.tagName==='A'){download.target='_blank';download.rel='noopener noreferrer';}
       row.append(node('strong',cartItemLabel(item,labels)),download,feedback);out.append(row);
       if(String(item.index)===q.get('file'))download.focus();
     }
   }
-  if(!orders.length)out.append(node('p',t('noPurchases')));
-  out.append(actionLink(t('openMoments'),'/#/moments'));
-  remainingCart();
+  // Keep the existing download rows and their pending acknowledgements alive.
+  let after=null,found=false;
+  const footer=node('div');
+  const more=labels['timelineAd.more']||t('purchasedFiles')+' →';
+  async function load(){
+    if(!stillHere())return;
+    try{
+      const result=await checkoutCall(order?{action:'claim',order}:{action:'library',after});
+      if(!stillHere())return;
+      const orders=order?[result]:result.orders;
+      if(!order&&result.after&&result.after===after)throw Error(t('unavailable'));
+      for(const group of orders)appendOrder(group);
+      found=found||orders.length>0;
+      after=order?null:result.after;
+      footer.replaceChildren();
+      if(after)footer.append(button(more,load));
+      else if(!found)footer.append(node('p',t('noPurchases')));
+      footer.append(actionLink(t('openMoments'),'/#/moments'));
+    }catch(error){
+      if(!stillHere())return;
+      footer.replaceChildren(node('p',error.message),button(t('retryClaim'),load));
+    }
+    out.append(footer);
+  }
+  out.replaceChildren();
+  await load();
+  if(stillHere())remainingCart();
 }

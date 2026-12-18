@@ -267,6 +267,42 @@ async function publishedOffer(uid, data) {
         return offer;
     }, { readOnly: true });
 }
+// The storage trigger and an on-demand request may run in separate instances.
+// Only a cache miss competes for the lease. A version change has its own key.
+async function sharedVideoRender(cache, version, create) {
+    var _a, _b;
+    const lock = admin.firestore().collection('videoPreviewLeases').doc((0, mediaPricing_1.mediaKey)([cache.name, version]));
+    const claimant = (0, node_crypto_1.randomUUID)();
+    const deadline = Date.now() + 45000;
+    for (let pause = 200; Date.now() < deadline; pause = Math.min(3000, pause * 2)) {
+        const mine = await lock.firestore.runTransaction(async (tx) => {
+            const current = await tx.get(lock);
+            if (current.get('until') > Date.now())
+                return false;
+            tx.set(lock, { claimant, until: Date.now() + 310000 });
+            return true;
+        });
+        if (mine) {
+            try {
+                const winner = await cachedMetadata(cache);
+                if (((_a = winner === null || winner === void 0 ? void 0 : winner.metadata) === null || _a === void 0 ? void 0 : _a.previewVersion) === version)
+                    return { metadata: winner };
+                return await create();
+            }
+            finally {
+                await lock.firestore.runTransaction(async (tx) => {
+                    if ((await tx.get(lock)).get('claimant') === claimant)
+                        tx.delete(lock);
+                });
+            }
+        }
+        await new Promise(resolve => setTimeout(resolve, pause));
+        const winner = await cachedMetadata(cache);
+        if (((_b = winner === null || winner === void 0 ? void 0 : winner.metadata) === null || _b === void 0 ? void 0 : _b.previewVersion) === version)
+            return { metadata: winner };
+    }
+    throw new functions.https.HttpsError('unavailable', 'Preview in progress.');
+}
 async function preparePreview(offer, recheck, adminImage = false, knownVersion, campaignAudio = false, measured = false) {
     var _a, _b;
     if (offer.mediaType === 'document')
@@ -302,7 +338,9 @@ async function preparePreview(offer, recheck, adminImage = false, knownVersion, 
         const job = cache.name + ':' + version;
         let pending = renders.get(job);
         if (!pending) {
-            pending = render(bucket.file(path, { generation: original.generation }), cache, offer.mediaType, version, offer.sourceCreatedAt, metadata, adminImage, campaignAudio, offer.mediaType === 'video' ? confirmSource : undefined)
+            const type = offer.mediaType;
+            const create = () => render(bucket.file(path, { generation: original.generation }), cache, type, version, offer.sourceCreatedAt, metadata, adminImage, campaignAudio, type === 'video' ? confirmSource : undefined);
+            pending = (type === 'video' ? sharedVideoRender(cache, version, create) : create())
                 .finally(() => renders.delete(job));
             renders.set(job, pending);
         }

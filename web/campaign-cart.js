@@ -155,12 +155,17 @@ function recentPurchases(){
   try{return JSON.parse(localStorage.getItem(recentKey)||'[]').filter(r=>r.at>Date.now()-300000);}catch{return [];}
 }
 export function recentGuestItem(items){
-  const rows=recentPurchases();return items.find(item=>rows.some(r=>r.id===mediaKey(item)&&r.guest));
+  const rows=recentPurchases();return items.find(item=>recentGuestPurchase(item,rows));
+}
+export function recentGuestPurchase(item,rows=recentPurchases()){
+  const id=mediaKey(item);
+  return rows.filter(r=>r.guest&&r.id===id&&(!r.version||r.version===item.version)).at(-1);
 }
 export function rememberCartOrder(order,attempt,items,guest,campaignId){
   const key='hauau.cart.return.'+order;
   if(sessionStorage.getItem(key))return;
-  sessionStorage.setItem(key,JSON.stringify({attempt,requestId:sessionStorage.getItem(attempt),ids:items.map(i=>placementKey(i)),media:items.map(mediaKey),guest,campaignId}));
+  sessionStorage.setItem(key,JSON.stringify({attempt,requestId:sessionStorage.getItem(attempt),ids:items.map(i=>placementKey(i)),media:items.map(mediaKey),
+    versions:items.map(i=>i.version),guest,campaignId}));
 }
 export function updateBasketSelection(basket,indexes,state){
   const key='hauau.cart.return.'+basket;
@@ -172,7 +177,8 @@ export function updateBasketSelection(basket,indexes,state){
     const selected=JSON.parse(sessionStorage.getItem(cart)||'[]');
     if(Array.isArray(selected))sessionStorage.setItem(cart,JSON.stringify(selected.filter(id=>!remove.has(id))));
     const recent=recentPurchases();
-    for(const i of fresh)recent.push({id:entry.media[i],guest:entry.guest,at:Date.now()});
+    for(const i of fresh)recent.push({id:entry.media[i],guest:entry.guest,at:Date.now(),
+      ...(entry.guest&&{version:entry.versions?.[i],order:basket})});
     try{localStorage.setItem(recentKey,JSON.stringify(recent));}catch{}
     entry.paidIndexes=[...recorded,...fresh];
     sessionStorage.setItem(key,JSON.stringify(entry));
@@ -218,11 +224,13 @@ export function completeCartOrder(order,returnCampaign){
     if(Array.isArray(selected))sessionStorage.setItem(storage,JSON.stringify(selected.filter(id=>!pending.ids.includes(id))));
   }
   const rows=recentPurchases(),at=Date.now();
-  for(const id of new Set(pending.media||pending.ids))rows.push({id,guest:pending.guest,at});
+  for(const [index,id] of (pending.media||pending.ids).entries())rows.push({id,guest:pending.guest,at,
+    ...(pending.guest&&{version:pending.versions?.[index],order})});
   try{localStorage.setItem(recentKey,JSON.stringify(rows));}catch{}
   if(pending.avatarAttempt){
     const active=sessionStorage.getItem(pending.avatarAttempt)?.split(':').pop();
     if(active && active===sessionStorage.getItem(pending.attempt))sessionStorage.removeItem(pending.avatarAttempt);
   }
-  sessionStorage.removeItem(pending.attempt);sessionStorage.removeItem(entry);
+  if(!pending.requestId||sessionStorage.getItem(pending.attempt)===pending.requestId)sessionStorage.removeItem(pending.attempt);
+  sessionStorage.removeItem(entry);
 }

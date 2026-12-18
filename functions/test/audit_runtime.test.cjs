@@ -62,11 +62,17 @@ test('maintenance uses verified admin claims and resumes weekly work without rep
   await paymentRow.ref.update({started:Math.floor(Date.now()/1000)-25*3600,intent:admin.firestore.FieldValue.delete()});
   assert.equal((await charge({})).id,'pi_test');
   assert.equal(intents.size,1);
-  t.mock.method(admin.auth(),'verifyIdToken',async token => {
+  t.mock.method(admin.auth(),'verifyIdToken',async (token,checkRevoked) => {
+    assert.equal(checkRevoked,true);
     if (token === 'invalid') throw new Error('invalid fixture token');
-    return {uid:'operator', isAdmin: token === 'admin' ? true : 'true'};
+    return {uid:token, isAdmin: token === 'member' ? 'true' : true};
   });
-  for (const [token,allowed,expected] of [['',false,401],['invalid',false,401],['member',false,403],['admin',true,200]]) {
+  t.mock.method(admin.auth(),'getUser',async uid => ({
+    uid,disabled:uid==='disabled',customClaims:{isAdmin:uid!=='demoted'},
+  }));
+  await app.firestore().doc('accountErasures/erasing').set({phase:'authentication'});
+  for (const [token,allowed,expected] of [['',false,401],['invalid',false,401],['member',false,403],
+      ['demoted',false,403],['disabled',false,403],['erasing',false,403],['admin',true,200]]) {
     let status = 200;
     assert.equal(await authorizedMaintenance({get:() => token && 'Bearer '+token}, {sendStatus:code => {status=code;}}),allowed);
     assert.equal(status,expected);

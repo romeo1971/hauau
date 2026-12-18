@@ -17,7 +17,11 @@ class FileBasedStrategy implements LipsyncStrategy {
   void Function(bool isPlaying)? onPlaybackStateChanged;
 
   @override
-  Future<void> speak(String text, String voiceId) async {
+  Future<void> speak(
+    String text,
+    String voiceId,
+    Map<String, String?> context,
+  ) async {
     // Wird vom Chat-Screen mit bereits decodierter Audio-Datei aufgerufen
     // Diese Strategy ist kompatibel mit dem bestehenden Flow
   }

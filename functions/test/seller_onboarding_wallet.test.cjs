@@ -21,8 +21,8 @@ test('direct card capability requires both Stripe controller properties; Standar
   assert.equal(isDirectChargeAccount({...full,controller:{...full.controller,losses:{payments:'application'}}}),false);
   const revoked=[],stripe={oauth:{deauthorize:async request=>revoked.push(request)}};
   assert.equal(await sellerDashboardUrl(stripe,full),'https://dashboard.stripe.com/');
-  await assert.rejects(disconnectConnectedAccount(stripe,full),/Client-ID/);
-  await disconnectConnectedAccount(stripe,full,'ca_example');
+  await assert.rejects(disconnectConnectedAccount(stripe,full,'unlink'),/Client-ID/);
+  await disconnectConnectedAccount(stripe,full,'unlink','ca_example');
   assert.deepEqual(revoked,[{stripe_user_id:'acct_full',client_id:'ca_example'}]);
 });
 

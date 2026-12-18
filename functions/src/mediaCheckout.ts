@@ -1,3 +1,4 @@
+import {accountDeletionPending} from './stripeAccountOwner';
 import {assertAvatarViewer} from './avatarAccess';
 import {authenticateMediaCheckout} from './mediaCardAuthentication';
 import {bookMediaSale, digitalConsent} from './marketWallet';
@@ -36,6 +37,8 @@ export const createMediaCheckoutSession = functions
       throw new functions.https.HttpsError('unauthenticated', 'Nutzer muss angemeldet sein');
     }
 
+    if (data?.expectedBuyerId !== undefined && data.expectedBuyerId !== context.auth.uid)
+      throw new functions.https.HttpsError('permission-denied', 'Account changed');
     return startMediaCheckout(context.auth.uid, data, getMediaStripe,confirmedOrderAddress(context.auth.token));
   });
 
@@ -92,6 +95,7 @@ export async function startMediaCheckout(uid: string, data: any, client: StripeC
       const amount = stripeUnitAmount(offer, offer.currency==='eur'&&(promoted||needsMusicTariff(offer.musicRights?.kind)||directSaleTerritories(offer.musicRights)) ? 50 : 200);
       if (promoted) await assertAvatarViewer(tx, offer.avatar, uid);
       const campaignEndsAt = promoted ? (await tx.get(campaignRef(data.campaignId))).get('end') as number : undefined;
+      if (await accountDeletionPending(tx,uid)) throw new functions.https.HttpsError('failed-precondition','Account unavailable');
       const active = await currentOrder(tx, uid, offer);
       if (!active) {
         const musicLicense=await quoteMusicLicense(tx,[offer],{buyerId:uid,grossCents:offer.cents,currency:offer.currency,method:'stripe',bundle:false,sellerAccount:seller!.stripeConnectAccountId});

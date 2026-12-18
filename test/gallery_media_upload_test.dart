@@ -3,10 +3,49 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/services/gallery_media_upload.dart';
+import 'package:sunriza26/services/gallery_upload_recovery.dart';
 import 'package:sunriza26/services/audio_cover_service.dart';
 import 'package:sunriza26/services/firebase_storage_service.dart';
 
 void main() {
+  test(
+    'waiting and reloaded Hero jobs recognize only unclaimed quota notices',
+    () {
+      final outcome = <String, dynamic>{
+        'error': 'resource-exhausted',
+        'noticeId': 'one',
+        'quotaPending': true,
+      };
+      final row = <String, dynamic>{
+        'state': 'cancelled',
+        'type': 'video',
+        'profile': true,
+        'convertHero': true,
+        'heroOutput': outcome,
+      };
+      final notice = GalleryUploadRecovery.heroQuotaNotice;
+      expect(notice(row), 'one');
+      expect(notice(null), isNull);
+      for (final patch in [
+        {'state': 'pending'},
+        {'type': 'image'},
+        {'profile': false},
+        {'convertHero': false},
+        {'heroOutput': null},
+        {
+          'heroOutput': {...outcome, 'error': 'failed-precondition'},
+        },
+        {
+          'heroOutput': {...outcome, 'noticeId': ''},
+        },
+      ]) {
+        expect(notice({...row, ...patch}), isNull);
+      }
+      outcome['quotaPending'] = false;
+      expect(notice(row), isNull);
+    },
+  );
+
   GalleryMediaUpload pick(AvatarMediaType type, String nonce, String name) =>
       GalleryMediaUpload(
         avatarId: 'a',

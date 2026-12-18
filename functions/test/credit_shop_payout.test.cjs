@@ -41,6 +41,11 @@ test('package retries, multiple tabs and ambiguous old Stripe responses share on
   }}};
   const start=requestId=>startCreditsPackage(stripe,user.id,{credits:100,currency:'eur',amount:125,requestId});
   await assert.rejects(start('first'),/lost response/);
+  const root=db.collection('creditPackageOrders').doc(user.id);
+  const {prepareAccountDeletion}=require('../lib/avatarDeletion');
+  const prepare=()=>prepareAccountDeletion.run({auth:{uid:user.id,token:{firebase:{sign_in_provider:'password'}}},data:{uid:user.id}});
+  assert.equal((await root.get()).get('pending').length,1);
+  await assert.rejects(prepare(),{code:'failed-precondition'});
   const [a,b]=await Promise.all([start('first'),start('other-tab')]);
   assert.equal(a.sessionId,b.sessionId);assert.equal(sessions.size,1);
   const s=sessions.get(a.sessionId);
@@ -56,11 +61,64 @@ test('package retries, multiple tabs and ambiguous old Stripe responses share on
   assert.deepEqual(details,{credits:100,amountTotal:125,currency:'eur'});
   assert.equal((await start('first')).status,'complete');
   assert.equal((await user.get()).get('credits'),200);assert.equal((await user.collection('transactions').get()).size,1);
+  assert.deepEqual((await root.get()).get('pending'),[]);
+  const cancel=guard=>prepareAccountDeletion.run({auth:{uid:user.id,token:{firebase:{sign_in_provider:'password'}}},
+    data:{uid:user.id,cancel:true,guard}});
+  const deleting=await prepare();
+  assert.equal(deleting.ready,true);
+  await assert.rejects(prepare(),{code:'aborted'});
+  assert.equal((await root.get()).get('deletionGuard'),deleting.guard);
+  await assert.rejects(start('fresh'),{code:'failed-precondition'});
+  await cancel('wrong');
+  await assert.rejects(start('fresh'),{code:'failed-precondition'});
+  await cancel(deleting.guard);
   const next=await start('fresh');
   assert.notEqual(a.sessionId,next.sessionId);
   sessions.get(next.sessionId).status='expired';
   assert.equal((await start('fresh')).status,'expired');
-  assert.notEqual((await start('after-expiry')).sessionId,next.sessionId);
+  const fresh=await start('after-expiry');
+  assert.notEqual(fresh.sessionId,next.sessionId);
+  const {expireCreditsPackage}=require('../lib/stripeCheckout');
+  const expired={...sessions.get(fresh.sessionId),status:'expired'};
+  await expireCreditsPackage({...expired,id:'cs_other'});
+  await assert.rejects(prepare(),{code:'failed-precondition'});
+  await expireCreditsPackage(expired);
+  await expireCreditsPackage(expired);
+  // A retired package can leave a reservation even before the customer exists.
+  const interrupted=root.collection('orders').doc();
+  const slot=root.collection('slots').doc('retired-tariff');
+  await interrupted.set({uid:user.id,started:Math.floor(Date.now()/1000),requiresCustomer:true,slot:slot.id});
+  await slot.set({orderId:interrupted.id});
+  await root.set({pending:[interrupted.id]},{merge:true});
+  await assert.rejects(prepare(),{code:'failed-precondition'});
+  const old=Math.floor(Date.now()/1000)-25*3600;
+  await interrupted.update({started:old});
+  const resumed=await prepare();
+  assert.equal(resumed.ready,true);
+  assert.equal((await interrupted.get()).get('closed'),'expired');
+  assert.equal((await slot.get()).exists,false);
+  await cancel(resumed.guard);
+  const {checkCreditPackages}=require('../lib/stripeCheckout');
+  const missing=root.collection('orders').doc();
+  await missing.set({uid:user.id,started:old,requiresCustomer:true,customerId:customer.id,slot:slot.id});
+  await slot.set({orderId:missing.id});
+  const count=sessions.size;
+  await checkCreditPackages(user.id,stripe);
+  assert.equal((await missing.get()).get('closed'),'expired');
+  assert.equal(sessions.size,count);
+  const legacy=root.collection('orders').doc();
+  const oldSlot=root.collection('slots').doc('eur-100');
+  await legacy.set({uid:user.id,currency:'eur',credits:100,amount:1025,started:old,sessionId:'cs_old'});
+  await oldSlot.set({orderId:legacy.id});
+  await expireCreditsPackage({...expired,id:'cs_old',amount_total:1025,
+    metadata:{...expired.metadata,bookingVersion:'2',orderId:legacy.id}});
+  assert.equal((await oldSlot.get()).exists,false);
+  const last=sessions.get((await start('late')).sessionId);
+  await db.doc('accountErasures/'+user.id).set({phase:'authentication'});
+  await assert.rejects(start('forbidden'),{code:'failed-precondition'});
+  await settleCreditsShopSession({...last,status:'complete',payment_status:'paid'});
+  assert.equal((await user.get()).get('credits'),200);
+  assert.equal((await db.doc('creditBookingReviews/'+last.id).get()).get('reason'),'account_unavailable');
 });
 
 test('a verified session books once, historical random receipts survive and incomplete past bookings are held', async () => {

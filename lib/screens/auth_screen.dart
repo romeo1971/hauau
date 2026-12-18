@@ -36,6 +36,16 @@ class AuthScreen extends StatefulWidget {
   static const avatarMenuEntry = 'avatar-menu';
   static const discoverySignIn = 'explore-menu';
 
+  static Future<void> showAvatarSignIn(
+    BuildContext context, {
+    bool forHeart = false,
+  }) async {
+    if (ModalRoute.isCurrentOf(context) != true) return;
+    await Navigator.of(
+      context,
+    ).pushNamed('/sign-in', arguments: forHeart ? votePrompt : avatarMenuEntry);
+  }
+
   @override
   State<AuthScreen> createState() => _AuthScreenState();
 }
@@ -45,6 +55,7 @@ class _AuthScreenState extends State<AuthScreen> {
   final _passwordController = TextEditingController();
   final _introSelection = BrowserTextSelection();
   final _submitting = ValueNotifier<bool>(false);
+  final _sendingReset = ValueNotifier<bool>(false);
   bool get _isLoading => _submitting.value;
   String? _formError;
   ModalRoute<void>? _authDialog;
@@ -56,14 +67,30 @@ class _AuthScreenState extends State<AuthScreen> {
   StreamSubscription<User?>? _authSubscription;
   GuestAvatarDiscovery? _discovery;
   StreamSubscription<List<AvatarData>?>? _discoveryUpdates;
+  Completer<void>? _firstDiscoveryPage;
   bool _inDiscovery = false;
 
   Future<void> _openDiscovery() async {
     if (_inDiscovery || ModalRoute.isCurrentOf(context) != true) return;
     _inDiscovery = true;
     try {
-      // Explore adopts the landing page's in-flight request or its ready cards.
-      await Navigator.pushNamed(context, '/explore', arguments: _discovery);
+      final visit = _discovery;
+      final firstPage = _firstDiscoveryPage;
+      // Keep the landing visible on an early tap. Its existing subscription
+      // supplies the cards, an empty page or an error for Explore to show.
+      if (kIsWeb &&
+          firstPage != null &&
+          !firstPage.isCompleted &&
+          visit?.pages.initialData == null) {
+        await firstPage.future;
+        if (!mounted ||
+            !identical(visit, _discovery) ||
+            ModalRoute.isCurrentOf(context) != true ||
+            FirebaseAuth.instance.currentUser?.isAnonymous == false) {
+          return;
+        }
+      }
+      await Navigator.pushNamed(context, '/explore', arguments: visit);
     } finally {
       _inDiscovery = false;
     }
@@ -79,14 +106,17 @@ class _AuthScreenState extends State<AuthScreen> {
       return;
     }
     final visit = _discovery = GuestAvatarDiscovery();
+    final firstPage = _firstDiscoveryPage = Completer<void>();
     _discoveryUpdates = visit.pages.results.listen(
       (cards) {
         if (mounted && identical(visit, _discovery)) {
+          if (cards != null && !firstPage.isCompleted) firstPage.complete();
           visit.prepare(context, cards);
         }
       },
       onError: (Object _) {
         if (mounted && identical(visit, _discovery)) {
+          if (!firstPage.isCompleted) firstPage.complete();
           visit.prepare(context, null);
         }
       },
@@ -94,6 +124,9 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   void _releaseDiscovery() {
+    final firstPage = _firstDiscoveryPage;
+    _firstDiscoveryPage = null;
+    if (firstPage != null && !firstPage.isCompleted) firstPage.complete();
     _discoveryUpdates?.cancel();
     _discoveryUpdates = null;
     _discovery?.dispose();
@@ -281,6 +314,7 @@ class _AuthScreenState extends State<AuthScreen> {
       });
     }
     _submitting.dispose();
+    _sendingReset.dispose();
     _emailController.dispose();
     _passwordController.dispose();
     super.dispose();
@@ -319,11 +353,14 @@ class _AuthScreenState extends State<AuthScreen> {
       'sv': '🇸🇪', // Schwedisch → Schweden
       'te': '🇮🇳', // Telugu → Indien
       'th': '🇹🇭', // Thai → Thailand
+      'tl': '🇵🇭',
       'tr': '🇹🇷', // Türkisch → Türkei
       'uk': '🇺🇦', // Ukrainisch → Ukraine
       'ur': '🇵🇰', // Urdu → Pakistan
       'vi': '🇻🇳', // Vietnamesisch → Vietnam
       'zh': '🇨🇳', // Chinesisch → China
+      'zh-Hans': '🇨🇳',
+      'zh-Hant': '🇹🇼',
     };
     return flags[languageCode] ?? '🇬🇧'; // Default: UK
   }
@@ -697,8 +734,18 @@ class _AuthScreenState extends State<AuthScreen> {
 
                                 // Password Reset Button (nur bei Login) oder Platzhalter
                                 TextButton(
-                                  onPressed: currentIsLogin && !_isLoading
+                                  onPressed:
+                                      currentIsLogin &&
+                                          !_isLoading &&
+                                          !_sendingReset.value
                                       ? () {
+                                          final route = ModalRoute.of(
+                                            dialogContext,
+                                          );
+                                          if (route?.isCurrent != true ||
+                                              _sendingReset.value) {
+                                            return;
+                                          }
                                           if (!widget.showForm) {
                                             Navigator.of(dialogContext).pop();
                                           }
@@ -762,7 +809,7 @@ class _AuthScreenState extends State<AuthScreen> {
       },
     );
     return (context) => ListenableBuilder(
-      listenable: _submitting,
+      listenable: Listenable.merge([_submitting, _sendingReset]),
       builder: (context, _) => buildForm(context),
     );
   }
@@ -1152,10 +1199,10 @@ class _AuthScreenState extends State<AuthScreen> {
                               width: MediaQuery.of(context).size.width * 0.7,
                               child: FittedBox(
                                 fit: BoxFit.scaleDown,
-                                child: const Text(
-                                  'DEIN AVATAR IN 2 MINUTEN LIVE',
+                                child: Text(
+                                  "${loc.t('avatars.introTitle').toUpperCase()} LIVE",
                                   textAlign: TextAlign.center,
-                                  style: TextStyle(
+                                  style: const TextStyle(
                                     color: Colors.white,
                                     fontWeight: FontWeight.w300,
                                     fontSize: 24,
@@ -1230,10 +1277,10 @@ class _AuthScreenState extends State<AuthScreen> {
                                     shaderCallback: (bounds) => gradients
                                         .magentaBlue
                                         .createShader(bounds),
-                                    child: const Text(
-                                      'Wer erreicht wen?',
+                                    child: Text(
+                                      loc.t('avatars.audienceTitle'),
                                       textAlign: TextAlign.center,
-                                      style: TextStyle(
+                                      style: const TextStyle(
                                         color: Colors.white,
                                         fontSize: 16,
                                         fontWeight: FontWeight.w700,
@@ -1242,10 +1289,10 @@ class _AuthScreenState extends State<AuthScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 8),
-                                  const Text(
-                                    'Artists → Fans, Marketer → Kunden, Coaches → Schüler',
+                                  Text(
+                                    loc.t('avatars.audience'),
                                     textAlign: TextAlign.center,
-                                    style: TextStyle(
+                                    style: const TextStyle(
                                       color: Colors.white,
                                       fontSize: 14,
                                       fontWeight: FontWeight.w400,
@@ -1254,10 +1301,10 @@ class _AuthScreenState extends State<AuthScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 12),
-                                  const Text(
-                                    'Sei erreichbar und antworte, wenn Du grad kein Zeit hast.',
+                                  Text(
+                                    loc.t('avatars.availability'),
                                     textAlign: TextAlign.center,
-                                    style: TextStyle(
+                                    style: const TextStyle(
                                       color: Colors.white,
                                       fontSize: 14,
                                       fontWeight: FontWeight.w400,
@@ -1266,10 +1313,10 @@ class _AuthScreenState extends State<AuthScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 16),
-                                  const Text(
-                                    'Menschen bleiben unvergessen - lege z.B. einen Avatar für geliebte Menschen an, die nicht mehr da sind und halte sie und ihre Geschichten am Leben.',
+                                  Text(
+                                    loc.t('avatars.memories'),
                                     textAlign: TextAlign.center,
-                                    style: TextStyle(
+                                    style: const TextStyle(
                                       color: Colors.white70,
                                       fontSize: 13,
                                       fontWeight: FontWeight.w300,
@@ -1381,11 +1428,54 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   void _showPasswordResetDialog() {
-    final emailController = TextEditingController();
     final formKey = GlobalKey<FormState>();
-    bool isValidEmail = false;
+    var email = '';
+    String? error;
     final gradients = Theme.of(context).extension<AppGradients>()!;
     final loc = Provider.of<LocalizationService>(context, listen: false);
+
+    Future<void> send(BuildContext dialogContext, StateSetter update) async {
+      if (!mounted ||
+          _sendingReset.value ||
+          ModalRoute.isCurrentOf(dialogContext) != true ||
+          !formKey.currentState!.validate()) {
+        return;
+      }
+      update(() {
+        _sendingReset.value = true;
+        error = null;
+      });
+      try {
+        await _authService.sendPasswordResetEmail(email);
+      } catch (e) {
+        if (dialogContext.mounted) {
+          update(() {
+            error = e is FirebaseAuthException
+                ? loc.t('auth.errorGeneric', params: {'msg': e.message ?? ''})
+                : loc.t('auth.errorDefault');
+          });
+        }
+        return;
+      } finally {
+        if (mounted) _sendingReset.value = false;
+      }
+      if (!mounted ||
+          !dialogContext.mounted ||
+          ModalRoute.isCurrentOf(dialogContext) != true) {
+        return;
+      }
+      final messenger = ScaffoldMessenger.of(dialogContext);
+      Navigator.of(dialogContext).pop();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            loc.t('auth.passwordResetSuccess'),
+            style: const TextStyle(color: Colors.white),
+          ),
+          backgroundColor: AppColors.primaryGreen,
+        ),
+      );
+    }
 
     showDialog(
       context: context,
@@ -1405,23 +1495,31 @@ class _AuthScreenState extends State<AuthScreen> {
           ),
           content: Form(
             key: formKey,
-            child: CustomTextField(
-              label: loc.t('auth.email'),
-              controller: emailController,
-              keyboardType: TextInputType.emailAddress,
-              validator: (value) {
-                if (value == null ||
-                    value.trim().isEmpty ||
-                    !value.contains('@')) {
-                  return loc.t('auth.emailValidError');
-                }
-                return null;
-              },
-              onChanged: (value) {
-                setState(() {
-                  isValidEmail = value.contains('@') && value.trim().isNotEmpty;
-                });
-              },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                CustomTextField(
+                  label: loc.t('auth.email'),
+                  enabled: !_sendingReset.value,
+                  keyboardType: TextInputType.emailAddress,
+                  validator: (value) {
+                    if (value == null ||
+                        value.trim().isEmpty ||
+                        !value.contains('@')) {
+                      return loc.t('auth.emailValidError');
+                    }
+                    return null;
+                  },
+                  onChanged: (value) {
+                    setState(() {
+                      email = value.trim();
+                      error = null;
+                    });
+                  },
+                ),
+                if (error != null)
+                  Text(error!, style: const TextStyle(color: Colors.red)),
+              ],
             ),
           ),
           actions: [
@@ -1439,48 +1537,15 @@ class _AuthScreenState extends State<AuthScreen> {
             Container(
               height: 40,
               decoration: BoxDecoration(
-                gradient: isValidEmail ? gradients.magentaBlue : null,
-                color: isValidEmail ? null : Colors.grey.shade800,
+                gradient: email.contains('@') && !_sendingReset.value
+                    ? gradients.magentaBlue
+                    : null,
+                color: Colors.grey.shade800,
                 borderRadius: BorderRadius.circular(8),
               ),
               child: ElevatedButton(
-                onPressed: isValidEmail
-                    ? () async {
-                        if (formKey.currentState!.validate()) {
-                          try {
-                            await FirebaseAuth.instance.sendPasswordResetEmail(
-                              email: emailController.text.trim(),
-                            );
-                            if (dialogContext.mounted) {
-                              Navigator.of(dialogContext).pop();
-                              ScaffoldMessenger.of(dialogContext).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    loc.t('auth.passwordResetSuccess'),
-                                    style: const TextStyle(color: Colors.white),
-                                  ),
-                                  backgroundColor: AppColors.primaryGreen,
-                                ),
-                              );
-                            }
-                          } on FirebaseAuthException catch (e) {
-                            if (dialogContext.mounted) {
-                              Navigator.of(dialogContext).pop();
-                              ScaffoldMessenger.of(dialogContext).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    loc.t(
-                                      'auth.errorGeneric',
-                                      params: {'msg': e.message ?? ''},
-                                    ),
-                                  ),
-                                  backgroundColor: Colors.red,
-                                ),
-                              );
-                            }
-                          }
-                        }
-                      }
+                onPressed: email.contains('@') && !_sendingReset.value
+                    ? () => send(dialogContext, setState)
                     : null,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.transparent,

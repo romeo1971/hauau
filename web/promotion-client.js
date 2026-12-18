@@ -1,5 +1,5 @@
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js';
-import {getAuth,onAuthStateChanged,createUserWithEmailAndPassword,sendEmailVerification,reload,signInWithEmailAndPassword,GoogleAuthProvider,signInWithPopup,signOut} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
+import {getAuth,onAuthStateChanged,onIdTokenChanged,createUserWithEmailAndPassword,sendEmailVerification,reload,signInWithEmailAndPassword,GoogleAuthProvider,signInWithPopup,signOut} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js';
 import {getFirestore,doc,onSnapshot} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js';
 import {getFunctions,httpsCallable} from 'https://www.gstatic.com/firebasejs/11.10.0/firebase-functions.js';
 
@@ -95,19 +95,23 @@ export function login(callback,{registration=false,labels=null,allowSignOut=true
     googleButton.textContent=t('googleSignIn','Mit Google anmelden');if(signout)signout.textContent=t('signOut','Abmelden');
   };
 
-  async function show(user){
-    if(user!==auth.currentUser)return;
+  let generation=0;
+  async function show(session){
+    if(session!==auth.currentUser)return;
+    const visit=++generation,current=()=>visit===generation&&session===auth.currentUser;
+    const user=registration&&session?.isAnonymous?null:session;
     f.hidden=!!user;el('account').hidden=!user;status('');
-    try{await callback(user);}catch(err){if(user===auth.currentUser)status(err.message);}
+    try{await callback(user,current);}catch(err){if(current())status(err.message);}
   }
   return onAuthStateChanged(auth,show);
 }
-export function adminSession(callback,labels,endSession){
+export function adminSession(callback,labels,endSession,recheck){
   const account=el('account'),verify=el('verifyAdmin');
   account.append(button(labels['campaignShop.signOut']||'Abmelden',()=>signOut(auth)));
-  let sessionUser;
+  let sessionUser,generation=0;
   async function show(user){
     if(user!==auth.currentUser)return;
+    const visit=++generation;
     el('desk').hidden=true;el('menuToggle').hidden=true;el('adminLabel').hidden=true;
     document.title='hauau';verify.hidden=true;account.hidden=true;status('');
     if(sessionUser&&sessionUser!==user?.uid)endSession();
@@ -131,12 +135,16 @@ export function adminSession(callback,labels,endSession){
       }));
       return;
     }
-    try{await callback(user,()=>auth.currentUser===user);}catch(err){
-      if(user!==auth.currentUser)return;
+    try{await callback(user,()=>visit===generation&&auth.currentUser===user);}catch(err){
+      if(visit!==generation||user!==auth.currentUser)return;
       status(err.message);
       el('status').append(' ',button(labels['campaignShop.retryTranslation']||'Erneut versuchen',()=>location.reload()));
     }
   }
-  return onAuthStateChanged(auth,show);
+  const stop=onAuthStateChanged(auth,show);
+  const token=onIdTokenChanged(auth,user=>{
+    if(user&&user.uid===sessionUser&&user===auth.currentUser)recheck?.();
+  });
+  return ()=>{++generation;stop();token();};
 }
 export async function copyLink(path,message='Link kopiert.'){const url=new URL(path,location.origin);await navigator.clipboard.writeText(url.href);status(message);}

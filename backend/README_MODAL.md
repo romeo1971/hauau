@@ -18,7 +18,7 @@ Alle Production-Services laufen jetzt auf:
 
 ### Modal Apps:
 - Dynamics → `modal_dynamics.py`
-- BitHuman Worker → `modal_bithuman_worker.py`
+- BitHuman Worker → `modal_bithuman_worker_serve.py`
 - Orchestrator → `orchestrator/modal_app.py`
 - LivePortrait WS → `modal_liveportrait_ws.py`
 

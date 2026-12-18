@@ -5,18 +5,22 @@ import { liveVoiceChat } from './chatCapabilities';
  */
 
 import 'dotenv/config';
+import { speechAccess, speechAudio } from './liveSpeech';
+export { authorizeLiveSpeech } from './liveSpeech';
 import * as functions from 'firebase-functions/v1';
 import * as admin from 'firebase-admin';
 import cors from 'cors';
-import { generateSpeech } from './textToSpeech';
+import { generateSpeech, validateTextLength } from './textToSpeech';
 import { generateLipsyncVideo, validateVideoRequest } from './vertexAI';
 import { getConfig } from './config';
 import { RAGService } from './rag_service';
+import {documentImportSeconds,runAccountDocumentImport} from './accountErasure';
 import {avatarProfileFacts} from './avatarProfileFacts';
-import { authorizeAvatar, authorizedMaintenance, verifiedCaller } from './avatarHttpAccess';
+import { authorizeAvatar, authorizedMaintenance, verifiedCaller, verifiedToken } from './avatarHttpAccess';
 import fetch from 'node-fetch';
 // import OpenAI from 'openai'; // Nicht benötigt, nutzen native fetch
 import { PassThrough } from 'stream';
+import { pipeline } from 'node:stream/promises';
 import ffmpegPath from 'ffmpeg-static';
 import ffmpeg from 'fluent-ffmpeg';
 import * as fs from 'fs';
@@ -26,7 +30,7 @@ import * as path from 'path';
 import sharp from 'sharp';
 import { applyAudioThumbnail, createAudioWaveform } from './audioWaveform';
 import { cleanupDeletedMedia, cleanupDeletedAsset, cleanupDeletedObject, cleanupRevisionJob, cleanupCancelledGalleryUpload, resolveAbandonedGalleryUpload, reconcileGalleryUploads } from './mediaDeletion';
-import { attachVideoPoster, mediaDocuments, needsVideoPoster, repairDocumentThumbs, repairOriginalName,
+import { attachVideoPoster, mediaDocuments, needsVideoPoster, publishImageThumbnail, repairDocumentThumbs, repairOriginalName,
   repairVideoDocuments, restoreSelectedProfileCover, updateUnchanged } from './mediaMaintenance';
 import * as functionsStorage from 'firebase-functions/v2/storage';
 import { onRequest } from 'firebase-functions/v2/https';
@@ -35,7 +39,8 @@ import { onRequest } from 'firebase-functions/v2/https';
 export {indexAvatarFavoriteMembers} from './avatarFavoriteMembers';
 export {avatarAccess, indexPrivateAvatarNames} from './avatarAccess';
 export {moderateAvatar, resolveReportedAuthor} from './avatarModeration';
-export {manageAccountErasure, onHauauAccountDeleted, processAccountErasure} from './accountErasure';
+import {reconcileProfileUploads} from './accountErasure';
+export {manageAccountErasure, onHauauAccountDeleted, processAccountErasure, retireProfileImage} from './accountErasure';
 export * from './avatarChat';
 export {artistIndex} from './campaignArtistIndex';
 export {getPublicAvatars, notifyPublicAvatarChange} from './publicAvatarDirectory';
@@ -121,9 +126,9 @@ export const generateLiveVideo = functions
           return;
         }
 
+        if (!await authorizedMaintenance(req, res)) return;
         const { text } = req.body || {};
-        
-        if (!text || typeof text !== 'string') {
+        if (typeof text !== 'string' || !validateTextLength(text).isValid) {
           res.status(400).json({ error: 'Text ist erforderlich' });
           return;
         }
@@ -132,11 +137,6 @@ export const generateLiveVideo = functions
 
         // Konfiguration laden
         const config = await getConfig();
-        console.log('Konfiguration geladen:', {
-          projectId: config.projectId,
-          location: config.location,
-          customVoiceName: config.customVoiceName,
-        });
 
         // Schritt 1: Text-to-Speech mit Custom Voice
         console.log('Schritt 1: Generiere Audio mit Custom Voice...');
@@ -213,8 +213,8 @@ export const generateLiveVideo = functions
           res.end();
         });
 
-        videoResponse.videoStream.on('error', (error: any) => {
-          console.error('Stream-Fehler:', error);
+        videoResponse.videoStream.on('error', () => {
+          console.error('Stream-Fehler');
           if (!res.headersSent) {
             res.status(500).json({ error: 'Stream-Fehler aufgetreten' });
           } else {
@@ -236,7 +236,7 @@ export const generateLiveVideo = functions
         if (!res.headersSent) {
           res.status(500).json({ 
             error: 'Interner Server-Fehler',
-            details: error instanceof Error ? error.message : 'Unbekannter Fehler'
+            details: 'Videoerstellung fehlgeschlagen'
           });
         }
       }
@@ -281,7 +281,7 @@ export const healthCheck = functions
       } catch (error) {
         res.status(500).json({
           status: 'unhealthy',
-          error: error instanceof Error ? error.message : 'Unbekannter Fehler',
+          error: 'Service unavailable',
         });
       }
     });
@@ -303,55 +303,54 @@ export const testTTS = functions
         }
 
         if (!liveVoiceChat()) { res.sendStatus(404); return; }
+        const caller = await verifiedToken(req, res);
+        if (!caller) return;
+        if (caller.firebase.sign_in_provider === 'anonymous') { res.sendStatus(403); return; }
         const { text, voiceId, modelId, stability, similarity } = req.body || {};
-        
-        if (!text) {
+        if (typeof text !== 'string' || !validateTextLength(text).isValid) {
           res.status(400).json({ error: 'Text ist erforderlich' });
           return;
         }
 
+        const maintenance = !req.body?.avatar_id && !req.body?.avatarId;
+        if (maintenance && !await authorizedMaintenance(req,res)) return;
+        const selection = await speechAccess(caller.uid, {
+          ...req.body, voice_id:req.body?.voice_id ?? voiceId ??
+            (req.body?.avatarId || req.body?.avatar_id ? null : process.env.ELEVEN_VOICE_ID || '21m00Tcm4TlvDq8ikWAM'),
+        }, 'audio',maintenance).catch(() => null);
+        if (!selection?.voice_id) { res.sendStatus(403); return; }
         // 1) ElevenLabs bevorzugen, falls Key vorhanden
         const elevenKey = process.env.ELEVENLABS_API_KEY?.trim();
         if (elevenKey) {
-          try {
-            const effectiveVoiceId = (typeof voiceId === 'string' && voiceId.trim().length > 0)
-              ? voiceId.trim()
-              : (process.env.ELEVEN_VOICE_ID || '21m00Tcm4TlvDq8ikWAM');
-            const effectiveModelId = (typeof modelId === 'string' && modelId.trim().length > 0)
-              ? modelId.trim()
-              : (process.env.ELEVEN_TTS_MODEL || 'eleven_multilingual_v2');
-            const effStability = Number.isFinite(parseFloat(stability))
-              ? parseFloat(stability)
-              : parseFloat(process.env.ELEVEN_STABILITY || '0.5');
-            const effSimilarity = Number.isFinite(parseFloat(similarity))
-              ? parseFloat(similarity)
-              : parseFloat(process.env.ELEVEN_SIMILARITY || '0.75');
-            const r: any = await (globalThis as any).fetch(`https://api.elevenlabs.io/v1/text-to-speech/${effectiveVoiceId}` as any, {
-              method: 'POST',
-              headers: {
-                'xi-api-key': elevenKey,
-                'Content-Type': 'application/json',
-                'Accept': 'audio/mpeg',
-              } as any,
-              body: JSON.stringify({
-                text,
-                model_id: effectiveModelId,
-                voice_settings: { stability: effStability, similarity_boost: effSimilarity },
-              }),
-            } as any);
-            if ((r as any).ok) {
-              const ab = await (r as any).arrayBuffer();
-              const buf = Buffer.from(ab);
-              res.setHeader('Content-Type', 'audio/mpeg');
-              res.setHeader('Content-Length', buf.length.toString());
-              res.send(buf);
-              return;
-            } else {
-              console.warn('ElevenLabs TTS HTTP', r.status);
-              throw new Error(`ElevenLabs HTTP ${r.status}`);
-            }
-          } catch (e) {
-            console.warn('ElevenLabs TTS fehlgeschlagen, wechsle zu Google TTS');
+          const effectiveVoiceId = selection.voice_id;
+          const effectiveModelId = (typeof modelId === 'string' && modelId.trim().length > 0)
+            ? modelId.trim()
+            : (process.env.ELEVEN_TTS_MODEL || 'eleven_multilingual_v2');
+          const effStability = Number.isFinite(parseFloat(stability))
+            ? parseFloat(stability)
+            : parseFloat(process.env.ELEVEN_STABILITY || '0.5');
+          const effSimilarity = Number.isFinite(parseFloat(similarity))
+            ? parseFloat(similarity)
+            : parseFloat(process.env.ELEVEN_SIMILARITY || '0.75');
+          const r = await globalThis.fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(effectiveVoiceId)}`, {
+            method: 'POST', redirect: 'error',
+            headers: {
+              'xi-api-key': elevenKey,
+              'Content-Type': 'application/json',
+              'Accept': 'audio/mpeg',
+            },
+            body: JSON.stringify({
+              text,
+              model_id: effectiveModelId,
+              voice_settings: { stability: effStability, similarity_boost: effSimilarity },
+            }),
+          });
+          const buf = await speechAudio(r);
+          if (buf) {
+            res.setHeader('Content-Type', 'audio/mpeg');
+            res.setHeader('Content-Length', buf.length.toString());
+            res.send(buf);
+            return;
           }
         }
 
@@ -362,11 +361,7 @@ export const testTTS = functions
         res.send(ttsResponse.audioContent);
 
       } catch (error) {
-        console.error('TTS Test Fehler:', error);
-        res.status(500).json({ 
-          error: 'TTS Fehler',
-          details: error instanceof Error ? error.message : 'Unbekannter Fehler'
-        });
+        res.status(500).json({error:'TTS Fehler'});
       }
     });
   });
@@ -398,8 +393,8 @@ export const cleanStorageAndFixDocThumbs = functions
         const out = await runCleanerForAvatar(avatarId);
         res.status(200).json(out);
       } catch (e) {
-        console.error('Cleaner error:', e);
-        res.status(500).json({ error: (e as any)?.message || 'unknown' });
+        console.error('Cleaner error');
+        res.status(500).json({ error: 'Cleaning failed' });
       }
     });
   });
@@ -515,7 +510,7 @@ export const backfillAudioWaveforms = functions
           if (!m || !m.url) continue;
           const has = typeof m.thumbUrl === 'string' && m.thumbUrl.length > 0;
           if (has && m.thumbUrl !== m.url) continue;
-          try { if (await createAudioWaveform(d)) created++; } catch (e) { console.warn('waveform fail', d.id, e); }
+          try { if (await createAudioWaveform(d)) created++; } catch { console.warn('waveform fail'); }
         }
         res.status(200).json({ avatarId, created, total: qs.size });
       } catch (e) {
@@ -523,6 +518,24 @@ export const backfillAudioWaveforms = functions
       }
     });
   });
+
+// The decoded frame already has the display rotation applied. The bundled
+// encoder does not ship ffprobe, and an unknown ratio must never become 16:9.
+async function decodePoster(src:string, framePath:string) {
+  for (const seconds of [2,0]) {
+    try {
+      await new Promise<void>((resolve,reject) => {
+        (ffmpeg as any)(src).seekInput(seconds).frames(1)
+          .on('end',()=>resolve()).on('error',reject).save(framePath);
+      });
+      const {width,height} = await sharp(framePath).metadata();
+      if (width && height) return {width,height};
+    } catch (error) {
+      if (!seconds) throw error;
+    }
+  }
+  throw Error('Missing video frame');
+}
 
 // Video: Thumb aus erstem Frame generieren, wenn nicht vorhanden
 async function createVideoThumbFromFirstFrame(snapshot: FirebaseFirestore.DocumentSnapshot) {
@@ -550,49 +563,17 @@ async function createVideoThumbFromFirstFrame(snapshot: FirebaseFirestore.Docume
   }
 
   const src = path.join(tmpDir, `${mediaId}_${random}${ext}`);
-  // Download Video (kurz, reicht für Frame)
-  const res = await (fetch as any)(videoUrl);
-  if (!(res as any).ok) throw new Error(`download video failed ${(res as any).status}`);
-  const buf = Buffer.from(await (res as any).arrayBuffer());
-  fs.writeFileSync(src, buf);
-  
-  // Extrahiere Video-Dimensionen mit FFprobe
-  let aspectRatio = 16/9; // Fallback
-  try {
-    const metadata: any = await new Promise((resolve, reject) => {
-      (ffmpeg as any).ffprobe(src, (err: any, data: any) => {
-        if (err) reject(err);
-        else resolve(data);
-      });
-    });
-    const videoStream = metadata?.streams?.find((s: any) => s.codec_type === 'video');
-    if (videoStream?.width && videoStream?.height) {
-      aspectRatio = videoStream.width / videoStream.height;
-      console.log(`Video dimensions: ${videoStream.width}x${videoStream.height}, aspectRatio: ${aspectRatio}`);
-    }
-  } catch (e) {
-    console.warn('Failed to extract video dimensions, using fallback 16/9', e);
-  }
-  
-  const framePath = path.join(tmpDir, `${mediaId}_${random}_thumb.jpg`);
-  try {
-    // FFmpeg can exit successfully without producing a frame when the seek is past EOF.
-    for (const seconds of [2, 0]) {
-      await new Promise<void>((resolve, reject) => {
-        (ffmpeg as any)(src).seekInput(seconds).frames(1)
-          .on('end', () => resolve()).on('error', reject).save(framePath);
-      }).catch((error) => { if (seconds === 0) throw error; });
-      if (fs.existsSync(framePath) && fs.statSync(framePath).size > 0) break;
-    }
-  } finally {
-    try { fs.unlinkSync(src); } catch {}
-  }
-
-  const selectedFrame = framePath;
+  const selectedFrame = path.join(tmpDir, `${mediaId}_${random}_thumb.jpg`);
   
   const dest = `avatars/${avatarId}/videos/thumbs/${mediaId}_${random}.jpg`;
   let signed: string;
+  let aspectRatio: number;
   try {
+    const res = await fetch(videoUrl);
+    if (!res.ok || !res.body) throw new Error(`download video failed ${res.status}`);
+    await pipeline(res.body,fs.createWriteStream(src));
+    const frame = await decodePoster(src,selectedFrame);
+    aspectRatio = frame.width/frame.height;
     await bucket.upload(selectedFrame, {
       destination: dest,
       preconditionOpts: {ifGenerationMatch: 0},
@@ -601,10 +582,13 @@ async function createVideoThumbFromFirstFrame(snapshot: FirebaseFirestore.Docume
     });
     [signed] = await bucket.file(dest).getSignedUrl({ action: 'read', expires: Date.now() + 365 * 24 * 3600 * 1000 });
   } finally {
+    try { fs.unlinkSync(src); } catch {}
     try { fs.unlinkSync(selectedFrame); } catch {}
   }
   
-  return attachVideoPoster(snapshot, signed, aspectRatio, bucket.name);
+  const attached = await attachVideoPoster(snapshot, signed, aspectRatio, bucket.name);
+  if (!attached) await bucket.file(dest).delete({ignoreNotFound:true});
+  return attached;
 }
 
 // DEPRECATED: Alte Storage-Triggers entfernt (ersetzt durch Firestore-Triggers)
@@ -636,7 +620,7 @@ export const onMediaCreateSetAvatarImage = functions
       const avatar = await admin.firestore().collection('avatars').doc(avatarId).get();
       await restoreSelectedProfileCover(avatar, admin.storage().bucket(), createdUrl);
     } catch (e) {
-      console.warn('onMediaCreateSetAvatarImage error', e);
+      console.warn('onMediaCreateSetAvatarImage error');
     }
   });
 
@@ -653,17 +637,16 @@ export const onMediaCreateSetAudioThumb = functions
       if (!data) return;
       const url = data.url as string | undefined;
       if (!url || url.length === 0) return;
-      console.log(`Audio thumb generation START for ${snap.id}`);
       // Erzeuge echte Waveform sofort
       try {
         if (!(await createAudioWaveform(snap))) await applyAudioThumbnail(snap, url, 16/9);
       } catch (e) {
-        console.error(`Audio thumb generation FAILED for ${snap.id}:`, e);
+        console.error('Audio waveform generation failed');
         // Fallback: setze zumindest die Audio-URL als Thumb
         await applyAudioThumbnail(snap, url, 16/9);
       }
     } catch (e) {
-      console.error('onMediaCreateSetAudioThumb error', e);
+      console.error('onMediaCreateSetAudioThumb error');
     }
   });
 
@@ -678,8 +661,6 @@ export const onMediaCreateSetImageThumb = functions
       const data = snap.data() as any;
       if (!data) return;
       if (data.thumbUrl) return;
-      const avatarId = ctx.params.avatarId as string;
-      const mediaId = ctx.params.mediaId as string;
       const url = data.url as string | undefined;
       if (!url) return;
       // Lade Bytes: unterstütze sowohl https Download-URLs als auch gs:// Pfade
@@ -696,7 +677,7 @@ export const onMediaCreateSetImageThumb = functions
           if ((res as any).ok) buf = Buffer.from(await (res as any).arrayBuffer());
         }
       } catch (e) {
-        console.warn('image fetch failed', e);
+        console.warn('image fetch failed');
       }
       if (!buf) return;
       const meta = await sharp(buf).metadata();
@@ -720,13 +701,9 @@ export const onMediaCreateSetImageThumb = functions
         .resize(720)
         .jpeg({ quality: 80 })
         .toBuffer();
-      const bucket = admin.storage().bucket();
-      const dest = `avatars/${avatarId}/images/thumbs/${mediaId}_${randomUUID()}.jpg`;
-      await bucket.file(dest).save(outBuf, { contentType: 'image/jpeg', metadata: { cacheControl: 'public,max-age=31536000,immutable' }});
-      const [signed] = await bucket.file(dest).getSignedUrl({ action: 'read', expires: Date.now() + 365*24*3600*1000 });
-      await updateUnchanged(snap, {thumbUrl: signed, aspectRatio: targetAR});
+      await publishImageThumbnail(snap, admin.storage().bucket(), outBuf, targetAR);
     } catch (e) {
-      console.warn('onMediaCreateSetImageThumb error', e);
+      console.warn('onMediaCreateSetImageThumb error');
     }
   });
 
@@ -739,7 +716,7 @@ export const onMediaCreateSetVideoThumb = functions
     try {
       if (ctx.params.collectionId === 'videos') await createVideoThumbFromFirstFrame(snap);
     } catch (e) {
-      console.warn('onMediaCreateSetVideoThumb error', e);
+      console.warn('onMediaCreateSetVideoThumb error');
     }
   });
 
@@ -769,7 +746,7 @@ export const onMediaCreateSetDocumentThumb = functions
       // Cloud Function soll NICHT automatisch alte Thumbnails suchen und setzen.
       console.log(`⏳ Document thumb will be generated by client after manual crop`);
     } catch (e) {
-      console.warn('onMediaCreateSetDocumentThumb error', e);
+      console.warn('onMediaCreateSetDocumentThumb error');
     }
   });
 
@@ -810,18 +787,8 @@ export const fixVideoAspectRatios = functions
                 results.push({ avatarId, mediaId, status: 'download_failed' });
                 continue;
               }
-              const buf = Buffer.from(await (res as any).arrayBuffer());
-              fs.writeFileSync(src, buf);
-              
-              // Extrahiere Video-Dimensionen
-              const metadata: any = await new Promise((resolve, reject) => {
-                (ffmpeg as any).ffprobe(src, (err: any, data: any) => {
-                  if (err) reject(err);
-                  else resolve(data);
-                });
-              });
-              
-              const videoStream = metadata?.streams?.find((s: any) => s.codec_type === 'video');
+              await pipeline(res.body,fs.createWriteStream(src));
+              const videoStream = await decodePoster(src,src+'.jpg');
               if (videoStream?.width && videoStream?.height) {
                 const aspectRatio = videoStream.width / videoStream.height;
                 const oldAR = data.aspectRatio;
@@ -839,21 +806,21 @@ export const fixVideoAspectRatios = functions
                   newAspectRatio: aspectRatio,
                   dimensions: `${videoStream.width}x${videoStream.height}`,
                 });
-                console.log(`✅ Fixed ${avatarId}/${mediaId}: ${oldAR} → ${aspectRatio}`);
               } else {
                 results.push({ avatarId, mediaId, status: 'no_dimensions' });
               }
             } catch (e: any) {
-              results.push({ avatarId, mediaId, status: 'error', error: e.message });
+              results.push({ avatarId, mediaId, status: 'error', error: 'Aspect ratio update failed' });
             } finally {
               try { fs.unlinkSync(src); } catch {}
+              try { fs.unlinkSync(src+'.jpg'); } catch {}
             }
           }
         }
         
         res.status(200).json({ success: true, results, total: results.length });
       } catch (e: any) {
-        res.status(500).json({ error: e.message });
+        res.status(500).json({ error: 'Aspect ratio update failed' });
       }
     });
   });
@@ -863,9 +830,9 @@ export { setSellerDisclosure } from './sellerDisclosure';
 export {getAvatarBundleEditor,setAvatarBundle} from './avatarBundleEditor';
 export {manageMediaMusicRights,verifyGalleryTrack} from './mediaMusicRights';
 export { normalizeCreditWallet, spendServiceCredits } from './serviceCredits';
-export { generateAvatarTraining } from './avatarTraining';
+export { generateAvatarTraining, retireAvatarVoices, removePrivateVoiceSample, cleanupPrivateVoiceSample } from './avatarTraining';
 export { createPaidLiveAvatar, getPaidLiveAvatarStatus, releaseStalledLiveAvatarPayments } from './liveAvatarGeneration';
-export { deleteOwnedAvatar } from './avatarDeletion';
+export { deleteOwnedAvatar, prepareAccountDeletion } from './avatarDeletion';
 
 // Restore/Set avatar cover images if missing or broken
 export const restoreAvatarCovers = functions
@@ -910,8 +877,12 @@ export const llm = onRequest({
       res.status(405).json({ error: 'Nur POST Requests erlaubt' });
       return;
     }
+    if (!await authorizedMaintenance(req, res)) return;
     const { messages, maxTokens, temperature } = req.body || {};
-    if (!Array.isArray(messages) || messages.length === 0) {
+    if (!Array.isArray(messages) || !messages.length ||
+        messages.some(m => !m || !['user','assistant','system'].includes(m.role) || typeof m.content !== 'string' || !m.content.trim()) ||
+        messages.reduce((length,m) => length + m.content.length, 0) > 16000 ||
+        (maxTokens != null && (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 300))) {
       res.status(400).json({ error: 'messages[] ist erforderlich' });
       return;
     }
@@ -924,6 +895,7 @@ export const llm = onRequest({
 
     // Native fetch statt OpenAI SDK
     const response = await fetch('https://api.openai.com/v1/chat/completions', {
+      signal: AbortSignal.timeout(30000),
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -938,20 +910,15 @@ export const llm = onRequest({
     });
     
     if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`OpenAI API Error: ${response.status} ${errorText}`);
+      throw new Error('LLM provider request failed');
     }
     
     const data: any = await response.json();
     const answer = (data?.choices?.[0]?.message?.content || '').trim();
     
     res.status(200).json({ answer });
-  } catch (error) {
-    console.error('LLM Router Fehler:', error);
-    res.status(500).json({
-      error: 'LLM Fehler',
-      details: error instanceof Error ? error.message : 'Unbekannter Fehler',
-    });
+  } catch {
+    res.status(500).json({error: 'LLM Fehler'});
   }
 });
 
@@ -969,6 +936,7 @@ export const createTalkingHeadJob = functions
           return;
         }
         const { imageUrl, audioUrl, preset, userId, avatarId } = req.body || {};
+        if (!await authorizeAvatar(req,res,userId,avatarId)) return;
         if (!imageUrl || !audioUrl) {
           res.status(400).json({ error: 'imageUrl und audioUrl sind erforderlich' });
           return;
@@ -994,7 +962,7 @@ export const createTalkingHeadJob = functions
 
         res.status(200).json({ jobId });
       } catch (error) {
-        console.error('createTalkingHeadJob Fehler:', error);
+        console.error('createTalkingHeadJob Fehler');
         res.status(500).json({ error: 'Job-Erstellung fehlgeschlagen' });
       }
     });
@@ -1006,10 +974,11 @@ export const talkingHeadStatus = functions
     return corsHandler(req, res, async () => {
       try {
         const jobId = (req.query.jobId as string) || (req.body && req.body.jobId);
-        if (!jobId) { res.status(400).json({ error: 'jobId fehlt' }); return; }
+        if (typeof jobId !== 'string' || !/^[a-zA-Z0-9]{20}$/.test(jobId)) { res.sendStatus(400); return; }
         const db = admin.firestore();
         const snap = await db.collection('renderJobs').doc(jobId).get();
         if (!snap.exists) { res.status(404).json({ error: 'Job nicht gefunden' }); return; }
+        if (!await authorizeAvatar(req,res,snap.get('userId'),snap.get('avatarId'))) return;
         res.status(200).json(snap.data());
       } catch (e) {
         res.status(500).json({ error: 'Status-Fehler' });
@@ -1024,7 +993,8 @@ export const talkingHeadCallback = functions
       try {
         if (req.method !== 'POST') { res.status(405).json({ error: 'Nur POST' }); return; }
         const { jobId, status, progress, outputUrl, error } = req.body || {};
-        if (!jobId) { res.status(400).json({ error: 'jobId fehlt' }); return; }
+        if (!await authorizedMaintenance(req,res)) return;
+        if (typeof jobId !== 'string' || !/^[a-zA-Z0-9]{20}$/.test(jobId)) { res.sendStatus(400); return; }
         const db = admin.firestore();
         const ref = db.collection('renderJobs').doc(jobId);
         const update: any = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
@@ -1032,10 +1002,19 @@ export const talkingHeadCallback = functions
         if (typeof progress === 'number') update.progress = progress;
         if (outputUrl) update.outputUrl = outputUrl;
         if (error) update.error = error;
-        await ref.set(update, { merge: true });
+        await db.runTransaction(async tx => {
+          const job = await tx.get(ref);
+          if (!job.exists || job.get('type') !== 'talking_head') throw Error('Unknown render job');
+          if (['completed','failed','cancelled'].includes(job.get('status'))) return;
+          const avatar = await tx.get(db.collection('avatars').doc(job.get('avatarId')));
+          if (!avatar.exists || avatar.get('userId') !== job.get('userId') || avatar.get('deleting')) {
+            throw Error('Render owner unavailable');
+          }
+          tx.update(ref,update);
+        });
         res.status(200).json({ ok: true });
       } catch (e) {
-        console.error('Callback Fehler:', e);
+        console.error('Callback Fehler');
         res.status(500).json({ error: 'Callback-Fehler' });
       }
     });
@@ -1047,7 +1026,7 @@ export const talkingHeadCallback = functions
 export const processDocument = functions
   .region('us-central1')
   .runWith({
-    timeoutSeconds: 300,
+    timeoutSeconds: documentImportSeconds,
     memory: '1GB',
     secrets: ['PINECONE_API_KEY','OPENAI_API_KEY'],
   })
@@ -1068,8 +1047,8 @@ export const processDocument = functions
         }
 
         if (avatarId != null ? !await authorizeAvatar(req, res, userId, avatarId) : !await verifiedCaller(req, res, userId)) return;
-        const ragService = new RAGService();
-        await ragService.processUploadedDocument(userId, documentId, content, {...metadata,userId}, avatarId);
+        const write=()=>new RAGService().processUploadedDocument(userId, documentId, content, {...metadata,userId}, avatarId);
+        if(!await runAccountDocumentImport(userId,write,avatarId)){res.sendStatus(403);return;}
 
         res.status(200).json({
           success: true,
@@ -1077,12 +1056,8 @@ export const processDocument = functions
           documentId,
         });
 
-      } catch (error) {
-        console.error('Document processing error:', error);
-        res.status(500).json({ 
-          error: 'Dokument-Verarbeitung fehlgeschlagen',
-          details: error instanceof Error ? error.message : 'Unbekannter Fehler'
-        });
+      } catch {
+        res.status(500).json({error: 'Dokument-Verarbeitung fehlgeschlagen'});
       }
     });
   });
@@ -1108,13 +1083,19 @@ export const generateAvatarResponse = functions
 
         const { userId, avatarId, query, context, maxTokens, temperature } = req.body;
         
-        if (!userId || !query) {
+        if (!userId || typeof query !== 'string' || !query.trim() || query.length > 16000 ||
+            (context != null && (typeof context !== 'string' || context.length > 16000)) ||
+            (maxTokens != null && (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 500))) {
           res.status(400).json({ error: 'userId und query sind erforderlich' });
           return;
         }
 
-        const access = avatarId != null ? await authorizeAvatar(req, res, userId, avatarId, true) : undefined;
+        // Visitor chat uses avatarChat, which checks the Circle and books a turn.
+        const access = avatarId != null ? await authorizeAvatar(req, res, userId, avatarId) : undefined;
         if (avatarId != null ? !access : !await verifiedCaller(req, res, userId)) return;
+        if (avatarId == null && (await admin.firestore().doc('accountErasures/'+userId).get()).exists) {
+          res.sendStatus(403); return;
+        }
         const ragService = new RAGService();
         const response = await ragService.generateAvatarResponse({
           userId, avatarId,
@@ -1128,11 +1109,7 @@ export const generateAvatarResponse = functions
         res.status(200).json(response);
 
       } catch (error) {
-        console.error('Avatar response generation error:', error);
-        res.status(500).json({ 
-          error: 'Avatar-Antwort-Generierung fehlgeschlagen',
-          details: error instanceof Error ? error.message : 'Unbekannter Fehler'
-        });
+        res.status(500).json({error:'Avatar-Antwort-Generierung fehlgeschlagen'});
       }
     });
   });
@@ -1152,6 +1129,7 @@ export const validateRAGSystem = functions
     return corsHandler(req, res, async () => {
       try {
         const ragService = new RAGService();
+        if (!await authorizedMaintenance(req, res)) return;
         const isValid = await ragService.validateRAGSystem();
 
         res.status(200).json({
@@ -1161,10 +1139,10 @@ export const validateRAGSystem = functions
         });
 
       } catch (error) {
-        console.error('RAG system validation error:', error);
+        console.error('RAG system validation error');
         res.status(500).json({ 
           error: 'RAG-System-Validierung fehlgeschlagen',
-          details: error instanceof Error ? error.message : 'Unbekannter Fehler'
+          details: 'Validation failed'
         });
       }
     });
@@ -1193,7 +1171,12 @@ export const onMediaDeleteCleanup = functions
 export const reconcileAbandonedGalleryUploads = functions.region('us-central1')
   .runWith({timeoutSeconds:540})
   .pubsub.schedule('every 24 hours')
-  .onRun(() => reconcileGalleryUploads(admin.firestore(), admin.storage().bucket(), Date.now()));
+  .onRun(async () => {
+    await Promise.all([
+      reconcileGalleryUploads(admin.firestore(), admin.storage().bucket(), Date.now()),
+      reconcileProfileUploads(Date.now()),
+    ]);
+  });
 
 export const onGalleryUploadCancelled = functions.region('us-central1')
   .runWith({failurePolicy: true, timeoutSeconds: 540})
@@ -1253,7 +1236,7 @@ export const backfillOriginalFileNames = functions
                 avatarId, 
                 mediaId, 
                 status: 'error', 
-                error: e.message 
+                error: 'Processing failed'
               });
             }
           }
@@ -1267,7 +1250,7 @@ export const backfillOriginalFileNames = functions
           results: results.slice(0, 100), // Nur erste 100 für Ausgabe
         });
       } catch (e: any) {
-        res.status(500).json({ error: e.message });
+        res.status(500).json({ error: 'Processing failed' });
       }
     });
   });
@@ -1304,8 +1287,8 @@ export const backfillVideoDocuments = functions
           results: results.slice(0, 100),
         });
       } catch (e: any) {
-        console.error(`❌ Backfill-Fehler: ${e.message}`);
-        res.status(500).json({ error: e.message });
+        console.error('Backfill-Fehler');
+        res.status(500).json({ error: 'Backfill failed' });
       }
     });
   });
@@ -1313,6 +1296,7 @@ export const backfillVideoDocuments = functions
 export { extractVideoFrameAtPosition } from './videoPoster';
 
 export { trimVideo } from './trimVideo';
+export { finishHeroMp4 } from './heroUpload';
 export {submitLegalDeclaration, manageLegalDeclarations} from './legalDeclarations';
 
 // HTTP Function: Generiere Thumbnails für alle Videos ohne thumbUrl
@@ -1332,7 +1316,6 @@ export const generateMissingVideoThumbs = functions
         
         for (const avatarDoc of avatarsSnapshot.docs) {
           const avatarId = avatarDoc.id;
-          console.log(`🎬 Prüfe Avatar: ${avatarId}`);
 
           // Hole alle Videos ohne thumbUrl
           const videosSnapshot = await db.collection('avatars')
@@ -1345,7 +1328,6 @@ export const generateMissingVideoThumbs = functions
             
             // Prüfe ob thumbUrl fehlt
             if (needsVideoPoster(videoDoc, admin.storage().bucket().name)) {
-              console.log(`🎬 Generiere Thumbnail für Video: ${mediaId}`);
               try {
                 if (!await createVideoThumbFromFirstFrame(videoDoc)) continue;
                 processed++;
@@ -1354,14 +1336,13 @@ export const generateMissingVideoThumbs = functions
                   mediaId,
                   status: 'success',
                 });
-                console.log(`✅ Thumbnail generiert für: ${mediaId}`);
               } catch (e: any) {
-                console.error(`❌ Fehler bei Thumbnail-Generierung für ${mediaId}:`, e);
+                console.error('Fehler bei Thumbnail-Generierung');
                 results.push({
                   avatarId,
                   mediaId,
                   status: 'error',
-                  error: e.message,
+                  error: 'Thumbnail generation failed',
                 });
               }
             }
@@ -1374,8 +1355,8 @@ export const generateMissingVideoThumbs = functions
           results: results.slice(0, 100),
         });
       } catch (e: any) {
-        console.error(`❌ Generate-Thumbnails-Fehler: ${e.message}`);
-        res.status(500).json({ error: e.message });
+        console.error('Generate-Thumbnails-Fehler');
+        res.status(500).json({ error: 'Thumbnail generation failed' });
       }
     });
   });

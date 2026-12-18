@@ -43,6 +43,28 @@ int privateFeedMediaIndex(
   return index < 0 ? 0 : index;
 }
 
+/// A playing clock can advance while Safari still paints the first frame.
+/// Only presentation timestamps from this same gallery slot count.
+class PrivateSwipeFrames {
+  PrivateSwipeFrames(this.slot, this._last);
+  final Object slot;
+  double _last;
+  bool _moving = false;
+
+  bool readyIn(Object? current) => _moving && identical(current, slot);
+
+  void presented(Object? current, double mediaTime, {double? loopDuration}) {
+    if (!identical(current, slot) || !mediaTime.isFinite) return;
+    if (mediaTime > _last) {
+      _moving = true;
+    } else if (loopDuration != null &&
+        _last > loopDuration / 2 &&
+        mediaTime < loopDuration / 2) {
+      _last = mediaTime;
+    }
+  }
+}
+
 /// A changed source, viewer, or choice is a new key. Late metadata responses
 /// must consult their lease before starting a media request.
 class FeedHeroWindow<K> {

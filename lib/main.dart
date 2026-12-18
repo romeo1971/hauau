@@ -355,7 +355,6 @@ class HauauApp extends StatelessWidget {
     Locale('bn'),
     Locale('id'),
     Locale('ms'),
-    Locale('ta'),
     Locale('te'),
     Locale('th'),
     Locale('tr'),
@@ -625,6 +624,13 @@ class HauauApp extends StatelessWidget {
             // Public Avatar Route: /avatar/<slug>
             try {
               final uri = Uri.parse(name);
+              if (uri.path == '/media/checkout' &&
+                  MediaCheckoutReturn.mediaSessionId(uri) != null) {
+                return MaterialPageRoute<void>(
+                  settings: settings,
+                  builder: (_) => const _MediaCheckoutPage(),
+                );
+              }
               if (name == '/sign-in') {
                 const signIn = PasswordGate(child: FeedSignInScreen());
                 if (settings.arguments == AuthScreen.votePrompt ||

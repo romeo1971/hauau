@@ -63,6 +63,8 @@ class AvatarTrainingService {
     required int maxCredits,
     String? sample,
     String? resumeRequestId,
+    String? dynamicsSource,
+    bool cancel = false,
     String? voiceConsentVersion,
     String? dynamicsId,
     Map<String, dynamic>? parameters,
@@ -77,7 +79,12 @@ class AvatarTrainingService {
       dynamicsId: dynamicsId,
       parameters: parameters,
     );
-    final key = service == 'voiceClone' && sample != null
+    if (cancel && (service != 'dynamics' || resumeRequestId == null)) {
+      throw StateError('Missing generation request');
+    }
+    final key = service == 'dynamics'
+        ? '$baseKey.${sha256.convert(utf8.encode(jsonEncode([dynamicsSource, parameters])))}'
+        : service == 'voiceClone' && sample != null
         ? '$baseKey.${sha256.convert(utf8.encode(ProfileMedia.key(sample)))}'
         : baseKey;
     final legacyId = key == baseKey ? null : prefs.getString(baseKey);
@@ -105,6 +112,9 @@ class AvatarTrainingService {
       'voiceConsentVersion': ?voiceConsentVersion,
       'sample': ?sample,
       'dynamicsId': ?dynamicsId,
+      if (dynamicsSource != null)
+        'expectedHero': sha256.convert(utf8.encode(dynamicsSource)).toString(),
+      if (cancel) 'cancel': true,
       'parameters': ?parameters,
     });
     HttpsCallableResult<dynamic> result;
@@ -134,8 +144,13 @@ class AvatarTrainingService {
       }
     }
     final data = Map<String, dynamic>.from(result.data as Map);
+    if (FirebaseAuth.instance.currentUser?.uid != uid) {
+      throw StateError('Account changed');
+    }
     if (data['status'] == 'ready' && onReady != null) await onReady(data);
-    if ((data['status'] == 'ready' || data['status'] == 'refunded') &&
+    if ((data['status'] == 'ready' ||
+            data['status'] == 'refunded' ||
+            (service == 'voiceClone' && data['status'] == 'superseded')) &&
         prefs.getString(key) == requestId) {
       await prefs.remove(key);
       if (legacyId == requestId && prefs.getString(baseKey) == requestId) {

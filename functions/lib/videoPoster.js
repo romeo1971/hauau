@@ -130,7 +130,7 @@ exports.extractVideoFrameAtPosition = functions
         const token = (_b = /^Bearer (\S+)$/.exec((_a = req.get('Authorization')) !== null && _a !== void 0 ? _a : '')) === null || _b === void 0 ? void 0 : _b[1];
         if (!token)
             throw new PosterError(401, 'Anmeldung erforderlich.');
-        const user = await admin.auth().verifyIdToken(token).catch(() => {
+        const user = await admin.auth().verifyIdToken(token, true).catch(() => {
             throw new PosterError(401, 'Anmeldung abgelaufen.');
         });
         const { avatarId, mediaId, videoUrl, timeInSeconds } = (_c = req.body) !== null && _c !== void 0 ? _c : {};

@@ -13,8 +13,13 @@ test('a free file carries no extra currency into the cart total', async () => {
   const paid = {cents:1, currency:'eur'};
   const labels = {locale:'fr', 'campaignShop.free':'Gratuit'};
 
-  assert.equal(cartPrices([free, {...free, currency:'jpy'}], labels), 'Gratuit');
-  assert.equal(cartPrices([free, paid], labels), cartPrices([paid], labels));
+  assert.equal(cartPrices([free, {...free, currency:'eur'}], labels), 'Gratuit');
+  // Historical currencies cannot enter a current checkout, even at zero.
+  assert.equal(cartPrices([free, {...free, currency:'jpy'}], labels), '');
+  assert.equal(cartPrices([paid, {...paid, currency:'jpy'}], labels), '');
+  const cent = new Intl.NumberFormat('fr', {style:'currency',currency:'EUR'}).format(0.01);
+  assert.equal(cartPrices([paid], labels), cent);
+  assert.equal(cartPrices([free, paid], labels), cent);
   assert.equal(cartPrices([free, {currency:'eur'}], labels), '');
 });
 

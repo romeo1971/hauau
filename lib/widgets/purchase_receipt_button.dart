@@ -1,19 +1,21 @@
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
+import '../services/owner_start_session.dart';
 
 class PurchaseReceiptButton extends StatefulWidget {
   const PurchaseReceiptButton({
     super.key,
     required this.buyerId,
+    this.buyerLogin,
     required this.transactionId,
   });
 
   final String buyerId;
+  final OwnerLogin? buyerLogin;
   final String transactionId;
 
   @override
@@ -25,12 +27,15 @@ class _PurchaseReceiptButtonState extends State<PurchaseReceiptButton> {
 
   Future<void> _download() async {
     final uid = widget.buyerId;
+    final login = widget.buyerLogin ?? currentOwnerLogin();
+    if (login == null || login.uid != uid) return;
     final transactionId = widget.transactionId;
     bool current() =>
         mounted &&
         widget.transactionId == transactionId &&
         widget.buyerId == uid &&
-        FirebaseAuth.instance.currentUser?.uid == uid;
+        (widget.buyerLogin == null || widget.buyerLogin == login) &&
+        currentOwnerLogin() == login;
     if (_busy || !current()) return;
     setState(() => _busy = true);
     try {
@@ -47,6 +52,7 @@ class _PurchaseReceiptButtonState extends State<PurchaseReceiptButton> {
       }
       final file = FirebaseStorage.instance.ref(path);
       final length = (await file.getMetadata()).size;
+      if (!current()) return;
       if (length == null || length < 1) {
         throw const FormatException('Empty invoice');
       }

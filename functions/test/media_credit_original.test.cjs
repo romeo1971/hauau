@@ -200,13 +200,17 @@ test('CREDIT purchase secures the offered original before debit', {
     const offers = () => getMediaTimelineOffers.run({avatarId:f.avatar.id}, {auth:{uid:f.buyer.id}});
     const other = f.avatar.collection('audios').doc('second-media');
     const fresh = {mediaId:other.id, documentId:other.id};
-    await other.set({...localSaleRights(f.seller.id),url:'https://media.invalid/new', price:3});
-    await declareRecording(f.seller.id,f.avatar.id,other.id,'https://media.invalid/new');
+    const nextSource = bucket.file('avatars/'+f.avatar.id+'/audio/second.wav');
+    await nextSource.save('second original',{contentType:'audio/wav'});
+    const nextUrl = 'gs://'+bucket.name+'/'+nextSource.name;
+    await other.set({...localSaleRights(f.seller.id),url:nextUrl,price:3});
+    await declareRecording(f.seller.id,f.avatar.id,other.id,nextUrl);
     for (const col of ['timelineItems','timelineAssets']) {
       await f.list.collection(col).doc('next').set({type:'audio', mediaId:other.id, mediaDocumentId:other.id, assetId:'next', order:1});
     }
     assert.deepEqual((await offers()).map(row => row.documentId), [other.id]);
-    await f.credit(fresh);
+    const newPurchase = await f.credit(fresh);
+    assert.equal(await (await fetch(newPurchase.downloadUrl)).text(),'second original');
     await assert.rejects(f.card(), /already purchased/);
     assert.deepEqual(await offers(), []);
     assert.equal((await f.credit()).downloadUrl, buyerUrl);
@@ -261,9 +265,21 @@ test('CREDIT purchase secures the offered original before debit', {
       await f.media.delete();
       await f.media.set({...row, url:`gs://${bucket.name}/${newSource.name}`});
       const offers = () => getMediaTimelineOffers.run({avatarId:f.avatar.id}, {auth:{uid:f.buyer.id}});
-      assert.equal((await offers()).length, 0);
+      // A scheduled excerpt can remain visible, while the new generation
+      // cannot be purchased under the previous rights declaration.
+      const pending = await offers();
+      assert.equal(pending.length,1);
+      assert.equal(pending[0].previewOnly,true);
+      assert.equal(pending[0].media.url,'');
+      assert.equal(pending[0].sellerReady,false);
+      assert.equal(pending[0].cardSellerReady,false);
+      await assert.rejects(f.credit(),{code:'failed-precondition'});
+      await assert.rejects(f.card(),{code:'failed-precondition'});
+      assert.equal((await receipts.get()).size,1);
       await declareRecording(f.seller.id,f.avatar.id,f.media.id,`gs://${bucket.name}/${newSource.name}`);
-      assert.equal((await offers()).length, 1);
+      const released = await offers();
+      assert.equal(released.length,1);
+      assert.equal(released[0].sellerReady,true);
       if (first === 'credit') await payCard(); else assert.equal((await f.credit()).momentCreated, true);
       assert.equal((await receipts.get()).size, 2);
       assert.equal((await f.buyer.collection('moments').get()).size, 2);

@@ -89,6 +89,8 @@ test('recurring credits checkout, reconciliation and cancellation', {skip:!proce
         body:JSON.stringify({writes:[{delete:prefix+user.path},{delete:prefix+'creditSubscriptions/'+user.id}]})})).status;
     };
     return {user,customer,manage,legacyOrder,sessions,updates,complete,settle,stripe,invoices,
+      preflight:async()=>(await fetch(documents+user.path+'/accountChecks/deletion',
+        {headers:{authorization:'Bearer '+token}})).status,
       deleteProfile:()=>deleteAsUser(user.path),deleteSlot:()=>deleteAsUser('creditSubscriptions/'+user.id),deleteProfileAndSlot,
       lost:()=>{loseResponse=true;}};
   }
@@ -164,6 +166,7 @@ test('recurring credits checkout, reconciliation and cancellation', {skip:!proce
     const f=await fixture();
     const pending=await f.legacyOrder('month');
     assert.equal(await f.deleteProfile(),403);
+    assert.equal(await f.preflight(),403);
     assert.equal(await f.deleteSlot(),403);
     assert.equal(await f.deleteProfileAndSlot(),403);
     assert.equal((await f.manage('cancel',null,pending.orderId)).status,'none');
@@ -181,7 +184,12 @@ test('recurring credits checkout, reconciliation and cancellation', {skip:!proce
     delayed.status='paid';
     assert.equal((await f.manage('status')).status,'none');
     assert.equal((await f.user.get()).get('credits'),12130);
-    assert.equal(await f.deleteProfile(),200);
+    assert.equal(await f.preflight(),404);
+    assert.equal(await f.deleteProfile(),403);
+    assert.equal((await f.user.get()).get('credits'),12130);
+    assert.equal((await f.user.get()).get('stripeCustomerId'),f.customer.id);
+    // Simulate a historical removal by the server, then replay the invoice.
+    await f.user.delete();
     await f.settle(delayed);
     assert.equal((await f.user.get()).exists,false);
     assert.equal((await f.user.collection('transactions').get()).size,1);
@@ -196,7 +204,9 @@ test('recurring credits checkout, reconciliation and cancellation', {skip:!proce
     sub.status='incomplete_expired';
     f.invoices.push({...invoice(),status:'void'});
     assert.equal((await f.manage('status')).status,'none');
-    assert.equal(await f.deleteProfile(),200);
+    assert.equal(await f.preflight(),404);
+    assert.equal(await f.deleteProfile(),403);
+    assert.equal((await f.user.get()).get('stripeCustomerId'),f.customer.id);
   });
   await t.test('a profile deletion that wins before reservation creates no Stripe checkout',async()=>{
     const f=await fixture();

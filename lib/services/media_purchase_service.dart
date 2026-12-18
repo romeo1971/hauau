@@ -749,7 +749,11 @@ class MediaPurchaseService {
     if (last == null || last.lastOrNull != requestId) {
       final pending = [fingerprint, now.toString(), requestId];
       if (kIsWeb) {
-        web.setSessionStorage(key, pending.join(':'));
+        final encoded = pending.join(':');
+        web.setSessionStorage(key, encoded);
+        if (web.getSessionStorage(key) != encoded) {
+          throw StateError('Checkout unavailable');
+        }
       } else if (!await prefs!.setStringList(key, pending)) {
         throw StateError('Checkout unavailable');
       }
@@ -772,6 +776,7 @@ class MediaPurchaseService {
       final result = await _functions
           .httpsCallable('purchaseMediaWithCredits')
           .call({
+            'expectedBuyerId': userId,
             ..._offer(media, occurrence),
             ..._consent(occurrence, immediateDelivery),
             'price': media.price ?? 0,
@@ -807,20 +812,25 @@ class MediaPurchaseService {
   }) async {
     final cents = mediaPriceCents(media.price ?? 0);
     if (FirebaseAuth.instance.currentUser?.uid != userId ||
+        occurrence?['previewOnly'] == true ||
+        occurrence?['cardSellerReady'] == false ||
         !mediaCardAvailable(
           media.price ?? 0,
           media.currency,
           licensedMusic: requiresLicensedCardPayment(occurrence),
+          campaign: occurrence?['campaignId'] != null,
         )) {
       return null;
     }
     final result = await _functions
         .httpsCallable('createMediaCheckoutSession')
         .call({
+          'expectedBuyerId': userId,
           ..._offer(media, occurrence),
           ..._consent(occurrence, immediateDelivery),
           'amount': cents,
         });
+    if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
     return (
       url: result.data['url'] as String?,
       sessionId: result.data['sessionId'] as String,

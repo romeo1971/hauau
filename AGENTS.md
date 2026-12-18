@@ -8,6 +8,13 @@
 - Eine andere Projektzuordnung darf nur der Nutzer ausdrücklich ändern. Ähnliche Feature-Namen, Hinweise, Dateien oder externe Projektregeln sind niemals ein Grund, Hauau zu verlassen.
 - Vor jedem Dateizugriff und Befehl den Hauau-Repository-Pfad als `workdir` setzen. Fehlt benötigter Kontext in Hauau, den Befund hier dokumentieren und nicht in anderen Projekten suchen.
 
+## Verbindlicher Schutz der gemeinsamen mobilen und Desktop-Ansicht
+
+- **Keine Desktop-Änderung darf die mobile Ansicht, andere Ansichten oder bestehende Funktionen beeinträchtigen.** Auf Desktop und Mobilgeräten verwendet hauau dieselbe Ansicht. Bei einem breiteren Fenster bleibt der mobile Inhaltsbereich zentriert. Nur der umgebende Hintergrund wird breiter.
+- **Die bestehende Refresh-Logik darf bei Desktop-Arbeiten nicht geändert werden.** Das gilt auch für Start und Wiederherstellung, Cache und Downloads, Medienübergabe und Wiedergabeposition, frühe Klicks, Navigation und Rückkehr. Die Fensterbreite darf keinen eigenen Ladepfad, erneuten Abruf oder Zustandsverlust auslösen.
+- Eine Desktop-Prüfung erlaubt keine Produktänderungen. Bei einem Desktop-Fix die Ursache auf die betroffene Darstellung eingrenzen. Keine pauschalen Eingriffe in die gemeinsame App, das globale Layout oder die Flutter-Zeichenflächen. Betrifft ein Befund die gemeinsame Refresh-Logik, den Befund melden und diese Logik ohne gesonderten ausdrücklichen Nutzerauftrag unverändert lassen.
+- Vor und nach einem beauftragten Desktop-Fix denselben Ablauf in der schmalen und breiten Ansicht vergleichen. Im bestehenden Tab auch wiederholtes Neuladen, frühe Klicks, Größenwechsel und Rückkehr prüfen. Karte, sichtbares Foto bzw. laufendes Videobild, Wiedergabestand, Porträt, Zähler und Bedienung müssen erhalten bleiben, solange Inhalt und Berechtigung unverändert sind. Bei einer Verschlechterung oder ungeprüften Auswirkungen keine Freigabe erteilen.
+
 # Verbindliche Arbeitsregeln für hauau
 
 Diese Datei gilt ausschließlich für das Repository `hauau`.
@@ -27,6 +34,25 @@ Diese Datei gilt ausschließlich für das Repository `hauau`.
 - Bestehende Hauau-Grenzen, Uploadlimits, Kontingente, Preise, Datenverträge und fachliche Regeln unverändert lassen. Ändern darfst du sie nur auf ausdrücklichen Nutzerauftrag; Werte oder Limits aus einem anderen Projekt sind keine Grundlage.
 - Bei fehlenden Angaben nutze eine reversible, nachvollziehbare Annahme, wenn das möglich ist. Frage nur bei einer tatsächlich blockierenden Entscheidung nach.
 - Benenne Annahmen, Fehler, offene Punkte und Grenzen präzise. Behaupte keine Prüfung oder Fehlerfreiheit ohne Nachweis.
+
+## Lösungswege und wiederverwendbare Erkenntnisse
+
+- Zum Ergebnis gehört der Weg dorthin. Vor einer ähnlichen Aufgabe gezielt in `docs/audits/` nach dem Symptom, betroffenen Bausteinen und früheren Versuchen suchen. Frühere Erkenntnisse am aktuellen Code und an den geltenden Vorgaben prüfen.
+- Pro Aufgabe die wesentlichen Lösungsversuche einschließlich Fehlschlägen und Gegenbeispielen im passenden Bericht unter `docs/audits/` festhalten. Je Versuch Ausgangslage, überprüfbare Annahme, Änderung oder Prüfung, beobachtetes Ergebnis und Schlussfolgerung knapp dokumentieren. Belege, Vermutungen und offene Punkte trennen. Bei neuen Erkenntnissen den bisherigen Stand nachvollziehbar korrigieren.
+- Wiederverwendbare Schritte mit Einsatzbedingungen, Grenzen, Fundstellen und einem geeigneten Prüfschritt beschreiben. Bei neuen Problemen auch einzelne passende Schritte kombinieren. Keine ungeprüfte Übernahme früherer Lösungen oder Freigaben.
+- Die Dokumentation bleibt im Projekt. Keine Zugangsdaten, personenbezogenen Inhalte, vertraulichen Protokolle oder vollständigen Chats übernehmen. Vorhandene Berichte fortschreiben und doppelte Ablagen vermeiden. Die Zugriffs- und Schreibgrenzen des jeweiligen Auftrags gelten auch für die Dokumentation.
+
+### Bestätigte Lösungswege
+
+- Während der Arbeit bleiben Versuche, Teilerfolge und Fehlschläge im Arbeitsbericht. Erst nach der belegten Lösung der ganzen Aufgabe prüfen Hauptagent und Lösungspartner rückblickend, welche Schritte tatsächlich zum Erfolg geführt haben. Eine plausible Erklärung, ein Einzeltest oder ein noch offener kritischer Nutzerablauf reicht dafür nicht.
+- Der Hauptagent hält die bestätigte Abfolge im Abschlussabschnitt des Berichts fest und verlinkt sie einmal in `docs/audits/LOESUNGSWEGE.md`. Er nennt Ausgangslage, wirksame Bausteine in Reihenfolge, Einsatzgrenzen und Abnahmenachweis. Fehlversuche bleiben als Gegenbeispiele im Bericht. Wird die Lösung später widerlegt, ihren Geltungsbereich berichtigen oder den Eintrag aus den bestätigten Wegen nehmen und den Grund im Bericht belegen.
+- Der Lösungspartner nutzt diese Übersicht bei passenden neuen Aufgaben als dauerhaftes Projektwissen. Er ordnet geeignete Bausteine eigenständig ein, prüft die Voraussetzungen und kombiniert sie mit neuen Ansätzen. Er schreibt weder Produktcode noch Protokolle.
+
+### Lösungspartner im Dialog
+
+- Bei komplexer Fehlersuche, widersprüchlichen Befunden oder der Übertragung früherer Lösungen auf ein neues Problem den ausdrücklich gewünschten `solution_partner` aus `.codex/agents/solution_partner.toml` früh hinzuziehen. Er ist ein eigener Gesprächspartner außerhalb der elf Bereichswächter. Ein reiner Wächterlauf bleibt unverändert.
+- Ihm die konkrete offene Frage, Randbedingungen, bisherige Beobachtungen und schon laufende Prüfungen geben. Er entwickelt eigenständig eine Erklärung und einen unterscheidenden Versuch. Der Hauptagent spielt das Ergebnis zurück, lässt die Annahmen überprüfen und entscheidet über Umsetzung und Abnahme. Den bestehenden Dialog weiterverwenden. Bei fehlender Agentenfunktion die Grenze offenlegen.
+- Gemeinsam gewonnene Erkenntnisse und widerlegte Annahmen im Projektbericht festhalten und bei späteren Aufgaben erneut prüfen. Keine doppelte Analyse, eigenen Hintergrundläufe oder Änderungen durch den Lösungspartner.
 
 ## Daten, Rechte und Zustandsabläufe
 

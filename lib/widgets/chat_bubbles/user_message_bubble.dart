@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../theme/app_layout.dart';
 import '../../screens/avatar_chat_screen.dart';
 import '../hero_chat_icon_picker.dart';
 
@@ -31,7 +32,7 @@ class UserMessageBubble extends StatelessWidget {
         // Message Container (White + GMBC gradient 0.2 opacity)
         Container(
           constraints: BoxConstraints(
-            maxWidth: MediaQuery.of(context).size.width * 0.75,
+            maxWidth: AppLayout.contentWidth(context) * 0.75,
           ),
           padding: const EdgeInsets.symmetric(
             horizontal: 8,

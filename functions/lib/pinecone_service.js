@@ -88,8 +88,9 @@ class PineconeService {
             if (!apiKey) {
                 throw new Error('MISTRAL_API_KEY ist nicht gesetzt');
             }
-            const r = await globalThis.fetch('https://api.mistral.ai/v1/embeddings', {
+            const r = await fetch('https://api.mistral.ai/v1/embeddings', {
                 method: 'POST',
+                signal: AbortSignal.timeout(15000),
                 headers: {
                     Authorization: `Bearer ${apiKey}`,
                     'Content-Type': 'application/json',
@@ -173,10 +174,9 @@ class PineconeService {
                     },
                 ]);
             }
-            console.log(`Document ${documentId} stored in Pinecone (index: ${indexName}, namespace: ${namespace || 'default'})`);
         }
         catch (error) {
-            console.error('Error storing document in Pinecone:', error);
+            console.error('Document storage failed');
             throw error;
         }
     }
@@ -199,7 +199,7 @@ class PineconeService {
             const available = names !== null && names !== void 0 ? names : await this.indexNames();
             const indexExists = available.has(indexName);
             if (!indexExists) {
-                console.log(`Creating Pinecone index: ${indexName}`);
+                console.log('Creating Pinecone index');
                 await this.pinecone.createIndex({
                     name: indexName,
                     dimension: 1536, // Mistral embed dimension
@@ -215,7 +215,7 @@ class PineconeService {
             }
         }
         catch (error) {
-            console.error(`Error ensuring index ${indexName} exists:`, error);
+            console.error('Pinecone index initialization failed');
             throw error;
         }
     }
@@ -318,11 +318,26 @@ class PineconeService {
             await this.initializeIndex();
             const index = this.pinecone.index(this.indexName);
             await index.deleteOne(documentId);
-            console.log(`Document ${documentId} deleted from Pinecone`);
+            console.log('Document deleted from Pinecone');
         }
         catch (error) {
-            console.error('Error deleting document from Pinecone:', error);
+            console.error('Error deleting document from Pinecone');
             throw error;
+        }
+    }
+    // Personal imports use the UID itself as their namespace. Scope by both
+    // namespace and verified metadata, never by a prefix or the default index.
+    async deleteAccountImports(uid) {
+        if (!uid)
+            throw Error('Missing document owner');
+        if (!(await this.indexNames()).has(this.indexName))
+            return;
+        try {
+            await this.pinecone.index(this.indexName).namespace(uid).deleteMany({ userId: { $eq: uid } });
+        }
+        catch (error) {
+            if (!(error instanceof pinecone_1.Errors.PineconeNotFoundError))
+                throw error;
         }
     }
     /// Löscht alle Dokumente eines Users
@@ -333,10 +348,10 @@ class PineconeService {
             await index.deleteMany({
                 userId: { $eq: userId },
             });
-            console.log(`All documents for user ${userId} deleted from Pinecone`);
+            console.log('User documents deleted from Pinecone');
         }
         catch (error) {
-            console.error('Error deleting user documents from Pinecone:', error);
+            console.error('Error deleting user documents from Pinecone');
             throw error;
         }
     }
@@ -364,8 +379,8 @@ class PineconeService {
             }
             return context.trim();
         }
-        catch (error) {
-            console.error('Error generating avatar context:', error);
+        catch (_a) {
+            console.error('Error generating avatar context');
             return 'Fehler beim Generieren des Kontexts.';
         }
     }
@@ -397,7 +412,7 @@ class PineconeService {
             return stats;
         }
         catch (error) {
-            console.error('Error getting index stats:', error);
+            console.error('Error getting index stats');
             throw error;
         }
     }

@@ -79,22 +79,20 @@ Quelle: `firebase.json`
 
 `.firebaserc` enthält ein altes Defaultziel. Deployment-Kommandos müssen deshalb das Hauau-Projekt ausdrücklich mit `--project` setzen. Die Befehle unten wählen außerdem den passenden Flutter-Einstiegspunkt.
 
-## E) Deploy Commands (die wir benutzt haben)
+## E) Vollständiger Deploy durch den Betreiber
 
-### Prod Hosting Deploy
+Das Skript wählt für jedes Projekt den Einstiegspunkt und die Anzeigenkonfiguration aus. Es führt auch die Web-Finalisierung mit der Firebase-Projektbindung aus. Ein einzelner Flutter-Build überspringt diesen Schritt.
+
+### Zuerst Dev
 
 ```bash
-cd /Users/hhsw/Desktop/hauau/hauau
-flutter build web -t lib/main_prod.dart --release
-firebase deploy --only hosting --project hauau-prod
+cd /Users/hhsw/Desktop/hauau/hauau && bash scripts/firebase_deploy_all.sh -p hauau-dev
 ```
 
-### Dev Hosting Deploy (analog)
+### Nach der Prüfung in Dev auf Prod veröffentlichen
 
 ```bash
-cd /Users/hhsw/Desktop/hauau/hauau
-flutter build web -t lib/main.dart --release
-firebase deploy --only hosting --project hauau-dev
+cd /Users/hhsw/Desktop/hauau/hauau && bash scripts/firebase_deploy_all.sh -p hauau-prod
 ```
 
 ## F) “Gotchas”, die wir gelernt haben

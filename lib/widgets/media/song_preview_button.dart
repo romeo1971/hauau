@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -11,8 +12,7 @@ import '../../services/owner_start_session.dart';
 import '../../theme/app_theme.dart';
 import 'timeline_preview_source.dart';
 
-/// One silent player for the visible timeline song. Opening the corresponding
-/// dialog borrows this player, including a preparation that is still in flight.
+/// The visible song and its dialog share one preview, including pending reads.
 class TimelineSongPreview {
   TimelineSongPreview(this.offer) : owner = currentOwnerLogin();
 
@@ -20,15 +20,20 @@ class TimelineSongPreview {
   final TimelineMediaOffer offer;
   final OwnerLogin? owner;
   final _created = DateTime.now();
-  final player = AudioPlayer();
+  AudioPlayer? _player;
   TimelinePreviewSource? _source;
   bool _disposed = false, _borrowed = false;
-  late final ready = _load();
+  late final _prepared = _load();
+  Future<void>? _attachment;
+  Future<void> get ready => _attachment ??= _attach();
+  Future<void> get _warmup => kIsWeb ? _prepared : ready;
 
   static TimelineSongPreview warm(TimelineMediaOffer offer) {
     final preview = TimelineSongPreview(offer);
     _visible[offer] = preview;
-    preview.ready.catchError((Object _) => preview.discard());
+    // On web setSource starts an AudioContext. Prepare the preview bytes
+    // now, but wait for an explicit Play action to attach the player.
+    preview._warmup.catchError((Object _) => preview.discard());
     return preview;
   }
 
@@ -45,7 +50,7 @@ class TimelineSongPreview {
       }
       preview.discard();
     }
-    return TimelineSongPreview(offer);
+    return TimelineSongPreview(offer).._borrowed = true;
   }
 
   Future<void> _load() async {
@@ -62,7 +67,18 @@ class TimelineSongPreview {
       return;
     }
     _source = source;
+  }
+
+  Future<void> _attach() async {
+    await _prepared;
+    final source = _source;
+    if (_disposed || source == null || owner != currentOwnerLogin()) return;
+    final player = _player ??= AudioPlayer();
     await player.setReleaseMode(ReleaseMode.stop);
+    if (kIsWeb && !_borrowed) {
+      _attachment = null;
+      return;
+    }
     if (!_disposed && owner == currentOwnerLogin()) {
       await player.setSource(source.audio);
     }
@@ -81,14 +97,19 @@ class TimelineSongPreview {
     if (!identical(_visible[offer], this)) {
       dispose();
     } else if (_source != null) {
-      unawaited(player.pause());
+      unawaited(_player?.pause());
     }
   }
 
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    unawaited(player.dispose().whenComplete(() => _source?.dispose()));
+    final active = _player;
+    if (active == null) {
+      unawaited(_source?.dispose());
+    } else {
+      unawaited(active.dispose().whenComplete(() => _source?.dispose()));
+    }
   }
 }
 
@@ -108,7 +129,7 @@ class SongPreviewButton extends StatefulWidget {
 class _SongPreviewButtonState extends State<SongPreviewButton> {
   static _SongPreviewButtonState? _active;
   TimelineSongPreview? _preview;
-  AudioPlayer? get _player => _preview?.player;
+  AudioPlayer? get _player => _preview?._player;
   StreamSubscription<User?>? _account;
   StreamSubscription<PlayerState>? _states;
   late final AppLifecycleListener _lifecycle;
@@ -163,13 +184,7 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
       if (user?.uid != uid) _release();
     });
     final preview = _preview = TimelineSongPreview.take(widget.offer);
-    final player = preview.player;
-    _states = player.onPlayerStateChanged.listen((state) {
-      if (mounted && identical(_player, player)) {
-        setState(() => _playing = state == PlayerState.playing);
-      }
-    });
-    await preview.ready;
+    await preview._warmup;
     if (current() && preview.owner != currentOwnerLogin()) {
       throw StateError('Preview session changed');
     }
@@ -194,7 +209,18 @@ class _SongPreviewButtonState extends State<SongPreviewButton> {
       if (!current()) return;
       await _prepare();
       if (!current()) return;
+      final preview = _preview!;
+      await preview.ready;
+      if (!current() || !identical(preview, _preview)) return;
+      if (preview.owner != currentOwnerLogin()) {
+        throw StateError('Preview session changed');
+      }
       final player = _player!;
+      _states ??= player.onPlayerStateChanged.listen((state) {
+        if (mounted && identical(_player, player)) {
+          setState(() => _playing = state == PlayerState.playing);
+        }
+      });
       if (player.state == PlayerState.completed) {
         await player.seek(Duration.zero);
       }

@@ -360,22 +360,35 @@ class PlaylistService {
     });
   }
 
+  String newPlaylistId(String avatarId) => _col(avatarId).doc().id;
+
   Future<Playlist> create(
     String avatarId, {
     required String name,
     int showAfterSec = 0,
+    String? playlistId,
+    bool retry = false,
   }) async {
-    final id = _col(avatarId).doc().id;
+    final ref = _col(avatarId).doc(playlistId);
     final now = DateTime.now().millisecondsSinceEpoch;
     final p = Playlist(
-      id: id,
+      id: ref.id,
       avatarId: avatarId,
       name: name,
       showAfterSec: showAfterSec,
       createdAt: now,
       updatedAt: now,
     );
-    await _col(avatarId).doc(id).set(p.toMap());
+    if (retry) {
+      // Eine verlorene Bestätigung darf spätere Änderungen nicht überschreiben.
+      return _fs.runTransaction((tx) async {
+        final saved = (await tx.get(ref)).data();
+        if (saved != null) return _readPlaylist(saved, avatarId, ref.id);
+        tx.set(ref, p.toMap());
+        return p;
+      });
+    }
+    await ref.set(p.toMap());
     return p;
   }
 
@@ -704,9 +717,7 @@ class PlaylistService {
     return false;
   }
 
-  Future<void> delete(String avatarId, String id) async {
-    await _col(avatarId).doc(id).delete();
-  }
+  Future<void> delete(String avatarId, String id) => deleteDeep(avatarId, id);
 
   // Löscht Playlist inklusive zugehöriger Subcollections (nur Verlinkungen):
   // - timelineAssets
@@ -716,29 +727,43 @@ class PlaylistService {
   Future<void> deleteDeep(String avatarId, String id) async {
     // Published URLs may also be used by the gallery, another playlist or a
     // historical document. Only private, unpublished upload attempts own files.
-    // Subcollections löschen
-    final assetsSnap = await _assetsCol(avatarId, id).get();
-    final tItemsSnap = await _tItemsCol(avatarId, id).get();
-    final oldItemsSnap = await _itemsCol(avatarId, id).get();
-
-    if (assetsSnap.docs.isNotEmpty ||
-        tItemsSnap.docs.isNotEmpty ||
-        oldItemsSnap.docs.isNotEmpty) {
-      final batch = _fs.batch();
-      for (final d in assetsSnap.docs) {
-        batch.delete(d.reference);
-      }
-      for (final d in tItemsSnap.docs) {
-        batch.delete(d.reference);
-      }
-      for (final d in oldItemsSnap.docs) {
-        batch.delete(d.reference);
-      }
-      await batch.commit();
+    // Block new links before enumerating. A second confirmed delete may
+    // take over a crashed attempt, but cannot remove a recreated playlist.
+    final parent = _col(avatarId).doc(id);
+    final token = _col(avatarId).doc().id;
+    final found = await _fs.runTransaction((tx) async {
+      if (!(await tx.get(parent)).exists) return false;
+      tx.update(parent, {'deletingLinks': token});
+      return true;
+    });
+    if (!found) return;
+    try {
+      final children = await Future.wait([
+        _assetsCol(avatarId, id).get(const GetOptions(source: Source.server)),
+        _tItemsCol(avatarId, id).get(const GetOptions(source: Source.server)),
+        _itemsCol(avatarId, id).get(const GetOptions(source: Source.server)),
+      ]);
+      await _fs.runTransaction((tx) async {
+        final current = await tx.get(parent);
+        if (!current.exists) return;
+        if (current.data()?['deletingLinks'] != token) {
+          throw StateError('Playlist wurde inzwischen geändert.');
+        }
+        for (final snapshot in children) {
+          for (final doc in snapshot.docs) {
+            tx.delete(doc.reference);
+          }
+        }
+        tx.delete(parent);
+      });
+    } catch (_) {
+      await _fs.runTransaction((tx) async {
+        if ((await tx.get(parent)).data()?['deletingLinks'] == token) {
+          tx.update(parent, {'deletingLinks': FieldValue.delete()});
+        }
+      });
+      rethrow;
     }
-
-    // Playlist-Dokument löschen (enthält Scheduler-Felder)
-    await _col(avatarId).doc(id).delete();
   }
 
   // --- Timeline Assets / Items ---

@@ -164,9 +164,8 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
       final whole = start == 0 && end == _duration;
       final picked = widget.file;
       Uint8List? bytes;
-      String? name;
       var durationMs = end - start;
-      name = picked?.name;
+      String? name = picked?.name;
       if (whole && picked != null) {
         bytes = await XFile(_trimmer.currentVideoPath!).readAsBytes();
         if (!ProfileMedia.acceptsGuideVideo(bytes.length)) {
@@ -200,7 +199,9 @@ class _ProfileVideoClipDialogState extends State<ProfileVideoClipDialog> {
                 onSave: (path) => exported = path,
               );
               final path = exported;
-              if (path == null) throw const FormatException('Video');
+              if (path == null || p.equals(path, _trimmer.currentVideoPath!)) {
+                throw const FormatException('Video');
+              }
               try {
                 final output = XFile(path);
                 if (!ProfileMedia.acceptsGuideVideo(await output.length())) {

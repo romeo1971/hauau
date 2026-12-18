@@ -35,57 +35,79 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.transcribeAvatarAudio = exports.listAvatarVoices = exports.annotateAvatarImage = void 0;
 const admin = __importStar(require("firebase-admin"));
+const chatCapabilities_1 = require("./chatCapabilities");
 const https_1 = require("firebase-functions/v2/https");
 const region = 'us-central1';
+async function providerJson(url, init, timeoutMs, message) {
+    var _a;
+    try {
+        const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+        if (response.ok)
+            return await response.json();
+        await ((_a = response.body) === null || _a === void 0 ? void 0 : _a.cancel());
+    }
+    catch (_b) {
+        // Keep provider diagnostics, credentials and response data out of client errors.
+    }
+    throw new https_1.HttpsError('unavailable', message);
+}
 const visionFeatures = [
     'LABEL_DETECTION', 'OBJECT_LOCALIZATION', 'FACE_DETECTION', 'TEXT_DETECTION',
     'DOCUMENT_TEXT_DETECTION', 'SAFE_SEARCH_DETECTION', 'IMAGE_PROPERTIES', 'CROP_HINTS',
     'WEB_DETECTION', 'PRODUCT_SEARCH', 'LANDMARK_DETECTION', 'LOGO_DETECTION',
 ].map(type => ({ type, maxResults: ['SAFE_SEARCH_DETECTION', 'IMAGE_PROPERTIES', 'CROP_HINTS'].includes(type) ? 10 : 50 }));
 exports.annotateAvatarImage = (0, https_1.onCall)({ region, secrets: ['GOOGLE_CLOUD_VISION_API_KEY'] }, async (request) => {
-    var _a;
-    if (!request.auth)
+    var _a, _b;
+    if (!request.auth || !((_a = request.auth.token.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) ||
+        request.auth.token.firebase.sign_in_provider === 'anonymous') {
         throw new https_1.HttpsError('unauthenticated', 'Sign in to analyse images.');
-    const image = (_a = request.data) === null || _a === void 0 ? void 0 : _a.image;
-    if (typeof image !== 'string' || !image)
+    }
+    const image = (_b = request.data) === null || _b === void 0 ? void 0 : _b.image;
+    if (typeof image !== 'string' || !image || image.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(image))
         throw new https_1.HttpsError('invalid-argument', 'Image required.');
-    const response = await fetch('https://vision.googleapis.com/v1/images:annotate', {
+    if ((await admin.firestore().collection('accountErasures').doc(request.auth.uid).get()).exists) {
+        throw new https_1.HttpsError('permission-denied', 'Account unavailable.');
+    }
+    return providerJson('https://vision.googleapis.com/v1/images:annotate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': process.env.GOOGLE_CLOUD_VISION_API_KEY },
         body: JSON.stringify({ requests: [{ image: { content: image }, features: visionFeatures }] }),
-    });
-    if (!response.ok)
-        throw new https_1.HttpsError('unavailable', 'Image analysis unavailable.');
-    return response.json();
+    }, 30000, 'Image analysis unavailable.');
 });
 exports.listAvatarVoices = (0, https_1.onCall)({ region, secrets: ['ELEVENLABS_API_KEY'] }, async (request) => {
     if (!request.auth)
         throw new https_1.HttpsError('unauthenticated', 'Sign in to list voices.');
-    const response = await fetch('https://api.elevenlabs.io/v1/voices', {
+    const { voices } = await providerJson('https://api.elevenlabs.io/v1/voices', {
         headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY },
-    });
-    if (!response.ok)
-        throw new https_1.HttpsError('unavailable', 'Voice list unavailable.');
-    const { voices } = await response.json();
+    }, 15000, 'Voice list unavailable.');
     return { voices: voices.filter(voice => voice.category && voice.category !== 'cloned').map(({ voice_id, name, category, preview_url, labels }) => ({ voice_id, name, category: category !== null && category !== void 0 ? category : null, preview_url: preview_url !== null && preview_url !== void 0 ? preview_url : null, labels: labels !== null && labels !== void 0 ? labels : {} })) };
 });
 exports.transcribeAvatarAudio = (0, https_1.onRequest)({
     region, cors: true, invoker: 'public', secrets: ['OPENAI_API_KEY'], timeoutSeconds: 120,
 }, async (req, res) => {
+    var _a;
     if (req.method !== 'POST') {
         res.sendStatus(405);
         return;
     }
-    const match = /^Bearer (\S+)$/.exec(req.get('authorization') || '');
+    if (!(0, chatCapabilities_1.liveVoiceChat)()) {
+        res.sendStatus(404);
+        return;
+    }
+    const match = /^Bearer (\S+)$/i.exec(req.get('authorization') || '');
     if (!match) {
         res.sendStatus(401);
         return;
     }
-    try {
-        await admin.auth().verifyIdToken(match[1]);
-    }
-    catch (_a) {
+    const caller = await admin.auth().verifyIdToken(match[1], true).catch(() => null);
+    if (!caller) {
         res.sendStatus(401);
+        return;
+    }
+    if (!((_a = caller.firebase) === null || _a === void 0 ? void 0 : _a.sign_in_provider) || caller.firebase.sign_in_provider === 'anonymous' ||
+        (await admin.firestore().doc('accountErasures/' + caller.uid).get()).exists) {
+        res.sendStatus(403);
         return;
     }
     const type = (req.get('content-type') || '').split(';')[0];
@@ -100,14 +122,14 @@ exports.transcribeAvatarAudio = (0, https_1.onRequest)({
     const form = new FormData();
     form.set('model', 'whisper-1');
     form.set('file', new Blob([new Uint8Array(req.rawBody)], { type }), 'recording.' + formats[type]);
-    const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST', headers: { Authorization: 'Bearer ' + process.env.OPENAI_API_KEY }, body: form,
-    });
-    if (!response.ok) {
-        res.status(502).json({ error: 'Transcription unavailable.' });
-        return;
+    try {
+        const result = await providerJson('https://api.openai.com/v1/audio/transcriptions', {
+            method: 'POST', headers: { Authorization: 'Bearer ' + process.env.OPENAI_API_KEY }, body: form,
+        }, 90000, 'Transcription unavailable.');
+        res.json({ text: result.text });
     }
-    const result = await response.json();
-    res.json({ text: result.text });
+    catch (_b) {
+        res.status(502).json({ error: 'Transcription unavailable.' });
+    }
 });
 //# sourceMappingURL=providerMedia.js.map

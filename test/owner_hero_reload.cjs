@@ -362,7 +362,7 @@ test('disposing the previous favorite view cannot discard three newly displayed 
     favoriteEntry:null,favoriteReload:null,reloadKey:'reload',authResolved:false,reloadOwner:null,boundFavorites:null,returningFavorites:null};
   vm.runInNewContext(script.slice(script.indexOf('  window.hauauBindFavoriteReload ='),
     script.indexOf('  window.hauauFavoriteReload =')),ctx);
-  vm.runInNewContext(script.slice(script.indexOf("  window.addEventListener('pagehide'"),
+  vm.runInNewContext(script.slice(script.lastIndexOf("  window.addEventListener('pagehide'"),
     script.indexOf('  window.hauauSubscribeAvatarRows')),ctx);
   const bind = read => ctx.window.hauauBindFavoriteReload(login.project,login.uid,login.login,read);
   const stopPrevious = bind(()=> '');
@@ -523,7 +523,7 @@ test('a second favorite reload before Flutter paints keeps only the same still-v
       host:{isConnected:preview,hidden:false,querySelector:()=>preview},reloadWindowMs:5000,
       favoriteEntry:handoff,favoriteReload:handoff,reloadKey:'reload',authResolved:resolved,reloadOwner:account,
       favoriteOpen:pendingOpen,boundFavorites:bound&&{scope:bound,read:()=>read},returningFavorites:null};
-    vm.runInNewContext(script.slice(script.indexOf("  window.addEventListener('pagehide'"),
+    vm.runInNewContext(script.slice(script.lastIndexOf("  window.addEventListener('pagehide'"),
       script.indexOf('  window.hauauSubscribeAvatarRows')),ctx);
     hide({persisted:false});
     return {saved,kept};
@@ -556,8 +556,10 @@ test('a second favorite reload before Flutter paints keeps only the same still-v
       append(...children){this.children.push(...children);}};
   }
   const main = element();
-  let selected;
-  const opening = {window:{hauauOpenFavoriteCover(_id,_section,marks){selected=marks;}},
+  const opening = {window:{},favoriteOpen:null,queueMicrotask,
+    storage:()=>JSON.stringify(login),profileLoginKey:()=>'profile',json:JSON.parse,
+    navigator:{onLine:true},passwordAccepted:()=>true,holdFavoritesForHome(){},
+    checkRowPaint(){},holdingFavoritesForHome:()=>true,
     document:{createElement:element},host:{querySelector:()=>main},
     disconnected:false,route:()=>'#/favorites',favoriteReload:second,
     sameScope:(a,b)=>a?.uid===b?.uid&&a?.project===b?.project&&a?.login===b?.login,
@@ -565,10 +567,43 @@ test('a second favorite reload before Flutter paints keeps only the same still-v
   vm.runInNewContext(script.slice(script.indexOf('  function renderFavoritePreview('),
     script.indexOf('  function renderNavigation(')),opening);
   opening.renderFavoritePreview(login);
-  const link = main.children[0].children.find(node=>node.href?.includes('/public?'));
+  vm.runInNewContext(script.slice(script.indexOf('  window.hauauFavoriteReload ='),
+    script.indexOf('  window.hauauTakeFavoritePage =')),opening);
+  const link = main.children[0].children.find(node=>node.children?.[1]?.textContent==='Card');
+  assert.equal(link.href,'#/home');
   link.onclick({preventDefault(){}});
-  assert.deepEqual(JSON.parse(JSON.stringify(selected)),{id:'public',epoch:7,login:JSON.stringify(login),
-    at:initial.at,hearts:1,liked:true});
+  opening.boundFavorites={scope:login};
+  const selected=opening.window.hauauTakeFavoriteOpen();
+  assert.equal(selected,'public');
+  assert.equal(opening.window.hauauTakeFavoriteOpen(),'');
+  const reload=JSON.parse(opening.window.hauauFavoriteReload(login.project,login.uid,login.login));
+  assert.deepEqual(reload.rows.find(row=>row.id===selected),tapped);
+  assert.equal(opening.favoriteReload.at,initial.at);
+  assert.equal(opening.window.hauauFavoriteReload(login.project,login.uid,login.login+1),'');
+
+  opening.favoriteReload = {...login, requestFavoritePage:true, favorites:empty};
+  opening.finishFavoriteOwnerPaint = () => {};
+  opening.currentLabels = {labels:{'favorites.empty':'No favorites yet'}};
+  opening.renderFavoritePreview(login);
+  const notice = main.children.at(-1).children.at(-1);
+  assert.equal(notice.dataset.label, 'favorites.empty');
+  assert.equal(notice.textContent, 'No favorites yet');
+});
+
+test('all locale catalogs include the empty favorite, checkout and seller actions', () => {
+  const directory = __dirname + '/../assets/lang/';
+  for (const file of fs.readdirSync(directory).filter(name => name.endsWith('.json'))) {
+    const labels = JSON.parse(fs.readFileSync(directory + file, 'utf8'));
+    for (const key of ['favorites.empty', 'media.payCard', 'media.payCredits', 'media.purchasing',
+      'media.price', 'media.required', 'media.available', 'media.purchaseFailed', 'media.wholeYen',
+      'media.creditsMissing', 'media.creditsOnlyBelow', 'campaignShop.creditUnit',
+      'campaignShop.buyCredits', 'buttons.cancel', 'seller.unlink', 'seller.unlinkPrompt',
+      'seller.deleteAccountPrompt', 'avatars.details.delete']) {
+      assert.ok(labels[key]?.trim(), file + ' missing ' + key);
+    }
+    assert.deepEqual(labels['media.creditsMissing'].match(/\{\w+\}/g), ['{count}'], file);
+    assert.deepEqual(labels['media.creditsOnlyBelow'].match(/\{\w+\}/g)?.sort(), ['{amount}', '{currency}'], file);
+  }
 });
 
 function ownerListStartup() {
@@ -606,7 +641,7 @@ test('immediate Home to owner list reload reattaches only a confirmed owner quer
     accountScope:person=> person ? {...login,uid:person.uid} : null,
     reloadKey:'reload',isProfileRoute:()=>false,route:()=>'#/avatar-list',passwordAccepted:()=>true,
     json:value=>value ? JSON.parse(value) : null, cachedPart:()=>null};
-  vm.runInNewContext(script.slice(script.indexOf("  window.addEventListener('pagehide'"),
+  vm.runInNewContext(script.slice(script.lastIndexOf("  window.addEventListener('pagehide'"),
     script.indexOf('  window.hauauSubscribeAvatarRows')),context);
   hidden({persisted:false});
   assert.equal(retained,true);
@@ -645,7 +680,7 @@ test('a double reload within its original deadline retains only the authenticate
     json:JSON.parse,sameScope:(a,b)=>a?.uid===b?.uid&&a?.login===b?.login,profileLoginKey:()=> 'owner',
     releaseConfig:{build:'release',options},reloadKey:'reload',isProfileRoute:()=>false,route:()=>'#/avatar-list',
     passwordAccepted:()=>true,navigator:{onLine:true}};
-  vm.runInNewContext(script.slice(script.indexOf("  window.addEventListener('pagehide'"),
+  vm.runInNewContext(script.slice(script.lastIndexOf("  window.addEventListener('pagehide'"),
     script.indexOf('  window.hauauSubscribeAvatarRows')),context);
   hidden({persisted:false});
   assert.deepEqual(written,marker);
@@ -845,7 +880,7 @@ test('the Fanclub button reuses the saved card thumbnail only for the same login
   const thumbnail='data:image/webp;base64,Zm9v';
   storage.set(key,thumbnail);
   vm.runInNewContext(portraitCache + cards.slice(cards.indexOf('  const {cachedPortrait,'),cards.indexOf('  function rememberPortrait(')),{
-    window,crypto:crypto.webcrypto,TextEncoder,localStorage:{getItem:k=>storage.get(k)},
+    window,favoritePortraitThumb:()=>null,crypto:crypto.webcrypto,TextEncoder,localStorage:{getItem:k=>storage.get(k)},
     sessionStorage:{getItem:()=>null},
     fetch:async url=>{downloads.push(url);return {ok:false};}
   });
@@ -873,7 +908,8 @@ test('a confirmed private favorite keeps the thumbnail from its one visible imag
     set src(value){this.value=value; sources.push(value);}
     get src(){return this.value;}
   }
-  const context={window,Image,json:JSON.parse,sameScope:(a,b)=>a.project===b.project && a.uid===b.uid && a.login===b.login,
+  const context={window,Image,observedAuth:{app:{options},get currentUser(){return {...viewer,isAnonymous:false};}},
+    accountScope:person=>person,json:JSON.parse,sameScope:(a,b)=>a.project===b.project && a.uid===b.uid && a.login===b.login,
     document:{createElement:()=>({getContext:()=>({drawImage(){}}),toDataURL:()=>thumb})},
     localStorage:{getItem:key=>local.get(key),setItem:(key,value)=>local.set(key,value)},
     sessionStorage:{getItem:()=>null},
@@ -1067,10 +1103,70 @@ function previousFrame() {
   first.unload();
   return {worker:first.worker(), checkpoint:JSON.stringify(first.writes[0])};
 }
-test('one early scroll on the private favorite is replayable and its listener releases a History API route change', () => {
+function startupSwipeScripts() {
   const index=fs.readFileSync(require.resolve('../web/index.html'),'utf8');
-  const script=[...index.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1])
-    .find(text=>text.includes('function queueSwipe'));
+  const wheel = index.match(/<script id="avatar-wheel-input">([\s\S]*?)<\/script>/)[1];
+  const swipe = index.match(/<script id="startup-swipe-input">([\s\S]*?)<\/script>/)[1];
+  const startup = [...index.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1])
+    .find(text=>text.includes('function bindStartNavigation'));
+  assert.ok(index.indexOf(swipe) < index.indexOf('<script src="avatar-playback-v1.js"'));
+  return {wheel,swipe,startup};
+}
+
+test('Mac Safari collects a single Home gesture across the parser gap before the card and navigation exist', () => {
+  const {wheel,swipe,startup} = startupSwipeScripts();
+  const listeners = {}, emitted = [], timers = new Map(), account = JSON.stringify(login);
+  const root = {dataset:{},hasAttribute:()=>Object.hasOwn(root.dataset,'homeSwipeStart')};
+  const location = {hash:'#/home',origin:'https://example.test'};
+  const window = {
+    addEventListener(name,fn) { (listeners[name] ??= []).push(fn); },
+    dispatchEvent(e) { emitted.push(e.type); }
+  };
+  const ctx=vm.createContext({window,location,URL,Event,AbortController,initialRoute:'#/home',
+    document:{documentElement:root,querySelector:()=>null},innerWidth:1000,innerHeight:900,
+    navigator:{vendor:'Apple Computer, Inc.',userAgent:'Macintosh Safari',maxTouchPoints:0},
+    holdInitialFeed:false,startupMemberLogin:()=>account,memberHomeLogin:()=>account,
+    privateHomeAvatar:login=>login===account ? 'private' : null,
+    setTimeout:fn=>{timers.set(fn,fn);return fn;},clearTimeout:fn=>timers.delete(fn)});
+  vm.runInContext(wheel+swipe,ctx);
+  const packet = (timeStamp,deltaY,momentum=false) => {
+    let captured=0;
+    for (const fn of listeners.wheel) fn({target:{},deltaY,deltaX:0,deltaMode:0,timeStamp,momentum,
+      clientX:500,clientY:410,preventDefault(){captured++;},stopPropagation(){}});
+    return captured;
+  };
+  assert.equal(packet(10,14),1);
+  location.hash = '';
+  const bind = startup.slice(startup.indexOf('      const homeLogin = memberHomeLogin();'),
+    startup.indexOf('      const home = !!avatar'));
+  vm.runInContext('const nav = {};\n'+bind,ctx);
+  assert.equal(listeners.wheel.length,2,'one phase observer and one gesture owner');
+  assert.equal(packet(25,14),1);
+  assert.equal(packet(32,18,true),1);
+  assert.equal(timers.size,0);
+  assert.deepEqual(emitted,['hauau-home-swipe']);
+  assert.deepEqual(JSON.parse(root.dataset.homeSwipe),{login:account,favoriteId:null,avatar:'private',steps:[1]});
+  delete root.dataset.homeSwipeStart;
+  assert.equal(packet(160,-120),0,'Flutter owns the next gesture');
+});
+
+test('only confirmed Mac Safari Home starts collecting before the controls exist', () => {
+  const {swipe}=startupSwipeScripts();
+  for (const [vendor,userAgent,touch,hold,login] of [
+    ['Google Inc.','Macintosh Chrome',0,false,'account'],
+    ['Apple Computer, Inc.','Macintosh Mobile',5,false,'account'],
+    ['Apple Computer, Inc.','Macintosh Safari',0,true,'account'],
+    ['Apple Computer, Inc.','Macintosh Safari',0,false,''],
+  ]) {
+    const root={dataset:{}};
+    vm.runInNewContext(swipe,{navigator:{vendor,userAgent,maxTouchPoints:touch},
+      document:{documentElement:root},holdInitialFeed:hold,memberHomeLogin:()=>login});
+    assert.deepEqual(root.dataset,{});
+  }
+});
+
+test('one early scroll on the private favorite is replayable and its listener releases a History API route change', () => {
+  const {swipe,startup} = startupSwipeScripts();
   const events={}, navigation={}, emitted=[], later=[];
   const root={dataset:{}}, nav={hidden:true,children:[],firstElementChild:{setAttribute(){}},getBoundingClientRect:()=>({top:790})};
   const account=JSON.stringify(login);
@@ -1078,7 +1174,7 @@ test('one early scroll on the private favorite is replayable and its listener re
   const window={addEventListener:(name,fn)=>{events[name]=fn;},dispatchEvent:e=>emitted.push(e.type),
     navigation:{addEventListener:(name,fn)=>{navigation[name]=fn;}},
     hauauAvatarWheelPhase:()=> 'start'};
-  vm.runInNewContext(script,{window,document:{documentElement:root,querySelector:s=>s==='.hauau-start-nav' ? nav : null},
+  vm.runInNewContext(swipe+startup,{window,navigator:{},document:{documentElement:root,querySelector:s=>s==='.hauau-start-nav' ? nav : null},
     URL,Event,AbortController,location,holdInitialFeed:false,initialRoute:'#/feed/avatar',sectionLabels:{},
     startupMemberLogin:()=>account,memberHomeLogin:()=>'',publicAvatarVisit:()=>'',feedAvatarId:()=>'avatar',returningAvatarMember:()=>true,
     setTimeout:fn=>{later.push(fn);return later.length;},clearTimeout(){}});

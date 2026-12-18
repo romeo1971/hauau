@@ -17,6 +17,64 @@ import 'package:sunriza26/widgets/media/media_progress_dialog.dart';
 import 'package:sunriza26/widgets/media/profile_image_crop_dialog.dart';
 
 void main() {
+  test('Hero upload distinguishes QuickTime, MP4 and incomplete headers', () {
+    Uint8List header(String brand) => Uint8List.fromList([
+      0,
+      0,
+      0,
+      16,
+      ...'ftyp'.codeUnits,
+      ...brand.codeUnits,
+      0,
+      0,
+      0,
+      0,
+    ]);
+    for (final brand in ['isom', 'mp41', 'mp42', 'iso6', 'avc1']) {
+      expect(ProfileVideoExport.isMp4(header(brand)), isTrue);
+    }
+    for (final brand in ['qt  ', '3gp6', 'heic', 'M4A ']) {
+      expect(ProfileVideoExport.isMp4(header(brand)), isFalse);
+    }
+    expect(ProfileVideoExport.isMp4(header('mp42')..[3] = 48), isFalse);
+    expect(
+      ProfileVideoExport.isMp4(
+        Uint8List.fromList([
+          0,
+          0,
+          0,
+          8,
+          ...'free'.codeUnits,
+          ...header('mp42'),
+        ]),
+      ),
+      isTrue,
+    );
+    expect(
+      ProfileVideoExport.isMp4(
+        Uint8List.fromList([
+          0,
+          0,
+          0,
+          1,
+          ...'ftyp'.codeUnits,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          24,
+          ...header('isom').skip(8),
+        ]),
+      ),
+      isTrue,
+    );
+    expect(ProfileVideoExport.isMp4(header('mp42')..[3] = 0), isFalse);
+    expect(ProfileVideoExport.isMp4(Uint8List(0)), isFalse);
+  });
+
   test('guide accepts exactly 50 MB and rejects one extra byte', () {
     expect(ProfileMedia.acceptsGuideVideo(31000000), isTrue);
     expect(ProfileMedia.acceptsGuideVideo(50000000), isTrue);

@@ -9,10 +9,84 @@ const html = fs.readFileSync(require.resolve('../web/index.html'), 'utf8');
 const homePreload = html.slice(html.indexOf('    function homePlaybackSeconds('), html.indexOf('    let warmHomeClip ='));
 const binding = {options:{projectId:'demo-guest'}, build:'test', sdk:'1.2.3'};
 const key = 'hauau.guest.discovery.v1.demo-guest';
+const guestPlaybackKey = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'',null]);
 const row = {id:'p', isPublic:true, hasFeedVideo:true, feedVideoUrl:'https://example.test/clip.mp4'};
 const confirmed = {revision:'9:0', version:2, selected:row.id,
   active:{cursor:'',page:{items:[row]}}};
 const checkpoint = {id:row.id, video:row.feedVideoUrl, seconds:3.38, photos:false, revision:'9:0'};
+
+test('WebKit closes the existing listener before pagehide and reconnects only on return or cancelled exit', async () => {
+  const lifecycle = html.match(/<script id="feed-connection">([\s\S]*?)<\/script>/);
+  assert.ok(lifecycle);
+  const setup = (vendor = 'Apple Computer, Inc.') => {
+    const calls = [], events = {}, timers = new Set(), db = {};
+    let written = Promise.resolve();
+    const window = {
+      addEventListener:(name, fn) => {events[name]=fn;},
+      firebase_firestore:{
+        getFirestore:() => db,
+        waitForPendingWrites:value => {assert.equal(value,db);return written;},
+        disableNetwork:async value => {assert.equal(value,db);calls.push('stop');},
+        enableNetwork:async value => {assert.equal(value,db);calls.push('start');},
+      }
+    };
+    const location = {hash:'#/explore'}, auth = {currentUser:null};
+    vm.runInNewContext(lifecycle[1], {window, navigator:{vendor}, location, feedAuth:() => auth,
+      setTimeout:fn => {timers.add(fn);return fn;}, clearTimeout:id => timers.delete(id)});
+    events['flutter-first-frame']?.();
+    return {events,calls,location,auth, timeout:() => {for (const fn of timers) fn();timers.clear();},
+      pending:promise => {written=promise;}};
+  };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  for (const vendor of ['Google Inc.', '']) assert.equal(setup(vendor).events.beforeunload, undefined);
+  const t = setup();
+  t.events.beforeunload({defaultPrevented:true});
+  t.events.pageshow({persisted:false});
+  await flush();
+  assert.deepEqual(t.calls,[]);
+  t.events.beforeunload({});
+  await flush();
+  assert.deepEqual(t.calls,['stop']);
+  t.events.pagehide({persisted:true});
+  t.timeout();
+  assert.deepEqual(t.calls,['stop']);
+  t.events.pageshow({persisted:true});
+  t.events.pageshow({persisted:true});
+  await flush();
+  assert.deepEqual(t.calls,['stop','start']);
+  t.location.hash='#/home';
+  t.events.beforeunload({});
+  await flush();
+  t.timeout();
+  await flush();
+  assert.deepEqual(t.calls,['stop','start','stop','start']);
+  let resolveWrite;
+  t.pending(new Promise(resolve => {resolveWrite=resolve;}));
+  t.events.beforeunload({});
+  await flush();
+  t.timeout();
+  resolveWrite();
+  await flush();
+  assert.deepEqual(t.calls,['stop','start','stop','start']);
+  t.location.hash='#/payment';
+  t.events.beforeunload({});
+  await flush();
+  assert.equal(t.calls.length,4);
+  for (const change of ['user','route','cancelled']) {
+    const testPage = setup();
+    if (change === 'cancelled') testPage.pending(Promise.reject({code:'cancelled'}));
+    const first = testPage.events.beforeunload({});
+    if (change === 'user') testPage.auth.currentUser = {};
+    if (change === 'route') testPage.location.hash = '#/home';
+    await first;
+    assert.deepEqual(testPage.calls,[]);
+    testPage.pending(Promise.resolve());
+    await testPage.events.beforeunload({});
+    testPage.events.pagehide({persisted:false});
+    testPage.timeout();
+    assert.deepEqual(testPage.calls,['stop']);
+  }
+});
 
 test('Home refresh uses the live login after sign-in and only resumes its selected destination', () => {
   const head = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g))
@@ -114,17 +188,57 @@ test('a new member tab can start the app before the destination is known without
   assert.equal(classes.size,0);
 });
 
+test('an unchanged Flutter entry keeps one URL across releases, with fresh labels and matching preloads', () => {
+  const preload = html.slice(html.indexOf('    const avatarStartup ='),html.indexOf("    if (avatarStartupScope() || initialRoute === '#/explore')"));
+  const loader = fs.readFileSync(require.resolve('../web/flutter_bootstrap.js'),'utf8').split('{{flutter_build_config}}')[1];
+  for (const [release,hash,expected] of [
+    ['101','aa1234567890abcd','aa1234567890abcd'],
+    ['102','aa1234567890abcd','aa1234567890abcd'],
+    ['103','bb1234567890abcd','bb1234567890abcd'],
+    ['104',undefined,'104'],
+  ]) {
+    const links = [], dataset = {}, build = {compileTarget:'dart2js',mainJsPath:'main.dart.js'};
+    const document = {documentElement:{dataset,classList:{add(){}}},
+      getElementById:()=>({textContent:JSON.stringify({...binding,build:'release-'+release,entryVersion:hash})}),
+      createElement:()=>({}),head:{append:link=>links.push(link)}};
+    vm.runInNewContext(preload,{initialRoute:'#/home',holdInitialFeed:true,avatarStartupScope:()=>'',
+      window:{addEventListener(){}},document});
+    vm.runInNewContext(loader.replace('{{flutter_service_worker_version}}',JSON.stringify(release)),{
+      document,_flutter:{buildConfig:{builds:[build]},loader:{load(){}}}});
+    assert.equal(build.mainJsPath,'main.dart.js?v='+expected);
+    assert.deepEqual(links.filter(link=>link.rel==='preload').map(link=>link.href),[build.mainJsPath]);
+    assert.equal(dataset.hauauRelease,release);
+  }
+});
+
+test('one Home panel response serves startup and Flutter even when link preloads are not reused', async () => {
+  const preload = html.slice(html.indexOf('    const avatarStartup ='),html.indexOf("    if (avatarStartupScope() || initialRoute === '#/explore')"));
+  for (const failed of [false,true]) {
+    const requests=[],window={};
+    vm.runInNewContext(preload,{window,initialRoute:'#/home',holdInitialFeed:false,avatarStartupScope:()=>'/home',
+      fetch:async url=>{requests.push(url);if(failed)throw Error('offline');return {ok:true,text:async()=>'panel'};},
+      document:{getElementById:()=>({textContent:JSON.stringify(binding)}),createElement:()=>({}),
+        head:{append:link=>{if(link.as==='fetch')requests.push(link.href);}}}});
+    const first = window.hauauCommunityDocument();
+    assert.equal(first,window.hauauCommunityDocument());
+    assert.equal(await first,failed?null:'panel');
+    assert.deepEqual(requests,['assets/assets/community/avatar_panel_v3.html?release='+binding.build]);
+  }
+});
+
 test('one Home reload wheel survives the router replacing its Home hash before Flutter mounts', () => {
-  const capture = html.slice(html.indexOf('      const startHash = location.hash;'),html.indexOf('      const home = !!avatar'));
+  const capture = html.match(/<script id="startup-swipe-input">([\s\S]*?)<\/script>/)[1];
   for (const [hash,login,queued] of [['','#owner',true],['#/','#owner',true],['#/favorites','#owner',false],['','#other',false]]) {
     const root={dataset:{}}, events={}, historyEvents={}, timers=new Map(), messages=[];
     const location={hash:'#/home',origin:'https://example.test'};
     let active='#owner';
     const window={addEventListener:(type,fn)=>{events[type]=fn;},dispatchEvent:event=>messages.push(event.type),
       navigation:{addEventListener:(type,fn)=>{historyEvents[type]=fn;}},hauauAvatarWheelPhase:()=>''};
-    vm.runInNewContext(capture,{window,location,URL,AbortController,Event,initialRoute:'#/home',homeLogin:active,
+    const nav = {getBoundingClientRect:()=>({top:700})};
+    vm.runInNewContext(capture,{window,location,URL,AbortController,Event,initialRoute:'#/home',holdInitialFeed:false,
+      navigator:{vendor:'Apple Computer, Inc.',userAgent:'Macintosh Safari',maxTouchPoints:0},
       startupMemberLogin:()=>active,memberHomeLogin:()=>['','#/','#/home'].includes(location.hash)?active:'',
-      nav:{getBoundingClientRect:()=>({top:700})},document:{documentElement:root,querySelector:()=>({dataset:{publicAvatar:'shown'}})},
+      document:{documentElement:root,querySelector:s=>s==='.hauau-start-nav'?nav:{dataset:{publicAvatar:'shown'}}},
       setTimeout:(fn,delay)=>{timers.set(fn,delay);return fn;},clearTimeout:fn=>timers.delete(fn)});
     let consumed=0;
     events.wheel({target:{closest:query=>query==='#home-start[data-home-login]'},deltaMode:0,deltaY:96,deltaX:0,
@@ -322,23 +436,141 @@ test('only a matching guest clip or selected public photo can hold the first pai
   }
 });
 
-test('public Home releases the document if the card stalls and cancels that deadline on a fast reload', () => {
+const guestBrowsers = [
+  {vendor:'Google Inc.',userAgent:'Chrome/143.0.0.0 Safari/537.36'},
+  {vendor:'Google Inc.',userAgent:'Chrome/143.0.0.0 Safari/537.36 OPR/126.0.0.0'},
+  {userAgent:'Firefox/145.0'}, {vendor:'Apple Computer, Inc.'},
+];
+
+test('the transparent guest shell on reload stays limited to Firefox and WebKit', () => {
+  const start = html.indexOf("    if (avatarStartupScope() || initialRoute === '#/explore')");
+  const preload = html.slice(start,html.indexOf('</script>',start));
+  for (const browser of guestBrowsers) {
+    const classes = new Set();
+    vm.runInNewContext(preload,{
+      initialRoute:'#/explore',holdInitialFeed:false,avatarStartupScope:()=>'',
+      navigator:{...browser,onLine:true},performance:{getEntriesByType:()=>[{type:'reload'}]},
+      document:{documentElement:{style:{},classList:{add:name=>classes.add(name)}},
+        getElementById:()=>({textContent:JSON.stringify(binding)}),
+        createElement:()=>({}),head:{append(){}}}
+    });
+    const native = browser.vendor!=='Google Inc.';
+    assert.equal(classes.has('hauau-guest-start'),native);
+    assert.equal(classes.has('hauau-guest-reload'),native);
+  }
+});
+
+test('a guest video reload releases the first paint at its real frame, on exit or on failure', async () => {
+  const script=fs.readFileSync(require.resolve('../web/hero-media-start.js'),'utf8');
+  const desktop = (brand,mobile=false) => ({vendor:'Google Inc.',userAgentData:{
+    brands:[{brand}],mobile,platform:'macOS'}});
+  for (const browser of [...guestBrowsers,desktop('Google Chrome'),desktop('Opera'),
+    desktop('Chromium'),desktop('Google Chrome',true)]) for (const outcome of ['frame','offline','stall','changed','decoded']) {
+    const native = browser.vendor!=='Google Inc.';
+    const blink = browser.userAgentData?.mobile === false;
+    const timers=new Map(), listeners=new Map(), messages=[];
+    const window={addEventListener:(name,fn)=>listeners.set(name,fn), removeEventListener:name=>listeners.delete(name)};
+    const controller={scriptURL:'https://example.test/hero-media-worker.js',postMessage:msg=>messages.push(msg)};
+    const saved={...confirmed,pivot:'a',until:Date.now()+60000,account:null,media:{...checkpoint,account:null},
+      active:{page:{items:[{...row,id:checkpoint.id,hasFeedVideo:true,
+        feedVideoUrl:outcome==='changed'?'different':checkpoint.video}]}}};
+    let fence;
+    vm.runInNewContext(script,{window,URL,location:{hash:'#/explore'},crypto:{randomUUID:()=>'ticket'},
+      performance:{getEntriesByType:()=>[{type:'reload'}]},sessionStorage:{getItem:()=> 'tab'},
+      navigator:{...browser,onLine:true,serviceWorker:{controller,addEventListener(){},register:async()=>null}},
+      publicAvatarVisit:()=>'',avatarStartupScope:()=>'',avatarPlayback:{login:()=>null,read:()=>saved},
+      Request:{prototype:{isReloadNavigation:false}},
+      setTimeout:(fn,ms)=>{timers.set(ms,fn);return ms;},clearTimeout:id=>timers.delete(id),
+      document:{baseURI:'https://example.test/',documentElement:{classList:{contains:name=>native && name==='hauau-guest-reload'}},
+        getElementById:id=>id==='hauau-firebase-release'?{textContent:JSON.stringify(binding)}:fence,
+        head:{append:node=>fence=node},createElement:()=>({setAttribute(k,v){this[k]=v;},remove(){fence=null;}})}});
+    if ((!native && !blink) || outcome==='changed') {
+      assert.equal(window.hauauHeroMedia.guestPaintBlocked(),false);
+      assert.equal(timers.has(1200),false);
+      assert.match(fence.src,/feedReload=1/);
+      timers.get(500)();
+    } else {
+      assert.match(fence.src,/guestVideo=1/);
+      assert.equal(timers.has(500),false);
+      if (outcome==='decoded' && blink) {
+        assert.ok(timers.has(1200));
+        window.hauauHeroMedia.reveal();
+      } else if (outcome==='decoded') {
+        // With rendering blocked there can be no compositor callback yet.
+        let reads=0, closed=0;
+        const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+        const v=visit('reload',{...browser,storage,head:true,
+          createBitmap:async()=>{reads++;return {close(){closed++;}};},
+          configureVideo(video){video.readyState=0;video.requestVideoFrameCallback=()=>1;}});
+        v.window.hauauHeroMedia=window.hauauHeroMedia;
+        v.confirm(confirmed);
+        const player=v.video;
+        player.readyState=2;
+        player.onloadedmetadata();
+        player.currentTime=0;
+        player.onplaying();
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.ok(fence);
+        assert.equal(player.dataset.guestSeeking,'true');
+        player.currentTime=checkpoint.seconds;
+        player.onseeked();
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(player.dataset.guestSeeking,undefined);
+        assert.equal(reads,1);
+        assert.equal(closed,1);
+      }
+      if (outcome==='frame') window.hauauHeroMedia.reveal();
+      if (outcome==='offline') listeners.get('offline')();
+      if (outcome==='stall') timers.get(1200)();
+    }
+    assert.equal(fence,null);
+    assert.equal(timers.size,0);
+    assert.equal(messages.filter(m=>m.type==='hero-paint').length,1);
+    assert.equal(messages.filter(m=>m.type==='hero-watch').length,native && outcome==='decoded'?1:0);
+  }
+});
+
+test('public Home releases the document if the card stalls and cancels that deadline on a fast reload', async () => {
   const script = fs.readFileSync(require.resolve('../web/hero-media-start.js'),'utf8');
-  for (const fast of [false,true]) {
+  for (const mode of ['blink','safari','photo','changed','otherViewer','otherVideo','private','noController','wrongController']) for (const fast of [false,true]) {
+    const saved = {...confirmed,account:'viewer',media:{account:mode==='otherViewer'?'other':'viewer',
+      id:row.id,video:row.feedVideoUrl,revision:mode==='changed'?'10:0':confirmed.revision,photos:mode==='photo'}};
+    if (mode==='otherVideo') saved.media.video+='?new';
+    if (mode==='private') saved.active={page:{items:[{...row,isPublic:false}]}};
     const timers = new Map(), elements = new Map(), messages = [];
     const window = {addEventListener(){},removeEventListener(){}};
-    const controller = {scriptURL:'https://example.test/hero-media-worker.js',postMessage:msg=>messages.push(msg)};
+    const controller = mode==='noController' ? null : {
+      scriptURL:mode==='wrongController'?'https://example.test/other.js':'https://example.test/hero-media-worker.js',
+      postMessage:msg=>messages.push(msg)};
     vm.runInNewContext(script,{window,URL,location:{hash:'#/home'},crypto:{randomUUID:()=>'ticket'},
       performance:{getEntriesByType:()=>[{type:'reload'}]},
       navigator:{onLine:true,serviceWorker:{controller,addEventListener(){},register:async()=>null}},
-      publicAvatarVisit:()=>'',avatarStartupScope:()=>'/home',avatarPlayback:{login:()=> 'viewer',read:()=>confirmed},
+      publicAvatarVisit:()=>'',avatarStartupScope:()=>'/home',
+      avatarPlayback:{desktopSafari:mode!=='blink',login:()=> 'viewer',read:()=>saved},
       setTimeout:(fn,ms)=>{timers.set(ms,fn);return ms;},clearTimeout:id=>timers.delete(id),
       document:{baseURI:'https://example.test/',
         getElementById:id=>id==='hauau-firebase-release'?{textContent:JSON.stringify(binding)}:elements.get(id),
         head:{append:node=>elements.set(node.id,node)},createElement:()=>({setAttribute(k,v){this[k]=v;},remove(){elements.delete(this.id);}})}});
+    const ready = window.hauauHeroMedia.homeVideoReady;
+    let settled = false;
+    if (mode==='safari') {
+      assert.equal(Object.prototype.toString.call(ready),'[object Promise]');
+      ready.then(()=>{settled=true;});
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(settled,false,'the controller alone has not presented the matching clip');
+    } else assert.ok(ready==null,mode);
+    if (mode==='noController' || mode==='wrongController') {
+      assert.equal(elements.has('ticket'),false);
+      window.hauauHeroMedia.reveal();
+      assert.equal(messages.length,0);
+      continue;
+    }
     assert.equal(elements.get('ticket')?.blocking,'render');
+    assert.match(elements.get('ticket').src,mode==='safari' ? /guestVideo=1/ : /feedReload=1/);
     if (fast) window.hauauHeroMedia.reveal();
-    else timers.get(500)();
+    else timers.get(mode==='safari'?1200:500)();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(settled,mode==='safari',fast?'reveal':'deadline');
     assert.equal(elements.size,0);
     assert.equal(timers.size,0);
     window.hauauHeroMedia.reveal();
@@ -360,11 +592,15 @@ test('a Home reload can paint independently of pending private media', () => {
 test('a guarded Home file shares the public paint handoff and releases Flutter on a miss, revocation or deadline', async () => {
   const coordinator = html.match(/<script id="home-media-start">([\s\S]*?)<\/script>/)[1];
   const hero = fs.readFileSync(require.resolve('../web/hero-media-start.js'),'utf8');
-  for (const outcome of ['present','miss','revoked','deadline','slow local decoder']) {
+  for (const outcome of ['present','miss','revoked','deadline','slow local decoder','late grant','no grant','leave Home','decoder timeout']) {
     const {promise,resolve} = Promise.withResolvers();
     const timers = new Map(), elements = new Map(), messages = [];
     const start = {homeFrame:promise,pending:true};
-    const window = {hauauPrivateGalleryStart:start,privateHomeAvatar:()=>'selected',addEventListener(){},removeEventListener(){}};
+    const handlers = {};
+    const window = {hauauPrivateGalleryStart:start,privateHomeAvatar:()=>'selected',
+      addEventListener:(name,fn)=>handlers[name]=fn,removeEventListener(){}};
+    const transfer = ['late grant','no grant','leave Home','decoder timeout'].includes(outcome);
+    if (transfer) window.hauauPrivateGalleryConnection = {transferring:true};
     const controller = {scriptURL:'https://example.test/hero-media-worker.js',postMessage:msg=>messages.push(msg)};
     const ctx = vm.createContext({window,warmHomeClip:null,URL,location:{hash:'#/home'},
       navigator:{onLine:true,serviceWorker:{controller,addEventListener(){},register:async()=>null}},
@@ -378,7 +614,25 @@ test('a guarded Home file shares the public paint handoff and releases Flutter o
     assert.equal(elements.get('ticket')?.blocking,'render');
     window.hauauHeroMedia.reveal();
     assert.equal(elements.size,1,'an unrelated renderer cannot present this card');
-    if (outcome === 'slow local decoder') {
+    if (transfer) {
+      timers.get(180)();
+      await vm.runInContext('homeVideoStarting',ctx);
+      ctx.location.hash='';
+      handlers.hashchange();
+      assert.equal(elements.size,1,'normalizing Home keeps the pending authorized transition');
+      if (outcome === 'leave Home') {
+        ctx.location.hash='#/favorites';
+        handlers.hashchange();
+      } else {
+        start.transferDecodeRemaining = outcome==='no grant'?0:1020;
+        timers.get(2500)();
+        if (outcome!=='no grant') {
+          assert.equal(elements.size,1,'the transfer deadline cannot expose an empty slot during decode');
+          if (outcome==='decoder timeout') timers.get(1020)();
+          else resolve();
+        }
+      }
+    } else if (outcome === 'slow local decoder') {
       start.hasLiveHomeFile = true;
       timers.get(180)();
       await vm.runInContext('homeVideoStarting',ctx);
@@ -541,20 +795,29 @@ test('a startup rail transfers the same controls and retires the previous input 
   assert.equal(buttons.onclick,null);
 });
 
-function visit(type, {withShareTab = false, fromFavorites = false, fromSignIn = false, guestHome = false, memberHome = false, directAvatar = false, directFavorite = false, signedIn = fromFavorites || memberHome || directAvatar || directFavorite, storage, fetchPhoto, prepareWarmClip, createBitmap, railWorkers, configureVideo, build = binding.build, clock = Date} = {}) {
+function visit(type, {head = false, sharedFailure, flutterMounted = false, withShareTab = false, fromFavorites = false, fromSignIn = false, guestHome = false, memberHome = false, directAvatar = false, directFavorite = false, signedIn = fromFavorites || memberHome || directAvatar || directFavorite, storage, fetchPhoto, prepareWarmClip, createBitmap, railWorkers, configureVideo, build = binding.build, clock = Date, vendor, userAgent, userAgentData, maxTouchPoints, serviceWorker, navigationEvents, requestApi} = {}) {
   const saved = storage ?? new Map([[key, JSON.stringify({...confirmed, media:checkpoint})], [key+'.tab', 'visit']]);
   const events = {}, sent = [], navigation = [], shareTabs = [], channels = [], timers = new Map();
   const ports = [];
-  const handlers = {addEventListener:(name, fn)=>{events[name] = fn;}, removeEventListener:name=>delete events[name]};
-  const window = {...handlers, open:(...args)=>shareTabs.push(args)};
-  const videos = [], intersections = new Map();
+  const signals = {};
+  const handlers = {addEventListener:(name, fn, options)=>{events[name] = fn;signals[name] = options?.signal;}, removeEventListener:name=>delete events[name]};
+  const window = {...handlers,navigation:navigationEvents,open:(...args)=>shareTabs.push(args)};
+  const videos = [], images = [], intersections = new Map();
+  const observers = new Set(), sizes = new Map();
   class TestImage {
+    constructor() { images.push(this); }
     style = {};
     dataset = {};
     complete = true;
     naturalWidth = 100;
     getAttribute(name) { return this[name]; }
-    decode() { return Promise.resolve(); }
+    decode() {
+      if (this.src === 'data:image/jpeg;base64,/9j/2Q==') {
+        this.naturalWidth=0;
+        return Promise.reject(Error('truncated JPEG'));
+      }
+      return Promise.resolve();
+    }
     replaceWith(other) { img = other; }
   }
   let img = new TestImage();
@@ -563,7 +826,8 @@ function visit(type, {withShareTab = false, fromFavorites = false, fromSignIn = 
     selector === 'img[data-video-frame]' ? ('videoFrame' in img.dataset ? img : null) : {},
     prepend:v=>{v.isConnected = true;v.parentNode = panel;}, append:rail=>{panel.rail=rail;panel.portrait=rail.querySelector('img');}};
   const home = {dataset:{}, querySelector:selector=>selector === '[data-guest-preview]' ? panel : null};
-  let homeMounted = true;
+  // The actual head can deliver the grant before the home template exists.
+  let homeMounted = !sharedFailure?.startsWith('granted');
   const document = {...handlers, baseURI:'https://example.test/', documentElement:{lang:'de'},
     body:{append(element){element.isConnected=true; element.parentNode=this;}},
     createElement(tag) {
@@ -578,27 +842,44 @@ function visit(type, {withShareTab = false, fromFavorites = false, fromSignIn = 
       if (tag === 'canvas') return {getContext:()=>({drawImage(){}}), toDataURL:()=> 'data:image/webp;base64,YQ=='};
       assert.equal(tag, 'video');
       const video = {dataset:{}, style:{}, duration:15, currentTime:0, readyState:4, videoWidth:100, videoHeight:100,
-        closest:()=>panel, getBoundingClientRect:()=>({height:100}),
+        closest:()=>panel, getBoundingClientRect:()=>({width:100,height:100}),
         paused:true, play(){this.paused=false; return Promise.resolve();}, pause(){this.paused=true;},
         removeAttribute(name){delete this[name];}, load(){}, remove(){}};
       configureVideo?.(video);
       videos.push(video);
       return video;
     },
-    querySelector:selector=>selector === '.hauau-start-nav:not([hidden])' && signedIn ? {} : null,
+    querySelector:selector=>selector === 'flutter-view' && flutterMounted ? {} :
+      selector === '.hauau-start-nav:not([hidden])' && signedIn ? {} : null,
     querySelectorAll:()=>videos.filter(v=>v.isConnected),
     getElementById:id=>id === 'home-start'
       ? (!homeMounted || fromFavorites || fromSignIn || guestHome ? null : home)
       : id === 'home-intro' ? {content:{cloneNode:()=>({})}} : id === 'avatar-rail-start' ? {content:{cloneNode:()=>({
         img:document.createElement('img'),'[data-panel-paint=rail]':document.createElement('div')
-      })}} : {textContent:JSON.stringify({...binding,build,...(railWorkers && {options:{...binding.options,appId:'test-app'}})})}};
+      })}} : {textContent:JSON.stringify({...binding,build,...(railWorkers && {options:{...binding.options,appId:'test-app'}}),
+        ...(sharedFailure?.startsWith('granted') && {options:{...binding.options,storageBucket:'demo.test'}})})}};
   const location = {hash:directFavorite ? '#/feed/' + row.id + '?from=favorites' : directAvatar ? '#/feed/' + row.id : memberHome || guestHome ? '' : fromFavorites ? '#/favorites' : fromSignIn ? '#/sign-in' : '#/explore',
     hostname:'example.test', assign:url=>navigation.push(url)};
   const login = JSON.stringify({project:binding.options.projectId, uid:'viewer', login:1});
-  vm.runInNewContext(cache + '\n' + source, {
+  const prepare=head?'warmHomeClip=preloadHomeClip();window.headPorts=countPorts();':'';
+  // Each document starts its own monotonic clock on the simulated timeline.
+  const timeOrigin = clock.now();
+  vm.runInNewContext(cache + '\n' + homePreload + '\n'+prepare+'\n' + source, {
+    countPorts:()=>ports.length,initialRoute:location.hash,holdInitialFeed:false,
     window, document, URL, Date:clock, Image:TestImage, AbortController, AbortSignal, crypto:{randomUUID:()=> railWorkers ? '10000000-0000-4000-8000-000000000001' : 'fresh'},
+    Request:requestApi, Blob,
     warmHomeClip:prepareWarmClip?.(document.createElement, signedIn ? login : null),
     requestAnimationFrame:fn=>fn(),
+    ResizeObserver:class {
+      constructor(notify){this.notify=notify;}
+      observe(node){sizes.set(node,this.notify);}
+      disconnect(){for (const [node,notify] of sizes) if (notify===this.notify) sizes.delete(node);}
+    },
+    MutationObserver:class {
+      constructor(notify){this.notify=notify;}
+      observe(){observers.add(this);}
+      disconnect(){observers.delete(this);}
+    },
     IntersectionObserver:class {
       constructor(notify){this.notify=notify;}
       observe(slot){this.slot=slot; intersections.set(slot,this.notify);}
@@ -610,11 +891,44 @@ function visit(type, {withShareTab = false, fromFavorites = false, fromSignIn = 
     returningAvatarMember:()=>signedIn, returningOwnerShell:false,
     fetch:(url,options)=>options?.cache === 'force-cache' && fetchPhoto
       ? fetchPhoto(url) : Promise.resolve({ok:true,text:async()=>''}),
-    performance:{getEntriesByType:()=>[{type}]}, navigator:{onLine:true},
+    performance:{now:()=>clock.now()-timeOrigin,timeOrigin,getEntriesByType:()=>[{type}]}, navigator:{onLine:true,vendor,userAgent,userAgentData,maxTouchPoints,serviceWorker},
     location,
+    MessageChannel:class {
+      constructor() {
+        this.port1 = {dedicated:true,postMessage:m=>sent.push(m),start(){},close(){}};
+        this.port2 = {};
+        ports.push(this.port1);
+      }
+    },
+    Worker:class {
+      postMessage(){window.testDedicated=this;}
+      terminate(){this.terminated=true;}
+    },
     SharedWorker:class {
       constructor(url, options) {
-        this.port = {workerUrl:url.href,workerName:options.name,postMessage:m=>sent.push(m),start(){},close(){}};
+        if (sharedFailure==='construct') throw Error('shared connection unavailable');
+        this.port = {workerUrl:url.href,workerName:options.name,postMessage(m) {
+          if (m.type==='ping') {
+            this.ping = m;
+            this.pings=(this.pings||0)+1;
+            if (sharedFailure==='silent') return;
+            const opened=!!m.opening && sharedFailure!=='send' && sharedFailure!=='legacy';
+            this.onmessage({data:{type:'pong',decoderUrl:m.decoderUrl,opened}});
+            if (opened) this.postMessage(m.opening);
+          } else if (sharedFailure==='send' && m.type==='open') throw Error('closed port');
+          else {
+            sent.push(m);
+            if (sharedFailure==='revokedInHead' && m.type==='open') {
+              this.onmessage({data:{type:'state',...confirmed}});
+              this.onmessage({data:{type:'unavailable'}});
+            }
+            if (sharedFailure?.startsWith('granted') && m.type==='open') {
+              this.onmessage({data:{type:'state',...confirmed,active:m.saved.active}});
+              window.earlyVideo = videos[0];
+              if (sharedFailure==='grantedRevoked') this.onmessage({data:{type:'unavailable'}});
+            }
+          }
+        },start(){},close(){}};
         if (railWorkers && url.pathname.endsWith('/owner-avatar-worker.js')) railWorkers.push(this.port);
         else ports.push(this.port);
       }
@@ -638,8 +952,12 @@ function visit(type, {withShareTab = false, fromFavorites = false, fromSignIn = 
     return {update,dispose(){}};
   };
   window.hauauMountFeedRail = window.hauauMountHomeCaption = receive;
+  if (!homeMounted) {
+    homeMounted = true;
+    window.hauauGuestShellReady();
+  }
   return {window, get video(){return videos[0];}, videos, get img(){return img;}, home, panel, footer, saved, sent, navigation, events, shareTabs, channels, timers, location, login,
-    ports, intersections, dismissHome:()=>{homeMounted=false;}, signIn:()=>{
+    document, signals, ports, images, intersections, observers, sizes, dismissHome:()=>{homeMounted=false;}, signIn:()=>{
       signedIn = true;
       window.hauauAvatarViewer = () => login;
       location.hash = '';
@@ -664,6 +982,784 @@ test('a direct avatar opened before Auth resolves checkpoints its video under th
   assert.equal(checkpoint.media.video,row.feedVideoUrl);
 });
 
+function publicWindow(ids) {
+  const items = Array.from(ids, id => ({...row,id,feedVideoUrl:'https://example.test/'+id+'.mp4'}));
+  return {...confirmed,selected:items[0].id,active:{cursor:'',page:{items,next:null}}};
+}
+
+test('Flutter owns the feed window alone after a failed handoff, list previews stay independent', () => {
+  for (const memberHome of [false,true]) {
+    const v = visit('reload',{memberHome,flutterMounted:true});
+    const stop = v.window.hauauGuestWatch(binding.options.projectId,()=>{},memberHome ? '/home' : '');
+    v.confirm({type:'unavailable'});
+    assert.ok(v.sent.some(m=>m.type==='close' && m.abandon));
+    const items = publicWindow('ABCDE').active.page.items;
+    for (const item of items) {
+      assert.equal(v.window.hauauPrepareUpcomingVideo(item.id,item.feedVideoUrl,true),null);
+    }
+    stop();
+    assert.equal(v.window.hauauPrepareUpcomingVideo(items[0].id,items[0].feedVideoUrl,true),null);
+    assert.equal(v.videos.length,0);
+    const release = v.window.hauauPrepareUpcomingVideo(items[0].id,items[0].feedVideoUrl,false);
+    assert.equal(v.videos.length,1);
+    release();
+  }
+});
+
+test('ending a feed releases a still-mounted unclaimed neighbor and cancels its pending metadata', () => {
+  for (const end of ['sign-in','offline','unsubscribe','revision','lease']) {
+    const listeners = new Set();
+    const v = visit('navigate',{storage:new Map(),vendor:'Apple Computer, Inc.'});
+    const stop = v.window.hauauGuestWatch(binding.options.projectId,()=>{});
+    const page = publicWindow('AB');
+    v.confirm(page);
+    v.dismissHome();
+    const next = page.active.page.items[1];
+    const create = v.document.createElement;
+    v.document.createElement = tag => {
+      const element = create(tag);
+      if (tag === 'video') Object.assign(element,{readyState:0,
+        addEventListener(name,fn){if (name === 'loadedmetadata') listeners.add(fn);},
+        removeEventListener(name,fn){if (name === 'loadedmetadata') listeners.delete(fn);}});
+      return element;
+    };
+    const release = v.window.hauauPrepareUpcomingVideo(next.id,next.feedVideoUrl,true);
+    const video = v.window.hauauGuestReloadPlayer(next.id,next.feedVideoUrl);
+    assert.ok(video.src);
+    assert.equal(listeners.size,1);
+    video.isConnected = true;
+    video.play();
+    if (end === 'sign-in') { v.signIn(); v.events['hauau-avatar-viewer'](); }
+    if (end === 'offline') v.events.offline();
+    if (end === 'unsubscribe') stop();
+    if (end === 'revision') v.confirm({...page,version:3,revision:'10:0'});
+    if (end === 'lease') {
+      release();
+      for (const [run,delay] of v.timers) if (delay === 1000) run();
+    }
+    assert.equal(video.src,undefined,end);
+    assert.equal(video.paused,true,end);
+    assert.equal(listeners.size,0,end);
+    if (end !== 'lease') release();
+  }
+});
+
+test('a renewed feed preload gets its own handoff interval and cancels the previous timer', () => {
+  const v=visit('navigate',{storage:new Map()});
+  const page=publicWindow('AB');
+  v.confirm(page);
+  const card=page.active.page.items[1];
+  const prepare=()=>v.window.hauauPrepareUpcomingVideo(card.id,card.feedVideoUrl,true);
+  const deadlines=()=>[...v.timers].filter(([,delay])=>delay===1000).map(([fn])=>fn);
+  const release=prepare();
+  const video=v.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl);
+  release();
+  const [first]=deadlines();
+  assert.ok(first);
+  const again=prepare();
+  assert.ok(!v.timers.has(first));
+  again();
+  assert.equal(deadlines().length,1);
+  assert.equal(v.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl),video);
+  v.events.offline();
+  assert.equal(deadlines().length,0);
+  assert.equal(video.src,undefined);
+});
+
+test('30 reverse swipes reuse both Safari guest players and final exit releases them and the pending read', {timeout:1500}, async () => {
+  const v=visit('navigate',{vendor:'Apple Computer, Inc.',storage:new Map()});
+  const page=publicWindow('AB');
+  v.confirm(page);
+  v.dismissHome();
+  const players = new Map();
+  for (let i=0;i<=30;i++) {
+    const card=page.active.page.items[i%2];
+    v.window.hauauGuestSelect(card.id);
+    v.confirm({...page,selected:card.id});
+    const video=v.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl);
+    if (!players.has(card.id)) {
+      players.set(card.id,video);
+      video.isConnected=true;
+      video.currentTime=i+2;
+    }
+    assert.equal(video,players.get(card.id));
+    assert.equal(video.currentTime,i%2+2);
+    video.play();
+    assert.equal(v.videos.filter(v=>!v.paused).length,1);
+  }
+  assert.equal(v.videos.length,2);
+  const read=v.window.hauauGuestRead('next');
+  v.document.hidden=true;
+  v.events.pagehide({persisted:false});
+  assert.ok(v.videos.every(video=>video.paused && !video.src && video.preload==='none'));
+  await assert.rejects(read,/Guest visit ended/);
+});
+
+test('final pagehide stops the worker and releases detached players without blanking the active video', () => {
+  for (const memberHome of [false,true]) {
+    const v = visit('reload',{memberHome});
+    const watches = [];
+    v.window.hauauHeroMedia = {watch(owner,url){watches.push(url);},reveal(){}};
+    const page = publicWindow('ABCDE');
+    v.confirm(page);
+    const [active,...neighbors] = page.active.page.items;
+    if (!memberHome) {
+      for (const item of neighbors) {
+        assert.equal(typeof v.window.hauauPrepareUpcomingVideo(item.id,item.feedVideoUrl,true),'function');
+      }
+    }
+    assert.equal(v.videos.length,5);
+    assert.equal(watches.at(-1),active.feedVideoUrl);
+    const current = v.videos.find(video=>video.dataset.avatar===active.id);
+    const connected = v.videos.find(video=>video.dataset.avatar===neighbors[0].id);
+    connected.isConnected = true;
+    v.events.pagehide({persisted:false});
+    assert.equal(watches.at(-1),null);
+    assert.equal(current.src,active.feedVideoUrl);
+    assert.equal(connected.src,neighbors[0].feedVideoUrl);
+    assert.equal(v.videos.filter(video=>video.src).length,2);
+  }
+});
+
+test('final pagehide cancels unfinished frame callbacks and guest listeners after preserving the player position', () => {
+  for (const [type,memberHome] of [['navigate',false],['reload',false],['reload',true]]) {
+    const storage = new Map(), frames = new Set();
+    const v = visit(type,{memberHome,storage,vendor:'Apple Computer, Inc.',configureVideo(video){
+      video.requestVideoFrameCallback = fn => {frames.add(fn);return fn;};
+      video.cancelVideoFrameCallback = fn => frames.delete(fn);
+    }});
+    v.confirm(confirmed);
+    const video = v.video, source = video.src;
+    video.currentTime = 3.25;
+    video.onplaying();
+    assert.ok(frames.size);
+    const lateFrames = [...frames];
+    const visibilitySignal = v.signals.visibilitychange;
+    v.events.pagehide({persisted:false});
+    assert.equal(frames.size,0);
+    assert.equal(visibilitySignal.aborted,true);
+    assert.equal(v.signals['hauau-avatar-viewer'].aborted,true);
+    assert.equal(video.onplaying,null);
+    assert.equal(video.onerror,null);
+    assert.equal(video.src,source);
+    assert.equal(video.isConnected,true);
+    const name = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,memberHome ? '/home' : '',memberHome ? v.login : null]);
+    video.currentTime = 6;
+    for (const fn of lateFrames) fn();
+    assert.equal(JSON.parse(storage.get(name)).media.seconds,3.25);
+  }
+});
+
+test('a discarded Safari page releases its decoder only after the last visible frame', () => {
+  for (const hidden of [true,false]) {
+    const storage = new Map();
+    const v = visit('reload',{storage,vendor:'Apple Computer, Inc.'});
+    v.confirm(confirmed);
+    const video = v.video;
+    video.currentTime = 3.125;
+    v.document.hidden = hidden;
+    v.events.pagehide({persisted:false});
+    if (!hidden) {
+      assert.ok(video.src);
+      v.document.hidden = true;
+      v.events.visibilitychange();
+    }
+    assert.equal(video.src,undefined);
+    assert.equal(video.paused,true);
+    const key = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'',null]);
+    assert.equal(JSON.parse(storage.get(key)).media.seconds,3.125);
+  }
+});
+
+test('WebKit releases the guest decoder without a canvas and retains the member Home layer', () => {
+  for (const memberHome of [false,true]) {
+    const v = visit('reload',{memberHome,vendor:'Apple Computer, Inc.'});
+    v.confirm(confirmed);
+    const video = v.video;
+    const calls = [];
+    v.dismissHome();
+    video.videoWidth = 1080;
+    video.videoHeight = 1920;
+    video.parentElement = {firstElementChild:video};
+    video.closest = () => null;
+    video.after = frame => {frame.parentElement=video.parentElement;calls.push([frame.width,frame.height]);};
+    video.load = () => calls.push('reset');
+    video.remove = () => calls.push('detach');
+    video.currentTime = 3.125;
+    video.paused = false;
+    const create = v.document.createElement;
+    v.document.createElement = tag => tag === 'canvas' ? {style:{},remove(){},getContext:()=>({
+      drawImage(source,x,y,...scaled){if(scaled.length)return;assert.equal(source,video);assert.equal(x+y,0);calls.push('frame');}
+    }),toDataURL:()=>''} : create(tag);
+    video.onplaying();
+    v.events.beforeunload?.({defaultPrevented:true});
+    assert.deepEqual(calls,memberHome ? [[1080,1920],'frame'] : []);
+    v.events.beforeunload?.({});
+    assert.deepEqual(calls,memberHome ? [[1080,1920],'frame','frame'] : []);
+    v.events.pagehide({persisted:false});
+    v.document.hidden = true;
+    v.events.visibilitychange();
+    assert.equal(video.paused,true);
+    assert.equal(video.src,undefined);
+    assert.equal(video.onplaying,null);
+    assert.deepEqual(calls.slice(-2),['detach','reset']);
+  }
+});
+
+test('a public WebKit frame ends with its selection, source, permission or photo mode', () => {
+  for (const change of ['select','source','private','revision','photo','offline','account','route']) {
+    const memberHome = change==='private';
+    const v = visit('reload',{memberHome,vendor:'Apple Computer, Inc.'});
+    v.confirm(confirmed);
+    v.dismissHome();
+    const video = v.video, frames = [];
+    video.parentElement = {firstElementChild:video};
+    video.closest = () => null;
+    video.after = frame => {frame.parentElement=video.parentElement;frames.push(frame);};
+    const create = v.document.createElement;
+    v.document.createElement = tag => tag === 'canvas' ? {style:{},remove(){this.removed=true;},
+      getContext:()=>({drawImage(){}}),toDataURL:()=>''} : create(tag);
+    video.paused = false;
+    const played = video.onplaying;
+    played();
+    assert.equal(frames.length,memberHome?1:0,change);
+    if (change==='select') v.window.hauauGuestSelect('q');
+    if (change==='source') v.window.hauauGuestMedia(row.id,'','https://example.test/other.mp4',false);
+    if (change==='private') {
+      v.window.hauauAvatarViewer = () => v.login;
+      v.window.hauauMarkVisibleHomePage('hauau.home.private.'+v.login,null);
+    }
+    if (change==='revision') v.confirm({...confirmed,revision:'10:0',version:3});
+    if (change==='photo') v.window.hauauGuestMedia(row.id,'photo',row.feedVideoUrl,true);
+    if (change==='offline') v.events.offline();
+    if (change==='account') { v.signIn();v.events['hauau-avatar-viewer'](); }
+    if (change==='route') {v.location.hash='#/favorites';v.events.hashchange();}
+    if (memberHome) {
+      assert.equal(frames[0].removed,true,change);
+      assert.equal(frames[0].width+frames[0].height,0,change);
+    }
+    played();
+    assert.equal(frames.length,memberHome?1:0,change);
+  }
+});
+
+test('late Home visibility confirms only its already playing public source', () => {
+  const v = visit('reload',{memberHome:true,vendor:'Apple Computer, Inc.'});
+  v.window.hauauAvatarViewer = () => v.login;
+  v.confirm(confirmed);
+  v.dismissHome();
+  const video = v.video, layers = [];
+  video.parentElement = {firstElementChild:video};
+  video.closest = () => null;
+  video.after = layer => {layer.parentElement=video.parentElement;layers.push(layer);};
+  const create = v.document.createElement;
+  v.document.createElement = tag => tag==='canvas' ? {...create(tag),style:{},remove(){}} : create(tag);
+  const mark = id => v.window.hauauMarkVisibleHomePage('hauau.home.private.'+v.login,id);
+  mark(null);
+  video.paused = false;
+  video.play = () => assert.fail('must not restart');
+  v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'/home');
+  video.onplaying();
+  assert.equal(layers.length,0);
+  mark(row.id);
+  assert.equal(layers.length,1);
+  mark(null);
+  assert.equal(layers[0].width,0);
+});
+
+test('a persisted guest visit restores its confirmed position before Flutter attaches', () => {
+  for (const type of ['navigate','reload']) {
+    for (const changed of [false,true]) {
+      const v = visit(type,{storage:new Map()});
+      v.confirm(confirmed);
+      v.video.currentTime = 3.125;
+      v.events.pagehide({persisted:true});
+      assert.equal(v.signals.visibilitychange.aborted,false);
+      assert.equal(v.signals.pageshow.aborted,false);
+      v.events.pageshow({persisted:true});
+      assert.equal(v.ports.length,2);
+      assert.equal(v.sent.filter(m=>m.type==='open').at(-1).saved?.media?.seconds,3.125);
+      v.confirm(changed ? {...confirmed,revision:'other',version:7} : confirmed);
+      const video = v.videos.at(-1);
+      video.onloadedmetadata?.();
+      assert.equal(video.paused,false);
+      assert.equal(video.isConnected,true);
+      assert.equal(video.currentTime,changed ? 0 : 3.125);
+    }
+  }
+});
+
+test('final hidden WebKit release includes a connected feed neighbor during a swipe', () => {
+  for (const memberHome of [false,true]) {
+    const v = visit('reload',{memberHome,vendor:'Apple Computer, Inc.'});
+    const page = publicWindow('ABCDE');
+    v.confirm(page);
+    const next = page.active.page.items[1];
+    if (!memberHome) v.window.hauauPrepareUpcomingVideo(next.id,next.feedVideoUrl,true);
+    const neighbor = v.videos.find(video=>video.dataset.avatar===next.id);
+    neighbor.isConnected = true;
+    v.document.hidden = true;
+    v.events.pagehide({persisted:false});
+    assert.equal(neighbor.src,undefined);
+  }
+});
+
+test('a late hide releases all connected Safari players except a replaced source', () => {
+  const v = visit('reload',{memberHome:true,vendor:'Apple Computer, Inc.'});
+  const page = publicWindow('ABCDE');
+  v.confirm(page);
+  const lookup = i => v.videos.find(video=>video.dataset.avatar===page.active.page.items[i].id);
+  const current=lookup(0), neighbor=lookup(1), replaced=lookup(2);
+  neighbor.isConnected = replaced.isConnected = true;
+  const callbacks = [];
+  v.document.addEventListener = (name,fn,options) => {
+    if (name==='visibilitychange' && options.once) callbacks.push(fn);
+  };
+  v.events.pagehide({persisted:false});
+  assert.ok(current.src && neighbor.src && replaced.src);
+  replaced.src='https://example.test/other.mp4';
+  v.document.hidden = true;
+  for (const fn of callbacks) fn();
+  assert.equal(current.src,undefined);
+  assert.equal(neighbor.src,undefined);
+  assert.equal(replaced.src,'https://example.test/other.mp4');
+});
+
+test('a cold guest surrendering the player to a different account cancels outstanding frame work', () => {
+  const frames = new Set();
+  const v = visit('navigate',{storage:new Map(),configureVideo(video){
+    video.requestVideoFrameCallback = fn => {frames.add(fn);return fn;};
+    video.cancelVideoFrameCallback = fn => frames.delete(fn);
+  }});
+  v.confirm(confirmed);
+  assert.ok(frames.size);
+  v.signIn();
+  v.events['hauau-avatar-viewer']();
+  assert.equal(frames.size,0);
+});
+
+test('a discarded document detaches its feed port and ends only its dedicated fallback', () => {
+  for (const sharedFailure of [undefined,'construct']) {
+    const savedKey='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'',null]);
+    const saved={...confirmed,account:null,until:Date.now()+60000,media:checkpoint};
+    const v=visit('reload',{sharedFailure,storage:new Map([[savedKey,JSON.stringify(saved)]])});
+    const port=v.ports.at(-1);
+    assert.equal(typeof port.onmessage,'function');
+    v.confirm(confirmed);
+    v.events.pagehide({persisted:false});
+    assert.equal(port.onmessage,null);
+    assert.equal(port.onmessageerror,null);
+    if (sharedFailure) assert.equal(v.window.testDedicated.terminated,true);
+    else assert.equal(v.window.testDedicated,undefined);
+  }
+});
+
+test('a guest upgrades the old checkpoint once and saves only one session copy', () => {
+  const v=visit('reload');
+  v.confirm(confirmed);
+  v.events.pagehide({persisted:false});
+  assert.equal(v.saved.has(key),false);
+  assert.equal(JSON.parse(v.saved.get(guestPlaybackKey)).selected,row.id);
+});
+
+test('home selects the playing destination over a paused duplicate', () => {
+  const v=visit('reload',{memberHome:true});
+  v.confirm(confirmed);
+  let frame, calls=0;
+  Object.assign(v.home,{isConnected:true,contains:()=>false});
+  Object.assign(v.video,{isConnected:true,paused:true,removeEventListener(){},
+    requestVideoFrameCallback(){assert.fail('paused duplicate');}});
+  v.videos.push({...v.video,paused:false,requestVideoFrameCallback(fn){frame=fn;}});
+  v.window.hauauGuestWaitForVideo(row.feedVideoUrl,()=>calls++);
+  frame();
+  assert.equal(calls,1);
+});
+
+test('home can hand off the selected player before the worker confirms a fast swipe', () => {
+  const v=visit('reload',{memberHome:true});
+  const second={...row,id:'q',feedVideoUrl:'https://example.test/second.mp4'};
+  const page={items:[row,second]};
+  v.confirm({...confirmed,active:{cursor:'',page}});
+  let frame,calls=0;
+  Object.assign(v.home,{isConnected:true,contains:()=>false});
+  v.window.hauauGuestSelect(second.id);
+  v.videos.push({...v.video,isConnected:true,paused:false,readyState:3,removeEventListener(){},
+    dataset:{avatar:second.id,source:second.feedVideoUrl},requestVideoFrameCallback(fn){frame=fn;}});
+  v.window.hauauGuestWaitForVideo(second.feedVideoUrl,()=>calls++);
+  v.confirm({...confirmed,selected:second.id,active:{cursor:'',page}});
+  frame();
+  assert.equal(calls,1);
+});
+
+test('last reader stops the viewer worker even before hashchange', () => {
+  const railWorkers=[];
+  const v=visit('navigate',{directFavorite:true,storage:new Map(),railWorkers});
+  v.window.hauauAvatarViewer=()=>v.login;
+  const stop=()=>v.window.hauauGuestWatch(binding.options.projectId,()=>{},row.id);
+  const a=stop(),b=stop();
+  v.confirm(confirmed);
+  v.window.hauauPresentAvatarRail(row.id,v.login,JSON.stringify({signedIn:true,ready:true,
+    hearts:1,count:0,visible:true,heartConfirmed:true,liked:true,favoriteConfirmed:true,favoriteSelected:true}));
+  const port=railWorkers.at(-1);
+  let closed=0;
+  port.close=()=>closed++;
+  a();
+  assert.equal(closed,0);
+  b();
+  assert.equal(closed,1);
+  assert.ok(v.sent.includes('stop'));
+});
+
+test('a late layout without a DOM mutation still waits for the selected video frame', () => {
+  for (const cancel of [false,true]) {
+    const v=visit('reload',{memberHome:true});
+    const leave=v.window.hauauGuestWatch(binding.options.projectId,()=>{},'/home');
+    v.confirm(confirmed);
+    let width=0, height=0, frame, done=0;
+    Object.assign(v.home,{isConnected:true,contains:()=>false});
+    Object.assign(v.video,{isConnected:true,paused:false,readyState:3,removeEventListener(){},
+      getBoundingClientRect:()=>({width,height}),
+      requestVideoFrameCallback(fn){frame=fn;return 1;},cancelVideoFrameCallback(){}});
+    v.window.hauauGuestWaitForVideo(row.feedVideoUrl,()=>done++);
+    const layout=v.sizes.get(v.video);
+    assert.equal(typeof layout,'function');
+    if (cancel) leave();
+    height=700;
+    layout([{target:v.video}]);
+    assert.equal(frame,undefined);
+    width=390;
+    layout([{target:v.video}]);
+    assert.equal(done,0);
+    assert.equal(v.sizes.size,0);
+    if (cancel) assert.equal(frame,undefined);
+    else { frame(); assert.equal(done,1); }
+    assert.equal(v.observers.size,0);
+  }
+});
+
+test('a rebuilt card takes over the pending frame and waits for layout at presentation', () => {
+  const v=visit('reload',{memberHome:true});
+  v.confirm(confirmed);
+  const frames=new Set(), calls=[];
+  let width=390;
+  Object.assign(v.home,{isConnected:true,contains:()=>false});
+  Object.assign(v.video,{isConnected:true,paused:false,removeEventListener(){},
+    getBoundingClientRect:()=>({width,height:700}),
+    requestVideoFrameCallback(fn){frames.add(fn);return fn;},
+    cancelVideoFrameCallback(fn){frames.delete(fn);}});
+  const present=()=>{ const [callback]=frames; frames.delete(callback); callback(); };
+  v.window.hauauGuestWaitForVideo(row.feedVideoUrl,()=>calls.push('old'));
+  v.window.hauauGuestWaitForVideo(row.feedVideoUrl,()=>calls.push('current'));
+  assert.equal(frames.size,1);
+  width=0;
+  present();
+  assert.deepEqual(calls,[]);
+  assert.equal(frames.size,0);
+  width=390;
+  v.sizes.get(v.video)([{target:v.video}]);
+  assert.equal(frames.size,1);
+  present();
+  assert.deepEqual(calls,['current']);
+  assert.equal(v.sizes.size+v.observers.size+frames.size,0);
+});
+
+test('ending a visit cancels its pending first frame and DOM observer', () => {
+  const v=visit('reload',{memberHome:true});
+  const leave=v.window.hauauGuestWatch(binding.options.projectId,()=>{},'/home');
+  v.confirm(confirmed);
+  const frames=new Set();
+  Object.assign(v.home,{isConnected:true,contains:()=>false});
+  Object.assign(v.video,{isConnected:true,removeEventListener(){},
+    requestVideoFrameCallback(fn){frames.add(fn);return fn;},
+    cancelVideoFrameCallback(fn){frames.delete(fn);}});
+  v.window.hauauGuestWaitForVideo(row.feedVideoUrl,()=>assert.fail('stale handoff'));
+  assert.equal(v.observers.size,1);
+  assert.equal(frames.size,1);
+  leave();
+  assert.equal(v.observers.size,0);
+  assert.equal(frames.size,0);
+});
+
+test('a replaced decoder cannot release the new player and final pagehide cancels its frame', () => {
+  const v=visit('reload',{memberHome:true});
+  v.confirm(confirmed);
+  const frames=new Set();
+  Object.assign(v.home,{isConnected:true,contains:()=>false});
+  const callbacks={isConnected:true,paused:false,removeEventListener(){},
+    requestVideoFrameCallback(fn){frames.add(fn);return fn;},
+    cancelVideoFrameCallback(fn){frames.delete(fn);}};
+  Object.assign(v.video,callbacks);
+  v.window.hauauGuestWaitForVideo(row.feedVideoUrl,()=>assert.fail('stale handoff'));
+  const [old]=frames;
+  const [observer]=v.observers;
+  v.video.isConnected=false;
+  observer.notify();
+  assert.equal(frames.size,0);
+  Object.assign(v.document.createElement('video'),callbacks,{src:row.feedVideoUrl});
+  observer.notify();
+  assert.equal(frames.size,1);
+  old();
+  assert.equal(frames.size,1);
+  v.events.pagehide({persisted:false});
+  assert.equal(frames.size,0);
+  assert.equal(v.observers.size,0);
+});
+
+test('Flutter taking over and moving past the startup page retires only detached preloads', () => {
+  const v=visit('reload',{memberHome:true});
+  v.confirm(publicWindow('ABCDE'));
+  const before=new Map(v.videos.map(video=>[video.dataset.avatar,video]));
+  assert.equal(before.size,5);
+  v.dismissHome();
+  const query=v.document.querySelector;
+  v.document.querySelector=s=>s==='flutter-view' ? {} : query(s);
+  before.get('B').isConnected=true;
+  v.confirm(publicWindow('FGHIJ'));
+  assert.ok(before.get('B').src);
+  for (const id of 'CDE') assert.equal(before.get(id).src,undefined);
+  assert.equal(v.videos.filter(video=>/^[G-J]$/.test(video.dataset.avatar)).length,0);
+  before.get('B').isConnected=false;
+  v.confirm(publicWindow('GHIJK'));
+  assert.equal(before.get('B').src,undefined);
+});
+
+test('the login form prepares five public players before sign-in with Flutter mounted', () => {
+  for (const landing of [false,true]) {
+    const v = visit('navigate',{guestHome:true,flutterMounted:true});
+    const directory = publicWindow('ABCDE');
+    if (landing) v.confirm(publicWindow('EDCBA'));
+    v.window.hauauHomeLoginForm(true,false);
+    v.confirm(directory);
+    v.confirm(directory);
+    const before = new Map(v.videos.map(video => [video.dataset.avatar,video]));
+    assert.equal(before.size,5);
+    assert.equal(v.videos.length,5);
+    v.signIn();
+    if (landing) v.events['hauau-avatar-viewer']();
+    assert.equal(v.window.hauauGuestInitial('/home'),'');
+    assert.equal(v.window.hauauGuestReloadPlayer('A',before.get('A').src,'/home'),null);
+    v.confirm({...directory,preparingLogin:true});
+    assert.equal(v.window.hauauGuestInitial('/home'),'');
+    v.confirm(directory);
+    assert.ok(v.window.hauauGuestInitial('/home'));
+    for (const item of directory.active.page.items) {
+      const player = v.window.hauauGuestReloadPlayer(item.id,item.feedVideoUrl,'/home');
+      assert.equal(player,before.get(item.id),item.id);
+      assert.equal(player.src,item.feedVideoUrl);
+    }
+    assert.equal(v.videos.length,5);
+  }
+});
+
+test('a mixed login page prepares public photo originals once and skips private references', () => {
+  const v=visit('navigate',{guestHome:true,flutterMounted:true});
+  v.window.hauauHomeLoginForm(true,false);
+  const page=publicWindow('ABCDE');
+  for (const card of page.active.page.items.slice(2)) {
+    card.hasFeedVideo=false;
+    delete card.feedVideoUrl;
+    card.imageUrls=['https://example.test/'+card.id+'.jpg'];
+  }
+  page.active.page.items[4].isPublic=false;
+  v.confirm(page);
+  v.confirm(page);
+  assert.equal(v.videos.length,2);
+  assert.deepEqual(v.images.map(image=>image.src).filter(Boolean),
+    ['https://example.test/C.jpg','https://example.test/D.jpg']);
+});
+
+test('a fast sign-in before the form response waits for real confirmation and adopts only matching guest players', () => {
+  for (const empty of [false,true]) {
+    const v=visit('navigate',{guestHome:true,flutterMounted:true});
+    const page=publicWindow('ABCDE');
+    v.confirm(page);
+    const before=v.videos.slice();
+    v.window.hauauHomeLoginForm(true,false);
+    if (empty) v.confirm({...page,active:null});
+    v.signIn();
+    v.events['hauau-avatar-viewer']();
+    assert.equal(v.window.hauauGuestInitial('/home'),'');
+    assert.equal(v.window.hauauGuestReloadPlayer('A',page.active.page.items[0].feedVideoUrl,'/home'),null);
+    v.confirm({...page,active:null});
+    const home=publicWindow('ABCDE');
+    home.active.page.items[4].publicationEpoch=2;
+    v.confirm(home);
+    for (const video of before.slice(0,4)) {
+      assert.ok(video.src);
+      assert.equal(v.window.hauauGuestReloadPlayer(video.dataset.avatar,video.src,'/home'),video);
+    }
+    assert.equal(before[4].src,undefined);
+    assert.equal(v.videos.length,6);
+  }
+});
+
+test('a late form state between the viewer change and Home keeps matching candidates', () => {
+  for (const late of [false,true,'empty']) {
+    const v=visit('navigate',{guestHome:true,flutterMounted:true});
+    const page=publicWindow('ABCDE');
+    v.confirm({...page,version:page.version+1});
+    const before=v.videos.slice();
+    v.window.hauauHomeLoginForm(true,false);
+    v.signIn();
+    v.events['hauau-avatar-viewer']();
+    if (late) v.confirm({...page,preparingLogin:true,...(late==='empty'?{active:null}:{})});
+    assert.equal(v.window.hauauGuestInitial('/home'),'');
+    v.confirm(page);
+    assert.equal(v.videos.length,5);
+    for (const video of before) {
+      assert.equal(v.window.hauauGuestReloadPlayer(video.dataset.avatar,video.src,'/home'),video);
+    }
+  }
+});
+
+test('a guest opening the form from Explore keeps its Flutter neighbors through dismissal', () => {
+  const v=visit('navigate',{flutterMounted:true});
+  const page=publicWindow('ABCDE');
+  v.confirm(page);
+  const release=page.active.page.items.slice(1).map(item=>v.window.hauauPrepareUpcomingVideo(item.id,item.feedVideoUrl));
+  const before=v.videos.slice();
+  assert.equal(before.length,5);
+  v.location.hash='#/sign-in';
+  v.window.hauauHomeLoginForm(true,false);
+  release.forEach(stop=>stop());
+  v.confirm(page);
+  for (const [fn,ms] of v.timers) if (ms===1000) fn();
+  assert.equal(v.videos.length,5);
+  v.window.hauauHomeLoginForm(false,false);
+  v.location.hash='#/explore';
+  for(const video of before) {
+    assert.ok(video.src);
+    assert.equal(v.window.hauauGuestReloadPlayer(video.dataset.avatar,video.src),video);
+  }
+});
+
+test('disjoint Home and guest pages never transfer a wrong player or request ten before sign-in', () => {
+  const v=visit('navigate',{guestHome:true,flutterMounted:true});
+  v.confirm(publicWindow('ABCDE'));
+  v.window.hauauHomeLoginForm(true,false);
+  const home=publicWindow('FGHIJ');
+  v.confirm(home);
+  assert.equal(v.videos.length,5);
+  v.signIn();
+  v.events['hauau-avatar-viewer']();
+  assert.ok(v.videos.every(player=>!player.src));
+  assert.equal(v.window.hauauGuestInitial('/home'),'');
+  v.confirm(home);
+  assert.equal(v.videos.filter(player=>player.src).length,5);
+  for (const item of home.active.page.items) {
+    assert.equal(v.window.hauauGuestReloadPlayer(item.id,item.feedVideoUrl,'/home')?.src,item.feedVideoUrl);
+  }
+});
+
+test('a late landing response shares the form budget and keeps the guest choice on cancellation', () => {
+  for (const guestIds of ['EDCBA','FGHIJ']) {
+    for (const login of [false,true]) {
+      const v=visit('navigate',{guestHome:true,flutterMounted:true});
+      const guest=v.ports[0];
+      v.window.hauauHomeLoginForm(true,false);
+      const form=publicWindow('ABCDE');
+      v.confirm(form);
+      const players=v.videos.slice();
+      guest.onmessage({data:{type:'state',...publicWindow(guestIds)}});
+      assert.equal(v.videos.length,5);
+      if (login) {
+        v.signIn();
+        v.window.hauauGuestInitial('/home');
+        v.confirm(form);
+        assert.equal(v.videos.length,5);
+        assert.equal(v.window.hauauGuestReloadPlayer('A',players[0].src,'/home'),players[0]);
+      } else {
+        v.window.hauauHomeLoginForm(false,false);
+        v.location.hash='#/explore';
+        assert.equal(v.window.hauauGuestSelected(),guestIds[0]);
+        assert.equal(v.videos.filter(video=>video.src).length,5);
+        if (guestIds==='EDCBA') assert.equal(v.videos.length,5);
+      }
+    }
+  }
+});
+
+test('cancelling the form cannot restore a queued landing after both revisions were withdrawn', () => {
+  const v=visit('navigate',{guestHome:true,flutterMounted:true});
+  const guest=v.ports[0];
+  v.window.hauauHomeLoginForm(true,false);
+  v.confirm(publicWindow('ABCDE'));
+  guest.onmessage({data:{type:'state',...publicWindow('EDCBA')}});
+  const withdrawn={type:'state',version:3,revision:'new',active:null};
+  v.confirm(withdrawn);
+  guest.onmessage({data:withdrawn});
+  v.window.hauauHomeLoginForm(false,false);
+  assert.equal(v.window.hauauGuestInitial(),'');
+  assert.equal(v.videos.filter(video=>video.src).length,0);
+});
+
+test('Home waits for the worker and rejects withdrawn or replaced login media', () => {
+  for (const reason of ['source','private','revision','version','epoch']) {
+    const v=visit('navigate',{guestHome:true,flutterMounted:true});
+    v.window.hauauHomeLoginForm(true,false);
+    const form=publicWindow('AB');
+    v.confirm(form);
+    const old=v.videos[1], url=old.src;
+    v.signIn();
+    assert.equal(v.window.hauauGuestInitial('/home'),'');
+    const next=publicWindow('AB');
+    const b=next.active.page.items[1];
+    if (reason==='source') b.feedVideoUrl+='?new';
+    if (reason==='private') b.isPublic=false;
+    if (reason==='revision') next.revision='10:0';
+    if (reason==='version') next.version++;
+    if (reason==='epoch') b.publicationEpoch=1;
+    v.confirm(next);
+    assert.equal(old.src,undefined,reason);
+    assert.notEqual(v.window.hauauGuestReloadPlayer('B',url,'/home'),old);
+  }
+});
+
+test('cancelled login releases only its own window, limited to five including the selected card', () => {
+  for (const landing of [false,true]) {
+    const v = visit('navigate',{guestHome:true,flutterMounted:true});
+    if (landing) v.confirm(publicWindow('ABCDE'));
+    v.window.hauauHomeLoginForm(true,false);
+    const late = v.ports.at(-1).onmessage;
+    const data = publicWindow('FGHIJK');
+    v.confirm(data);
+    assert.equal(v.videos.length,5);
+    v.window.hauauHomeLoginForm(false,false);
+    late({data:{...data,type:'state'}});
+    assert.equal(v.videos.filter(video=>video.src).length,landing ? 5 : 0);
+    if (landing) {
+      v.location.hash='#/explore';
+      for (const video of v.videos) assert.equal(v.window.hauauGuestReloadPlayer(video.dataset.avatar,video.src),video);
+    }
+  }
+});
+
+test('prepared login clips are bound to public edition, avatar, epoch and source', () => {
+  const v=visit('navigate',{guestHome:true,flutterMounted:true});
+  v.window.hauauHomeLoginForm(true,false);
+  const data=publicWindow('ABCDE');
+  v.confirm(data);
+  const before=v.videos.slice();
+  const replacement=publicWindow('ABCDE');
+  const [a,b,c,d]=replacement.active.page.items;
+  a.feedVideoUrl+='?replacement';
+  b.publicationEpoch=3;
+  c.isPublic=false;
+  d.feedVideoUrl='malformed';
+  v.confirm(replacement);
+  assert.equal(before.length,5);
+  for (const player of before.slice(0,4)) assert.equal(player.src,undefined);
+  assert.equal(v.videos.filter(video=>video.src).length,3);
+  const old=v.videos.slice();
+  v.confirm({...replacement,revision:'next',version:3});
+  assert.ok(old.every(player=>!player.src));
+  v.signIn();
+  v.window.hauauGuestInitial('/home');
+  v.confirm({...replacement,revision:'next',version:3});
+  assert.equal(v.window.hauauGuestReloadPlayer(c.id,c.feedVideoUrl,'/home'),null);
+  assert.equal(v.window.hauauGuestReloadPlayer(a.id,data.active.page.items[0].feedVideoUrl,'/home'),null);
+});
+
 test('the login form, Home and the next swipe use their prepared video elements', () => {
   const v = visit('navigate',{guestHome:true});
   assert.equal(v.window.hauauGuestResume(row.id,'/home'),'');
@@ -675,6 +1771,8 @@ test('the login form, Home and the next swipe use their prepared video elements'
   v.confirm({...confirmed,active:{cursor:'',page}});
   const decoder = v.video;
   v.signIn();
+  assert.equal(v.window.hauauGuestInitial('/home'),'');
+  v.confirm({...confirmed,active:{cursor:'',page}});
   const data = JSON.parse(v.window.hauauGuestInitial('/home'));
   assert.equal(data.items[0].id,row.id);
   assert.equal(v.ports.at(-1),port);
@@ -924,7 +2022,918 @@ test('the first public swipe after reloading a private owner-only Home card alre
   assert.notEqual(firstPaint(target.id,8).liked,true);
 });
 
-test('a guest keeps the visible decoder when worker selection arrives after the swipe lease expires', () => {
+test('a quick reverse swipe sends the final selection even before the first reply', () => {
+  for (const memberHome of [false,true]) {
+    const v=visit('navigate',{memberHome,storage:new Map()});
+    const scope=memberHome ? '/home' : undefined;
+    v.confirm(publicWindow('AB'));
+    v.dismissHome();
+    for (const id of 'ABBAA') v.window.hauauGuestSelect(id,scope);
+    assert.deepEqual(v.sent.filter(data=>data.type==='select').map(data=>data.id),['B','A']);
+  }
+});
+
+test('a late selection cannot pause or checkpoint the player already chosen again', () => {
+  const v=visit('navigate',{storage:new Map()});
+  const directory=publicWindow('AB');
+  v.confirm(directory);
+  v.dismissHome();
+  const first=v.video;
+  first.isConnected=true;
+  first.currentTime=3.38;
+  first.play();
+  v.window.hauauGuestSelect('B');
+  v.window.hauauGuestSelect('A');
+  v.confirm({...directory,selected:'B'});
+  assert.equal(first.paused,false);
+  assert.equal(v.window.hauauGuestSelected(),'A');
+  v.confirm({...directory,revision:'10:0',version:3,selected:'B'});
+  assert.equal(first.src,undefined);
+  assert.equal(v.window.hauauGuestSelected(),'B');
+});
+
+test('a late selection across pages or after an old portrait cannot overwrite a guest reload', () => {
+  for (const otherPage of [false,true]) {
+    const v=visit('navigate',{storage:new Map()});
+    const directory=publicWindow('AB');
+    v.confirm(directory);
+    v.dismissHome();
+    const first=v.video;
+    first.isConnected=true;
+    first.currentTime=3.38;
+    first.play();
+    v.window.hauauGuestSelect('B');
+    v.window.hauauGuestSelect('A');
+    if (!otherPage) v.confirm({...directory,photo:'https://example.test/a.jpg'});
+    v.confirm(otherPage ? publicWindow('B') : {...directory,selected:'B'});
+    assert.equal(first.paused,false);
+    v.events.pagehide({persisted:false});
+    const saved=JSON.parse(v.saved.get(guestPlaybackKey));
+    assert.equal(saved.selected,'A');
+    assert.equal(saved.media.seconds,3.38);
+    const reload=visit('reload',{storage:v.saved});
+    assert.equal(reload.sent.find(data=>data.type==='open').saved.selected,'A');
+    reload.confirm(directory);
+    reload.video.onloadedmetadata();
+    assert.equal(reload.video.dataset.avatar,'A');
+    assert.equal(reload.video.currentTime,3.38);
+  }
+});
+
+test('a skipped worker reply does not cost the next swipe its already mounted player', () => {
+  const v=visit('navigate',{storage:new Map()});
+  const directory=publicWindow('ABC');
+  v.confirm(directory);
+  v.dismissHome();
+  for (const card of directory.active.page.items.slice(1)) {
+    const release=v.window.hauauPrepareUpcomingVideo(card.id,card.feedVideoUrl,true);
+    const video=v.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl);
+    video.isConnected=true;
+    video.currentTime=1.5;
+    v.window.hauauGuestSelect(card.id);
+    release();
+    if (card.id==='B') {
+      v.window.hauauGuestSelect('A');
+      v.confirm(directory);
+    }
+    for (const [run,delay] of v.timers) if (delay===1000) run();
+    assert.equal(v.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl),video);
+  }
+  v.confirm({...directory,selected:'C'});
+  assert.equal(v.videos.length,3);
+  assert.equal(v.window.hauauGuestReloadPlayer('C',directory.active.page.items[2].feedVideoUrl).currentTime,1.5);
+  const previous=v.window.hauauGuestReloadPlayer('B',directory.active.page.items[1].feedVideoUrl);
+  assert.ok(previous.src);
+  v.signIn();
+  v.events['hauau-avatar-viewer']();
+  assert.equal(previous.src,undefined);
+  assert.equal(v.window.hauauGuestReloadPlayer('B',directory.active.page.items[1].feedVideoUrl),null);
+});
+
+test('a replaced source for the same card cannot enter the return cache', () => {
+  const v=visit('navigate',{storage:new Map()});
+  v.confirm(confirmed);
+  v.dismissHome();
+  const previous=v.video;
+  const changed={...row,feedVideoUrl:'https://example.test/changed.mp4'};
+  v.confirm({...confirmed,active:{page:{items:[changed]}}});
+  assert.equal(previous.src,undefined);
+  assert.equal(v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl),null);
+  const replacement=v.window.hauauGuestReloadPlayer(row.id,changed.feedVideoUrl);
+  assert.notEqual(replacement,previous);
+  assert.equal(replacement.src,changed.feedVideoUrl);
+});
+
+for (const vendor of ['Apple Computer, Inc.', 'Google Inc.', '']) test('five recent clips stay reusable before a reverse swipe, vendor ' + vendor, () => {
+  const v=visit('navigate',{vendor,storage:new Map()});
+  const directory=publicWindow('ABCDEF');
+  v.confirm(directory);
+  v.dismissHome();
+  const original=v.video;
+  original.currentTime=3.38;
+  for (const selected of 'BCDEFEDCBA') {
+    if (selected==='A') assert.equal(v.window.hauauGuestReloadPlayer('A',directory.active.page.items[0].feedVideoUrl),original);
+    v.window.hauauGuestSelect(selected);
+    v.confirm({...directory,selected});
+  }
+  assert.equal(v.videos.length,6);
+  assert.equal(v.window.hauauGuestReloadPlayer('A',directory.active.page.items[0].feedVideoUrl),original);
+  assert.equal(original.currentTime,3.38);
+});
+
+test('a swipe back keeps the retained Flutter video in its slot until the worker replies', () => {
+  const second = {...row,id:'second',feedVideoUrl:'https://example.test/second.mp4'};
+  const v = visit('navigate',{storage:new Map()});
+  const active = {page:{items:[row,second]}};
+  v.confirm({...confirmed,active});
+  v.dismissHome();
+  const slot = {};
+  const first = v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl);
+  Object.assign(first,{isConnected:true, parentNode:slot, currentTime:3.38,
+    closest:selector=>selector==='flutter-view' ? slot : null,
+    remove(){this.isConnected=false;this.parentNode=null;}});
+  first.play();
+  v.window.hauauGuestSelect(second.id);
+  v.confirm({...confirmed,selected:second.id,active});
+  assert.equal(first.paused,true);
+  v.window.hauauGuestSelect(row.id);
+  assert.equal(v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl),first);
+  assert.equal(first.parentNode,slot);
+  assert.equal(first.currentTime,3.38);
+  v.confirm({...confirmed,active});
+  assert.equal(first.parentNode,slot);
+  assert.equal(v.videos.length,2);
+  v.confirm({...confirmed,version:3,revision:'10:0',active});
+  assert.equal(first.parentNode,null);
+  assert.equal(first.src,undefined);
+});
+
+test('Firefox checkpoints the visible public card during a swipe, even before Select or Media', () => {
+  for (const phase of ['crossed','settled','reversed','new version','sign in']) {
+    const v = visit('navigate',{storage:new Map(),userAgent:'Firefox/145.0'});
+    const directory = publicWindow('AB');
+    const [a,b] = directory.active.page.items;
+    v.confirm(directory);
+    v.dismissHome();
+    v.window.hauauGuestMedia(a.id,null,a.feedVideoUrl,false);
+    v.window.hauauPrepareUpcomingVideo(b.id,b.feedVideoUrl,true);
+    const decoder = v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl);
+    Object.assign(decoder,{isConnected:true,currentTime:0.04});
+    decoder.play();
+    v.window.hauauMarkVisibleGuestPage(b.id);
+    if (phase==='settled' || phase==='reversed') v.window.hauauGuestSelect(b.id);
+    if (phase==='reversed') v.window.hauauMarkVisibleGuestPage(a.id);
+    if (phase==='crossed') {
+      v.events.beforeunload({});
+      Object.assign(decoder,{readyState:0,currentTime:0});
+    }
+    if (phase==='new version') v.confirm({...directory,version:17,revision:'68:0'});
+    if (phase==='sign in') v.signIn();
+    v.events.pagehide({persisted:false});
+    const saved = JSON.parse(v.saved.get(guestPlaybackKey));
+    if (phase==='crossed' || phase==='settled') {
+      assert.equal(saved.selected,b.id,phase);
+      assert.equal(saved.media.video,b.feedVideoUrl,phase);
+      assert.equal(saved.media.seconds,0.04,phase);
+      assert.equal(saved.media.visibleEpoch,b.publicationEpoch ?? 0);
+    } else assert.equal(saved.selected,a.id,phase);
+    if (phase==='reversed') assert.equal(saved.media.visibleEpoch,a.publicationEpoch ?? 0);
+  }
+  for (const vendor of ['Google Inc.','Apple Computer, Inc.']) {
+    assert.equal(visit('navigate',{vendor}).window.hauauMarkVisibleGuestPage,undefined);
+  }
+});
+
+test('Mac Safari uses only the live guest video during reload, abort, handoff and early retry', async () => {
+  for (const stage of ['start','flutter','mobile','photo','offline','account','back','leave']) {
+    let navigate, presented;
+    const storage=new Map(),layers=[];
+    const v=visit('reload',{vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605',
+      storage,maxTouchPoints:stage==='mobile'?5:0,
+      navigationEvents:{addEventListener:(type,fn)=>{if(type==='navigate')navigate=fn;}}});
+    v.confirm(confirmed);
+    v.location.href='https://example.test/#/explore';
+    const video=v.video, panel=v.panel;
+    const create=v.document.createElement;
+    v.document.createElement=tag=>tag==='canvas' ? {style:{},dataset:{},remove(){this.removed=true;},
+      getContext:()=>({drawImage(){}})} : create(tag);
+    panel.firstElementChild=video;
+    Object.assign(video,{parentElement:panel,paused:false,currentTime:4.2,closest:()=>panel,removeEventListener(){},
+      requestVideoFrameCallback(fn){presented=fn;return 101;},cancelVideoFrameCallback(){presented=null;},
+      after(frame){layers.push(frame);frame.parentElement=video.parentElement;}});
+    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false);
+    video.onplaying();
+    await new Promise(resolve=>setImmediate(resolve));
+    const reload=()=>{
+      const controller=new AbortController();
+      navigate?.({navigationType:'reload',signal:controller.signal,destination:{url:v.location.href}});
+      return controller;
+    };
+    const first=reload();
+    if(stage==='flutter') {
+      Object.assign(v.home,{isConnected:true,contains:()=>false});
+      const slot={firstElementChild:video,style:{},closest:s=>s==='flt-platform-view'?{}:null};
+      Object.assign(video,{parentElement:slot,closest:()=>null});
+      let done=false;
+      v.window.hauauGuestWaitForVideo(row.feedVideoUrl,()=>done=true);
+      presented();
+      assert.ok(done);
+    }
+    first.abort();
+    reload();
+    assert.equal(layers.length,0,stage);
+    assert.equal(video.poster,undefined);
+    assert.equal(video.paused,false);
+    assert.equal(video.currentTime,4.2);
+    if(stage==='photo')v.window.hauauGuestMedia(row.id,'photo',row.feedVideoUrl,true);
+    if(stage==='offline')v.events.offline();
+    if(stage==='account'){v.signIn();v.events['hauau-avatar-viewer']();}
+    if(stage==='back')v.events.pagehide({persisted:true});
+    if(stage==='leave'){
+      v.events.beforeunload({});
+      v.events.pagehide({persisted:false});
+      const saved=JSON.parse(storage.get(guestPlaybackKey));
+      assert.equal(saved.media.seconds,4.2);
+      assert.equal(saved.media.frame,undefined);
+      assert.ok(video.src);
+      v.document.hidden=true;
+      v.events.visibilitychange();
+      assert.equal(video.src,undefined);
+    }
+    assert.equal(layers.length,0,stage);
+  }
+});
+
+test('Safari keeps a single native guest video through navigation and releases it on exit', () => {
+  for (const change of ['reload','abort','push','mobile','source','offline','photo','switch','persisted','paused','seeking','reparent','beforeunload']) {
+    let navigate;
+    const storage=new Map(), copies=[];
+    const v=visit('reload',{vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605',
+      storage,maxTouchPoints:change==='mobile'?5:0,
+      navigationEvents:{addEventListener:(type,fn)=>{if(type==='navigate')navigate=fn;}}});
+    v.confirm(confirmed);
+    v.dismissHome();
+    v.location.href='https://example.test/#/explore';
+    const video=v.video,create=v.document.createElement;
+    Object.assign(video,{videoWidth:1080,videoHeight:1920,parentElement:{firstElementChild:video},
+      paused:false,currentTime:1.5,closest:()=>null,
+      requestVideoFrameCallback(){return 102;},cancelVideoFrameCallback(){},
+      after(frame){copies.push(frame);}});
+    v.document.createElement=tag=>{if(tag==='canvas')copies.push(tag);return create(tag);};
+    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false);
+    video.onplaying();
+    const signal=new AbortController();
+    navigate?.({navigationType:change==='push'?'push':'reload',signal:signal.signal,destination:{url:v.location.href}});
+    if(change==='abort')signal.abort();
+    if(change==='paused'||change==='seeking')video[change]=true;
+    if(change==='reparent'||change==='beforeunload')video.parentElement={firstElementChild:video};
+    if(change==='source')v.window.hauauGuestMedia(row.id,null,'new.mp4',false);
+    if(change==='photo')v.window.hauauGuestMedia(row.id,'photo',row.feedVideoUrl,true);
+    if(change==='switch')v.window.hauauGuestSelect('q');
+    if(change==='offline')v.events.offline();
+    if(change==='persisted')v.events.pagehide({persisted:true});
+    if(change==='beforeunload')v.events.beforeunload({});
+    if(change==='reload'){
+      video.currentTime=1.7;
+      v.events.beforeunload({});
+      v.events.pagehide({persisted:false});
+      v.document.hidden=true;
+      v.events.visibilitychange();
+      assert.equal(video.src,undefined);
+      const media=JSON.parse(storage.get(guestPlaybackKey)).media;
+      assert.equal(media.frame,undefined);
+      assert.equal(media.seconds,1.7);
+    }
+    assert.deepEqual(copies,[],change);
+    assert.equal(video.poster,undefined);
+  }
+});
+
+test('Safari only prepares the actual outgoing Explore reload once', () => {
+  for (const change of ['reload','push','aborted','stale','wrong worker','photo','account']) {
+    const controller = {};
+    let notify, navigate, replies=0;
+    const v=visit('reload',{vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605',
+      serviceWorker:{controller,addEventListener:(type,fn)=>{if(type==='message')notify=fn;}},
+      navigationEvents:{addEventListener:(type,fn)=>{if(type==='navigate')navigate=fn;}}});
+    v.confirm(confirmed);
+    v.location.href='https://example.test/#/explore';
+    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,change==='photo');
+    const signal=new AbortController();
+    navigate({navigationType:change==='push'?'push':'reload',signal:signal.signal,destination:{url:v.location.href}});
+    if(change==='aborted')signal.abort();
+    if(change==='account')v.signIn();
+    const probe = ()=>notify({source:change==='wrong worker'?{}:controller,
+      data:{type:'guest-reload',requireReload:true,restore:change!=='stale'},
+      ports:[{postMessage(){replies++;},close(){}}]});
+    probe();
+    probe();
+    assert.equal(v.sent.filter(m=>m.type==='guestReload').length,change==='reload'?1:0,change);
+    assert.equal(replies,change==='reload'?1:change==='wrong worker'?0:2,change);
+  }
+});
+
+test('a registered Mac Chromium guest uses the existing reload check without priming a second decoder', () => {
+  for (const [platform,mobile,support,expected] of [
+    ['macOS',false,true,true],['macOS',true,true,false],['macOS',false,false,false],['Android',false,true,false]
+  ]) {
+    let notify;
+    const controller={};
+    const v=visit('reload',{vendor:'Google Inc.',userAgentData:{platform,mobile,brands:[{brand:'Chromium'}]},
+      requestApi:support?{prototype:{isReloadNavigation:false}}:undefined,
+      serviceWorker:{controller,addEventListener:(type,fn)=>{if(type==='message')notify=fn;}}});
+    assert.equal(!!notify,expected);
+    assert.equal(new URL(v.ports[0].workerUrl).searchParams.get('protocol'),expected?'guest-public-v22':'guest-public-v21');
+    if (!expected) continue;
+    v.confirm(confirmed);
+    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false);
+    notify({source:controller,data:{type:'guest-reload',requireReload:false,restore:true},
+      ports:[{postMessage(){},close(){}}]});
+    assert.equal(v.sent.filter(m=>m.type==='guestReload').length,1);
+  }
+});
+
+test('only desktop Safari passes a reload ticket to the head reader', () => {
+  const apple = {vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'};
+  const blink = (brand,mobile=false) => ({vendor:'Google Inc.',userAgentData:{mobile,brands:[{brand}]}});
+  for (const [browser,protocol,consume] of [
+    [apple,25,true],[blink('Google Chrome'),21,false],[blink('Opera'),21,false],
+    [{...apple,maxTouchPoints:5},21,false],[{...apple,userAgent:'iPhone Mobile Safari/605'},21,false],
+    [blink('Google Chrome',true),21,false],[{userAgent:'Firefox/145'},23,false],
+    [{userAgent:'Android Mobile Firefox/145'},21,false]
+  ]) {
+    const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,media:{...checkpoint,account:null}};
+    const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture'],[key+'.reload','one']]);
+    const v=visit('reload',{...browser,head:true,storage});
+    const openings=v.sent.filter(m=>m.type==='open');
+    assert.equal(openings.length,1);
+    assert.equal(new URL(v.ports[0].workerUrl).searchParams.get('protocol'),'guest-public-v'+protocol);
+    assert.equal(openings[0].ticket,consume?'one':undefined);
+    assert.equal(storage.has(key+'.reload'),!consume);
+    assert.equal(typeof v.window.hauauMarkVisibleGuestPage,protocol===23?'function':'undefined');
+  }
+});
+
+test('Firefox samples the departing decoder after its last timeupdate and respects a loop', () => {
+  for (const loop of [true,false]) {
+    const v=visit('reload',{userAgent:'Firefox/145.0',storage:new Map()});
+    v.confirm(confirmed);
+    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false);
+    v.video.currentTime=8.5;
+    v.video.ontimeupdate();
+    v.video.currentTime=8.73;
+    v.events.beforeunload({});
+    v.video.readyState=loop?4:0;
+    v.video.currentTime=0;
+    v.events.pagehide({persisted:false});
+    assert.equal(JSON.parse(v.saved.get(guestPlaybackKey)).media.seconds,loop?0:8.73);
+  }
+});
+
+test('a guest reload immediately after a settled swipe saves the confirmed page before the worker reply', () => {
+  const second = {...row,id:'second',feedVideoUrl:'https://example.test/second.mp4'};
+  const v = visit('navigate',{storage:new Map()});
+  v.confirm({...confirmed,active:{page:{items:[row,second]}}});
+  v.dismissHome();
+  v.window.hauauPrepareUpcomingVideo(second.id,second.feedVideoUrl,true);
+  const decoder = v.window.hauauGuestReloadPlayer(second.id,second.feedVideoUrl);
+  decoder.isConnected = true;
+  decoder.play();
+  decoder.currentTime = 1.5;
+  v.window.hauauGuestSelect(second.id);
+  v.window.hauauGuestMedia(second.id,null,second.feedVideoUrl,false);
+  v.events.pagehide({persisted:false});
+  const saved = JSON.parse(v.saved.get(guestPlaybackKey));
+  assert.equal(saved.selected,second.id);
+  assert.equal(saved.media.seconds,1.5);
+});
+
+test('desktop guest hands off the first wheel only once and only on the same live card', () => {
+  for (const phase of ['live','tap','route','offline','epoch','other','handoff','outside','control','reverse']) {
+    const v=visit('reload',{vendor:'Google Inc.',userAgentData:{
+      platform:'macOS',mobile:false,brands:[{brand:'Google Chrome'}]},
+      requestApi:{prototype:{isReloadNavigation:false}}});
+    const page=publicWindow('AB');
+    v.confirm(page);
+    const current=page.active.page.items[0];
+    const player=v.window.hauauGuestReloadPlayer(current.id,current.feedVideoUrl);
+    player.play();
+    player.closest=selector=>selector==='#home-start'?v.home:v.panel;
+    player.getBoundingClientRect=()=>({left:34,right:464,top:0,bottom:854,height:854});
+    if (phase==='handoff') v.home.dataset.handoff='';
+    let captured=0;
+    const packet=deltaY=>v.events.wheel({target:{closest:()=>phase==='control'},
+      clientX:phase==='outside'?10:220,clientY:440,deltaX:0,deltaY,
+      preventDefault(){captured++;},stopPropagation(){}});
+    packet(60);
+    packet(phase==='reverse'?-60:40);
+    assert.equal(captured,['handoff','outside','control'].includes(phase)?0:2,phase);
+    if(phase==='tap')v.events.pointerdown();
+    if(phase==='route')v.location.hash='#/other';
+    if(phase==='offline')v.events.offline();
+    const take=()=>v.window.hauauTakeGuestWheel(phase==='other'?'B':current.id,
+      phase==='epoch'?999:current.publicationEpoch ?? 0);
+    assert.equal(take(),phase==='live'?100:0,phase);
+    assert.equal(take(),0);
+    assert.equal(v.events.wheel,undefined);
+  }
+});
+
+test('Mac Safari wheel waits for motion on the requested decoder and cancels abandoned playback', async () => {
+  for (const action of ['select','reverse','hidden','expired','revision','denied','abort','loop','cancel','epoch',
+      'paused','metadata','quick-return','download','late-ready','no-callback','first-frame']) {
+    const v=visit('reload',{vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605',
+      storage:new Map()});
+    const page=publicWindow('ABC'),[a,b,c]=page.active.page.items;
+    v.confirm(page);
+    v.dismissHome();
+    const first=v.video;
+    first.currentTime=3.25;
+    const ready=row=>v.window.hauauGuestWheelReady(row.id,row.publicationEpoch ?? 0,row.feedVideoUrl);
+    const prepare=row=>{
+      v.window.hauauPrepareUpcomingVideo(row.id,row.feedVideoUrl,true);
+      return v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl);
+    };
+    const next=prepare(b), other=prepare(c);
+    let callback,plays=0;
+    Object.assign(next,{readyState:4,preload:'auto',currentTime:action==='loop'?2.09:0,duration:2.1,loop:true,
+      requestVideoFrameCallback(fn){callback=(...args)=>{callback=null;fn(...args);};return 7;},
+      cancelVideoFrameCallback(handle){assert.equal(handle,7);callback=null;},
+      play(){
+        assert.ok(this.muted);
+        plays++;
+        if(action==='denied')return Promise.reject({name:'NotAllowedError'});
+        if(action==='abort'&&plays===1)return Promise.reject({name:'AbortError'});
+        this.paused=false;
+        return Promise.resolve();
+      }});
+    if(action==='metadata') Object.assign(next,{readyState:1,preload:'metadata',videoWidth:0});
+    if(action==='download'||action==='first-frame') Object.assign(next,{readyState:1,networkState:2,videoWidth:0});
+    if(action==='no-callback') Object.assign(next,{readyState:1,requestVideoFrameCallback:undefined});
+    assert.equal(ready(b),false,action);
+    if(action==='first-frame'){
+      const expiry=[...v.timers].find(([,delay])=>delay===3000)[0];
+      // The request finished before the deadline. The compositor has
+      // not delivered the first advancing frame to the pager yet.
+      Object.assign(next,{readyState:4,networkState:1,videoWidth:400});
+      assert.equal(v.window.hauauWheelVideoLoading(b.id),true);
+      v.timers.delete(expiry);
+      expiry();
+      next.currentTime=.05;
+      callback(50,{mediaTime:.05});
+      assert.equal(ready(b),true);
+      assert.equal(v.window.hauauWheelVideoLoading(b.id),false);
+      v.window.hauauGuestSelect(b.id);
+      assert.equal(next.paused,false);
+      continue;
+    }
+    if(action==='no-callback'){
+      const expiry=[...v.timers].find(([,delay])=>delay===3000)[0];
+      next.readyState=4;
+      assert.equal(ready(b),true);
+      assert.equal(v.timers.has(expiry),false);
+      const handoff=[...v.timers].find(([,delay])=>delay===3000)[0];
+      expiry();
+      assert.equal(ready(b),true);
+      assert.equal(v.timers.has(handoff),true);
+      assert.equal(next.dataset.guestVideoResume,undefined);
+      v.window.hauauCancelGuestWheel();
+      assert.equal(v.timers.has(handoff),false);
+      continue;
+    }
+    if(action==='download'||action==='late-ready'){
+      const expiry=[...v.timers].find(([,delay])=>delay===3000)[0];
+      if(action==='download'){
+        const loading=v.window.hauauWheelVideoLoading;
+        assert.equal(loading(b.id),true);
+        assert.equal(loading(c.id),false);
+        assert.equal(loading(b.id,'another-session'),false);
+        next.networkState=1;
+        assert.equal(loading(b.id),false);
+        next.networkState=2;
+        v.timers.delete(expiry);
+        expiry();
+        assert.equal(next.paused,false);
+        [...v.timers].find(([,delay])=>delay===5000)[0]();
+        assert.equal(next.paused,true);
+        assert.equal(loading(b.id),false);
+      }else{
+        next.currentTime=.06;
+        callback(60,{mediaTime:.06});
+        assert.equal(ready(b),true);
+        assert.equal(v.timers.has(expiry),false);
+        expiry(); // Already queued at the start of the page animation.
+        assert.equal(next.paused,false);
+        assert.equal(next.currentTime,.06);
+        v.window.hauauGuestSelect(b.id);
+        assert.equal(next.paused,false);
+      }
+      continue;
+    }
+    if(action==='metadata'){
+      assert.equal(next.currentTime,0);
+      assert.equal(plays,1);
+      assert.equal(next.preload,'auto');
+      assert.equal(ready(b),false);
+      Object.assign(next,{readyState:3,videoWidth:400,currentTime:.05});
+      callback(50,{mediaTime:.05});
+      assert.equal(ready(b),true);
+      v.window.hauauCancelGuestWheel();
+      assert.equal(next.currentTime,0);
+      assert.equal(next.paused,true);
+      assert.equal(next.preload,'metadata');
+      continue;
+    }
+    assert.equal(ready(b),false);
+    assert.equal(plays,1);
+    assert.ok(other.paused);
+    const initial=callback;
+    const late=(...args)=>{const current=callback;initial(...args);callback=current;};
+    if(action==='denied'){
+      await Promise.resolve();
+      const expiry=[...v.timers].find(([,delay])=>delay===3000)[0];
+      assert.equal(ready(b),true); // the mounted player can retry
+      assert.equal(v.timers.has(expiry),false);
+      expiry();
+      assert.equal(ready(b),true);
+      assert.equal(plays,1);
+      assert.equal(next.dataset.guestVideoResume,undefined);
+    }else if(action==='abort'||action==='paused'){
+      if(action==='paused')next.pause();
+      await Promise.resolve();
+      assert.equal(ready(b),false);
+      assert.equal(plays,2);
+      late(40,{mediaTime:.04});
+      assert.equal(ready(b),false);
+      callback(80,{mediaTime:.08});
+      assert.equal(ready(b),true);
+      v.window.hauauCancelGuestWheel();
+      assert.equal(next.paused,true);
+      continue;
+    }else if(action==='loop'){
+      callback(10,{mediaTime:.01});
+      assert.equal(ready(b),false);
+      callback(50,{mediaTime:.05});
+      assert.equal(ready(b),true);
+      v.window.hauauCancelGuestWheel();
+    }else if(action==='quick-return'){
+      callback(50,{mediaTime:.05});
+      assert.equal(ready(b),true);
+      v.window.hauauGuestSelect(b.id);
+      first.pause();
+      first.requestVideoFrameCallback=fn=>{callback=fn;return 9;};
+      first.cancelVideoFrameCallback=()=>{callback=null;};
+      assert.equal(ready(a),false);
+      callback(100,{mediaTime:3.3});
+      assert.equal(ready(a),true);
+      v.window.hauauCancelGuestWheel();
+      assert.ok(first.paused);
+      continue;
+    }else if(action==='select'){
+      callback(0,{mediaTime:0});
+      assert.equal(ready(b),false);
+      next.currentTime=.042;
+      callback(42,{mediaTime:next.currentTime});
+      assert.equal(ready(b),true);
+      assert.equal(next.dataset.guestVideoResume,'true');
+      v.window.hauauGuestSelect(b.id);
+      v.confirm({...page,selected:b.id});
+      assert.equal(v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl),next);
+      assert.equal(next.paused,false);
+      assert.ok(first.paused);
+      assert.equal(v.videos.length,3);
+      // A suspended decoder may have forgotten its time. Restore before
+      // releasing the reverse gesture, even before Flutter asks for the slot.
+      let time=0;
+      Object.defineProperty(first,'currentTime',{get:()=>time,set:value=>{time=value;first.seeking=true;}});
+      assert.equal(ready(a),false);
+      assert.equal(time,3.25);
+      first.seeking=false;
+      assert.equal(ready(a),true);
+      continue;
+    }else if(action==='reverse')ready(c);
+    else if(action==='cancel')v.window.hauauCancelGuestWheel();
+    else if(action==='epoch')v.confirm({...page,active:{...page.active,page:{...page.active.page,
+      items:[a,{...b,publicationEpoch:99},c]}}});
+    else if(action==='hidden'){v.document.hidden=true;v.events.visibilitychange();}
+    else if(action==='expired')[...v.timers].find(([,delay])=>delay===3000)[0]();
+    else v.confirm({...page,version:17,revision:'68:0'});
+    assert.equal(callback,null,action);
+    assert.ok(next.paused,action);
+    late(60,{mediaTime:.06});
+    assert.equal(next.dataset.guestVideoResume,undefined);
+    assert.equal(plays,1);
+  }
+});
+
+function mountHomeWheelVideo(video) {
+  const slot = {hasAttribute:name => name === 'data-home-wheel-slot'};
+  Object.assign(video,{isConnected:true,parentElement:slot,parentNode:slot,
+    clientWidth:360,clientHeight:640,closest:()=>null});
+}
+
+test('Mac Safari Home registers the chosen stream before playback and rolls back an interrupted gesture', () => {
+  for (const action of ['commit','cancel','epoch','leave']) {
+    const v = visit('reload',{memberHome:true,storage:new Map(),
+      vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605',
+      configureVideo(video) {
+        video.requestVideoFrameCallback = fn => { video.frame = fn; return 1; };
+        video.cancelVideoFrameCallback = () => { video.frame = null; };
+      }});
+    v.window.hauauAvatarViewer = () => v.login;
+    const page = publicWindow('AB'), [a,b] = page.active.page.items, watches = [];
+    v.window.hauauHeroMedia = {localRanges:()=>true,preview:url=>url===b.feedVideoUrl,
+      watch(owner,url,receive){watches.push({owner,url,receive});},reveal(){},
+      cancelWheel(owner){assert.equal(owner,watches.at(-1).owner);}};
+    v.confirm(page);
+    v.dismissHome();
+    v.window.hauauPrepareUpcomingVideo(b.id,b.feedVideoUrl,true);
+    const video = v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl,'/home');
+    assert.equal(video.preload,'none');
+    mountHomeWheelVideo(video);
+    Object.assign(video,{readyState:0,paused:true,play(){
+      assert.equal(watches.at(-1).url,b.feedVideoUrl);
+      this.paused = false;
+      return Promise.resolve();
+    }});
+    const ready = () => v.window.hauauHomeWheelReady(b.id,b.publicationEpoch ?? 0,b.feedVideoUrl,v.login);
+    assert.equal(ready(),false);
+    const deliver = watches.at(-1).receive;
+    const blob = new Blob(['original'],{type:'video/mp4'});
+    deliver(blob);
+    assert.equal(v.sent.some(m=>m.type==='clipBytes'||m.type==='select'),false);
+    if (action==='commit') {
+      Object.assign(video,{readyState:4,currentTime:.05});
+      assert.equal(ready(),false);
+      video.frame(50,{mediaTime:video.currentTime});
+      assert.equal(ready(),true);
+      v.window.hauauGuestSelect(b.id,'/home');
+      assert.deepEqual(v.sent.slice(-2).map(m=>m.type),['select','clipBytes']);
+      assert.equal(v.sent.at(-1).blob,blob);
+    } else {
+      if (action==='epoch') {
+        const updated = structuredClone(page);
+        updated.active.page.items[1].publicationEpoch = 8;
+        v.confirm(updated);
+      } else if (action==='leave') {
+        v.location.hash='#/favorites';
+        v.events.hashchange();
+      } else v.window.hauauCancelHomeWheel();
+      assert.equal(watches.at(-1).url,action==='leave' ? null : a.feedVideoUrl);
+      deliver(blob);
+      assert.equal(v.sent.some(m=>m.type==='clipBytes'||m.type==='select'),false);
+      assert.ok(video.paused);
+    }
+  }
+});
+
+test('only the live Mac Safari guest reload lease can give the previous clip to the first wheel gesture', () => {
+  for (const action of ['hit','miss','late','cancel','release','expiry','epoch','source','revision','request','url','budget','leave','navigate','ipad']) {
+    const page=publicWindow('ABC'),[a,b,c]=page.active.page.items;
+    page.selected=b.id;
+    a.publicationEpoch=7;
+    b.publicationEpoch=9;
+    let now=Date.now();
+    const saved={...page,account:null,until:now+60000,media:{...checkpoint,id:b.id,video:b.feedVideoUrl}};
+    const v=visit(action==='navigate' ? 'navigate' : 'reload',{
+      vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605',maxTouchPoints:action==='ipad'?5:0,
+      clock:class extends Date {static now(){return now;}},
+      storage:new Map([[guestPlaybackKey,JSON.stringify(saved)]]),configureVideo(video){
+        video.requestVideoFrameCallback=()=>1;
+        video.cancelVideoFrameCallback=()=>{};
+      }});
+    const watches=[];
+    v.window.hauauHeroMedia={localRanges:()=>true,preview:url=>url!==b.feedVideoUrl,reveal(){},
+      watch(owner,url,receive,resuming,reuse,warm,cached){watches.push({url,cached});return !!cached;}};
+    if(action==='budget')page.clipBytes={size:50*1024*1024};
+    v.confirm(page);
+    v.dismissHome();
+    const prepare=row=>v.window.hauauPrepareUpcomingVideo(row.id,row.feedVideoUrl,true);
+    prepare(c);
+    const reads=()=>v.sent.filter(m=>m.type==='guestReturnClip');
+    assert.equal(reads().length,0);
+    const release=prepare(a);
+    if(action==='navigate'||action==='ipad'){assert.equal(reads().length,0);continue;}
+    assert.equal(reads().length,1,action);
+    const [read]=reads();
+    assert.equal(read.id,a.id);
+    assert.equal(read.selected,b.id);
+    const blob=new Blob(['earlier original'],{type:'video/mp4'});
+    const result={...read,blob,until:now+100};
+    if(action==='cancel')v.window.hauauCancelGuestWheel();
+    if(action==='release'){release();prepare(a);}
+    if(action==='request')result.request++;
+    if(action==='url')result.url=c.feedVideoUrl;
+    if(!['miss','late'].includes(action))v.confirm(result);
+    if(action==='miss')v.confirm({...read,miss:true});
+    if(action==='expiry')now+=101;
+    if(action==='leave'){v.location.hash='#/login';v.events.hashchange();v.location.hash='#/explore';v.events.hashchange();}
+    if(['epoch','source','revision'].includes(action)){
+      const update=structuredClone(page);
+      if(action==='revision')update.revision='10:0';
+      else update.active.page.items[action==='epoch'?0:1].publicationEpoch++;
+      v.confirm(update);
+      prepare(a);
+    }
+    const video=v.window.hauauGuestReloadPlayer(a.id,a.feedVideoUrl);
+    assert.equal(video.preload,action==='miss'?'metadata':'none',action);
+    let played=false;
+    Object.assign(video,{readyState:0,paused:true,play(){
+      played=true;
+      this.paused=false;
+      return Promise.resolve();
+    }});
+    const ready=()=>v.window.hauauGuestWheelReady(a.id,a.publicationEpoch+(action==='epoch'?1:0),a.feedVideoUrl);
+    assert.equal(ready(),false,action);
+    assert.ok(played,action);
+    if(action==='late')v.confirm(result);
+    assert.equal(watches.at(-1).url,a.feedVideoUrl,action);
+    assert.equal(watches.at(-1).cached,action==='hit'?blob:null,action);
+    assert.equal(reads().length,1);
+    assert.equal(v.sent.some(m=>m.type==='select'||m.type==='clipBytes'),false);
+  }
+});
+
+test('Mac Safari registers the wheel stream before playback and commits bytes only on selection', () => {
+  for (const action of ['commit','cancel','revision','leave']) {
+    const v=visit('navigate',{vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605',
+      storage:new Map(),configureVideo(video){
+        video.requestVideoFrameCallback=()=>1;
+        video.cancelVideoFrameCallback=()=>{};
+      }});
+    const page=publicWindow('AB'),[a,b]=page.active.page.items, watches=[];
+    v.window.hauauHeroMedia={localRanges:()=>true,preview:url=>url===b.feedVideoUrl,
+      watch(owner,url,receive){watches.push({url,receive});},reveal(){},
+      cancelWheel(owner){assert.ok(owner.endsWith('/B'));}};
+    v.confirm(page);
+    v.dismissHome();
+    v.window.hauauPrepareUpcomingVideo(b.id,b.feedVideoUrl,true);
+    const video=v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl);
+    assert.equal(video.preload,'none');
+    Object.assign(video,{readyState:0,paused:true,play(){
+      assert.equal(watches.at(-1).url,b.feedVideoUrl);
+      this.paused=false;
+      return Promise.resolve();
+    }});
+    const ready=()=>v.window.hauauGuestWheelReady(b.id,b.publicationEpoch ?? 0,b.feedVideoUrl);
+    assert.equal(ready(),false);
+    const blob=new Blob(['original'],{type:'video/mp4'});
+    const deliver=watches.at(-1).receive;
+    deliver(blob);
+    assert.equal(v.sent.filter(m=>m.type==='clipBytes'||m.type==='select').length,0);
+    if(action==='commit'){
+      v.window.hauauGuestSelect(b.id);
+      assert.deepEqual(v.sent.slice(-2).map(m=>m.type),['select','clipBytes']);
+      assert.equal(v.sent.at(-1).blob,blob);
+    }else{
+      if(action==='revision')v.confirm({...page,version:17,revision:'68:0'});
+      else if(action==='leave'){
+        v.location.hash='#/login';
+        v.events.hashchange();
+        assert.equal(watches.at(-1).url,null);
+        v.location.hash='#/explore';
+        v.events.hashchange();
+      }else v.window.hauauCancelGuestWheel();
+      assert.equal(watches.at(-1).url,a.feedVideoUrl);
+      deliver(blob);
+      assert.equal(v.sent.filter(m=>m.type==='clipBytes'||m.type==='select').length,0);
+      assert.ok(video.paused);
+    }
+  }
+});
+
+test('Mac Safari wheel decodes only the requested guest preview before switching cards', () => {
+  const apple = {vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'};
+  for (const browser of [{...apple,maxTouchPoints:5},{...apple,userAgent:'iPhone Mobile Safari/605'},
+      {userAgent:'Firefox/145'}]) {
+    assert.equal(visit('reload',browser).window.hauauGuestWheelReady,undefined);
+  }
+  for (const navigation of ['reload','navigate']) {
+    let now = 1000;
+    const v = visit(navigation,{...apple,storage:new Map(),clock:class extends Date {static now(){return now;}}});
+    const page = publicWindow('ABC');
+    const [current,next,later] = page.active.page.items;
+    v.window.hauauHeroMedia = {
+      localRanges:()=>true,watch(){},reveal(){},preview:url=>url!==current.feedVideoUrl
+    };
+    v.confirm(page);
+    v.dismissHome();
+    const prepare = row => {
+      v.window.hauauPrepareUpcomingVideo(row.id,row.feedVideoUrl,true);
+      return v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl);
+    };
+    const player = prepare(next), other = prepare(later);
+    const ready = (epoch=next.publicationEpoch ?? 0) =>
+      v.window.hauauGuestWheelReady(next.id,epoch,next.feedVideoUrl);
+    player.readyState = 1;
+    assert.equal(ready(999),null);
+    assert.equal(player.preload,'metadata');
+    assert.equal(ready(),false);
+    assert.equal(player.preload,'auto');
+    assert.equal(other.preload,'metadata');
+    assert.equal(player.paused,true);
+    assert.equal(player.currentTime,.001);
+    const expire = [...v.timers].find(([,delay])=>delay===3000);
+    assert.ok(expire);
+    expire[0]();
+    assert.equal(player.preload,'metadata');
+    assert.equal(ready(),false);
+    assert.equal(player.preload,'auto');
+    player.readyState=2;
+    player.seeking=true;
+    assert.equal(ready(),false);
+    player.seeking=false;
+    // A single decodable image does not mean Safari can advance to the next.
+    assert.equal(ready(),false);
+    player.readyState=3;
+    assert.equal(ready(),true);
+    v.window.hauauGuestSelect(next.id);
+    assert.equal(v.window.hauauGuestReloadPlayer(next.id,next.feedVideoUrl),player);
+    assert.equal(v.videos.filter(video=>video.dataset.avatar===next.id).length,1);
+    v.confirm({...page,selected:next.id});
+    const back=v.window.hauauGuestReloadPlayer(current.id,current.feedVideoUrl);
+    assert.equal(back,v.video);
+    assert.equal(back.preload,'metadata');
+    back.readyState=1;
+    assert.equal(v.window.hauauGuestWheelReady(current.id,current.publicationEpoch ?? 0,current.feedVideoUrl),false);
+    assert.equal(back.currentTime,.001);
+    assert.equal(player.preload,'auto');
+    other.readyState=2;
+    other.currentTime=1.5;
+    const laterReady=()=>v.window.hauauGuestWheelReady(later.id,later.publicationEpoch ?? 0,later.feedVideoUrl);
+    assert.equal(laterReady(),false);
+    assert.equal(back.preload,'metadata');
+    assert.equal(other.preload,'auto');
+    assert.equal(other.currentTime,1.5);
+    assert.equal(other.paused,true);
+    now+=150;
+    assert.equal(laterReady(),true); // A paused decoder can stay at HAVE_CURRENT_DATA.
+    other.seeking=true;
+    assert.equal(laterReady(),false);
+    other.seeking=false;
+    other.readyState=1;
+    assert.equal(laterReady(),false);
+    v.events.offline();
+    assert.equal(other.src,undefined);
+  }
+});
+
+test('desktop Blink reload prepares only direct guest neighbors and adopts their original players', () => {
+  for (const phase of ['start','middle','mobile','mounted','private','revision','offline','account','new tab']) {
+    const v=visit(phase==='new tab'?'navigate':'reload',{vendor:'Google Inc.',flutterMounted:phase==='mounted',
+      userAgentData:{platform:'macOS',mobile:phase==='mobile',brands:[{brand:'Google Chrome'}]},
+      requestApi:{prototype:{isReloadNavigation:false}}});
+    const page=publicWindow('ABCDE');
+    if(phase==='middle')page.selected='C';
+    if(phase==='private')page.active.page.items[1].isPublic=false;
+    v.confirm(page);
+    const prepared=()=>v.videos.filter(video=>video.src && video.dataset.avatar!==page.selected);
+    if(['mobile','mounted','private','new tab'].includes(phase)){
+      assert.equal(prepared().length,0,phase);
+      continue;
+    }
+    const originals=prepared();
+    assert.deepEqual(originals.map(v=>v.dataset.avatar).sort(),phase==='middle'?['B','D']:['B']);
+    assert.ok(originals.every(v=>v.paused));
+    v.confirm(page);
+    assert.deepEqual(prepared(),originals);
+    const next=page.active.page.items[1];
+    const player=()=>v.window.hauauGuestReloadPlayer(next.id,next.feedVideoUrl);
+    assert.equal(player(),originals.find(video=>video.dataset.avatar==='B'));
+    const ready = (epoch=next.publicationEpoch ?? 0,url=next.feedVideoUrl) =>
+      v.window.hauauGuestWheelReady(next.id,epoch,url);
+    assert.equal(ready(),true);
+    player().readyState=0;
+    assert.equal(ready(),false);
+    assert.equal(ready(999),null);
+    assert.equal(ready(undefined,'https://example.test/other.mp4'),null);
+    player().readyState=2;
+    player().seeking=true;
+    assert.equal(ready(),false);
+    player().seeking=false;
+    assert.equal(ready(),true);
+    v.dismissHome();
+    if(phase==='revision')v.confirm({...page,revision:'10:0',version:3});
+    else if(phase==='offline')v.events.offline();
+    else if(phase==='account'){v.signIn();v.events['hauau-avatar-viewer']();}
+    else {
+      const current=player();
+      current.isConnected=true;
+      current.play();
+      current.currentTime=.33;
+      v.window.hauauGuestSelect(next.id);
+      v.confirm({...page,selected:next.id});
+      assert.equal(player(),current);
+      assert.equal(player().currentTime,.33);
+      assert.equal(v.videos.filter(video=>video.dataset.avatar==='B').length,1);
+      continue;
+    }
+    assert.ok(originals.every(video=>!video.src && video.paused),phase);
+  }
+});
+
+for (const selectFirst of [true,false]) test(
+    'guest decoder survives a late worker reply with Select ' + (selectFirst?'before':'after') + ' DOM attachment', () => {
   const second = {...row,id:'second',feedVideoUrl:'https://example.test/second.mp4'};
   const v = visit('navigate',{storage:new Map()});
   const page = {items:[row,second]};
@@ -932,10 +2941,11 @@ test('a guest keeps the visible decoder when worker selection arrives after the 
   v.dismissHome();
   const release = v.window.hauauPrepareUpcomingVideo(second.id,second.feedVideoUrl);
   const decoder = v.window.hauauGuestReloadPlayer(second.id,second.feedVideoUrl);
+  if (selectFirst) v.window.hauauGuestSelect(second.id);
   decoder.isConnected = true;
   decoder.play();
   decoder.currentTime = 1.5;
-  v.window.hauauGuestSelect(second.id);
+  if (!selectFirst) v.window.hauauGuestSelect(second.id);
   release();
   for (const [run, delay] of v.timers) if (delay === 1000) run();
   assert.equal(v.window.hauauGuestReloadPlayer(second.id,second.feedVideoUrl),decoder);
@@ -981,6 +2991,98 @@ test('Back restores the selected clip at 3.38s only after the matching public re
   assert.equal(visit('navigate').sent[0].saved, undefined);
 });
 
+test('a synchronous error opening a warm shared worker keeps the original startup request', () => {
+  for (const sharedFailure of ['construct','send']) {
+    const savedKey='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'',null]);
+    const saved={...confirmed,account:null,until:Date.now()+60000,media:checkpoint};
+    const v=visit('reload',{sharedFailure,storage:new Map([[savedKey,JSON.stringify(saved)]])});
+    assert.ok(v.ports.at(-1)?.dedicated);
+    assert.equal(v.sent.filter(event=>event.type==='open').length,1);
+    assert.equal(v.sent.at(-1).saved.media.seconds,checkpoint.seconds);
+    v.confirm({...confirmed,clipBytes:new Blob(['clip'])});
+    assert.match(v.video.src,/^blob:/);
+  }
+});
+
+test('a failed warm shared connection keeps the same checkpoint for one dedicated retry before Flutter fallback', () => {
+  for (const memberHome of [false,true]) {
+    const account=memberHome ? JSON.stringify({project:binding.options.projectId,uid:'viewer',login:1}) : null;
+    const scope=memberHome ? '/home' : '';
+    const savedKey='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,account]);
+    const saved={...confirmed,account,until:Date.now()+60000,media:{...checkpoint,account}};
+    const storage=new Map([[savedKey,JSON.stringify(saved)]]);
+    for (const failure of ['message','init','denied','second','expired']) {
+      let now=Date.now();
+      const v=visit('reload',{memberHome,storage:new Map(storage),clock:class extends Date {static now(){return now;}}});
+      const events=[];
+      v.window.hauauGuestWatch(binding.options.projectId,event=>events.push(event),scope);
+      const original=v.ports[0], late=original.onmessage;
+      if (failure==='expired') now+=61000;
+      if (failure==='message') original.onmessageerror();
+      else v.confirm({type:failure==='denied'?'unavailable':'fallback',startup:true});
+      if (failure==='denied'||failure==='expired') {
+        assert.deepEqual(events,['fallback']);
+        assert.equal(v.ports.length,1);
+        continue;
+      }
+      assert.deepEqual(events,[]);
+      assert.equal(v.ports.length,2);
+      assert.ok(v.ports[1].dedicated);
+      assert.deepEqual(v.sent[0],v.sent.at(-1));
+      late({data:{...confirmed,type:'state'}});
+      assert.equal(v.videos.length,0);
+      if (failure==='second') {
+        v.ports[1].onmessageerror();
+        assert.deepEqual(events,['fallback']);
+        assert.equal(v.ports.length,2);
+        continue;
+      }
+      v.confirm({...confirmed,clipBytes:new Blob(['clip'])});
+      assert.deepEqual(events,['revision']);
+      assert.match(v.video.src,/^blob:/);
+      v.video.onloadedmetadata();
+      assert.equal(v.video.currentTime,checkpoint.seconds);
+    }
+  }
+});
+
+test('a silent warm port cannot delay the only open request or start a duplicate read on a late reply', () => {
+  for (const scope of ['', '/home', row.id]) {
+    const account=scope ? JSON.stringify({project:binding.options.projectId,uid:'viewer',login:1}) : null;
+    const savedKey='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,account]);
+    const saved={...confirmed,account,until:Date.now()+60000,media:{...checkpoint,account}};
+    for (const outcome of ['silent','responsive','left']) {
+      const v=visit('reload',{memberHome:scope==='/home',directAvatar:scope===row.id,sharedFailure:'silent',
+        storage:new Map([[savedKey,JSON.stringify(saved)]])});
+      const events=[];
+      const stop=v.window.hauauGuestWatch(binding.options.projectId,event=>events.push(event),scope);
+      const late=v.ports[0].onmessage;
+      const deadline=[...v.timers].find(([,delay])=>delay===300)?.[0];
+      assert.equal(v.sent.filter(e=>e.type==='open').length,0);
+      assert.ok(deadline);
+      if (outcome==='left') {
+        stop();
+        assert.ok(!v.timers.has(deadline));
+        late({data:{type:'pong'}});
+        assert.ok(!v.sent.some(e=>e.type==='open'));
+        continue;
+      }
+      if (outcome==='silent') deadline();
+      late({data:{type:'pong'}});
+      late({data:{type:'pong'}});
+      assert.equal(v.ports.length,outcome==='silent'?2:1);
+      assert.equal(!!v.ports.at(-1).dedicated,outcome==='silent');
+      assert.equal(v.sent.filter(e=>e.type==='open').length,1);
+      assert.deepEqual(events,[]);
+      v.confirm({...confirmed,clipBytes:new Blob(['clip'])});
+      assert.deepEqual(events,['revision']);
+      v.video.onloadedmetadata();
+      assert.equal(v.video.currentTime,checkpoint.seconds);
+      assert.match(v.video.src,/^blob:/);
+    }
+  }
+});
+
 test('a cold Home opens the live directory promptly if its startup worker stays silent', () => {
   const home = () => visit('navigate',{memberHome:true,storage:new Map()});
   const slow = home();
@@ -993,6 +3095,74 @@ test('a cold Home opens the live directory promptly if its startup worker stays 
   const ready = home();
   ready.confirm(confirmed);
   assert.ok(![...ready.timers.values()].includes(700));
+});
+
+test('a cold Home keeps one responsive reader past the port deadline until the first page arrives', () => {
+  const home = visit('reload',{memberHome:true,storage:new Map()});
+  const events=[];
+  home.window.hauauGuestWatch(binding.options.projectId,e=>events.push(e),'/home');
+  home.ports[0].onmessage({data:{type:'opening'}});
+  for (const [fn,ms] of home.timers) if (ms===700) fn();
+  assert.deepEqual(events,[]);
+  assert.equal(home.sent.filter(message=>message.type==='open').length,1);
+  assert.equal(home.window.hauauGuestInitial('/home'),'');
+  home.confirm(confirmed);
+  assert.deepEqual(events,['revision']);
+  assert.equal(home.video.dataset.avatar,row.id);
+  assert.ok(![...home.timers.values()].includes(2500));
+});
+
+test('a confirmed video reload mounts the real card while the decoder is still seeking', () => {
+  for (const scope of ['/home', '']) {
+    const account = scope ? JSON.stringify({project:binding.options.projectId,uid:'viewer',login:1}) : null;
+    const savedKey = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,account]);
+    const saved = {...confirmed, account, until:Date.now()+60000, media:{...checkpoint,account}};
+    for (const variant of ['same','revision','source','private','login','expired']) {
+      const card = {...row};
+      const revision = variant === 'revision' ? '10:0' : confirmed.revision;
+      if (variant === 'source') card.feedVideoUrl += '?updated';
+      if (variant === 'private') card.isPublic = false;
+      const entry = {...saved};
+      if (variant === 'login') entry.account = 'another';
+      if (variant === 'expired') entry.until = 0;
+      const v = visit('reload',{memberHome:!!scope, storage:new Map([[savedKey,JSON.stringify(entry)]]),
+        configureVideo(video){video.readyState=1;video.seeking=true;}});
+      let revealed = 0;
+      v.window.hauauHeroMedia = {watch(){},reveal(){revealed++;}};
+      assert.equal(v.videos.length,0);
+      v.confirm({...confirmed,revision,active:{page:{items:[card]}}});
+      assert.equal(v.panel.hidden,variant !== 'same',scope+' '+variant);
+      assert.equal(revealed,0);
+      if (variant !== 'same') continue;
+      assert.ok(v.panel.contains(v.video));
+      assert.equal(v.img.hidden,true);
+      assert.equal(v.videos.length,1);
+      v.video.onloadedmetadata();
+      assert.equal(v.video.currentTime,checkpoint.seconds);
+      v.video.seeking=false;
+      v.video.readyState=4;
+      v.video.onplaying();
+      assert.equal(v.panel.hidden,false);
+    }
+  }
+});
+
+test('a matching PNG canvas fallback is a cached portrait on Home and guest reloads', () => {
+  for (const scope of ['/home', '']) {
+    const account = scope ? JSON.stringify({project:binding.options.projectId,uid:'viewer',login:1}) : null;
+    const savedKey = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,account]);
+    const url = 'https://example.test/portrait.jpg';
+    const card = {...row,avatarImageUrl:url};
+    for (const kind of ['png','webp','jpeg','svg+xml']) {
+      const thumb = {url, revision:confirmed.revision,frame:'data:image/'+kind+';base64,YQ=='};
+      const entry = {...confirmed,account,until:Date.now()+60000,media:{...checkpoint,account},thumb,
+        active:{page:{items:[card]}}};
+      const v = visit('reload',{memberHome:!!scope,storage:new Map([[savedKey,JSON.stringify(entry)]])});
+      assert.equal(v.sent.find(m=>m.type==='open').portraitCached?.url,kind === 'svg+xml' ? undefined : url);
+      v.confirm(entry);
+      if (kind !== 'svg+xml') assert.equal(v.panel.portrait.src,thumb.frame);
+    }
+  }
 });
 
 test('signed-in home reload resumes one confirmed video only for the matching account and revision', () => {
@@ -1019,6 +3189,307 @@ test('signed-in home reload resumes one confirmed video only for the matching ac
   }
 });
 
+test('only Firefox and WebKit prime guest video, Chrome and Opera keep their original startup across releases', () => {
+  for (const ready of [0,4]) for (const browser of guestBrowsers) {
+    const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,
+      media:{...checkpoint,build:'release-414271085',frameVersion:1,frameEpoch:0,account:null,frame:'data:image/jpeg;base64,YQ=='}};
+    const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+    let reads=0;
+    const get=storage.get.bind(storage);
+    storage.get=k=>{if(k===guestPlaybackKey)reads++;return get(k);};
+    const v=visit('reload',{...browser,storage,head:true,build:'release-414271086',
+      configureVideo(video){video.readyState=ready;}});
+    const early=browser.vendor!=='Google Inc.';
+    v.window.hauauGuestShellReady();
+    if (!early) assert.equal(v.home.dataset.guestOpening,undefined);
+    assert.equal(v.window.headPorts,early?1:0);
+    assert.equal(v.ports.length,1);
+    // Both entry points must agree on the same worker after a release change.
+    const protocol = /Firefox\//.test(browser.userAgent) ? 'guest-public-v23' : 'guest-public-v21';
+    assert.equal(new URL(v.ports[0].workerUrl).searchParams.get('protocol'),protocol);
+    assert.equal(v.ports[0].pings,1);
+    const openings=v.sent.filter(m=>m.type==='open');
+    assert.equal(openings.length,1);
+    assert.equal(openings[0].saved.media.frame,undefined);
+    assert.equal(openings[0].reloadClip.frameRevision,undefined);
+    if (early) {
+      assert.equal(reads,1);
+      assert.equal(v.ports[0].ping.opening,openings[0]);
+      assert.ok(Number.isFinite(v.ports[0].ping.openBefore));
+    }
+    assert.equal(v.videos.length,0);
+    v.confirm(confirmed);
+    assert.equal(v.videos.length,1);
+    v.video.onloadedmetadata();
+    assert.equal(v.video.currentTime,checkpoint.seconds);
+    assert.equal(v.video.poster,undefined);
+    assert.equal(v.video.dataset.guestVideoResume,early?'true':undefined);
+    assert.equal(v.img.hidden,true);
+  }
+});
+
+test('a guest reload seeks before metadata and skips the queued frame at zero across a second reload', () => {
+  for (const reloadAgain of [false,'video','photos']) for (const browser of [{userAgent:'Firefox/145.0'},{vendor:'Apple Computer, Inc.'}]) {
+    const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,media:{...checkpoint,account:null}};
+    const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+    const frames=[];
+    const v=visit('reload',{...browser,storage,head:true,configureVideo(video){
+      video.readyState=0;
+      video.requestVideoFrameCallback=fn=>frames.push(fn);
+    }});
+    v.confirm(confirmed);
+    const player=v.video;
+    assert.equal(player.currentTime,checkpoint.seconds);
+    player.currentTime=0;
+    player.readyState=2;
+    player.seeking=true;
+    if (reloadAgain) {
+      if (reloadAgain==='photos') {
+        Object.assign(v.home.dataset,{mediaChoice:'photos',mediaAvatar:row.id,mediaRevision:confirmed.revision});
+      }
+      v.events.pagehide({persisted:false});
+      const after=JSON.parse(storage.get(guestPlaybackKey)).media;
+      if (reloadAgain==='photos') {
+        assert.equal(after.photos,true);
+        assert.deepEqual(after.pausedClip,{url:row.feedVideoUrl,seconds:checkpoint.seconds});
+      } else assert.equal(after.seconds,checkpoint.seconds);
+      continue;
+    }
+    player.onloadedmetadata();
+    player.seeking=false;
+    player.paused=false;
+    Object.assign(v.home,{isConnected:true,contains:()=>false});
+    player.removeEventListener=()=>{};
+    let handoffs=0;
+    player.onplaying();
+    v.window.hauauGuestWaitForVideo(row.feedVideoUrl,()=>handoffs++);
+    frames.shift()(0,{mediaTime:0});
+    assert.equal(player.dataset.guestSeeking,'true');
+    frames.shift()(0,{mediaTime:0});
+    assert.equal(handoffs,0);
+    frames.shift()(1,{mediaTime:checkpoint.seconds});
+    assert.equal(player.dataset.guestSeeking,undefined);
+    frames.shift()(1,{mediaTime:checkpoint.seconds});
+    assert.equal(handoffs,1);
+    assert.equal(frames.length,0);
+    assert.equal(v.videos.length,1);
+    assert.equal(v.img.hidden,true);
+  }
+});
+
+test('a running guest decoder releases a blocked reload without another playing event',async()=>{
+  const objectUrl='blob:https://example.test/playing';
+  const saved={...confirmed,pivot:'a',account:null,until:Date.now()+60000,
+    media:{...checkpoint,account:null,decoderUrl:objectUrl}};
+  const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+  let decoder, releases=0;
+  const v=visit('reload',{userAgent:'Firefox/145.0',storage,prepareWarmClip(createVideo,login){
+    decoder=createVideo('video');
+    decoder.currentTime=checkpoint.seconds;
+    decoder.paused=false;
+    decoder.requestVideoFrameCallback=()=>1;
+    return {video:decoder,login,id:row.id,url:row.feedVideoUrl,revision:confirmed.revision,
+      objectUrl,seconds:checkpoint.seconds};
+  }});
+  v.window.hauauHeroMedia={watch(){},guestPaintBlocked:()=>true,reveal(video){
+    assert.equal(video,decoder);
+    assert.equal(video.dataset.guestSeeking,undefined);
+    releases++;
+  }};
+  v.confirm({...confirmed,clipObjectUrl:objectUrl});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(releases,1);
+  assert.equal(v.videos.length,1);
+});
+
+test('Mac Safari resumes observing a seek interrupted by the Flutter slot handoff',()=>{
+  const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,media:{...checkpoint,account:null}};
+  const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+  const frames=[];
+  const v=visit('reload',{vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605',
+    storage,head:true,configureVideo(video){
+      video.readyState=0;
+      video.requestVideoFrameCallback=fn=>frames.push(fn);
+    }});
+  v.confirm(confirmed);
+  const player=v.video;
+  player.seeking=true;
+  frames.shift()(0,{mediaTime:0});
+  assert.equal(player.dataset.guestSeeking,'true');
+  Object.assign(player,{readyState:4,seeking:false,paused:false,currentTime:checkpoint.seconds,
+    closest:()=>null});
+  player.ontimeupdate();
+  player.ontimeupdate();
+  assert.equal(frames.length,1);
+  assert.equal(player.dataset.guestSeeking,'true');
+  frames.shift()(1,{mediaTime:0});
+  assert.equal(player.dataset.guestSeeking,'true');
+  frames.shift()(2,{mediaTime:checkpoint.seconds});
+  assert.equal(player.dataset.guestSeeking,undefined);
+});
+
+test('a guest seek cannot release the first paint while the video is transparent',async()=>{
+  for (const browser of [{userAgent:'Firefox/145.0'}, {vendor:'Apple Computer, Inc.'}]) {
+    const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,media:{...checkpoint,account:null}};
+    const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+    const frames=[], shown=[];
+    const v=visit('reload',{...browser,storage,head:true,configureVideo(video){
+      video.readyState=0;
+      video.requestVideoFrameCallback=fn=>frames.push(fn);
+    }});
+    v.window.hauauHeroMedia={localRanges:()=>false,watch(){},reveal(video){shown.push(video?.dataset.guestSeeking || 'visible');}};
+    v.confirm(confirmed);
+    const player=v.video;
+    assert.equal(frames.length,1,'observe before the decoder fires playing');
+    player.readyState=2;
+    player.onloadedmetadata();
+    player.onplaying();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(shown,[]);
+    player.currentTime=0;
+    player.ontimeupdate();
+    frames.shift()(0,{mediaTime:0});
+    player.currentTime=.02;
+    player.ontimeupdate();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(shown,[]);
+    assert.equal(player.dataset.guestSeeking,'true');
+    player.currentTime=checkpoint.seconds;
+    frames.shift()(1,{mediaTime:checkpoint.seconds});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(shown,['visible']);
+    assert.equal(player.dataset.guestSeeking,undefined);
+    assert.equal(v.img.hidden,true);
+    assert.equal(v.videos.length,1);
+  }
+});
+
+test('Firefox skips the directory spinner only for a matching guest video reload', () => {
+  for (const [changes,expected] of [
+    [{},'video'], [{photos:true},''], [{revision:'8:0'},''], [{id:'other'},''],
+    [{video:'https://example.test/other.mp4'},''], [{account:'another'},''],
+  ]) {
+    const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,
+      media:{...checkpoint,account:null,...changes}};
+    const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+    const v=visit('reload',{head:true,storage,userAgent:'Firefox/145.0',sharedFailure:'construct'});
+    v.window.hauauGuestShellReady();
+    assert.equal(v.home.dataset.guestOpening,expected);
+    assert.equal(v.videos.length,0);
+    assert.equal(v.panel.hidden,true);
+    assert.equal(v.img.src,undefined);
+    v.ports[0].onmessage({data:{type:'unavailable'}});
+    assert.equal(v.home.dataset.guestOpening,undefined);
+    assert.equal(v.videos.length,0);
+  }
+});
+
+test('a cold private Firefox visit uses the dedicated reader when SharedWorker is denied', () => {
+  const v=visit('navigate',{sharedFailure:'construct',userAgent:'Firefox/145.0',storage:new Map()});
+  v.window.hauauGuestShellReady();
+  assert.equal(v.home.dataset.guestOpening,'');
+  assert.equal(v.ports.length,1);
+  assert.equal(v.ports[0].dedicated,true);
+  assert.equal(v.sent.filter(e=>e.type==='open' && e.coldExplore).length,1);
+  v.confirm(confirmed);
+  assert.equal(v.home.dataset.guestOpening,undefined);
+  assert.equal(v.videos.length,1);
+});
+
+test('a denied public read releases loading and preserves another account’s legacy checkpoint', () => {
+  const legacy=JSON.stringify({...confirmed,account:'previous',media:checkpoint,until:Date.now()+60000});
+  const storage=new Map([[key,legacy]]);
+  const v=visit('reload',{userAgent:'Firefox/145.0',storage});
+  v.window.hauauGuestShellReady();
+  assert.equal(v.home.dataset.guestOpening,'');
+  v.confirm(confirmed);
+  assert.equal(storage.get(key),legacy);
+  v.ports[0].onmessage({data:{type:'unavailable'}});
+  assert.equal(v.home.dataset.guestOpening,undefined);
+  assert.equal(storage.get(key),legacy);
+  assert.equal(v.window.hauauGuestInitial(''),'');
+});
+
+test('a revocation already queued behind a head grant never creates a decoder', () => {
+  const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,
+    media:{...checkpoint,account:null}};
+  const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+  const v=visit('reload',{head:true,storage,userAgent:'Firefox/145.0',sharedFailure:'revokedInHead'});
+  assert.equal(v.window.headPorts,1);
+  assert.equal(v.sent.filter(e=>e.type==='open').length,1);
+  assert.equal(v.videos.length,0);
+  assert.equal(v.window.hauauGuestInitial(''),'');
+});
+
+test('Firefox without a controller adopts the authorized head request and cancels it on revocation', () => {
+  for (const revoked of [false,true]) {
+    const video = 'https://firebasestorage.googleapis.com/v0/b/demo.test/o/public.mp4?alt=media';
+    const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,
+      active:{cursor:'',page:{items:[{...row,feedVideoUrl:video}]}},media:{...checkpoint,video,account:null}};
+    const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+    const v=visit('reload',{head:true,storage,userAgent:'Firefox/145.0',
+      sharedFailure:revoked?'grantedRevoked':'grantedInHead'});
+    assert.equal(v.videos.length,1);
+    assert.equal(v.window.earlyVideo,v.video);
+    assert.equal(v.video.poster,undefined);
+    if (revoked) {
+      assert.equal(v.video.src,undefined);
+      assert.ok(!v.video.isConnected);
+    } else {
+      assert.equal(v.video.src,video+'#t='+checkpoint.seconds);
+      assert.equal(v.video.currentTime,checkpoint.seconds);
+      assert.equal(v.video.isConnected,true);
+    }
+  }
+});
+
+test('private Firefox starts its dedicated reader in the head once when SharedWorker is denied', () => {
+  const saved={...confirmed,account:null,pivot:'a',until:Date.now()+60000,
+    media:{...checkpoint,account:null}};
+  const storage=new Map([[guestPlaybackKey,JSON.stringify(saved)],[key+'.tab.public','fixture']]);
+  const v=visit('reload',{head:true,storage,userAgent:'Firefox/145.0',sharedFailure:'construct'});
+  assert.equal(v.window.headPorts,1);
+  v.window.hauauGuestShellReady();
+  assert.equal(v.home.dataset.guestOpening,'video');
+  assert.equal(v.ports.length,1);
+  assert.equal(v.ports[0].dedicated,true);
+  assert.equal(v.sent.filter(e=>e.type==='open').length,1);
+  assert.equal(v.videos.length,0);
+  v.confirm(confirmed);
+  assert.equal(v.home.dataset.guestOpening,undefined);
+  v.video.onloadedmetadata();
+  assert.equal(v.video.currentTime,checkpoint.seconds);
+});
+
+test('a late head pong starts no second read and a stale frame never starts a preview', () => {
+  for (const reason of ['late','oldEpoch','valid','tooLarge','wrongBuild']) {
+    const media={...checkpoint,frameVersion:1,frameEpoch:reason==='oldEpoch'?1:0,account:null,
+      build:reason==='wrongBuild'?'unpublished':binding.build,frame:'data:image/jpeg;base64,'+
+        (reason==='tooLarge'?'a'.repeat(1536*1024):'YQ==')};
+    const entry={...confirmed,account:null,pivot:'a',until:Date.now()+60000,media};
+    const storage=new Map([[guestPlaybackKey,JSON.stringify(entry)],[key+'.tab.public','fixture']]);
+    const v=visit('reload',{head:true,storage,userAgent:'Firefox/145.0',
+      sharedFailure:reason==='late'?'silent':undefined});
+    assert.equal(v.window.headPorts,1);
+    if (reason==='late') {
+      const late=v.ports[0].onmessage;
+      assert.equal(v.sent.filter(e=>e.type==='open').length,0);
+      const deadline=[...v.timers].find(([,delay])=>delay===300)[0];
+      deadline();
+      late({data:{type:'pong'}});
+      assert.equal(v.ports.length,2);
+      assert.equal(v.ports.at(-1).dedicated,true);
+    }
+    const opened=v.sent.filter(e=>e.type==='open');
+    assert.equal(opened.length,1);
+    assert.equal(opened[0].reloadClip.frameRevision,undefined,reason);
+    assert.equal(v.videos.length,0);
+    v.confirm(confirmed);
+    v.video.onloadedmetadata();
+    assert.equal(v.video.currentTime,checkpoint.seconds);
+  }
+});
+
 test('warm home decoder seeks once at metadata, using the running clock across a loop', () => {
   const account = 'member', objectUrl = 'blob:https://example.test/clip';
   const media = {...checkpoint, account, playingAt:1000, duration:15, rate:1, seconds:14.98, decoderUrl:objectUrl};
@@ -1035,8 +3506,13 @@ test('warm home decoder seeks once at metadata, using the running clock across a
   privateHome = 'private-favorite';
   assert.equal(prime(), undefined);
   privateHome = null;
+  ctx.navigator = {vendor:'Apple Computer, Inc.',serviceWorker:{controller:{scriptURL:'https://example.test/hero-media-worker.js'}}};
+  ctx.document.baseURI = 'https://example.test/';
+  ctx.URL = URL;
+  assert.equal(prime(),undefined,'the range player never consumes a warm blob decoder');
+  ctx.navigator.serviceWorker.controller = null;
   assert.equal(prime().video, v);
-  assert.equal(v.src, objectUrl);
+  assert.equal(v.src, undefined, 'the previous worker may have died during reload');
   now = 1080;
   seek();
   assert.ok(Math.abs(v.currentTime - 0.06) < 0.00001);
@@ -1070,6 +3546,533 @@ test('refresh resumes the public video on home and direct links without displayi
   }
 });
 
+test('Mac Safari Home resumes the same public decoder time without saving or restoring a still', () => {
+  const storage = new Map(), browser = {memberHome:true,storage,
+    vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'};
+  const v = visit('reload',browser);
+  v.confirm(confirmed);
+  v.video.currentTime = 2.5;
+  v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'/home');
+  v.events.pagehide({persisted:false});
+  const name = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'/home',v.login]);
+  const saved = JSON.parse(storage.get(name));
+  assert.equal(saved.media.seconds,2.5);
+  assert.equal(saved.media.frame,undefined);
+  Object.assign(saved.media,{frame:'data:image/jpeg;base64,YQ==',frameVersion:1,
+    frameSeconds:2.5,frameEpoch:row.publicationEpoch ?? 0,build:binding.build});
+  storage.set(name,JSON.stringify(saved));
+  const next = visit('reload',{...browser,configureVideo(video){video.readyState=0;}});
+  assert.equal(next.sent.find(m=>m.type==='open').reloadClip?.frameRevision,undefined);
+  next.confirm(confirmed);
+  assert.equal(next.videos.length,1);
+  assert.equal(next.video.src,row.feedVideoUrl,'the saved time is applied once at metadata, without a #t= fragment');
+  next.video.onloadedmetadata();
+  assert.equal(next.video.currentTime,2.5);
+  assert.equal(next.video.poster,undefined);
+  assert.equal(next.images.some(img=>img.src===saved.media.frame),false);
+  assert.notEqual(next.img.src,saved.media.frame);
+});
+
+test('Safari and Firefox reload guest video directly and keep the confirmed frame only on member Home', () => {
+  for (const firefox of [false,true]) for (const memberHome of [true,false]) {
+    const storage = new Map(), scope = memberHome ? '/home' : '';
+    const browser = firefox ? {userAgent:'Mozilla/5.0 Gecko/20100101 Firefox/145.0'} : {vendor:'Apple Computer, Inc.'};
+    const v = visit('reload',{memberHome,storage,...browser});
+    const rangeMedia = {localRanges:()=>!firefox,watch(){},reveal(){}};
+    v.window.hauauHeroMedia=rangeMedia;
+    v.confirm(confirmed);
+    v.video.currentTime=2.5;
+    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
+    v.events.pagehide({persisted:false});
+    const name='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,memberHome?v.login:null]);
+    const saved=JSON.parse(storage.get(name));
+    assert.equal(!!saved.media.frame,memberHome);
+    assert.equal(saved.media.seconds,2.5);
+    // Even a previous build's valid JPEG must never replace a guest video.
+    if (!memberHome) Object.assign(saved.media,{frame:'data:image/jpeg;base64,YQ==',
+      frameVersion:1,frameEpoch:0,build:binding.build});
+    for (const reason of ['same','source','revision','login','build','photo','private','html']) {
+      const card = {...row}, entry = structuredClone(saved);
+      if (reason==='login') entry.media.account='another';
+      if (reason==='build') entry.media.build='another';
+      if (reason==='photo') entry.media.photos=true;
+      if (reason==='html') entry.media.frame='data:text/html;base64,YQ==';
+      if (reason==='source') card.feedVideoUrl+='?new';
+      if (reason==='private') card.isPublic=false;
+      const frames=[];
+      const next = visit('reload',{memberHome,...browser,storage:new Map([[name,JSON.stringify(entry)]]),
+        configureVideo(video){video.readyState=0;video.requestVideoFrameCallback=fn=>frames.push(fn);}});
+      let revealed = 0;
+      next.window.hauauHeroMedia={...rangeMedia,reveal(){revealed++;}};
+      assert.equal(next.videos.length,0);
+      assert.notEqual(next.img.src,saved.media.frame,'no unconfirmed image in the panel');
+      const decoded = next.images.find(img=>img.src===saved.media.frame);
+      if (!memberHome) {
+        assert.equal(decoded,undefined);
+        assert.equal(next.sent.find(m=>m.type==='open').reloadClip?.frameRevision,undefined);
+        next.confirm({...confirmed,revision:reason==='revision'?'99:0':confirmed.revision,active:{page:{items:[card]}}});
+        assert.equal(next.video?.poster,undefined);
+        assert.notEqual(next.img.src,saved.media.frame);
+        if (reason==='same') {
+          assert.equal(next.videos.length,1);
+          next.video.onloadedmetadata();
+          assert.equal(next.video.currentTime,2.5);
+          assert.equal(next.img.hidden,true);
+        }
+        continue;
+      }
+      if (reason==='same') {
+        const opening=next.sent.find(m=>m.type==='open');
+        assert.equal(opening.reloadClip.frameRevision,confirmed.revision);
+        assert.equal(opening.saved.media.frame,undefined);
+        decoded.complete=false;
+        next.confirm({...confirmed,pendingVideoClip:true});
+        assert.equal(revealed,0);
+        decoded.complete=true;
+        decoded.onload();
+        assert.ok(revealed);
+        assert.equal(next.img.hidden,false);
+        assert.equal(next.img.src,saved.media.frame);
+        assert.equal(next.videos.length,0,'no competing network decoder while IndexedDB is reading');
+        assert.equal(next.window.hauauGuestInitial(scope),'');
+        Object.assign(next.home.dataset,{mediaChoice:'photos',mediaAvatar:row.id,mediaRevision:confirmed.revision});
+        next.window.hauauGuestShellReady();
+        assert.equal(next.panel.hidden,false,'an early photo tap keeps the outgoing frame');
+        assert.equal(next.videos.length,0);
+        delete next.home.dataset.mediaChoice;
+      }
+      next.confirm({...confirmed,revision:reason==='revision'?'99:0':confirmed.revision,active:{page:{items:[card]}}});
+      assert.equal(next.video?.poster,reason==='same'?saved.media.frame:undefined,reason);
+      assert.equal(next.img.src===saved.media.frame && !next.img.hidden,reason==='same',reason);
+      if (reason==='same') {
+        assert.ok(revealed,'release paint with the confirmed image while the decoder is still seeking');
+        assert.equal(next.img,decoded,'use the image decoded in parallel with the directory check');
+        next.video.readyState=3;
+        next.video.onplaying();
+        assert.equal(next.img.hidden,false,'playing alone is not a presented frame');
+        const slot = {};
+        next.video.parentNode = slot;
+        next.video.isConnected = false;
+        next.confirm(confirmed);
+        assert.equal(next.video.parentNode,slot);
+        assert.equal(next.img.hidden,false,'the replacement slot has no pixels during remount');
+        assert.equal(next.panel.hidden,false,'controls and reload frame stay together');
+        next.video.isConnected = true;
+        next.video.parentNode = next.panel;
+        for (const frame of frames.splice(0)) frame();
+        next.confirm(confirmed);
+        assert.equal(next.img.hidden,false,'a frame in the old panel cannot confirm the Flutter slot');
+        assert.equal(next.img.dataset.videoFrame,'reload');
+        assert.equal(next.img.src,saved.media.frame);
+        assert.ok(html.includes('[data-guest-preview]:has(> img[data-video-frame="reload"]) { isolation:isolate; }'));
+        assert.ok(html.includes('img[data-video-frame="reload"] { z-index:-1; }'));
+        next.video.readyState=0;
+        next.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
+        next.events.pagehide({persisted:false});
+        assert.equal(JSON.parse(next.saved.get(name)).media.frame,saved.media.frame);
+      }
+    }
+  }
+});
+
+test('Safari carries the guest position and member Home frame across releases only after confirmation', () => {
+  const vendor = 'Apple Computer, Inc.';
+  // Decodable 16 × 16 JPEG, independent of the canvas stub.
+  const frame = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjExLjEwMAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAABQcQAQAAAAAAAAAAAAAAAAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAAQABADASIAAhEAAxEA/9oADAMBAAIRAxEAPwCOAL+Kf//Z';
+  const previous = 'release-4045213398';
+  const card = {...row,publicationEpoch:7};
+  const page = {...confirmed,active:{cursor:'',page:{items:[card]}}};
+  for (const memberHome of [false,true]) {
+    const scope = memberHome ? '/home' : '';
+    const account = memberHome ? JSON.stringify({project:binding.options.projectId,uid:'viewer',login:1}) : null;
+    const name = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,account]);
+    const options = {vendor,memberHome,build:'release-4045213399',configureVideo(video){video.readyState=0;}};
+    for (const reason of ['same','account','selected','oldPrivate','revoked','source','revision','epoch','expired',
+        'photo','format','schema','oversize','chrome']) {
+      const entry = structuredClone({...page,account,until:Date.now()+60000,
+        media:{...checkpoint,frame,build:previous,account}});
+      const live = structuredClone(page);
+      if (reason==='account') entry.media.account='another';
+      if (reason==='selected') entry.selected='other';
+      if (reason==='oldPrivate') entry.active.page.items[0].isPublic=false;
+      if (reason==='revoked') live.active.page.items[0].isPublic=false;
+      if (reason==='source') live.active.page.items[0].feedVideoUrl+='?v=2';
+      if (reason==='revision') live.revision='10:0';
+      if (reason==='epoch') live.active.page.items[0].publicationEpoch++;
+      if (reason==='expired') entry.until=Date.now()-1;
+      if (reason==='photo') entry.media.photos=true;
+      if (reason==='format') entry.media.frame='data:image/webp;base64,YQ==';
+      if (reason==='schema') entry.media.frameVersion=99;
+      if (reason==='oversize') entry.media.frame='data:image/jpeg;base64,'+'A'.repeat(96000);
+      const storage = new Map([[name,JSON.stringify(entry)]]);
+      const next = visit('reload',{...options,storage,vendor:reason==='chrome'?'Google Inc.':vendor});
+      assert.equal(next.videos.length,0);
+      assert.notEqual(next.img.src,entry.media.frame);
+      if (!memberHome) {
+        next.confirm(live);
+        assert.equal(next.video?.poster,undefined);
+        assert.notEqual(next.img.src,frame);
+        if (reason==='same') {
+          next.video.onloadedmetadata();
+          assert.equal(next.video.currentTime,checkpoint.seconds);
+          next.events.pagehide({persisted:false});
+          const again=visit('reload',{...options,storage,build:'release-4045213400'});
+          again.confirm(page);
+          assert.equal(again.video.poster,undefined);
+          again.video.onloadedmetadata();
+          assert.equal(again.video.currentTime,checkpoint.seconds);
+        }
+        continue;
+      }
+      if (reason==='same') {
+        assert.equal(next.sent.find(m=>m.type==='open').reloadClip.frameRevision,page.revision);
+        if (memberHome) next.confirm({...live,pendingVideoClip:true});
+        else next.confirm(live);
+        assert.equal(next.img.src,frame);
+        assert.equal(next.img.hidden,false);
+        assert.equal(next.videos.length,memberHome?0:1);
+      }
+      next.confirm(live);
+      assert.equal(next.video?.poster,reason==='same'?frame:undefined,reason);
+      assert.equal(next.img.src===entry.media.frame && !next.img.hidden,reason==='same',reason);
+      if (reason!=='same') continue;
+      assert.equal(next.videos.length,1);
+      next.video.onloadedmetadata();
+      assert.equal(next.video.currentTime,checkpoint.seconds);
+      next.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
+      next.events.pagehide({persisted:false});
+      const saved = JSON.parse(storage.get(name)).media;
+      assert.equal(saved.frame,frame);
+      assert.equal(saved.frameEpoch,7);
+      assert.equal(saved.frameVersion,1);
+      const again = visit('reload',{...options,storage,build:'release-4045213400'});
+      again.confirm(page);
+      assert.equal(again.video.poster,frame);
+      assert.equal(again.videos.length,1);
+      assert.ok(again.window.hauauGuestInitial(scope),'ready before the late hint');
+      // A warm worker can emit its startup hint late when swiping back.
+      again.confirm({...page,pendingVideoClip:true});
+      assert.ok(again.window.hauauGuestInitial(scope),'a late loading hint must not replace the ready page');
+    }
+  }
+});
+
+test('a broken JPEG on upgrade cannot hold the player or reset its position', async () => {
+  const name = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'',null]);
+  const media = {...checkpoint,build:'release-4045213398',account:null,frame:'data:image/jpeg;base64,/9j/2Q=='};
+  for (const early of [false,true]) {
+    const saved = {...confirmed,media,account:null,until:Date.now()+60000};
+    const next = visit('reload',{vendor:'Apple Computer, Inc.',build:'release-4045213399',
+      storage:new Map([[name,JSON.stringify(saved)]]),configureVideo(video){video.readyState=0;}});
+    if (early) next.confirm({...confirmed,pendingVideoClip:true});
+    else next.confirm(confirmed);
+    await new Promise(resolve=>setImmediate(resolve));
+    next.confirm(confirmed);
+    assert.equal(next.videos.length,1);
+    assert.equal(next.video.poster,undefined);
+    assert.equal(next.img.hidden,true);
+    next.video.onloadedmetadata();
+    assert.equal(next.video.currentTime,checkpoint.seconds);
+    assert.ok(next.window.hauauGuestInitial(''));
+  }
+});
+
+test('a photo tap and immediate reload before local video bytes arrive preserve the paused position', () => {
+  const options={memberHome:true,storage:new Map(),vendor:'Apple Computer, Inc.'};
+  const first=visit('reload',options);
+  first.confirm(confirmed);
+  first.video.currentTime=4.25;
+  first.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'/home');
+  first.events.pagehide({persisted:false});
+  const next=visit('reload',options);
+  next.confirm({...confirmed,pendingVideoClip:true});
+  Object.assign(next.home.dataset,{mediaChoice:'photos',mediaAvatar:row.id,mediaRevision:confirmed.revision});
+  next.window.hauauGuestShellReady();
+  next.events.pagehide({persisted:false});
+  const name='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'/home',first.login]);
+  const saved=JSON.parse(options.storage.get(name));
+  assert.equal(saved.media.photos,true);
+  assert.deepEqual(saved.media.pausedClip,{url:row.feedVideoUrl,seconds:4.25});
+});
+
+test('a WebKit seek at pagehide keeps the playhead without replaying an unrelated still', () => {
+  for (const memberHome of [true,false]) {
+    const storage = new Map(), scope = memberHome ? '/home' : '';
+    const v = visit('reload',{memberHome,storage});
+    v.window.hauauHeroMedia={localRanges:()=>true,watch(){},reveal(){}};
+    const create = v.document.createElement;
+    let captures=0;
+    v.document.createElement = tag => {
+      if (tag !== 'canvas') return create(tag);
+      return {getContext:()=>({drawImage(){}}),toDataURL(type) {
+        assert.equal(type,'image/jpeg');
+        captures++;
+        return 'data:image/jpeg;base64,YQ==';
+      }};
+    };
+    v.confirm(confirmed);
+    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
+    v.video.currentTime=1.5;
+    v.video.onplaying();
+    v.video.onplaying();
+    assert.equal(captures,memberHome?1:0);
+    v.video.seeking=true;
+    v.video.currentTime=2.3;
+    v.events.pagehide({persisted:false});
+    const name='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,memberHome?v.login:null]);
+    const saved=JSON.parse(storage.get(name)).media;
+    assert.equal(saved.frame,undefined);
+    assert.equal(saved.seconds,2.3);
+    assert.equal(captures,memberHome?1:0);
+  }
+});
+
+test('guest refresh after decoder suspension remembers progress without replaying the first picture', () => {
+  for (const browser of [{vendor:'Apple Computer, Inc.'},{userAgent:'Firefox/145.0'}]) {
+    const storage=new Map(), first=visit('reload',{storage,...browser});
+    first.confirm(confirmed);
+    first.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'');
+    first.video.currentTime=1.5;
+    first.video.onplaying();
+    first.video.currentTime=8.75;
+    first.video.ontimeupdate();
+    first.video.readyState=0;
+    first.video.currentTime=0;
+    first.events.pagehide({persisted:false});
+    const media=JSON.parse(storage.get(guestPlaybackKey)).media;
+    assert.equal(media.seconds,8.75);
+    assert.equal(media.frame,undefined);
+    const next=visit('reload',{storage,...browser});
+    next.confirm(confirmed);
+    next.video.onloadedmetadata();
+    assert.equal(next.video.currentTime,8.75);
+    assert.equal(next.video.poster,undefined);
+  }
+});
+
+test('the last outgoing member Home layer supersedes the first backup and is released on hidden', () => {
+  const storage=new Map();
+  const v=visit('reload',{memberHome:true,storage,vendor:'Apple Computer, Inc.'});
+  v.confirm(confirmed);
+  v.dismissHome();
+  const video=v.video, create=v.document.createElement;
+  let layer;
+  video.parentElement={firstElementChild:video};
+  video.closest=()=>null;
+  video.after=canvas=>{canvas.parentElement=video.parentElement;layer=canvas;};
+  v.document.createElement=tag=>tag!=='canvas'?create(tag):{
+    style:{},remove(){this.removed=true;},
+    getContext(){return {drawImage:source=>{this.time=source.currentTime;}};},
+    toDataURL(){return this.time===8?'data:image/jpeg;base64,OA==':'data:image/jpeg;base64,MQ==';}
+  };
+  video.paused=false;
+  video.currentTime=1;
+  v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'/home');
+  video.onplaying();
+  video.currentTime=8;
+  v.events.beforeunload({});
+  video.readyState=1;
+  v.document.hidden=true;
+  v.events.pagehide({persisted:false});
+  const media=JSON.parse(storage.get('hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'/home',v.login]))).media;
+  assert.equal(media.seconds,8);
+  assert.equal(media.frame,'data:image/jpeg;base64,OA==');
+  assert.equal(layer.width+layer.height,0);
+  assert.ok(layer.removed);
+});
+
+test('WebKit keeps the presented video resolution before pagehide and survives decoder suspension', () => {
+  for (const memberHome of [true,false]) {
+    const storage = new Map(), scope = memberHome ? '/home' : '';
+    const frames = [];
+    const v = visit('reload',{memberHome,storage,
+      configureVideo(video){video.requestVideoFrameCallback = fn => frames.push(fn);}});
+    v.window.hauauHeroMedia={localRanges:()=>true,watch(){},reveal(){}};
+    const create = v.document.createElement;
+    const sizes = [];
+    const full = 'data:image/jpeg;base64,'+'a'.repeat(250000);
+    v.document.createElement = tag => tag !== 'canvas' ? create(tag) : {
+      getContext:()=>({drawImage(){}}),
+      toDataURL(type,quality) {
+        sizes.push([this.width,this.height,type,quality]);
+        return full;
+      }
+    };
+    v.confirm(confirmed);
+    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
+    v.video.videoWidth=1080;
+    v.video.videoHeight=1920;
+    v.video.currentTime=1.5;
+    const name='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,memberHome?v.login:null]);
+    v.video.onplaying({type:'playing'});
+    assert.equal(sizes.length,0);
+    frames.shift()();
+    assert.deepEqual(sizes,memberHome?[[1080,1920,'image/jpeg',.96]]:[]);
+    assert.equal(JSON.parse(storage.get(name)).media.frame,memberHome?full:undefined);
+    v.video.readyState=1;
+    v.events.pagehide({persisted:false});
+    const restored=JSON.parse(storage.get(name)).media;
+    assert.equal(restored.frame,memberHome?full:undefined);
+    assert.equal(restored.seconds,1.5);
+  }
+});
+
+test('WebKit captures a playing decoder after a startup seek without waiting for another playing event', () => {
+  for (const memberHome of [true,false]) {
+    for (const ready of ['onseeked','onloadeddata']) {
+      const storage=new Map(), frames=[], scope=memberHome?'/home':'';
+      const v=visit('reload',{memberHome,storage,configureVideo(video){
+        video.requestVideoFrameCallback=fn=>frames.push(fn);
+      }});
+      v.window.hauauHeroMedia={localRanges:()=>true,watch(){},reveal(){}};
+      v.confirm(confirmed);
+      v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
+      const name='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,memberHome?v.login:null]);
+      v.video.currentTime=2;
+      v.video.seeking=true;
+      v.video.onplaying({type:'playing'});
+      v.video.seeking=false;
+      v.video[ready]({type:ready.slice(2)});
+      assert.equal(frames.length,1,ready);
+      frames.shift()();
+      v.video.readyState=1;
+      v.events.pagehide({persisted:false});
+      const stored=JSON.parse(storage.get(name)).media;
+      assert.equal(!!stored.frame,memberHome);
+      assert.equal(stored.seconds,2);
+    }
+  }
+});
+
+for (const late of [false,true]) test('WebKit adopts a playing neighbor without restart, late media = '+late, () => {
+  const second={...row,id:'second',feedVideoUrl:'https://example.test/second.mp4'};
+  const page={items:[row,second]}, storage=new Map(), frames=[];
+  const v=visit('navigate',{storage,configureVideo(video){
+    video.requestVideoFrameCallback=fn=>{if(video.dataset.avatar===second.id)frames.push(fn);};
+  }});
+  v.window.hauauHeroMedia={localRanges:()=>true,watch(){},reveal(){}};
+  const select=selected=>v.confirm({...confirmed,selected,active:{page}});
+  select(row.id);
+  v.dismissHome();
+  const release=v.window.hauauPrepareUpcomingVideo(second.id,second.feedVideoUrl);
+  const video=v.window.hauauGuestReloadPlayer(second.id,second.feedVideoUrl);
+  const layers=[];
+  const create=v.document.createElement;
+  v.document.createElement=tag=>tag==='canvas' ?
+    {...create(tag),style:{},remove(){}} : create(tag);
+  video.parentNode=video.parentElement={firstElementChild:video};
+  video.after=element=>{element.parentElement=video.parentNode;layers.push(element);};
+  video.closest=()=>null;
+  video.isConnected=true;
+  video.currentTime=1.2;
+  video.play();
+  video.play=()=>assert.fail('restarted');
+  const notify=card=>v.window.hauauGuestMedia(card.id,null,card.feedVideoUrl,false,'');
+  notify(late ? row : second);
+  select(second.id);
+  if(late) {
+    assert.equal(layers.length,0);
+    notify(second);
+  }
+  assert.equal(layers.length,0);
+  release();
+  assert.equal(frames.length,1);
+  frames.shift()();
+  const saved=JSON.parse(storage.get(guestPlaybackKey)).media;
+  assert.equal(saved.id,second.id);
+  assert.equal(saved.seconds,1.2);
+  assert.equal(saved.frame,undefined);
+});
+
+test('playback preserves every preview byte across tabs without repeating images for position updates', () => {
+  const session=new Map(), durable=new Map(), writes=[];
+  let serial=0;
+  const storage = map => ({
+    setItem(k,v) {
+      if(map===durable) writes.push({old:map.get(k)||'',value:v});
+      map.set(k,v);
+    },
+    getItem:k=>map.get(k)??null,removeItem:k=>map.delete(k)
+  });
+  const playback=vm.runInNewContext(cache+';avatarPlayback',{
+    sessionStorage:storage(session),localStorage:storage(durable),crypto:{randomUUID:()=>String(++serial)}
+  });
+  const large = 'data:image/png;base64,'+'a'.repeat(473000);
+  const small = 'data:image/jpeg;base64,'+'b'.repeat(18000);
+  const thumb = {url:'https://example.test/a.jpg',revision:confirmed.revision,frame:large};
+  const railPortrait = {...thumb,frame:small,id:row.id};
+  const galleryThumb = {...thumb,frame:small,id:row.id};
+  const project=binding.options.projectId;
+  for (const [scope,account] of [['',null],['/home','signed'],[row.id,'signed']]) {
+    for (let seconds=1;seconds<=6;seconds++) {
+      playback.write(project,scope,account,{...confirmed,thumb,railPortrait,galleryThumb,
+        neighborPortraits:{items:[railPortrait]},media:{...checkpoint,seconds,frame:large}});
+      const current=playback.read(binding,scope,account);
+      assert.equal(current.media.frame,large);
+      assert.equal(current.thumb.frame,large);
+      assert.equal(current.galleryThumb.frame,small);
+      assert.equal(current.railPortrait.frame,small);
+      const {old,value}=writes.at(-1);
+      const stored=JSON.parse(value);
+      assert.equal(stored.media.seconds,seconds);
+      assert.equal(stored.media.frame,undefined);
+      assert.equal(stored.neighborPortraits,undefined);
+      if (seconds===1) assert.equal(stored.thumb.frame,large);
+      else assert.ok(old.length+value.length<1024);
+    }
+    session.clear();
+    const restored=playback.read(binding,scope,account);
+    assert.equal(restored.media.seconds,6);
+    assert.equal(restored.thumb.frame,large);
+    assert.equal(restored.railPortrait.frame,small);
+    assert.equal(restored.galleryThumb.frame,small);
+    assert.equal(playback.read(binding,scope,'unrelated'),undefined);
+    const progressKey=[...durable.keys()].find(k=>k.startsWith(playback.key(project,scope,account)+'.progress'));
+    const late=durable.get(progressKey);
+    playback.write(project,scope,account,{...confirmed,revision:'changed',thumb,media:{...checkpoint,seconds:0}});
+    playback.write(project,scope,account,{...confirmed,revision:'changed',thumb,media:{...checkpoint,seconds:7}});
+    durable.set(progressKey,late);
+    session.clear();
+    assert.equal(playback.read(binding,scope,account).media.seconds,7);
+    playback.write(project,scope,account,{...confirmed,thumb:{...thumb,frame:small}});
+    assert.equal(JSON.parse(writes.at(-1).value).thumb.frame,small);
+  }
+});
+
+test('portrait encoding stays unchanged for JPEG and transparent images on WebKit and Chrome', async () => {
+  for (const [type,vendor,expected] of [
+    ['image/jpeg','Apple Computer, Inc.','image/webp'],
+    ['image/png','Apple Computer, Inc.','image/webp'],
+    ['image/jpeg','Google Inc.','image/webp']
+  ]) {
+    const v=visit('reload',{vendor,storage:new Map()});
+    const create=v.document.createElement;
+    const formats=[];
+    v.document.createElement=tag=>tag!=='canvas'?create(tag):{
+      getContext:()=>({drawImage(){}}),
+      toDataURL(format){formats.push(format);return 'data:'+format+';base64,YQ==';}
+    };
+    const url = 'https://example.test/portrait';
+    v.confirm({...confirmed,photo:url,blob:new Blob(['image'],{type})});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(formats,[expected]);
+    assert.equal(JSON.parse(v.saved.get(guestPlaybackKey)).thumb.frame,'data:'+expected+';base64,YQ==');
+    v.events.pagehide({persisted:true});
+  }
+});
+
+test('a failed persistent checkpoint does not erase the valid WebKit session frame', () => {
+  const session=new Map(), name='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'',null]);
+  const context=vm.createContext({
+    sessionStorage:{setItem:(k,v)=>session.set(k,v)},
+    localStorage:{setItem(){throw Error('quota');}}
+  });
+  const write=vm.runInContext(cache+';avatarPlayback.write',context);
+  const frame='data:image/jpeg;base64,YQ==';
+  write(binding.options.projectId,'',null,{...confirmed,media:{...checkpoint,frame}});
+  assert.equal(JSON.parse(session.get(name)).media.frame,frame);
+});
+
 test('member Home never paints the gallery portrait as the poster for a selected video', () => {
   const v = visit('navigate',{memberHome:true,storage:new Map(),configureVideo(video){video.readyState=1;}});
   const card = {...row,avatarImageUrl:'https://example.test/portrait.jpg'};
@@ -1078,13 +4081,20 @@ test('member Home never paints the gallery portrait as the poster for a selected
   assert.equal(v.img.hidden,true);
 });
 
-test('a fresh guest tab keeps the loader over the selected video until its first presented frame', () => {
+test('a fresh guest tab keeps the loader over the selected video until its first presented frame', async () => {
   const frames = [];
+  const shown = [];
   const visitOptions = {storage:new Map(),configureVideo(video) {
     video.readyState = 0;
     video.requestVideoFrameCallback = fn => frames.push(fn);
+    const play = video.play;
+    video.play = function() {
+      assert.ok(frames.length,'observe before the first play call');
+      return play.call(this);
+    };
   }};
   const v = visit('navigate',visitOptions);
+  v.window.hauauHeroMedia = {watch(){},reveal(video){shown.push(video);}};
   const card = {...row,avatarImageUrl:'https://example.test/portrait.jpg'};
   v.confirm({...confirmed,active:{page:{items:[card]}}});
   assert.equal(v.home.dataset.coldGuestVideo,card.id);
@@ -1096,13 +4106,37 @@ test('a fresh guest tab keeps the loader over the selected video until its first
   v.video.onplaying();
   assert.equal(v.home.dataset.coldGuestVideo,card.id);
   assert.equal(frames.length,1);
+  assert.equal(shown.length,0);
+  assert.equal(v.panel.hidden,true);
   frames[0]();
+  assert.equal(v.panel.hidden,false);
+  assert.equal(shown.length,1);
+  assert.equal(shown[0],v.video);
+  assert.equal(v.videos.length,1);
   assert.equal(v.home.dataset.coldGuestVideo,undefined);
   assert.equal(v.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl),v.video);
   const failed = visit('navigate',visitOptions);
   failed.confirm(confirmed);
   failed.video.onerror();
   assert.equal(failed.home.dataset.coldGuestVideo,undefined);
+  const denied = visit('navigate',{storage:new Map(),configureVideo(video){
+    video.requestVideoFrameCallback=()=>1;
+    video.play=async()=>{throw new DOMException('Denied','NotAllowedError');};
+  }});
+  denied.confirm(confirmed);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(denied.home.dataset.coldGuestVideo,undefined);
+  assert.equal(denied.panel.hidden,false);
+  // The portrait arrives separately with the same worker version.
+  denied.confirm({...confirmed,photo:'https://example.test/portrait.jpg',blob:new Blob(['portrait'])});
+  assert.equal(denied.home.dataset.coldGuestVideo,undefined);
+  assert.equal(denied.panel.hidden,false);
+  assert.equal(denied.videos.length,1);
+  // A new directory version replaces the decoder, whose play can fail too.
+  denied.confirm({...confirmed,version:confirmed.version+1});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(denied.home.dataset.coldGuestVideo,undefined);
+  assert.equal(denied.panel.hidden,false);
   const photo = visit('navigate',visitOptions);
   photo.confirm({...confirmed,active:{page:{items:[{...card,hasFeedVideo:false,feedVideoUrl:null}]}}});
   assert.equal(photo.home.dataset.coldGuestVideo,undefined);
@@ -1129,7 +4163,6 @@ for (const scenario of ['guest discovery','member Home','public favorite']) {
       },
       prepareWarmClip(createVideo, login) {
         decoder = createVideo('video');
-        decoder.src = objectUrl;
         decoder.currentTime = checkpoint.seconds;
         decoder.paused = false;
         // The compositor cannot present a video frame while the initial paint is blocked.
@@ -1139,6 +4172,7 @@ for (const scenario of ['guest discovery','member Home','public favorite']) {
       },
     });
     v.window.hauauHeroMedia = {watch(){}, reveal(){reveals++;}};
+    assert.equal(decoder.src,objectUrl);
     const result = {...confirmed, clipObjectUrl:objectUrl};
     v.confirm(result);
     assert.equal(v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl,scope), decoder);
@@ -1159,8 +4193,246 @@ for (const scenario of ['guest discovery','member Home','public favorite']) {
   });
 }
 
-test('a public Home redraw keeps the same visible player during a loop, never an unready replacement', () => {
-  const v = visit('reload',{memberHome:true,storage:new Map(),configureVideo(video){video.readyState=1;}});
+test('only controlled WebKit can forward a matching video to the range handler, including late bytes', () => {
+  const script = fs.readFileSync(require.resolve('../web/hero-media-start.js'),'utf8');
+  for (const mode of ['apple','chromium','no controller','clone error','other bucket']) {
+    const sent = [], window = {};
+    const controller = {scriptURL:'https://example.test/hero-media-worker.js',postMessage(m){
+      if (mode === 'clone error' && m.cached) throw new DOMException('unavailable','DataCloneError');
+      sent.push(m);
+    }};
+    const config = {options:{storageBucket:'demo'}};
+    vm.runInNewContext(script,{window,URL,location:{hash:'#/explore'},publicAvatarVisit:()=>'',
+      performance:{getEntriesByType:()=>[{type:'navigate'}]},
+      navigator:{vendor:mode==='chromium'?'Google Inc.':'Apple Computer, Inc.',onLine:true,
+        serviceWorker:{controller:mode==='no controller'?null:controller,addEventListener(){},register:async()=>null}},
+      document:{baseURI:'https://example.test/',getElementById:()=>({textContent:JSON.stringify(config)})}});
+    const args = ['guest//home/1/active','https://firebasestorage.googleapis.com/v0/b/'+
+      (mode==='other bucket'?'another':'demo')+'/o/video',()=>{},true,false,false];
+    const bytes = new Blob(['clip'],{type:'video/mp4'});
+    const media = window.hauauHeroMedia;
+    assert.equal(media.watch(...args),false);
+    assert.equal(media.watch(...args,bytes),mode==='apple');
+    assert.equal(sent.filter(m=>m.cached===bytes).length,mode==='apple'?1:0);
+    media.watch(args[0],null);
+    if (sent.length) assert.equal(sent.at(-1).url,undefined);
+    if (mode==='apple') {
+      media.watch(args[0],null,()=>{},false,false,false,null,[args[1]],'visit');
+      assert.equal(sent.at(-1).url,undefined);
+      assert.equal(sent.at(-1).localRanges,true,'release previews even when the visible card is a photo');
+      assert.deepEqual(Array.from(sent.at(-1).neighbors),[args[1]]);
+    }
+  }
+});
+
+test('a late hero message from a previous visit cannot supply the same URL to a new login', () => {
+  const script = fs.readFileSync(require.resolve('../web/hero-media-start.js'),'utf8');
+  const window = {}, saved = [], sent = [], events = {};
+  const controller = {scriptURL:'https://example.test/hero-media-worker.js',postMessage:m=>sent.push(m)};
+  vm.runInNewContext(script,{window,URL,Blob,location:{hash:'#/explore'},publicAvatarVisit:()=>'',
+    performance:{getEntriesByType:()=>[{type:'navigate'}]},
+    navigator:{vendor:'Apple Computer, Inc.',onLine:true,serviceWorker:{controller,
+      addEventListener:(name,fn)=>{events[name]=fn;},register:async()=>null}},
+    document:{baseURI:'https://example.test/',getElementById:()=>({textContent:'{"options":{"storageBucket":"demo"}}'})}});
+  const owner='guest//home/1/active', url='https://firebasestorage.googleapis.com/v0/b/demo/o/hero';
+  for (const context of ['A','B']) {
+    window.hauauHeroMedia.watch(owner,url,blob=>saved.push(blob),false,false,false,null,[],context);
+  }
+  assert.equal(sent.length,2);
+  for (const context of ['A','B']) {
+    events.message({source:controller,data:{type:'hero-bytes',url,owner,context,blob:new Blob([context])}});
+  }
+  assert.equal(saved.length,1);
+});
+
+test('a WebKit reload limits its preview window to the other confirmed public videos, reusing the decoder on swipe', () => {
+  for (const memberHome of [true,false]) {
+    const v = visit('reload',{memberHome,storage:new Map()});
+    const calls = [];
+    v.window.hauauHeroMedia = {
+      localRanges:()=>true, watch(...args){calls.push(args);},reveal(){},
+      preview:url=>calls.at(-1)?.[7]?.includes(url)
+    };
+    const state = publicWindow('ABCDE');
+    const [active,next,locked,photo,last] = state.active.page.items;
+    locked.isPublic=false;
+    photo.hasFeedVideo=false;
+    v.confirm(state);
+    assert.deepEqual(Array.from(calls.at(-1)[7]||[]),[next.feedVideoUrl,last.feedVideoUrl]);
+    assert.equal(v.video.preload,'auto');
+    const prepared=v.window.hauauGuestReloadPlayer(next.id,next.feedVideoUrl,memberHome?'/home':'');
+    if (memberHome) assert.equal(prepared.preload,'metadata');
+    v.confirm({...state,selected:next.id});
+    assert.ok(!calls.at(-1)[7].includes(next.feedVideoUrl));
+    if (memberHome) {
+      assert.equal(v.window.hauauGuestReloadPlayer(next.id,next.feedVideoUrl,'/home'),prepared);
+      assert.equal(prepared.preload,'auto');
+    }
+  }
+});
+
+test('a local range owner receives only the current public video and keeps the original playback URL', () => {
+  for (const options of [{memberHome:true},{directAvatar:true},{}]) {
+    const v = visit('reload',options);
+    const bytes = new Blob(['clip'],{type:'video/mp4'});
+    const data = {...row,feedVideoUrl:'https://firebasestorage.googleapis.com/v0/b/demo/o/hero'};
+    const watches = [];
+    v.window.hauauHeroMedia = {
+      watch(owner,url,save,resume,reuse,warm,cached){ watches.push({owner,url,cached}); return !!cached; },
+      reveal(){}
+    };
+    v.confirm({...confirmed,active:{cursor:'',page:{items:[data]}},clipBytes:bytes});
+    assert.equal(watches.at(-1).cached,bytes);
+    assert.equal(v.video.src,data.feedVideoUrl);
+    assert.equal(v.video.dataset.objectUrl,undefined);
+    v.video.onerror();
+    assert.equal(watches.at(-1).url,null);
+    assert.equal(watches.at(-1).owner,watches[0].owner);
+    assert.equal(v.video.src,data.feedVideoUrl);
+    assert.equal(v.video.crossOrigin,'anonymous');
+  }
+});
+
+test('a late worker URL failure uses the confirmed bytes once before retrying HTTPS', () => {
+  for (const options of [{memberHome:true},{directAvatar:true},{}]) {
+    const objectUrl='blob:https://example.test/worker';
+    const v=visit('reload',{...options,prepareWarmClip(createVideo,login) {
+      const video=createVideo('video');
+      video.src=objectUrl;
+      return {video,login,id:row.id,url:row.feedVideoUrl,revision:confirmed.revision,objectUrl,seconds:4.5};
+    }});
+    v.confirm({...confirmed,clipObjectUrl:objectUrl,clipBytes:new Blob(['clip'])});
+    const player=v.video;
+    assert.equal(player.src,objectUrl);
+    player.onerror();
+    assert.match(player.src,/^blob:.*#t=4.5$/);
+    assert.ok(player.dataset.objectUrl);
+    player.onerror();
+    assert.equal(player.src,row.feedVideoUrl+'#t=4.5');
+    assert.equal(player.dataset.objectUrl,undefined);
+  }
+});
+
+test('only the live worker can start the detached decoder before the directory reply', () => {
+  for (const options of [{memberHome:true},{directAvatar:true},{}]) {
+    const scope = options.memberHome ? '/home' : options.directAvatar ? row.id : '';
+    const account = scope ? JSON.stringify({project:binding.options.projectId,uid:'viewer',login:1}) : null;
+    const name = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,scope,account]);
+    const objectUrl = 'blob:https://example.test/previous';
+    const saved = {...confirmed,account,until:Date.now()+60000,media:{...checkpoint,account,decoderUrl:objectUrl}};
+    for (const live of [false,true]) {
+      const storage = new Map([[name,JSON.stringify(saved)]]);
+      let candidate;
+      const v = visit('reload',{...options,storage,sharedFailure:'silent',prepareWarmClip(create,login) {
+        candidate = create('video');
+        return {video:candidate,login,id:row.id,url:row.feedVideoUrl,revision:saved.revision,objectUrl,seconds:checkpoint.seconds};
+      }});
+      const port = v.ports[0];
+      assert.equal(port.ping.decoderUrl,objectUrl);
+      assert.equal(port.ping.account,account);
+      assert.equal(port.ping.url,row.feedVideoUrl);
+      assert.equal(candidate.src,undefined);
+      port.onmessage({data:{type:'pong',decoderUrl:live ? objectUrl : undefined}});
+      assert.equal(candidate.src,live ? objectUrl : undefined);
+      const current = live ? objectUrl : 'blob:https://example.test/new';
+      v.confirm({...confirmed,clipObjectUrl:current,clipBytes:new Blob(['clip'])});
+      const player = v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl,scope);
+      assert.equal(player===candidate,live);
+      if (!live) assert.match(player.src,/^blob:.*#t=3.38$/);
+      player.currentTime = 6.5;
+      player.playbackRate = 1;
+      v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
+      v.document.hidden = true;
+      v.events.visibilitychange();
+      v.events.pagehide({persisted:false});
+      const media = JSON.parse(storage.get(name)).media;
+      assert.equal(media.seconds,6.5);
+      assert.equal(media.decoderUrl,current);
+    }
+  }
+});
+
+test('a decoder paused by a source retry restarts only in its own active startup panel', () => {
+  for (const options of [{memberHome:true},{directAvatar:true},{}]) {
+    for (const covered of ['active','photos','flutter','hidden','other account','handoff']) {
+      const v = visit('reload',{...options,configureVideo(video) {
+        Object.defineProperty(video,'src',{get(){return this.url;},set(url){this.url=url;this.paused=true;}});
+      }});
+      v.confirm({...confirmed,clipBytes:new Blob(['clip'])});
+      const player = v.video;
+      assert.equal(player.paused,false);
+      if (covered === 'handoff') v.home.dataset.handoff = '';
+      if (covered === 'photos') Object.assign(v.home.dataset,{
+        mediaChoice:'photos',mediaAvatar:row.id,mediaRevision:confirmed.revision
+      });
+      if (covered === 'flutter') player.parentNode = {};
+      if (covered === 'hidden') v.document.hidden = true;
+      if (covered === 'other account') v.window.hauauAvatarViewer = () => 'different';
+      player.onerror();
+      if (options.memberHome && covered !== 'other account') {
+        assert.equal(player.paused,true);
+        v.window.hauauAvatarViewer = () => v.login;
+        v.events['hauau-avatar-viewer']();
+      }
+      assert.equal(player.paused,covered !== 'active',JSON.stringify({options,covered}));
+    }
+  }
+});
+
+test('only the currently confirmed public player may return to an empty slot', () => {
+  for (const options of [{memberHome:true}, {directAvatar:true}, {}]) {
+    const v = visit('reload',options);
+    v.confirm(confirmed);
+    v.dismissHome();
+    const video = v.video;
+    if (options.memberHome || options.directAvatar) v.window.hauauAvatarViewer = () => v.login;
+    const mayResume = v.window.hauauCanResumePlayer;
+    const sent = v.sent.length;
+    assert.equal(mayResume(video),true,JSON.stringify(options));
+    assert.equal(mayResume({...video}),false);
+    assert.equal(v.sent.length,sent);
+    assert.equal(v.videos.length,1);
+    const route = v.location.hash;
+    v.location.hash = '#/favorites';
+    assert.equal(mayResume(video),false);
+    v.location.hash = route;
+    v.window.hauauAvatarViewer = () => 'different login';
+    assert.equal(mayResume(video),false);
+    delete v.window.hauauAvatarViewer;
+    v.confirm({...confirmed,revision:'10:0',version:3});
+    assert.equal(mayResume(video),false);
+  }
+});
+
+test('a late directory redraw cannot take a video out of a remounting Flutter slot', () => {
+  for (const options of [{memberHome:true}, {directAvatar:true}, {}]) {
+    for (const handedOff of [false,true]) {
+      const v = visit('reload',options);
+      v.confirm(confirmed);
+      const video = v.video;
+      assert.ok(v.panel.contains(video));
+      const slot = {};
+      video.parentNode = slot;
+      video.currentTime = 3.25;
+      if (handedOff) v.home.dataset.handoff = '';
+      else video.pause();
+      // Flutter replaces its first view as the remaining Home cards arrive.
+      // The slot and its player are disconnected together for one frame.
+      video.isConnected = false;
+      v.confirm(confirmed);
+      assert.equal(video.parentNode,slot);
+      v.dismissHome();
+      video.isConnected = true;
+      assert.equal(video.currentTime,3.25);
+      assert.equal(v.videos.length,1);
+      assert.equal(video.paused,!handedOff);
+    }
+  }
+});
+
+for (const options of [{memberHome:true},{directAvatar:true},{}]) {
+test('a public redraw during a loop keeps only the same visible player '+JSON.stringify(options), () => {
+  const v = visit('reload',{...options,storage:new Map(),configureVideo(video){video.readyState=1;}});
   v.confirm(confirmed);
   assert.equal(v.panel.hidden,true);
   const video = v.video;
@@ -1175,6 +4447,91 @@ test('a public Home redraw keeps the same visible player during a loop, never an
   v.confirm({...confirmed,revision:'10:0',version:3});
   assert.equal(v.panel.hidden,true,'the new edition must have its own frame');
   assert.equal(v.videos.length,2);
+});
+}
+
+test('a second guest reload before the Flutter media callback retains the explicit video choice', () => {
+  const first = visit('reload');
+  first.confirm(confirmed);
+  first.video.currentTime=4.75;
+  first.video.onplaying();
+  first.events.pagehide({persisted:false});
+  const second=visit('reload',{storage:first.saved});
+  const {media}=second.sent.find(message=>message.type==='open').saved;
+  assert.equal(media.photos,false);
+  assert.equal(media.seconds,4.75);
+  assert.equal(media.video,row.feedVideoUrl);
+});
+
+test('a withdrawn revision cannot leave the new feed waiting on a stalled previous page', async () => {
+  const v=visit('reload');
+  v.confirm(confirmed);
+  const pending=v.window.hauauGuestRead('next');
+  const id=v.sent.at(-1).request;
+  v.confirm({active:null,revision:'10:0',version:3});
+  const result=await Promise.race([pending.then(()=>false,()=>true),new Promise(resolve=>setImmediate(()=>resolve(false)))]);
+  assert.equal(result,true);
+  v.confirm({...confirmed,revision:'10:0',version:3});
+  v.ports[0].onmessage({data:{type:'page',request:id,page:{items:[]}}});
+  assert.equal(JSON.parse(v.window.hauauGuestInitial()).items[0].id,row.id);
+});
+
+test('a malformed selected clip preserves the card and its own public photo', () => {
+  const v=visit('reload',{storage:new Map()});
+  const card={...row,avatarImageUrl:'https://example.test/first.jpg',feedVideoUrl:'broken'};
+  v.confirm({...confirmed,active:{page:{items:[card]}}});
+  assert.equal(v.panel.hidden,false);
+  assert.equal(v.img.src,card.avatarImageUrl);
+  assert.equal(v.videos.length,0);
+});
+
+for (const navigation of ['navigate','reload']) test('foregrounding before metadata revives only the pending startup decoder on '+navigation, () => {
+  const v=visit(navigation);
+  v.confirm(confirmed);
+  const player=v.video;
+  player.readyState=1;
+  player.pause();
+  v.events.visibilitychange();
+  player.readyState=4;
+  player.onloadeddata();
+  assert.equal(player.paused,false);
+  assert.equal(v.videos.length,1);
+});
+
+test('foregrounding resumes a paused buffered public startup video only in its own panel', () => {
+  for (const options of [{memberHome:true},{directAvatar:true},{},{cold:true}]) {
+    const v=visit(options.cold?'navigate':'reload',options);
+    v.confirm(confirmed);
+    const player=v.video;
+    player.currentTime=5.75;
+    player.pause();
+    if (options.memberHome || options.directAvatar) v.window.hauauAvatarViewer=()=>v.login;
+    v.events.visibilitychange?.();
+    assert.equal(player.paused,false,JSON.stringify(options));
+    assert.equal(player.currentTime,5.75);
+    player.pause();
+    v.home.dataset.mediaChoice='photos';
+    v.events.visibilitychange();
+    assert.equal(player.paused,true);
+    delete v.home.dataset.mediaChoice;
+    v.window.hauauAvatarViewer=()=>'other';
+    v.events.visibilitychange();
+    assert.equal(player.paused,true);
+    delete v.window.hauauAvatarViewer;
+    player.parentNode={};
+    v.events.visibilitychange?.();
+    assert.equal(player.paused,true);
+    assert.equal(v.videos.length,1);
+  }
+});
+
+test('an invalid neighbor cannot interrupt publication of the visible guest page', () => {
+  const v=visit('navigate',{guestHome:true});
+  const data=publicWindow('ABCDE');
+  data.active.page.items[2].feedVideoUrl='not a media URL';
+  v.confirm(data);
+  assert.equal(v.videos.length,4);
+  assert.equal(JSON.parse(v.window.hauauGuestInitial()).items.length,5);
 });
 
 test('Home refresh saves the displayed swipe video when another decoder is parked', () => {
@@ -1209,7 +4566,7 @@ test('signed-out discovery preloads on the guest landing and resumes the decoder
   entry.events.pagehide({persisted:false});
   assert.equal(playing.isConnected, true);
   assert.equal(playing.paused, false);
-  const saved = JSON.parse(entry.saved.get(key)).media;
+  const saved = JSON.parse(entry.saved.get(guestPlaybackKey)).media;
   assert.equal(saved.seconds, 7.25);
   assert.equal(saved.frame, undefined);
   const reload = visit('reload', {storage:entry.saved});
@@ -1306,6 +4663,140 @@ test('Explore guests return to the same paused public decoder during a reverse s
   assert.equal(player(park),null);
 });
 
+test('Safari Explore A B A B keeps the second guest clip warm and restores a lost playhead before the worker reply', () => {
+  for (const reason of ['warm','reset','drag','dragMetadata','metadata','error','advanced','revision','source','epoch','lateEpoch','private']) {
+    const b={...row,id:'second',publicationEpoch:7,feedVideoUrl:'https://example.test/second.mov'};
+    const v=visit('navigate',{vendor:'Apple Computer, Inc.',storage:new Map(),configureVideo(video){
+      video.closest=()=>null;
+      video.remove=()=>{video.isConnected=false;video.parentNode=null;};
+    }});
+    v.window.hauauHeroMedia={localRanges:()=>true,watch(){},preview:()=>true,reveal(){}};
+    const confirm=(card,second=b,fields={})=>v.confirm({...confirmed,selected:card.id,
+      active:{page:{items:[row,second]}},...fields});
+    const play=(card,seconds)=>{
+      const video=v.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl);
+      Object.assign(video,{isConnected:true,parentNode:{},currentTime:seconds});
+      video.play();
+      v.window.hauauGuestMedia(card.id,null,card.feedVideoUrl,false);
+      return video;
+    };
+    confirm(row);
+    v.dismissHome();
+    const first=play(row,3.8);
+    const release=v.window.hauauPrepareUpcomingVideo(b.id,b.feedVideoUrl,true);
+    const second=play(b,0.2);
+    v.window.hauauGuestSelect(b.id);
+    confirm(b);
+    release();
+    second.currentTime=5.75;
+    v.window.hauauGuestSelect(row.id);
+    confirm(row);
+    assert.equal(first.currentTime,3.8);
+    assert.equal(second.paused,true);
+    if (reason==='warm') assert.equal(second.preload,'auto','do not downgrade a played decoder');
+    if (reason==='error') second.error={code:2};
+    if (reason==='metadata'||reason==='dragMetadata') second.readyState=0;
+    if (reason==='advanced') second.currentTime=6.1;
+    else if (reason!=='warm') second.currentTime=0;
+    const changed={...b};
+    if (reason==='source') changed.feedVideoUrl+='?replacement';
+    if (reason==='epoch') changed.publicationEpoch++;
+    if (reason==='private') changed.isPublic=false;
+    const invalid=['source','revision','epoch','private'].includes(reason);
+    const version=reason==='revision'?{revision:'changed',version:confirmed.version+1}:{};
+    if (invalid) confirm(row,changed,version);
+    if (reason==='drag'||reason==='dragMetadata') {
+      // Flutter can unpause the incoming slot before the pager settles.
+      assert.equal(v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl),second);
+      if (reason==='dragMetadata') {
+        const pending = second.onloadedmetadata;
+        assert.equal(v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl),second);
+        assert.equal(second.onloadedmetadata,pending);
+        second.readyState=1;
+        second.onloadedmetadata?.();
+      }
+      assert.equal(second.currentTime,5.75,'the entering card must be ready before Select');
+      second.play();
+    }
+    v.window.hauauGuestSelect(b.id);
+    const saved=JSON.parse(v.window.hauauGuestResume(b.id)||'{}');
+    if (invalid) {
+      assert.equal(saved.seconds,undefined,reason);
+      continue;
+    }
+    assert.equal(saved.seconds,reason==='advanced'?6.1:5.75,reason);
+    if (reason==='lateEpoch') {
+      changed.publicationEpoch++;
+      confirm(changed,changed);
+      assert.equal(JSON.parse(v.window.hauauGuestResume(b.id)||'{}').seconds,undefined,reason);
+      const current=v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl);
+      assert.notEqual(current,second,reason);
+      assert.equal(current.currentTime,0,reason);
+      continue;
+    }
+    if (reason==='reset') assert.equal(second.currentTime,5.75,'restore before the worker replies');
+    confirm(b);
+    const back=v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl);
+    if (reason!=='error') assert.equal(back,second);
+    if (reason==='metadata'||reason==='error') {
+      back.readyState=1;
+      back.onloadedmetadata?.();
+    }
+    assert.equal(back.currentTime,reason==='advanced'?6.1:5.75,reason);
+    assert.equal(v.videos.length,reason==='error'?3:2,reason);
+  }
+});
+
+test('Explore returns to a 2.10s MOV before and after a loop in either order in Safari and Firefox', () => {
+  const short={...row,id:'short',feedVideoUrl:'https://example.test/short.mov'};
+  for (const safari of [true,false]) for (const items of [[row,short],[short,row]]) {
+    const v=visit('navigate',{vendor:safari?'Apple Computer, Inc.':'',userAgent:safari?'Safari/605':'Firefox/142',
+      storage:new Map(),configureVideo(video){video.closest=()=>null;}});
+    v.window.hauauHeroMedia={localRanges:()=>safari,watch(){},preview:()=>safari,reveal(){}};
+    const confirm=card=>v.confirm({...confirmed,selected:card.id,active:{page:{items}}});
+    const player=card=>v.window.hauauGuestReloadPlayer(card.id,card.feedVideoUrl);
+    const select=card=>{
+      v.window.hauauGuestSelect(card.id);
+      confirm(card);
+      const video=player(card);
+      video.isConnected=true;
+      video.play();
+      v.window.hauauGuestMedia(card.id,null,card.feedVideoUrl,false);
+      return video;
+    };
+    confirm(items[0]);
+    v.dismissHome();
+    const first=select(items[0]);
+    first.currentTime=.72;
+    const second=select(items[1]);
+    second.currentTime=1.28;
+    const mov=player(short),mp4=player(row);
+    mov.duration=2.101667;
+    assert.equal(mov.loop,true);
+    if (items[1]!==short) select(short);
+    for (const time of [1.88,.18,0]) {
+      mov.currentTime=time;
+      const url=mov.src;
+      select(row);
+      assert.equal(mov.paused,true);
+      const position=mp4.currentTime;
+      mov.currentTime=0;
+      assert.equal(select(short),mov);
+      assert.equal(mov.currentTime,time,'resume within the current loop');
+      assert.equal(mov.paused,false);
+      assert.equal(mov.src,url);
+      assert.equal(mp4.currentTime,position);
+      assert.equal(mp4.paused,true);
+    }
+    mov.currentTime=2.06;
+    select(row);
+    player(short).play();
+    mov.currentTime=.004;
+    assert.equal(select(short).currentTime,.004,'a playing decoder already entered the next loop');
+    assert.equal(v.videos.length,2);
+  }
+});
+
 test('Explore guests keep at most five previous public videos and drop them at sign-in', () => {
   const cards = Array.from({length:8},(_,id)=>({...row,id:'p'+id,feedVideoUrl:'https://example.test/'+id+'.mp4'}));
   const v = visit('navigate',{storage:new Map()});
@@ -1337,6 +4828,34 @@ test('a signed-in explore reload ignores a previous guest poster', () => {
   member.confirm(confirmed);
   assert.equal(member.video.poster, undefined);
   assert.equal(member.img.hidden, true);
+});
+
+test('a confirmed photo draws before its paused video reuses the saved clip', async () => {
+  const photo = 'https://example.test/portrait.jpg';
+  const card = {...row,avatarImageUrl:photo,imageUrls:[photo]};
+  const state = {...confirmed,active:{page:{items:[card]}}};
+  const media = {id:card.id,account:null,revision:state.revision,photo,photos:true,
+    pausedClip:{url:card.feedVideoUrl,seconds:9.53}};
+  const guest = visit('reload',{storage:new Map([[key,JSON.stringify({...state,media})]])});
+  const events = [];
+  guest.window.hauauGuestWatch(binding.options.projectId, event => events.push(event));
+  guest.confirm({...state,pendingPhotoClip:true});
+  guest.window.hauauGuestWatch(binding.options.projectId, event => events.push(event));
+  assert.equal(guest.window.hauauGuestInitial(),'');
+  assert.deepEqual(events,[]);
+  await guest.window.hauauPrepareGuestPhoto(card.id,photo);
+  assert.equal(guest.panel.hidden,false);
+  assert.equal(guest.img.src,photo);
+  assert.equal(guest.videos.length,0);
+  guest.confirm({...state,clipBytes:new Blob(['clip'],{type:'video/mp4'})});
+  assert.equal(JSON.parse(guest.window.hauauGuestInitial()).items[0].id,card.id);
+  assert.deepEqual(events,['revision','revision']);
+  assert.equal(guest.videos.length,1);
+  assert.match(guest.video.src,/^blob:/);
+  guest.video.onloadedmetadata();
+  assert.equal(guest.video.currentTime,9.53);
+  assert.equal(guest.video.paused,true);
+  assert.equal(guest.img.hidden,false);
 });
 
 test('guest photo refresh shows the confirmed selected gallery image before the worker sends the portrait', async () => {
@@ -1433,20 +4952,20 @@ test('a member photo refresh keeps its mode across a directory update and a late
     assert.ok(!again.video.isConnected);
     again.video.onloadedmetadata();
     assert.equal(again.video.currentTime,4.12);
-    v.video.isConnected = false;
+    // The revision arrives on the live page. The old port is already closed.
     const changed = {...state, version:3, revision:'10:0'};
-    v.confirm(changed);
-    assert.deepEqual(JSON.parse(v.window.hauauGuestResume(row.id,scope)),{photos:true});
-    assert.equal(v.img.src,first);
-    assert.equal(v.img.hidden,false);
-    assert.ok(v.videos.every(video=>!video.isConnected));
-    v.confirm({...changed,photo:portrait});
-    assert.equal(v.img.src,first);
-    assert.equal(v.panel.hidden,false);
-    v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
-    v.confirm(changed);
-    assert.equal(v.img.hidden,true);
-    assert.ok(v.videos.at(-1).isConnected);
+    again.confirm(changed);
+    assert.deepEqual(JSON.parse(again.window.hauauGuestResume(row.id,scope)),{photos:true});
+    assert.equal(again.img.src,first);
+    assert.equal(again.img.hidden,false);
+    assert.ok(again.videos.every(video=>!video.isConnected));
+    again.confirm({...changed,photo:portrait});
+    assert.equal(again.img.src,first);
+    assert.equal(again.panel.hidden,false);
+    again.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,scope);
+    again.confirm(changed);
+    assert.equal(again.img.hidden,true);
+    assert.ok(again.videos.at(-1).isConnected);
   }
 });
 
@@ -1491,11 +5010,43 @@ test('a tab upgraded from an older Home worker retains its card and uses the new
   const opened = visit('reload',{memberHome:true,storage});
   const worker = opened.ports[0];
   assert.notEqual(worker.workerName,'legacy-worker');
-  assert.equal(new URL(worker.workerUrl).searchParams.get('home'),'home-reload-v4');
+  assert.equal(new URL(worker.workerUrl).searchParams.get('home'),'home-reload-v6');
   assert.equal(opened.sent.find(m=>m.type === 'open').saved.selected,row.id);
   const again = visit('reload',{memberHome:true,storage});
   assert.equal(again.ports[0].workerUrl,worker.workerUrl);
   assert.equal(again.ports[0].workerName,worker.workerName);
+});
+
+test('a same-card Home visibility update preserves the confirmed position and image before pagehide', () => {
+  const storage=new Map(), options={memberHome:true,storage,vendor:'Apple Computer, Inc.'};
+  const initial=visit('reload',options);
+  initial.confirm(confirmed);
+  initial.video.currentTime=5.75;
+  initial.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'/home');
+  initial.events.pagehide({persisted:false});
+  const name='hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'/home',initial.login]);
+  const before=JSON.parse(storage.get(name)).media;
+  assert.ok(before.frame);
+  const again=visit('reload',{...options,configureVideo:v=>{v.readyState=0;}});
+  again.window.hauauAvatarViewer=()=>again.login;
+  again.confirm(confirmed);
+  const mark=()=>again.window.hauauMarkVisibleHomePage('hauau.home.private.'+again.login,row.id);
+  again.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'/home');
+  mark();
+  const current=JSON.parse(storage.get(name)).media;
+  assert.equal(current.seconds,5.75);
+  assert.equal(current.frame,before.frame);
+  assert.equal(current.account,again.login);
+  assert.equal(current.revision,confirmed.revision);
+  again.video.currentTime=7.6;
+  again.video.readyState=3;
+  mark();
+  again.confirm(confirmed);
+  assert.equal(JSON.parse(storage.get(name)).media.seconds,7.6);
+  again.window.hauauGuestMedia(row.id,'photo',row.feedVideoUrl,true,'/home');
+  mark();
+  assert.equal(JSON.parse(storage.get(name)).media.frame,undefined);
+  assert.equal(JSON.parse(storage.get(name)).media.photos,true);
 });
 
 test('Home saves the centered public neighbor before scroll-end, keeps it through a late worker reply and reverses a withdrawn drag', () => {
@@ -1648,7 +5199,7 @@ test('a favorite swipe previews only the confirmed public neighbor in its select
     v.window.hauauAvatarViewer = () => v.login;
     const media = {...checkpoint,account:v.login,frame:'data:image/webp;base64,dmlkZW8='};
     v.saved.set(key+'.'+binding.build+'.'+row.id,JSON.stringify({...confirmed,media}));
-    const slot = {style:{}, querySelector:()=>null, replaceChildren(element){this.firstElementChild = element;}};
+    const slot = {style:{}, toggleAttribute(name,value){this[name]=value;}, removeAttribute(name){delete this[name];}, querySelector:()=>null, replaceChildren(element){this.firstElementChild = element;}};
     const stop = v.window.hauauFavoriteSwipePreview(row.id,slot,v.login,photos);
     assert.ok(stop);
     assert.equal(slot.firstElementChild,undefined);
@@ -1681,7 +5232,7 @@ test('a late public favorite photo paints in the committed swipe slot without bo
   v.window.hauauAvatarViewer = () => v.login;
   v.location.hash = '#/feed/private?view=owner&from=favorites';
   v.home.dataset.ownerAvatar = 'private';
-  const slot = {style:{}, querySelector:()=>null, replaceChildren(element){this.firstElementChild = element;}};
+  const slot = {style:{}, toggleAttribute(name,value){this[name]=value;}, removeAttribute(name){delete this[name];}, querySelector:()=>null, replaceChildren(element){this.firstElementChild = element;}};
   const stop = v.window.hauauFavoriteSwipePreview(row.id,slot,v.login,true);
   v.location.hash = '#/feed/'+row.id+'?from=favorites';
   const card = {...row, avatarImageUrl:'portrait', imageUrls:['confirmed-photo']};
@@ -1701,7 +5252,7 @@ test('the public favorite route keeps its decoded swipe photo until Flutter take
   const v = visit('navigate',{directFavorite:true});
   v.window.hauauAvatarViewer = () => v.login;
   v.location.hash = '#/feed/private?view=owner&from=favorites';
-  const slot = () => ({style:{}, querySelector:()=>null,
+  const slot = () => ({style:{}, toggleAttribute(name,value){this[name]=value;}, removeAttribute(name){delete this[name];}, querySelector:()=>null,
     replaceChildren(child){this.firstElementChild = child;}});
   const swipe = slot(), target = slot();
   const url = 'confirmed-photo';
@@ -1733,7 +5284,7 @@ test('the selected favorite takes the playing preview and its slot together', ()
   const v = visit('navigate',{fromFavorites:true});
   v.window.hauauAvatarViewer = () => v.login;
   v.window.hauauWarmFavorite(row.id);
-  const slot = {style:{},replaceChildren(child){this.firstElementChild = child;}};
+  const slot = {style:{}, toggleAttribute(name,value){this[name]=value;}, removeAttribute(name){delete this[name];},replaceChildren(child){this.firstElementChild = child;}};
   const stop = v.window.hauauFavoriteSwipePreview(row.id,slot,v.login,false);
   v.confirm(confirmed);
   const video = slot.firstElementChild;
@@ -1911,7 +5462,7 @@ test('a committed public favorite swipe preserves the destination rail through a
   const first = visit('reload',{...options,fromFavorites:true,directFavorite:false});
   first.window.hauauAvatarViewer = () => first.login;
   first.location.hash = '#/feed/private?view=owner&from=favorites';
-  const slot = {style:{},replaceChildren(element){this.firstElementChild=element;}};
+  const slot = {style:{}, toggleAttribute(name,value){this[name]=value;}, removeAttribute(name){delete this[name];},replaceChildren(element){this.firstElementChild=element;}};
   first.window.hauauFavoriteSwipePreview(row.id,slot,first.login,false);
   first.confirm(state);
   // Flutter already painted the target heart over the media drag. Its route
@@ -1975,6 +5526,7 @@ test('a fresh favorite handoff keeps the active slide and marks through delayed 
   first.window.hauauGuestMedia(row.id,'last.jpg',null,true,row.id);
   first.events.pagehide({persisted:false});
   const receipt = new Map(options.storage);
+  const savedAt = time;
   const next = visit('reload',{...options,storage:new Map(receipt)});
   time += 6100;
   options.railWorkers.at(-1).onmessage({data:{sameViewer:true}});
@@ -1992,6 +5544,15 @@ test('a fresh favorite handoff keeps the active slide and marks through delayed 
   expired.window.hauauAvatarViewer = () => expired.login;
   expired.confirm(state);
   assert.notEqual(expired.panel.rail.querySelector('[data-panel-paint=rail]').state.liked,true);
+  for (const age of [4999,5000]) {
+    class Arrival extends Date { static now() { return savedAt + age; } }
+    const visitAtLimit = visit('reload',{...options,storage:new Map(receipt),clock:Arrival});
+    visitAtLimit.window.hauauAvatarViewer = () => visitAtLimit.login;
+    visitAtLimit.confirm(state);
+    const marks = visitAtLimit.panel.rail.querySelector('[data-panel-paint=rail]').state;
+    assert.equal(marks.liked === true,age < 5000);
+    assert.equal(marks.favoriteSelected === true,age < 5000);
+  }
 });
 
 test('a favorite checkpoints the last photo toggle synchronously and reloads that photo before the save returns', async () => {
@@ -2241,6 +5802,44 @@ test('after a build change the first Home rail uses the selected public card’s
   assert.equal(edited.panel.rail.querySelector('[data-panel-paint=rail]').state.hearts,undefined);
 });
 
+test('a WebKit Home reload reuses small public neighbor portraits only for the confirmed card edition', async () => {
+  const options = {memberHome:true,storage:new Map(),vendor:'Apple Computer, Inc.'};
+  const next = {...row,id:'park',avatarImageUrl:'https://example.test/park.jpg',publicationEpoch:7};
+  const page = (item,revision=confirmed.revision)=>({...confirmed,revision,active:{page:{items:[row,item]}}});
+  const first = visit('navigate',options);
+  const frame = 'data:image/jpeg;base64,cGFyaw==';
+  first.window.hauauPrepareOwnerPortrait = async ()=>frame;
+  first.confirm(page(next));
+  await new Promise(resolve=>setImmediate(resolve));
+  first.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'/home');
+  first.events.pagehide({persisted:false});
+  for (const reason of ['same','revoked','epoch','source','revision','build']) {
+    let reads = 0;
+    const item = {...next};
+    if (reason==='epoch') item.publicationEpoch++;
+    if (reason==='revoked') item.isPublic=false;
+    if (reason==='source') item.avatarImageUrl+='?v=2';
+    const session = visit('reload',{...options,storage:new Map(options.storage),
+      build:reason==='build'?'new':binding.build,fetchPhoto:async()=>{reads++;return {ok:false};}});
+    const portrait = ()=>session.window.hauauGuestPoster(item.avatarImageUrl,true,'/home');
+    assert.equal(portrait(),item.avatarImageUrl,'wait for public directory');
+    session.confirm(page(item,reason==='revision'?'10:0':confirmed.revision));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(portrait(),reason==='same'?frame:item.avatarImageUrl,reason);
+    assert.equal(reads,reason==='same'||reason==='revoked'?0:1,reason);
+    assert.equal(session.window.hauauGuestPoster(item.avatarImageUrl,false,'/home'),item.avatarImageUrl);
+    session.window.hauauAvatarViewer = () => session.login;
+    session.window.hauauGuestSelect(item.id,'/home');
+    const hint = session.sent.find(data=>data.type==='select')?.portraitCached;
+    if (reason==='same') {
+      assert.equal(hint?.url,item.avatarImageUrl);
+      assert.equal(hint.revision,confirmed.revision);
+      assert.equal(hint.epoch,7);
+      assert.equal(hint.frame,undefined);
+    } else assert.equal(hint,undefined,reason);
+  }
+});
+
 test('a public Home swipe checkpoints its prepared portrait before the previous worker selects the new card', async () => {
   const options = {memberHome:true,storage:new Map()};
   const locked = {id:'private',isPublic:false,avatarImageUrl:'https://example.test/hidden.jpg'};
@@ -2263,6 +5862,10 @@ test('a public Home swipe checkpoints its prepared portrait before the previous 
     await new Promise(resolve=>setImmediate(resolve));
     assert.ok(prepared.includes(target.id));
     assert.equal(prepared.includes(locked.id),false);
+    const url = target.avatarImageUrl || target.imageUrls[0];
+    assert.equal(session.window.hauauGuestPoster(url,true,'/home'), portraits[target.id]);
+    assert.equal(session.window.hauauGuestPoster(url,false,'/home'), url);
+    assert.equal(session.window.hauauGuestPoster(locked.avatarImageUrl,true,'/home'),locked.avatarImageUrl);
     session.window.hauauMarkVisibleHomePage('hauau.home.private.'+session.login,target.id);
     session.events.pagehide({persisted:false});
     const playback = 'hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'/home',session.login]);
@@ -2271,6 +5874,12 @@ test('a public Home swipe checkpoints its prepared portrait before the previous 
     assert.equal(saved.railPortrait.frame,portraits[target.id]);
     assert.equal(saved.railPortrait.id,target.id);
     const snapshot = new Map(options.storage);
+    const warm=visit('reload',{...options,storage:new Map(snapshot)});
+    const open=warm.sent.find(event=>event.type==='open');
+    assert.equal(open.portraitCached?.url,url);
+    assert.equal(open.portraitCached?.epoch,target.publicationEpoch);
+    assert.equal(open.portraitCached?.revision,directory.revision);
+    assert.equal(open.portraitCached?.frame,undefined);
     const load = (item,rev=directory.revision,modify) => {
       const storage = new Map(snapshot);
       if (modify) {
@@ -2442,7 +6051,7 @@ test('WhatsApp uses one native history entry in the avatar tab even when popups 
   v.window.hauauGuestOpenShare(row.id, url, ()=>{});
   assert.deepEqual(v.navigation, [url]);
   assert.equal(v.shareTabs.length, 0);
-  assert.equal(JSON.parse(v.saved.get(key)).media.seconds, 3.38);
+  assert.equal(JSON.parse(v.saved.get(guestPlaybackKey)).media.seconds, 3.38);
 });
 
 test('a favorite survives the list reload and first detail tap with the same prepared decoder', () => {
@@ -2535,5 +6144,269 @@ test('opening a favorite uses one confirmed original video even with a legacy sa
     v.confirm({...state});
     assert.equal(v.window.hauauGuestReloadPlayer(row.id, row.feedVideoUrl), player);
     assert.equal(v.videos.length, 1);
+  }
+});
+
+test('Mac Safari Home rechecks the public player when returning from a private gallery', () => {
+  const v = visit('reload',{memberHome:true,storage:new Map(),
+    vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'});
+  v.window.hauauAvatarViewer = () => v.login;
+  const page = publicWindow('AB'), [a] = page.active.page.items;
+  v.confirm(page);
+  v.dismissHome();
+  const video = v.window.hauauGuestReloadPlayer(a.id,a.feedVideoUrl,'/home');
+  const ready = () => v.window.hauauHomeWheelReady(a.id,a.publicationEpoch ?? 0,a.feedVideoUrl,v.login);
+  const mark = id => v.window.hauauMarkVisibleHomePage('hauau.home.private.'+v.login,id);
+  mountHomeWheelVideo(video);
+  let frame;
+  Object.assign(video,{currentTime:3,paused:true,
+    play(){this.paused=false;return Promise.resolve();},
+    requestVideoFrameCallback(fn){frame=fn;return 7;},
+    cancelVideoFrameCallback(){frame=null;}});
+  // The public feed still names A while the actual page is private.
+  mark('');
+  assert.equal(ready(),false);
+  assert.equal(video.paused,false);
+  video.currentTime = 3.04;
+  frame(40,{mediaTime:3.04});
+  assert.equal(ready(),true);
+  v.window.hauauCancelHomeWheel();
+  assert.ok(video.paused);
+  assert.equal(video.currentTime,3);
+  assert.equal(ready(),false);
+  video.currentTime = 3.07;
+  frame(70,{mediaTime:3.07});
+  assert.equal(ready(),true);
+  // Flutter still names A and skips a duplicate public Select on this path.
+  mark(a.id);
+  assert.equal(video.dataset.guestWheelPreview,undefined);
+  mark('');
+  v.window.hauauCancelHomeWheel();
+  assert.equal(video.paused,false);
+  assert.equal(video.currentTime,3.07);
+  assert.equal(v.sent.some(m=>m.type==='select'),false);
+});
+
+test('Mac Safari Home wheel waits for motion and hands off or cancels the same signed-in decoder', () => {
+  for (const action of ['select','cancel']) {
+    const v = visit('reload',{memberHome:true,storage:new Map(),
+      vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'});
+    v.window.hauauAvatarViewer = () => v.login;
+    const page = publicWindow('ABC'), [a,b,c] = page.active.page.items;
+    b.publicationEpoch = 7;
+    v.confirm(page);
+    v.dismissHome();
+    const player = row => v.window.hauauGuestReloadPlayer(row.id,row.feedVideoUrl,'/home');
+    const first = player(a), next = player(b), other = player(c);
+    const ready = () => v.window.hauauHomeWheelReady(b.id,b.publicationEpoch,b.feedVideoUrl,v.login);
+    mountHomeWheelVideo(first);
+    mountHomeWheelVideo(next);
+    let frame, plays = 0;
+    const callbacks = {
+      requestVideoFrameCallback(fn) { frame = fn; return 7; },
+      cancelVideoFrameCallback() { frame = null; },
+    };
+    Object.assign(first,callbacks,{currentTime:3.25});
+    Object.assign(next,callbacks,{
+      currentTime:action === 'cancel' ? 1.75 : 0,
+      play() {
+        assert.ok(this.muted);
+        assert.equal(this.dataset.guestWheelPreview,'true');
+        plays++;
+        this.paused = false;
+        return Promise.resolve();
+      }
+    });
+    const start = next.currentTime;
+    assert.ok(next.paused);
+    assert.equal(next.dataset.guestWheelPreview,undefined);
+    assert.equal(ready(),false);
+    assert.equal(next.paused,false);
+    frame(0,{mediaTime:start});
+    assert.equal(ready(),false,'one still frame is insufficient');
+    assert.equal(plays,1);
+    next.currentTime = start + .05;
+    frame(50,{mediaTime:next.currentTime});
+    assert.equal(ready(),true);
+    assert.equal(next.dataset.guestWheelPreview,'true');
+    assert.equal(next.dataset.guestVideoResume,undefined);
+    assert.ok(other.paused);
+    assert.equal(v.sent.some(m => m.type === 'select'),false);
+    if (action === 'select') {
+      v.window.hauauGuestSelect(b.id,'/home');
+      assert.equal(next.dataset.guestWheelPreview,undefined);
+      assert.deepEqual(v.sent.filter(m => m.type === 'select').map(m => m.id),[b.id]);
+      v.confirm({...page,selected:b.id});
+      assert.equal(player(b),next);
+      assert.equal(next.paused,false);
+      assert.equal(next.currentTime,start + .05);
+      assert.ok(first.paused);
+      const back = () => v.window.hauauHomeWheelReady(a.id,0,a.feedVideoUrl,v.login);
+      assert.equal(back(),false);
+      assert.equal(first.dataset.guestWheelPreview,'true');
+      assert.equal(first.currentTime,3.25);
+      first.currentTime = 3.3;
+      frame(100,{mediaTime:first.currentTime});
+      assert.equal(back(),true);
+      v.window.hauauGuestSelect(a.id,'/home');
+      assert.equal(first.dataset.guestWheelPreview,undefined);
+      v.confirm(page);
+      assert.equal(player(a),first);
+      assert.equal(first.currentTime,3.3);
+      assert.equal(first.paused,false);
+      assert.ok(next.paused);
+    } else {
+      v.window.hauauCancelHomeWheel();
+      assert.equal(next.dataset.guestWheelPreview,undefined);
+      assert.ok(next.paused);
+      assert.equal(next.currentTime,start);
+      assert.equal(player(a),first);
+      assert.equal(v.sent.some(m => m.type === 'select'),false);
+    }
+    assert.equal(player(b),next);
+    assert.equal(v.videos.filter(video => video.dataset.avatar === b.id).length,1);
+  }
+});
+
+test('Mac Safari Home wheel only accepts a moving frame presented in the mounted Home slot', () => {
+  for (const action of ['present','cancel','no callback']) {
+    const v = visit('reload',{memberHome:true,storage:new Map(),
+      vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'});
+    v.window.hauauAvatarViewer = () => v.login;
+    const page = publicWindow('AB'), b = page.active.page.items[1];
+    v.confirm(page);
+    v.dismissHome();
+    const video = v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl,'/home');
+    const ready = () => v.window.hauauHomeWheelReady(b.id,0,b.feedVideoUrl,v.login);
+    let frame;
+    if (action !== 'no callback') {
+      video.requestVideoFrameCallback = fn => { frame = fn; return 7; };
+      video.cancelVideoFrameCallback = () => { frame = null; };
+    }
+    const present = time => {
+      video.currentTime = time;
+      const callback = frame;
+      frame = null;
+      callback?.(time*1000,{mediaTime:time});
+    };
+    assert.equal(ready(),false,'detached');
+    present(.05);
+    assert.equal(ready(),false,'a detached decoder can advance');
+    mountHomeWheelVideo(video);
+    video.isConnected = false;
+    present(.08);
+    assert.equal(ready(),false,'the slot itself is detached');
+    video.isConnected = true;
+    const slot = video.parentElement;
+    video.parentElement = video.parentNode = {hasAttribute:()=>false};
+    present(.10);
+    assert.equal(ready(),false,'wrong slot');
+    video.parentElement = video.parentNode = slot;
+    video.clientWidth = 0;
+    present(.15);
+    assert.equal(ready(),false,'zero width');
+    video.clientWidth = 360;
+    video.clientHeight = 0;
+    present(.20);
+    assert.equal(ready(),false,'zero height');
+    video.clientHeight = 640;
+    if (action === 'no callback') {
+      assert.equal(ready(),true);
+      v.window.hauauCancelHomeWheel();
+      continue;
+    }
+    video.currentTime = .25;
+    assert.equal(ready(),false,'no frame in this slot yet');
+    assert.equal(typeof frame,'function');
+    const late = frame;
+    if (action === 'present') {
+      present(.30);
+      assert.equal(ready(),true);
+      mountHomeWheelVideo(video);
+      assert.equal(ready(),false,'a replacement slot needs its own frame');
+      present(.35);
+      assert.equal(ready(),true);
+    }
+    v.window.hauauCancelHomeWheel();
+    assert.equal(frame,null);
+    if (action === 'cancel') late(300,{mediaTime:.30});
+    assert.ok(video.paused);
+    assert.equal(video.dataset.guestWheelPreview,undefined);
+    assert.equal(v.sent.some(m => m.type === 'select'),false);
+  }
+});
+
+test('Mac Safari Home wheel requires desktop Safari and the confirmed viewer, card, epoch and URL', () => {
+  const apple = {vendor:'Apple Computer, Inc.',userAgent:'Macintosh AppleWebKit Safari/605'};
+  const blink = {vendor:'Google Inc.',requestApi:{prototype:{isReloadNavigation:false}},
+    userAgentData:{platform:'macOS',mobile:false,brands:[{brand:'Google Chrome'}]}};
+  for (const browser of [...guestBrowsers,blink,{...apple,maxTouchPoints:5},{...apple,userAgent:'iPhone Mobile Safari/605'}]) {
+    const {window} = visit('reload',{...browser,memberHome:true,storage:new Map()});
+    assert.equal(window.hauauHomeWheelReady,undefined);
+    assert.equal(window.hauauCancelHomeWheel,undefined);
+  }
+  const v = visit('reload',{...apple,memberHome:true,storage:new Map()});
+  v.window.hauauAvatarViewer = () => v.login;
+  const page = publicWindow('AB'), [a,b] = page.active.page.items;
+  b.publicationEpoch = 7;
+  const guest = visit('reload',{...apple,storage:new Map()});
+  guest.confirm(page);
+  assert.equal(guest.window.hauauHomeWheelReady?.(b.id,7,b.feedVideoUrl,v.login) ?? null,null);
+  const ready = v.window.hauauHomeWheelReady;
+  assert.equal(ready(b.id,7,b.feedVideoUrl,v.login),null);
+  v.confirm(page);
+  const next = v.window.hauauGuestReloadPlayer(b.id,b.feedVideoUrl,'/home');
+  const other = JSON.stringify({...JSON.parse(v.login),login:2});
+  assert.equal(ready('unknown',7,b.feedVideoUrl,v.login),null);
+  assert.equal(ready(b.id,8,b.feedVideoUrl,v.login),null);
+  assert.equal(ready(b.id,7,a.feedVideoUrl,v.login),null);
+  assert.equal(ready(b.id,7,b.feedVideoUrl,other),null);
+  v.window.hauauAvatarViewer = () => other;
+  assert.equal(ready(b.id,7,b.feedVideoUrl,v.login),null);
+  assert.equal(ready(b.id,7,b.feedVideoUrl,other),null);
+  assert.ok(next.paused);
+  assert.equal(next.dataset.guestWheelPreview,undefined);
+});
+
+test('Safari Home keeps only the native player and never serializes a poster', async () => {
+  for (const device of ['Macintosh AppleWebKit Safari/605','iPhone AppleWebKit Version/18 Mobile/15 Safari/604']) {
+    for (const change of ['reload','photo','private','cancel','parent','hidden','persisted']) {
+      const storage=new Map(), copies=[];
+      const v=visit('reload',{memberHome:true,storage,
+        vendor:'Apple Computer, Inc.',userAgent:device});
+      v.window.hauauAvatarViewer=()=>v.login;
+      v.confirm(confirmed);
+      v.dismissHome();
+      const video=v.video,create=v.document.createElement;
+      Object.assign(video,{videoWidth:1080,videoHeight:1920,parentElement:{firstElementChild:video},
+        paused:false,currentTime:1.5,closest:()=>null,
+        requestVideoFrameCallback(){return 102;},cancelVideoFrameCallback(){},
+        after(frame){copies.push(frame);}});
+      v.document.createElement=tag=>{if(tag==='canvas')copies.push(tag);return create(tag);};
+      v.window.hauauGuestMedia(row.id,null,row.feedVideoUrl,false,'/home');
+      video.onplaying();
+      if(change==='photo')v.window.hauauGuestMedia(row.id,'photo',row.feedVideoUrl,true,'/home');
+      if(change==='private')v.window.hauauMarkVisibleHomePage('hauau.home.private.'+v.login,'');
+      if(change==='parent')video.parentElement={firstElementChild:video};
+      if(change==='hidden'){v.document.hidden=true;v.events.visibilitychange();}
+      if(change==='persisted')v.events.pagehide({persisted:true});
+      if(change==='cancel'||change==='parent'){
+        v.events.beforeunload({defaultPrevented:change==='cancel'});
+        await Promise.resolve();
+        assert.equal(video.paused,false);
+      }
+      if(change==='reload'){
+        video.currentTime=1.7;
+        v.events.beforeunload({});
+        v.document.hidden=true;
+        v.events.pagehide({persisted:false});
+        assert.equal(video.src,undefined);
+        const media=JSON.parse(storage.get('hauau.playback.v1.'+JSON.stringify([binding.options.projectId,'/home',v.login]))).media;
+        assert.equal(media.frame,undefined);
+        assert.equal(media.seconds,1.7);
+      }
+      assert.equal(video.poster,undefined);
+      assert.deepEqual(copies,[],device+' '+change);
+    }
   }
 });

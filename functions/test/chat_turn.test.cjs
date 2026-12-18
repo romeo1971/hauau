@@ -63,6 +63,18 @@ test('simultaneous chat claims, replay, highlights, expired lease and access rev
   }
 });
 
+test('index initialization keeps the index name and provider response out of logs', async t => {
+  const service = Object.create(PineconeService.prototype);
+  service.indexName = 'private-fixture-index';
+  const failure = new Error('confidential-provider-response');
+  service.pinecone = {listIndexes:async()=>({indexes:[]}),createIndex:async()=>{throw failure;}};
+  const logs = [];
+  for (const method of ['log','error']) t.mock.method(console,method,(...args)=>logs.push(args.join(' ')));
+  await assert.rejects(service.initializeIndex(),error=>error===failure);
+  assert.equal(logs.length,2);
+  assert.doesNotMatch(logs.join(' '),/private-fixture|confidential-provider/);
+});
+
 test('two independent namespace queries share an embedding and an index list', async () => {
   const service = Object.create(PineconeService.prototype);
   const globalIndex = process.env.PINECONE_GLOBAL_INDEX || 'sunriza26-avatar-data';

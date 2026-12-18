@@ -3,7 +3,7 @@ import {randomUUID} from 'crypto';
 import type Stripe from 'stripe';
 import {https} from 'firebase-functions/v1';
 import {getMediaStripe} from './mediaCheckout';
-import {ownedStripeAccount} from './stripeAccountOwner';
+import {accountDeletionPending,ownedStripeAccount} from './stripeAccountOwner';
 import {earnedBalance, postSellerFunds} from './marketWallet';
 import {walletChanges} from './centWallet';
 import {mediaKey} from './mediaPricing';
@@ -69,7 +69,7 @@ export const sellerWithdrawal = https.onCall(async (input,ctx) => {
       tx.update(ref, {lease, leaseUntil:Date.now()+5*60000});
       return saved;
     }
-    if (!snap.exists || snap.get('pendingWithdrawal')) throw pending();
+    if (!snap.exists || snap.get('pendingWithdrawal') || await accountDeletionPending(tx,uid)) throw pending();
     const profile=snap.data()!, quote=terms(profile, policy.data() as PayoutTariff | undefined);
     if (quote.gross !== input.gross || quote.fee !== input.fee || quote.direct !== input.direct)
       throw problem('Auszahlungsangebot hat sich geändert. Bitte erneut öffnen.','quote_changed');
@@ -127,7 +127,7 @@ export const sellerWithdrawal = https.onCall(async (input,ctx) => {
     const canSend=await db.runTransaction(async tx => {
       const [saved,snap] = await tx.getAll(ref,user);
       if (saved.get('lease') !== lease || snap.get('pendingWithdrawal') !== ref.id || saved.get('leaseUntil') <= Date.now()) throw pending();
-      const ready=account.payouts_enabled && account.capabilities?.transfers === 'active' &&
+      const ready=!await accountDeletionPending(tx,uid) && account.payouts_enabled && account.capabilities?.transfers === 'active' &&
         account.settings?.payouts?.schedule?.interval !== 'manual' && snap.get('stripeConnectAccountId') === plan.destination &&
         !snap.get('payoutsFrozen') && !snap.get('creditsFrozen') && !snap.get('sellerDebtCents');
       if (!ready) return false;

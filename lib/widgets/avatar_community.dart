@@ -127,6 +127,7 @@ class _CommunityActionsState extends State<CommunityActions> {
   StreamSubscription<AccountProfileDocument>? _profile;
   String _commentName = '';
   AvatarCommentPage? _page;
+  CommentWrites get _submissions => _page?.submissions ?? _discussion;
   Timer? _prepareTimer;
   final _nameFailures = <String>{};
   int _nameView = 0;
@@ -294,55 +295,46 @@ class _CommunityActionsState extends State<CommunityActions> {
     }
     _summary?.cancel();
     _heart?.cancel();
-    _summary = _ref
-        .snapshots(includeMetadataChanges: true)
-        .listen(
-          (doc) {
-            if (!_current ||
-                doc.metadata.isFromCache ||
-                doc.metadata.hasPendingWrites) {
-              return;
-            }
-            setState(() {
-              _statsFailed = false;
-              _data = doc.data() ?? {};
-              _rail?.acceptTotals(_data);
-              if ((_data?['comments'] ?? 0) >= (_pendingCount ?? 0)) {
-                _pendingCount = null;
-              }
-            });
-            if (!_signed) return;
-            if (_panel != 'caption' && (_data == null || !_visible && _open)) {
-              _history?.remove();
-            }
-            if (!_visible && _page != null) _stopDiscussion();
-            if (_visible && !widget.privateChat) _prepareComments();
-          },
-          onError: (Object error) {
-            if (!_current) return;
-            setState(() {
-              if (error is FirebaseException &&
-                  error.code == 'permission-denied') {
-                _data = null;
-                _rail?.counts = null;
-              }
-              _statsFailed = _data == null && _rail?.counts == null;
-            });
-            if (!_signed) return;
-            _stopDiscussion();
-            if (_panel != 'caption') _history?.remove();
-          },
-        );
+    _summary = feedSnapshots(_ref, _rail).listen(
+      (doc) {
+        if (!_current) return;
+        setState(() {
+          _statsFailed = false;
+          _data = doc.data() ?? {};
+          _rail?.acceptTotals(_data);
+          if ((_data?['comments'] ?? 0) >= (_pendingCount ?? 0)) {
+            _pendingCount = null;
+          }
+        });
+        if (!_signed) return;
+        if (_panel != 'caption' && (_data == null || !_visible && _open)) {
+          _history?.remove();
+        }
+        if (!_visible && _page != null) _stopDiscussion();
+        if (_visible && !widget.privateChat) _prepareComments();
+      },
+      onError: (Object error) {
+        if (!_current) return;
+        setState(() {
+          if (error is FirebaseException && error.code == 'permission-denied') {
+            _data = null;
+            _rail?.counts = null;
+          }
+          _statsFailed = _data == null && _rail?.counts == null;
+        });
+        if (!_signed) return;
+        _stopDiscussion();
+        if (_panel != 'caption') _history?.remove();
+      },
+    );
     if (_signed) {
-      _heart = feedEntryHeart(widget.avatarId, _viewer!.uid)
-          .snapshots(includeMetadataChanges: true)
-          .listen(
+      _heart =
+          feedSnapshots(
+            feedEntryHeart(widget.avatarId, _viewer!.uid),
+            _rail,
+          ).listen(
             (doc) {
-              if (!_current ||
-                  doc.metadata.isFromCache ||
-                  doc.metadata.hasPendingWrites) {
-                return;
-              }
+              if (!_current) return;
               setState(() => _confirmHeart(doc.exists));
             },
             onError: (Object error) {
@@ -362,12 +354,14 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   AvatarCommentPage _acquirePage() {
+    final attach = _page == null;
     final page = _page ??= AvatarCommentPage.acquire(
       owner: _heartLogin!,
       avatar: widget.avatarId,
       version: widget.discussionScope,
       grant: widget.privateVisitor ? _rail : null,
     );
+    if (attach) page.submissions.addListener(_writesChanged);
     _commentView ??= page.view;
     return page;
   }
@@ -454,7 +448,7 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   void _confirmLocal(String id) {
-    final local = _discussion.comments.remove(id);
+    final local = _submissions.comments.remove(id);
     if (local != null) {
       _page!.confirmLocal(id, _confirmedRow(id)?['createdAt'] as int?, {
         'mine': true,
@@ -555,7 +549,7 @@ class _CommunityActionsState extends State<CommunityActions> {
   void _watchOutsidePage() {
     if (!_more) return;
     final version = _discussionVersion;
-    for (final item in _discussion.comments.values) {
+    for (final item in _submissions.comments.values) {
       final id = item.id;
       if (item.status != CommentStatus.sent ||
           _outsideWatches.containsKey(id)) {
@@ -570,7 +564,7 @@ class _CommunityActionsState extends State<CommunityActions> {
         setState(() {
           _outsideWatches.remove(id)?.cancel();
           _outsidePage.remove(id);
-          _discussion.comments.remove(id);
+          _submissions.comments.remove(id);
         });
       }
 
@@ -650,12 +644,8 @@ class _CommunityActionsState extends State<CommunityActions> {
     _comments = page.watchRows(query, accept, fail, rowLimit: _limit);
   }
 
-  Future<void> _login({bool forHeart = false}) async {
-    if (ModalRoute.of(context)?.isCurrent != true) return;
-    await Navigator.of(
-      context,
-    ).pushNamed('/sign-in', arguments: forHeart ? AuthScreen.votePrompt : null);
-  }
+  Future<void> _login({bool forHeart = false}) =>
+      AuthScreen.showAvatarSignIn(context, forHeart: forHeart);
 
   void _showPanel(String panel) {
     if (_history != null ||
@@ -741,6 +731,7 @@ class _CommunityActionsState extends State<CommunityActions> {
     _commentName = '';
     ++_nameView;
     _nameFailures.clear();
+    _page?.submissions.removeListener(_writesChanged);
     if (leaving) {
       _page?.view = _commentView;
       _page?.release();
@@ -825,9 +816,10 @@ class _CommunityActionsState extends State<CommunityActions> {
   }
 
   Future<void> _submitComment(Map message) async {
+    if (_page?.current != true) throw StateError('Discussion closed');
     final id = message['requestId'] as String;
     if (_confirmedRow(id) != null) return;
-    final existing = _discussion.comments[id];
+    final existing = _submissions.comments[id];
     if (message['action'] == 'retryComment'
         ? existing?.status != CommentStatus.failed
         : existing != null) {
@@ -845,14 +837,14 @@ class _CommunityActionsState extends State<CommunityActions> {
           replyTo: reply.isEmpty ? null : reply,
           replyName: reply.isEmpty
               ? null
-              : _discussion.comments[reply]?.name ?? _author(reply),
+              : _submissions.comments[reply]?.name ?? _author(reply),
         );
     final avatar = widget.avatarId;
     // Keep provisional counts out of the confirmed rail and startup caches.
     _pendingCount = (_pendingCount ?? _data?['comments'] as int? ?? 0) + 1;
-    await _discussion.send(comment, (data) => _write(avatar, data));
+    await _submissions.send(comment, (data) => _write(avatar, data));
     if (_current &&
-        _discussion.comments[id] == comment &&
+        _submissions.comments[id] == comment &&
         comment.status == CommentStatus.failed &&
         _pendingCount != null) {
       setState(() {
@@ -1047,7 +1039,7 @@ class _CommunityActionsState extends State<CommunityActions> {
           final comment = _confirmedRow(row);
           if (!RegExp(r'^[A-Za-z0-9]{20}$').hasMatch(row) ||
               (comment == null &&
-                  _discussion.comments[row]?.status != CommentStatus.sent)) {
+                  _submissions.comments[row]?.status != CommentStatus.sent)) {
             throw StateError('Comment unavailable');
           }
           final liked = m['liked'] as bool;
@@ -1138,7 +1130,6 @@ class _CommunityActionsState extends State<CommunityActions> {
     final labels = <String, String>{
       'commentTextPlaceholderFor': "${loc.t('feed.write')} · {name}",
       'commentTextPlaceholder': loc.t('feed.write'),
-      'commentEmojiLabel': 'Emoji',
       'commentEmojiAllLabel': 'Emoji',
       'common.close': mat.closeButtonTooltip,
       'commentSubmit': loc.t('feed.write'),
@@ -1192,7 +1183,6 @@ class _CommunityActionsState extends State<CommunityActions> {
       'previewOnly': _data == null,
       'panel': _panel,
       'bio': widget.bio,
-      'compactType': MediaQuery.sizeOf(context).width > 600,
       'open': _open,
       'privateChat': widget.privateChat,
       'visible': _data == null || _visible,
@@ -1223,7 +1213,7 @@ class _CommunityActionsState extends State<CommunityActions> {
                   {'id': row.key, 'data': _presentRow(row.key, row.value)},
               ],
         'local': [
-          for (final item in _discussion.comments.values)
+          for (final item in _submissions.comments.values)
             {
               'id': item.id,
               'data': {
@@ -1282,7 +1272,6 @@ class _CommunityActionsState extends State<CommunityActions> {
                 'bio': widget.bio,
                 'lang': loc.activeCode,
                 'rtl': Directionality.of(context) == TextDirection.rtl,
-                'compactType': MediaQuery.sizeOf(context).width > 600,
                 'labels': {'captionMore': mat.moreButtonTooltip},
               }),
               onMessage: _message,
@@ -1374,7 +1363,9 @@ class _CommunityActionsState extends State<CommunityActions> {
                                 final confirmedHeart = _current
                                     ? (_rail == null ? _liked : _rail.liked)
                                     : null;
-                                return CommunitySurface(
+                                Widget panel([
+                                  Size? bounds,
+                                ]) => CommunitySurface(
                                   key: kIsWeb ? ValueKey(_expanded) : null,
                                   htmlSource: html ?? '',
                                   railAvatar: widget.privateChat
@@ -1383,6 +1374,11 @@ class _CommunityActionsState extends State<CommunityActions> {
                                   railLogin: railLogin,
                                   state: jsonEncode({
                                     ...state,
+                                    if (bounds != null)
+                                      'commentBounds': [
+                                        bounds.width,
+                                        bounds.height,
+                                      ],
                                     'liked': confirmedHeart == true,
                                     'pendingHeart': _entryHearts.pending(
                                       _heartLogin,
@@ -1401,6 +1397,12 @@ class _CommunityActionsState extends State<CommunityActions> {
                                   }),
                                   onMessage: _message,
                                 );
+                                if (kIsWeb && _open) {
+                                  return LayoutBuilder(
+                                    builder: (_, box) => panel(box.biggest),
+                                  );
+                                }
+                                return panel();
                               },
                             ),
                     ),
@@ -1470,12 +1472,7 @@ class _CommunitySettingsState extends State<CommunitySettings> {
               trailing: CloseButton(onPressed: () => Navigator.pop(context)),
             ),
             if (snap.hasError)
-              Text(
-                loc.t(
-                  'avatars.details.errorGeneric',
-                  params: {'msg': snap.error.toString()},
-                ),
-              )
+              Text(loc.t('access.unavailable'))
             else if (snap.data == null)
               const CircularProgressIndicator()
             else

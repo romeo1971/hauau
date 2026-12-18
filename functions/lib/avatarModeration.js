@@ -45,6 +45,7 @@ const circles_1 = require("./circles");
 const avatarCommunity_1 = require("./avatarCommunity");
 const commentNames_1 = require("./commentNames");
 const mediaPricing_1 = require("./mediaPricing");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const denied = () => new https_1.HttpsError('permission-denied', 'Moderation unavailable.');
 function legacyDigestMatches(uid, avatar, id, row, digest, replyIds) {
     const parent = row.parentCommentId || '';
@@ -133,7 +134,7 @@ exports.moderateAvatar = (0, https_1.onCall)({ region: 'us-central1' }, async ({
                 index: kind === 'text' ? (_h = data.index) !== null && _h !== void 0 ? _h : null : (_j = comment.get('index')) !== null && _j !== void 0 ? _j : null, status: (_k = report.get('status')) !== null && _k !== void 0 ? _k : 'open', at: firestore_1.FieldValue.serverTimestamp() }, { merge: true });
             return;
         }
-        if (avatar.get('userId') !== uid || !report.exists)
+        if (avatar.get('userId') !== uid || !report.exists || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
             throw denied();
         const archived = feed.collection('heldComments').doc(id);
         if (action === 'block' || action === 'unblock') {

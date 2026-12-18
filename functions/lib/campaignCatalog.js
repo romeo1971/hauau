@@ -34,6 +34,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.clean = void 0;
+exports.isPrincipalAddress = isPrincipalAddress;
 exports.campaignRole = campaignRole;
 exports.appointAdmin = appointAdmin;
 exports.catalogPage = catalogPage;
@@ -44,12 +45,14 @@ const campaignSeats_1 = require("./campaignSeats");
 const mediaPricing_1 = require("./mediaPricing");
 const rootEmail = 'struppilog@gmail.com';
 const roles = () => admin.firestore().collection('campaignAdmins');
+function isPrincipalAddress(email) {
+    return (email === null || email === void 0 ? void 0 : email.toLowerCase()) === rootEmail;
+}
 async function campaignRole(uid) {
-    var _a;
     const user = await admin.auth().getUser(uid);
     if (user.disabled || !user.emailVerified)
         return 'none';
-    if (((_a = user.email) === null || _a === void 0 ? void 0 : _a.toLowerCase()) === rootEmail) {
+    if (isPrincipalAddress(user.email)) {
         const binding = admin.firestore().doc('campaignSettings/principal');
         const isRoot = await binding.firestore.runTransaction(async (tx) => {
             const saved = await tx.get(binding);

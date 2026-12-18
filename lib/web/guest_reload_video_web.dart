@@ -1,3 +1,4 @@
+import '../widgets/hero_sound_button.dart';
 import 'avatar_start_slot_web.dart';
 import 'list_video_frame_web.dart';
 import 'dart:async';
@@ -243,6 +244,10 @@ external web.HTMLVideoElement? _find(
   JSString url,
   JSString? scope,
 );
+
+@JS('hauauCanResumePlayer')
+external JSBoolean _canResumePlayer(web.HTMLVideoElement video);
+
 @JS('hauauPrivateReloadPlayer')
 external web.HTMLVideoElement? _findPrivate(JSString avatar, JSString url);
 
@@ -292,6 +297,7 @@ Widget? reloadHeroVideo(
   required bool paused,
   required bool modeReady,
   bool prepareNeighbor = false,
+  Object? playbackRow,
   required Widget fallback,
   required ValueChanged<bool> onPlayableChanged,
 }) {
@@ -314,11 +320,17 @@ Widget? reloadHeroVideo(
           key: ObjectKey(video),
           video: video,
           publicFeed: !privateChat && !privateOwner,
+          homeWheel:
+              scope == '/home' &&
+              !privateChat &&
+              !privateOwner &&
+              globalContext.has('hauauHomeWheelReady'),
           ownerOpening: opening,
           active: active,
           paused: paused,
           modeReady: modeReady,
           prepareNeighbor: prepareNeighbor,
+          playbackRow: playbackRow,
           fallback: fallback,
           onPlayableChanged: onPlayableChanged,
         );
@@ -329,18 +341,22 @@ class _GuestReloadVideo extends StatefulWidget {
     super.key,
     required this.video,
     required this.publicFeed,
+    required this.homeWheel,
     this.ownerOpening,
     required this.active,
     required this.paused,
     required this.modeReady,
     required this.prepareNeighbor,
+    required this.playbackRow,
     required this.fallback,
     required this.onPlayableChanged,
   });
   final web.HTMLVideoElement video;
   final bool publicFeed;
+  final bool homeWheel;
   final _OwnerListClip? ownerOpening;
   final bool active, paused, modeReady, prepareNeighbor;
+  final Object? playbackRow;
   final Widget fallback;
   final ValueChanged<bool> onPlayableChanged;
 
@@ -361,6 +377,7 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
   bool? _playable;
   bool _visible = false;
   bool _slotReady = false;
+  bool _presentedReload = false;
   int? _loginFrame;
   // Home can replace its initial platform view as the account finishes
   // loading. A frame presented in the old slot cannot confirm the new one.
@@ -389,6 +406,7 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         // the current route. Its video is already visible and playing.
         _slot = video.parentElement as web.HTMLElement;
         _slotReady = true;
+        _presentedReload = _feedReload;
       }
     }
     void ready(web.Event event) {
@@ -404,23 +422,35 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     _loaded = video.onLoadedData.listen(ready);
     _playing = video.onPlaying.listen(ready);
     _error = video.onError.listen((_) => _report(false));
-    _visibility = web.document.onVisibilityChange.listen((_) => _sync());
+    _visibility = web.document.onVisibilityChange.listen((_) => _resumeSlot());
     _pause = video.onPause.listen((_) {
       // Reattaching a platform view can pause its element after play() resolves.
-      if (_owns && _play) {
-        web.window.requestAnimationFrame(((num _) => _sync()).toJS);
+      if (_play && (_owns || !video.isConnected)) {
+        web.window.requestAnimationFrame(((num _) => _resumeSlot()).toJS);
       }
     });
     if (_slotReady && video.error == null && video.readyState >= 2) {
       // The adopted favorite already paints this exact decoder. A first
       // fallback frame would cover its picture before the callback runs.
       _playable = true;
-      scheduleMicrotask(() {
-        if (mounted && _playable == true) widget.onPlayableChanged(true);
-      });
+      _notifyPlaybackRow();
     } else {
       _readDecoderState();
     }
+  }
+
+  void _notifyPlaybackRow() {
+    final row = widget.playbackRow;
+    final status = _playable;
+    if (status == null) return;
+    scheduleMicrotask(() {
+      if (mounted &&
+          identical(widget.playbackRow, row) &&
+          _playable == status &&
+          (!status || widget.video.error == null)) {
+        widget.onPlayableChanged(status);
+      }
+    });
   }
 
   void _readDecoderState() {
@@ -460,8 +490,33 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     );
   }
 
+  void _resumeSlot() {
+    if (!mounted) return;
+    if (_owns) {
+      _sync();
+    } else if (_presentedReload) {
+      _present();
+    }
+  }
+
+  // A Mac Safari wheel gesture can start this exact decoder before
+  // PageView settles. Only that short-lived preview owns playback here.
+  bool get _wheelPreview =>
+      widget.publicFeed &&
+      widget.active &&
+      widget.modeReady &&
+      _visible &&
+      !web.document.hidden &&
+      widget.video.hasAttribute('data-guest-wheel-preview');
+
   void _sync() {
     _slot?.style.visibility = widget.active && widget.modeReady ? '' : 'hidden';
+    if (widget.homeWheel && _slot != null) {
+      _slot!.toggleAttribute(
+        'data-home-wheel-slot',
+        widget.active && widget.modeReady && _visible,
+      );
+    }
     if (!mounted || !_owns) return;
     _readDecoderState();
     final video = widget.video;
@@ -472,8 +527,9 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
       _stopPreparingNeighbor();
     }
     if (!widget.modeReady) return;
-    if (_play && _loginVideo) {
-      // The same slot may still be hidden for a frame when Home reappears.
+    if (_play && (_loginVideo || _presentedReload)) {
+      // On a reverse swipe the retained feed slot can still have zero size.
+      // Start its decoder once the same slot is drawable again.
       if (video.paused &&
           (!video.isConnected ||
               video.clientWidth == 0 ||
@@ -481,13 +537,16 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         _waitForLayout(_slot!);
         return;
       }
-      if (_playable != true && video.has('requestVideoFrameCallback')) {
+      if (_waitingForLoginFrame && video.has('requestVideoFrameCallback')) {
         _waitForLoginFrame();
       }
     }
+    if (_wheelPreview && !_play) return;
     if (!_neighborAttempted &&
         widget.prepareNeighbor &&
         widget.publicFeed &&
+        video.preload != 'metadata' &&
+        video.preload != 'none' &&
         _visible &&
         widget.active &&
         widget.paused &&
@@ -552,7 +611,7 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     _neighborFrame = null;
     _neighborDeadline?.cancel();
     widget.video.cancelVideoFrameCallback(frame);
-    if (_owns && !_play) widget.video.pause();
+    if (_owns && !_play && !_wheelPreview) widget.video.pause();
   }
 
   void _attach(Object node) {
@@ -578,7 +637,8 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
         if (!mounted ||
             !slot.isConnected ||
             slot.clientHeight == 0 ||
-            (_loginVideo && slot.clientWidth == 0)) {
+            ((_loginVideo || (widget.publicFeed && _feedReload)) &&
+                slot.clientWidth == 0)) {
           return;
         }
         _layout?.disconnect();
@@ -597,11 +657,41 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     final slot = _slot;
     if (!mounted || !_slotReady || slot == null || _owns) return;
     final video = widget.video;
+    // A rebuild can follow a denied resume. Recheck at the point of
+    // insertion, including after layout, without grabbing a successor's video.
+    if (_presentedReload) {
+      if (!_play ||
+          !widget.publicFeed ||
+          !widget.modeReady ||
+          !_feedReload ||
+          video.isConnected ||
+          slot.firstElementChild != null ||
+          !globalContext.has('hauauCanResumePlayer') ||
+          !_canResumePlayer(video).toDart) {
+        return;
+      }
+      if (!slot.isConnected ||
+          slot.clientWidth == 0 ||
+          slot.clientHeight == 0) {
+        _waitForLayout(slot);
+        return;
+      }
+    }
     final shell =
         video.closest('#home-start, #private-chat-start') as web.HTMLElement?;
     // Keep the live picture in its original layer until Flutter has painted
     // the selected media mode and its destination has a real layout.
     if (shell != null && (!widget.modeReady || _playable == null)) return;
+    if (shell != null &&
+        widget.publicFeed &&
+        _feedReload &&
+        (!slot.isConnected ||
+            slot.clientWidth == 0 ||
+            slot.clientHeight == 0)) {
+      _slotReady = false;
+      _waitForLayout(slot);
+      return;
+    }
     // A click on the visible reload cover precedes the matching Flutter
     // build. Leave its paused picture in place while the selected photo loads.
     final pendingMode = shell?.getAttribute('data-media-choice');
@@ -620,6 +710,7 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
       slot.appendChild(video);
       web.window.requestAnimationFrame(((num _) => _sync()).toJS);
     }
+    _presentedReload = widget.publicFeed && _feedReload;
     video.style.cssText =
         'display:block;width:100%;height:100%;object-fit:cover;pointer-events:none';
     if (shell?.id == 'private-chat-start') {
@@ -630,6 +721,7 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
     } else if (shell != null &&
         _play &&
         _playable == true &&
+        !video.hasAttribute('data-guest-seeking') &&
         shell.querySelector('img[data-video-frame]:not([hidden])') == null) {
       // Guest Explore hides its cover inline, but its controls still need
       // the same handoff as a public avatar opened directly.
@@ -654,11 +746,22 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
   @override
   void didUpdateWidget(_GuestReloadVideo oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // The directory can replace a startup row while this decoder stays
+    // mounted. Playback readiness is recorded per row in ExploreScreen.
+    if (!identical(oldWidget.playbackRow, widget.playbackRow)) {
+      _notifyPlaybackRow();
+    }
     _sync();
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) => _sync();
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _resumeSlot();
+    } else {
+      _sync();
+    }
+  }
 
   @override
   void dispose() {
@@ -693,17 +796,27 @@ class _GuestReloadVideoState extends State<_GuestReloadVideo>
             onElementCreated: _attach,
           ),
         ),
-        Offstage(
-          offstage:
-              (_owns ||
-                  (_feedReload &&
-                      (!widget.publicFeed ||
-                          widget.video.closest('#home-start') != null))) &&
-              _playable == true &&
-              widget.modeReady &&
-              widget.active,
-          child: widget.fallback,
-        ),
+        // A guest video reload owns the actual playing element from startup.
+        // Never paint a gallery or profile picture over its first frame.
+        if (!(widget.active &&
+            _playable != false &&
+            widget.video.hasAttribute('data-guest-video-resume')))
+          Offstage(
+            offstage:
+                (_owns ||
+                    (_feedReload &&
+                        (!widget.publicFeed ||
+                            widget.video.closest('#home-start') != null))) &&
+                _playable == true &&
+                widget.modeReady &&
+                widget.active,
+            child: widget.fallback,
+          ),
+        if (_playable == true &&
+            widget.modeReady &&
+            widget.active &&
+            !widget.paused)
+          HeroSoundButton.browser(element: widget.video),
       ],
     );
   }

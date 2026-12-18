@@ -257,12 +257,22 @@ test('a retired offer currency prevents a new bundle or free order and closes an
   const {avatar,bundle,quote,items}=await setup(),buyer=db.collection('users').doc(),stripe=localMediaStripe();
   t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',()=>stripe.adapter);
   await buyer.set({walletVersion:2,credits:500});
-  const open=await startCampaignCart(buyer.id,{...quote,method:'stripe',expectedTotal:349},stripe.client);
+  const start=()=>startCampaignCart(buyer.id,{...quote,method:'stripe',expectedTotal:349},stripe.client);
+  const guard=db.doc('creditPackageOrders/'+buyer.id);
+  await guard.set({deletionUntil:Date.now()+60000});
+  await assert.rejects(start(),{code:'failed-precondition'});
+  assert.equal(stripe.sessions.size,0);
+  await guard.delete();
+  const open=await start();
+  const {assertDeletableAccount}=require('../lib/avatarDeletion');
+  const check=()=>db.runTransaction(tx=>assertDeletableAccount(tx,buyer.id));
+  await assert.rejects(check(),{code:'failed-precondition'});
   const reserved=db.doc('campaignMediaOrders/'+open.order),prior=await reserved.get();
   await reserved.update({currency:'gbp',lines:prior.get('lines').map(l=>({...l,currency:'gbp'}))});
   stripe.sessions.get(open.session).currency='gbp';
   const status=await campaignMediaCheckout.run({action:'avatarOrderStatus',order:open.order},{auth:{uid:buyer.id}});
   assert.equal(status.expired,true);assert.equal(stripe.sessions.get(open.session).status,'expired');
+  await check();
   await bundle.update({currency:'CHF'});
   assert.deepEqual((await listAvatarBundles({avatarId:avatar.id})).items,[]);
   for(const method of ['stripe','credits'])await assert.rejects(startCampaignCart(buyer.id,{...quote,method,currency:'chf',

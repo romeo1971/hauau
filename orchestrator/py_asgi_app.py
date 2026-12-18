@@ -10,8 +10,8 @@ import websockets
 import datetime as dt
 import jwt
 import struct
-from typing import Optional, Any
-import time
+from contextlib import AsyncExitStack
+from typing import Optional
 
 try:
     from livekit import rtc
@@ -83,16 +83,16 @@ def _upsample_16k_to_48k_int16le(data: bytes) -> bytes:
 # --- LiveKit Audio Publisher (optional) ---
 # Default: aktiv (kein Secret/Flag nötig)
 ORCH_PUBLISH_AUDIO = os.getenv("ORCH_PUBLISH_AUDIO", "1").strip() not in ("0", "false", "False")
-current_audio_room: Optional[str] = None
-last_client_room: Optional[str] = None  # Fallback: letzter room aus speak-Request
-_audio48k_buf = bytearray()  # Frames für LiveKit in 20ms Stücken puffern
-room_to_agent: dict[str, str] = {}
 
-# MuseTalk entfernt – keine globalen Forwarder mehr
-ORCH_FORWARD_TO_MUSETALK = False
-MUSETALK_WS_URL = ""
-_musetalk_ws: Optional[Any] = None
-_musetalk_room_sent = False
+try:
+    from training_proxy import speech_access
+except ImportError:
+    from backend.app.training_proxy import speech_access
+
+
+async def _verified(req: Request, body: dict, action: str):
+    return await asyncio.to_thread(speech_access, req.headers.get("Authorization", ""), body, action)
+
 
 class _LkAudioPub:
     def __init__(self):
@@ -132,22 +132,26 @@ class _LkAudioPub:
                 }
                 token = jwt.encode(payload, LIVEKIT_API_SECRET, algorithm="HS256")
 
-            self._room = rtc.Room(room_options=rtc.RoomOptions(auto_subscribe=True))
-            await self._room.connect(url, token)
-            # WICHTIG: AudioSource als MICROPHONE (nicht als screenshare/file) damit BitHuman es als User-Voice erkennt!
-            self._source = rtc.AudioSource(rtc.AudioSourceOptions(echo_cancellation=False, noise_suppression=False))
+            self._room = rtc.Room()
+            await self._room.connect(url, token, options=rtc.RoomOptions(auto_subscribe=False))
+            self._source = rtc.AudioSource(48000, 1)
             # Track als "microphone" publishen (Source.MICROPHONE)
             self._track = rtc.LocalAudioTrack.create_audio_track("user-voice", self._source)
             await self._room.local_participant.publish_track(self._track)
             self._connected_room = room_name
-            print(f"✅ LiveKit audio publisher connected: room={room_name}")
         except Exception:
-            self._room = None
-            self._source = None
-            self._track = None
-            self._connected_room = None
+            await self.disconnect()
 
-    def publish_pcm16_48k_mono(self, data: bytes):
+    async def disconnect(self):
+        room, self._room = self._room, None
+        self._source = self._track = self._connected_room = None
+        if room:
+            try:
+                await room.disconnect()
+            except Exception:
+                pass
+
+    async def publish_pcm16_48k_mono(self, data: bytes):
         if not ORCH_PUBLISH_AUDIO or rtc is None:
             return
         if not self._source or not data:
@@ -160,11 +164,12 @@ class _LkAudioPub:
                 num_channels=1,
                 samples_per_channel=samples,
             )
-            self._source.capture_frame(frame)
+            await self._source.capture_frame(frame)
         except Exception:
             return
 
-lk_audio_pub = _LkAudioPub()
+# Only used to cancel an authorized stream. Buffers belong to the WS.
+_audio_streams: dict[str, asyncio.Task] = {}
 
 @app.get("/health")
 async def health():
@@ -191,18 +196,46 @@ async def ws_root(ws: WebSocket):
                 return
             data = json.loads(msg)
             if data.get("type") == "speak":
-                voice_id = data.get("voice_id")
-                text = data.get("text", "")
-                mp3_needed = data.get("mp3", True)
-                pcm_needed = bool(data.get("pcm", False))
-                # Room speichern für Audio-Publishing
-                global last_client_room
-                room_from_client = data.get("room")
-                if room_from_client and isinstance(room_from_client, str) and room_from_client.strip():
-                    last_client_room = room_from_client.strip()
-                # Einmalige TTS-Session ausführen und danach Verbindung schließen,
-                # damit der Container skalieren kann.
-                await stream_eleven(ws, voice_id, text, mp3_needed=mp3_needed, pcm_needed=pcm_needed)
+                async def play():
+                    proof = await asyncio.to_thread(speech_access, data.pop("authorization", ""), data, "audio")
+                    room = proof["room"] if data.get("room") and data.get("pcm") else None
+                    publisher = _LkAudioPub()
+                    current = asyncio.current_task()
+                    if room:
+                        previous = _audio_streams.get(room)
+                        if previous:
+                            previous.cancel()
+                        _audio_streams[room] = current
+                    try:
+                        async with AsyncExitStack() as streams:
+                            await stream_eleven(ws, proof["voice_id"], data["text"], publisher, room,
+                                                bool(data.get("mp3", True)), bool(data.get("pcm")), streams)
+                    finally:
+                        if room and _audio_streams.get(room) is current:
+                            _audio_streams.pop(room, None)
+                        await publisher.disconnect()
+
+                # Each client opens one socket per utterance. A stop message
+                # or disconnect must interrupt even a silent provider.
+                stopped = asyncio.create_task(ws.receive_text())
+                task = asyncio.create_task(play())
+                try:
+                    await asyncio.wait((task, stopped), return_when=asyncio.FIRST_COMPLETED)
+                    if stopped.done():
+                        stopped.result()
+                    elif not task.cancelled():
+                        task.result()
+                except WebSocketDisconnect:
+                    return
+                except HTTPException:
+                    await ws.close(code=1008)
+                    return
+                except Exception:
+                    await _safe_send(ws, {"type": "error", "message": "Audio unavailable"})
+                finally:
+                    task.cancel()
+                    stopped.cancel()
+                    await asyncio.gather(task, stopped, return_exceptions=True)
                 try:
                     await ws.close(code=1000)
                 except Exception:
@@ -230,25 +263,15 @@ async def mint_livekit_token(req: Request):
     if not (LIVEKIT_URL and LIVEKIT_API_KEY and LIVEKIT_API_SECRET):
         raise HTTPException(status_code=500, detail="LiveKit env missing")
     body = await req.json()
-    import httpx
-    from training_proxy import firebase_target
-    bearer, project = firebase_target(req)
-    uid, avatar_id = body.get("user_id"), body.get("avatar_id")
-    permission = {"action":"voice", "avatarId":avatar_id, "userId":uid,
-                  "circleId":body.get("circle_id"), "revision":body.get("revision")}
-    async with httpx.AsyncClient(timeout=5) as client:
-        checked = await client.post(f"https://us-central1-{project}.cloudfunctions.net/circleAction",
-                                    json={"data": permission}, headers={"Authorization": bearer})
-    if checked.status_code != 200 or checked.json().get("result") != {"uid":uid, "avatarId":avatar_id}:
-        raise HTTPException(403, "Circle required")
-    room = f"user_{uid}_avatar_{avatar_id}"[:128]
-    identity = f"{uid}-{avatar_id}"
+    proof = await _verified(req, body, "token")
+    room, identity, avatar_id = proof["room"], proof["uid"], body["avatar_id"]
     now = dt.datetime.utcnow()
     exp = now + dt.timedelta(hours=1)
     payload = {
         "iss": LIVEKIT_API_KEY,
         "sub": identity,
         "name": avatar_id,
+        "metadata": json.dumps([avatar_id, body["circle_id"], body["revision"]]),
         "nbf": int(now.timestamp()),
         "exp": int(exp.timestamp()),
         "video": {"room": room, "roomJoin": True}
@@ -256,297 +279,163 @@ async def mint_livekit_token(req: Request):
     token = jwt.encode(payload, LIVEKIT_API_SECRET, algorithm="HS256")
     return {"url": LIVEKIT_URL, "room": room, "token": token}
 
-# MuseTalk entfernt – Publisher Integration deaktiviert
-MUSETALK_URL = ""
-musetalk_audio_streams: dict[str, Any] = {}
-musetalk_last_pcm_ts: dict[str, float] = {}
-active_publisher_rooms: set[str] = set()
 
-async def _stop_room_internal(room: str):
-    """Stoppe alle Streams/Verbindungen für einen Room (automatischer Cleanup)."""
-    global current_audio_room, _musetalk_ws, _musetalk_room_sent
-    # MuseTalk entfernt – nur internen Zustand räumen
-    try:
-        ws = musetalk_audio_streams.pop(room, None)
-        if ws:
-            try:
-                await ws.close()
-            except Exception:
-                pass
-    except Exception:
-        pass
-    musetalk_last_pcm_ts.pop(room, None)
-    # MuseTalk Session Stop entfällt
-    # 3) LiveKit Audio Publisher trennen
-    try:
-        await lk_audio_pub.disconnect()
-    except Exception:
-        pass
-    # Globale MuseTalk WS entfällt
-    _musetalk_ws = None
-    _musetalk_room_sent = False
-    # 5) Room-Status zurücksetzen
-    current_audio_room = None
+_publisher_starts: dict[tuple[str, str, str], asyncio.Task] = {}
 
-async def _mt_idle_watcher(room: str, ws: Any, idle_seconds: int = 20):
-    """Close MuseTalk WS when no PCM has been forwarded for idle_seconds."""
+
+async def _request_agent(url: str, room: str, agent_id: str, timeout: float):
+    """Wait for upstream confirmation before reporting success for this room."""
+    import httpx
     try:
-        while True:
-            await asyncio.sleep(5)
-            last = musetalk_last_pcm_ts.get(room, 0.0)
-            if last <= 0:
-                # No activity tracked yet → wait a bit more
-                continue
-            if time.time() - last > idle_seconds:
-                try:
-                    await ws.close()
-                except Exception:
-                    pass
-                musetalk_audio_streams.pop(room, None)
-                musetalk_last_pcm_ts.pop(room, None)
-                break
-            # If ws already closed externally, clean up
-            if getattr(ws, "closed", False):
-                musetalk_audio_streams.pop(room, None)
-                musetalk_last_pcm_ts.pop(room, None)
-                break
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await asyncio.wait_for(client.post(url, json={"room": room, "agent_id": agent_id}), timeout=timeout)
+            response.raise_for_status()
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError("Start not confirmed")
+            confirmed = result.get("status") in ("started", "already_running", "ok")
+            if "status" not in result:
+                confirmed = result.get("success") is True or result.get("ok") is True
+            if (not confirmed or result.get("room", room) != room or result.get("agent_id", agent_id) != agent_id
+                    or result.get("success") is False or result.get("ok") is False):
+                raise ValueError("Start not confirmed")
     except Exception:
-        # Best-effort cleanup
-        musetalk_audio_streams.pop(room, None)
-        musetalk_last_pcm_ts.pop(room, None)
+        raise HTTPException(status_code=502, detail="Agent start unconfirmed") from None
+
+
+async def _start_agent(url: str, room: str, agent_id: str, timeout: float):
+    key = room, agent_id, url
+    task = _publisher_starts.get(key)
+    if task is None:
+        task = asyncio.create_task(_request_agent(url, room, agent_id, timeout))
+        _publisher_starts[key] = task
+    try:
+        await task
+    finally:
+        if _publisher_starts.get(key) is task:
+            _publisher_starts.pop(key, None)
+
 
 @app.post("/publisher/start")
 async def publisher_start(req: Request):
     require_live_voice()
     """Start LiveKit publisher und optional BitHuman-Agent (falls konfiguriert)."""
     body = await req.json()
-    room = body.get("room")
-    if not room:
-        raise HTTPException(400, "room required")
-    idle_video_url = body.get("idle_video_url")  # legacy, ignoriert
-    frames_zip_url = body.get("frames_zip_url")  # legacy, ignoriert
-    agent_id = (body.get("agent_id") or "").strip()
-    
-    if not idle_video_url:
-        raise HTTPException(status_code=400, detail="idle_video_url required")
-    
-    # Idempotenz: Room bereits gestartet → keine Doppelstarts
-    if room in active_publisher_rooms:
-        return {"status": "already_running", "room": room}
-
-    active_publisher_rooms.add(room)
-    try:
-        import httpx
-        
-        # Bevorzugt: URL-Weitergabe an MuseTalk (vermeidet riesige Base64-Bodies)
-        video_b64 = None
-        frames_zip_b64 = None
-        
-        # MuseTalk entfernt – hier nur LiveKit Audio vorbereiten
-        print(f"🚀 Starting LiveKit publisher for room: {room}")
-        
-        # LiveKit-Audio vorbereiten (optional)
-        global current_audio_room
-        current_audio_room = room
-        try:
-            await lk_audio_pub.ensure_connected(room)
-        except Exception:
-            pass
-
-        # Optional: BitHuman-Agent via externem Service starten
-        try:
-            bh_url = os.getenv("BITHUMAN_AGENT_START_URL", "").strip()
-            if bh_url and agent_id:
-                import httpx
-                payload = {"room": room, "agent_id": agent_id}
-                # Fire-and-forget (kein Await, kurzer Timeout)
-                async def _fire():
-                    try:
-                        async with httpx.AsyncClient(timeout=5.0) as client:
-                            await client.post(bh_url, json=payload)
-                    except Exception:
-                        pass
-                asyncio.create_task(_fire())
-        except Exception:
-            pass
-
-        # WICHTIG: HTTP Call SOFORT zurückgeben (verhindert hängende Container!)
-        # Idle Watcher startet NACH dem Return (im Event Loop, nicht im Request-Context)
-        return {"status": "started", "room": room}
-        
-    except Exception as e:
-        import traceback
-        error_msg = f"{str(e)}\n{traceback.format_exc()}"
-        print(f"❌ Publisher start error: {error_msg}")
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        # Falls kein aktiver WS eingetragen wurde, Cleanup aus Idempotenz-Set
-        if room not in musetalk_audio_streams:
-            active_publisher_rooms.discard(room)
-        # Agent-ID merken (für spätere speak-Calls)
-        try:
-            if agent_id:
-                room_to_agent[room] = agent_id
-        except Exception:
-            pass
+    proof = await _verified(req, body, "start")
+    room, agent_id = proof["room"], proof["agent_id"]
+    if not agent_id:
+        # Audio-only publishing happens in the verified streaming session.
+        return {"status": "audio_only", "room": room}
+    url = os.getenv("BITHUMAN_AGENT_START_URL", "").strip()
+    if not url.startswith("https://"):
+        raise HTTPException(status_code=503, detail="Agent start unavailable")
+    await _start_agent(url, room, agent_id, 5.0)
+    return {"status": "started", "room": room}
 
 
 @app.post("/publisher/stop")
 async def publisher_stop(req: Request):
-    """Stop MuseTalk Real-Time Lipsync"""
-    body = await req.json()
-    room = body.get("room")
-    if not room:
-        raise HTTPException(400, "room required")
-    
-    try:
-        import httpx
-        
-        await _stop_room_internal(room)
-        active_publisher_rooms.discard(room)
-        return {"status": "stopped", "room": room}
-        
-    except Exception:
-        # Niemals 500 beim Stop zurückgeben – Client-Fluss muss stabil bleiben
-        return {"status": "stopped", "room": room}
-    finally:
-        try:
-            room_to_agent.pop(room, None)
-        except Exception:
-            pass
+    require_live_voice()
+    proof = await _verified(req, await req.json(), "stop")
+    room = proof["room"]
+    for key, pending in list(_publisher_starts.items()):
+        if key[0] == room:
+            pending.cancel()
+    task = _audio_streams.pop(room, None)
+    if task:
+        task.cancel()
+    return {"status": "stopped", "room": room}
 
-async def stream_eleven(ws: WebSocket, voice_id: str, text: str, mp3_needed: bool = True, pcm_needed: bool = False):
-    if not ELEVEN_KEY:
-        await _safe_send(ws, {"type": "error", "message": "ELEVENLABS_API_KEY missing"})
+
+async def stream_eleven(ws: WebSocket, voice_id: str, text: str, publisher: _LkAudioPub,
+                        room: Optional[str], mp3_needed: bool, pcm_needed: bool, streams: AsyncExitStack):
+    if not ELEVEN_KEY or not (mp3_needed or pcm_needed):
+        await _safe_send(ws, {"type": "error", "message": "Audio unavailable"})
         return
-    url_mp3 = (
+    output_format = "mp3_44100_128" if mp3_needed else "pcm_16000"
+    url = (
         f"wss://{ELEVEN_BASE}/v1/text-to-speech/{voice_id}/stream-input"
-        f"?model_id={ELEVEN_MODEL}&output_format=mp3_44100_128"
+        f"?model_id={ELEVEN_MODEL}&output_format={output_format}"
     )
-    url_pcm = (
-        f"wss://{ELEVEN_BASE}/v1/text-to-speech/{voice_id}/stream-input"
-        f"?model_id={ELEVEN_MODEL}&output_format=pcm_16000"
-    )
-    headers = [("xi-api-key", ELEVEN_KEY)]  # websockets>=11 erwartet additional_headers
-    # Öffne zwei parallele Verbindungen: MP3 (Playback) und PCM (für LivePortrait)
-    # Optional MP3‑Stream (für HTTP-Streaming verwenden wir separaten Endpoint)
-    ew_mp3 = None
-    if mp3_needed:
-        ew_mp3 = await websockets.connect(url_mp3, additional_headers=headers)
+    provider = await websockets.connect(url, additional_headers=[("xi-api-key", ELEVEN_KEY)], close_timeout=2)
+    streams.push_async_callback(provider.close)
+    frame = bytearray()
+    elapsed_bytes = 0
 
-    # PCM‑Verbindung nur bei Bedarf öffnen (Kosten sparen)
-    if mp3_needed or pcm_needed:
-        ew_pcm = None
+    async def publish_pcm(chunk):
+        nonlocal elapsed_bytes
+        await _safe_send(ws, {"type": "pcm", "data": base64.b64encode(chunk).decode(),
+                              "pts_ms": elapsed_bytes // 32})
+        elapsed_bytes += len(chunk)
+        if room and publisher._connected_room == room:
+            frame.extend(_upsample_16k_to_48k_int16le(chunk))
+            # 20 ms frames, signed mono int16 at 48 kHz.
+            while len(frame) >= 1920:
+                await publisher.publish_pcm16_48k_mono(bytes(frame[:1920]))
+                del frame[:1920]
+
+    async def receive(decoder=None):
+        await provider.send(json.dumps({"text": " ", "voice_settings": {
+            "stability": 0.5, "similarity_boost": 0.8, "speed": 1}}))
+        await provider.send(json.dumps({"text": text}))
+        await provider.send(json.dumps({"text": ""}))
+        async for raw in provider:
+            msg = json.loads(raw)
+            audio = msg.get("audio")
+            if audio and mp3_needed:
+                await _safe_send(ws, {"type": "audio", "data": audio, "format": output_format})
+                if decoder:
+                    decoder.stdin.write(base64.b64decode(audio))
+                    await decoder.stdin.drain()
+            elif audio:
+                await publish_pcm(base64.b64decode(audio))
+            alignment = msg.get("alignment") or {}
+            starts = alignment.get("charStartTimesMs", [])
+            durations = alignment.get("charDurationsMs", [])
+            for i, char in enumerate(alignment.get("chars", [])):
+                await _safe_send(ws, {"type": "viseme", "value": char,
+                                      "pts_ms": starts[i] if i < len(starts) else 0,
+                                      "duration_ms": durations[i] if i < len(durations) else 100})
+            if msg.get("isFinal"):
+                break
+        if decoder:
+            decoder.stdin.close()
+
+    if mp3_needed and pcm_needed:
+        # Preserve the original MP3 bytes for playback. Derive the animation
+        # and room track from that same utterance, draining both pipes concurrently.
+        decoder = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-probesize", "1024", "-analyzeduration", "0",
+            "-f", "mp3", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def drain():
+            if room and ORCH_PUBLISH_AUDIO:
+                await publisher.ensure_connected(room)
+            while chunk := await decoder.stdout.read(4096):
+                await publish_pcm(chunk)
+            if await decoder.wait():
+                raise RuntimeError("Audio conversion failed")
+
+        tasks = [asyncio.create_task(receive(decoder)), asyncio.create_task(drain())]
         try:
-            if pcm_needed:
-                ew_pcm = await websockets.connect(url_pcm, additional_headers=headers)
-                await ew_pcm.send(json.dumps({
-                    "text": " ",
-                    "voice_settings": {"stability": 0.5, "similarity_boost": 0.8, "speed": 1},
-                }))
-        except Exception:
-            ew_pcm = None
-        # INIT
-        if ew_mp3:
-            await ew_mp3.send(json.dumps({"text": " ", "voice_settings": {"stability": 0.5, "similarity_boost": 0.8, "speed": 1}}))
-        # TEXT
-        if ew_mp3:
-            await ew_mp3.send(json.dumps({"text": text}))
-        if pcm_needed and ew_pcm:
-            await ew_pcm.send(json.dumps({"text": text}))
-        # EOS
-        if ew_mp3:
-            await ew_mp3.send(json.dumps({"text": ""}))
-        if pcm_needed and ew_pcm:
-            await ew_pcm.send(json.dumps({"text": ""}))
-
-        async def loop_mp3():
-            if not ew_mp3:
-                return
-            async for raw in ew_mp3:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if decoder.returncode is None:
                 try:
-                    msg = json.loads(raw)
-                    if msg.get("audio"):
-                        await _safe_send(ws, {
-                            "type": "audio",
-                            "data": msg["audio"],
-                            "format": "mp3_44100_128",
-                        })
-                    if msg.get("alignment"):
-                        al = msg["alignment"]
-                        chars = al.get("chars", [])
-                        starts = al.get("charStartTimesMs", [])
-                        durs = al.get("charDurationsMs", [])
-                        for i, ch in enumerate(chars):
-                            await _safe_send(ws, {
-                                "type": "viseme",
-                                "value": ch,
-                                "pts_ms": starts[i] if i < len(starts) else 0,
-                                "duration_ms": durs[i] if i < len(durs) else 100,
-                            })
-                    if msg.get("isFinal"):
-                        await _safe_send(ws, {"type": "done"})
-                        break
-                except Exception:
-                    continue
-
-        async def loop_pcm():
-            if not ew_pcm:
-                return
-            # PCM‑Chunks direkt an den Flutter‑Client weiterleiten
-            async for raw in ew_pcm:
-                try:
-                    msg = json.loads(raw)
-                    if msg.get("audio"):
-                        # Sende an Flutter
-                        await _safe_send(ws, {
-                            "type": "pcm",
-                            "data": msg["audio"],
-                            "pts_ms": 0,
-                        })
-                        # Optional: in LiveKit als Audio-Track publizieren (48k mono)
-                        # Auto-connect beim ersten PCM, falls noch nicht verbunden
-                        room_for_audio = current_audio_room or last_client_room
-                        if ORCH_PUBLISH_AUDIO and room_for_audio:
-                            try:
-                                if not lk_audio_pub._connected_room:
-                                    current_audio_room = room_for_audio
-                                    await lk_audio_pub.ensure_connected(room_for_audio)
-                                audio_b64 = msg["audio"]
-                                audio_bytes = base64.b64decode(audio_b64)
-                                audio_bytes = _ensure_int16_le(audio_bytes)
-                                up = _upsample_16k_to_48k_int16le(audio_bytes)
-                                # 20ms @ 48kHz mono int16 => 960 samples => 1920 bytes
-                                _audio48k_buf.extend(up)
-                                frame_bytes = 960 * 2
-                                while len(_audio48k_buf) >= frame_bytes:
-                                    chunk = _audio48k_buf[:frame_bytes]
-                                    del _audio48k_buf[:frame_bytes]
-                                    lk_audio_pub.publish_pcm16_48k_mono(bytes(chunk))
-                            except Exception:
-                                pass
-                        
-                    if msg.get("isFinal"):
-                        break
-                except Exception:
-                    continue
-
-        # Starte Loops parallel (PCM nur wenn benötigt)
-        await asyncio.gather(loop_mp3(), loop_pcm())
-        
-        # ElevenLabs WS schließen (wichtig für Container scale-down!)
-        if ew_mp3:
-            try:
-                await ew_mp3.close()
-            except Exception:
-                pass
-        if pcm_needed and ew_pcm:
-            try:
-                await ew_pcm.close()
-            except Exception:
-                pass
-        
-        # MuseTalk entfernt – keine WS zu schließen
+                    decoder.kill()
+                except ProcessLookupError:
+                    pass
+                await decoder.communicate()
+    else:
+        if pcm_needed and room and ORCH_PUBLISH_AUDIO:
+            await publisher.ensure_connected(room)
+        await receive()
+    await _safe_send(ws, {"type": "done"})
 
 
 @app.post("/avatar/tts")
@@ -556,10 +445,11 @@ async def avatar_tts(req: Request):
     if not ELEVEN_KEY:
         raise HTTPException(status_code=500, detail="ELEVENLABS_API_KEY missing")
     
+    body = await req.json()
+    proof = await _verified(req, body, "audio")
     try:
-        body = await req.json()
-        text = body.get("text", "").strip()
-        voice_id = body.get("voice_id", "").strip()
+        text = body["text"].strip()
+        voice_id = proof["voice_id"]
         stability = body.get("stability", 0.5)
         similarity = body.get("similarity_boost", 0.8)
         
@@ -587,12 +477,15 @@ async def avatar_tts(req: Request):
             audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
             return {"audio_b64": audio_b64}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Provider request failed") from None
 
 
-@app.get("/tts/stream")
-async def tts_stream(voice_id: str, text: str):
+@app.post("/tts/stream")
+async def tts_stream(req: Request):
     require_live_voice()
+    body = await req.json()
+    proof = await _verified(req, body, "audio")
+    voice_id, text = proof["voice_id"], body["text"]
     if not ELEVEN_KEY:
         raise HTTPException(status_code=500, detail="ELEVENLABS_API_KEY missing")
     url_mp3 = (
@@ -629,50 +522,48 @@ async def tts_stream(voice_id: str, text: str):
 
 
 async def _safe_send(ws: WebSocket, obj: dict):
-    """Sendet nur, wenn die Verbindung noch offen ist."""
+    """A closed connection must stop the upstream synthesis."""
+    if ws.client_state != WebSocketState.CONNECTED:
+        raise WebSocketDisconnect(code=1001)
     try:
-        if ws.client_state == WebSocketState.CONNECTED:
-            await ws.send_text(json.dumps(obj))
-    except Exception:
-        # Client bereits weg – ignorieren
-        pass
+        await ws.send_text(json.dumps(obj))
+    except (OSError, RuntimeError):
+        raise WebSocketDisconnect(code=1001) from None
+
+
 @app.post("/agent/join")
 async def agent_join(req: Request):
     require_live_voice()
     """Proxy: BitHuman Agent in Room joinen lassen"""
+    proof = await _verified(req, await req.json(), "join")
     try:
-        body = await req.json()
-        room = (body.get("room") or "").strip()
-        agent_id = (body.get("agent_id") or "").strip()
+        room, agent_id = proof["room"], proof["agent_id"]
         if not (room and agent_id):
             return {"status": "error", "message": "room und agent_id erforderlich"}
 
         bh_join_url = os.getenv("BITHUMAN_AGENT_JOIN_URL", "").strip()
-        if not bh_join_url:
+        if not bh_join_url.startswith("https://"):
             return {"status": "ignored", "reason": "BITHUMAN_AGENT_JOIN_URL not set"}
 
-        import httpx
-        payload = {"room": room, "agent_id": agent_id}
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(bh_join_url, json=payload)
-            return resp.json()
+        await _start_agent(bh_join_url, room, agent_id, 15.0)
+        return {"status": "ok"}
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": "Provider request failed"}
 
 @app.post("/speak")
 async def speak(req: Request):
     require_live_voice()
     """Triggert optional einen BitHuman-Agenten für Lipsync im Raum."""
+    body = await req.json()
+    proof = await _verified(req, body, "speak")
     try:
-        body = await req.json()
-        text = (body.get("text") or "").strip()
-        room = (body.get("room") or last_client_room or current_audio_room or "").strip()
-        agent_id = (body.get("agent_id") or room_to_agent.get(room) or "").strip()
+        text = body["text"].strip()
+        room, agent_id = proof["room"], proof["agent_id"]
         if not (text and room and agent_id):
             return {"status": "ignored", "reason": "missing text/room/agent_id"}
 
         bh_url = os.getenv("BITHUMAN_AGENT_SPEAK_URL", "").strip()
-        if not bh_url:
+        if not bh_url.startswith("https://"):
             return {"status": "ignored", "reason": "BITHUMAN_AGENT_SPEAK_URL not set"}
 
         import httpx
@@ -702,38 +593,17 @@ async def speak(req: Request):
 
 @app.get("/debug/audio")
 async def debug_audio():
-    try:
-        return {
-            "orch_publish_audio": ORCH_PUBLISH_AUDIO,
-            "rtc_available": rtc is not None,
-            "current_audio_room": current_audio_room,
-            "last_client_room": last_client_room,
-            "connected_room": getattr(lk_audio_pub, "_connected_room", None),
-            "has_source": bool(getattr(lk_audio_pub, "_source", None)),
-            "buf_bytes": len(_audio48k_buf),
-        }
-    except Exception as e:
-        return {"error": str(e)}
+    return {"orch_publish_audio": ORCH_PUBLISH_AUDIO, "rtc_available": rtc is not None}
 
 
 # ==================== ELEVENLABS PROXY (Flutter SSL-Workaround) ====================
 @app.get("/api/elevenlabs/voices")
-async def elevenlabs_voices_proxy():
-    """Proxy für ElevenLabs Voices API - umgeht Flutter SSL-Problem"""
-    if not ELEVEN_KEY:
-        raise HTTPException(status_code=500, detail="ELEVENLABS_API_KEY not configured")
-    
+async def elevenlabs_voices_proxy(request: Request):
     try:
-        import httpx
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(
-                f"https://{ELEVEN_BASE}/v1/voices",
-                headers={"xi-api-key": ELEVEN_KEY}
-            )
-            resp.raise_for_status()
-            return resp.json()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"ElevenLabs API error: {str(e)}")
+        from training_proxy import forward_voice_list
+    except ImportError:
+        from backend.app.training_proxy import forward_voice_list
+    return await forward_voice_list(request)
 
 
 @app.post("/api/elevenlabs/clone")

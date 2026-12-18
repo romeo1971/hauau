@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
 import 'owner_start_session.dart';
+import 'user_service.dart' show UserService;
 import '../models/user_profile.dart' show sellerConnectionLabels;
 
 typedef AccountProfileDocument = DocumentSnapshot<Map<String, dynamic>>;
@@ -141,7 +142,8 @@ class AccountProfileDocuments {
                     'profileImageUrl',
                   ])
                     if (data[key] is String) key: data[key],
-                  if (data['dob'] is int) 'dob': data['dob'],
+                  if (data['dob'] is int)
+                    'dob': UserService.localBirthdayMillis(data),
                   ...sellerConnectionLabels(data),
                 };
           final session = _session?.call(feed.owner.uid);

@@ -38,9 +38,14 @@ function openAccount() {
 
 const date=n=>new Date(n).toLocaleString('de-DE');
 function checkout(r){if(r.url){const url=new URL(r.url);if(url.protocol!=='https:')throw Error('Ungültiger Checkout.');window.top.location.href=url.href;}else status('Zahlungsstatus: '+r.state);}
-let stopReceipt,activePreviews,syncActiveCart;
-window.addEventListener('pageshow',event=>{if(event.persisted)syncActiveCart?.();});
-function renderPage(p,baseLabels){
+let receipt,pageActive=true,activePreviews,syncActiveCart;
+window.addEventListener('pageshow',event=>{
+  if(!event.persisted)return;
+  pageActive=true;
+  receipt?.resume();
+  syncActiveCart?.();
+});
+function renderPage(p,baseLabels,current){
   const language=landingLanguage(baseLabels,(language,texts)=>call('landingTranslation',{id:p.id,language,texts}),{defaultLanguage:p.page.language});
   const labels=language.labels;
   document.body.classList.add('campaign-view');document.title=p.page.title+' · hauau';
@@ -60,8 +65,8 @@ function renderPage(p,baseLabels){
     }catch{return [];}
   }
   const basket=campaignCart({labels,selected:new Set(savedSelection()),onChange:ids=>sessionStorage.setItem(storage,JSON.stringify([...ids])),
-    quote:items=>quoteCart(items,p.id,uid||null,labels),
-    checkout:()=>location.assign('/kasse.html?campaign='+encodeURIComponent(p.id))});
+    quote:items=>quoteCart(items,p.id,uid||null,labels,false,current),
+    checkout:()=>current()&&location.assign('/kasse.html?campaign='+encodeURIComponent(p.id))});
   syncActiveCart=()=>{
     basket.selected.clear();
     for(const id of savedSelection())basket.selected.add(id);
@@ -95,21 +100,42 @@ function renderPage(p,baseLabels){
     edition.refreshLanguage();basket.draw();
   });
 }
-function paymentReturn(){
+function paymentReturn(current){
   const session=q.get('media_session');
   if(q.has('cancelled'))status('Kartenzahlung abgebrochen.');
   if(!session||!/^cs_[a-zA-Z0-9_]{1,240}$/.test(session))return;
   if(!uid){status('Bitte melde dich an, um deinen Kaufbeleg zu sehen.');return;}
-  status('Zahlungsbestätigung wird abgerufen …');
-  stopReceipt=watchMediaReceipt(uid,session,()=>{
-    stopReceipt?.();q.delete('media_session');history.replaceState(null,'',location.pathname+'?'+q);
-    status('Zahlung bestätigt. Das Medium findest du unter „Meine Momente“.');
-    el('status').append(document.createTextNode(' '),actionLink('Meine Momente öffnen','/#/moments'));
-  },()=>status('Der Beleg konnte nicht geladen werden. Deine Käufe findest du unter „Meine Momente“.'));
+  let stop,visit=0;
+  function pause(){
+    ++visit;
+    stop?.();stop=undefined;
+  }
+  function resume(){
+    if(!pageActive||stop||!current()||q.get('media_session')!==session)return;
+    const request=++visit,active=()=>request===visit&&current();
+    status('Zahlungsbestätigung wird abgerufen …');
+    stop=watchMediaReceipt(uid,session,()=>{
+      if(!active())return;
+      pause();receipt=undefined;
+      q.delete('media_session');history.replaceState(null,'',location.pathname+'?'+q);
+      status('Zahlung bestätigt. Das Medium findest du unter „Meine Momente“.');
+      el('status').append(document.createTextNode(' '),actionLink('Meine Momente öffnen','/#/moments'));
+    },()=>{
+      if(!active())return;
+      pause();status('Der Beleg konnte nicht geladen werden. Deine Käufe findest du unter „Meine Momente“.');
+    });
+  }
+  receipt={pause,resume};
+  resume();
 }
 const pauseInterviews=()=>document.querySelectorAll('.tip-questions audio').forEach(a=>a.pause());
 document.addEventListener('visibilitychange',()=>{if(document.hidden)pauseInterviews();});
-window.addEventListener('pagehide',()=>{pauseInterviews();stopReceipt?.();});
+window.addEventListener('pagehide',event=>{
+  pageActive=false;
+  receipt?.pause();
+  if(!event.persisted)receipt=undefined;
+  pauseInterviews();
+});
 
 const seatLabels={invited:'Einladung offen',waiting:'Warteliste',reserved:'Reserviert',paid:'Bestätigt',expired:'Reservierung abgelaufen',declined:'Abgelehnt',pool:'Für spätere Runden gemerkt'};
 function productAnswerPermission(labels){
@@ -149,8 +175,10 @@ function ownerRound(c,labels,refresh,button){
   return a;
 }
 
-async function render(user){
+async function render(user,sessionCurrent){
   const run=++epoch;activePreviews?.close();syncActiveCart=undefined;
+  const current=()=>run===epoch&&sessionCurrent();
+  receipt?.pause();receipt=undefined;
   disposeOffers?.();disposeOffers=undefined;
   if(!user||(uid&&uid!==user.uid))clearOfferCopy();
   if(document.documentElement.classList.contains('owner-embedded')&&(!user||(uid&&uid!==user.uid))){
@@ -180,21 +208,21 @@ async function render(user){
       if(link)link.textContent=labels['campaignShop.'+key];
     }
     Object.assign(accountLabels,labels);el('signin').refreshLanguage?.();
-    await downloadPage(user,q,()=>epoch===run,labels);return;
+    if(current())await downloadPage(user,q,current,labels);
+    return;
   }
   if(campaign){
-    stopReceipt?.();
     try{
       const p=await call('landing',{id:campaign,includeDraftSlots:true});
       if(run!==epoch)return;
       if(p.upcoming){
         el('heading').textContent=p.page.title;document.title=p.page.title+' · hauau';
         out.replaceChildren(node('p','Die Kampagne startet am '+date(p.start)+'. Ab dann findest du die Medien hier.'));
-        window.setTimeout(()=>{if(run===epoch)render(user);},Math.min(2147483647,Math.max(1000,p.start-Date.now()+1000)));
-      }else {const labels=await curationLabels();if(run===epoch)renderPage(p,labels);}
+        window.setTimeout(()=>{if(current())render(user,sessionCurrent);},Math.min(2147483647,Math.max(1000,p.start-Date.now()+1000)));
+      }else {const labels=await curationLabels();if(current())renderPage(p,labels,current);}
     }
     catch(e){if(run===epoch){el('heading').textContent='Kampagne nicht verfügbar';out.append(node('p',e.message));}}
-    if(run===epoch)paymentReturn();return;
+    if(current())paymentReturn(current);return;
   }
   if(!user){location.replace('/');return;}
   const messages=(offerLabels||curationLabels()).then(labels=>{

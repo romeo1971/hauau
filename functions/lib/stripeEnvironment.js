@@ -92,7 +92,7 @@ function checkoutBelongsHere(successUrl, project = (0, config_1.activeProjectId)
 }
 async function ownsStripeSession(session, stripe, account) {
     const md = session.metadata;
-    if (!md || !['credits_purchase', 'storage_subscription', 'media_purchase', 'campaign_cart', 'hauau_promotion'].includes(md.type)) {
+    if (!md || !['credits_purchase', 'storage_subscription', 'media_purchase', 'campaign_cart', 'hauau_promotion', 'ghost_cash'].includes(md.type)) {
         return false;
     }
     if (account) {
@@ -110,6 +110,18 @@ async function ownsStripeSession(session, stripe, account) {
         return expected === session.id;
     }
     const url = session.success_url || (await stripe.checkout.sessions.retrieve(session.id)).success_url;
+    if (md.type === 'ghost_cash') {
+        if (!/^[a-f0-9]{64}$/.test(md.orderKey || ''))
+            return false;
+        const order = await (0, firebase_admin_1.firestore)().collection('ghostCashOrders').doc(md.orderKey).get();
+        if (!order.exists || !order.get('origin') ||
+            url !== order.get('origin') + '/ghost-return.html?order=' + order.id)
+            return false;
+        // A signed event can arrive before checkout creation returns. Only the
+        // exact local order may claim it, even in a shared Stripe sandbox.
+        const expected = order.get('session');
+        return expected ? expected === session.id : checkoutBelongsHere(url);
+    }
     if (checkoutBelongsHere(url))
         return true;
     // A legacy custom return domain can have changed since checkout. Use the original local order.
@@ -121,7 +133,6 @@ async function ownsStripeSession(session, stripe, account) {
         return false;
     const db = (0, firebase_admin_1.firestore)();
     switch (md.type) {
-        case 'ghost_cash': return (await db.collection('ghostCashOrders').doc(id).get()).exists;
         case 'media_purchase': return (await db.collection('mediaCheckoutOrders').doc(id).get()).exists;
         case 'campaign_cart': return (await db.collection('campaignMediaOrders').doc(id).get()).exists;
         case 'hauau_promotion': return (await db.collection('promotionPayments').doc(id).get()).exists;

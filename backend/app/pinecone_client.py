@@ -137,9 +137,10 @@ def fetch_vectors(
     index_name: str,
     namespace: str,
     ids: List[str],
+    timeout_sec: int = 15,
 ) -> Dict[str, Any]:
     index = pc.Index(index_name)
-    res = index.fetch(ids=ids, namespace=namespace)
+    res = index.fetch(ids=ids, namespace=namespace, _request_timeout=timeout_sec)
     # Vereinheitliche Ausgabe auf Dict
     if isinstance(res, dict):
         return res

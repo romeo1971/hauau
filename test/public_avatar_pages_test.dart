@@ -31,8 +31,10 @@ void main() {
 
       final first = clip.resolve(load);
       await expectLater(first, throwsStateError);
+      expect(clip.failed, isTrue);
       expect(clip.resolve(load), same(first));
       clip.retryFailure();
+      expect(clip.failed, isFalse);
       final recovered = clip.resolve(load);
       expect(clip.resolve(load), same(recovered));
       expect(await recovered, 'https://example.test/park.mp4');
@@ -60,6 +62,7 @@ void main() {
       final confirmed = clip.request;
       waiting.completeError(StateError('stale'));
       expect(await previous, url);
+      expect(clip.failed, isFalse);
       clip.retryFailure();
       expect(clip.request, same(confirmed));
       expect(clip.source, url);
@@ -77,6 +80,7 @@ void main() {
     bool complete = false,
     bool oneRequestPerPage = false,
     PublicDirectoryEmptyHint? hint,
+    List<AvatarData>? Function()? startupPage,
   }) {
     feed = PublicAvatarPages(
       () => changes.stream,
@@ -88,6 +92,7 @@ void main() {
       complete: complete,
       oneRequestPerPage: oneRequestPerPage,
       emptyHint: hint,
+      startupPage: startupPage,
     );
     subscription = feed.results.listen(
       (rows) => output.add(rows?.map((p) => p.id).toList()),
@@ -166,6 +171,32 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(''), findsOneWidget);
       expect(feedReads, 2);
+    },
+  );
+
+  test(
+    'worker confirmation between mount and first revision skips a null frame',
+    () async {
+      List<AvatarData>? current;
+      listen(startupPage: () => current);
+      current = page(['B']).items;
+      changes.add(true);
+      await drain();
+      expect(output, [
+        ['B'],
+      ]);
+      expect(requests, hasLength(1));
+      current = null;
+      changes.add(true);
+      await drain();
+      expect(output.last, isNull);
+      requests.first.complete(page(['B']));
+      await drain();
+      expect(output.last, isNull);
+      requests.last.complete(page(['C']));
+      await drain();
+      expect(output.last, ['C']);
+      await subscription.cancel();
     },
   );
 
@@ -451,7 +482,7 @@ void main() {
   );
 
   testWidgets(
-    'a private favorite opens with its confirmed owner hero and published name settings',
+    'only a confirmed private owner sees the private name and owner hero',
     (tester) async {
       const viewer = (project: 'demo', uid: 'owner', login: 1);
       final fields = {
@@ -470,7 +501,13 @@ void main() {
         visibleRow: (_) => listed,
       );
       final initial = opening.privateOwnerRows('favorite', viewer);
-      expect(initial!.single.displayName, 'Avatar');
+      expect(initial!.single.displayName, 'hidden nickname');
+      expect(listed.ownerFeed('other', 0, includePrivate: true), isNull);
+      final public = AvatarData.fromMap({
+        ...fields,
+        'isPublic': true,
+      }, confirmedOwnerRow: true);
+      expect(public.ownerFeed('owner', 0)!.single.displayName, 'Avatar');
       expect(initial.single.training, {'heroVideoUrl': 'gs://bucket/clip'});
       expect(opening.privateOwnerRows('different', viewer), isNull);
       expect(
@@ -665,6 +702,62 @@ void main() {
       await subscription.cancel();
     },
   );
+
+  testWidgets('closing the last listener retires a stalled page timeout', (
+    tester,
+  ) async {
+    listen();
+    changes.add(true);
+    final other = feed.results.listen((_) {});
+    unawaited(subscription.cancel());
+    await tester.pump();
+    expect(changes.hasListener, isTrue);
+    expect(requests, hasLength(1));
+    unawaited(other.cancel());
+    await tester.pump();
+    expect(changes.hasListener, isFalse);
+    // Leave the transport unsettled. The widget binding checks for timers.
+  });
+
+  testWidgets('reopening does not wait for or reuse a cancelled request', (
+    tester,
+  ) async {
+    listen();
+    changes.add(true);
+    unawaited(subscription.cancel());
+    await tester.pump();
+    subscription = feed.results.listen(
+      (rows) => output.add(rows?.map((row) => row.id).toList()),
+      onError: errors.add,
+    );
+    changes.add(true);
+    await tester.pump();
+    expect(requests, hasLength(2));
+    requests.last.complete(page(['fresh']));
+    await tester.pump();
+    requests.first.completeError(StateError('late failure'));
+    await tester.pump();
+    expect(errors, isEmpty);
+    expect(output.last, ['fresh']);
+    unawaited(subscription.cancel());
+    await tester.pump();
+  });
+
+  testWidgets('an active page retains its full 30 second timeout', (
+    tester,
+  ) async {
+    listen();
+    changes.add(true);
+    await tester.pump(const Duration(seconds: 29));
+    expect(errors, isEmpty);
+    await tester.pump(const Duration(seconds: 1));
+    expect(errors.single, isA<TimeoutException>());
+    requests.single.complete(page(['late']));
+    await tester.pump();
+    expect(output.whereType<List<String>>(), isEmpty);
+    unawaited(subscription.cancel());
+    await tester.pump();
+  });
 
   test(
     'search pauses at empty intermediate pages and discards old in-flight pages',

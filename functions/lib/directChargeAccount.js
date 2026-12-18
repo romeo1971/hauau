@@ -4,6 +4,7 @@ exports.isDirectChargeAccount = isDirectChargeAccount;
 exports.isDirectChargeProfile = isDirectChargeProfile;
 exports.sellerAccountStatus = sellerAccountStatus;
 exports.sellerDashboardUrl = sellerDashboardUrl;
+exports.sellerDisconnectAction = sellerDisconnectAction;
 exports.disconnectConnectedAccount = disconnectConnectedAccount;
 const https_1 = require("firebase-functions/v1/https");
 function isDirectChargeAccount(account) {
@@ -32,8 +33,14 @@ async function sellerDashboardUrl(stripe, account) {
         return 'https://dashboard.stripe.com/';
     return (await stripe.accounts.createLoginLink(account.id)).url;
 }
-async function disconnectConnectedAccount(stripe, account, clientId) {
-    if (hasFullDashboard(account)) {
+function sellerDisconnectAction(account) {
+    return hasFullDashboard(account) ? 'unlink' : 'delete';
+}
+async function disconnectConnectedAccount(stripe, account, confirmation, clientId) {
+    const action = sellerDisconnectAction(account);
+    if (confirmation !== action)
+        throw new https_1.HttpsError('failed-precondition', 'Confirm the current account action.');
+    if (action === 'unlink') {
         if (!clientId)
             throw new https_1.HttpsError('failed-precondition', 'Die Plattform muss für die Kontotrennung ihre Stripe Connect Client-ID hinterlegen.');
         await stripe.oauth.deauthorize({ client_id: clientId, stripe_user_id: account.id });

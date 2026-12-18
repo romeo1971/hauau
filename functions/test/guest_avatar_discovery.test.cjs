@@ -53,6 +53,10 @@ test('guest discovery wraps once, respects publication and serves five cards per
     assert.deepEqual(seen.sort(), ids.filter(id => id !== 'K' && id !== 'L'));
   }
   await db.doc('avatars/F').update({isPublic: false});
+  const confirmed=await getPublicAvatars.run({data:{checkpointIds:['F','G','K','L']}});
+  assert.deepEqual(confirmed.items.map(card=>card.id),['G']);
+  assert.equal(confirmed.items[0].training,undefined);
+  await assert.rejects(getPublicAvatars.run({data:{checkpointIds:Array.from('ABCDEF')}}),{code:'invalid-argument'});
   assert.ok(!(await discover('E')).items.some(card => card.id === 'F'));
 });
 

@@ -94,10 +94,11 @@ export class PineconeService {
         throw new Error('MISTRAL_API_KEY ist nicht gesetzt');
       }
 
-      const r = await (globalThis as any).fetch(
-        'https://api.mistral.ai/v1/embeddings' as any,
+      const r = await fetch(
+        'https://api.mistral.ai/v1/embeddings',
         {
           method: 'POST',
+          signal: AbortSignal.timeout(15_000),
           headers: {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json',
@@ -109,7 +110,7 @@ export class PineconeService {
         },
       );
 
-      if (!(r as any).ok) {
+      if (!r.ok) {
         throw new Error(`Mistral embeddings failed (HTTP ${r.status})`);
       }
 
@@ -192,9 +193,8 @@ export class PineconeService {
         ]);
       }
 
-      console.log(`Document ${documentId} stored in Pinecone (index: ${indexName}, namespace: ${namespace || 'default'})`);
     } catch (error) {
-      console.error('Error storing document in Pinecone:', error);
+      console.error('Document storage failed');
       throw error;
     }
   }
@@ -224,7 +224,7 @@ export class PineconeService {
       const indexExists = available.has(indexName);
 
       if (!indexExists) {
-        console.log(`Creating Pinecone index: ${indexName}`);
+        console.log('Creating Pinecone index');
         await this.pinecone.createIndex({
           name: indexName,
           dimension: 1536, // Mistral embed dimension
@@ -239,7 +239,7 @@ export class PineconeService {
         await this.waitForIndexReady(indexName);
       }
     } catch (error) {
-      console.error(`Error ensuring index ${indexName} exists:`, error);
+      console.error('Pinecone index initialization failed');
       throw error;
     }
   }
@@ -340,10 +340,22 @@ export class PineconeService {
       const index = this.pinecone.index(this.indexName);
       await index.deleteOne(documentId);
 
-      console.log(`Document ${documentId} deleted from Pinecone`);
+      console.log('Document deleted from Pinecone');
     } catch (error) {
-      console.error('Error deleting document from Pinecone:', error);
+      console.error('Error deleting document from Pinecone');
       throw error;
+    }
+  }
+
+  // Personal imports use the UID itself as their namespace. Scope by both
+  // namespace and verified metadata, never by a prefix or the default index.
+  async deleteAccountImports(uid:string):Promise<void> {
+    if(!uid)throw Error('Missing document owner');
+    if(!(await this.indexNames()).has(this.indexName))return;
+    try {
+      await this.pinecone.index(this.indexName).namespace(uid).deleteMany({userId:{$eq:uid}});
+    } catch(error) {
+      if(!(error instanceof Errors.PineconeNotFoundError))throw error;
     }
   }
 
@@ -357,9 +369,9 @@ export class PineconeService {
         userId: { $eq: userId },
       });
 
-      console.log(`All documents for user ${userId} deleted from Pinecone`);
+      console.log('User documents deleted from Pinecone');
     } catch (error) {
-      console.error('Error deleting user documents from Pinecone:', error);
+      console.error('Error deleting user documents from Pinecone');
       throw error;
     }
   }
@@ -395,8 +407,8 @@ export class PineconeService {
       }
 
       return context.trim();
-    } catch (error) {
-      console.error('Error generating avatar context:', error);
+    } catch {
+      console.error('Error generating avatar context');
       return 'Fehler beim Generieren des Kontexts.';
     }
   }
@@ -432,7 +444,7 @@ export class PineconeService {
 
       return stats;
     } catch (error) {
-      console.error('Error getting index stats:', error);
+      console.error('Error getting index stats');
       throw error;
     }
   }

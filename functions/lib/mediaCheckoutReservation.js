@@ -34,6 +34,8 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.orderRef = void 0;
+exports.openBuyerCheckouts = openBuyerCheckouts;
+exports.checkExpiredBuyerCheckouts = checkExpiredBuyerCheckouts;
 exports.currentOrder = currentOrder;
 exports.reserveOrder = reserveOrder;
 exports.prepareOrder = prepareOrder;
@@ -54,6 +56,61 @@ const db = () => admin.firestore();
 const orderRef = (key) => db().collection('mediaCheckoutOrders').doc(key);
 exports.orderRef = orderRef;
 const slotRef = (uid, key) => db().collection('mediaCheckoutReservations').doc((0, mediaPricing_1.mediaKey)([uid, key]));
+// Older single-item orders have neither status flag until they settle. A
+// comparison against false would miss exactly those still payable orders.
+async function openBuyerCheckouts(uid, tx) {
+    const single = db().collection('mediaCheckoutOrders').where('userId', '==', uid)
+        .select('expired', 'fulfilled', 'expires', 'sessionId', 'stripeAccount');
+    const carts = db().collection('campaignMediaOrders').where('uid', '==', uid)
+        .where('method', '==', 'stripe').where('state', '==', 'open')
+        .select('expires', 'session', 'stripeAccount');
+    const [orders, baskets] = await Promise.all([tx ? tx.get(single) : single.get(), tx ? tx.get(carts) : carts.get()]);
+    return [...orders.docs.filter(row => !row.get('expired') && !row.get('fulfilled')), ...baskets.docs];
+}
+// A failed staging request or lost provider response may leave no webhook.
+// Reconcile strictly after expiry, without creating, cancelling or capturing.
+async function checkExpiredBuyerCheckouts(uid, client) {
+    var _a, _b, _c;
+    for (const row of await openBuyerCheckouts(uid)) {
+        const single = row.ref.parent.id === 'mediaCheckoutOrders';
+        // Legacy orders use the same 24-hour window as currentOrder.
+        const expires = (_a = row.get('expires')) !== null && _a !== void 0 ? _a : Math.floor(row.createTime.toMillis() / 1000) + 86400;
+        const id = row.get(single ? 'sessionId' : 'session');
+        if (!Number.isSafeInteger(expires) || expires * 1000 > Date.now())
+            continue;
+        const type = single ? 'media_purchase' : 'campaign_cart';
+        const sessions = client().checkout.sessions, scope = (0, mediaCheckoutScope_1.checkoutScope)(row.get('stripeAccount'));
+        let found;
+        if (id)
+            found = await sessions.retrieve(id, {}, scope);
+        else {
+            for await (const candidate of sessions.list({ created: { gte: expires - 86405, lte: expires }, limit: 100 }, scope)) {
+                if (((_b = candidate.metadata) === null || _b === void 0 ? void 0 : _b.orderKey) === row.id) {
+                    found = candidate;
+                    break;
+                }
+            }
+        }
+        if (found && (((_c = found.metadata) === null || _c === void 0 ? void 0 : _c.type) !== type || found.metadata.orderKey !== row.id ||
+            found.status !== 'expired' || found.payment_status !== 'unpaid' || id && found.id !== id))
+            continue;
+        if (single) {
+            await markExpired(row.id, found === null || found === void 0 ? void 0 : found.id, undefined, row.updateTime);
+            continue;
+        }
+        const stages = await db().runTransaction(async (tx) => {
+            var _a;
+            const cart = await tx.get(row.ref);
+            if (!((_a = cart.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(row.updateTime)))
+                return [];
+            if (cart.get('directFees'))
+                await (0, mediaDirectFees_1.releaseDirectFees)(tx, row.id);
+            tx.update(row.ref, { state: 'expired', ...(found && { session: found.id }) });
+            return cart.get('lines').filter(l => !l.externalOriginal).map(l => l.stage);
+        });
+        await Promise.all([...new Set(stages)].map(mediaMoment_1.releaseCheckoutFiles));
+    }
+}
 async function currentOrder(tx, uid, offer) {
     const cartLock = await tx.get(db().collection('campaignBuyerReservations').doc((0, mediaPricing_1.mediaKey)([uid, offer.key])));
     if (cartLock.exists && cartLock.get('expires') > Date.now() / 1000) {
@@ -170,10 +227,15 @@ async function stripeSession(order, stripe) {
     await (0, exports.orderRef)(order.orderKey).update({ sessionId: session.id });
     return session;
 }
-async function markExpired(key, expectedSession, reason) {
+async function markExpired(key, expectedSession, reason, checkedVersion) {
     const release = await (0, mediaPricing_1.runMediaTransaction)(db(), async (tx) => {
+        var _a;
         const ref = (0, exports.orderRef)(key);
-        const order = (await tx.get(ref)).data();
+        const snapshot = await tx.get(ref);
+        // A session binding or settlement may have arrived during provider lookup.
+        if (checkedVersion && !((_a = snapshot.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(checkedVersion)))
+            return false;
+        const order = snapshot.data();
         if (!order || order.fulfilled || (expectedSession && order.sessionId && expectedSession !== order.sessionId))
             return false;
         const outcome = reason && expectedSession

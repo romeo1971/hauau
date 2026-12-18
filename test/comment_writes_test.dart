@@ -3,6 +3,41 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sunriza26/services/comment_writes.dart';
 
 void main() {
+  test('a returning view retries the same send until the grant ends', () async {
+    final writes = CommentWrites();
+    final pending = Completer<void>();
+    final sent = <Map<String, Object>>[];
+    final comment = LocalComment(id: 'stable', text: 'one', name: 'me');
+    var first = 0;
+    var second = 0;
+    void leaving() => first++;
+    writes.addListener(leaving);
+    final send = writes.send(comment, (data) {
+      sent.add(data);
+      return pending.future;
+    });
+    writes.removeListener(leaving);
+    writes.addListener(() => second++);
+    pending.completeError(StateError('response lost'));
+    await send;
+    expect(first, 1);
+    expect(second, 1);
+    expect(writes.comments['stable']?.status, CommentStatus.failed);
+    final retry = Completer<void>();
+    final retrying = writes.send(writes.comments['stable']!, (data) {
+      sent.add(data);
+      return retry.future;
+    });
+    await writes.send(comment, (data) async => sent.add(data));
+    expect(sent, [comment.request, comment.request]);
+    writes.clear();
+    retry.complete();
+    await retrying;
+    expect(writes.comments, isEmpty);
+    expect(second, 2);
+    writes.dispose();
+  });
+
   test(
     'two sends stay independent and a live row wins over a late error',
     () async {

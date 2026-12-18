@@ -31,7 +31,7 @@
     if (!code || code === page.lang) return;
     const copy = labels[code] || labels.en;
     for (const el of page.querySelectorAll('[data-copy]')) {
-      el.textContent = copy[el.dataset.copy] || labels.en[el.dataset.copy];
+      el.textContent = copy[el.dataset.copy] || labels.en[el.dataset.copy] || el.textContent;
     }
     page.lang = code;
     page.dir = ['ar','fa','he'].includes(code) ? 'rtl' : 'ltr';
@@ -69,26 +69,24 @@
   }
   window.mountGuestLanding = (slot, dispatch) => {
     const page = document.getElementById('guest-landing-start') || createPage(createLandingVideo());
-    const scroll = page.querySelector('.guest-scroll');
-    const offset = scroll.scrollTop;
-    const focused = page.contains(document.activeElement) ? document.activeElement : null;
-    slot.append(page);
+    // WebKit can lose the entire slotted surface behind the Flutter canvas.
+    // Leave the active page and its playing video in their original layer.
+    if (!page.isConnected) document.body.append(page);
     page.removeAttribute('id');
     page.querySelector('video').removeAttribute('id');
     landingStart = null;
-    scroll.scrollTop = offset;
-    if (focused) focused.focus({preventScroll:true});
     const state = pageState.get(page);
-    state.dispatch = dispatch;
+    state.slot = slot;
+    state.dispatch = action => {
+      if (action === 'discover') page.querySelector('[data-action="discover"]').setAttribute('aria-busy', 'true');
+      dispatch(action);
+    };
     if (state.pending) {
       const action = state.pending;
       state.pending = null;
       queueMicrotask(() => {
-        // Flutter can be moving the landing page into its slot on first click.
-        if (action === 'discover') {
-          page.querySelector('[data-action="discover"]').removeAttribute('aria-busy');
-        } else if (!page.isConnected) return;
-        if (!page.inert) dispatch(action);
+        if (action !== 'discover' && !page.isConnected) return;
+        if (!page.inert) state.dispatch(action);
       });
     }
     return page;
@@ -96,6 +94,17 @@
   window.updateGuestLanding = (page, code, active) => {
     localize(page, supported(code));
     page.inert = !active;
+    if (!active) page.querySelector('[data-action="discover"]').removeAttribute('aria-busy');
+    // Keep an inactive landing behind Flutter dialogs. Reuse the same nodes
+    // and scroll position when the visitor comes back.
+    const host = active ? document.body : pageState.get(page).slot;
+    if (page.parentNode !== host) {
+      const scroll = page.querySelector('.guest-scroll');
+      const offset = scroll.scrollTop;
+      if (host.moveBefore && page.isConnected && host.isConnected) host.moveBefore(page, null);
+      else host.append(page);
+      scroll.scrollTop = offset;
+    }
     const video = page.querySelector('video');
     if (!active) video.pause();
     else if (video.paused) video.play().catch(() => {});

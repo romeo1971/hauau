@@ -36,6 +36,31 @@ export 'guest_reload_video_web.dart'
         waitForUpcomingVideo;
 export 'private_gallery_surface_web.dart';
 
+@JS('hauauHeroSound.bind')
+external JSFunction? _bindHeroSound(
+  JSString id,
+  JSFunction changed,
+  JSObject? video,
+);
+@JS('hauauHeroSound.toggle')
+external void _toggleHeroSound(JSString id);
+
+VoidCallback? bindHeroSound(
+  String id,
+  ValueChanged<bool> changed,
+  Object? video,
+) {
+  if (!globalContext.has('hauauHeroSound')) return null;
+  final release = _bindHeroSound(
+    id.toJS,
+    ((JSBoolean audible) => changed(audible.toDart)).toJS,
+    video as web.HTMLVideoElement?,
+  );
+  return release == null ? null : () => release.callAsFunction();
+}
+
+void toggleHeroSound(String id) => _toggleHeroSound(id.toJS);
+
 @JS('hauauPrivateGalleryFile')
 external JSPromise<JSString> _privateGalleryFile(
   JSString scope,
@@ -1087,6 +1112,62 @@ void markVisibleHomePage(String sessionKey, String publicId) {
   }
 }
 
+@JS('hauauTakeGuestWheel')
+external JSNumber _takeGuestWheel(JSString id, JSNumber epoch);
+double takeGuestWheel(String id, int epoch) =>
+    globalContext.has('hauauTakeGuestWheel')
+    ? _takeGuestWheel(id.toJS, epoch.toJS).toDartDouble
+    : 0;
+
+@JS('hauauWheelVideoLoading')
+external JSBoolean _wheelVideoLoading(JSString id, JSString? viewer);
+bool wheelVideoLoading(String id, String? viewer) =>
+    globalContext.has('hauauWheelVideoLoading') &&
+    _wheelVideoLoading(id.toJS, viewer?.toJS).toDart;
+
+@JS('hauauCancelGuestWheel')
+external void _cancelGuestWheel();
+bool get primesGuestWheelVideo => globalContext.has('hauauCancelGuestWheel');
+void cancelGuestWheel() {
+  if (primesGuestWheelVideo) _cancelGuestWheel();
+}
+
+@JS('hauauGuestWheelReady')
+external JSBoolean? _guestWheelReady(
+  JSString id,
+  JSNumber epoch,
+  JSString? url,
+);
+bool get checksGuestWheelFrame => globalContext.has('hauauGuestWheelReady');
+bool? guestWheelReady(String id, int epoch, String? url) =>
+    _guestWheelReady(id.toJS, epoch.toJS, url?.toJS)?.toDart;
+
+@JS('hauauHomeWheelReady')
+external JSBoolean? _homeWheelReady(
+  JSString id,
+  JSNumber epoch,
+  JSString url,
+  JSString viewer,
+);
+@JS('hauauCancelHomeWheel')
+external void _cancelHomeWheel();
+bool get checksHomeWheelFrame =>
+    globalContext.has('hauauHomeWheelReady') &&
+    globalContext.has('hauauCancelHomeWheel');
+bool? homeWheelReady(String id, int epoch, String url, String viewer) =>
+    _homeWheelReady(id.toJS, epoch.toJS, url.toJS, viewer.toJS)?.toDart;
+void cancelHomeWheel() {
+  if (checksHomeWheelFrame) _cancelHomeWheel();
+}
+
+@JS('hauauMarkVisibleGuestPage')
+external void _markVisibleGuestPage(JSString id);
+void markVisibleGuestPage(String id) {
+  if (globalContext.has('hauauMarkVisibleGuestPage')) {
+    _markVisibleGuestPage(id.toJS);
+  }
+}
+
 @JS('hauauBindHomeReloadPage')
 external JSFunction _bindHomeReloadPage(JSFunction read, JSFunction marks);
 
@@ -1278,15 +1359,12 @@ Stream<String>? watchHomeComments(
 Stream<bool>? watchGuestFeed(String project, [String? avatar]) {
   if (!globalContext.has('hauauGuestWatch')) return null;
   final events = StreamController<bool>();
-  var served = false;
   final stop = _guestWatch(
     project.toJS,
     ((JSString event) {
       if (event.toDart == 'fallback') {
-        if (served) events.addError(StateError('Guest directory disconnected'));
         events.close();
       } else {
-        served = true;
         events.add(true);
       }
     }).toJS,
@@ -1323,6 +1401,11 @@ bool hasStartupFavoriteSwipe(String id) =>
     html.document.documentElement?.dataset['favoriteSwipeStart'] == id;
 
 bool get browserIsOffline => html.window.navigator.onLine == false;
+bool get guestOpening =>
+    html.document.querySelector(
+      '#home-start[data-discovery][data-guest-opening]',
+    ) !=
+    null;
 bool get hasHomeStart =>
     html.document.querySelector(
       '#home-start:not([data-owner-avatar],[data-gallery-avatar])',
@@ -1480,9 +1563,12 @@ void replaceHomeTabRoute(String path) {
         '#/avatar-members',
         '#/avatar-reports',
       }.contains(hash.substring(0, queryStart));
-  final listSelection = hash.startsWith('#/feed/') && queryStart >= 0 &&
-      (Uri.tryParse(hash.substring(1))?.queryParameters['from'] == 'favorites' ||
-       Uri.tryParse(hash.substring(1))?.queryParameters['view'] == 'owner');
+  final listSelection =
+      hash.startsWith('#/feed/') &&
+      queryStart >= 0 &&
+      (Uri.tryParse(hash.substring(1))?.queryParameters['from'] ==
+              'favorites' ||
+          Uri.tryParse(hash.substring(1))?.queryParameters['view'] == 'owner');
   final query = queryStart < 0 || ownerTool || section || listSelection
       ? ''
       : hash.substring(queryStart);
@@ -1884,10 +1970,19 @@ Map<String, dynamic> favoriteFeedRows(
 }
 
 @JS('hauauPrepareUpcomingVideo')
-external JSFunction _prepareUpcomingVideo(JSString id, JSString url);
-void Function()? prepareUpcomingVideo(String id, String url) {
+external JSFunction? _prepareUpcomingVideo(
+  JSString id,
+  JSString url,
+  JSBoolean inFeed,
+);
+void Function()? prepareUpcomingVideo(
+  String id,
+  String url, {
+  bool inFeed = true,
+}) {
   if (!globalContext.has('hauauPrepareUpcomingVideo')) return null;
-  final release = _prepareUpcomingVideo(id.toJS, url.toJS);
+  final release = _prepareUpcomingVideo(id.toJS, url.toJS, inFeed.toJS);
+  if (release == null) return null;
   return () => release.callAsFunction();
 }
 

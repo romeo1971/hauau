@@ -37,6 +37,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ghostCashCheckout = void 0;
+exports.checkExpiredGhostOrders = checkExpiredGhostOrders;
 exports.startGhostCash = startGhostCash;
 exports.settleGhostCash = settleGhostCash;
 const admin = __importStar(require("firebase-admin"));
@@ -67,10 +68,11 @@ function refs(uid, id) {
     const row = db().doc('ghostSubmissions/' + id), buyer = db().doc('users/' + uid), receipt = 'ghost_' + id;
     return { row, buyer, receipt, lock: row.collection('cashReservations').doc(uid), holder: row.collection('holders').doc(uid), library: (0, libraryDelivery_1.libraryRef)(uid, receipt) };
 }
-async function finishWithoutPurchase(ref, state, reason) {
+async function finishWithoutPurchase(ref, state, reason, checkedVersion) {
     await db().runTransaction(async (tx) => {
+        var _a;
         const order = await tx.get(ref);
-        if (order.get('state') !== 'pending')
+        if (order.get('state') !== 'pending' || checkedVersion && !((_a = order.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(checkedVersion)))
             return;
         const { lock } = refs(order.get('uid'), order.get('labelId'));
         const reservation = await tx.get(lock);
@@ -79,12 +81,41 @@ async function finishWithoutPurchase(ref, state, reason) {
             tx.delete(lock);
     });
 }
+// A lost Checkout response must not strand deletion. Reconcile only expired
+// reservations here. Never create, capture or cancel a payment on this path.
+async function checkExpiredGhostOrders(uid, client) {
+    var _a, _b;
+    const pending = await db().collection('ghostCashOrders').where('uid', '==', uid).where('state', '==', 'pending').get();
+    for (const order of pending.docs) {
+        const { session, expires, acceptedAt } = order.data();
+        if (!Number.isSafeInteger(expires) || !Number.isSafeInteger(acceptedAt) || expires * 1000 > Date.now())
+            continue;
+        const stripe = client !== null && client !== void 0 ? client : new stripe_1.default((0, stripeEnvironment_1.stripeKey)());
+        let found;
+        if (session)
+            found = await stripe.checkout.sessions.retrieve(session);
+        else {
+            for await (const candidate of stripe.checkout.sessions.list({ created: { gte: Math.floor(acceptedAt / 1000) - 1, lte: expires }, limit: 100 })) {
+                if (((_a = candidate.metadata) === null || _a === void 0 ? void 0 : _a.type) === 'ghost_cash' && candidate.metadata.orderKey === order.id) {
+                    found = candidate;
+                    break;
+                }
+            }
+        }
+        if (found && (((_b = found.metadata) === null || _b === void 0 ? void 0 : _b.type) !== 'ghost_cash' || found.metadata.orderKey !== order.id ||
+            found.status !== 'expired' || found.payment_status !== 'unpaid'))
+            continue;
+        await finishWithoutPurchase(order.ref, 'expired', undefined, order.updateTime);
+    }
+}
 async function startGhostCash(stripe, uid, email, input, origin) {
     var _a, _b, _c, _d, _e, _f, _g;
     if (!(0, mediaPricing_1.validMediaId)(input.id) || input.deliveryConsent !== marketWallet_1.consentVersion)
         throw failed('Bitte Sofortbereitstellung bestätigen.');
     const { row, lock, holder, library } = refs(uid, input.id);
     const reserved = await db().runTransaction(async (tx) => {
+        if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+            throw failed('Account unavailable');
         const [held, pending] = await tx.getAll(holder, lock);
         if (held.exists)
             return { page: (0, libraryDelivery_1.libraryPage)(library.id) };
@@ -102,7 +133,7 @@ async function startGhostCash(stripe, uid, email, input, origin) {
     });
     if (reserved.page)
         return { page: reserved.page };
-    const ref = orderRef(reserved.key), order = (await ref.get()).data();
+    const ref = orderRef(reserved.key), snapshot = await ref.get(), order = snapshot.data();
     if (order.session) {
         const session = await stripe.checkout.sessions.retrieve(order.session);
         if (session.status === 'open' && session.url)
@@ -124,16 +155,16 @@ async function startGhostCash(stripe, uid, email, input, origin) {
             await ref.update({ session: s.id });
             return startGhostCash(stripe, uid, email, input, origin);
         }
-        await finishWithoutPurchase(ref, 'expired');
+        await finishWithoutPurchase(ref, 'expired', undefined, snapshot.updateTime);
         return startGhostCash(stripe, uid, email, input, origin);
     }
     const account = await (0, stripeAccountOwner_1.ownedStripeAccount)(stripe, order.destination, order.sellerId).catch(async (error) => {
         if (error.code === 'permission-denied' || error.code === 'resource_missing')
-            await finishWithoutPurchase(ref, 'unavailable');
+            await finishWithoutPurchase(ref, 'unavailable', undefined, snapshot.updateTime);
         throw error;
     });
     if (!account.payouts_enabled || ((_b = account.capabilities) === null || _b === void 0 ? void 0 : _b.transfers) !== 'active' || ((_e = (_d = (_c = account.settings) === null || _c === void 0 ? void 0 : _c.payouts) === null || _d === void 0 ? void 0 : _d.schedule) === null || _e === void 0 ? void 0 : _e.interval) === 'manual') {
-        await finishWithoutPurchase(ref, 'unavailable');
+        await finishWithoutPurchase(ref, 'unavailable', undefined, snapshot.updateTime);
         throw failed('Automatische Bankauszahlung derzeit nicht verfügbar.');
     }
     const session = await stripe.checkout.sessions.create({ ...mediaCardAuthentication_1.mediaCardOptions, mode: 'payment', expires_at: order.expires,
@@ -143,7 +174,7 @@ async function startGhostCash(stripe, uid, email, input, origin) {
         success_url: order.origin + '/ghost-return.html?order=' + ref.id, cancel_url: order.origin + '/ghost-return.html?cancel=1&order=' + ref.id }, { idempotencyKey: 'ghost-' + ref.id }).catch(async (error) => {
         // A lost response can still represent a live session. Only release a definitively rejected request.
         if (error.type === 'StripeInvalidRequestError' && error.code !== 'idempotency_key_in_use')
-            await finishWithoutPurchase(ref, 'unavailable');
+            await finishWithoutPurchase(ref, 'unavailable', undefined, snapshot.updateTime);
         throw error;
     });
     await ref.update({ session: session.id });
@@ -184,6 +215,13 @@ async function settleGhostCash(stripe, session) {
         await db().runTransaction(async (tx) => {
             var _a, _b, _c, _d, _e;
             const [reservation, saved] = await tx.getAll(lock, ref);
+            if (saved.get('state') === 'paid' && saved.get('session') === session.id)
+                return;
+            if (saved.get('state') !== 'pending')
+                throw review();
+            // An out-of-band Auth deletion can predate the payment callback.
+            if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, order.uid))
+                throw review();
             if (saved.get('approvedSession') === session.id)
                 return;
             if (reservation.get('order') !== ref.id)

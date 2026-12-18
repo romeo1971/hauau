@@ -13,6 +13,7 @@ import '../theme/app_theme.dart';
 import '../models/media_models.dart';
 import '../models/user_profile.dart';
 import '../services/media_purchase_service.dart';
+import '../services/owner_start_session.dart';
 import '../services/moments_service.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../web/web_helpers.dart' as web;
@@ -21,12 +22,14 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 /// Dialog für Media-Kauf (Credits oder Stripe)
 class MediaPurchaseDialog extends StatefulWidget {
   final AvatarMedia media;
+  final OwnerLogin buyer;
   final VoidCallback? onPurchaseSuccess;
   final Map<String, dynamic>? occurrence;
 
   const MediaPurchaseDialog({
     super.key,
     required this.media,
+    required this.buyer,
     this.onPurchaseSuccess,
     this.occurrence,
   });
@@ -38,7 +41,7 @@ class MediaPurchaseDialog extends StatefulWidget {
 class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
   final _purchaseService = MediaPurchaseService();
   UserProfile? _userProfile;
-  bool _loading = true;
+  bool _loading = false;
   bool _purchasing = false;
   bool _accepted = false;
   bool get _sellerReady =>
@@ -48,33 +51,72 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
   @override
   void initState() {
     super.initState();
-    _loadUserProfile();
+    _session = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (!mounted || ownerLoginFor(user) == widget.buyer) return;
+      final route = ModalRoute.of(context);
+      if (route != null && route.isActive) {
+        Navigator.of(context).removeRoute(route);
+      }
+    });
+    if (_sameBuyer) _loadUserProfile();
+  }
+
+  late final StreamSubscription<User?> _session;
+  bool get _sameBuyer => mounted && currentOwnerLogin() == widget.buyer;
+  bool get _canAct =>
+      !_purchasing && _sameBuyer && ModalRoute.isCurrentOf(context) == true;
+
+  @override
+  void dispose() {
+    _session.cancel();
+    super.dispose();
   }
 
   Future<void> _loadUserProfile() async {
-    final userId = FirebaseAuth.instance.currentUser?.uid;
-    if (userId == null) return;
-
+    if (_loading || !_sameBuyer) return;
+    setState(() => _loading = true);
+    UserProfile? profile;
     try {
       final doc = await FirebaseFirestore.instance
           .collection('users')
-          .doc(userId)
+          .doc(widget.buyer.uid)
           .get();
-
-      if (doc.exists && mounted) {
+      final data = doc.data();
+      if (data != null && _sameBuyer) {
+        profile = UserProfile.fromMap({...data, 'uid': doc.id});
+      }
+    } catch (_) {
+      // Missing and unreadable profiles both need a retry before checkout.
+    } finally {
+      if (_sameBuyer) {
         setState(() {
-          _userProfile = UserProfile.fromMap({...doc.data()!, 'uid': doc.id});
+          _userProfile = profile;
           _loading = false;
         });
       }
-    } catch (e) {
-      debugPrint('Fehler beim Laden des Profils: $e');
-      if (mounted) setState(() => _loading = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!_sameBuyer) return const SizedBox.shrink();
+    final loc = context.watch<LocalizationService>();
+    if (!_loading && _userProfile == null) {
+      return AlertDialog(
+        backgroundColor: const Color(0xFF1A1A1A),
+        content: Text(loc.t('creatorAd.checkoutUnavailable')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(loc.t('buttons.cancel')),
+          ),
+          TextButton(
+            onPressed: _loadUserProfile,
+            child: Text(loc.t('creatorLanding.retry')),
+          ),
+        ],
+      );
+    }
     final price = widget.media.price ?? 0.0;
     final currency = mediaCurrencySymbol(widget.media.currency);
     final licensedMusic = requiresLicensedCardPayment(widget.occurrence);
@@ -88,9 +130,10 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
           price,
           widget.media.currency,
           licensedMusic: licensedMusic,
+          campaign: widget.occurrence?['campaignId'] != null,
         );
 
-    return AlertDialog(
+    final dialog = AlertDialog(
       backgroundColor: const Color(0xFF1A1A1A),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       title: Row(
@@ -114,9 +157,12 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
             ),
           ),
           if (widget.occurrence case final occurrence?)
-            MediaOfferPreviewButton(
-              media: widget.media,
-              occurrence: occurrence,
+            IgnorePointer(
+              ignoring: _purchasing,
+              child: MediaOfferPreviewButton(
+                media: widget.media,
+                occurrence: occurrence,
+              ),
             ),
           const SizedBox(width: 12),
           Expanded(
@@ -155,12 +201,16 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                       ),
                       borderRadius: BorderRadius.circular(12),
                     ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    child: OverflowBar(
+                      alignment: MainAxisAlignment.spaceBetween,
+                      overflowAlignment: OverflowBarAlignment.start,
                       children: [
-                        const Text(
-                          'Preis:',
-                          style: TextStyle(color: Colors.white70, fontSize: 16),
+                        Text(
+                          loc.t('media.price'),
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 16,
+                          ),
                         ),
                         Text(
                           '${price.toStringAsFixed(2)} $currency',
@@ -198,14 +248,19 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                       ),
                     )
                   else
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    OverflowBar(
+                      alignment: MainAxisAlignment.spaceBetween,
+                      overflowAlignment: OverflowBarAlignment.start,
                       children: [
-                        const Text(
-                          'Benötigt:',
-                          style: TextStyle(color: Colors.white70, fontSize: 14),
+                        Text(
+                          loc.t('media.required'),
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 14,
+                          ),
                         ),
                         Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
                             const Icon(
                               Icons.diamond,
@@ -213,12 +268,14 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                               size: 16,
                             ),
                             const SizedBox(width: 4),
-                            Text(
-                              '$requiredCredits Credits',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w500,
+                            Flexible(
+                              child: Text(
+                                "$requiredCredits ${loc.t('campaignShop.creditUnit')}",
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w500,
+                                ),
                               ),
                             ),
                           ],
@@ -226,14 +283,19 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                       ],
                     ),
                   const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  OverflowBar(
+                    alignment: MainAxisAlignment.spaceBetween,
+                    overflowAlignment: OverflowBarAlignment.start,
                     children: [
-                      const Text(
-                        'Verfügbar:',
-                        style: TextStyle(color: Colors.white70, fontSize: 14),
+                      Text(
+                        loc.t('media.available'),
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 14,
+                        ),
                       ),
                       Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
                           const Icon(
                             Icons.diamond,
@@ -241,14 +303,16 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                             size: 16,
                           ),
                           const SizedBox(width: 4),
-                          Text(
-                            '$userCredits Credits',
-                            style: TextStyle(
-                              color: hasEnoughCredits
-                                  ? Colors.green
-                                  : Colors.red,
-                              fontSize: 16,
-                              fontWeight: FontWeight.w500,
+                          Flexible(
+                            child: Text(
+                              "$userCredits ${loc.t('campaignShop.creditUnit')}",
+                              style: TextStyle(
+                                color: hasEnoughCredits
+                                    ? Colors.green
+                                    : Colors.red,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
                           ),
                         ],
@@ -277,7 +341,12 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              'Nicht genug Credits! Du brauchst noch ${requiredCredits - userCredits} Credits.',
+                              loc.t(
+                                'media.creditsMissing',
+                                params: {
+                                  'count': '${requiredCredits - userCredits}',
+                                },
+                              ),
                               style: const TextStyle(
                                 color: Colors.orange,
                                 fontSize: 13,
@@ -289,7 +358,8 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                     ),
                   ],
 
-                  if (requiredCredits != null &&
+                  if (price > 0 &&
+                      (requiredCredits != null || licensedMusic) &&
                       !canUseStripe &&
                       !hasEnoughCredits) ...[
                     const SizedBox(height: 12),
@@ -303,11 +373,29 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                         ),
                       ),
                       child: Text(
-                        licensedMusic
-                            ? 'Kartenzahlung ist ab 0,50 € möglich.'
+                        widget.occurrence?['cardSellerReady'] == false
+                            ? context.watch<LocalizationService>().t(
+                                'creatorAd.checkoutUnavailable',
+                              )
+                            : licensedMusic ||
+                                  (widget.occurrence?['campaignId'] != null &&
+                                      mediaCurrencyCode(
+                                            widget.media.currency,
+                                          ) ==
+                                          'eur')
+                            ? context.watch<LocalizationService>().t(
+                                mediaCurrencyCode(widget.media.currency) ==
+                                            'eur' &&
+                                        price < 0.50
+                                    ? 'campaignShop.cardMinimum'
+                                    : 'creatorAd.checkoutUnavailable',
+                              )
                             : price < 2
-                            ? 'Zahlungen unter 2$currency sind nur mit Credits möglich.'
-                            : 'Kartenzahlungen in Yen benötigen einen ganzzahligen Betrag.',
+                            ? loc.t(
+                                'media.creditsOnlyBelow',
+                                params: {'amount': '2', 'currency': currency},
+                              )
+                            : loc.t('media.wholeYen'),
                         style: const TextStyle(
                           color: Colors.blue,
                           fontSize: 13,
@@ -320,27 +408,35 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
             ),
       actions: [
         // Credits kaufen
-        if (requiredCredits != null && !hasEnoughCredits)
+        if (!_loading && requiredCredits != null && !hasEnoughCredits)
           TextButton.icon(
-            onPressed: () {
-              Navigator.pop(context);
-              Navigator.pushNamed(context, '/credits-shop');
-            },
+            onPressed: _purchasing
+                ? null
+                : () {
+                    if (!_canAct) return;
+                    Navigator.pop(context);
+                    Navigator.pushNamed(context, '/credits-shop');
+                  },
             icon: const Icon(Icons.diamond),
-            label: const Text('Credits kaufen'),
+            label: Text(loc.t('campaignShop.buyCredits')),
             style: TextButton.styleFrom(foregroundColor: AppColors.lightBlue),
           ),
 
         // Abbrechen
         TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Abbrechen'),
+          onPressed: _purchasing
+              ? null
+              : () {
+                  if (_canAct) Navigator.pop(context);
+                },
+          child: Text(loc.t('buttons.cancel')),
         ),
 
         // Mit Credits zahlen (immer verfügbar, aber disabled wenn nicht genug Credits)
         ElevatedButton.icon(
           onPressed:
-              (_purchasing ||
+              (_loading ||
+                  _purchasing ||
                   !hasEnoughCredits ||
                   (price > 0 && (!_accepted || !_sellerReady)))
               ? null
@@ -352,7 +448,9 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : const Icon(Icons.diamond),
-          label: Text(_purchasing ? 'Kaufe...' : 'Mit Credits zahlen'),
+          label: Text(
+            loc.t(_purchasing ? 'media.purchasing' : 'media.payCredits'),
+          ),
           style: ElevatedButton.styleFrom(
             backgroundColor: AppColors.lightBlue,
             disabledBackgroundColor: Colors.grey,
@@ -362,7 +460,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
         // Mit Karte zahlen (Stripe)
         if (canUseStripe)
           ElevatedButton.icon(
-            onPressed: _purchasing || !_accepted || !_sellerReady
+            onPressed: _loading || _purchasing || !_accepted || !_sellerReady
                 ? null
                 : _purchaseWithStripe,
             icon: _purchasing
@@ -372,7 +470,9 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.credit_card),
-            label: Text(_purchasing ? 'Kaufe...' : 'Mit Karte zahlen'),
+            label: Text(
+              loc.t(_purchasing ? 'media.purchasing' : 'media.payCard'),
+            ),
             style: ElevatedButton.styleFrom(
               backgroundColor: Colors.green,
               disabledBackgroundColor: Colors.grey,
@@ -380,10 +480,18 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
           ),
       ],
     );
+    // Read the live flag even before the first frame after payment starts.
+    return PopScope<void>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _canAct) Navigator.pop(context);
+      },
+      child: dialog,
+    );
   }
 
   Future<void> _purchaseWithCredits() async {
-    if (_purchasing) return;
+    if (!_canAct || _userProfile == null) return;
     debugPrint(
       '🔵 [MediaPurchase] Credit-Kauf gestartet für mediaId=${widget.media.id}, avatarId=${widget.media.avatarId}',
     );
@@ -412,7 +520,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
         occurrence: widget.occurrence,
       );
     } catch (error) {
-      if (mounted) {
+      if (mounted && _sameBuyer) {
         setState(() => _purchasing = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -425,7 +533,9 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
       return;
     }
 
-    if (!mounted) return;
+    if (!mounted || !_sameBuyer || ModalRoute.isCurrentOf(context) != true) {
+      return;
+    }
 
     if (purchase != null) {
       debugPrint('✅ [MediaPurchase] Credits abgebucht, Moment angelegt');
@@ -441,6 +551,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
       if (!host.mounted) return;
       await showPurchaseSuccessDialog(
         context: host,
+        buyer: widget.buyer,
         data: PurchaseSuccessData(
           mediaName: widget.media.originalFileName ?? 'Media',
           avatarName: avatarName,
@@ -460,8 +571,10 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
       debugPrint('🔴 [MediaPurchase] Credit-Kauf fehlgeschlagen');
       setState(() => _purchasing = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('❌ Kauf fehlgeschlagen'),
+        SnackBar(
+          content: Text(
+            "❌ ${context.read<LocalizationService>().t('media.purchaseFailed')}",
+          ),
           backgroundColor: Colors.red,
         ),
       );
@@ -469,7 +582,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
   }
 
   Future<void> _purchaseWithStripe() async {
-    if (_purchasing) return;
+    if (!_canAct || _userProfile == null) return;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return;
     setState(() => _purchasing = true);
@@ -484,6 +597,8 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
       );
       if (result == null ||
           !mounted ||
+          !_sameBuyer ||
+          ModalRoute.isCurrentOf(context) != true ||
           FirebaseAuth.instance.currentUser?.uid != uid) {
         return;
       }
@@ -495,6 +610,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
       if (!host.mounted) return;
       await showPurchaseSuccessDialog(
         context: host,
+        buyer: widget.buyer,
         data: PurchaseSuccessData(
           mediaName: receipt['mediaName'] as String? ?? 'Media',
           avatarName: widget.occurrence?['avatarName'] as String? ?? 'Avatar',
@@ -505,7 +621,7 @@ class _MediaPurchaseDialogState extends State<MediaPurchaseDialog> {
         ),
       );
     } catch (error) {
-      if (mounted) {
+      if (mounted && _sameBuyer) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
@@ -542,18 +658,21 @@ completeMediaCardPayment({
   required Map<String, dynamic>? occurrence,
   required bool accepted,
 }) async {
+  final login = currentOwnerLogin();
+  if (login == null || login.uid != userId) return null;
   final checkout = await service.purchaseMediaWithStripe(
     immediateDelivery: accepted,
     userId: userId,
     media: media,
     occurrence: occurrence,
   );
-  if (checkout == null || FirebaseAuth.instance.currentUser?.uid != userId) {
+  if (checkout == null || currentOwnerLogin() != login) {
     return null;
   }
   final url = checkout.url;
   Map<String, dynamic>? receipt;
   if (url == null) {
+    if (currentOwnerLogin() != login) return null;
     receipt = await service.stripeReceipt(userId, checkout.sessionId);
   } else if (context.mounted) {
     receipt = await showDialog<Map<String, dynamic>>(
@@ -561,19 +680,33 @@ completeMediaCardPayment({
       barrierDismissible: false,
       builder: (_) => _StripeCheckoutDialog(
         checkoutUrl: url,
+        login: login,
         userId: userId,
         sessionId: checkout.sessionId,
       ),
     );
   }
-  if (FirebaseAuth.instance.currentUser?.uid != userId) return null;
+  if (currentOwnerLogin() != login) return null;
   final issue = MediaCardPaymentIssue.fromReceipt(receipt);
   if (issue != null) throw issue;
+  // The iframe consumes its return in _verifyPayment. An already paid
+  // session skips that dialog and can also be pending in the home listener.
+  if (url == null &&
+      receipt != null &&
+      (!context.mounted ||
+          !await MediaCheckoutReturn.confirm(checkout.sessionId))) {
+    return null;
+  }
   if (receipt == null &&
       checkout.orderKey != null &&
       await service.cancelCheckout(checkout.orderKey!, checkout.sessionId)) {
     receipt = await service.stripeReceipt(userId, checkout.sessionId);
+    if (currentOwnerLogin() != login) return null;
+    final recoveredIssue = MediaCardPaymentIssue.fromReceipt(receipt);
+    if (recoveredIssue != null) throw recoveredIssue;
+    if (!await MediaCheckoutReturn.confirm(checkout.sessionId)) return null;
   }
+  if (currentOwnerLogin() != login) return null;
   return receipt == null
       ? null
       : (sessionId: checkout.sessionId, receipt: receipt);
@@ -585,7 +718,9 @@ class _StripeCheckoutDialog extends StatefulWidget {
   final String userId;
   final String sessionId;
 
+  final OwnerLogin login;
   const _StripeCheckoutDialog({
+    required this.login,
     required this.checkoutUrl,
     required this.userId,
     required this.sessionId,
@@ -595,6 +730,7 @@ class _StripeCheckoutDialog extends StatefulWidget {
 }
 
 class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
+  late final StreamSubscription<User?> _session;
   StreamSubscription<dynamic>? _messages;
   StreamSubscription<Map<String, dynamic>>? _receipt;
   Timer? _retry;
@@ -603,7 +739,13 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
   @override
   void initState() {
     super.initState();
-    if (web.isWeb) {
+    _session = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (!mounted || ownerLoginFor(user) == widget.login) return;
+      final route = ModalRoute.of(context);
+      if (route != null && route.isActive)
+        Navigator.of(context).removeRoute(route);
+    });
+    if (web.isWeb && currentOwnerLogin() == widget.login) {
       _createIframe();
       _messages = web.windowMessages().listen((event) {
         if (!mounted || event.origin != Uri.base.origin) return;
@@ -619,6 +761,7 @@ class _StripeCheckoutDialogState extends State<_StripeCheckoutDialog> {
 
   @override
   void dispose() {
+    _session.cancel();
     _messages?.cancel();
     _receipt?.cancel();
     _retry?.cancel();

@@ -8,17 +8,49 @@ if (typeof document === 'undefined') {
   // This worker belongs to one tab and one gallery scope. Keep the visible
   // Home file's live authorization across the document's pagehide/connect pair.
   let home;
+  // Safari can retire the entire worker between the two documents of a
+  // reload. Offer only the complete file under the current live Home grant.
+  function offerHome(entry) {
+    const file = files.get(entry.key);
+    if (!entry.offer || !entry.profile || entry.check || file?.generation !== entry.generation ||
+        file.previewOnly || !file.mime?.startsWith('video/')) return;
+    // The path only lets a new worker start Storage metadata in parallel.
+    // Never pass an authorization decision or persist a private object path.
+    const ownerPath = entry.profile.isOwner && entry.guard.ownerPath?.(entry.key);
+    entry.offer.postMessage({blob:file.blob,ownerPath:ownerPath || null});
+  }
   function closeHome() {
     if (!home) return;
     const previous = home;
     home = null;
     clearTimeout(previous.expiry);
+    previous.offer?.postMessage(null);
+    previous.offer?.close();
     previous.check?.end();
     previous.guard.end();
     previous.receive?.(null);
   }
-  function followHome(config,port,key,generation,ownerHint,receive) {
-    if (!config || !generation || (receive && files.get(key)?.generation !== generation)) return false;
+  function clearLegacy() {
+    for (const previous of new Set([legacy,legacyRail])) {
+      previous?.postMessage({clear:true});
+      previous?.close();
+    }
+    legacy = legacyRail = null;
+    imports.clear();
+  }
+  function revokeHome(entry) {
+    // Tell the current view to stop before invalidating its request. Never
+    // discard a replacement generation or evict anything on ordinary leave.
+    closeHome();
+    if (!entry.profile) return;
+    cacheRevision++;
+    rail = null;
+    if (files.get(entry.key)?.generation === entry.generation) drop(entry.key);
+    // An older worker must not be able to re-import the revoked file.
+    clearLegacy();
+  }
+  function followHome(config,port,key,generation,ownerHint,receive,transfer) {
+    if (!config || !generation || (receive && !transfer && files.get(key)?.generation !== generation)) return false;
     if (home && (home.scope !== config.scope || home.key !== key || home.generation !== generation)) closeHome();
     if (home) {
       clearTimeout(home.expiry);
@@ -32,11 +64,20 @@ if (typeof document === 'undefined') {
     const entry = home = {scope:config.scope,key,generation,port,guard,receive};
     guard.resume(key,generation,(profile,sourceRevision) => {
       if (entry !== home) return;
-      if (!profile || (entry.receive && files.get(key)?.generation !== generation)) return closeHome();
+      if (!profile) return revokeHome(entry);
+      if (transfer) {
+        const existing = files.get(key);
+        if (!transfer.valid() || (existing && existing.generation !== generation)) return closeHome();
+        if (!existing || existing.previewOnly) store(key,generation,transfer.blob.type,transfer.blob,false);
+        rail ??= transfer.rail;
+        transfer = null;
+      }
+      if (entry.receive && files.get(key)?.generation !== generation) return closeHome();
       entry.profile = profile;
       entry.sourceRevision = sourceRevision;
+      offerHome(entry);
       entry.receive?.(profile,sourceRevision);
-    },true,ownerHint,true);
+    },true,ownerHint,true,transfer?.ownerPath);
     return true;
   }
   let bytes = 0, cacheRevision = 0;
@@ -45,11 +86,12 @@ if (typeof document === 'undefined') {
     const check = entry.check = self.hauauGalleryAuthorization(config);
     check.resume(entry.key,entry.generation,(profile,sourceRevision) => {
       if (home !== entry) return;
-      if (!profile || sourceRevision !== entry.sourceRevision) return closeHome();
+      if (!profile || sourceRevision !== entry.sourceRevision) return revokeHome(entry);
       entry.guard.end();
       entry.guard = check;
       entry.check = null;
       entry.profile = profile;
+      offerHome(entry);
       entry.receive?.(profile,sourceRevision,'confirmed');
     },true,ownerHint,true);
   }
@@ -66,9 +108,10 @@ if (typeof document === 'undefined') {
     if (blob.size > limit) return null;
     drop(key,files.get(key)?.generation === generation);
     while (bytes + blob.size > limit) drop(files.keys().next().value);
-    const file = {url:URL.createObjectURL(blob),size:blob.size,generation,mime,previewOnly};
+    const file = {url:URL.createObjectURL(blob),size:blob.size,generation,mime,previewOnly,blob};
     bytes += blob.size;
     files.set(key,file);
+    if (home?.key === key) offerHome(home);
     return file;
   }
   function readOld(port, message) {
@@ -120,7 +163,10 @@ if (typeof document === 'undefined') {
         guard?.end();
         warmed = false;
         try {
-          if (!self.hauauGalleryAuthorization) importScripts('private-gallery-authorization.js?v=8');
+          if (!self.hauauGalleryAuthorization) {
+            const version = self.location?.search === '?v=14' ? 10 : 8;
+            importScripts('private-gallery-authorization.js?v='+version);
+          }
           config = data.prepare;
           guard = self.hauauGalleryAuthorization(config);
           if (guard) lastGuard = guard;
@@ -142,12 +188,46 @@ if (typeof document === 'undefined') {
         const {key,generation,ownerHint} = data.trackHome;
         if (!home || home.port !== port || home.key !== key || home.generation !== generation)
           followHome(config,port,key,generation,ownerHint,null);
+        if (reply && data.trackHome.offer && home?.port === port && home.key === key && home.generation === generation) {
+          home.offer?.close();
+          home.offer = reply;
+          offerHome(home);
+        } else if (data.trackHome.offer) reply?.close();
         return;
       }
       if (data.resume) {
         const {key,generation} = data.resume, file = files.get(key);
         const turn = ++request;
         const contentRevision = cacheRevision;
+        if (!file && data.resume.home && data.resume.transfer && reply && guard && generation) {
+          // A ticket alone never grants access. The incoming live guard
+          // validates this session and file before admitting any bytes.
+          const identity = JSON.stringify([config.scope,key,generation]);
+          const valid = () => turn === request && contentRevision === cacheRevision;
+          const timer = setTimeout(() => receive(null), 400);
+          function receive(packet) {
+            clearTimeout(timer);
+            reply.close();
+            if (!valid()) return;
+            const blob = packet?.blob;
+            if (packet?.identity !== identity || !(blob instanceof Blob) || !blob.size ||
+                blob.size > 50 * 1024 * 1024 || !blob.type.startsWith('video/')) {
+              return port.postMessage({stop:true});
+            }
+            const publish = (profile,sourceRevision) => {
+              if (!valid()) return;
+              const file = files.get(key);
+              if (!profile || file?.generation !== generation) return port.postMessage({stop:true});
+              port.postMessage({profile,url:file.url,sourceRevision,rail});
+            };
+            if (!followHome(config,port,key,generation,data.resume.ownerHint === true,publish,
+                {valid,blob,rail:packet.rail,ownerPath:packet.ownerPath})) publish(null);
+          }
+          reply.onmessage = event => receive(event.data);
+          reply.onmessageerror = () => receive(null);
+          return;
+        }
+        if (data.resume.transfer) reply?.close();
         if (!guard || !generation || (file ? file.generation !== generation : !legacy)) return port.postMessage({stop:true});
         const imported = !file && importFile(key,generation,true);
         const retainedRail = !rail && legacyRail && readOld(legacyRail,{readRail:true});
@@ -192,6 +272,8 @@ if (typeof document === 'undefined') {
         if (home?.port === port) {
           home.receive = null;
           if (data.pagehide) {
+            home.offer?.close();
+            home.offer = null;
             home.port = null;
             home.expiry = setTimeout(closeHome,2500);
           } else if (!data.keepHome) closeHome();
@@ -210,12 +292,7 @@ if (typeof document === 'undefined') {
         guard = lastGuard = null;
         rail = null;
         for (const key of files.keys()) drop(key);
-        for (const previous of new Set([legacy,legacyRail])) {
-          previous?.postMessage({clear:true});
-          previous?.close();
-        }
-        legacy = legacyRail = null;
-        imports.clear();
+        clearLegacy();
         return;
       }
       let file = files.get(data.key);
@@ -242,13 +319,71 @@ if (typeof document === 'undefined') {
   };
 } else {
   (() => {
-    const protocol = 11;
+    const safariHome = typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari;
+    const protocol = safariHome ? 14 : 11;
     const scriptFor = version => new URL('private-gallery-cache.js?v='+version,document.baseURI).href;
     const script = scriptFor(protocol);
     const parkedPort = entry => new SharedWorker(scriptFor(entry.protocol ?? 2),{name:entry.name,extendedLifetime:true}).port;
     const binding = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
     const marker = 'hauau.privateGallery.connection.v1';
     let active, playing;
+    const handoffKey = 'hauau.privateGallery.videoTransfer.v1';
+    function controller() {
+      if (!safariHome || !navigator.onLine) return;
+      const worker = navigator.serviceWorker?.controller;
+      if (worker?.scriptURL === new URL('hero-media-worker.js',document.baseURI).href) return worker;
+    }
+    function cancelTicket(offer) {
+      if (offer.ticket) {
+        clearTimeout(offer.timer);
+        try {
+          sessionStorage.removeItem(handoffKey);
+          controller()?.postMessage({type:'gallery-forget',ticket:offer.ticket});
+        } catch (_) {}
+        offer.ticket = null;
+      }
+    }
+    function forgetVideo() {
+      const offer = active?.offer;
+      if (!offer) return;
+      active.offer = active.homeFile = null;
+      offer.channel.close();
+      cancelTicket(offer);
+    }
+    function parkVideo(event) {
+      const offer = active?.offer;
+      if (!offer?.blob || offer.ticket || event.defaultPrevented || event.persisted) return;
+      try {
+        const worker = controller();
+        if (!worker || !sameViewer(active.scope) || window.privateHomeAvatar?.() !== JSON.parse(active.scope)[3]) return;
+        const ticket = crypto.randomUUID();
+        const {identity,blob,ownerPath} = offer;
+        sessionStorage.setItem(handoffKey,JSON.stringify({ticket,identity,at:Date.now()}));
+        worker.postMessage({type:'gallery-park',ticket,identity,blob,ownerPath,rail:active.rail});
+        offer.ticket = ticket;
+        // A cancelled browser navigation leaves this same player active.
+        const cancel = () => { if (offer.ticket === ticket) cancelTicket(offer); };
+        offer.timer = setTimeout(cancel,2500);
+        Promise.resolve().then(() => { if (event.defaultPrevented) cancel(); });
+        window.navigation?.transition?.finished?.catch(cancel);
+      } catch (_) { /* A missing transfer always falls back to the foreground grant. */ }
+    }
+    function takeVideo(scope,key,generation) {
+      if (!safariHome) return;
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(handoffKey));
+        sessionStorage.removeItem(handoffKey);
+        const identity = JSON.stringify([scope,key,generation]);
+        const worker = controller();
+        if (!worker || saved?.identity !== identity || !Number.isFinite(saved.at) ||
+            Date.now() < saved.at || Date.now()-saved.at > 2500 ||
+            performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
+        const {port1,port2} = new MessageChannel();
+        worker.postMessage({type:'gallery-take',ticket:saved.ticket,identity},[port2]);
+        return port1;
+      } catch (_) { return; }
+    }
+    if (safariHome) window.addEventListener('beforeunload',parkVideo);
     // Keep only tab-local worker handles. Private file bytes stay in worker memory.
     const windowKey = 'hauau.privateGallery.window.v1';
     const sparePorts = new Map();
@@ -304,6 +439,11 @@ if (typeof document === 'undefined') {
             if (values) rail = {...rail,...JSON.parse(values)};
           } catch (_) { /* Flutter may have already detached its reader. */ }
         }
+      }
+      if (!pagehide) forgetVideo();
+      else if (active.offer) {
+        clearTimeout(active.offer.timer);
+        active.offer.channel.close();
       }
       port.postMessage({end:true,rail,pagehide});
       port.close();
@@ -410,11 +550,27 @@ if (typeof document === 'undefined') {
         if (active?.scope !== scope || !sameViewer(scope)) return;
         const identity = JSON.stringify([key,generation,ownerHint]);
         if (active.homeFile === identity) return;
+        forgetVideo();
         active.homeFile = identity;
-        active.port.postMessage({trackHome:{key,generation,ownerHint}});
+        const trackHome = {key,generation,ownerHint};
+        // Safari can claim the document after the first frame. Keep the
+        // authorized file offer on this tab's existing channel even then.
+        // parkVideo checks the actual controller and viewer at navigation.
+        if (safariHome && navigator.serviceWorker) {
+          const {port1,port2} = new MessageChannel();
+          const offer = active.offer = {channel:port1,identity:JSON.stringify([scope,key,generation])};
+          port1.onmessage = ({data}) => {
+            if (active?.offer !== offer) return;
+            if (!data?.blob) return forgetVideo();
+            offer.blob = data.blob;
+            offer.ownerPath = ownerHint ? data.ownerPath : null;
+          };
+          active.port.postMessage({trackHome:{...trackHome,offer:true}},[port2]);
+        } else active.port.postMessage({trackHome});
       },
       leaveHome(scope) {
         if (active?.scope !== scope) return;
+        forgetVideo();
         active.homeFile = null;
         active.port.postMessage({leaveHome:true});
       },
@@ -451,11 +607,17 @@ if (typeof document === 'undefined') {
         if (previous?.scope !== scope || (previous.name !== name && previous.legacy?.name !== name)) return false;
         const port = connect(scope,true);
         if (!port) return false;
+        const channel = home && takeVideo(scope,key,generation);
+        active.transferring = !!channel;
         active.cancelResume = () => receive({stop:true});
         port.onmessage = ({data}) => {
           if (active?.port !== port) return;
           if (data.homeWaiting) { receive(data); return; }
           active.stopped = !!data.stop || !data.profile;
+          if (active.stopped) active.transferring = false;
+          else if (active.transferring && sameViewer(scope)) {
+            window.hauauPrivateGalleryConnection.trackHome(scope,key,generation,ownerHint);
+          }
           if (active.stopped) {
             active.rail = active.liveRail = null;
             delete data.rail;
@@ -469,11 +631,16 @@ if (typeof document === 'undefined') {
           }
           receive(data);
         };
-        port.postMessage({resume:{key,generation,neighbor,ownerHint,home,reportHomeMiss:home}});
+        const resume = {key,generation,neighbor,ownerHint,home,reportHomeMiss:home};
+        if (channel) port.postMessage({resume:{...resume,transfer:true}},[channel]);
+        else port.postMessage({resume});
         return true;
       },
+      get transferring() { return !!active?.transferring; },
       end(keepHome = false) {
         if (!active) return;
+        active.transferring = false;
+        if (!keepHome) forgetVideo();
         active.cancelResume = null;
         active.warmed = false;
         if (!keepHome) active.homeFile = null;
@@ -500,6 +667,15 @@ if (typeof document === 'undefined') {
       if (url) playing = {key,url,generation};
       else if (playing?.key === key) { checkpoint(); playing = null; }
     };
-    window.addEventListener('pagehide',() => { checkpoint(); detach(true); for (const port of sparePorts.values()) port.close(); sparePorts.clear(); });
+    window.addEventListener('pagehide',event => {
+      if (safariHome) {
+        if (event.persisted && active?.offer) cancelTicket(active.offer);
+        else parkVideo(event);
+      }
+      checkpoint();
+      detach(true);
+      for (const port of sparePorts.values()) port.close();
+      sparePorts.clear();
+    });
   })();
 }

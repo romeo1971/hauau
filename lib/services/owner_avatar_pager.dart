@@ -681,22 +681,31 @@ OwnerAvatarPager firestoreOwnerAvatarPager(
           ownerPageIds: ids,
         );
         if (shared != null) {
-          await for (final rows in shared) {
-            if (!current()) return;
-            yield rows == null ? null : parse(rows);
-          }
-          if (!current()) return;
+          // Forward cancellation even when the owner list is quiet. Only a
+          // normal worker fallback may continue with a Firestore query.
+          var failed = false;
+          yield* shared
+              .takeWhile((_) => current())
+              .map((rows) => rows == null ? null : parse(rows))
+              .handleError((Object error, StackTrace stack) {
+                failed = true;
+                Error.throwWithStackTrace(error, stack);
+              });
+          if (failed || !current()) return;
         }
       }
       final query = ids == null
           ? ordered(base).limit(OwnerAvatarPager._window)
           : base.where(FieldPath.documentId, whereIn: ids).limit(ids.length);
-      await for (final event in query.snapshots(includeMetadataChanges: true)) {
-        if (!current()) return;
-        yield event.metadata.isFromCache || event.metadata.hasPendingWrites
-            ? null
-            : docs(event);
-      }
+      yield* query
+          .snapshots(includeMetadataChanges: true)
+          .takeWhile((_) => current())
+          .map(
+            (event) =>
+                event.metadata.isFromCache || event.metadata.hasPendingWrites
+                ? null
+                : docs(event),
+          );
     }
 
     return kIsWeb
@@ -704,26 +713,26 @@ OwnerAvatarPager firestoreOwnerAvatarPager(
         : documents();
   }
 
-  Stream<OwnerListRevision> revisions() async* {
-    try {
-      await for (final snapshot in meta.snapshots(
-        includeMetadataChanges: true,
-      )) {
-        if (!current()) return;
-        if (!snapshot.metadata.isFromCache &&
-            !snapshot.metadata.hasPendingWrites) {
-          yield (
-            content: snapshot.data()?['revision'] as int? ?? 0,
-            size: snapshot.data()?['sizeRevision'] as int? ?? 0,
-          );
-        }
-      }
-    } on FirebaseException catch (e) {
-      // Older local/hosted rules can lack the optional index. Source rules
-      // still authorize every bounded read and every visible full document.
-      if (e.code != 'permission-denied') rethrow;
-    }
-  }
+  Stream<OwnerListRevision> revisions() => meta
+      .snapshots(includeMetadataChanges: true)
+      .takeWhile((_) => current())
+      .where(
+        (snapshot) =>
+            !snapshot.metadata.isFromCache &&
+            !snapshot.metadata.hasPendingWrites,
+      )
+      .map(
+        (snapshot) => (
+          content: snapshot.data()?['revision'] as int? ?? 0,
+          size: snapshot.data()?['sizeRevision'] as int? ?? 0,
+        ),
+      )
+      // Older rules can lack the optional index. Full rows still require
+      // authorization through their own bounded owner query.
+      .handleError(
+        (Object _) {},
+        test: (e) => e is FirebaseException && e.code == 'permission-denied',
+      );
 
   return OwnerAvatarPager(
     revisions: revisions,

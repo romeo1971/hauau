@@ -4,6 +4,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../screens/auth_screen.dart' show AuthScreen;
 import '../services/account_profile_documents.dart';
 import '../services/localization_service.dart';
 import '../services/owner_start_session.dart';
@@ -75,7 +76,7 @@ class AvatarFavorites extends ChangeNotifier {
     final login = currentOwnerLogin();
     if (login == null ||
         FirebaseAuth.instance.currentUser?.isAnonymous != false) {
-      await Navigator.of(context).pushNamed('/sign-in');
+      await AuthScreen.showAvatarSignIn(context);
       return;
     }
     try {

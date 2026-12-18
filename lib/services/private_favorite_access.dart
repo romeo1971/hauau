@@ -116,6 +116,21 @@ class FavoriteGrantHandoff {
   }
 }
 
+/// One confirmed file within a live grant. Warming another gallery item
+/// cannot consume it. A changed generation of this same key invalidates it.
+class PrivateGalleryFileCheck {
+  PrivateGalleryFileCheck(this._key, this._generation);
+  final String _key, _generation;
+  final _age = Stopwatch()..start();
+
+  bool take(String key, String generation) {
+    if (_key != key || !_age.isRunning) return false;
+    _age.stop();
+    return generation == _generation &&
+        _age.elapsed < const Duration(seconds: 2);
+  }
+}
+
 /// Shares a status check between Home and the favorites list for one login.
 /// Only the normal avatar access check can confirm the current grant.
 class PrivateFavoriteAccess {
@@ -133,7 +148,7 @@ class PrivateFavoriteAccess {
   // Tab-local, unique across subscriptions as well as revisions.
   static int _nextMediaProof = 0;
   int _mediaProof = 0;
-  (String, String, Stopwatch)? _checkedFile;
+  PrivateGalleryFileCheck? _checkedFile;
   Timer? _retry;
   int _retrySeconds = 1;
 
@@ -260,12 +275,7 @@ class PrivateFavoriteAccess {
         currentOwnerLogin() != owner) {
       return false;
     }
-    final proof = entry._checkedFile;
-    entry._checkedFile = null;
-    return proof != null &&
-        proof.$1 == key &&
-        proof.$2 == generation &&
-        proof.$3.elapsed < const Duration(seconds: 2);
+    return entry._checkedFile?.take(key, generation) == true;
   }
 
   static Map<String, dynamic>? confirmedGallery(OwnerLogin owner, String id) {
@@ -411,7 +421,7 @@ class PrivateFavoriteAccess {
   Future<void> _resolve(int revision) async {
     if (currentOwnerLogin() != owner) return;
     try {
-      (String, String, Stopwatch)? checkedFile;
+      PrivateGalleryFileCheck? checkedFile;
       final response = await PrivateHomeNeighbor.check(
         _neighbors,
         id,
@@ -440,10 +450,9 @@ class PrivateFavoriteAccess {
                 gallery['state'] == 'granted' &&
                 gallery['confirmedKey'] is String &&
                 gallery['generation'] is String) {
-              checkedFile = (
+              checkedFile = PrivateGalleryFileCheck(
                 gallery['confirmedKey'] as String,
                 gallery['generation'] as String,
-                Stopwatch()..start(),
               );
               return gallery;
             }

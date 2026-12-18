@@ -85,7 +85,7 @@ export const extractVideoFrameAtPosition = functions
       if (req.method !== 'POST') throw new PosterError(405, 'POST erforderlich.');
       const token = /^Bearer (\S+)$/.exec(req.get('Authorization') ?? '')?.[1];
       if (!token) throw new PosterError(401, 'Anmeldung erforderlich.');
-      const user = await admin.auth().verifyIdToken(token).catch(() => {
+      const user = await admin.auth().verifyIdToken(token,true).catch(() => {
         throw new PosterError(401, 'Anmeldung abgelaufen.');
       });
       const { avatarId, mediaId, videoUrl, timeInSeconds } = req.body ?? {};

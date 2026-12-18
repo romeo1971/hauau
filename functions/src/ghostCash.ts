@@ -5,7 +5,7 @@ import Stripe from 'stripe';
 import {cashWhiteLabel,neutralName} from './ghostLabels';
 import {appOrigin} from './sellerOnboarding';
 import {stripeKey} from './stripeEnvironment';
-import {ownedStripeAccount} from './stripeAccountOwner';
+import {accountDeletionPending,ownedStripeAccount} from './stripeAccountOwner';
 import {authenticateMediaCheckout,mediaCardOptions} from './mediaCardAuthentication';
 import {checkDirectSaleCountry,musicTermsForCountry,settleMusicLicense} from './mediaMusicLicense';
 import {mediaKey,validMediaId} from './mediaPricing';
@@ -27,10 +27,11 @@ function refs(uid:string,id:string) {
   const row=db().doc('ghostSubmissions/'+id), buyer=db().doc('users/'+uid),receipt='ghost_'+id;
   return {row,buyer,receipt,lock:row.collection('cashReservations').doc(uid),holder:row.collection('holders').doc(uid),library:libraryRef(uid,receipt)};
 }
-async function finishWithoutPurchase(ref:FirebaseFirestore.DocumentReference,state:string,reason?:string) {
+async function finishWithoutPurchase(ref:FirebaseFirestore.DocumentReference,state:string,reason?:string,
+    checkedVersion?:FirebaseFirestore.Timestamp) {
   await db().runTransaction(async tx=>{
     const order=await tx.get(ref);
-    if(order.get('state')!=='pending')return;
+    if(order.get('state')!=='pending'||checkedVersion&&!order.updateTime?.isEqual(checkedVersion))return;
     const {lock}=refs(order.get('uid'),order.get('labelId'));
     const reservation=await tx.get(lock);
     tx.update(ref,{state,...(reason&&{reason})});
@@ -38,10 +39,34 @@ async function finishWithoutPurchase(ref:FirebaseFirestore.DocumentReference,sta
   });
 }
 
+// A lost Checkout response must not strand deletion. Reconcile only expired
+// reservations here. Never create, capture or cancel a payment on this path.
+export async function checkExpiredGhostOrders(uid:string,client?:Stripe) {
+  const pending=await db().collection('ghostCashOrders').where('uid','==',uid).where('state','==','pending').get();
+  for(const order of pending.docs) {
+    const {session,expires,acceptedAt}=order.data();
+    if(!Number.isSafeInteger(expires)||!Number.isSafeInteger(acceptedAt)||expires*1000>Date.now())continue;
+    const stripe=client??new Stripe(stripeKey());
+    let found:Stripe.Checkout.Session|undefined;
+    if(session)found=await stripe.checkout.sessions.retrieve(session);
+    else {
+      for await(const candidate of stripe.checkout.sessions.list({created:{gte:Math.floor(acceptedAt/1000)-1,lte:expires},limit:100})){
+        if(candidate.metadata?.type==='ghost_cash'&&candidate.metadata.orderKey===order.id){
+          found=candidate;break;
+        }
+      }
+    }
+    if(found && (found.metadata?.type!=='ghost_cash'||found.metadata.orderKey!==order.id||
+        found.status!=='expired'||found.payment_status!=='unpaid'))continue;
+    await finishWithoutPurchase(order.ref,'expired',undefined,order.updateTime);
+  }
+}
+
 export async function startGhostCash(stripe:Stripe,uid:string,email:string,input:any,origin:string):Promise<{page:string}|{url:string;order:string}>{
   if(!validMediaId(input.id)||input.deliveryConsent!==consentVersion)throw failed('Bitte Sofortbereitstellung bestätigen.');
   const {row,lock,holder,library}=refs(uid,input.id);
   const reserved=await db().runTransaction(async tx=>{
+    if(await accountDeletionPending(tx,uid))throw failed('Account unavailable');
     const [held,pending]=await tx.getAll(holder,lock);
     if(held.exists)return {page:libraryPage(library.id)};
     if(pending.get('pending'))return {key:pending.get('order') as string};
@@ -56,7 +81,7 @@ export async function startGhostCash(stripe:Stripe,uid:string,email:string,input
     return {key};
   });
   if(reserved.page)return {page:reserved.page};
-  const ref=orderRef(reserved.key!),order=(await ref.get()).data()!;
+  const ref=orderRef(reserved.key!),snapshot=await ref.get(),order=snapshot.data()!;
   if(order.session){
     const session=await stripe.checkout.sessions.retrieve(order.session);
     if(session.status==='open' && session.url)return {url:session.url,order:ref.id};
@@ -74,15 +99,15 @@ export async function startGhostCash(stripe:Stripe,uid:string,email:string,input
       await ref.update({session:s.id});
       return startGhostCash(stripe,uid,email,input,origin);
     }
-    await finishWithoutPurchase(ref,'expired');
+    await finishWithoutPurchase(ref,'expired',undefined,snapshot.updateTime);
     return startGhostCash(stripe,uid,email,input,origin);
   }
   const account=await ownedStripeAccount(stripe,order.destination,order.sellerId).catch(async error=>{
-    if(error.code==='permission-denied'||error.code==='resource_missing')await finishWithoutPurchase(ref,'unavailable');
+    if(error.code==='permission-denied'||error.code==='resource_missing')await finishWithoutPurchase(ref,'unavailable',undefined,snapshot.updateTime);
     throw error;
   });
   if(!account.payouts_enabled||account.capabilities?.transfers!=='active'||account.settings?.payouts?.schedule?.interval==='manual'){
-    await finishWithoutPurchase(ref,'unavailable');throw failed('Automatische Bankauszahlung derzeit nicht verfügbar.');
+    await finishWithoutPurchase(ref,'unavailable',undefined,snapshot.updateTime);throw failed('Automatische Bankauszahlung derzeit nicht verfügbar.');
   }
   const session=await stripe.checkout.sessions.create({...mediaCardOptions,mode:'payment',expires_at:order.expires,
     customer_email:order.email,billing_address_collection:'required',automatic_tax:{enabled:true,liability:{type:'self'}},
@@ -92,7 +117,7 @@ export async function startGhostCash(stripe:Stripe,uid:string,email:string,input
   },{idempotencyKey:'ghost-'+ref.id}).catch(async error=>{
     // A lost response can still represent a live session. Only release a definitively rejected request.
     if(error.type==='StripeInvalidRequestError' && error.code!=='idempotency_key_in_use')
-      await finishWithoutPurchase(ref,'unavailable');
+      await finishWithoutPurchase(ref,'unavailable',undefined,snapshot.updateTime);
     throw error;
   });
   await ref.update({session:session.id});
@@ -121,6 +146,10 @@ export async function settleGhostCash(stripe:Stripe,session:Stripe.Checkout.Sess
     }
     await db().runTransaction(async tx=>{
       const [reservation,saved]=await tx.getAll(lock,ref);
+      if(saved.get('state')==='paid' && saved.get('session')===session.id)return;
+      if(saved.get('state')!=='pending')throw review();
+      // An out-of-band Auth deletion can predate the payment callback.
+      if(await accountDeletionPending(tx,order.uid))throw review();
       if(saved.get('approvedSession')===session.id)return;
       if(reservation.get('order')!==ref.id)throw review();
       try {

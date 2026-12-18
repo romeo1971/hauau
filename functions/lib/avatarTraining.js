@@ -33,7 +33,12 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.generateAvatarTraining = void 0;
+exports.generateAvatarTraining = exports.cleanupPrivateVoiceSample = exports.removePrivateVoiceSample = exports.retireAvatarVoices = void 0;
+exports.assertTrainingIdle = assertTrainingIdle;
+exports.clearTrainingContent = clearTrainingContent;
+exports.removeOwnedClone = removeOwnedClone;
+exports.verifyLiveVoice = verifyLiveVoice;
+exports.stalledDynamicsDispatch = stalledDynamicsDispatch;
 exports.reconcileTraining = reconcileTraining;
 const preparedContent_1 = require("./preparedContent");
 const campaignPrices_1 = require("./campaignPrices");
@@ -41,7 +46,12 @@ const marketWallet_1 = require("./marketWallet");
 const centWallet_1 = require("./centWallet");
 const admin = __importStar(require("firebase-admin"));
 const crypto_1 = require("crypto");
+const promises_1 = require("node:fs/promises");
+const node_os_1 = require("node:os");
+const node_path_1 = require("node:path");
+const trackDuration_1 = require("./trackDuration");
 const https_1 = require("firebase-functions/v2/https");
+const firestore_1 = require("firebase-functions/v2/firestore");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaDeletion_1 = require("./mediaDeletion");
 const serviceCredits_1 = require("./serviceCredits");
@@ -52,6 +62,9 @@ const voiceCloneCredits = 10;
 const dynamicsCredits = 50;
 const voiceConsentVersion = 'own-voice-v1';
 const dynamicsUrl = 'https://romeo1971--sunriza-dynamics-api-generate-dynamics.modal.run';
+const dispatchLeaseMs = 30000; // reserve_dispatch in modal_dynamics.py
+const dispatchTimeoutMs = 40000;
+const trainingExpiryMs = 30 * 60000;
 const freeFlag = (service) => service + 'FreeUsed';
 const status = (row) => {
     var _a, _b;
@@ -70,6 +83,129 @@ function slot(uid, avatarId, service) {
     // Only one generation per avatar and service can be in progress.
     return admin.firestore().collection('avatarTrainingSlots').doc((0, mediaPricing_1.mediaKey)([uid, avatarId, service]));
 }
+// Claims read the same avatar and write their reservation in one transaction.
+// Once deleting is set, no new training can start. Do not remove a prefix
+// while an earlier worker is still allowed to upload to it.
+async function assertTrainingIdle(tx, uid, avatarId) {
+    const reservations = await tx.getAll(slot(uid, avatarId, 'voiceClonePreview'), slot(uid, avatarId, 'voiceClone'), slot(uid, avatarId, 'dynamics'));
+    if (reservations.some(row => row.get('active'))) {
+        throw new https_1.HttpsError('aborted', 'Generation in progress.');
+    }
+}
+// After the deletion lock, remove private rendering inputs from completed
+// orders. Keep the financial record, consent evidence and provider status.
+async function clearTrainingContent(uid, avatarId) {
+    const requests = admin.firestore().collection('avatarTrainingPayments').doc(uid).collection('requests');
+    const fields = ['recordingText', 'recordingVoice', 'voiceId', 'sample', 'voiceSelection', 'imagePath', 'videoPath', 'previewPath', 'dynamicsSource', 'dynamicsSettings'];
+    const orders = requests.where('avatarId', '==', avatarId).select('state', ...fields);
+    for await (const row of orders.stream()) {
+        if (row.get('state') === 'trainingRunning')
+            throw new https_1.HttpsError('aborted', 'Generation in progress.');
+        const present = fields.filter(key => row.get(key) !== undefined);
+        if (present.length)
+            await row.ref.update(Object.fromEntries(present.map(key => [key, admin.firestore.FieldValue.delete()])));
+    }
+}
+// Only the server-owned slot establishes clone ownership. Retiring a voice
+// and recording the provider cleanup are a single Firestore operation.
+async function removeOwnedClone(uid, avatarId) {
+    const marker = slot(uid, avatarId, 'voiceClone');
+    await marker.firestore.runTransaction(async (tx) => {
+        const saved = await tx.get(marker);
+        const voice = saved.get('voiceId');
+        if (voice)
+            tx.update(marker, { voiceId: admin.firestore.FieldValue.delete(),
+                retiredVoices: admin.firestore.FieldValue.arrayUnion(voice) });
+    });
+}
+// Use an opaque, server-generated name to recognize a lost creation response.
+// Never infer ownership from a display name, an avatar ID or a legacy order.
+async function locateUnconfirmed(marker, names) {
+    var _a;
+    const current = await marker.get();
+    const wanted = names.filter(name => {
+        var _a;
+        return /^hauau_[a-f0-9]{32}$/.test(name) &&
+            ((_a = current.get('unconfirmedClones')) === null || _a === void 0 ? void 0 : _a.includes(name));
+    });
+    if (!wanted.length)
+        return;
+    if (!process.env.ELEVENLABS_API_KEY)
+        throw Error('Voice lookup unavailable');
+    const response = await fetch('https://api.elevenlabs.io/v1/voices', {
+        headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY }, signal: AbortSignal.timeout(10000), redirect: 'error',
+    });
+    if (!response.ok)
+        throw Error('Voice lookup unavailable');
+    const { voices } = await response.json();
+    let unresolved = false;
+    for (const name of wanted) {
+        const matches = voices.filter(voice => voice.name === name);
+        const voice = (_a = matches[0]) === null || _a === void 0 ? void 0 : _a.voice_id;
+        if (matches.length !== 1 || matches[0].category !== 'cloned' ||
+            typeof voice !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(voice)) {
+            unresolved = true;
+            continue;
+        }
+        await marker.firestore.runTransaction(async (tx) => {
+            var _a;
+            const row = await tx.get(marker);
+            if (!((_a = row.get('unconfirmedClones')) === null || _a === void 0 ? void 0 : _a.includes(name)))
+                return;
+            if (row.get('voiceId') === voice)
+                throw Error('Voice still active');
+            tx.update(marker, { unconfirmedClones: admin.firestore.FieldValue.arrayRemove(name),
+                retiredVoices: admin.firestore.FieldValue.arrayUnion(voice) });
+        });
+    }
+    if (unresolved)
+        throw Error('Voice lookup pending');
+}
+// A failed provider request must not strand an avatar in the deleting state.
+// The same cleanup covers replacement and a clone returned after deletion.
+exports.retireAvatarVoices = (0, firestore_1.onDocumentWritten)({
+    document: 'avatarTrainingSlots/{slot}', region: 'us-central1', retry: true,
+    secrets: ['ELEVENLABS_API_KEY'],
+}, async (event) => {
+    var _a, _b, _c, _d, _e;
+    const marker = (_a = event.data) === null || _a === void 0 ? void 0 : _a.after;
+    if (!(marker === null || marker === void 0 ? void 0 : marker.exists))
+        return;
+    const before = (_b = event.data) === null || _b === void 0 ? void 0 : _b.before;
+    const pending = ((_c = marker.get('unconfirmedClones')) !== null && _c !== void 0 ? _c : []).filter((name) => { var _a; return !((_a = before === null || before === void 0 ? void 0 : before.get('unconfirmedClones')) === null || _a === void 0 ? void 0 : _a.includes(name)); });
+    let failed = false;
+    if (pending.length) {
+        try {
+            await locateUnconfirmed(marker.ref, pending);
+        }
+        catch (_f) {
+            failed = true;
+        }
+    }
+    for (const voice of (_d = marker.get('retiredVoices')) !== null && _d !== void 0 ? _d : []) {
+        try {
+            if (typeof voice !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(voice) || !process.env.ELEVENLABS_API_KEY) {
+                throw Error('Voice deletion unavailable');
+            }
+            const current = await marker.ref.get();
+            if (!((_e = current.get('retiredVoices')) === null || _e === void 0 ? void 0 : _e.includes(voice)))
+                continue;
+            if (current.get('voiceId') === voice)
+                throw Error('Voice still active');
+            const response = await fetch('https://api.elevenlabs.io/v1/voices/' + encodeURIComponent(voice), {
+                method: 'DELETE', headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY }, signal: AbortSignal.timeout(10000),
+            });
+            if (!response.ok && response.status !== 404)
+                throw Error('Voice deletion not confirmed');
+            await marker.ref.update({ retiredVoices: admin.firestore.FieldValue.arrayRemove(voice) });
+        }
+        catch (_g) {
+            failed = true;
+        }
+    }
+    if (failed)
+        throw Error('Voice deletion pending');
+});
 async function requireVoicePremium(tx, uid) {
     if (!await (0, ownerStorage_1.ownerHasPremium)(tx, uid))
         throw new https_1.HttpsError('failed-precondition', 'VOICE_PREMIUM_REQUIRED');
@@ -87,26 +223,208 @@ async function isLegacyClone(voiceId, avatarId) {
         throw new https_1.HttpsError('failed-precondition', 'Voice unavailable.');
     if (voice.category !== 'cloned')
         return false;
-    if (voice.name !== 'avatar_' + avatarId)
+    if (!avatarId || voice.name !== 'avatar_' + avatarId)
         throw new https_1.HttpsError('permission-denied', 'Private voice.');
     return true;
 }
-async function finish(ref, voiceId, failure) {
+// A profile can select a voice, but cannot prove ownership of a clone.
+async function verifyLiveVoice(voice, owner, avatarId) {
+    var _a;
+    if (!/^[a-zA-Z0-9_-]+$/.test(voice))
+        throw new https_1.HttpsError('permission-denied', 'Invalid voice.');
+    if (owner && avatarId) {
+        const saved = await slot(owner, avatarId, 'voiceClone').get();
+        if ((_a = saved.get('retiredVoices')) === null || _a === void 0 ? void 0 : _a.includes(voice))
+            throw new https_1.HttpsError('permission-denied', 'Retired voice.');
+        if (saved.get('voiceId') === voice)
+            return;
+        if (saved.get('voiceId') || saved.get('used'))
+            avatarId = undefined;
+    }
+    await isLegacyClone(voice, avatarId);
+}
+function selectedSample(avatar, sample) {
+    const urls = avatar.get('audioUrls');
+    if (!Array.isArray(urls) || typeof sample !== 'string' || !urls.includes(sample))
+        return false;
+    const selected = avatar.get('training.voice.activeUrl');
+    return sample === (urls.includes(selected) ? selected : urls[0]);
+}
+function sampleDigest(path) {
+    var _a;
+    return (_a = /\/audio\/sample_([a-f0-9]{64})\.(?:mp3|wav|aac|ogg|flac|m4a|webm)$/.exec(path)) === null || _a === void 0 ? void 0 : _a[1];
+}
+// Private recordings have no gallery row whose deletion could trigger release.
+// Commit the exact object version and the profile change together. Never delete
+// a file inside a transaction callback, which Firestore can run more than once.
+exports.removePrivateVoiceSample = (0, https_1.onCall)({ region: 'us-central1' }, async ({ auth, data }) => {
+    if (!auth)
+        throw new https_1.HttpsError('unauthenticated', 'Sign in first.');
+    const { avatarId, sample, generation } = data !== null && data !== void 0 ? data : {};
+    if (!(0, mediaPricing_1.validMediaId)(avatarId) || typeof sample !== 'string')
+        throw new https_1.HttpsError('invalid-argument', 'Invalid sample.');
+    const uid = auth.uid, bucket = admin.storage().bucket(), path = mediaPath(sample, avatarId, uid);
+    const prefix = path.startsWith('avatars/') ? 'avatars/' + avatarId + '/audio/' : 'users/' + uid + '/uploads/audio/';
+    if (!path.startsWith(prefix) || !(0, mediaPricing_1.validMediaId)(path.slice(prefix.length))) {
+        throw new https_1.HttpsError('invalid-argument', 'Invalid sample.');
+    }
+    const digest = sampleDigest(path);
+    const matches = (value) => (0, mediaDeletion_1.storageObjectPath)(value, bucket.name) === path;
+    const changed = () => new https_1.HttpsError('failed-precondition', 'Recording changed.');
+    // Legacy samples do not record a generation on the profile. Bind the first
+    // observed version even if Firestore has to retry the transaction.
+    let observed;
+    await admin.firestore().runTransaction(async (tx) => {
+        var _a, _b;
+        const avatar = await (0, serviceCredits_1.ownedAvatar)(tx, uid, avatarId);
+        const samples = (_a = avatar.get('audioUrls')) !== null && _a !== void 0 ? _a : [];
+        if (!Array.isArray(samples))
+            throw changed();
+        if (!samples.includes(sample)) {
+            if (samples.some(matches))
+                throw changed();
+            return; // A lost acknowledgement must not enqueue the same removal twice.
+        }
+        if (digest && (!generation || avatar.get('training.voice.sampleInfo.' + digest + '.generation') !== generation)) {
+            throw changed();
+        }
+        const kept = samples.filter(value => !matches(value));
+        const active = avatar.get('training.voice.activeUrl');
+        const patch = {
+            audioUrls: kept, 'training.voice.candidates': kept, updatedAt: Date.now(),
+            'training.voice.activeUrl': kept.includes(active) ? active : (_b = kept[0]) !== null && _b !== void 0 ? _b : admin.firestore.FieldValue.delete(),
+        };
+        if (matches(avatar.get('training.voice.lastCloneFailure.sampleKey'))) {
+            patch['training.voice.lastCloneFailure'] = admin.firestore.FieldValue.delete();
+        }
+        if (digest)
+            patch['training.voice.sampleInfo.' + digest] = admin.firestore.FieldValue.delete();
+        let version;
+        try {
+            const [meta] = await bucket.file(path).getMetadata();
+            const tags = meta.metadata;
+            if (!meta.generation || (generation && String(meta.generation) !== generation) ||
+                (tags === null || tags === void 0 ? void 0 : tags.mediaId) || ((tags === null || tags === void 0 ? void 0 : tags.storageOwner) && tags.storageOwner !== uid) ||
+                (digest && ((tags === null || tags === void 0 ? void 0 : tags.voiceSample) !== digest || (tags === null || tags === void 0 ? void 0 : tags.storageOwner) !== uid)))
+                throw changed();
+            version = String(meta.generation);
+        }
+        catch (error) {
+            if (Number(error.code) !== 404)
+                throw error;
+        }
+        if (observed !== undefined && observed !== (version !== null && version !== void 0 ? version : null))
+            throw changed();
+        observed = version !== null && version !== void 0 ? version : null;
+        if (version) {
+            const job = avatar.ref.collection('voiceSampleRemovals').doc();
+            tx.create(job, { ownerUid: uid, path, generation: version });
+            if (digest)
+                patch['training.voice.removing.' + digest] = version;
+        }
+        tx.update(avatar.ref, patch);
+    });
+    return { status: 'removed' };
+});
+exports.cleanupPrivateVoiceSample = (0, firestore_1.onDocumentCreated)({
+    document: 'avatars/{avatarId}/voiceSampleRemovals/{jobId}', region: 'us-central1', retry: true, timeoutSeconds: 540,
+}, async (event) => {
+    const job = event.data;
+    if (!job)
+        return;
+    await (0, mediaDeletion_1.releasePrivateRecording)(job, admin.storage().bucket());
+    const avatar = job.ref.parent.parent, digest = sampleDigest(job.get('path'));
+    await avatar.firestore.runTransaction(async (tx) => {
+        var _a;
+        const [pending, current] = await tx.getAll(job.ref, avatar);
+        if (!((_a = pending.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(job.createTime)))
+            return;
+        if (digest && current.get('userId') === job.get('ownerUid') &&
+            current.get('training.voice.removing.' + digest) === job.get('generation')) {
+            tx.update(avatar, { ['training.voice.removing.' + digest]: admin.firestore.FieldValue.delete() });
+        }
+        tx.delete(job.ref);
+    });
+});
+function voiceSelection(avatar, path) {
+    const digest = sampleDigest(path);
+    return (0, mediaPricing_1.mediaKey)([avatar.get('training.voice.activeUrl'), avatar.get('training.voice.useOwnVoice'), avatar.get('training.voice.elevenVoiceId'),
+        avatar.get('training.voice.cloneVoiceId'), digest && avatar.get('training.voice.sampleInfo.' + digest + '.generation')]);
+}
+// Private profile recordings are never gallery tracks. Check the reserved
+// object, then decode the same generation that will be sent for cloning.
+async function recordingBytes(path, uid, avatarId, info) {
+    var _a, _b, _c, _d;
+    const bucket = admin.storage().bucket(), digest = sampleDigest(path);
+    if (!digest)
+        return (await bucket.file(path).download())[0];
+    if (!path.startsWith('avatars/' + avatarId + '/audio/') || !(info === null || info === void 0 ? void 0 : info.generation) || !Number.isSafeInteger(info.size) ||
+        info.size <= 0 || info.size >= 50 * 1024 * 1024)
+        throw Error('Invalid recording.');
+    const file = bucket.file(path);
+    const [meta] = await file.getMetadata();
+    if (String(meta.generation) !== info.generation || Number(meta.size) !== info.size ||
+        ((_a = meta.metadata) === null || _a === void 0 ? void 0 : _a.voiceSample) !== digest || ((_b = meta.metadata) === null || _b === void 0 ? void 0 : _b.storageOwner) !== uid ||
+        ((_c = meta.metadata) === null || _c === void 0 ? void 0 : _c.storageKey) !== (0, crypto_1.createHash)('sha256').update(path).digest('hex') || !((_d = meta.contentType) === null || _d === void 0 ? void 0 : _d.startsWith('audio/'))) {
+        throw Error('Recording changed.');
+    }
+    const folder = await (0, promises_1.mkdtemp)((0, node_path_1.join)((0, node_os_1.tmpdir)(), 'hauau-sample-'));
+    try {
+        const destination = (0, node_path_1.join)(folder, 'sample');
+        await bucket.file(path, { generation: info.generation }).download({ destination, decompress: false });
+        await (0, trackDuration_1.inspectTrackFile)(destination, false);
+        const bytes = await (0, promises_1.readFile)(destination);
+        if ((0, crypto_1.createHash)('sha256').update(bytes).digest('hex') !== digest)
+            throw Error('Recording changed.');
+        return bytes;
+    }
+    finally {
+        await (0, promises_1.rm)(folder, { recursive: true, force: true });
+    }
+}
+async function finish(ref, voiceId, reason, cancel) {
     return ref.firestore.runTransaction(async (tx) => {
         var _a, _b, _c;
+        let failure = reason;
         const row = await tx.get(ref);
+        if (cancel && (!row.exists || row.get('service') !== 'dynamics' ||
+            row.get('avatarId') !== cancel.avatarId || row.get('dynamicsId') !== cancel.dynamicsId)) {
+            throw new https_1.HttpsError('failed-precondition', 'Training request changed.');
+        }
         if (row.get('state') !== 'trainingRunning')
             return status(row);
         const uid = ref.parent.parent.id, avatarId = row.get('avatarId'), service = row.get('service');
         const marker = slot(uid, avatarId, service);
-        const avatar = await tx.get(ref.firestore.collection('avatars').doc(avatarId));
+        const [avatar, erasure] = await tx.getAll(ref.firestore.collection('avatars').doc(avatarId), ref.firestore.collection('accountErasures').doc(uid));
+        // The reconciliation query can predate publication. Decide from the
+        // transaction snapshot, including after a concurrent provider commit.
+        if (service === 'dynamics' && row.get('providerStatus') === 'ready')
+            failure = undefined;
+        if (failure === 'provider_rejected' && (row.get('workerStarted') || row.get('dispatchAccepted') ||
+            row.get('dispatchClaim') || row.get('dispatchRecoveredAt'))) {
+            return status(row);
+        }
+        if (cancel) {
+            if (avatar.get('userId') !== uid || avatar.get('deleting'))
+                throw new https_1.HttpsError('permission-denied', 'Owner required.');
+            // Only a worker with the atomic upload gate can safely be stopped.
+            if (row.get('providerStatus') === 'ready')
+                failure = undefined;
+            else if (row.get('providerStatus') === 'failed')
+                failure = 'provider_failed';
+            else if ((row.get('workerStarted') && !row.get('cancelBeforeUpload')) || row.get('uploadStarted'))
+                return status(row);
+        }
         const current = await tx.get(marker);
         if (current.get('active') !== ref.id)
             throw new Error('Training reservation mismatch');
         const staleRecording = service === 'voiceClonePreview' && row.get('renderKey') && !row.get('audition') &&
             avatar.exists && (0, preparedContent_1.speechSettings)(avatar).renderKey !== row.get('renderKey');
-        const rejected = failure || (!avatar.exists || avatar.get('userId') !== uid || avatar.get('deleting') ? 'avatar_unavailable' :
-            staleRecording ? 'voice_settings_changed' : null);
+        const available = !erasure.exists && avatar.get('userId') === uid && !avatar.get('deleting');
+        const changedSample = service === 'voiceClone' && (!selectedSample(avatar, row.get('sample')) ||
+            (row.get('voiceSelection') && row.get('voiceSelection') !== voiceSelection(avatar, row.get('voiceConsent.samplePath'))));
+        const rejected = failure || (!available ? 'avatar_unavailable' :
+            staleRecording || changedSample ? 'voice_settings_changed' : null);
         if (rejected) {
             const credits = row.get('credits');
             if (credits > 0) {
@@ -121,16 +439,22 @@ async function finish(ref, voiceId, failure) {
                 const refund = user.collection('transactions').doc();
                 tx.create(refund, { type: 'service_refund', userId: uid, avatarId, service, credits,
                     ...(centUnit && { creditUnit: 'cent' }), generationRequestId: ref.id, originalTransactionId: debit.id, status: 'completed', createdAt: stamp(), reason: rejected });
-                tx.update(user, { redeemableCredits: admin.firestore.FieldValue.increment((_a = debit.get('earnedUsed')) !== null && _a !== void 0 ? _a : 0), ...(0, centWallet_1.walletChanges)(profile, { credits: restored, creditsSpent: -restored }) });
+                tx.update(user, (0, marketWallet_1.refundServiceFunds)(profile, restored, (_a = debit.get('earnedUsed')) !== null && _a !== void 0 ? _a : 0));
                 tx.update(debit.ref, { status: 'refunded', refundTransactionId: refund.id });
             }
-            if (service === 'voiceClone' && avatar.exists && avatar.get('userId') === uid && !avatar.get('deleting')) {
+            if (service === 'voiceClone' && available && !changedSample) {
                 tx.update(avatar.ref, { 'training.voice.lastCloneFailure': {
                         sampleKey: row.get('sample').split(/[?#]/, 1)[0], reason: rejected,
                     } });
             }
             tx.update(ref, { state: 'refunded', reason: rejected, completedAt: stamp() });
-            tx.update(marker, { active: admin.firestore.FieldValue.delete() });
+            const name = row.get('providerCloneName');
+            const unknown = rejected === 'provider_unconfirmed' || rejected === 'confirmation_expired' ||
+                /^provider_http_(408|5\d\d)(_|$)/.test(rejected);
+            tx.update(marker, { active: admin.firestore.FieldValue.delete(),
+                ...(service === 'voiceClone' && name && !voiceId && unknown &&
+                    { unconfirmedClones: admin.firestore.FieldValue.arrayUnion(name) }),
+                ...(voiceId && service === 'voiceClone' && { retiredVoices: admin.firestore.FieldValue.arrayUnion(voiceId) }) });
             return { status: 'refunded', voiceId: null, reason: rejected };
         }
         const patch = { ['training.' + freeFlag(service)]: true };
@@ -158,10 +482,68 @@ async function finish(ref, voiceId, failure) {
             }
         }
         tx.update(avatar.ref, patch);
-        tx.update(marker, { used: true, active: admin.firestore.FieldValue.delete(), ...(voiceId && { voiceId }) });
+        const oldVoice = current.get('voiceId');
+        tx.update(marker, { used: true, active: admin.firestore.FieldValue.delete(), ...(voiceId && { voiceId }),
+            ...(service === 'voiceClone' && voiceId && oldVoice && oldVoice !== voiceId &&
+                { retiredVoices: admin.firestore.FieldValue.arrayUnion(oldVoice) }) });
         tx.update(ref, { state: 'ready', completedAt: stamp(), ...(voiceId && { voiceId }) });
         return { status: 'ready', voiceId: voiceId !== null && voiceId !== void 0 ? voiceId : null, ...(row.get('previewPath') && { previewPath: row.get('previewPath') }) };
     });
+}
+async function dispatchDynamics(uid, requestId, avatarId, dynamicsId, parameters, ticket) {
+    const body = JSON.stringify({ project: (0, config_1.activeProjectId)(), avatar_id: avatarId, user_id: uid, request_id: requestId,
+        ticket, dynamics_id: dynamicsId, parameters });
+    try {
+        return await fetch(process.env.DYNAMICS_API_URL || dynamicsUrl, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(dispatchTimeoutMs), body,
+        });
+    }
+    catch (_a) {
+        return undefined; // A lost response does not establish that the worker failed.
+    }
+}
+function stalledDynamicsDispatch(row, now) {
+    var _a, _b;
+    if (row.get('state') !== 'trainingRunning' || row.get('service') !== 'dynamics' ||
+        !row.get('dispatchClaim') || row.get('dispatchAccepted') || row.get('workerStarted') ||
+        row.get('providerStatus') || row.get('dispatchRecoveredAt') || !row.get('dynamicsSettings'))
+        return false;
+    const claimed = (_b = (_a = row.get('dispatchAt')) === null || _a === void 0 ? void 0 : _a.toMillis) === null || _b === void 0 ? void 0 : _b.call(_a);
+    // Leave the worker its full 900 s runtime before the original refund deadline.
+    return Number.isFinite(claimed) && now - claimed >= dispatchLeaseMs &&
+        now - row.createTime.toMillis() + dispatchTimeoutMs + 900000 < trainingExpiryMs;
+}
+async function recoverDynamicsDispatch(ref, now) {
+    const uid = ref.parent.parent.id, ticket = (0, crypto_1.randomUUID)();
+    const order = await ref.firestore.runTransaction(async (tx) => {
+        var _a, _b, _c;
+        const current = await tx.get(ref);
+        if (!stalledDynamicsDispatch(current, now))
+            return;
+        const avatarId = current.get('avatarId'), dynamicsId = current.get('dynamicsId');
+        const marker = await tx.get(slot(uid, avatarId, 'dynamics'));
+        if (marker.get('active') !== ref.id)
+            return;
+        let avatar;
+        try {
+            avatar = await (0, serviceCredits_1.ownedAvatar)(tx, uid, avatarId);
+        }
+        catch (error) {
+            if (error instanceof https_1.HttpsError)
+                return;
+            throw error;
+        }
+        const previous = (_a = avatar.get('dynamics')) === null || _a === void 0 ? void 0 : _a[dynamicsId];
+        if (current.get('dynamicsSource') !== (0, mediaPricing_1.mediaKey)([avatar.get('avatarImageUrl'), avatar.get('training.heroVideoUrl'), (_c = (_b = previous === null || previous === void 0 ? void 0 : previous.idleVideoUrl) !== null && _b !== void 0 ? _b : previous === null || previous === void 0 ? void 0 : previous.video_url) !== null && _c !== void 0 ? _c : '']))
+            return;
+        // Only the hash was persisted. Rotate it once on this same debit and
+        // supersede the expired claim. Modal still gates execution on workerStarted.
+        tx.update(ref, { ticketHash: (0, mediaPricing_1.mediaKey)([ticket]), dispatchRecoveredAt: stamp(),
+            dispatchClaim: admin.firestore.FieldValue.delete(), dispatchAt: admin.firestore.FieldValue.delete() });
+        return current;
+    });
+    if (order)
+        await dispatchDynamics(uid, ref.id, order.get('avatarId'), order.get('dynamicsId'), order.get('dynamicsSettings'), ticket);
 }
 // The same transaction is used after a lost client connection. A crashed function/worker
 // retains its reservation for longer than either runtime's maximum execution duration.
@@ -171,13 +553,17 @@ async function reconcileTraining(row, now) {
         return finish(row.ref);
     if (provider === 'failed')
         return finish(row.ref, undefined, 'provider_failed');
-    if (now - row.createTime.toMillis() > 30 * 60000)
+    if (now - row.createTime.toMillis() > trainingExpiryMs)
         return finish(row.ref, undefined, 'confirmation_expired');
+    if (stalledDynamicsDispatch(row, now)) {
+        await recoverDynamicsDispatch(row.ref, now);
+        return status(await row.ref.get());
+    }
     return status(row);
 }
 exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', timeoutSeconds: 300,
     secrets: ['ELEVENLABS_API_KEY', 'ELEVEN_TTS_MODEL'] }, async ({ auth, data }) => {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d;
     if (!auth)
         throw new https_1.HttpsError('unauthenticated', 'Sign in first.');
     const uid = auth.uid, { avatarId, service, requestId, sample, dynamicsId } = data !== null && data !== void 0 ? data : {};
@@ -188,10 +574,16 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
     const db = admin.firestore(), marker = slot(uid, avatarId, service);
     const user = db.collection('users').doc(uid);
     const ref = db.collection('avatarTrainingPayments').doc(uid).collection('requests').doc(requestId);
+    if (data.cancel === true) {
+        if (service !== 'dynamics')
+            throw new https_1.HttpsError('invalid-argument', 'Invalid cancellation.');
+        return finish(ref, undefined, 'cancelled', { avatarId, dynamicsId });
+    }
     const ticket = (0, crypto_1.randomUUID)();
+    const providerCloneName = 'hauau_' + (0, mediaPricing_1.mediaKey)(['voiceClone', ticket]).slice(0, 32);
     let legacyClone;
     const claim = await db.runTransaction(async (tx) => {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s;
         const avatar = await (0, serviceCredits_1.ownedAvatar)(tx, uid, avatarId);
         const answerId = (_b = (_a = data.parameters) === null || _a === void 0 ? void 0 : _a.answerId) !== null && _b !== void 0 ? _b : null;
         const audition = service === 'voiceClonePreview' && ((_c = data.parameters) === null || _c === void 0 ? void 0 : _c.audition) === true;
@@ -212,6 +604,10 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
                     (0, preparedContent_1.recordingRef)(avatar, answerId, String((_f = data.parameters) === null || _f === void 0 ? void 0 : _f.text), String((_g = data.parameters) === null || _g === void 0 ? void 0 : _g.voiceId))).id) ||
                 previous.get('dynamicsId') !== (dynamicsId !== null && dynamicsId !== void 0 ? dynamicsId : null))
                 throw new https_1.HttpsError('already-exists', 'Different training request.');
+            if (service === 'voiceClone' && previous.get('state') === 'ready' &&
+                (!selectedSample(avatar, previous.get('sample')) || avatar.get('training.voice.elevenVoiceId') !== previous.get('voiceId'))) {
+                return { superseded: true };
+            }
             return { previous };
         }
         let path = '';
@@ -242,14 +638,21 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
                 throw new https_1.HttpsError('aborted', 'Recording changed.');
             }
             const ownClone = await tx.get(slot(uid, avatarId, 'voiceClone'));
-            if (ownClone.get('voiceId') === voiceId || await (legacyClone !== null && legacyClone !== void 0 ? legacyClone : (legacyClone = isLegacyClone(voiceId, avatarId)))) {
+            if ((_j = ownClone.get('retiredVoices')) === null || _j === void 0 ? void 0 : _j.includes(voiceId))
+                throw new https_1.HttpsError('permission-denied', 'Retired voice.');
+            const current = ownClone.get('voiceId') === voiceId;
+            const allowLegacy = !ownClone.get('voiceId') && !ownClone.get('used');
+            if (!current && (legacyClone === null || legacyClone === void 0 ? void 0 : legacyClone.allowLegacy) !== allowLegacy) {
+                legacyClone = { allowLegacy, result: isLegacyClone(voiceId, allowLegacy ? avatarId : undefined) };
+            }
+            if (current || await legacyClone.result) {
                 await requireVoicePremium(tx, uid);
             }
             price = (0, campaignPrices_1.preparedAudioPrice)(text, answerId);
             previewPath = 'avatars/' + avatarId + '/voice_previews/' + (0, mediaPricing_1.mediaKey)([uid, requestId]) + '.mp3';
         }
         else if (service === 'voiceClone') {
-            if (typeof sample !== 'string' || !((_j = avatar.get('audioUrls')) === null || _j === void 0 ? void 0 : _j.includes(sample))) {
+            if (!selectedSample(avatar, sample)) {
                 throw new https_1.HttpsError('failed-precondition', 'Select a saved voice sample.');
             }
             path = mediaPath(sample, avatarId, uid);
@@ -260,6 +663,10 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
         }
         else {
             price = dynamicsCredits;
+            if (data.expectedHero != null && data.expectedHero !==
+                (0, mediaPricing_1.mediaKey)([avatar.get('avatarImageUrl'), avatar.get('training.heroVideoUrl')])) {
+                throw new https_1.HttpsError('failed-precondition', 'Training source changed.');
+            }
             assets = { imagePath: mediaPath(avatar.get('avatarImageUrl'), avatarId, uid),
                 videoPath: mediaPath(avatar.get('training.heroVideoUrl'), avatarId, uid) };
         }
@@ -285,28 +692,46 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
         }
         tx.set(marker, { used, active: requestId }, { merge: true });
         tx.create(ref, { avatarId, service, dynamicsId: dynamicsId !== null && dynamicsId !== void 0 ? dynamicsId : null, state: 'trainingRunning', createdAt: stamp(), credits, creditUnit: 'cent',
-            ...(service === 'voiceClone' && { voiceConsent: { version: voiceConsentVersion, acceptedAt: stamp(), uid, samplePath: path } }),
+            ...(assets && { dynamicsSource: (0, mediaPricing_1.mediaKey)([avatar.get('avatarImageUrl'), avatar.get('training.heroVideoUrl'), (_q = (_m = (_l = (_k = avatar.get('dynamics')) === null || _k === void 0 ? void 0 : _k[dynamicsId]) === null || _l === void 0 ? void 0 : _l.idleVideoUrl) !== null && _m !== void 0 ? _m : (_p = (_o = avatar.get('dynamics')) === null || _o === void 0 ? void 0 : _o[dynamicsId]) === null || _p === void 0 ? void 0 : _p.video_url) !== null && _q !== void 0 ? _q : '']),
+                dynamicsSettings: (_r = data.parameters) !== null && _r !== void 0 ? _r : {} }),
+            ...(service === 'voiceClone' && { providerCloneName, voiceSelection: voiceSelection(avatar, path),
+                voiceConsent: { version: voiceConsentVersion, acceptedAt: stamp(), uid, samplePath: path } }),
             ticketHash: (0, mediaPricing_1.mediaKey)([ticket]), ...(credits && { transactionId: debit.id }), ...(path && { sample }), ...(previewPath && { previewPath, recordingKey, answerId,
-                renderKey: render.renderKey, audition, approveDefault: !audition && !answerId && !((_k = avatar.get('greetingText')) === null || _k === void 0 ? void 0 : _k.trim()),
+                renderKey: render.renderKey, audition, approveDefault: !audition && !answerId && !((_s = avatar.get('greetingText')) === null || _s === void 0 ? void 0 : _s.trim()),
                 recordingText: data.parameters.text.trim(), recordingVoice: data.parameters.voiceId }), ...assets });
-        return { path, previewPath, render, oldVoice: previousSlot.get('voiceId'), dialect: avatar.get('training.voice.dialect') };
+        return { path, previewPath, render, dialect: avatar.get('training.voice.dialect'),
+            selection: service === 'voiceClone' ? voiceSelection(avatar, path) : undefined,
+            sampleInfo: sampleDigest(path) ? avatar.get('training.voice.sampleInfo.' + sampleDigest(path)) : undefined };
     });
+    if (claim.superseded)
+        return { status: 'superseded', voiceId: null };
     if (claim.savedPath)
         return { status: 'ready', previewPath: claim.savedPath };
-    if (claim.previous)
-        return reconcileTraining(claim.previous, Date.now());
-    if (service === 'dynamics') {
-        // Only the worker can confirm completion. An ambiguous handoff is polled until its lease expires.
-        try {
-            const response = await fetch(process.env.DYNAMICS_API_URL || dynamicsUrl, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(40000),
-                body: JSON.stringify({ project: (0, config_1.activeProjectId)(), avatar_id: avatarId, user_id: uid, request_id: requestId, ticket,
-                    dynamics_id: dynamicsId, parameters: (_a = data.parameters) !== null && _a !== void 0 ? _a : {} }),
-            });
-            if (response.status >= 400 && response.status < 500)
-                return finish(ref, undefined, 'provider_rejected');
+    if (claim.previous) {
+        const saved = claim.previous.get('dynamicsSettings');
+        if (service === 'dynamics' && saved && data.parameters != null &&
+            JSON.stringify(Object.entries(saved).sort()) !== JSON.stringify(Object.entries(data.parameters).sort())) {
+            throw new https_1.HttpsError('already-exists', 'Different training settings.');
         }
-        catch ( /* The worker may already be running. */_f) { /* The worker may already be running. */ }
+        return reconcileTraining(claim.previous, Date.now());
+    }
+    if (service === 'dynamics') {
+        // Reuse the same reservation and ticket. A lost acknowledgement must not cause another debit.
+        const send = () => { var _a; return dispatchDynamics(uid, requestId, avatarId, dynamicsId, (_a = data.parameters) !== null && _a !== void 0 ? _a : {}, ticket); };
+        const response = await send();
+        if (!(response === null || response === void 0 ? void 0 : response.ok)) {
+            const current = await ref.get();
+            // Do not spend the retry on a live Modal lease. A later poll or the
+            // scheduled reconciliation will take over an abandoned claim.
+            if (current.get('state') !== 'trainingRunning' || current.get('dispatchClaim') || current.get('workerStarted') ||
+                current.get('dispatchAccepted') || current.get('providerStatus') || current.get('dispatchRecoveredAt')) {
+                return reconcileTraining(current, Date.now());
+            }
+            if (response && response.status >= 400 && response.status < 500 && response.status !== 408) {
+                return finish(ref, undefined, 'provider_rejected');
+            }
+            await send();
+        }
         return { status: 'trainingRunning', voiceId: null };
     }
     if (claim.previewPath) {
@@ -318,15 +743,20 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
                 body: JSON.stringify({ text: text.trim(), model_id: process.env.ELEVEN_TTS_MODEL || 'eleven_multilingual_v2',
                     ...(language && { language_code: language }), voice_settings: { stability, similarity_boost: similarity, speed } }), signal: AbortSignal.timeout(90000),
             });
-            if (!response.ok || !((_b = response.headers.get('content-type')) === null || _b === void 0 ? void 0 : _b.startsWith('audio/')))
+            if (!response.ok || !((_a = response.headers.get('content-type')) === null || _a === void 0 ? void 0 : _a.startsWith('audio/')))
                 throw new Error('No preview audio');
             const bytes = Buffer.from(await response.arrayBuffer());
             if (!bytes.length)
                 throw new Error('Empty preview');
+            // Avoid uploading a delayed response for an erased owner. finish()
+            // rechecks the marker transactionally if deletion starts during save.
+            if ((await db.collection('accountErasures').doc(uid).get()).exists) {
+                return finish(ref, undefined, 'avatar_unavailable');
+            }
             await admin.storage().bucket().file(claim.previewPath).save(bytes, { resumable: false,
                 metadata: { contentType: 'audio/mpeg', cacheControl: 'private,max-age=300', metadata: { firebaseStorageDownloadTokens: (0, crypto_1.randomUUID)() } } });
         }
-        catch (_g) {
+        catch (_e) {
             return finish(ref, undefined, 'preview_unconfirmed');
         }
         return finish(ref);
@@ -335,15 +765,20 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
     const headers = { 'xi-api-key': process.env.ELEVENLABS_API_KEY };
     let failure = 'sample_unavailable';
     try {
-        const [bytes] = await admin.storage().bucket().file(claim.path).download();
+        const bytes = await recordingBytes(claim.path, uid, avatarId, claim.sampleInfo);
         if (!bytes.length)
             return finish(ref, undefined, 'sample_unavailable');
+        const [current, erasure] = await db.getAll(db.collection('avatars').doc(avatarId), db.collection('accountErasures').doc(uid));
+        if (erasure.exists || current.get('userId') !== uid || current.get('deleting') ||
+            !selectedSample(current, sample) || voiceSelection(current, claim.path) !== claim.selection) {
+            return finish(ref, undefined, 'voice_settings_changed');
+        }
         const filename = claim.path.split('/').pop() || 'sample';
         const types = { m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav',
             aac: 'audio/aac', ogg: 'audio/ogg', flac: 'audio/flac', webm: 'audio/webm' };
         const type = types[filename.split('.').pop().toLowerCase()] || 'application/octet-stream';
         const body = new FormData();
-        body.set('name', 'avatar_' + avatarId);
+        body.set('name', providerCloneName);
         body.set('files', new Blob([new Uint8Array(bytes)], { type }), filename);
         // The clone endpoint accepts language labels. Tempo and similarity are synthesis settings.
         const language = typeof claim.dialect === 'string' && claim.dialect.match(/^([a-z]{2,3})(?:[-_][a-zA-Z]{2,4})?$/);
@@ -351,11 +786,11 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
             body.set('labels', JSON.stringify({ language: language[1] }));
         failure = 'provider_unconfirmed';
         const response = await fetch('https://api.elevenlabs.io/v1/voices/add', {
-            method: 'POST', headers, body, signal: AbortSignal.timeout(120000),
+            method: 'POST', headers, body, signal: AbortSignal.timeout(120000), redirect: 'error',
         });
         if (!response.ok) {
             const error = await response.json().catch(() => null);
-            const code = (_d = (_c = error === null || error === void 0 ? void 0 : error.detail) === null || _c === void 0 ? void 0 : _c.status) !== null && _d !== void 0 ? _d : (_e = error === null || error === void 0 ? void 0 : error.detail) === null || _e === void 0 ? void 0 : _e.code;
+            const code = (_c = (_b = error === null || error === void 0 ? void 0 : error.detail) === null || _b === void 0 ? void 0 : _b.status) !== null && _c !== void 0 ? _c : (_d = error === null || error === void 0 ? void 0 : error.detail) === null || _d === void 0 ? void 0 : _d.code;
             // Store machine codes only. Provider messages can contain private filenames or account data.
             const suffix = typeof code === 'string' && /^[a-z][a-z_]{1,63}$/.test(code) ? '_' + code : '';
             return finish(ref, undefined, 'provider_http_' + response.status + suffix);
@@ -365,17 +800,9 @@ exports.generateAvatarTraining = (0, https_1.onCall)({ region: 'us-central1', ti
             return finish(ref, undefined, 'provider_unconfirmed');
         voiceId = result.voice_id;
     }
-    catch (_h) {
+    catch (_f) {
         return finish(ref, undefined, failure);
     }
-    const result = await finish(ref, voiceId);
-    if (result.status === 'ready' && claim.oldVoice && claim.oldVoice !== voiceId) {
-        // Only delete a previously server-recorded clone. Profile IDs can also denote shared catalogue voices.
-        try {
-            await fetch('https://api.elevenlabs.io/v1/voices/' + encodeURIComponent(claim.oldVoice), { method: 'DELETE', headers, signal: AbortSignal.timeout(10000) });
-        }
-        catch ( /* The new clone is committed and usable. */_j) { /* The new clone is committed and usable. */ }
-    }
-    return result;
+    return finish(ref, voiceId);
 });
 //# sourceMappingURL=avatarTraining.js.map

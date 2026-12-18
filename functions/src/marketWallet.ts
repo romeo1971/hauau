@@ -44,6 +44,18 @@ export function postSellerFunds(profile: Profile, cents: number, earned = 0) {
   };
 }
 
+// Refund purchased credit in full. Only the earned part can offset a
+// seller liability created between the debit and the failed generation.
+export function refundServiceFunds(profile: Profile | undefined, amount: number, earned: number) {
+  if (!profile || !Number.isSafeInteger(amount) || !Number.isSafeInteger(earned) ||
+      amount <= 0 || earned < 0 || earned > amount) throw Error('Invalid service refund');
+  const settled = postSellerFunds(profile, earned);
+  return {
+    ...settled.changes,
+    ...walletChanges(profile, {credits: amount - earned + settled.walletDelta, creditsSpent: -amount}),
+  };
+}
+
 export const mediaMinimumFeeCents = 7;
 
 // Amounts are EUR cents, including credit sales. A fully reversed sale has no commission.

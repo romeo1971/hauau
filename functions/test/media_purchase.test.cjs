@@ -175,10 +175,14 @@ test('emulated purchase, retry, legacy ID, stale quote and duplicate webhook', {
     await free.set({url: media.url});
     await assert.rejects(buy({...input, mediaType: 'document', mediaId: free.id, price: 0}), /not published/);
     await publish('document', free, free.id, 2);
+    await avatar.update({isPublic: false});
+    assert.ok((await offers()).some(item => item.documentId === free.id));
     await buy({...input, mediaType: 'document', mediaId: free.id, price: 0});
     assert.equal((await buyer.get()).get('credits'), 899);
-    await avatar.update({isPublic: false});
-    await assert.rejects(offers(), /private/);
+    // Once acquired the free document no longer belongs in the offer list.
+    assert.ok(!(await offers()).some(item => item.documentId === free.id));
+    await avatar.collection('privateAccess').doc('password').set({hash:'fixture',version:'protected'});
+    await assert.rejects(offers(), {code:'permission-denied'});
     stage = 'real storage delivery';
     if (process.env.FIREBASE_STORAGE_EMULATOR_HOST) {
       assert.match(process.env.FIREBASE_STORAGE_EMULATOR_HOST, /^(127\.0\.0\.1|localhost):\d+$/);

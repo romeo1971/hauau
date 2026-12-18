@@ -93,7 +93,11 @@ test('real paid samples are playable, clipped, source-versioned and only made on
     await assert.rejects(getMediaOfferPreview.run({...audio.args,knownVersion:guestClip.version},{}), /veröffentlicht/);
     await list.update({timelineEnabled:true});
     await avatar.update({isPublic:false});
-    await assert.rejects(getMediaOfferPreview.run(audio.args,{}), /private/);
+    assert.match((await getMediaOfferPreview.run(audio.args,{})).url,/^data:audio\/mpeg;base64,/);
+    const credential = avatar.collection('privateAccess').doc('password');
+    await credential.set({version:'v1',hash:'fixture'});
+    await assert.rejects(getMediaOfferPreview.run(audio.args,{}), {code:'permission-denied'});
+    await credential.delete();
     await avatar.update({isPublic:true});
     await repeat.delete();
     await audio.doc.update({musicRights:declared,isFree:true});

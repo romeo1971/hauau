@@ -4,6 +4,7 @@ import * as admin from 'firebase-admin';
 import {onRequest} from 'firebase-functions/v2/https';
 import {authorizeAvatar} from './avatarHttpAccess';
 import {mediaKey} from './mediaPricing';
+import {activeProjectId} from './config';
 
 const placement = 'hauau-web-chat-unter-eingabe';
 const gravity = new Gravity({production: false, alwaysReturn: true, supportsSpec: false, enableFrames: false});
@@ -20,6 +21,7 @@ function trackingUrl(value: unknown): string | undefined {
 export const gravityChatAd = onRequest({region: 'us-central1', cors: true, invoker: 'public',
   secrets: ['GRAVITY_API_KEY']}, async (req, res) => {
   res.set('Cache-Control', 'no-store');
+  if (activeProjectId() !== 'hauau-dev') { res.sendStatus(404); return; }
   if (req.method !== 'POST') { res.sendStatus(405); return; }
   const {userId, avatarId, turnId, locale, timezone} = req.body ?? {};
   if (typeof turnId !== 'string' || !/^[\w-]{16,80}$/.test(turnId)) { res.sendStatus(400); return; }
@@ -39,19 +41,19 @@ export const gravityChatAd = onRequest({region: 'us-central1', cors: true, invok
     const content = question.get('content');
     if (typeof content !== 'string' || createHash('sha256').update(content).digest('hex') !== receipt.get('digest')) return null;
     tx.create(reservation, {requestedAt: admin.firestore.FieldValue.serverTimestamp()});
-    return {content} as const;
+    return {pending:false} as const;
   });
   if (!input) { res.sendStatus(204); return; }
-  if ('pending' in input) { res.status(202).json({status: 'pending'}); return; }
+  if (input.pending) { res.status(202).json({status: 'pending'}); return; }
   const result = await gravity.getAds({
-    headers: req.headers, socket: req.socket,
+    headers: {'user-agent': req.get('user-agent') || ''}, socket: req.socket,
     body: {gravity_context: {
       user: {id: mediaKey(['gravity-user', access.uid])},
       sessionId: mediaKey(['gravity-chat', access.uid, avatarId]),
       device: {ua: req.get('user-agent') || '', locale: typeof locale === 'string' ? locale.slice(0,40) : '',
         timezone: typeof timezone === 'string' ? timezone.slice(0,80) : ''},
     }},
-  }, [{role: 'user', content: input.content}], [{placement: 'below_response', placement_id: placement}]);
+  }, [{role: 'user', content: 'hauau test'}], [{placement: 'below_response', placement_id: placement}]);
   const ad = result.ads[0];
   const clickUrl = trackingUrl(ad?.clickUrl), impressionUrl = trackingUrl(ad?.impUrl);
   const headline = ad?.title?.trim() || ad?.brandName?.trim() || ad?.adText?.trim();

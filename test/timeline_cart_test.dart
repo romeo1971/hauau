@@ -497,8 +497,19 @@ void main() {
       matching: find.byIcon(Icons.music_note),
     );
     final before = tester.getCenter(icon);
+    final artwork = tester.widget<Icon>(icon);
+    expect(tester.binding.hasScheduledFrame, isFalse);
     await tester.pump(const Duration(seconds: 10));
     expect(tester.getCenter(icon).dy, lessThan(before.dy));
+    expect(tester.widget<Icon>(icon), same(artwork));
+    final visible = tester.getCenter(icon);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump(const Duration(seconds: 3));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(tester.getCenter(icon), visible);
+    await tester.pump(const Duration(seconds: 2));
+    expect(tester.getCenter(icon).dy, lessThan(visible.dy));
     await tester.tap(icon);
     await tester.pump();
     expect(opened?.media.avatarId, 'Guest');
@@ -1516,7 +1527,8 @@ void main() {
       expect(tester.widget<Checkbox>(allBox).value, isNull);
       await tap(find.text('Alle'));
       expect(tester.widget<Checkbox>(allBox).value, isTrue);
-      expect(find.text('Warenkorb (2)'), findsOneWidget);
+      expect(find.byTooltip('Warenkorb (2)'), findsOneWidget);
+      expect(find.text('(2)').hitTestable(), findsOneWidget);
       expect(
         tester.getTopRight(credits).dx,
         closeTo(tester.getTopRight(money).dx, 1),
@@ -1525,16 +1537,16 @@ void main() {
       expect(tester.widget<Checkbox>(allBox).value, isFalse);
       await tap(find.byTooltip('Audio'));
       await tap(allBox);
-      expect(find.text('Warenkorb (1)'), findsOneWidget);
+      expect(find.byTooltip('Warenkorb (1)'), findsOneWidget);
       await tap(find.byTooltip('Foto'));
       expect(tester.widget<Checkbox>(allBox).onChanged, isNull);
       expect(find.text('Track A'), findsNothing);
-      await tap(find.text('Warenkorb (1)'));
+      await tap(find.byTooltip('Warenkorb (1)'));
       await tap(find.text('Abbrechen'));
       await tap(find.text('B'));
       await tap(find.byTooltip('Audio'));
       await tap(itemBox);
-      await tap(find.text('Warenkorb (2)'));
+      await tap(find.byTooltip('Warenkorb (2)'));
       expect(find.text('Artist A'), findsWidgets);
       expect(find.text('Artist B'), findsWidgets);
       expect(find.text('Mit Stripe bezahlen'), findsOneWidget);
@@ -1554,7 +1566,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Aktuelle Timeline').hitTestable(), findsOneWidget);
       expect(find.text('Track B').hitTestable(), findsOneWidget);
-      await tap(find.text('Warenkorb (2)').hitTestable());
+      await tap(find.byTooltip('Warenkorb (2)').hitTestable());
       expect(tester.widget<Checkbox>(checkAll).value, isNull);
       expect(find.text('49 Credits').hitTestable(), findsNWidgets(3));
       await tap(find.text('Alle').hitTestable());
@@ -1626,7 +1638,7 @@ void main() {
         isTrue,
       );
       expect(backend.reads, ['A', 'B']);
-      await tap(find.text('Warenkorb (1)'));
+      await tap(find.byTooltip('Warenkorb (1)'));
       await tap(find.text('Abbrechen'));
       await tap(find.text('C'));
       expect(
@@ -1636,7 +1648,7 @@ void main() {
         isTrue,
       );
       expect(find.text('Track C'), findsOneWidget);
-      expect(find.text('Warenkorb (1)').hitTestable(), findsOneWidget);
+      expect(find.byTooltip('Warenkorb (1)').hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -1744,7 +1756,7 @@ void main() {
         cart.items.where((item) => item.media.avatarId == 'Paged'),
         hasLength(9),
       );
-      expect(find.text('Warenkorb (${otherItems + 9})'), findsOneWidget);
+      expect(find.byTooltip('Warenkorb (${otherItems + 9})'), findsOneWidget);
     },
   );
 }

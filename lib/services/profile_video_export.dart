@@ -7,6 +7,49 @@ import '../models/profile_media.dart';
 class ProfileVideoExport {
   static const maxDuration = Duration(seconds: 10);
 
+  // MOV and MP4 can contain identical H.264 packets. Check the container,
+  // not the file picker extension or the codec.
+  static bool isMp4(Uint8List bytes) {
+    if (bytes.length < 16) return false;
+    final header = ByteData.sublistView(bytes);
+    var offset = 0;
+    while (offset + 16 <= bytes.length) {
+      final type = header.getUint32(offset + 4);
+      var size = header.getUint32(offset);
+      var payload = offset + 8;
+      if (size == 1) {
+        // A 50 MB input can only use the low word of an extended box size.
+        if (header.getUint32(offset + 8) != 0) return false;
+        size = header.getUint32(offset + 12);
+        payload += 8;
+      }
+      if (offset + size < payload || offset + size > bytes.length) return false;
+      if (type == 0x66747970) {
+        // ftyp
+        if (offset + size < payload + 8) return false;
+        final brand = String.fromCharCodes(bytes, payload, payload + 4);
+        return const {
+              'isom',
+              'mp41',
+              'mp42',
+              'avc1',
+              'hvc1',
+              'av01',
+              'M4V ',
+              'MSNV',
+              'dash',
+            }.contains(brand) ||
+            RegExp(r'^iso[2-9]$').hasMatch(brand);
+      }
+      // Permit only leading padding (free, skip, wide).
+      if (type != 0x66726565 && type != 0x736b6970 && type != 0x77696465) {
+        return false;
+      }
+      offset += size;
+    }
+    return false;
+  }
+
   static Future<({Uint8List bytes, int durationMs})> cut({
     required int startMs,
     required int endMs,

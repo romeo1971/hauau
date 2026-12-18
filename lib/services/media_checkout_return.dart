@@ -6,6 +6,9 @@ import '../web/web_helpers.dart' as web;
 /// Each return survives reload and account changes until the buyer's receipt arrives.
 class MediaCheckoutReturn {
   static final _forwardedLegacyReturns = <String>{};
+  // Private browsing may allow reads and reject writes. Keep the receipt
+  // listener alive in this app instance even when storage cannot be used.
+  static final _inMemory = <String, String>{};
   static const _prefix = 'stripe_media_return:';
   static String get _nativePrefix =>
       '$_prefix${Firebase.app().options.projectId}:';
@@ -46,20 +49,30 @@ class MediaCheckoutReturn {
   }
 
   static Future<bool> remember(String id) async {
-    if (id.isEmpty || id.contains('/')) return false;
-    if (web.isWeb) {
-      final key = '$_prefix$id';
-      if (web.getSessionStorage(key) == 'done') return false;
-      web.setSessionStorage(key, 'pending');
-      return web.getSessionStorage(key) == 'pending';
-    }
-    final prefs = await SharedPreferences.getInstance();
+    if (!RegExp(r'^cs_[a-zA-Z0-9_]+$').hasMatch(id)) return false;
     final key = '$_nativePrefix$id';
-    if (prefs.getString(key) == 'done') return false;
-    return prefs.setString(key, 'pending');
+    if (_inMemory[key] == 'done') return false;
+    if (web.isWeb) {
+      if (web.getSessionStorage(key) == 'done' ||
+          web.getSessionStorage('$_prefix$id') == 'done')
+        return false;
+      web.setSessionStorage(key, 'pending');
+      if (web.getSessionStorage(key) != 'pending') _inMemory[key] = 'pending';
+      return true;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getString(key) == 'done' || _inMemory[key] == 'done')
+        return false;
+      if (await prefs.setString(key, 'pending')) return true;
+    } catch (_) {}
+    if (_inMemory[key] == 'done') return false;
+    _inMemory[key] = 'pending';
+    return true;
   }
 
   static Future<List<String>> pending() async {
+    final ids = <String>{};
     if (web.isWeb) {
       // Upgrade returns recorded by the previous success page.
       const old = 'stripe_media_success';
@@ -75,28 +88,57 @@ class MediaCheckoutReturn {
         }
         web.removeSessionStorage(old);
       }
-      return [
-        for (final k in web.sessionKeys(_prefix))
-          if (web.getSessionStorage(k) == 'pending')
-            k.substring(_prefix.length),
-      ];
+      for (final k in web.sessionKeys(_prefix)) {
+        if (web.getSessionStorage(k) != 'pending') continue;
+        if (k.startsWith(_nativePrefix)) {
+          ids.add(k.substring(_nativePrefix.length));
+        } else if (k.startsWith('${_prefix}cs_')) {
+          final id = k.substring(_prefix.length);
+          if (await remember(id)) ids.add(id);
+          if (web.getSessionStorage('$_nativePrefix$id') != null)
+            web.removeSessionStorage(k);
+        }
+      }
+    } else {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        for (final k in prefs.getKeys()) {
+          if (k.startsWith(_nativePrefix) && prefs.getString(k) == 'pending') {
+            ids.add(k.substring(_nativePrefix.length));
+          }
+        }
+      } catch (_) {}
     }
-    final prefs = await SharedPreferences.getInstance();
-    return [
-      for (final k in prefs.getKeys())
-        if (k.startsWith(_nativePrefix) && prefs.getString(k) == 'pending')
-          k.substring(_nativePrefix.length),
-    ];
+    for (final entry in _inMemory.entries) {
+      if (!entry.key.startsWith(_nativePrefix)) continue;
+      final id = entry.key.substring(_nativePrefix.length);
+      if (entry.value == 'done') {
+        ids.remove(id);
+      } else {
+        ids.add(id);
+      }
+    }
+    return ids.where(RegExp(r'^cs_[a-zA-Z0-9_]+$').hasMatch).toList();
   }
 
   static Future<bool> confirm(String id) async {
+    final key = '$_nativePrefix$id';
+    if (_inMemory[key] == 'done') return false;
+    _inMemory[key] = 'done';
     if (web.isWeb) {
-      if (web.getSessionStorage('$_prefix$id') == 'done') return false;
-      web.setSessionStorage('$_prefix$id', 'done');
+      if (web.getSessionStorage(key) == 'done' ||
+          web.getSessionStorage('$_prefix$id') == 'done')
+        return false;
+      web.setSessionStorage(key, 'done');
+      if (web.getSessionStorage(key) == 'done')
+        web.removeSessionStorage('$_prefix$id');
       return true;
     }
-    final prefs = await SharedPreferences.getInstance();
-    if (prefs.getString('$_nativePrefix$id') == 'done') return false;
-    return prefs.setString('$_nativePrefix$id', 'done');
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getString(key) == 'done') return false;
+      await prefs.setString(key, 'done');
+    } catch (_) {}
+    return true;
   }
 }

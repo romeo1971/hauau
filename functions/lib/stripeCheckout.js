@@ -40,6 +40,8 @@ exports.stripeWebhook = exports.getCreditsCheckoutDetails = exports.manageCredit
 exports.creditsShopQuote = creditsShopQuote;
 exports.settleCreditsShopSession = settleCreditsShopSession;
 exports.startCreditsPackage = startCreditsPackage;
+exports.checkCreditPackages = checkCreditPackages;
+exports.expireCreditsPackage = expireCreditsPackage;
 exports.confirmedCheckoutDetails = confirmedCheckoutDetails;
 const invoiceBasis_1 = require("./invoiceBasis");
 const campaignPrices_1 = require("./campaignPrices");
@@ -112,6 +114,16 @@ async function settleCreditsShopSession(session) {
             return;
         }
         const profile = (await tx.get(user)).data();
+        const erasure = await tx.get(user.firestore.doc('accountErasures/' + user.id));
+        if (erasure.exists || !profile) {
+            // A console deletion may race a paid webhook. Hold the payment for
+            // reconciliation without recreating the account or crediting a tombstone.
+            const review = user.firestore.collection('creditBookingReviews').doc(session.id);
+            if (!(await tx.get(review)).exists)
+                tx.create(review, { userId: user.id, sessionId: session.id, ...quote,
+                    reason: 'account_unavailable', createdAt: admin.firestore.FieldValue.serverTimestamp() });
+            return;
+        }
         if (md.orderId) {
             if (!/^[A-Za-z0-9]{20}$/.test(md.orderId))
                 throw new https_1.HttpsError('failed-precondition', 'Invalid package order');
@@ -125,11 +137,12 @@ async function settleCreditsShopSession(session) {
             }
             if (slot.get('orderId') === order.id)
                 tx.delete(slot.ref);
+            tx.set(root, { pending: admin.firestore.FieldValue.arrayRemove(order.id) }, { merge: true });
             tx.update(order.ref, { closed: 'complete', sessionId: session.id });
         }
         const number = 'D-' + (0, mediaPricing_1.mediaKey)([session.id]).slice(0, 24);
-        const basis = (0, invoiceBasis_1.invoiceBasis)({ ...quote, type: 'credit_purchase' }, number, Date.now(), user.id, profile);
         const credited = centUnit ? quote.credits : quote.credits * 10;
+        const basis = (0, invoiceBasis_1.invoiceBasis)({ ...quote, credits: credited, type: 'credit_purchase' }, number, Date.now(), user.id, profile);
         tx.update(user, (0, centWallet_1.walletChanges)(profile, { credits: credited, creditsPurchased: credited }));
         tx.create(receipt, { userId: user.id, type: 'credit_purchase', ...quote, ...(centUnit && { creditUnit: 'cent' }),
             stripeSessionId: session.id, paymentIntent: session.payment_intent, status: 'completed',
@@ -153,6 +166,9 @@ async function startCreditsPackage(stripe, uid, data) {
     const slot = root.collection('slots').doc(['cent', quote.currency, quote.credits, quote.amount].join('-'));
     const alias = data.requestId ? root.collection('requests').doc(data.requestId) : null;
     const ref = await (0, mediaPricing_1.runMediaTransaction)(db, async (tx) => {
+        if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid)) {
+            throw new https_1.HttpsError('failed-precondition', 'Account unavailable');
+        }
         const prior = alias && await tx.get(alias);
         if (prior === null || prior === void 0 ? void 0 : prior.exists) {
             if (prior.get('package') !== slot.id)
@@ -164,6 +180,7 @@ async function startCreditsPackage(stripe, uid, data) {
         if (!pending) {
             tx.create(ref, { uid, ...quote, slot: slot.id, creditUnit: 'cent', priceRevision: tariff.revision, requiresCustomer: true, started: Math.floor(Date.now() / 1000), returnBase: new URL(process.env.APP_URL || 'https://' + (0, config_1.activeProjectId)() + '.web.app').origin });
             tx.set(slot, { orderId: ref.id });
+            tx.set(root, { pending: admin.firestore.FieldValue.arrayUnion(ref.id) }, { merge: true });
         }
         if (alias)
             tx.create(alias, { orderId: ref.id, package: slot.id });
@@ -202,6 +219,7 @@ async function startCreditsPackage(stripe, uid, data) {
             var _a, _b;
             if ((await tx.get(slot)).get('orderId') === ref.id)
                 tx.delete(slot);
+            tx.set(root, { pending: admin.firestore.FieldValue.arrayRemove(ref.id) }, { merge: true });
             tx.update(ref, { closed: (_a = session === null || session === void 0 ? void 0 : session.status) !== null && _a !== void 0 ? _a : 'expired', sessionId: (_b = session === null || session === void 0 ? void 0 : session.id) !== null && _b !== void 0 ? _b : null });
         });
         return { status: (_c = session === null || session === void 0 ? void 0 : session.status) !== null && _c !== void 0 ? _c : 'expired', sessionId: (_d = session === null || session === void 0 ? void 0 : session.id) !== null && _d !== void 0 ? _d : null };
@@ -210,11 +228,75 @@ async function startCreditsPackage(stripe, uid, data) {
         await ref.update({ sessionId: session.id });
     return { status: 'open', sessionId: session.id, url: session.url };
 }
-exports.createCreditsCheckoutSession = (0, https_1.onCall)({ region: 'us-central1' }, async (req) => {
+// Check old reservations against their original order, independent of the
+// current package catalogue. This path may never create a checkout.
+async function checkCreditPackages(uid, client) {
     var _a;
+    const root = admin.firestore().collection('creditPackageOrders').doc(uid);
+    const slots = await root.collection('slots').get();
+    for (const slot of slots.docs) {
+        const order = await root.collection('orders').doc(slot.get('orderId')).get();
+        const started = order.get('started');
+        if (!order.exists || order.get('uid') !== uid || !Number.isSafeInteger(started) ||
+            (order.get('slot') && order.get('slot') !== slot.id) ||
+            Date.now() < (started + 86400) * 1000)
+            continue;
+        const customer = order.get('customerId');
+        const session = order.get('requiresCustomer') && !customer && !order.get('sessionId') ? null :
+            await (0, shopCheckoutRecovery_1.recoverShopCheckout)(client !== null && client !== void 0 ? client : getStripe(), order, { customer }, '', false);
+        if (session) {
+            if (session.client_reference_id !== uid || ((_a = session.metadata) === null || _a === void 0 ? void 0 : _a.orderId) !== order.id ||
+                session.metadata.userId !== uid || session.metadata.type !== 'credits_purchase')
+                continue;
+            if (session.status === 'expired')
+                await expireCreditsPackage(session);
+            else if (session.status === 'complete' && session.payment_status === 'paid') {
+                await settleCreditsShopSession(session);
+            }
+            continue;
+        }
+        await (0, mediaPricing_1.runMediaTransaction)(root.firestore, async (tx) => {
+            var _a;
+            const [current, reservation] = await tx.getAll(order.ref, slot.ref);
+            if (reservation.get('orderId') !== order.id || !((_a = current.updateTime) === null || _a === void 0 ? void 0 : _a.isEqual(order.updateTime)))
+                return;
+            tx.delete(slot.ref);
+            tx.set(root, { pending: admin.firestore.FieldValue.arrayRemove(order.id) }, { merge: true });
+            tx.update(order.ref, { closed: 'expired' });
+        });
+    }
+}
+async function expireCreditsPackage(session) {
+    var _a, _b;
+    const uid = session.client_reference_id, id = (_a = session.metadata) === null || _a === void 0 ? void 0 : _a.orderId;
+    if (!uid || uid.includes('/') || !id || !/^[A-Za-z0-9]{20}$/.test(id) ||
+        ((_b = session.metadata) === null || _b === void 0 ? void 0 : _b.userId) !== uid || session.metadata.type !== 'credits_purchase' ||
+        session.mode !== 'payment' || session.status !== 'expired' || session.payment_status !== 'unpaid')
+        return;
+    const root = admin.firestore().collection('creditPackageOrders').doc(uid);
+    await (0, mediaPricing_1.runMediaTransaction)(root.firestore, async (tx) => {
+        var _a;
+        const order = await tx.get(root.collection('orders').doc(id));
+        if (!order.exists || order.get('closed') || order.get('uid') !== uid ||
+            (order.get('sessionId') && order.get('sessionId') !== session.id) ||
+            (order.get('requiresCustomer') && order.get('customerId') !== session.customer) ||
+            order.get('currency') !== session.currency || order.get('amount') !== session.amount_total)
+            return;
+        const key = (_a = order.get('slot')) !== null && _a !== void 0 ? _a : order.get('currency') + '-' + order.get('credits');
+        const slot = await tx.get(root.collection('slots').doc(key));
+        if (slot.get('orderId') === id)
+            tx.delete(slot.ref);
+        tx.set(root, { pending: admin.firestore.FieldValue.arrayRemove(id) }, { merge: true });
+        tx.update(order.ref, { closed: 'expired', sessionId: session.id });
+    });
+}
+exports.createCreditsCheckoutSession = (0, https_1.onCall)({ region: 'us-central1' }, async (req) => {
+    var _a, _b;
     if (!req.auth)
         throw new https_1.HttpsError('unauthenticated', 'Sign in to purchase credits');
-    return startCreditsPackage(getStripe(), req.auth.uid, (_a = req.data) !== null && _a !== void 0 ? _a : {});
+    if (((_a = req.data) === null || _a === void 0 ? void 0 : _a.expectedBuyerId) !== undefined && req.data.expectedBuyerId !== req.auth.uid)
+        throw new https_1.HttpsError('permission-denied', 'Account changed');
+    return startCreditsPackage(getStripe(), req.auth.uid, (_b = req.data) !== null && _b !== void 0 ? _b : {});
 });
 exports.manageCreditSubscription = (0, https_1.onCall)({ region: 'us-central1' }, async (req) => {
     var _a;
@@ -223,6 +305,8 @@ exports.manageCreditSubscription = (0, https_1.onCall)({ region: 'us-central1' }
     const { action, plan, orderId } = (_a = req.data) !== null && _a !== void 0 ? _a : {};
     if (!['start', 'status', 'cancel'].includes(action))
         throw new https_1.HttpsError('invalid-argument', 'Unknown action');
+    if (action === 'status' && req.data.accountDeletion === true)
+        await checkCreditPackages(req.auth.uid);
     return (0, creditSubscriptions_1.manageCreditPlan)(getStripe(), req.auth.uid, action, plan, orderId);
 });
 async function confirmedCheckoutDetails(session, uid) {
@@ -258,6 +342,9 @@ async function confirmedCheckoutDetails(session, uid) {
     if (!(receipt === null || receipt === void 0 ? void 0 : receipt.exists) || receipt.get('type') !== 'credit_purchase' || receipt.get('status') !== 'completed') {
         throw new https_1.HttpsError('unavailable', 'Awaiting confirmed credit booking');
     }
+    const refund = receipt.get('packageRefundStatus');
+    if (refund === 'refunded' || refund === 'refund_review')
+        return { packageRefundStatus: refund };
     return { credits: receipt.get('credits') * (receipt.get('creditUnit') === 'cent' ? 1 : 10), amountTotal: session.amount_total, currency: session.currency };
 }
 // Liefert Checkout‑Details (Credits/Amount/Currency) nach Stripe‑Redirect
@@ -284,7 +371,7 @@ exports.stripeWebhook = functions
     .runWith({ secrets: ['HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET'] })
     .region('us-central1')
     .https.onRequest(async (req, res) => {
-    var _a, _b, _c, _d;
+    var _a, _b, _c, _d, _e;
     const sig = req.headers['stripe-signature'];
     const webhookSecret = (0, stripeEnvironment_1.signingSecret)(process.env.HAUAU_STRIPE_CHECKOUT_SIGNING_SECRET, () => { var _a; return process.env.STRIPE_WEBHOOK_SECRET || ((_a = functions.config().stripe) === null || _a === void 0 ? void 0 : _a.webhook_secret); });
     if (!webhookSecret) {
@@ -313,7 +400,7 @@ exports.stripeWebhook = functions
             await settleGhostCash(stripe, event.data.object);
             res.json({ received: true });
         }
-        catch (_e) {
+        catch (_f) {
             res.status(500).send('GHOST settlement pending');
         }
         return;
@@ -323,7 +410,7 @@ exports.stripeWebhook = functions
             await (0, campaignCart_1.settleCampaignCart)(event.data.object, stripe);
             res.json({ received: true });
         }
-        catch (_f) {
+        catch (_g) {
             res.status(500).send('Cart settlement pending');
         }
         return;
@@ -332,7 +419,7 @@ exports.stripeWebhook = functions
         await (0, mediaSettlementAdjustments_1.reconcileSaleEvent)(event, stripe);
         await (0, storageSubscription_1.reconcileStorageEnd)(stripe, event);
     }
-    catch (_g) {
+    catch (_h) {
         res.status(500).send('Seller settlement pending');
         return;
     }
@@ -341,29 +428,38 @@ exports.stripeWebhook = functions
             await (0, creditSubscriptions_1.settleCreditSubscriptionInvoice)(stripe, event.data.object);
             await (0, storageSubscription_1.settleStorageInvoice)(stripe, event.data.object);
         }
-        catch (_h) {
+        catch (_j) {
             res.status(500).send('Subscription invoice pending');
             return;
         }
     }
-    if (event.type === 'checkout.session.expired' && ((_c = event.data.object.metadata) === null || _c === void 0 ? void 0 : _c.type) === 'media_purchase') {
+    if (event.type === 'checkout.session.expired' && ((_c = event.data.object.metadata) === null || _c === void 0 ? void 0 : _c.type) === 'credits_purchase') {
+        try {
+            await expireCreditsPackage(event.data.object);
+        }
+        catch (_k) {
+            res.status(500).send('Package reconciliation pending');
+            return;
+        }
+    }
+    if (event.type === 'checkout.session.expired' && ((_d = event.data.object.metadata) === null || _d === void 0 ? void 0 : _d.type) === 'media_purchase') {
         try {
             await (0, mediaCheckout_1.expireMediaCheckout)(event.data.object);
         }
-        catch (_j) {
+        catch (_l) {
             res.status(500).send('Media checkout cleanup pending');
             return;
         }
     }
     if (event.type === 'checkout.session.completed' ||
-        (event.type === 'checkout.session.async_payment_succeeded' && ((_d = event.data.object.metadata) === null || _d === void 0 ? void 0 : _d.type) === 'credits_purchase')) {
+        (event.type === 'checkout.session.async_payment_succeeded' && ((_e = event.data.object.metadata) === null || _e === void 0 ? void 0 : _e.type) === 'credits_purchase')) {
         const session = event.data.object;
         const md = session.metadata || {};
         if (md.type === 'storage_subscription' && md.plan === 'year') {
             try {
                 await (0, storageSubscription_1.settleStorageYear)(stripe, session);
             }
-            catch (_k) {
+            catch (_m) {
                 res.status(500).send('Yearly storage payment pending');
                 return;
             }
@@ -374,7 +470,7 @@ exports.stripeWebhook = functions
             try {
                 await (0, campaignPayments_1.settlePromotion)(session);
             }
-            catch (_l) {
+            catch (_o) {
                 res.status(500).send('Promotion payment pending');
                 return;
             }
@@ -385,7 +481,7 @@ exports.stripeWebhook = functions
             try {
                 await (0, mediaCheckout_1.handleMediaPurchaseWebhook)(session);
             }
-            catch (_m) {
+            catch (_p) {
                 res.status(500).send('Media fulfillment pending');
                 return;
             }

@@ -5,16 +5,19 @@ Modal.com Dynamics Service für Sunriza26
 NUR angepasst für Modal.com Deployment
 """
 
+import asyncio
 import modal
 import sys
 import os
 import subprocess
 import json
+import hashlib
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List
 import uuid
 import threading
+import tempfile
 
 _firebase_lock = threading.Lock()
 
@@ -82,6 +85,10 @@ def _order(db, uid, request_id):
     return db.collection("avatarTrainingPayments").document(uid).collection("requests").document(request_id)
 
 
+def _account_erasing(db, uid, tx):
+    return db.collection("accountErasures").document(uid).get(transaction=tx).exists
+
+
 @app.function(
     image=image,
     gpu="T4",
@@ -102,19 +109,59 @@ def generate_dynamics(project: str, uid: str, request_id: str, avatar_id: str, d
         order = receipt.get(transaction=tx).to_dict() or {}
         if order.get("state") != "trainingRunning" or order.get("workerStarted"):
             return False
-        tx.update(receipt, {"workerStarted": firestore.SERVER_TIMESTAMP})
+        if _account_erasing(db, uid, tx):
+            tx.update(receipt, {"providerStatus": "failed"})
+            return False
+        tx.update(receipt, {"workerStarted": firestore.SERVER_TIMESTAMP, "cancelBeforeUpload": True})
         return True
 
     if not start(db.transaction()):
         return
     try:
-        return _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameters)
+        with tempfile.TemporaryDirectory(prefix="hauau_dynamics_") as workspace:
+            return _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameters, workspace)
     except Exception:
-        receipt.update({"providerStatus": "failed"})
-        raise
+        @firestore.transactional
+        def fail(tx):
+            current = receipt.get(transaction=tx).to_dict() or {}
+            if current.get("state") != "trainingRunning" or current.get("providerStatus") == "ready":
+                return False
+            tx.update(receipt, {"providerStatus": "failed"})
+            return bool(current.get("uploadStarted"))
+        if fail(db.transaction()):
+            prefix = f"avatars/{avatar_id}/dynamics/{dynamics_id}/runs/{request_id}/"
+            for blob in bucket.list_blobs(prefix=prefix):
+                blob.delete(if_generation_match=blob.generation)
+        raise RuntimeError("Dynamics generation failed") from None
 
 
-def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameters):
+def _run_inference(command, env, running):
+    """Only the child created for this reservation may be stopped."""
+    # CLI diagnostics can contain the original, caller-provided arguments.
+    with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+        def stop():
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+        while True:
+            try:
+                return process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    if running():
+                        continue
+                except Exception:
+                    stop()
+                    raise
+                stop()
+                return None
+
+
+def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameters, workspace):
     """
     1:1 KOPIE von backend/generate_dynamics_endpoint.py
     Generiere Dynamics für einen Avatar
@@ -143,21 +190,18 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
                     allow_patterns=["pretrained_weights/*"],
                     resume_download=True,
                 )
-        except Exception as e:
-            print(f"⚠️ Konnte Weights nicht verifizieren/laden: {e}")
+        except Exception:
+            print("⚠️ Konnte Weights nicht verifizieren/laden")
     
     # The caller selects the Firebase project of the confirmed reservation.
     
-    print(f"🎭 Generiere Dynamics '{dynamics_id}' für Avatar {avatar_id}")
+    print("🎭 Generiere Dynamics")
     
     # 1. Avatar-Daten laden
     avatar_ref = db.collection('avatars').document(avatar_id)
     avatar_doc = avatar_ref.get()
     
-    if not avatar_doc.exists:
-        raise Exception(f"Avatar {avatar_id} nicht gefunden")
-    
-    if avatar_doc.get("userId") != uid or avatar_doc.to_dict().get("deleting"):
+    if not avatar_doc.exists or avatar_doc.get("userId") != uid or avatar_doc.to_dict().get("deleting"):
         raise RuntimeError("Avatar unavailable")
     
     # Hilfsfunktion: Parameter normalisieren (camelCase ➜ snake_case) und Defaults setzen
@@ -187,15 +231,24 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
         return out
 
     # Use the owned objects selected when this order was booked.
-    order = receipt.get().to_dict()
-    hero_image_path = f'/tmp/{avatar_id}_hero.jpg'
-    hero_video_path = f'/tmp/{avatar_id}_hero_video.mp4'
+    def running():
+        return (receipt.get(timeout=5, retry=None).to_dict() or {}).get("state") == "trainingRunning"
+
+    order = receipt.get().to_dict() or {}
+    if order.get("state") != "trainingRunning":
+        return
+    hero_image_path = f'{workspace}/hero.jpg'
+    hero_video_path = f'{workspace}/hero_video.mp4'
     bucket.blob(order['imagePath']).download_to_filename(hero_image_path)
+    if not running():
+        return
     bucket.blob(order['videoPath']).download_to_filename(hero_video_path)
+    if not running():
+        return
 
     
     # 4. Video trimmen (10 Sekunden) - EXAKT wie lokal!
-    trimmed_video_path = f'/tmp/{avatar_id}_trimmed.mp4'
+    trimmed_video_path = f'{workspace}/hero_trimmed.mp4'
     print(f"✂️ Trimme Video auf 10 Sekunden...")
     
     # Zeige Input-Größen
@@ -222,8 +275,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     ]
     result = subprocess.run(trim_cmd, capture_output=True)
     if result.returncode != 0:
-        print(f"❌ Trimmen fehlgeschlagen!")
-        sys.exit(1)
+        raise RuntimeError("Dynamics trim failed")
     
     # Zeige getrimte Video-Größe
     trimmed_size = os.path.getsize(trimmed_video_path)
@@ -232,7 +284,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     # 5. LivePortrait starten
     print(f"🎬 Starte LivePortrait...")
     
-    lp_output_dir = f'/tmp/{avatar_id}_lp_output'
+    lp_output_dir = f'{workspace}/lp_output'
     os.makedirs(lp_output_dir, exist_ok=True)
     
     # Modal: LivePortrait in /opt/liveportrait installiert
@@ -253,15 +305,13 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     ]
     
     # Flags in EXAKT derselben Reihenfolge wie lokaler Test!
-    if bool(norm.get('flag_normalize_lip')):
-        lp_cmd.append('--flag-normalize-lip')
+    lp_cmd.append('--flag-normalize-lip' if norm.get('flag_normalize_lip') else '--no-flag-normalize-lip')
     
     lp_cmd.extend([
         '--animation-region', str(norm.get('animation_region')),
     ])
     
-    if bool(norm.get('flag_pasteback')):
-        lp_cmd.append('--flag-pasteback')
+    lp_cmd.append('--flag-pasteback' if norm.get('flag_pasteback') else '--no-flag-pasteback')
     
     lp_cmd.extend([
         '--source-max-dim', str(norm.get('source_max_dim')),
@@ -292,10 +342,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     env['ORT_TENSORRT_MAX_WORKSPACE_SIZE'] = '2147483648'  # 2GB TensorRT Workspace
     env['ORT_TENSORRT_MIN_SUBGRAPH_SIZE'] = '1'  # Nutze TensorRT auch für kleine Subgraphs
     
-    # EXAKT wie lokaler Test: OHNE cwd, OHNE check, nur capture_output=False!
-    print(f"🧩 LP-Parameter (normalisiert): {norm}")
-    print(f"🎬 LivePortrait Command: {' '.join(lp_cmd)}")
-    print(f"🎬 Starte LivePortrait Ausführung...")
+    print("🎬 Starte LivePortrait Ausführung...")
     
     # WICHTIG: Prüfe ob GPU verfügbar ist!
     import torch
@@ -332,22 +379,36 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     start_time = time.time()
     
     # Weights verifizieren (vor dem ersten Lauf)
+    if not running():
+        return
     _ensure_lp_weights(force=False)
 
-    result = subprocess.run(lp_cmd, env=env, capture_output=False, text=True)
+    if not running():
+        return
+    result_code = _run_inference(lp_cmd, env, running)
+    if result_code is None:
+        return
     
     elapsed = time.time() - start_time
     print(f"⏱️ LivePortrait dauerte: {elapsed:.1f} Sekunden")
     
-    if result.returncode != 0:
+    if result_code != 0:
         print(f"❌ LivePortrait fehlgeschlagen – versuche Weights neu zu laden und einmal neu zu starten…")
+        if not running():
+            return
         _ensure_lp_weights(force=True)
-        result = subprocess.run(lp_cmd, env=env, capture_output=False, text=True)
-        if result.returncode != 0:
-            print(f"❌ LivePortrait erneut fehlgeschlagen!")
-            sys.exit(1)
+        if not running():
+            return
+        result_code = _run_inference(lp_cmd, env, running)
+        if result_code is None:
+            return
+        if result_code != 0:
+            raise RuntimeError("Dynamics inference failed")
+
+    if not running():
+        return
     
-    print(f"✅ LivePortrait erfolgreich beendet (returncode: {result.returncode})")
+    print(f"✅ LivePortrait erfolgreich beendet (returncode: {result_code})")
     
     # 6. Output-Video finden – PRODUKTIONS-VERSION (ohne Vergleichspanels!)
     # LivePortrait schreibt u.a.:
@@ -365,8 +426,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
         candidates = [c for c in all_candidates if ('_with_audio' not in c and '_concat' not in c)]
     
     if not candidates:
-        print(f"❌ LivePortrait Output nicht gefunden!")
-        sys.exit(1)
+        raise RuntimeError("Dynamics output missing")
     
     # Falls mehrere, wähle die größte Datei (robuster gegen Benennungsvarianten)
     lp_output = max(candidates, key=lambda p: os.path.getsize(p))
@@ -379,7 +439,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     
     # 7. MuseTalk‑kompatibles Re‑Encode: H.264 yuv420p, 25fps, faststart (Auflösung beibehalten!)
     print("🔧 Re-Encode (MuseTalk): 25 fps, yuv420p, faststart – originale Auflösung bleibt…")
-    temp_final = f'/tmp/{avatar_id}_{dynamics_id}_idle.mp4'
+    temp_final = f'{workspace}/idle.mp4'
     encode_cmd = [
         ENCODE_FFMPEG_BIN,
         '-y',
@@ -396,8 +456,9 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     ]
     enc_res = subprocess.run(encode_cmd, capture_output=True, text=True)
     if enc_res.returncode != 0:
-        print(f"❌ Re-Encode fehlgeschlagen: {enc_res.stderr}")
-        sys.exit(1)
+        raise RuntimeError("Dynamics encoding failed")
+    if not running():
+        return
     final_output = temp_final
     final_size = os.path.getsize(final_output)
     print(f"✅ Final (All‑I, stumm): {final_output}")
@@ -410,8 +471,8 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     
     # 9. Zusätzlich: 25 PNG‑Frames als ZIP für MuseTalk (frames-first)
     print("🧩 Erzeuge 25 PNG‑Frames + ZIP…")
-    import tempfile, shutil, zipfile, glob as _glob
-    frames_dir = tempfile.mkdtemp(prefix="idle_frames_")
+    import shutil, zipfile, glob as _glob
+    frames_dir = tempfile.mkdtemp(prefix="idle_frames_", dir=workspace)
     frames_pattern = f"{frames_dir}/frame_%03d.png"
     extract_cmd = [
         ENCODE_FFMPEG_BIN,
@@ -422,12 +483,12 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     ]
     ex_res = subprocess.run(extract_cmd, capture_output=True, text=True)
     if ex_res.returncode != 0:
-        print(f"⚠️ Frame‑Extraktion fehlgeschlagen: {ex_res.stderr}")
+        print("⚠️ Frame‑Extraktion fehlgeschlagen")
         frames_zip_path = None
         frame_files = []
     else:
         frame_files = sorted(_glob.glob(f"{frames_dir}/frame_*.png"))[:25]
-        frames_zip_path = f"/tmp/{avatar_id}_{dynamics_id}_frames.zip"
+        frames_zip_path = f"{workspace}/frames.zip"
         with zipfile.ZipFile(frames_zip_path, 'w', compression=zipfile.ZIP_STORED) as zf:
             for p in frame_files:
                 zf.write(p, arcname=os.path.basename(p))
@@ -435,6 +496,9 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     # 9b. Pre-compute Latents für schnellen MuseTalk Cold Start (0.5s statt 7s!)
     print("🧠 Pre-compute VAE Latents für MuseTalk...")
     latents_path = None
+    if not running():
+        shutil.rmtree(frames_dir, ignore_errors=True)
+        return
     if frame_files:
         try:
             from PIL import Image as PILImage
@@ -452,22 +516,44 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
             
             # Stack als Tensor und speichern
             latents_tensor = torch.cat(latent_list, dim=0)  # Shape: [25, 3, H, W]
-            latents_path = f"/tmp/{avatar_id}_{dynamics_id}_latents.pt"
+            latents_path = f"{workspace}/latents.pt"
             torch.save(latents_tensor, latents_path)
             latents_size = os.path.getsize(latents_path)
             print(f"✅ Latents gespeichert: {latents_path} ({latents_size / 1024 / 1024:.2f} MB)")
-        except Exception as e:
-            print(f"⚠️ Latents-Generierung fehlgeschlagen: {e}")
+        except Exception:
+            print("⚠️ Latents-Generierung fehlgeschlagen")
             latents_path = None
     
     # Cleanup frames_dir
     shutil.rmtree(frames_dir, ignore_errors=True)
 
+    def same_source(tx, current, order):
+        previous = (current.get("dynamics") or {}).get(dynamics_id) or {}
+        values = [current.get("avatarImageUrl"), (current.get("training") or {}).get("heroVideoUrl"),
+                  previous.get("idleVideoUrl") or previous.get("video_url") or ""]
+        digest = hashlib.sha256(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        return (current.get("userId") == uid and not current.get("deleting") and
+                order.get("dynamicsSource", digest) == digest and not _account_erasing(db, uid, tx))
+
     # 10. ALLE Assets zu Firebase Storage hochladen
+    @firestore.transactional
+    def begin_upload(tx):
+        order = receipt.get(transaction=tx).to_dict() or {}
+        current = avatar_ref.get(transaction=tx).to_dict() or {}
+        if order.get("state") != "trainingRunning":
+            return False
+        if not same_source(tx, current, order):
+            raise RuntimeError("Training source unavailable")
+        tx.update(receipt, {"uploadStarted": firestore.SERVER_TIMESTAMP})
+        return True
+
+    if not begin_upload(db.transaction()):
+        return
     print(f"📤 Uploading ALLE Assets zu Firebase Storage...")
     
     # idle.mp4 (mit Download-Token, damit die Console einen klickbaren Link zeigt)
-    idle_blob = bucket.blob(f"avatars/{avatar_id}/dynamics/{dynamics_id}/idle.mp4")
+    output_dir = f"avatars/{avatar_id}/dynamics/{dynamics_id}/runs/{receipt.id}"
+    idle_blob = bucket.blob(f"{output_dir}/idle.mp4")
     idle_token = str(uuid.uuid4())
     idle_blob.metadata = {'firebaseStorageDownloadTokens': idle_token}
     idle_blob.upload_from_filename(final_output, content_type='video/mp4')
@@ -476,7 +562,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     
     # 10b. Extrahiere ersten Frame als Hero Image (für nahtlosen Übergang!)
     print("🖼️ Extrahiere ersten Frame als Hero Image...")
-    hero_frame_path = f"/tmp/{avatar_id}_{dynamics_id}_hero_chunk.jpg"
+    hero_frame_path = f"{workspace}/hero_chunk.jpg"
     try:
         subprocess.run([
             'ffmpeg', '-y', '-i', final_output,
@@ -484,15 +570,15 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
             hero_frame_path
         ], check=True, capture_output=True)
         print(f"✅ Hero Frame extrahiert: {os.path.getsize(hero_frame_path) / 1024:.1f} KB")
-    except Exception as e:
-        print(f"⚠️ Hero Frame Extraktion fehlgeschlagen: {e}")
+    except Exception:
+        print("⚠️ Hero Frame Extraktion fehlgeschlagen")
         hero_frame_path = None
     
     # 10c. Schneide idle.mp4 in 3 Chunks für schnelleren Initial Load (Chunk1 lädt in 0.5s!)
     print("✂️ Schneide idle.mp4 in 3 Chunks...")
-    chunk1_path = f"/tmp/{avatar_id}_{dynamics_id}_idle_chunk1.mp4"
-    chunk2_path = f"/tmp/{avatar_id}_{dynamics_id}_idle_chunk2.mp4"
-    chunk3_path = f"/tmp/{avatar_id}_{dynamics_id}_idle_chunk3.mp4"
+    chunk1_path = f"{workspace}/idle_chunk1.mp4"
+    chunk2_path = f"{workspace}/idle_chunk2.mp4"
+    chunk3_path = f"{workspace}/idle_chunk3.mp4"
     
     chunk_urls = {}
     try:
@@ -526,9 +612,9 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
             chunk3_path
         ], check=True, capture_output=True)
         
-        # Upload Hero Frame → avatars/{id}/dynamics/basic/idle_chunks/heroImage_chunk.jpg
+        chunk_dir = f"{output_dir}/idle_chunks"
         if hero_frame_path and os.path.exists(hero_frame_path):
-            h_blob = bucket.blob(f"avatars/{avatar_id}/dynamics/basic/idle_chunks/heroImage_chunk.jpg")
+            h_blob = bucket.blob(f"{chunk_dir}/heroImage_chunk.jpg")
             h_token = str(uuid.uuid4())
             h_blob.metadata = {'firebaseStorageDownloadTokens': h_token}
             h_blob.upload_from_filename(hero_frame_path, content_type='image/jpeg')
@@ -536,24 +622,21 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
             chunk_urls['heroImageChunkUrl'] = f"https://firebasestorage.googleapis.com/v0/b/{bucket.name}/o/{h_blob.name.replace('/', '%2F')}?alt=media&token={h_token}"
             print(f"✅ Hero Frame uploaded")
         
-        # Upload Chunk1 → avatars/{id}/dynamics/basic/idle_chunks/
-        c1_blob = bucket.blob(f"avatars/{avatar_id}/dynamics/basic/idle_chunks/idle_chunk1.mp4")
+        c1_blob = bucket.blob(f"{chunk_dir}/idle_chunk1.mp4")
         c1_token = str(uuid.uuid4())
         c1_blob.metadata = {'firebaseStorageDownloadTokens': c1_token}
         c1_blob.upload_from_filename(chunk1_path, content_type='video/mp4')
         c1_blob.patch()
         chunk_urls['idleChunk1Url'] = f"https://firebasestorage.googleapis.com/v0/b/{bucket.name}/o/{c1_blob.name.replace('/', '%2F')}?alt=media&token={c1_token}"
         
-        # Upload Chunk2 → avatars/{id}/dynamics/basic/idle_chunks/
-        c2_blob = bucket.blob(f"avatars/{avatar_id}/dynamics/basic/idle_chunks/idle_chunk2.mp4")
+        c2_blob = bucket.blob(f"{chunk_dir}/idle_chunk2.mp4")
         c2_token = str(uuid.uuid4())
         c2_blob.metadata = {'firebaseStorageDownloadTokens': c2_token}
         c2_blob.upload_from_filename(chunk2_path, content_type='video/mp4')
         c2_blob.patch()
         chunk_urls['idleChunk2Url'] = f"https://firebasestorage.googleapis.com/v0/b/{bucket.name}/o/{c2_blob.name.replace('/', '%2F')}?alt=media&token={c2_token}"
         
-        # Upload Chunk3 → avatars/{id}/dynamics/basic/idle_chunks/
-        c3_blob = bucket.blob(f"avatars/{avatar_id}/dynamics/basic/idle_chunks/idle_chunk3.mp4")
+        c3_blob = bucket.blob(f"{chunk_dir}/idle_chunk3.mp4")
         c3_token = str(uuid.uuid4())
         c3_blob.metadata = {'firebaseStorageDownloadTokens': c3_token}
         c3_blob.upload_from_filename(chunk3_path, content_type='video/mp4')
@@ -566,14 +649,14 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
         for chunk_path in [chunk1_path, chunk2_path, chunk3_path]:
             if os.path.exists(chunk_path):
                 os.remove(chunk_path)
-    except Exception as e:
-        print(f"⚠️ Chunk-Generierung fehlgeschlagen: {e}")
+    except Exception:
+        print("⚠️ Chunk-Generierung fehlgeschlagen")
         chunk_urls = {}
     
     # frames.zip (optional)
     frames_zip_url = None
     if frames_zip_path and os.path.exists(frames_zip_path):
-        f_blob = bucket.blob(f"avatars/{avatar_id}/dynamics/{dynamics_id}/frames.zip")
+        f_blob = bucket.blob(f"{output_dir}/frames.zip")
         f_token = str(uuid.uuid4())
         f_blob.metadata = {'firebaseStorageDownloadTokens': f_token}
         f_blob.upload_from_filename(frames_zip_path, content_type='application/zip')
@@ -583,7 +666,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     # latents.pt (pre-computed für schnellen MuseTalk Cold Start!)
     latents_url = None
     if latents_path and os.path.exists(latents_path):
-        l_blob = bucket.blob(f"avatars/{avatar_id}/dynamics/{dynamics_id}/latents.pt")
+        l_blob = bucket.blob(f"{output_dir}/latents.pt")
         l_token = str(uuid.uuid4())
         l_blob.metadata = {'firebaseStorageDownloadTokens': l_token}
         l_blob.upload_from_filename(latents_path, content_type='application/octet-stream')
@@ -599,6 +682,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     print(f"💾 Updating Firestore...")
     
     dynamics_data = {
+        'generationRequestId': receipt.id,
         'idleVideoUrl': idle_url,
         **({'framesZipUrl': frames_zip_url} if frames_zip_url else {}),
         **({'latentsUrl': latents_url} if latents_url else {}),
@@ -612,7 +696,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
     def publish(tx):
         current = avatar_ref.get(transaction=tx).to_dict() or {}
         order = receipt.get(transaction=tx).to_dict() or {}
-        if current.get("userId") != uid or current.get("deleting") or order.get("state") != "trainingRunning":
+        if not same_source(tx, current, order) or order.get("state") != "trainingRunning":
             raise RuntimeError("Training reservation is no longer active")
         from google.cloud.firestore_v1.field_path import FieldPath
         field = FieldPath("dynamics", dynamics_id).to_api_repr()
@@ -621,7 +705,7 @@ def _render_dynamics(db, bucket, receipt, uid, avatar_id, dynamics_id, parameter
 
     publish(db.transaction())
     
-    print(f"🎉 Dynamics '{dynamics_id}' erfolgreich generiert!")
+    print("🎉 Dynamics erfolgreich generiert!")
     
     # TensorRT Cache persistent speichern
     try:
@@ -679,20 +763,48 @@ def api_generate_dynamics():
         db, _ = _firebase(project)
         receipt = _order(db, uid, request_id)
 
+        claim = uuid.uuid4().hex
+
         @firestore.transactional
-        def accept(tx):
+        def reserve_dispatch(tx):
             order = receipt.get(transaction=tx).to_dict() or {}
             if (order.get("state") != "trainingRunning" or order.get("service") != "dynamics" or
                 order.get("avatarId") != avatar_id or order.get("dynamicsId") != dynamics_id or
-                not hmac.compare_digest(order.get("ticketHash", ""), digest)):
+                order.get("dynamicsSettings", parameters) != parameters or
+                not hmac.compare_digest(order.get("ticketHash", ""), digest) or _account_erasing(db, uid, tx)):
                 raise HTTPException(status_code=403, detail="Invalid training reservation")
-            if order.get("dispatchAccepted"):
+            if order.get("workerStarted") or order.get("dispatchAccepted"):
                 return False
-            tx.update(receipt, {"dispatchAccepted": firestore.SERVER_TIMESTAMP})
+            previous = order.get("dispatchAt")
+            # The booking service can only rotate the ticket and take over
+            # this claim after the same 30 s lease (avatarTraining.ts).
+            if order.get("dispatchClaim") and previous and (datetime.now(timezone.utc) - previous).total_seconds() < 30:
+                raise HTTPException(status_code=503, detail="Dispatch in progress")
+            tx.update(receipt, {"dispatchClaim": claim, "dispatchAt": firestore.SERVER_TIMESTAMP})
             return True
 
-        if accept(db.transaction()):
-            generate_dynamics.spawn(project, uid, request_id, avatar_id, dynamics_id, parameters)
+        @firestore.transactional
+        def finish_dispatch(tx, accepted):
+            order = receipt.get(transaction=tx).to_dict() or {}
+            if order.get("dispatchClaim") != claim or order.get("state") != "trainingRunning":
+                return False
+            update = {"dispatchClaim": firestore.DELETE_FIELD, "dispatchAt": firestore.DELETE_FIELD}
+            if accepted or order.get("workerStarted"):
+                update["dispatchAccepted"] = firestore.SERVER_TIMESTAMP
+            tx.update(receipt, update)
+            return "dispatchAccepted" in update
+
+        if reserve_dispatch(db.transaction()):
+            try:
+                await asyncio.to_thread(generate_dynamics.spawn, project, uid, request_id, avatar_id, dynamics_id, parameters)
+            except Exception:
+                # The worker may have claimed this order before the response
+                # was lost. Its start transaction is the final execution gate.
+                confirmed = finish_dispatch(db.transaction(), False)
+            else:
+                confirmed = finish_dispatch(db.transaction(), True)
+            if not confirmed:
+                raise HTTPException(status_code=503, detail="Dispatch unconfirmed")
         # Client zeigt Countdown und pollt Firestore auf Fertigstellung
         return {
             "status": "generating",
@@ -705,17 +817,8 @@ def api_generate_dynamics():
     return web_app
 
 
-@app.function(
-    image=image,
-    secrets=[modal.Secret.from_name("firebase-credentials")],
-)
+@app.function(image=image)
 @modal.fastapi_endpoint(method="GET")
 def check_secrets():
-    """Debug: Check loaded secrets"""
-    import os
-    return {
-        "app": "sunriza-dynamics",
-        "secrets": {
-            "firebase_credentials": "***" if os.getenv("FIREBASE_CREDENTIALS") else "NOT SET",
-        }
-    }
+    """Keep the existing public URL for liveness only."""
+    return {"app": "sunriza-dynamics", "status": "ok"}

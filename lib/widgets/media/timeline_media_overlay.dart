@@ -982,6 +982,7 @@ class _TimelineMediaOverlayState extends State<TimelineMediaOverlay> {
               // Annehmen mit GMBC Gradient Text
               if (!widget.isPurchased &&
                   !_bundleOnly &&
+                  widget.occurrence?['previewOnly'] != true &&
                   widget.onPurchase != null)
                 ElevatedButton(
                   onPressed: widget.onPurchase,

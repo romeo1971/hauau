@@ -34,6 +34,8 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sellerAccountBinding = void 0;
+exports.accountDeletionPending = accountDeletionPending;
+exports.activeAccountOwners = activeAccountOwners;
 exports.customerForUser = customerForUser;
 exports.isHistoricalSellerAccount = isHistoricalSellerAccount;
 exports.stripeAccountBelongsTo = stripeAccountBelongsTo;
@@ -42,6 +44,27 @@ exports.ownedStripeAccount = ownedStripeAccount;
 exports.requireCard = requireCard;
 const admin = __importStar(require("firebase-admin"));
 const v1_1 = require("firebase-functions/v1");
+const mediaPricing_1 = require("./mediaPricing");
+// The Auth deletion trigger is asynchronous. Include the reservation made
+// before Auth is called, in the same transaction as the new financial effect.
+async function accountDeletionPending(tx, uid) {
+    const db = admin.firestore();
+    const [job, guard] = await tx.getAll(db.doc('accountErasures/' + uid), db.doc('creditPackageOrders/' + uid));
+    return job.exists || guard.get('deletionUntil') > Date.now();
+}
+// Batch the same two checks as accountDeletionPending once per distinct owner.
+// Checkpoints pass their read transaction so the markers match the avatar snapshot.
+async function activeAccountOwners(db, owners, tx) {
+    const ids = [...new Set(owners.filter(mediaPricing_1.validMediaId))];
+    if (!ids.length)
+        return new Set();
+    const refs = ids.flatMap(uid => [
+        db.collection('accountErasures').doc(uid), db.collection('creditPackageOrders').doc(uid),
+    ]);
+    const markers = await (tx !== null && tx !== void 0 ? tx : db).getAll(...refs, { fieldMask: ['deletionUntil'] });
+    const now = Date.now();
+    return new Set(ids.filter((_, i) => !(markers[2 * i].exists || markers[2 * i + 1].get('deletionUntil') > now)));
+}
 async function customerForUser(stripe, uid, create = false) {
     var _a;
     const ref = admin.firestore().collection('users').doc(uid);
@@ -58,13 +81,16 @@ async function customerForUser(stripe, uid, create = false) {
     }
     if (!create)
         return null;
+    if (await ref.firestore.runTransaction(tx => accountDeletionPending(tx, uid))) {
+        throw new v1_1.https.HttpsError('failed-precondition', 'Account unavailable');
+    }
     const customer = await stripe.customers.create({ metadata: { userId: uid } }, {
         idempotencyKey: 'profile-customer-' + uid + '-' + profile.createTime.toMillis(),
     });
     await ref.firestore.runTransaction(async (tx) => {
         var _a;
         const current = await tx.get(ref);
-        if (!current.exists || !((_a = current.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(profile.createTime)) ||
+        if (!current.exists || !((_a = current.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(profile.createTime)) || await accountDeletionPending(tx, uid) ||
             (current.get('stripeCustomerId') && current.get('stripeCustomerId') !== customer.id)) {
             throw new v1_1.https.HttpsError('aborted', 'Stripe-Kundenzuordnung hat sich geändert');
         }

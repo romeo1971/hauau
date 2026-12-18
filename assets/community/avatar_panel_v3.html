@@ -349,6 +349,12 @@
       padding: 0;
       background: rgba(0, 0, 0, 0.45);
     }
+    #overlayComments.overlay.bounded {
+      inset: 0 auto auto 0;
+      width: min(100%, var(--card-width));
+      height: min(100%, var(--card-height));
+    }
+    #overlayComments.bounded .sheet.sheet-comments { max-height: 86%; }
     #overlayComments .sheet.sheet-comments {
       width: 100%;
       max-width: var(--app-max);
@@ -1002,8 +1008,10 @@
     .card-media-caption-hit { width: 100%; }
     .card-media-caption-hit, .card-media-caption-flow { text-align: start; overflow-wrap: anywhere; }
     .card-media-caption-tail { white-space: nowrap; font-weight: 600; }
-    html:not(.compact-type) :is(.card-media-title-line, .card-media-caption-flow),
-    html:not(.compact-type) #overlayMore :is(.more-sheet-title, .full-text) { font-size: .95rem; }
+    /* The caption belongs to the same narrow card at every window width. */
+    #caption :is(.card-media-title-line, .card-media-caption-flow),
+    #overlayMore .more-sheet-title,
+    #overlayMore .sheet-more-body .full-text { font-size: .95rem; }
     #overlayMore .sheet-more-body { overflow-wrap: anywhere; }
     @media (prefers-reduced-motion: reduce) {
       #overlayMore .sheet-more-panel { animation: none; }
@@ -1319,7 +1327,7 @@ var commentAllEmojis = [
 ];
   function emojiButtonsHtml(items) {
     return items.map(function (emoji) {
-      return '<button type="button" data-comment-emoji="' + esc(emoji) + '" aria-label="' + esc(tr('commentEmojiLabel')) + '">' + esc(emoji) + '</button>';
+      return '<button type="button" data-comment-emoji="' + esc(emoji) + '" aria-label="' + esc(emoji) + '">' + esc(emoji) + '</button>';
     }).join('');
   }
   function emojiPickerHtml() {
@@ -1333,7 +1341,7 @@ var commentAllEmojis = [
       { id: 'symbols', icon: '🍀', start: commentAllEmojis.indexOf('🍀') },
     ].filter(function (cat) { return cat.start >= 0; }).sort(function (a, b) { return a.start - b.start; });
     var tabsHtml = cats.map(function (cat) {
-      return '<button type="button" data-comment-emoji-category="' + esc(cat.id) + '" aria-label="' + esc(tr('commentEmojiAllLabel')) + '">' + esc(cat.icon) + '</button>';
+      return '<button type="button" data-comment-emoji-category="' + esc(cat.id) + '" aria-label="' + esc(cat.icon) + '">' + esc(cat.icon) + '</button>';
     }).join('');
     var sectionsHtml = cats.map(function (cat, idx) {
       var next = cats[idx + 1];
@@ -1352,7 +1360,7 @@ function commentsBlockHtml(entryId, composeOnly, opts) {
   var quickReactions = ['❤️', '🙌', '🔥', '👏', '🥲', '😍', '😯', '😂'];
   var quickReactionsHtml = '<div class="ig-quick-reactions" data-quick-reactions>' +
     quickReactions.map(function (e) {
-      return '<button type="button" data-comment-emoji="' + esc(e) + '" aria-label="' + esc(tr('commentEmojiLabel')) + '">' + esc(e) + '</button>';
+      return '<button type="button" data-comment-emoji="' + esc(e) + '" aria-label="' + esc(e) + '">' + esc(e) + '</button>';
     }).join('') + '</div>';
   var formHtml = currentUserUid && composeEnabled
     ? '<form class="feed-comment-form" data-comments-form>' +
@@ -1954,6 +1962,14 @@ function update(next) {
   rail.hidden=!!state.panel;
   updateShare();
   if(!rail.hidden) paintFeedRail(rail, state);
+  // A scaled iframe can report a larger viewport than its visible Flutter slot.
+  const [width, height] = state.commentBounds || [];
+  const bounded = Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0;
+  if (bounded) {
+    overlay.style.setProperty('--card-width', width + 'px');
+    overlay.style.setProperty('--card-height', height + 'px');
+  }
+  overlay.classList.toggle('bounded', bounded);
   if (entering) overlay.classList.toggle('prepared', state.preparedComments === true);
   overlay.hidden=!state.open || !state.visible;
   overlay.setAttribute('aria-hidden',String(overlay.hidden));

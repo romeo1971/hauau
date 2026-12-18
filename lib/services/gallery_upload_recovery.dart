@@ -9,6 +9,7 @@ import 'gallery_media_upload.dart';
 import 'avatar_section_session.dart';
 import 'media_service.dart';
 import 'media_rights.dart';
+import 'owner_start_session.dart';
 import 'profile_media_update.dart';
 
 /// Only explicitly reserved uploads can be recovered. An empty media slot alone
@@ -48,6 +49,33 @@ class GalleryUploadRecovery {
       .where('ownerUid', isEqualTo: ownerUid)
       .where('state', whereIn: ['pending', 'ready']);
 
+  // Only the profile's recovery pass sees unacknowledged cancellations.
+  // A new file selection must never reuse a cancelled reservation.
+  Query<Map<String, dynamic>> get _profileRecoveryQuery => _jobs.where(
+    Filter.and(
+      Filter('ownerUid', isEqualTo: ownerUid),
+      Filter.or(
+        Filter('state', whereIn: ['pending', 'ready']),
+        Filter('heroOutput.quotaPending', isEqualTo: true),
+      ),
+    ),
+  );
+
+  static String? heroQuotaNotice(Map<String, dynamic>? row) {
+    final outcome = row?['heroOutput'];
+    if (row?['state'] != 'cancelled' ||
+        row?['profile'] != true ||
+        row?['convertHero'] != true ||
+        row?['type'] != 'video' ||
+        outcome is! Map ||
+        outcome['error'] != 'resource-exhausted' ||
+        outcome['quotaPending'] != true) {
+      return null;
+    }
+    final id = outcome['noticeId'];
+    return id is String && id.isNotEmpty ? id : null;
+  }
+
   Future<QuerySnapshot<Map<String, dynamic>>> _pending() =>
       _pendingQuery.get(const GetOptions(source: Source.server));
 
@@ -59,11 +87,13 @@ class GalleryUploadRecovery {
     int size,
     String checksum, {
     String? guidePhotoBefore,
+    bool convertHero = false,
   }) async {
     _checkOwner();
     for (final doc in (await _pending()).docs) {
       final row = doc.data();
       if (row['profile'] == true &&
+          (row['convertHero'] == true) == convertHero &&
           row['guidePhotoBefore'] == guidePhotoBefore &&
           row['rightsReceipt'] == doc.id &&
           row['type'] == type.name &&
@@ -101,9 +131,13 @@ class GalleryUploadRecovery {
     String checksum, {
     required MediaRights rights,
     bool profile = false,
+    bool convertHero = false,
     String? guidePhotoBefore,
   }) async {
     _checkOwner();
+    if (convertHero && (!profile || upload.type != AvatarMediaType.video)) {
+      throw StateError('Expected a new profile video');
+    }
     final job = _jobs.doc(upload.id);
     final target = MediaService()
         .collection(avatarId, upload.type)
@@ -116,6 +150,7 @@ class GalleryUploadRecovery {
             current['ownerUid'] == ownerUid &&
             current['rightsReceipt'] == upload.id &&
             (current['profile'] == true) == profile &&
+            (current['convertHero'] == true) == convertHero &&
             current['guidePhotoBefore'] == guidePhotoBefore &&
             current['storagePath'] == upload.storagePath &&
             current['byteLength'] == size &&
@@ -149,6 +184,7 @@ class GalleryUploadRecovery {
         ),
         'state': 'pending',
         if (profile) 'profile': true,
+        if (convertHero) 'convertHero': true,
         'guidePhotoBefore': ?guidePhotoBefore,
         'ownerUid': ownerUid,
         'bucket': _storage.bucket,
@@ -158,6 +194,120 @@ class GalleryUploadRecovery {
       return true;
     });
     if (!reserved) throw StateError('Media upload ID already in use');
+  }
+
+  Future<bool> _claimQuotaNotice(
+    OwnerLogin? login,
+    String id,
+    String noticeId,
+  ) async {
+    if (login?.uid != ownerUid || currentOwnerLogin() != login) return false;
+    try {
+      final response =
+          await FirebaseFunctions.instanceFor(
+            region: 'us-central1',
+          ).httpsCallable('finishHeroMp4').call({
+            'avatarId': avatarId,
+            'documentId': id,
+            'noticeId': noticeId,
+          });
+      final data = response.data;
+      return data is Map &&
+          data['claimed'] == true &&
+          currentOwnerLogin() == login;
+    } on FirebaseException catch (error) {
+      // Both callers already hold a server-confirmed cancellation. If the
+      // acknowledgement is lost after commit, still tell the current owner.
+      // An uncommitted acknowledgement can repeat on the next visit.
+      return currentOwnerLogin() == login &&
+          const {
+            'unavailable',
+            'deadline-exceeded',
+            'network-request-failed',
+          }.contains(error.code);
+    }
+  }
+
+  Future<({int durationMs, String url})> finishHeroMp4(
+    GalleryMediaUpload upload,
+  ) async {
+    final login = currentOwnerLogin();
+    try {
+      return await _convertHero(upload);
+    } on FirebaseFunctionsException catch (error) {
+      if (error.code != 'resource-exhausted') rethrow;
+      final details = error.details;
+      final notice = details is Map ? details['noticeId'] : null;
+      if (notice is String &&
+          notice.isNotEmpty &&
+          !await _claimQuotaNotice(login, upload.id, notice)) {
+        throw StateError('Hero upload closed');
+      }
+      rethrow;
+    }
+  }
+
+  Future<({int durationMs, String url})> _convertHero(
+    GalleryMediaUpload upload,
+  ) async {
+    _checkOwner();
+    final finish = FirebaseFunctions.instanceFor(region: 'us-central1')
+        .httpsCallable(
+          'finishHeroMp4',
+          options: HttpsCallableOptions(timeout: const Duration(minutes: 4)),
+        );
+    final ids = {'avatarId': avatarId, 'documentId': upload.id};
+    Map result;
+    try {
+      result = (await finish.call(ids)).data as Map;
+    } on FirebaseFunctionsException catch (error) {
+      if (error.code != 'aborted' ||
+          error.details is! Map ||
+          (error.details as Map)['reason'] != 'hero-busy') {
+        rethrow;
+      }
+      // Another tab or the previous document is already converting this exact
+      // upload. Stop listening on completion, cancellation or lease expiry.
+      _checkOwner();
+      final updates = await _jobs
+          .doc(upload.id)
+          .snapshots(includeMetadataChanges: true)
+          .where(
+            (doc) =>
+                !doc.metadata.isFromCache &&
+                !doc.metadata.hasPendingWrites &&
+                (doc.data()?['heroLease'] == null ||
+                    doc.data()?['state'] == 'cancelled'),
+          )
+          .timeout(
+            const Duration(seconds: 195),
+            onTimeout: (sink) => sink.close(),
+          )
+          .take(1)
+          .toList();
+      final snapshot = updates.firstOrNull;
+      _checkOwner();
+      final noticeId = heroQuotaNotice(snapshot?.data());
+      if (noticeId != null) {
+        throw FirebaseFunctionsException(
+          code: 'resource-exhausted',
+          message: 'Storage quota reached.',
+          details: {'noticeId': noticeId},
+        );
+      }
+      if (snapshot != null &&
+          (!snapshot.exists || snapshot.data()?['state'] == 'cancelled')) {
+        throw StateError('Hero upload closed');
+      }
+      result =
+          (snapshot?.data()?['heroOutput'] ?? (await finish.call(ids)).data)
+              as Map;
+    }
+    _checkOwner();
+    return (
+      durationMs: result['durationMs'] as int,
+      url: result['url'] as String,
+    );
   }
 
   Future<AvatarMedia> publish(
@@ -219,6 +369,11 @@ class GalleryUploadRecovery {
         return upload.existingMedia(existing, media);
       }
       if (pending == null || pending['rightsReceipt'] != upload.id) return null;
+      if (pending['convertHero'] == true &&
+          (pending['heroOutput']?['url'] != media.url ||
+              pending['heroOutput']?['durationMs'] != media.durationMs)) {
+        return null;
+      }
       if (pending['profile'] == true) {
         final avatar = target.parent.parent!;
         final fields = (await tx.get(avatar)).data();
@@ -275,6 +430,7 @@ class GalleryUploadRecovery {
       return media;
     });
     if (result == null) throw StateError('Media upload changed or cancelled');
+    _checkOwner();
     if (profileUpdate case final update?) {
       onProfileCommitted?.call(update);
       return result;
@@ -292,6 +448,7 @@ class GalleryUploadRecovery {
         (stored['id'] ?? target.id) != upload.id) {
       throw StateError('Media upload changed after publication');
     }
+    _checkOwner();
     return upload.existingMedia(stored, media);
   }
 
@@ -318,15 +475,16 @@ class GalleryUploadRecovery {
     FullMetadata object,
     GalleryMediaUpload upload,
     int size,
-    String checksum,
-  ) {
+    String checksum, {
+    bool convertHero = false,
+  }) {
     final markers = object.customMetadata;
     return object.fullPath == upload.storagePath &&
         markers?['ownerUid'] == ownerUid &&
         markers?['mediaId'] == upload.id &&
         markers?['type'] == upload.type.name &&
-        object.size == size &&
-        object.md5Hash == checksum;
+        ((object.size == size && object.md5Hash == checksum) ||
+            (convertHero && markers?['heroSourceMd5'] == checksum));
   }
 
   Future<List<AvatarMedia>> resume({
@@ -334,22 +492,46 @@ class GalleryUploadRecovery {
     Future<bool> Function(GalleryMediaUpload upload)? discardMissing,
     bool profileOnly = false,
     void Function(ProfileMediaUpdate)? onProfileCommitted,
+    void Function()? onHeroStorageFull,
   }) async {
     _checkOwner();
-    final key = '${_jobs.path}/pending';
+    final login = currentOwnerLogin();
+    final notices = profileOnly && onHeroStorageFull != null;
+    final query = notices ? _profileRecoveryQuery : _pendingQuery;
+    final key = '${_jobs.path}/${notices ? 'profileRecovery' : 'pending'}';
     final pending =
         visit == null ||
             !visit.hasLiveOwner ||
             visit.uid != ownerUid ||
             visit.avatarId != avatarId
-        ? await _pending()
-        : await visit.rows(key, _pendingQuery, fresh: !visit.hasLiveRows(key));
+        ? await query.get(const GetOptions(source: Source.server))
+        : await visit.rows(key, query, fresh: !visit.hasLiveRows(key));
     if (pending.metadata.isFromCache || pending.metadata.hasPendingWrites) {
       return [];
     }
     final recovered = <AvatarMedia>[];
+    var quotaReported = false;
+    void reportQuota() {
+      if (!quotaReported &&
+          login?.uid == ownerUid &&
+          currentOwnerLogin() == login) {
+        quotaReported = true;
+        onHeroStorageFull?.call();
+      }
+    }
+
+    Future<void> reportCancelled(String id, Map<String, dynamic>? row) async {
+      final notice = heroQuotaNotice(row);
+      if (notices &&
+          notice != null &&
+          await _claimQuotaNotice(login, id, notice)) {
+        reportQuota();
+      }
+    }
+
     for (final doc in pending.docs) {
       _checkOwner();
+      if (currentOwnerLogin() != login) break;
       final row = doc.data();
       // A profile upload may only be published together with its profile slot.
       if ((row['profile'] == true) != profileOnly ||
@@ -376,6 +558,10 @@ class GalleryUploadRecovery {
           path.split('/').length != 4) {
         continue;
       }
+      if (row['state'] == 'cancelled') {
+        await reportCancelled(doc.id, row);
+        continue;
+      }
       final upload = GalleryMediaUpload.fromPending(
         avatarId: avatarId,
         type: type,
@@ -385,8 +571,13 @@ class GalleryUploadRecovery {
         originalName: row['originalFileName'],
       );
       final ref = _storage.ref(path);
+      final convertHero =
+          profileOnly &&
+          type == AvatarMediaType.video &&
+          row['convertHero'] == true;
       try {
         final object = await ref.getMetadata();
+        if (currentOwnerLogin() != login) break;
         if (row['byteLength'] is! int ||
             row['contentMd5'] is! String ||
             !matchesObject(
@@ -394,25 +585,66 @@ class GalleryUploadRecovery {
               upload,
               row['byteLength'],
               row['contentMd5'],
+              convertHero: convertHero,
             )) {
           continue;
         }
-        final url = await ref.getDownloadURL();
+        final hero = convertHero ? await finishHeroMp4(upload) : null;
+        final url = hero?.url ?? await ref.getDownloadURL();
+        if (currentOwnerLogin() != login) break;
         final media = AvatarMedia.fromMap({
           ...row,
+          if (hero != null) 'durationMs': hero.durationMs,
           'url': url,
         }, documentId: doc.id);
         recovered.add(
-          await publish(upload, media, onProfileCommitted: onProfileCommitted),
+          await publish(
+            upload,
+            media,
+            onProfileCommitted: (update) {
+              if (currentOwnerLogin() == login) {
+                onProfileCommitted?.call(update);
+              }
+            },
+          ),
         );
       } on FirebaseException catch (error) {
+        if (currentOwnerLogin() != login) break;
+        if (convertHero &&
+            error is FirebaseFunctionsException &&
+            (error.code == 'aborted' ||
+                error.code == 'internal' ||
+                error.code == 'failed-precondition' ||
+                error.code == 'resource-exhausted')) {
+          // A conversion or quota failure belongs to this Hero only.
+          _checkOwner();
+          if (error.code == 'resource-exhausted') reportQuota();
+          continue;
+        }
         if (rejectedTrack(error)) {
           await cancel(upload);
           continue;
         }
         // An active transfer and an interrupted pre-transfer intent both have no object yet.
         if (error.code != 'object-not-found') rethrow;
-        if (discardMissing != null && await discardMissing(upload)) {
+        if (notices && convertHero) {
+          // Cleanup can remove the object between the pending query and getMetadata.
+          try {
+            final latest = await doc.reference.get(
+              const GetOptions(source: Source.server),
+            );
+            if (!latest.exists || latest.data()?['state'] == 'cancelled') {
+              await reportCancelled(doc.id, latest.data());
+              continue;
+            }
+          } on FirebaseException {
+            continue;
+          }
+        }
+        if (discardMissing != null &&
+            currentOwnerLogin() == login &&
+            await discardMissing(upload) &&
+            currentOwnerLogin() == login) {
           await cancel(upload);
         }
       } on StateError {
@@ -420,6 +652,6 @@ class GalleryUploadRecovery {
         _checkOwner();
       }
     }
-    return recovered;
+    return currentOwnerLogin() == login ? recovered : [];
   }
 }

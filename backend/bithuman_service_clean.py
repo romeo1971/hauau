@@ -107,7 +107,6 @@ def _figure_create(image_path: Path) -> dict:
         "https://api.bithuman.ai/figures",
     ]
     last_err = None
-    print(f"🎭 Versuche Figure-Erstellung für {image_path.name} mit API-Key: {API_SECRET_CACHE[:10]}...")
     for url in [u for u in urls_to_try if u]:
         try:
             print(f"  📡 Versuche URL: {url}")

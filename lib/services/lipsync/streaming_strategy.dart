@@ -5,6 +5,7 @@ import 'package:just_audio/just_audio.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'lipsync_strategy.dart';
+import '../firebase_http_headers.dart';
 import 'package:sunriza26/config.dart';
 import 'package:sunriza26/services/env_service.dart';
 import 'package:http/http.dart' as http;
@@ -99,27 +100,14 @@ class StreamingStrategy implements LipsyncStrategy {
   WebSocketChannel? _channel;
   StreamSubscription? _channelSubscription;
   AudioPlayer? _audioPlayer;
-  bool _isConnecting = false;
+  bool _disposed = false;
   StreamingMp3Source? _currentSource;
   int _chunkCount = 0;
   bool _playbackStarted = false;
   int _bytesAccumulated = 0;
   int _activeSeq = 0;
-  bool _useHttpStream = false; // neuer Modus: Audio via HTTP setUrl()
   final bool _clientPlaysAudio =
       true; // Sofortiges Client‑Audio aktiv (parallel zu LiveKit)
-
-  Future<String?> _awaitRoomName({
-    Duration timeout = const Duration(milliseconds: 400),
-  }) async {
-    final start = DateTime.now();
-    while (true) {
-      final rn = LiveKitService().roomName;
-      if (rn != null && rn.isNotEmpty) return rn;
-      if (DateTime.now().difference(start) >= timeout) return null;
-      await Future.delayed(const Duration(milliseconds: 50));
-    }
-  }
 
   final StreamController<VisemeEvent> _visemeController =
       StreamController<VisemeEvent>.broadcast();
@@ -139,28 +127,18 @@ class StreamingStrategy implements LipsyncStrategy {
     // LAZY: Connection erst beim ersten speak() (spart Ressourcen!)
   }
 
-  Future<void> _connect() async {
-    if (_channel != null || _isConnecting) return;
-    _isConnecting = true;
-
-    // Alte Subscription canceln (verhindert Doppel-Events!)
-    await _channelSubscription?.cancel();
-    _channelSubscription = null;
-
-    _audioPlayer = AudioPlayer();
+  void _connect(int seq) {
+    _audioPlayer ??= AudioPlayer();
     _currentSource = StreamingMp3Source();
 
     try {
       final uri = Uri.parse(_orchestratorUrl);
-      _channel = WebSocketChannel.connect(uri);
-
-      // Stream-Listener SOFORT!
-      if (_channel == null) {
-        _isConnecting = false;
-        return;
-      }
-      _channelSubscription = _channel!.stream.listen(
+      final channel = WebSocketChannel.connect(uri);
+      _channel = channel;
+      bool current() => seq == _activeSeq && identical(_channel, channel);
+      _channelSubscription = channel.stream.listen(
         (message) {
+          if (!current()) return;
           debugPrint('📩 WS msg (${message.toString().length} chars)');
           try {
             final data = jsonDecode(message);
@@ -179,8 +157,7 @@ class StreamingStrategy implements LipsyncStrategy {
                 _handleDone();
                 break;
               case 'error':
-                // ignore: avoid_print
-                debugPrint('Lipsync-Anfrage fehlgeschlagen');
+                _abortPlayback();
                 break;
             }
           } catch (e) {
@@ -189,28 +166,21 @@ class StreamingStrategy implements LipsyncStrategy {
           }
         },
         onDone: () {
-          debugPrint('🔌 WS closed (will reconnect on next speak)');
-          _channelSubscription?.cancel();
-          _channelSubscription = null;
-          _channel = null;
-          _isConnecting = false;
+          if (current()) _abortPlayback();
         },
         onError: (e) {
-          debugPrint('❌ WS stream error: $e');
-          _channelSubscription?.cancel();
-          _channelSubscription = null;
-          _channel = null;
-          _isConnecting = false;
+          if (current()) _abortPlayback();
         },
       );
-
-      _isConnecting = false;
-    } catch (e) {
-      debugPrint('❌ WS connect failed: $e');
-      _channel = null;
-      _isConnecting = false;
+    } catch (_) {
+      _abortPlayback();
       rethrow;
     }
+  }
+
+  void _abortPlayback() {
+    unawaited(stop());
+    onPlaybackStateChanged?.call(false);
   }
 
   @override
@@ -232,114 +202,78 @@ class StreamingStrategy implements LipsyncStrategy {
   }
 
   @override
-  Future<void> speak(String text, String voiceId) async {
-    // Kein lokales Playback – nur Steuersignal und PCM-Forwarding
+  Future<void> speak(
+    String text,
+    String voiceId,
+    Map<String, String?> context,
+  ) async {
+    if (_orchestratorUrl != AppConfig.orchestratorUrl ||
+        Uri.parse(_orchestratorUrl).scheme != 'wss') {
+      throw StateError('Unknown speech service');
+    }
+    if (_disposed) return;
+    final seq = ++_activeSeq;
+    _closeWebSocket();
+    _currentSource?.complete();
+    _currentSource?.dispose();
+    _currentSource = null;
+    _chunkCount = 0;
     try {
       await _audioPlayer?.stop();
     } catch (_) {}
+    if (seq != _activeSeq) return;
+    final headers = await firebaseJsonHeaders();
+    if (seq != _activeSeq) return;
     _playbackStarted = false;
     _bytesAccumulated = 0;
-    // Lazy connect on focus/input (deine Anweisung!)
-    if (_channel == null && !_isConnecting) {
-      await _connect();
-    }
+    _connect(seq);
 
-    while (_isConnecting) {
-      await Future.delayed(Duration(milliseconds: 50));
-    }
-
-    if (_channel == null) {
-      debugPrint('❌ WS connection failed');
-      return;
-    }
-
-    // Sicherstellen, dass eine Audioquelle vorhanden ist
-    _currentSource ??= StreamingMp3Source();
-
-    // REMOVED: PCM-Forwarding vom Client zu MuseTalk
-    // → Orchestrator sendet PCM direkt an MuseTalk (effizienter, vermeidet permanente Client-WS)
-
-    // WS: Steuersignal SOFORT senden (nicht blockieren!)
-    _activeSeq += 1;
-    final seq = _activeSeq;
-
-    // Parallel: HTTP Audio starten (nicht warten!)
-    _startHttpAudio(text, voiceId);
-
-    // WS für LiveKit/MuseTalk (erhöhtes Timeout für Cold Start!)
-    final String? lkRoom = await _awaitRoomName(
-      timeout: const Duration(milliseconds: 2000),
-    );
-    if (_channel == null) {
+    // Without LiveKit the signed reply can play directly over this socket.
+    final lkRoom = LiveKitService().roomName;
+    if (seq != _activeSeq || _channel == null) {
       debugPrint('❌ WS not connected');
       return;
     }
     final msg = {
+      ...context,
+      'authorization': headers['Authorization'],
       'type': 'speak',
       'text': text,
       'voice_id': voiceId,
       'seq': seq,
-      'mp3': false,
+      'mp3': true,
       if (lkRoom != null && lkRoom.isNotEmpty) 'room': lkRoom,
       if (lkRoom != null && lkRoom.isNotEmpty) 'pcm': true,
     };
     _channel!.sink.add(jsonEncode(msg));
-
-    return;
+    // Chat replies already went through the server's agent dispatch. A
+    // greeting can still need its own animation alongside the audio stream.
+    if (context['turn_id'] == null && lkRoom != null && lkRoom.isNotEmpty) {
+      unawaited(
+        _speakInRoom({...context, 'text': text, 'room': lkRoom}, headers),
+      );
+    }
   }
 
-  void _startHttpAudio(String text, String voiceId) {
-    // Async - blockiert speak() NICHT!
-    () async {
-      try {
-        final httpBase = AppConfig.orchestratorUrl
-            .replaceFirst('wss://', 'https://')
-            .replaceFirst('ws://', 'http://');
-        final playUrl = httpBase.endsWith('/')
-            ? '${httpBase}tts/stream?voice_id=$voiceId&text=${Uri.encodeComponent(text)}'
-            : '$httpBase/tts/stream?voice_id=$voiceId&text=${Uri.encodeComponent(text)}';
-        await _audioPlayer?.stop();
-        _audioPlayer ??= AudioPlayer();
-        await _audioPlayer!.setUrl(playUrl);
-        await _audioPlayer!.play();
-        debugPrint('✅ HTTP Audio PLAYING (300-700ms)');
-        onPlaybackStateChanged?.call(true);
-
-        // Zusätzlich Orchestrator /speak triggern (BitHuman Lipsync)
-        try {
-          final speakUrl = httpBase.endsWith('/')
-              ? '${httpBase}speak'
-              : '$httpBase/speak';
-          final String? room = await _awaitRoomName(
-            timeout: const Duration(milliseconds: 500),
-          );
-          final payload = <String, dynamic>{
-            'text': text,
-            if (room != null && room.isNotEmpty) 'room': room,
-          };
-          // Fire-and-forget
-          // ignore: unawaited_futures
-          http
-              .post(
-                Uri.parse(speakUrl),
-                headers: {'Content-Type': 'application/json'},
-                body: jsonEncode(payload),
-              )
-              .timeout(const Duration(seconds: 2));
-        } catch (_) {}
-      } catch (e) {
-        debugPrint('HTTP-Audiowiedergabe fehlgeschlagen');
-      }
-    }();
+  Future<void> _speakInRoom(
+    Map<String, String?> payload,
+    Map<String, String> headers,
+  ) async {
+    try {
+      final uri = Uri.parse(
+        _orchestratorUrl,
+      ).replace(scheme: 'https', path: '/speak');
+      await http
+          .post(uri, headers: headers, body: jsonEncode(payload))
+          .timeout(const Duration(seconds: 5));
+    } catch (_) {
+      debugPrint('Lipsync unavailable');
+    }
   }
 
   void _handleAudio(Map<String, dynamic> data) {
     if (!_clientPlaysAudio) {
       return; // Lokales Audio deaktiviert – LiveKit spielt ab
-    }
-    if (_useHttpStream) {
-      // Im HTTP‑Modus kommt kein 'audio' mehr über WS
-      return;
     }
     // Nur aktuelle Sequenz verarbeiten (späte Chunks werden ignoriert)
     final int? seq = data['seq'] is int ? data['seq'] as int : null;
@@ -372,6 +306,7 @@ class StreamingStrategy implements LipsyncStrategy {
   }
 
   Future<void> _startPlayback() async {
+    final seq = _activeSeq;
     // Nur WS‑Modus wird genutzt
     if (_currentSource == null || _audioPlayer == null) {
       debugPrint(
@@ -397,6 +332,7 @@ class StreamingStrategy implements LipsyncStrategy {
         debugPrint('⚠️ Audio session config failed: $e');
       }
 
+      if (seq != _activeSeq) return;
       if (_currentSource == null || _audioPlayer == null) {
         debugPrint('❌ Source/Player null beim Start');
         return;
@@ -409,6 +345,7 @@ class StreamingStrategy implements LipsyncStrategy {
         // Continue - Publisher soll trotzdem starten
       }
 
+      if (seq != _activeSeq) return;
       // Callback: Playback starts! (auch wenn setAudioSource crashed)
       // WICHTIG: Für MuseTalk Publisher
       onPlaybackStateChanged?.call(true);
@@ -419,11 +356,16 @@ class StreamingStrategy implements LipsyncStrategy {
         debugPrint('❌ play() failed: $e');
       }
 
+      if (seq != _activeSeq) return;
       // Nach Playback-Ende Callback setzen und Source schließen
       // Die Source bleibt offen, bis explizit stop()/dispose() aufgerufen wird
       StreamSubscription? psSub;
       psSub = _audioPlayer!.playerStateStream.listen(
         (s) {
+          if (seq != _activeSeq) {
+            psSub?.cancel();
+            return;
+          }
           if (s.processingState == ProcessingState.completed) {
             onPlaybackStateChanged?.call(false);
             try {
@@ -440,12 +382,15 @@ class StreamingStrategy implements LipsyncStrategy {
 
       debugPrint('✅ Playback started (streaming continues)');
     } catch (e) {
-      debugPrint('❌ Playback start error: $e');
+      if (seq != _activeSeq) return;
+      debugPrint('❌ Playback start error: ${e.runtimeType}');
       // Einmaliger Recover: Player neu aufsetzen und erneut versuchen
       try {
         await _audioPlayer?.dispose();
+        if (seq != _activeSeq) return;
         _audioPlayer = AudioPlayer();
         await _audioPlayer!.setAudioSource(_currentSource!);
+        if (seq != _activeSeq) return;
         onPlaybackStateChanged?.call(true);
         await _audioPlayer!.play();
         debugPrint('✅ Playback recovered and started');
@@ -480,8 +425,6 @@ class StreamingStrategy implements LipsyncStrategy {
   }
 
   void _handleDone() {
-    // done ohne Seq oder falsche Seq ignorieren
-    // (Listener ruft diese Methode nur über Schalter; hier keine Seq verfügbar)
     debugPrint('✅ Stream done ($_chunkCount chunks)');
 
     // Falls noch nicht gestartet (sehr kurz), jetzt einmal anstoßen
@@ -490,7 +433,8 @@ class StreamingStrategy implements LipsyncStrategy {
       _startPlayback();
     }
 
-    // Source NICHT hier schließen – warten bis der Player completed meldet
+    // The final buffered bytes stay available for the player's first read.
+    _currentSource?.complete();
 
     // Nicht sofort complete/callback – warte auf tatsächliches Player-Ende
     _playbackStarted = false;
@@ -510,7 +454,6 @@ class StreamingStrategy implements LipsyncStrategy {
       _channelSubscription = null;
       _channel?.sink.close();
       _channel = null;
-      _isConnecting = false;
       debugPrint('🔌 WS closed (scale-down enabled)');
     } catch (e) {
       debugPrint('⚠️ WS close error: $e');
@@ -519,26 +462,30 @@ class StreamingStrategy implements LipsyncStrategy {
 
   @override
   Future<void> stop() async {
+    ++_activeSeq;
     try {
       _channel?.sink.add(jsonEncode({'type': 'stop'}));
     } catch (_) {}
-    try {
-      await _audioPlayer?.stop();
-    } catch (_) {}
-    _useHttpStream = false;
-    // WebSocket schließen
+    // Detach the old channel synchronously, before another utterance can start.
     _closeWebSocket();
     // Source sauber schließen und disposen
     try {
       _currentSource?.complete();
       _currentSource?.dispose();
+      _currentSource = null;
     } catch (_) {}
     _chunkCount = 0;
     _bytesAccumulated = 0;
+    _playbackStarted = false;
+    try {
+      await _audioPlayer?.stop();
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    ++_activeSeq;
     _channelSubscription?.cancel();
     _channel?.sink.close();
     // Source explizit disposen

@@ -25,7 +25,7 @@ class LiveKitService {
   // Beobachtbarer Remote-Video-Track (für Rendering)
   final ValueNotifier<lk.VideoTrack?> remoteVideo =
       ValueNotifier<lk.VideoTrack?>(null);
-  
+
   // Voice Activity Detection: Audio Level State
   final ValueNotifier<bool> isSpeaking = ValueNotifier<bool>(false);
   final ValueNotifier<double> audioLevel = ValueNotifier<double>(0.0);
@@ -81,40 +81,40 @@ class LiveKitService {
     // Listener erstellen und Events relayn + Tracks beobachten
     final lis = roomObj.createListener();
     lis.on<lk.RoomEvent>((e) => _events.add(e));
-    
+
     // DEBUG: Participant Connected
     lis.on<lk.ParticipantConnectedEvent>((e) {
-      debugPrint('👤 PARTICIPANT CONNECTED: ${e.participant.identity}');
+      debugPrint('Participant connected');
     });
-    
+
     // DEBUG: Track Published
     lis.on<lk.TrackPublishedEvent>((e) {
-      debugPrint('📹 TRACK PUBLISHED: ${e.publication.kind} from ${e.participant.identity}');
+      debugPrint('Track published: ${e.publication.kind}');
     });
-    
+
     // DEBUG: Track Subscribed
     lis.on<lk.TrackSubscribedEvent>((e) {
-      debugPrint('✅ TRACK SUBSCRIBED: ${e.track.kind} from ${e.participant.identity}');
+      debugPrint('Track subscribed: ${e.track.kind}');
       final t = e.track;
       if (t is lk.RemoteVideoTrack) {
         debugPrint('🎬 REMOTE VIDEO TRACK SET!');
         remoteVideo.value = t;
       }
     });
-    
+
     lis.on<lk.TrackUnsubscribedEvent>((e) {
       debugPrint('❌ TRACK UNSUBSCRIBED: ${e.track.kind}');
       if (remoteVideo.value == e.track) {
         remoteVideo.value = null;
       }
     });
-    
+
     lis.on<lk.ParticipantDisconnectedEvent>((e) {
-      debugPrint('👋 PARTICIPANT DISCONNECTED: ${e.participant.identity}');
+      debugPrint('Participant disconnected');
       // Wenn der Publisher geht, Video-Track zurücksetzen
       remoteVideo.value = null;
     });
-    
+
     // Voice Activity Detection: DEAKTIVIERT - Manuelles Mikrofon nur
     // lis.on<lk.LocalTrackPublishedEvent>((e) {
     //   if (e.publication.kind == lk.TrackType.AUDIO) {
@@ -150,7 +150,9 @@ class LiveKitService {
               adaptiveStream: true,
               dynacast: true,
               defaultAudioPublishOptions: lk.AudioPublishOptions(dtx: true),
-              defaultVideoPublishOptions: lk.VideoPublishOptions(simulcast: true),
+              defaultVideoPublishOptions: lk.VideoPublishOptions(
+                simulcast: true,
+              ),
             ),
           );
           final lis2 = nr.createListener();
@@ -175,19 +177,20 @@ class LiveKitService {
           connected.value = true;
           connectionStatus.value = 'connected';
           _reconnectAttempts = 0;
-          
+
           // MIKROFON DEAKTIVIERT bei Reconnect - wird manuell aktiviert
           try {
             await nr.localParticipant?.setMicrophoneEnabled(false);
-            debugPrint('🎤 Microphone DISABLED after reconnect (manual activation only)');
+            debugPrint(
+              '🎤 Microphone DISABLED after reconnect (manual activation only)',
+            );
           } catch (_) {}
-
         } catch (_) {}
       });
     });
 
     try {
-      debugPrint('🔌 LiveKit connecting to: $serverUrl (room: $room)');
+      debugPrint('LiveKit connecting');
       await roomObj.connect(
         serverUrl,
         token,
@@ -198,19 +201,21 @@ class LiveKitService {
       connected.value = true;
       connectionStatus.value = 'connected';
       _reconnectAttempts = 0;
-      
+
       // MIKROFON DEAKTIVIERT by default - wird manuell aktiviert beim Recording
       try {
         await roomObj.localParticipant?.setMicrophoneEnabled(false);
-        debugPrint('🎤 Microphone DISABLED by default (manual activation only)');
+        debugPrint(
+          '🎤 Microphone DISABLED by default (manual activation only)',
+        );
       } catch (e) {
-        debugPrint('⚠️ Could not disable microphone: $e');
+        debugPrint('Could not disable microphone (${e.runtimeType})');
       }
-      
-      debugPrint('✅ LiveKit CONNECTED to room: $room');
+
+      debugPrint('LiveKit connected');
       return true;
     } catch (e) {
-      debugPrint('❌ LiveKit connection FAILED: $e');
+      debugPrint('LiveKit connection failed (${e.runtimeType})');
       try {
         await roomObj.dispose();
       } catch (_) {}
@@ -250,24 +255,24 @@ class LiveKitService {
   }
 
   // Voice Activity Detection DEAKTIVIERT - nur manuelles Mikrofon
-  // 
+  //
   // /// Setup Audio Level Monitoring for Voice Activity Detection
   // void _setupAudioLevelMonitoring(lk.Room room) {
   //   _vadTimer?.cancel();
-  //   
+  //
   //   // Monitor local participant audio level stream für Voice Activity Detection
   //   // VAD threshold: -40dB, silence timeout: 3s wie bithumanProd
   //   const vadThreshold = 0.01; // ~-40dB in linear scale (0.0-1.0)
   //   const silenceTimeout = Duration(seconds: 3);
   //   DateTime? lastSpeechTime;
-  //   
+  //
   //   _vadTimer = Timer.periodic(const Duration(milliseconds: 200), (timer) {
   //     final localParticipant = room.localParticipant;
   //     if (localParticipant == null) {
   //       isSpeaking.value = false;
   //       return;
   //     }
-  //     
+  //
   //     // Check if microphone is enabled
   //     final isMicEnabled = localParticipant.isMicrophoneEnabled();
   //     if (!isMicEnabled) {
@@ -275,12 +280,12 @@ class LiveKitService {
   //       audioLevel.value = 0.0;
   //       return;
   //     }
-  //     
+  //
   //     // Get audio level from participant (0.0-1.0)
   //     // LiveKit Participant hat audioLevel Property das automatisch gemessen wird
   //     final level = localParticipant.audioLevel;
   //     audioLevel.value = level;
-  //     
+  //
   //     // Voice Activity Detection mit threshold
   //     if (level > vadThreshold) {
   //       isSpeaking.value = true;

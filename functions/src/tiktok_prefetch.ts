@@ -1,5 +1,7 @@
 import { onRequest } from "firebase-functions/v2/https";
 import * as admin from "firebase-admin";
+import {verifiedToken} from "./avatarHttpAccess";
+import {validMediaId} from "./mediaPricing";
 
 if (!admin.apps.length) {
   admin.initializeApp();
@@ -8,18 +10,28 @@ const db = admin.firestore();
 
 export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region: "us-central1" }, async (req, res) => {
   try {
-    const avatarId = (req.query.avatarId as string) || "";
-    const profileUrl = (req.query.profileUrl as string) || "";
-    const limit = Math.max(1, Math.min(20, parseInt((req.query.limit as string) || "10", 10)));
-    console.log(`[tiktokPrefetch] avatarId=${avatarId} limit=${limit} profileUrl=${profileUrl}`);
-    if (!avatarId || !profileUrl) {
-      res.status(400).json({ error: "Missing avatarId or profileUrl" });
+    const caller = await verifiedToken(req, res);
+    if (!caller) return;
+    const {avatarId, profileUrl} = req.query;
+    const requested = Number(req.query.limit ?? 10);
+    const limit = Number.isSafeInteger(requested) ? Math.max(1, Math.min(20, requested)) : 10;
+    if (!validMediaId(avatarId) || typeof profileUrl !== 'string' ||
+        !/^https:\/\/(?:www\.)?tiktok\.com\/@[\w.]+\/?$/.test(profileUrl)) {
+      res.sendStatus(400);
+      return;
+    }
+    const root = db.collection('avatars').doc(avatarId);
+    const erasure = db.doc('accountErasures/'+caller.uid);
+    const target = root.collection('social_accounts').doc('tiktok');
+    const [avatar, deleted, initial] = await db.getAll(root, erasure, target);
+    if (avatar.get('userId') !== caller.uid || avatar.get('deleting') || deleted.exists) {
+      res.sendStatus(403);
       return;
     }
     const ua =
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
     // Normalize URL (TikTok mag den Slash am Ende)
-    const normalized = profileUrl.endsWith("/") ? profileUrl : profileUrl + "/";
+    const normalized = 'https://www.tiktok.com/' + profileUrl.split('/')[3] + '/';
     const r = await fetch(normalized, {
       headers: {
         "User-Agent": ua,
@@ -27,8 +39,9 @@ export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region
         "Accept-Language": "en-US,en;q=0.9",
         Referer: "https://www.tiktok.com/",
       },
-      redirect: "follow",
+      redirect: "error", signal: AbortSignal.timeout(10000),
     } as any);
+    if (!r.ok) throw Error('Profile unavailable');
     const html = await r.text();
     const found: string[] = [];
     const seen = new Set<string>();
@@ -39,7 +52,6 @@ export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region
         const state = JSON.parse(mJson[1]);
         const itemModule = state?.ItemModule || {};
         const ids = Object.keys(itemModule);
-        console.log(`[tiktokPrefetch] SIGI_STATE items=${ids.length}`);
         for (const id of ids) {
           const item = itemModule[id];
           const author =
@@ -47,7 +59,7 @@ export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region
             item?.authorName ||
             item?.authorUniqueId ||
             "";
-          if (author && id) {
+          if (typeof author==='string' && /^[\w.]+$/.test(author) && /^\d+$/.test(id)) {
             const url = `https://www.tiktok.com/@${author}/video/${id}`;
             if (!seen.has(url)) {
               seen.add(url);
@@ -62,7 +74,7 @@ export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region
     }
     // Fallback: regex video urls
     if (found.length < limit) {
-      const re = /https:\/\/www\.tiktok\.com\/@[^\/\s]+\/video\/(\d+)/g;
+      const re = /https:\/\/www\.tiktok\.com\/@[\w.]+\/video\/(\d+)/g;
       let m: RegExpExecArray | null;
       while ((m = re.exec(html)) !== null) {
         const url = m[0];
@@ -72,11 +84,10 @@ export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region
         }
         if (found.length >= limit) break;
       }
-      console.log(`[tiktokPrefetch] regex found=${found.length}`);
     }
     // Additional fallback: relative links like /@user/video/123
     if (found.length < limit) {
-      const reRel = /\/@[^\/\s]+\/video\/(\d+)/g;
+      const reRel = /\/@[\w.]+\/video\/(\d+)/g;
       let m: RegExpExecArray | null;
       while ((m = reRel.exec(html)) !== null) {
         const url = `https://www.tiktok.com${m[0]}`;
@@ -86,7 +97,6 @@ export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region
         }
         if (found.length >= limit) break;
       }
-      console.log(`[tiktokPrefetch] relative found total=${found.length}`);
     }
     // Validate via TikTok oEmbed and keep only embeddable URLs
     const validated: string[] = [];
@@ -95,6 +105,7 @@ export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region
       try {
         const resp = await fetch(`https://www.tiktok.com/oembed?url=${encodeURIComponent(url)}`, {
           headers: { "User-Agent": ua, Accept: "application/json" },
+          redirect: "error", signal: AbortSignal.timeout(10000),
         });
         if (resp.ok) {
           validated.push(url);
@@ -104,26 +115,22 @@ export const tiktokPrefetch = onRequest({ cors: true, timeoutSeconds: 60, region
       }
     }
     const manualUrls = validated.slice(0, limit);
-    console.log(`[tiktokPrefetch] validated=${manualUrls.length}`);
-    await db
-      .collection("avatars")
-      .doc(avatarId)
-      .collection("social_accounts")
-      .doc("tiktok")
-      .set(
-        {
-          providerName: "TikTok",
-          profileUrl,
-          manualUrls,
-          connected: true,
-          updatedAt: Date.now(),
-        },
-        { merge: true }
-      );
+    if (!manualUrls.length) { res.sendStatus(422); return; }
+    const saved = await db.runTransaction(async tx => {
+      const [owner, disabled, current] = await tx.getAll(root, erasure, target);
+      if (disabled.exists || owner.get('userId') !== caller.uid || owner.get('deleting') ||
+          current.exists !== initial.exists ||
+          (current.exists && !current.updateTime!.isEqual(initial.updateTime!))) return false;
+      tx.set(target, {providerName:'TikTok', profileUrl, manualUrls,
+        connected:true, updatedAt:Date.now()}, {merge:true});
+      tx.set(root.collection('social_updates').doc('current'),{revision:admin.firestore.FieldValue.serverTimestamp()});
+      return true;
+    });
+    if (!saved) { res.sendStatus(409); return; }
     // Browser/Client cacht Embeds selbst.
     res.json({ urlsCount: manualUrls.length, urls: manualUrls });
-  } catch (e: any) {
-    res.status(500).json({ error: e?.message || "prefetch failed" });
+  } catch {
+    res.status(500).json({ error: "prefetch failed" });
   }
 });
 

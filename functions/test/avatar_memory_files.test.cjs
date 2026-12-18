@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const admin = require('firebase-admin');
 const {Pinecone} = require('@pinecone-database/pinecone');
 const {PineconeService} = require('../lib/pinecone_service');
-const {manageAvatarMemoryFiles, fileChunks} = require('../lib/avatarMemoryFiles');
+const {manageAvatarMemoryFiles, fileChunks, importSettings} = require('../lib/avatarMemoryFiles');
 const {visibleAvatarMemory, memorySourceId} = require('../lib/memorySourceVisibility');
 
 for (const key of ['FIRESTORE_EMULATOR_HOST', 'FIREBASE_STORAGE_EMULATOR_HOST']) {
@@ -98,6 +98,93 @@ test('retry keeps the confirmed file revision, and confirmed removal cleans hist
 test('file chunking merges the final overlap once, including Unicode text', () => {
   const text = '🎵'.repeat(2050);
   assert.deepEqual(fileChunks(text, {size:500, overlap:100, minimum:200}), [text]);
+  const many='🎵'.repeat(5_000_000);
+  const settings=importSettings({target_tokens:500,overlap:200,min_chunk_tokens:1});
+  const parts=fileChunks(many,settings);
+  assert.ok(parts.length<=5120);
+  assert.equal(parts[0].length,4000);
+  assert.equal(parts[0]+parts.slice(1).map(value=>value.slice(1600)).join(''),many);
+  assert.throws(()=>fileChunks('a'+many,settings),{code:'resource-exhausted'});
+  for (const invalid of [{overlap:201},{overlap:500},{size:199},{size:2001},{minimum:501},{minimum:1.5}]) {
+    assert.throws(()=>fileChunks('x',{...settings,...invalid}),{code:'invalid-argument'});
+  }
+});
+
+test('a late profile upload cannot replace the new text or publish an older revision', {timeout:20000}, async t=>{
+  process.env.PINECONE_API_KEY='local-fixture';
+  const db=admin.firestore(), avatar=db.collection('avatars').doc(), uid='profile-'+avatar.id;
+  const file=admin.storage().bucket().file('avatars/'+avatar.id+'/texts/profile.txt');
+  await db.doc('ownerStorage/'+uid).set({initialized:true});
+  await avatar.set({userId:uid, firstName:'old', birthDate:Date.UTC(2001,0,1,23)});
+  const sync=()=>manageAvatarMemoryFiles.run({auth:{uid},data:{
+    avatarId:avatar.id, action:'syncAll', profileDateOffsets:[60,0],
+  }});
+  const embedded=[];
+  t.mock.method(PineconeService.prototype,'generateTextEmbeddings',async texts=>{
+    embedded.push(...texts);
+    return texts.map(()=>[1,2]);
+  });
+  t.mock.method(PineconeService.prototype,'memoryNamespace',async()=>({upsert:async()=>{}}));
+  const prototype=Object.getPrototypeOf(file), save=prototype.save, metadata=prototype.getMetadata;
+  let release, enter;
+  const pause=new Promise(resolve=>{release=resolve;});
+  const started=new Promise(resolve=>{enter=resolve;});
+  t.after(release);
+  let first=true;
+  t.mock.method(prototype,'getMetadata',async function (...args) {
+    if (first && this.name===file.name) {
+      first=false;
+      enter();
+      await pause;
+    }
+    return metadata.apply(this,args);
+  });
+  t.mock.method(prototype,'save',async function (bytes,options) {
+    assert.ok(options.metadata.metadata.storageToken);
+    assert.equal(options.preconditionOpts.ifGenerationMatch,0);
+    assert.ok(bytes.toString().startsWith('Name: new'));
+    return save.call(this,bytes,options);
+  });
+  const old=sync();
+  await Promise.race([started,old]);
+  await avatar.update({firstName:'new'});
+  try {await sync();} finally {release();}
+  await assert.rejects(old,{code:'aborted'});
+  const expected='Name: new\nGeburtsdatum: 02.01.2001';
+  assert.equal((await file.download())[0].toString(),expected);
+  await sync();
+  assert.deepEqual(embedded,[expected]);
+  assert.equal((await avatar.collection('imports').get()).size,0);
+});
+
+test('a concurrent transfer cannot start while the prior profile is in flight, then retries cleanly',async t=>{
+  process.env.PINECONE_API_KEY='local-fixture';
+  const db=admin.firestore(), avatar=db.collection('avatars').doc(), uid='profile-'+avatar.id;
+  const file=admin.storage().bucket().file('avatars/'+avatar.id+'/texts/profile.txt');
+  await db.doc('ownerStorage/'+uid).set({initialized:true});
+  await avatar.set({userId:uid, firstName:'old'});
+  const sync=()=>manageAvatarMemoryFiles.run({auth:{uid},data:{
+    avatarId:avatar.id, action:'syncAll', profileDateOffsets:[0,0],
+  }});
+  const embedded=[];
+  t.mock.method(PineconeService.prototype,'generateTextEmbeddings',async texts=>{
+    embedded.push(...texts);
+    return texts.map(()=>[1,2]);
+  });
+  t.mock.method(PineconeService.prototype,'memoryNamespace',async()=>({upsert:async()=>{}}));
+  const prototype=Object.getPrototypeOf(file), save=prototype.save;
+  t.mock.method(prototype,'save',async function(bytes,options) {
+    if (bytes.toString()==='Name: old') {
+      await avatar.update({firstName:'new'});
+      await assert.rejects(sync(),{code:'aborted'});
+    } else assert.notEqual(options.preconditionOpts.ifGenerationMatch,0);
+    return save.call(this,bytes,options);
+  });
+  await assert.rejects(sync(),{code:'aborted'});
+  await sync();
+  assert.equal((await file.download())[0].toString(),'Name: new');
+  assert.deepEqual(embedded,['Name: new']);
+  assert.equal((await avatar.collection('imports').get()).size,0);
 });
 
 test('published profile retries failed cleanup without embedding and keeps newer revisions safe', {timeout:20000}, async t => {

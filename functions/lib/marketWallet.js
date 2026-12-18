@@ -37,6 +37,7 @@ exports.consentText = exports.consentVersion = exports.mediaCommissionBps = expo
 exports.earnedBalance = earnedBalance;
 exports.debitWallet = debitWallet;
 exports.postSellerFunds = postSellerFunds;
+exports.refundServiceFunds = refundServiceFunds;
 exports.mediaCommission = mediaCommission;
 exports.bookMediaSale = bookMediaSale;
 exports.digitalConsent = digitalConsent;
@@ -82,6 +83,18 @@ function postSellerFunds(profile, cents, earned = 0) {
             redeemableCredits,
             sellerDebtCents: Math.max(0, -available),
         },
+    };
+}
+// Refund purchased credit in full. Only the earned part can offset a
+// seller liability created between the debit and the failed generation.
+function refundServiceFunds(profile, amount, earned) {
+    if (!profile || !Number.isSafeInteger(amount) || !Number.isSafeInteger(earned) ||
+        amount <= 0 || earned < 0 || earned > amount)
+        throw Error('Invalid service refund');
+    const settled = postSellerFunds(profile, earned);
+    return {
+        ...settled.changes,
+        ...(0, centWallet_1.walletChanges)(profile, { credits: amount - earned + settled.walletDelta, creditsSpent: -amount }),
     };
 }
 exports.mediaMinimumFeeCents = 7;

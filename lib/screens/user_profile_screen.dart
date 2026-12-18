@@ -61,6 +61,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   DateTime? _selectedDob;
   Object? _photoOperation;
   ImageProvider? _localPhoto;
+  String? _uploadedPhotoUrl;
   ModalRoute<dynamic>? _photoDialog;
 
   void _dismissPhotoDialog() {
@@ -78,6 +79,10 @@ class _UserProfileScreenState extends State<UserProfileScreen>
   void _showProfilePhoto(String? url) {
     if (_profileImageUrl == url) return;
     _profileImageUrl = url;
+    if (url != null && url == _uploadedPhotoUrl && _localPhoto != null) {
+      _portrait = _localPhoto;
+      return;
+    }
     _portrait = null;
     if (url == null || url.isEmpty) return;
     final user = _auth.currentUser;
@@ -142,6 +147,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       _loadFailed = true;
       _photoOperation = null;
       _localPhoto = null;
+      _uploadedPhotoUrl = null;
       _confirmedFields = {};
       _savingFields = null;
     });
@@ -198,7 +204,8 @@ class _UserProfileScreenState extends State<UserProfileScreen>
         _sellerProfile = Map<String, dynamic>.from(data);
         _connectionLabels = sellerConnectionLabels(data);
         _confirmedFields = {
-          for (final key in [..._textFields.keys, 'dob']) key: data[key],
+          for (final key in _textFields.keys) key: data[key],
+          'dob': UserService.localBirthdayMillis(data),
         };
         _syncFields();
         _showProfilePhoto(updated.profileImageUrl);
@@ -250,8 +257,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
       await fns.httpsCallable('refreshSellerStatus').call();
     } catch (e) {
-      // still silently ignore; UI aktualisiert sich über Live-Listener
-      debugPrint('refreshStripeStatus error: $e');
+      debugPrint('refreshStripeStatus error: ${e.runtimeType}');
     }
   }
 
@@ -301,6 +307,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       if (!mounted || !isCurrent()) return null;
 
       final cropController = cyi.CropController();
+      var cropping = false;
       Uint8List? result;
 
       await showDialog(
@@ -316,8 +323,8 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
           ),
-          child: LayoutBuilder(
-            builder: (dCtx, _) {
+          child: StatefulBuilder(
+            builder: (dCtx, updateDialog) {
               _photoDialog = ModalRoute.of(dCtx);
               final sz = MediaQuery.of(dCtx).size;
               final double dlgW = (sz.width * 0.9).clamp(320.0, 900.0);
@@ -336,6 +343,10 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                         baseColor: Colors.black,
                         maskColor: Colors.black38,
                         onCropped: (cropped) {
+                          if (!dCtx.mounted ||
+                              ModalRoute.of(dCtx)?.isCurrent != true) {
+                            return;
+                          }
                           try {
                             final dynamic any = cropped; // API-kompatibel
                             if (any is Uint8List) {
@@ -346,6 +357,10 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                               result = any.bytes as Uint8List?;
                             }
                           } catch (_) {}
+                          if (result == null) {
+                            updateDialog(() => cropping = false);
+                            return;
+                          }
                           Navigator.pop(ctx);
                         },
                       ),
@@ -392,7 +407,17 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                           const SizedBox(width: 12),
                           Expanded(
                             child: ElevatedButton(
-                              onPressed: () => cropController.crop(),
+                              onPressed: cropping
+                                  ? null
+                                  : () {
+                                      if (cropping) return;
+                                      updateDialog(() => cropping = true);
+                                      try {
+                                        cropController.crop();
+                                      } catch (_) {
+                                        updateDialog(() => cropping = false);
+                                      }
+                                    },
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: Colors.transparent,
                                 shadowColor: Colors.transparent,
@@ -487,6 +512,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       effectiveBytes = Uint8List.fromList(img.encodeJpg(resized, quality: 95));
 
       final cropController = cyi.CropController();
+      var cropping = false;
       Uint8List? result;
 
       if (!mounted) return null;
@@ -503,8 +529,8 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
           ),
-          child: LayoutBuilder(
-            builder: (dCtx, _) {
+          child: StatefulBuilder(
+            builder: (dCtx, updateDialog) {
               _photoDialog = ModalRoute.of(dCtx);
               final sz = MediaQuery.of(dCtx).size;
               final double dlgW = (sz.width * 0.9).clamp(320.0, 900.0);
@@ -523,6 +549,10 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                         baseColor: Colors.black,
                         maskColor: Colors.black38,
                         onCropped: (cropped) {
+                          if (!dCtx.mounted ||
+                              ModalRoute.of(dCtx)?.isCurrent != true) {
+                            return;
+                          }
                           try {
                             final dynamic any = cropped;
                             if (any is Uint8List) {
@@ -533,6 +563,10 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                               result = any.bytes as Uint8List?;
                             }
                           } catch (_) {}
+                          if (result == null) {
+                            updateDialog(() => cropping = false);
+                            return;
+                          }
                           Navigator.pop(ctx);
                         },
                       ),
@@ -579,7 +613,17 @@ class _UserProfileScreenState extends State<UserProfileScreen>
                           const SizedBox(width: 12),
                           Expanded(
                             child: ElevatedButton(
-                              onPressed: () => cropController.crop(),
+                              onPressed: cropping
+                                  ? null
+                                  : () {
+                                      if (cropping) return;
+                                      updateDialog(() => cropping = true);
+                                      try {
+                                        cropController.crop();
+                                      } catch (_) {
+                                        updateDialog(() => cropping = false);
+                                      }
+                                    },
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: Colors.transparent,
                                 shadowColor: Colors.transparent,
@@ -671,6 +715,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       return;
     }
     final operation = Object();
+    final previousUrl = _profileImageUrl;
     setState(() => _photoOperation = operation);
     bool current() =>
         mounted &&
@@ -753,11 +798,19 @@ class _UserProfileScreenState extends State<UserProfileScreen>
         setState(() => _localPhoto = FileImage(croppedFile!));
       }
       await _userService.saveCroppedProfilePhoto(
+        previousUrl: previousUrl,
         file: croppedFile,
         bytes: croppedBytes,
         isCurrent: current,
+        onUploaded: (url) => _uploadedPhotoUrl = url,
       );
       if (!mounted || !current()) return;
+      // The confirmed snapshot may arrive on either side of the write result.
+      if (_uploadedPhotoUrl != null &&
+          (_profileImageUrl == previousUrl ||
+              _profileImageUrl == _uploadedPhotoUrl)) {
+        _showProfilePhoto(_uploadedPhotoUrl);
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -765,15 +818,20 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           ),
         ),
       );
-    } catch (error) {
+    } catch (_) {
       if (!mounted || !current()) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Fehler beim Upload: $error')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            context.read<LocalizationService>().t('errorUploadFailed'),
+          ),
+        ),
+      );
     } finally {
       if (mounted && identical(_photoOperation, operation)) {
         setState(() {
           _localPhoto = null;
+          _uploadedPhotoUrl = null;
           _photoOperation = null;
           _photoDialog = null;
         });
@@ -1179,42 +1237,80 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           const SizedBox(height: 8),
           // Verbunden: Option zum Trennen (mit Bestätigung)
           OutlinedButton(
-            onPressed: _profile == null
+            onPressed:
+                _openingConnect ||
+                    _profile?.stripeConnectAccountId?.isNotEmpty != true
                 ? null
                 : () async {
-                    final ok = await showDialog<bool>(
-                      context: context,
-                      builder: (ctx) => AlertDialog(
-                        title: const Text('Verbindung trennen'),
-                        content: const Text(
-                          'Willst du das Verkäufer‑Konto wirklich trennen?',
+                    final owner = ownerLoginFor(_auth.currentUser, _auth);
+                    final account = _profile?.stripeConnectAccountId;
+                    if (_openingConnect ||
+                        owner == null ||
+                        _profile?.uid != owner.uid ||
+                        account == null) {
+                      return;
+                    }
+                    bool current() =>
+                        mounted &&
+                        ownerLoginFor(_auth.currentUser, _auth) == owner &&
+                        _profile?.uid == owner.uid &&
+                        _profile?.stripeConnectAccountId == account;
+                    final loc = context.read<LocalizationService>();
+                    setState(() => _openingConnect = true);
+                    try {
+                      final fn = FirebaseFunctions.instanceFor(
+                        region: 'us-central1',
+                      ).httpsCallable('disconnectSellerAccount');
+                      final preview = await fn.call({
+                        'previewAccountId': account,
+                        'expectedUserId': owner.uid,
+                      });
+                      if (!mounted || !current()) return;
+                      final action = preview.data['action'];
+                      if (action != 'unlink' && action != 'delete') return;
+                      final delete = action == 'delete';
+                      final ok = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: Text(
+                            loc.t(
+                              delete
+                                  ? 'seller.deleteAccountPrompt'
+                                  : 'seller.unlinkPrompt',
+                            ),
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: Text(loc.t('buttons.cancel')),
+                            ),
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: Text(
+                                loc.t(
+                                  delete
+                                      ? 'avatars.details.delete'
+                                      : 'seller.unlink',
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx, false),
-                            child: const Text('Abbrechen'),
-                          ),
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx, true),
-                            child: const Text('Trennen'),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (ok == true) {
-                      try {
-                        final fns = FirebaseFunctions.instanceFor(
-                          region: 'us-central1',
-                        );
-                        await fns
-                            .httpsCallable('disconnectSellerAccount')
-                            .call();
-                      } catch (e) {
-                        if (!mounted) return;
-                        ScaffoldMessenger.of(
-                          context,
-                        ).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+                      );
+                      if (ok == true && current()) {
+                        await fn.call({
+                          'accountId': account,
+                          'expectedUserId': owner.uid,
+                          'confirmation': action,
+                        });
                       }
+                    } catch (_) {
+                      if (!mounted || !current()) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text(loc.t('training.failed'))),
+                      );
+                    } finally {
+                      if (mounted) setState(() => _openingConnect = false);
                     }
                   },
             style: OutlinedButton.styleFrom(
@@ -1222,7 +1318,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
               foregroundColor: Colors.white70,
               padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
             ),
-            child: const Text('Verkäufer‑Konto trennen'),
+            child: Text(_label('seller.unlink')),
           ),
           const SizedBox(height: 8),
           TextButton.icon(
@@ -1257,6 +1353,12 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
   Future<void> _manageStripeConnect() async {
     if (_openingConnect) return;
+    final owner = ownerLoginFor(_auth.currentUser, _auth);
+    if (owner == null || _profile?.uid != owner.uid) return;
+    bool current() =>
+        mounted &&
+        ownerLoginFor(_auth.currentUser, _auth) == owner &&
+        _profile?.uid == owner.uid;
     setState(() => _openingConnect = true);
     try {
       final user = _auth.currentUser;
@@ -1274,7 +1376,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
           profile,
           onboarding: true,
         );
-        if (saved != true || !mounted || _auth.currentUser?.uid != user.uid) {
+        if (saved != true || !mounted || !current()) {
           return;
         }
       }
@@ -1298,7 +1400,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
               true) {
         return;
       }
-      if (!mounted || _auth.currentUser?.uid != user.uid) {
+      if (!mounted || !current()) {
         return;
       }
 
@@ -1315,7 +1417,7 @@ class _UserProfileScreenState extends State<UserProfileScreen>
       });
 
       final data = Map<String, dynamic>.from(res.data as Map);
-      if (!mounted || _auth.currentUser?.uid != user.uid) {
+      if (!mounted || !current()) {
         return;
       }
       if (data['status'] == 'active' ||
@@ -1337,7 +1439,9 @@ class _UserProfileScreenState extends State<UserProfileScreen>
 
       // 3) Onboarding im externen Browser öffnen
       final uri = Uri.parse(url);
-      if (await canLaunchUrl(uri)) {
+      final canOpen = await canLaunchUrl(uri);
+      if (!mounted || !current()) return;
+      if (canOpen) {
         _pendingStripeRefresh = true;
         await launchUrl(
           uri,
@@ -1346,13 +1450,13 @@ class _UserProfileScreenState extends State<UserProfileScreen>
         );
       } else {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Link kann nicht geöffnet werden: $url')),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(_label('auth.errorDefault'))));
         }
       }
     } on FirebaseFunctionsException catch (e) {
-      if (!mounted) return;
+      if (!mounted || !current()) return;
       String msg = e.message ?? 'Unbekannter Fehler';
       if (e.code == 'failed-precondition' &&
           (msg.contains('Stripe Secret Key') || msg.contains('Webhook'))) {
@@ -1362,16 +1466,16 @@ class _UserProfileScreenState extends State<UserProfileScreen>
         msg = 'Bitte erst anmelden, um Stripe Connect zu starten.';
       } else if (e.details is Map && e.details['reason'] == 'email_changed') {
         await _auth.currentUser?.reload();
-        if (!mounted) return;
+        if (!mounted || !current()) return;
       }
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('Fehler: $msg')));
-    } catch (e) {
-      if (!mounted) return;
+    } catch (_) {
+      if (!mounted || !current()) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('Fehler: $e')));
+      ).showSnackBar(SnackBar(content: Text(_label('auth.errorDefault'))));
     } finally {
       if (mounted) setState(() => _openingConnect = false);
     }
@@ -1449,16 +1553,36 @@ class _UserProfileScreenState extends State<UserProfileScreen>
     );
   }
 
+  bool _openingDashboard = false;
   Future<void> _openStripeDashboard() async {
+    final owner = ownerLoginFor(_auth.currentUser, _auth);
+    final connected = _profile?.stripeConnectAccountId;
+    if (_openingDashboard ||
+        owner == null ||
+        _profile?.uid != owner.uid ||
+        connected == null ||
+        connected.isEmpty) {
+      return;
+    }
+    bool current() =>
+        mounted &&
+        _profile?.uid == owner.uid &&
+        _profile?.stripeConnectAccountId == connected &&
+        ownerLoginFor(_auth.currentUser, _auth) == owner;
+    _openingDashboard = true;
     try {
       final fns = FirebaseFunctions.instanceFor(region: 'us-central1');
       final fn = fns.httpsCallable('createSellerDashboardLink');
-      final res = await fn.call();
+      final res = await fn.call({
+        'expectedUserId': owner.uid,
+        'expectedAccountId': connected,
+      });
+      if (!current()) return;
       final data = Map<String, dynamic>.from(res.data as Map);
       final url = data['url'] as String?;
       if (url == null || url.isEmpty) return;
       final uri = Uri.parse(url);
-      if (await canLaunchUrl(uri)) {
+      if (await canLaunchUrl(uri) && current()) {
         await launchUrl(
           uri,
           mode: LaunchMode.externalApplication,
@@ -1466,10 +1590,16 @@ class _UserProfileScreenState extends State<UserProfileScreen>
         );
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || !current()) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Dashboard-Link fehlgeschlagen: $e')),
+        SnackBar(
+          content: Text(
+            context.read<LocalizationService>().t('auth.errorDefault'),
+          ),
+        ),
       );
+    } finally {
+      _openingDashboard = false;
     }
   }
 

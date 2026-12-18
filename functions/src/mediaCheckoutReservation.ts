@@ -25,6 +25,53 @@ const db = () => admin.firestore();
 export const orderRef = (key: string) => db().collection('mediaCheckoutOrders').doc(key);
 const slotRef = (uid: string, key: string) => db().collection('mediaCheckoutReservations').doc(mediaKey([uid, key]));
 
+// Older single-item orders have neither status flag until they settle. A
+// comparison against false would miss exactly those still payable orders.
+export async function openBuyerCheckouts(uid:string,tx?:FirebaseFirestore.Transaction) {
+  const single=db().collection('mediaCheckoutOrders').where('userId','==',uid)
+    .select('expired','fulfilled','expires','sessionId','stripeAccount');
+  const carts=db().collection('campaignMediaOrders').where('uid','==',uid)
+    .where('method','==','stripe').where('state','==','open')
+    .select('expires','session','stripeAccount');
+  const [orders,baskets]=await Promise.all([tx?tx.get(single):single.get(),tx?tx.get(carts):carts.get()]);
+  return [...orders.docs.filter(row=>!row.get('expired')&&!row.get('fulfilled')),...baskets.docs];
+}
+
+// A failed staging request or lost provider response may leave no webhook.
+// Reconcile strictly after expiry, without creating, cancelling or capturing.
+export async function checkExpiredBuyerCheckouts(uid:string,client:StripeClient) {
+  for(const row of await openBuyerCheckouts(uid)) {
+    const single=row.ref.parent.id==='mediaCheckoutOrders';
+    // Legacy orders use the same 24-hour window as currentOrder.
+    const expires=row.get('expires') ?? Math.floor(row.createTime.toMillis()/1000)+86400;
+    const id=row.get(single?'sessionId':'session');
+    if(!Number.isSafeInteger(expires)||expires*1000>Date.now())continue;
+    const type=single?'media_purchase':'campaign_cart';
+    const sessions=client().checkout.sessions,scope=checkoutScope(row.get('stripeAccount'));
+    let found:Stripe.Checkout.Session|undefined;
+    if(id)found=await sessions.retrieve(id,{},scope);
+    else {
+      for await(const candidate of sessions.list({created:{gte:expires-86405,lte:expires},limit:100},scope)){
+        if(candidate.metadata?.orderKey===row.id){found=candidate;break;}
+      }
+    }
+    if(found && (found.metadata?.type!==type||found.metadata.orderKey!==row.id||
+        found.status!=='expired'||found.payment_status!=='unpaid'||id&&found.id!==id))continue;
+    if(single){
+      await markExpired(row.id,found?.id,undefined,row.updateTime);
+      continue;
+    }
+    const stages=await db().runTransaction(async tx=>{
+      const cart=await tx.get(row.ref);
+      if(!cart.updateTime?.isEqual(row.updateTime))return [];
+      if(cart.get('directFees'))await releaseDirectFees(tx,row.id);
+      tx.update(row.ref,{state:'expired',...(found&&{session:found.id})});
+      return (cart.get('lines') as {externalOriginal?:boolean;stage:string}[]).filter(l=>!l.externalOriginal).map(l=>l.stage);
+    });
+    await Promise.all([...new Set(stages)].map(releaseCheckoutFiles));
+  }
+}
+
 export async function currentOrder(tx: FirebaseFirestore.Transaction, uid: string, offer: MediaOffer) {
   const cartLock=await tx.get(db().collection('campaignBuyerReservations').doc(mediaKey([uid,offer.key])));
   if(cartLock.exists && cartLock.get('expires')>Date.now()/1000){
@@ -131,10 +178,14 @@ export async function stripeSession(order: CheckoutOrder, stripe: Stripe) {
   return session;
 }
 
-export async function markExpired(key: string, expectedSession?: string, reason?: 'card_authorization_declined'|'seller_tax_review') {
+export async function markExpired(key: string, expectedSession?: string,
+    reason?: 'card_authorization_declined'|'seller_tax_review', checkedVersion?:FirebaseFirestore.Timestamp) {
   const release = await runMediaTransaction(db(), async tx => {
     const ref = orderRef(key);
-    const order = (await tx.get(ref)).data();
+    const snapshot = await tx.get(ref);
+    // A session binding or settlement may have arrived during provider lookup.
+    if (checkedVersion && !snapshot.updateTime?.isEqual(checkedVersion)) return false;
+    const order = snapshot.data();
     if (!order || order.fulfilled || (expectedSession && order.sessionId && expectedSession !== order.sessionId)) return false;
     const outcome = reason && expectedSession
       ? await tx.get(db().collection('users').doc(order.userId).collection('transactions').doc(expectedSession))

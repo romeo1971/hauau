@@ -1,4 +1,7 @@
 import '../../services/chat_capabilities.dart';
+import '../../services/profile_media_update.dart';
+import '../../services/localization_service.dart';
+import 'package:provider/provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:video_player/video_player.dart';
@@ -108,45 +111,29 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
     if (oldWidget.selectedVideoUrl != widget.selectedVideoUrl) {
       _loadVideoThumbnail();
     }
-    // Wenn sich der Status ändert, Widget neu rendern (für Greyscale)
-    // UND Video-Thumbnail neu laden, um Greyscale-Effekt anzuwenden
-    if (oldWidget.dynamicsData['status'] != widget.dynamicsData['status']) {
-      setState(() {});
-      // Wenn Video bereits geladen ist, neu rendern reicht
-      // Falls nicht geladen, Thumbnail neu laden
-      if (_videoController == null && widget.selectedVideoUrl != null) {
-        _loadVideoThumbnail();
-      }
-    }
   }
 
   Future<void> _loadVideoThumbnail() async {
-    if (widget.selectedVideoUrl == null || widget.selectedVideoUrl!.isEmpty) {
-      return;
-    }
-
-    // Dispose old controller
+    final url = widget.selectedVideoUrl;
     _videoController?.dispose();
-    setState(() {
-      _thumbnailLoaded = false;
-    });
+    _videoController = null;
+    _thumbnailLoaded = false;
+    if (url == null || url.isEmpty) return;
 
+    VideoPlayerController? loading;
     try {
-      final controller = VideoPlayerController.networkUrl(
-        Uri.parse(widget.selectedVideoUrl!),
-      );
+      final controller = VideoPlayerController.networkUrl(Uri.parse(url));
+      loading = _videoController = controller;
       await controller.initialize();
+      if (!mounted || controller != _videoController) return;
       await controller.seekTo(Duration.zero);
-
-      setState(() {
-        _videoController = controller;
-        _thumbnailLoaded = true;
-      });
+      if (!mounted || controller != _videoController) return;
+      setState(() => _thumbnailLoaded = true);
     } catch (e) {
-      debugPrint('Error loading video thumbnail: $e');
-      setState(() {
-        _thumbnailLoaded = false;
-      });
+      if (!mounted || loading != _videoController) return;
+      _videoController = null;
+      await loading?.dispose();
+      debugPrint('Error loading video thumbnail: ${e.runtimeType}');
     }
   }
 
@@ -413,7 +400,9 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: Text(
-                              _formatCountdown(widget.timeRemaining),
+                              widget.timeRemaining > 0
+                                  ? _formatCountdown(widget.timeRemaining)
+                                  : widget.dynamicsName,
                               style: const TextStyle(
                                 color: Colors.orange,
                                 fontWeight: FontWeight.w600,
@@ -422,7 +411,9 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
                             ),
                           ),
                           TextButton(
-                            onPressed: widget.onCancelGeneration,
+                            onPressed: widget.timeRemaining >= 0
+                                ? widget.onCancelGeneration
+                                : null,
                             style: TextButton.styleFrom(
                               foregroundColor: Colors.red,
                               padding: const EdgeInsets.symmetric(
@@ -430,9 +421,11 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
                                 vertical: 6,
                               ),
                             ),
-                            child: const Text(
-                              'Stop',
-                              style: TextStyle(fontSize: 12),
+                            child: Text(
+                              context.watch<LocalizationService>().t(
+                                'buttons.cancel',
+                              ),
+                              style: const TextStyle(fontSize: 12),
                             ),
                           ),
                         ],
@@ -468,7 +461,7 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
       // Löschen-Button für generiertes Basic Dynamics Video - DIREKT unter Generieren
       if (widget.dynamicsId == 'basic' &&
           widget.dynamicsData['status'] == 'ready' &&
-          widget.dynamicsData['video_url'] != null) ...[
+          dynamicsVideoUrl(widget.dynamicsData) != null) ...[
         const SizedBox(height: 12),
         SizedBox(
           width: double.infinity,
@@ -701,7 +694,9 @@ class _DynamicsItemTileState extends State<DynamicsItemTile> {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Dauer: ca. 3-4 Minuten (max. 5 Min)',
+                      context.watch<LocalizationService>().t(
+                        'training.pending',
+                      ),
                       style: TextStyle(
                         color: Colors.orange.withValues(alpha: 0.8),
                         fontSize: 12,

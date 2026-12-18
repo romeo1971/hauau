@@ -91,6 +91,13 @@ test('withdrawal releases a rejected transfer and reconciles a lost response wit
   const quote=()=>request({action:'quote'});
   const confirm=q=>request({...q,action:'confirm'});
   let q=await quote();assert.deepEqual([q.gross,q.fee,q.net],[200,2,198]);
+  const guard=db.doc('creditPackageOrders/'+uid);
+  await guard.set({deletionUntil:Date.now()+60000});
+  await assert.rejects(confirm(q),{code:'unavailable'});
+  assert.equal((await user.get()).get('credits'),1200);
+  assert.equal((await user.collection('withdrawals').doc(q.id).get()).exists,false);
+  assert.equal(calls,0);
+  await guard.delete();
   assert.equal((await confirm(q)).state,'cancelled');
   assert.equal((await confirm(q)).state,'cancelled');
   assert.equal((await user.get()).get('credits'),1200);

@@ -459,10 +459,13 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
               color: Colors.white.withValues(alpha: 0.2),
               borderRadius: BorderRadius.circular(8),
             ),
-            child: const Text(
-              'Wichtig: Einzelkäufe unter 2 € sind NUR mit Credits möglich. '
-              'Ab 2 € kannst du zwischen Credits und direkter Zahlung wählen.',
-              style: TextStyle(color: Colors.white, fontSize: 13, height: 1.4),
+            child: Text(
+              context.watch<LocalizationService>().t('shop.cardThreshold'),
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 13,
+                height: 1.4,
+              ),
             ),
           ),
         ],
@@ -682,6 +685,8 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
     double totalPrice,
   ) async {
     if (_checkoutBusy) return;
+    final buyer = FirebaseAuth.instance.currentUser?.uid;
+    if (buyer == null) return;
     final version = _accountVersion;
     setState(() => _checkoutBusy = true);
     bool answered = false;
@@ -826,7 +831,14 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
         ),
       );
       if (confirmed == true && mounted && version == _accountVersion) {
-        await _startStripeCheckout(euroAmount, credits, totalPrice);
+        if (FirebaseAuth.instance.currentUser?.uid != buyer) return;
+        await _startStripeCheckout(
+          euroAmount,
+          credits,
+          totalPrice,
+          buyer,
+          version,
+        );
       }
     } finally {
       if (mounted && version == _accountVersion) {
@@ -840,7 +852,13 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
     int euroAmount,
     int credits,
     double totalPrice,
+    String uid,
+    int version,
   ) async {
+    bool currentBuyer() =>
+        mounted &&
+        version == _accountVersion &&
+        FirebaseAuth.instance.currentUser?.uid == uid;
     final nav = Navigator.of(context, rootNavigator: true);
     final loading = DialogRoute<void>(
       context: context,
@@ -853,16 +871,15 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
       final functions = FirebaseFunctions.instance;
       final callable = functions.httpsCallable('createCreditsCheckoutSession');
 
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) throw StateError('Sign in first');
       final currency = _currency == '€' ? 'eur' : 'usd';
       final prefs = await SharedPreferences.getInstance();
       final db = FirebaseFirestore.instance;
       final key =
           'credits.checkout.cent.${db.app.options.projectId}.$uid.$currency.$credits.${(totalPrice * 100).round()}';
       final requestId = prefs.getString(key) ?? db.collection('users').doc().id;
-      if (!await prefs.setString(key, requestId) ||
-          FirebaseAuth.instance.currentUser?.uid != uid) {
+      if (!currentBuyer() ||
+          !await prefs.setString(key, requestId) ||
+          !currentBuyer()) {
         throw StateError('Checkout unavailable');
       }
       Future<void> release() async {
@@ -870,6 +887,7 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
       }
 
       final result = await callable.call({
+        'expectedBuyerId': uid,
         'amount': (totalPrice * 100).round(),
         'currency': currency,
         'credits': credits,
@@ -878,11 +896,12 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
 
       // Loading schließen
       if (loading.isActive) nav.removeRoute(loading);
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+      if (!currentBuyer()) return;
 
       if (result.data['status'] == 'complete' ||
           result.data['status'] == 'expired') {
         await release();
+        if (!currentBuyer()) return;
         if (mounted && result.data['status'] == 'complete') {
           nav.pushNamed(
             '/payment-overview',
@@ -919,13 +938,14 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
       // Stripe Checkout öffnen (External Browser)
       final uri = Uri.parse(checkoutUrl);
       if (await canLaunchUrl(uri)) {
+        if (!currentBuyer()) return;
         if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
           throw StateError('Checkout');
         }
         await release();
 
         // Info für User
-        if (!mounted) return;
+        if (!mounted || !currentBuyer()) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: const Text(
@@ -945,16 +965,18 @@ class _CreditsShopScreenState extends State<CreditsShopScreen>
       } else {
         throw Exception('Kann Checkout-URL nicht öffnen');
       }
-    } catch (e) {
-      debugPrint('Fehler beim Stripe-Checkout: $e');
-
+    } catch (_) {
       // Loading schließen falls noch offen
       if (loading.isActive) nav.removeRoute(loading);
 
-      if (!mounted) return;
+      if (!mounted || !currentBuyer()) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Fehler beim Checkout: $e'),
+          content: Text(
+            context.read<LocalizationService>().t(
+              'creatorAd.checkoutUnavailable',
+            ),
+          ),
           backgroundColor: Colors.red,
           duration: const Duration(seconds: 5),
         ),

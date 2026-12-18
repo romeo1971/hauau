@@ -9,6 +9,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import '../theme/app_theme.dart';
 import '../models/user_profile.dart';
+import '../services/owner_start_session.dart';
 import '../widgets/confirmed_account_profile.dart';
 
 /// Zahlungsmethoden verwalten (Karten + Stripe Connect für Seller)
@@ -276,14 +277,21 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
     }
   }
 
-  Future<void> _openStripeDashboard() async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+  bool _openingDashboard = false;
+  Future<void> _openStripeDashboard(UserProfile user) async {
+    final login = currentOwnerLogin();
+    final account = user.stripeConnectAccountId;
+    if (_openingDashboard || login == null || login.uid != user.uid) return;
+    if (account == null || account.isEmpty) {
+      _notice('training.failed');
+      return;
+    }
+    setState(() => _openingDashboard = true);
     try {
       final result = await FirebaseFunctions.instance
           .httpsCallable('createSellerDashboardLink')
-          .call();
-      if (!mounted || FirebaseAuth.instance.currentUser?.uid != uid) return;
+          .call({'expectedUserId': login.uid, 'expectedAccountId': account});
+      if (!mounted || currentOwnerLogin() != login) return;
       final link = Uri.tryParse(result.data['url'] as String? ?? '');
       if (link == null ||
           link.scheme != 'https' ||
@@ -296,9 +304,11 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
         throw StateError('Dashboard unavailable');
       }
     } catch (_) {
-      if (mounted && FirebaseAuth.instance.currentUser?.uid == uid) {
+      if (mounted && currentOwnerLogin() == login) {
         _notice('training.failed');
       }
+    } finally {
+      if (mounted) setState(() => _openingDashboard = false);
     }
   }
 
@@ -693,7 +703,9 @@ class _PaymentMethodsScreenState extends State<PaymentMethodsScreen>
               _buildWithdrawal(wallet),
               // Dashboard öffnen
               ElevatedButton.icon(
-                onPressed: _openStripeDashboard,
+                onPressed: _openingDashboard
+                    ? null
+                    : () => _openStripeDashboard(user),
                 icon: const Icon(Icons.dashboard),
                 label: const Text('Stripe Dashboard öffnen'),
                 style: ElevatedButton.styleFrom(

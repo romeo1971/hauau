@@ -34,6 +34,10 @@ class ChatTurn:
         self.speech_status = "notRequested"
 
     def _check_access(self, tx):
+        blocked = self.avatar.collection("avatarMembers").document(self.uid).get(transaction=tx)
+        if ((blocked.to_dict() or {}).get("blocked") is True or
+                self.db.collection("accountErasures").document(self.uid).get(transaction=tx).exists):
+            raise HTTPException(403, "Avatar unavailable")
         data = self.avatar.get(transaction=tx).to_dict() or {}
         circle = self.circle.get(transaction=tx).to_dict() or {}
         member = self.member.get(transaction=tx).to_dict() or {}
@@ -58,6 +62,8 @@ class ChatTurn:
             member = self._check_access(tx)
             now = int(time.time() * 1000)
             if current:
+                if not self.question.get(transaction=tx).exists:
+                    raise HTTPException(410, "Question removed")
                 if current.get('circleId') != self.circle.id or current.get('revision') != self.revision or current.get('digest') != self.digest:
                     raise HTTPException(409, "Turn ID already used")
                 if current.get("state") == "done":
@@ -77,7 +83,10 @@ class ChatTurn:
             tx.update(self.member, {'lease': self.claim, 'leaseUntil': now + 15 * 60_000})
             if not current:
                 tx.set(self.question, self._message_data(self.question, "user", self.message))
-                tx.set(self.chat, {"userId": self.uid, "avatarId": self.aid, "circleId": self.circle.id, "updatedAt": now}, merge=True)
+                chat = {"userId": self.uid, "avatarId": self.aid, "circleId": self.circle.id, "updatedAt": now}
+                if re.search(r"\b(?:mein\s+name\s+ist|ich\s+hei(?:ss|ß)e?)\s+\w", self.message, re.I):
+                    chat["nameSource"] = self.question.id
+                tx.set(self.chat, chat, merge=True)
             tx.set(self.receipt, {"circleId": self.circle.id, "revision": self.revision,
                                   "digest": self.digest, "claim": self.claim, "state": "processing",
                                   "leaseUntil": now + 15 * 60_000})
@@ -89,6 +98,8 @@ class ChatTurn:
         def finish(tx):
             row = self.receipt.get(transaction=tx).to_dict() or {}
             member = self._check_access(tx)
+            if not self.question.get(transaction=tx).exists:
+                raise HTTPException(410, "Question removed")
             if not answer.strip() or member.get('lease') != self.claim or row.get("claim") != self.claim or row.get("state") != "processing":
                 raise HTTPException(409, "Turn was reclaimed")
             answers = member.get('answers', 0) + 1

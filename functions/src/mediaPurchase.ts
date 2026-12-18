@@ -1,3 +1,4 @@
+import {accountDeletionPending} from './stripeAccountOwner';
 import {bookMediaSale, debitWallet, digitalConsent} from './marketWallet';
 import {quoteMusicLicense} from './mediaMusicLicense';
 import {invoiceBasis} from './invoiceBasis';
@@ -22,6 +23,8 @@ export const purchaseMediaWithCredits = functions.https.onCall(async (data, cont
   if (!uid || context.auth?.token?.firebase?.sign_in_provider === 'anonymous') {
     throw new functions.https.HttpsError('unauthenticated', 'User must be authenticated');
   }
+  if (data?.expectedBuyerId !== undefined && data.expectedBuyerId !== uid)
+    throw new functions.https.HttpsError('permission-denied', 'Account changed');
   if(data?.whiteLabelId != null)return redeemWhiteLabel(uid,data);
   return buyMediaWithCredits(uid,data,getMediaStripe,confirmedOrderAddress(context.auth?.token));
 });
@@ -173,6 +176,7 @@ async function purchaseAction(uid: string, data: any, snapshot?: CreditSnapshot,
     if (!account.exists) throw new functions.https.HttpsError('not-found', 'Buyer user not found');
     const credits = ghostPoints ? 0 : checkedCreditPrice(offer, data.expectedCredits);
     if (credits && uid === offer.sellerId) throw new functions.https.HttpsError('failed-precondition','Keine Eigenkäufe.');
+    if ((credits || ghostPoints) && await accountDeletionPending(tx,uid)) throw new functions.https.HttpsError('failed-precondition','Account unavailable');
     const sellerProfile = offer.sellerId === uid ? account : await tx.get(db.collection('users').doc(offer.sellerId));
     if (credits) requireReadySeller(sellerProfile.data(),offer);
     const consent = credits ? digitalConsent(data,quotedSeller(sellerProfile.data(),data.sellerRevision)) : null;

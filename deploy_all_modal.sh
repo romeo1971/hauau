@@ -3,13 +3,20 @@
 # Run: bash deploy_all_modal.sh
 
 set -e  # Exit on error
+cd "$(dirname "$0")"
+for entry in modal_bithuman_worker_serve.py orchestrator/modal_app.py modal_dynamics.py modal_liveportrait_ws.py; do
+  if [ ! -f "$entry" ]; then
+    echo "Fehlender Modal-Einstieg $entry" >&2
+    exit 1
+  fi
+done
 
 echo "🚀 Deploying all Modal Apps..."
 echo ""
 
 echo "1️⃣ BitHuman Worker (MAIN)"
 echo "================================"
-modal deploy modal_bithuman_worker.py
+modal deploy modal_bithuman_worker_serve.py
 echo ""
 
 echo "2️⃣ Lipsync Orchestrator"
@@ -29,9 +36,6 @@ echo ""
 
 echo "✅ Alle Apps deployed!"
 echo ""
-echo "🔍 Check Secrets:"
-echo "  curl https://romeo1971--bithuman-worker-check-secrets.modal.run | python3 -m json.tool"
-echo "  curl https://romeo1971--lipsync-orchestrator-check-secrets.modal.run | python3 -m json.tool"
 
 
 

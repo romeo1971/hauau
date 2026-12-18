@@ -2,13 +2,14 @@ import {searchGrams,overflowGram} from './searchGrams';
 import {isLiveAvatar, privateChatDeadlines} from './avatarPublication';
 import {guestGalleryCandidate, guestGalleryName, memberRef, allowsPasswordlessAvatarAccess, privateNames} from './avatarAccess';
 import { liveVoiceChat } from './chatCapabilities';
+import {activeAccountOwners} from './stripeAccountOwner';
 import * as admin from 'firebase-admin';
 import {FieldPath, FieldValue} from 'firebase-admin/firestore';
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 
 const region = 'us-central1';
-const displayFields = ['ghostGallery','publishedCircleCount','userId','deleting','isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
+const displayFields = ['publicationEpoch','ghostGallery','publishedCircleCount','userId','deleting','isPublic', 'firstName', 'firstNamePublic', 'lastName', 'lastNamePublic',
   'nickname', 'nicknamePublic', 'role', 'shortBio', 'greetingText', 'avatarImageUrl', 'imageUrls', 'imageTimeline', 'training.heroVideoUrl'];
 
 /** This is the complete public schema, including for avatars created before the projection existed. */
@@ -28,6 +29,7 @@ export function projectPublicAvatar(id: string, data?: FirebaseFirestore.Documen
   }
   return {
     id, isPublic: true, firstNamePublic: data.firstNamePublic === true,
+    ...(Number.isSafeInteger(data.publicationEpoch) && data.publicationEpoch >= 0 && {publicationEpoch:data.publicationEpoch}),
     ...(data.publishedCircleCount > 0 && {hasCircles:true}),
     ...(data.ghostGallery === true && {ghostGallery:true}),
     firstName: data.firstNamePublic === true && typeof data.firstName === 'string' && data.firstName ? data.firstName : 'Avatar',
@@ -174,17 +176,87 @@ export async function searchPublicNames(db: FirebaseFirestore.Firestore, term:st
   const avatars = db.collection('avatars');
   // Resolve every candidate against the current publication and field visibility.
   const profiles = hits.empty ? [] : await db.getAll(...hits.docs.map(doc=>avatars.doc(doc.id)), {fieldMask:displayFields});
-  const [published,open] = await Promise.all([visibleProfiles(profiles),openGalleryIds(profiles,uid)]);
+  const [published,open,owners] = await Promise.all([
+    visibleProfiles(profiles),openGalleryIds(profiles,uid),activeAccountOwners(db,profiles.map(doc=>doc.get('userId'))),
+  ]);
   const byId = new Map(published.map(row=>[row.id,row]));
-  const items = profiles.filter(doc=>directoryName(doc)?.includes(term)).map(doc =>
+  const items = profiles.filter(doc=>owners.has(doc.get('userId')) && directoryName(doc)?.includes(term)).map(doc =>
     open.has(doc.id) ? {...galleryReference(doc),firstName:guestGalleryName(doc),firstNamePublic:true} : byId.get(doc.id)
   ).filter(Boolean);
   return {items, next:hits.size === pageSize ? hits.docs[pageSize-1].id : coverage.complete ? null : coverage.through};
 }
 
+// Only for an explicit filter/sort across pages. Do not fetch chat, credits or
+// media for the other pages. The labels follow the single favorite's visibility.
+export async function favoriteLabels(db: FirebaseFirestore.Firestore, uid: string, ids: string[]) {
+  const avatars = db.collection('avatars');
+  const docs = await db.getAll(...ids.map(id => avatars.doc(id)), {fieldMask: nameFields});
+  const candidates = docs.filter(doc => doc.exists && !doc.get('deleting') &&
+    doc.get('isPublic') !== true && doc.get('userId') !== uid);
+  const [members, credentials, owners] = await Promise.all([
+    candidates.length ? db.getAll(...candidates.map(doc => memberRef(doc, uid)), {fieldMask: ['joined', 'blocked', 'version']}) : [],
+    candidates.length ? db.getAll(...candidates.map(doc => doc.ref.collection('privateAccess').doc('password')), {fieldMask: ['hash', 'version']}) : [],
+    activeAccountOwners(db,[...docs.map(doc=>doc.get('userId')),uid]),
+  ]);
+  // Membership cleanup can lag behind the reader's deletion request.
+  if (!owners.has(uid)) return [];
+  const labels: {id:string, isPublic:boolean, name:string}[] = [];
+  for (const doc of docs) {
+    if (!doc.exists || doc.get('deleting') || !owners.has(doc.get('userId'))) continue;
+    if (doc.get('isPublic') === true) {
+      if (!isLiveAvatar(doc)) continue;
+      const profile = projectPublicAvatar(doc.id, doc.data())!;
+      labels.push({id: doc.id, isPublic: true, name: profile.nickname || profile.firstName});
+      continue;
+    }
+    const name = doc.get('nickname') || doc.get('firstName') || 'Avatar';
+    if (doc.get('userId') === uid) {
+      labels.push({id: doc.id, isPublic: false, name});
+      continue;
+    }
+    const i = candidates.indexOf(doc);
+    const member = members[i], credential = credentials[i];
+    if (!member.get('blocked') && allowsPasswordlessAvatarAccess(doc, credential)) {
+      labels.push({id: doc.id, isPublic: false, name: guestGalleryName(doc)});
+    } else if (member.get('joined') === true) {
+      const granted = !member.get('blocked') && member.get('version') === (credential.get('version') || 'initial');
+      labels.push({id: doc.id, isPublic: false, name: granted ? name : 'Avatar'});
+    }
+  }
+  return labels;
+}
+
 export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
   const {id, slug, after, playback, feedVideo, search, discoverFrom} = data ?? {};
   const uid = auth?.token?.firebase?.sign_in_provider === 'anonymous' ? undefined : auth?.uid;
+  if (data?.checkpointIds !== undefined) {
+    const ids = data.checkpointIds;
+    if (!Array.isArray(ids) || !ids.length || ids.length>5 || !ids.every(validKey) ||
+        new Set(ids).size!==ids.length || Object.keys(data).length!==1) {
+      throw new HttpsError('invalid-argument','Invalid discovery checkpoint.');
+    }
+    const db = admin.firestore();
+    return db.runTransaction(async tx => {
+      const [changes,...docs] = await tx.getAll(db.doc('publicAvatarDirectory/changes'),
+        ...ids.map(id=>db.collection('avatars').doc(id)),{fieldMask:['revision',...displayFields]});
+      const stamp = changes.get('revision');
+      const live = docs.filter(isLiveAvatar);
+      const owners = await activeAccountOwners(db,live.map(doc=>doc.get('userId')),tx);
+      const items = live.filter(doc=>owners.has(doc.get('userId'))).map(doc=>{
+        const row = projectPublicAvatar(doc.id,doc.data(),true)!;
+        return row.hasFeedVideo ? {...row,feedVideoUrl:doc.get('training.heroVideoUrl')} : row;
+      });
+      return {revision:stamp ? stamp.seconds+':'+stamp.nanoseconds : null,items};
+    },{readOnly:true});
+  }
+  if (data?.favorite === true && Array.isArray(id)) {
+    if (!uid) throw new HttpsError('unauthenticated', 'Sign in for favorites.');
+    if (!id.length || id.length > pageSize || !id.every(validKey) || slug || after || playback ||
+        feedVideo || search !== undefined || discoverFrom !== undefined) {
+      throw new HttpsError('invalid-argument', 'Invalid favorite selection.');
+    }
+    return {labels: await favoriteLabels(admin.firestore(), uid, [...new Set<string>(id)])};
+  }
   if (playback && (!auth || auth.token?.firebase?.sign_in_provider === 'anonymous')) throw new HttpsError('unauthenticated', 'Sign in for live playback.');
   if ((playback || feedVideo) && (!validKey(id) || slug || after || (playback && feedVideo))) throw new HttpsError('invalid-argument', 'One avatar is required for playback.');
   if (id !== undefined && !validKey(id) || after !== undefined && !validKey(after) ||
@@ -206,14 +278,16 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
       if (!wrapped && docs.length < size) {
         docs.push(...(await directory.endAt(discoverFrom).limit(size - docs.length).get()).docs);
       }
+      const owners = await activeAccountOwners(db,docs.map(doc=>doc.get('userId')));
       const items = docs.map(doc => {
-        if (!isLiveAvatar(doc)) return null;
+        if (!isLiveAvatar(doc) || !owners.has(doc.get('userId'))) return null;
         const profile = projectPublicAvatar(doc.id, doc.data(), true)!;
         return profile.hasFeedVideo
           ? {...profile, feedVideoUrl: doc.get('training.heroVideoUrl')}
           : profile;
       }).filter(row => row !== null);
-      return {items, next: docs.length === size ? docs[size - 1].id : null};
+      return {items, next: docs.length === size ? docs[size - 1].id : null,
+        ...(data.checkpointVersion===1 && {checkpointVersion:1})};
     });
   }
   if (search !== undefined) {
@@ -229,13 +303,27 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
     const fields = playback ? [...new Set([...displayFields, ...playbackFields])] : displayFields;
     const [doc] = await admin.firestore().getAll(avatars.doc(id), {fieldMask: fields});
     const source = doc.data();
-    if(data.favorite===true && !isLiveAvatar(doc) && source && !source.deleting && auth && uid){
-      if (source.userId === auth.uid && source.isPublic !== true) {
-        return {items:[{id, isPublic:false, userId:auth.uid,
-          firstName:source.nickname || source.firstName || 'Avatar',
-          avatarImageUrl:source.avatarImageUrl || (Array.isArray(source.imageUrls) && source.imageUrls.find(Boolean)) || null}], next:null};
-      }
-      const [membership, credential] = await doc.ref.firestore.getAll(memberRef(doc,auth.uid),doc.ref.collection('privateAccess').doc('password'));
+    const checkpoint = !playback && !feedVideo && data.checkpointVersion===1 ? {checkpointVersion:1} : {};
+    if (!source || source.deleting) return {items:[],next:null,...checkpoint};
+    const favoriteReader = data.favorite === true ? uid : undefined;
+    const privateFavorite = data.favorite === true && source.isPublic !== true;
+    const [owners, access, open, [profile]] = await Promise.all([
+      activeAccountOwners(avatars.firestore,[source.userId,favoriteReader]),
+      privateFavorite && uid && source.userId !== uid
+        ? avatars.firestore.getAll(memberRef(doc,uid),doc.ref.collection('privateAccess').doc('password')) : null,
+      !feedVideo && !playback && !data.favorite ? openGalleryIds([doc],uid) : null,
+      feedVideo ? [] : visibleProfiles([doc],true),
+    ]);
+    if (!owners.has(source.userId) || (favoriteReader && !owners.has(favoriteReader))) {
+      return {items:[],next:null,...checkpoint};
+    }
+    if (privateFavorite && uid && source.userId === uid) {
+      return {items:[{id, isPublic:false, userId:uid,
+        firstName:source.nickname || source.firstName || 'Avatar',
+        avatarImageUrl:source.avatarImageUrl || (Array.isArray(source.imageUrls) && source.imageUrls.find(Boolean)) || null}], next:null};
+    }
+    if (access) {
+      const [membership, credential] = access;
       if (allowsPasswordlessAvatarAccess(doc,credential) && !membership.get('blocked')) {
         return {items:[{...galleryReference(doc),firstName:guestGalleryName(doc),firstNamePublic:true}],next:null};
       }
@@ -245,14 +333,14 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
       }
     }
     if (feedVideo) {
-      const url = source?.training?.heroVideoUrl;
+      const url = source.training?.heroVideoUrl;
       return {items: isLiveAvatar(doc) && typeof url === 'string' && url.trim() ? [{id, feedVideoUrl: url}] : [], next: null};
     }
-    if (!playback && !data.favorite && (await openGalleryIds([doc],uid)).has(id)) {
+    if (open?.has(id)) {
       return {items:[galleryReference(doc)],next:null};
     }
-    const [profile] = await visibleProfiles([doc], true);
-    return {items: profile && source && (!playback || profile.privateChatForMs > 0) ? [playback ? {...profile, playback: projectChatPlayback(source)} : profile] : [], next: null};
+    return {items: profile && (!playback || profile.privateChatForMs > 0) ? [playback ? {...profile, playback: projectChatPlayback(source)} : profile] : [], next: null,
+      ...checkpoint};
   }
   if (slug) query = query.where('slug', '==', slug);
   query = query.select(...displayFields).orderBy(FieldPath.documentId());
@@ -260,14 +348,41 @@ export const getPublicAvatars = onCall({region}, async ({data, auth}) => {
   async function readPage(cursor?: string) {
     const range = cursor ? query.startAfter(cursor) : query;
     const page = await range.limit(limit).get();
-    const [published,open] = await Promise.all([visibleProfiles(page.docs, memberHome, memberHome),
-      memberHome || slug ? openGalleryIds(page.docs,uid) : Promise.resolve(new Set<string>())]);
+    const [published,open,owners] = await Promise.all([visibleProfiles(page.docs, memberHome, memberHome),
+      memberHome || slug ? openGalleryIds(page.docs,uid) : Promise.resolve(new Set<string>()),
+      activeAccountOwners(avatars.firestore,page.docs.map(doc=>doc.get('userId')))]);
     const profiles = new Map(published.map(row=>[row.id,row]));
-    return {items:page.docs.map(doc=>open.has(doc.id) ? galleryReference(doc) : profiles.get(doc.id)).filter(Boolean),
+    return {items:page.docs.filter(doc=>owners.has(doc.get('userId')))
+      .map(doc=>open.has(doc.id) ? galleryReference(doc) : profiles.get(doc.id)).filter(Boolean),
+      ...(memberHome && data.checkpointVersion===1 && {checkpointVersion:1}),
       next: !slug && page.size === limit ? page.docs[limit - 1].id : null};
   }
   return memberHome ? skipEmptyDiscoveryPages(after,readPage) : readPage(after);
 });
+
+// Only a server-issued, completed run owns this prefix. An older reset
+// event must never touch a current run, an uploaded original or a legacy URL.
+async function releaseDynamics(before:FirebaseFirestore.DocumentSnapshot,after:FirebaseFirestore.DocumentSnapshot) {
+  const previous = before.get('dynamics');
+  if (!previous || !validKey(before.get('userId'))) return;
+  for (const [id,output] of Object.entries(previous)) {
+    const run = (output as {generationRequestId?:unknown}|null)?.generationRequestId;
+    if (!validKey(id) || typeof run!=='string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(run) ||
+        after.get('dynamics')?.[id]?.generationRequestId===run) continue;
+    const db = before.ref.firestore;
+    const ref = db.collection('avatarTrainingPayments').doc(before.get('userId')).collection('requests').doc(run);
+    const [order,current] = await db.getAll(ref,before.ref);
+    if (order.get('avatarId')!==before.id || order.get('dynamicsId')!==id ||
+        order.get('service')!=='dynamics' || order.get('providerStatus')!=='ready' ||
+        current.get('dynamics')?.[id]?.generationRequestId===run) continue;
+    const prefix = 'avatars/'+before.id+'/dynamics/'+id+'/runs/'+run+'/';
+    const bucket = admin.storage().bucket();
+    for (const file of ['idle.mp4','frames.zip','latents.pt','idle_chunks/heroImage_chunk.jpg',
+      'idle_chunks/idle_chunk1.mp4','idle_chunks/idle_chunk2.mp4','idle_chunks/idle_chunk3.mp4']) {
+      await bucket.file(prefix+file).delete({ignoreNotFound:true});
+    }
+  }
+}
 
 export const notifyPublicAvatarChange = onDocumentWritten({
   document: 'avatars/{avatarId}', region, retry: true,
@@ -295,18 +410,25 @@ export const notifyPublicAvatarChange = onDocumentWritten({
     const db = admin.firestore();
     const changes = db.doc('publicAvatarDirectory/changes');
     const revision = {revision:FieldValue.serverTimestamp()};
-    if (!nameChanged) {
-      await changes.set(revision);
-      return;
-    }
     await db.runTransaction(async tx => {
+      const stamp = (await tx.get(changes)).get('revision');
+      const update = event.data?.after.updateTime;
+      const covered = update && stamp && (stamp.seconds>update.seconds ||
+        (stamp.seconds===update.seconds && stamp.nanoseconds>=update.nanoseconds));
+      if (!nameChanged) {
+        if (!covered) tx.set(changes,revision);
+        return;
+      }
       // Firestore can deliver updates out of order. Index the latest source revision.
       const doc = await tx.get(db.collection('avatars').doc(id));
       const name = directoryName(doc);
       const target = db.collection(searchCollection).doc(id);
       if (name) tx.set(target,{grams:searchGrams(name)});
       else tx.delete(target);
-      tx.set(changes,revision);
+      if (!covered) tx.set(changes,revision);
     });
+  }
+  if (event.data?.before.exists && event.data.after.exists && !event.data.after.get('deletionReceipt')) {
+    await releaseDynamics(event.data.before,event.data.after);
   }
 });

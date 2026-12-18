@@ -52,6 +52,7 @@ const crypto_1 = require("crypto");
 const util_1 = require("util");
 const mediaPricing_1 = require("./mediaPricing");
 const mediaDeletion_1 = require("./mediaDeletion");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 const derive = (0, util_1.promisify)(crypto_1.scrypt);
 const denied = () => new https_1.HttpsError('permission-denied', 'Access denied.');
 const invalid = () => new https_1.HttpsError('invalid-argument', 'Invalid avatar request.');
@@ -68,9 +69,14 @@ function privateNames(data) {
     return [...new Set([data.nickname, data.firstName, [data.firstName, data.lastName].filter(Boolean).join(' '), data.slug]
             .filter((name) => typeof name === 'string' && !!name.trim()).map(normalizeAvatarName))];
 }
-async function assertCanParticipate(tx, avatar, uid) {
-    if (!avatar.exists || avatar.get('deleting') || !(0, mediaPricing_1.validMediaId)(avatar.get('userId')))
+async function assertActiveOwner(tx, avatar) {
+    const owner = avatar.get('userId');
+    if (!avatar.exists || avatar.get('deleting') || !(0, mediaPricing_1.validMediaId)(owner) || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, owner)) {
         throw denied();
+    }
+}
+async function assertCanParticipate(tx, avatar, uid) {
+    await assertActiveOwner(tx, avatar);
     const needsGrant = avatar.get('isPublic') !== true && avatar.get('userId') !== uid;
     const [member, deletion, credential] = await tx.getAll(memberRef(avatar, uid), avatar.ref.firestore.doc('accountErasures/' + uid), ...(needsGrant ? [avatar.ref.collection('privateAccess').doc('password')] : []));
     if (member.get('blocked') === true || deletion.exists)
@@ -88,10 +94,11 @@ function hasCurrentGrant(member, credential) {
 }
 /** Public browsing stays anonymous. A private read uses the same grant as the hero. */
 async function assertAvatarViewer(tx, avatar, uid) {
-    if (avatar.exists && avatar.get('isPublic') === true && !avatar.get('deleting') && (0, mediaPricing_1.validMediaId)(avatar.get('userId')))
-        return 'public';
-    if (uid)
+    if (uid && avatar.get('isPublic') !== true)
         return assertCanParticipate(tx, avatar, uid);
+    await assertActiveOwner(tx, avatar);
+    if (avatar.get('isPublic') === true)
+        return 'public';
     if (guestGalleryCandidate(avatar) && allowsPasswordlessAvatarAccess(avatar, await tx.get(avatar.ref.collection('privateAccess').doc('password')))) {
         return 'passwordless';
     }
@@ -107,6 +114,61 @@ async function changeMemberBlock(tx, avatar, uid, blocked, actor) {
     tx.set(ref, { uid, blocked, updatedAt: time(), ...(!old.get('joined') && { passwordJoined: false }) }, { merge: true });
     tx.create(ref.collection('history').doc(), { blocked, actor, at: time() });
 }
+const socialProviders = ['instagram', 'linkedin', 'tiktok', 'x'];
+// Never pass an account row, arbitrary provider labels, embedded HTML, or
+// query credentials to another user. Only canonical profile/post paths leave.
+function socialLink(provider, raw) {
+    var _a;
+    if (typeof raw !== 'string' || raw.length > 4096)
+        return;
+    const value = raw.trim();
+    const candidate = provider === 'linkedin' && value.startsWith('<')
+        ? (_a = value.match(/\b(?:src|href)=["'](https?:\/\/(?:www\.)?linkedin\.com\/[^"'<>\s]+)["']/i)) === null || _a === void 0 ? void 0 : _a[1] : value;
+    if (!candidate || !/^https?:\/\//i.test(candidate) || /[\s\\<>"']/.test(candidate))
+        return;
+    let url;
+    try {
+        url = new URL(candidate);
+    }
+    catch (_b) {
+        return;
+    }
+    if (url.username || url.password || url.port)
+        return;
+    const host = url.hostname.replace(/^www\./, ''), path = url.pathname;
+    if (provider === 'instagram' && host === 'instagram.com' && /^\/[a-z\d_.]{1,30}\/?$/i.test(path)) {
+        return 'https://www.instagram.com' + path.replace(/\/?$/, '/');
+    }
+    if (provider === 'x' && ['x.com', 'twitter.com'].includes(host) && /^\/\w{1,32}\/status\/\d+\/?$/.test(path)) {
+        return 'https://x.com' + path;
+    }
+    if (provider === 'tiktok' && host === 'tiktok.com' && /^\/@[\w.]+\/(?:video|photo)\/\d+\/?$/.test(path)) {
+        return 'https://www.tiktok.com' + path;
+    }
+    if (provider === 'linkedin' && host === 'linkedin.com' &&
+        /^\/(?:embed\/)?(?:feed\/update\/urn:li:(?:activity|share|ugcPost):\d+|posts\/[\w.-]+)\/?$/.test(path)) {
+        return 'https://www.linkedin.com' + path;
+    }
+    return undefined;
+}
+async function socialLinks(tx, avatar, provider) {
+    if (provider !== undefined && (typeof provider !== 'string' || !socialProviders.includes(provider)))
+        throw invalid();
+    const ids = typeof provider === 'string' ? [provider] : socialProviders;
+    const rows = await tx.getAll(...ids.map(id => avatar.ref.collection('social_accounts').doc(id)), { fieldMask: ['connected', 'manualUrls', 'profileUrl'] });
+    const links = {};
+    for (const row of rows) {
+        if (row.get('connected') !== true)
+            continue;
+        const raw = row.id === 'instagram' ? [row.get('profileUrl')] : row.get('manualUrls');
+        if (!Array.isArray(raw))
+            continue;
+        const safe = raw.slice(0, 20).map(value => socialLink(row.id, value)).filter((value) => !!value);
+        if (safe.length)
+            links[row.id] = [...new Set(safe)];
+    }
+    return links;
+}
 function label(avatar) {
     return avatar.get('nickname') || avatar.get('firstName') || 'Avatar';
 }
@@ -118,8 +180,10 @@ function guestGalleryCandidate(avatar) {
     if (visibility != null)
         return visibility === false;
     const photo = avatar.get('avatarImageUrl'), images = avatar.get('imageUrls');
+    // Legacy drafts have no visibility decision. Only the cover slot is
+    // published, matching visibleMedia and passwordlessFeed in the rules.
     return (typeof photo === 'string' && !!photo.trim()) ||
-        (Array.isArray(images) && images.some(url => typeof url === 'string' && !!url.trim()));
+        (Array.isArray(images) && typeof images[0] === 'string' && !!images[0].trim());
 }
 function allowsPasswordlessAvatarAccess(avatar, credential) {
     return guestGalleryCandidate(avatar) && credential.get('hash') == null;
@@ -177,8 +241,12 @@ async function privateSearch(db, query, uid) {
         return [];
     const matches = (await db.getAll(...refs.values(), { fieldMask: ['userId', 'nickname', 'firstName', 'lastName', 'slug', 'deleting', 'isPublic'] }))
         .filter(doc => privateNames(doc.data()).includes(term));
-    const members = uid && matches.length ? await db.getAll(...matches.map(doc => memberRef(doc, uid)), { fieldMask: ['blocked'] }) : [];
-    return matches.filter((_, i) => { var _a; return ((_a = members[i]) === null || _a === void 0 ? void 0 : _a.get('blocked')) !== true; }).map(doc => ({ id: doc.id, name: text }));
+    const [members, active] = await Promise.all([
+        uid && matches.length ? db.getAll(...matches.map(doc => memberRef(doc, uid)), { fieldMask: ['blocked'] }) : [],
+        (0, stripeAccountOwner_1.activeAccountOwners)(db, matches.map(doc => doc.get('userId'))),
+    ]);
+    return matches.filter((doc, i) => { var _a; return ((_a = members[i]) === null || _a === void 0 ? void 0 : _a.get('blocked')) !== true && active.has(doc.get('userId')); })
+        .map(doc => ({ id: doc.id, name: text }));
 }
 // Index existing avatars in bounded batches. Re-read each source in the write transaction
 // so a simultaneous rename or visibility change cannot install an obsolete name.
@@ -218,7 +286,10 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
             throw invalid();
         const matches = await db.collection('avatars').where('slug', '==', data.slug).select('userId', 'deleting').limit(2).get();
         const [match] = matches.docs;
-        return { id: matches.size === 1 && (0, mediaPricing_1.validMediaId)(match.get('userId')) && !match.get('deleting') ? match.id : null };
+        if (matches.size !== 1 || !(0, mediaPricing_1.validMediaId)(match.get('userId')) || match.get('deleting'))
+            return { id: null };
+        const active = await (0, stripeAccountOwner_1.activeAccountOwners)(db, [match.get('userId')]);
+        return { id: active.has(match.get('userId')) ? match.id : null };
     }
     if (action === 'search') {
         if (!uid || typeof data.name !== 'string' || (await db.doc('accountErasures/' + uid).get()).exists)
@@ -234,9 +305,33 @@ exports.avatarAccess = (0, https_1.onCall)({ region: 'us-central1' }, async ({ a
     if (password !== undefined && (typeof password !== 'string' || Buffer.byteLength(password) > 1024))
         throw invalid();
     const result = await db.runTransaction(async (tx) => {
+        var _a;
         const avatar = await tx.get(ref);
         if (!avatar.exists || avatar.get('deleting') || !(0, mediaPricing_1.validMediaId)(avatar.get('userId')))
             return { state: 'missing' };
+        if (action === 'social') {
+            await assertAvatarViewer(tx, avatar, uid !== null && uid !== void 0 ? uid : null);
+            if (auth && (await tx.get(db.doc('accountErasures/' + auth.uid))).exists)
+                throw denied();
+            const links = await socialLinks(tx, avatar, data.provider);
+            return { state: 'social', providers: Object.keys(links), ...(data.provider && { urls: (_a = links[data.provider]) !== null && _a !== void 0 ? _a : [] }) };
+        }
+        if (await (0, stripeAccountOwner_1.accountDeletionPending)(tx, avatar.get('userId')))
+            throw denied();
+        if (action === 'visibility') {
+            if (!auth || avatar.get('userId') !== auth.uid ||
+                (await tx.get(db.doc('accountErasures/' + auth.uid))).exists)
+                throw denied();
+            if (typeof data.visible !== 'boolean')
+                throw invalid();
+            if (avatar.get('isPublic') !== data.visible) {
+                const previous = avatar.get('publicationEpoch');
+                const epoch = Math.max(Date.now(), Number.isSafeInteger(previous) ? previous + 1 : 0);
+                tx.update(ref, { isPublic: data.visible, publicationEpoch: epoch, updatedAt: Date.now() });
+                tx.set(db.doc('publicAvatarDirectory/changes'), { revision: time() });
+            }
+            return { state: 'saved' };
+        }
         if (!uid) {
             if (avatar.get('isPublic') === true)
                 return { state: 'public' };

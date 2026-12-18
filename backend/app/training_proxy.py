@@ -12,7 +12,12 @@ async def forward_voice_order(request: Request):
 
 
 def firebase_target(request: Request):
-    bearer = request.headers.get("Authorization", "")
+    return _target(request.headers.get("Authorization", ""))
+
+
+def _target(bearer: str):
+    if not isinstance(bearer, str):
+        raise HTTPException(401, "Firebase sign-in required")
     if not bearer.startswith("Bearer "):
         raise HTTPException(401, "Firebase sign-in required")
     try:
@@ -25,6 +30,52 @@ def firebase_target(request: Request):
     if project not in ("hauau-dev", "hauau-prod"):
         raise HTTPException(403, "Invalid project")
     return bearer, project
+
+
+def speech_access(bearer: str, body: dict, action: str):
+    """Only Firebase decides the voice, room and agent for this participant."""
+    import httpx
+    header, project = _target(bearer)
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid speech request")
+    data = {field: body[field] for field in (
+        "avatar_id", "circle_id", "revision", "user_id", "turn_id", "text",
+        "voice_id", "room", "agent_id") if field in body}
+    try:
+        response = httpx.post(f"https://us-central1-{project}.cloudfunctions.net/authorizeLiveSpeech",
+                              headers={"Authorization": header}, json={**data, "action": action},
+                              timeout=10, follow_redirects=False)
+        if response.status_code != 200:
+            raise HTTPException(403 if response.status_code < 500 else 503, "Speech not authorized")
+        proof = response.json()
+        if not isinstance(proof, dict) or not proof.get("uid"):
+            raise HTTPException(403, "Speech not authorized")
+        if action in ("token", "start", "stop", "join", "speak") and not proof.get("room"):
+            raise HTTPException(403, "Room unavailable")
+        if action in ("audio", "speak") and not proof.get("voice_id"):
+            raise HTTPException(403, "Voice unavailable")
+        return proof
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(503, "Speech authorization unavailable") from None
+
+
+async def forward_voice_list(request: Request):
+    """Use the verified, filtered voice catalogue of the caller's project."""
+    bearer, project = firebase_target(request)
+
+    def call():
+        req = HttpRequest(f"https://us-central1-{project}.cloudfunctions.net/listAvatarVoices",
+                          data=b'{"data":{}}',
+                          headers={"Authorization": bearer, "Content-Type": "application/json"})
+        try:
+            with urlopen(req, timeout=30) as response:
+                return json.load(response)["result"]
+        except HTTPError as exc:
+            raise HTTPException(exc.code, "Voice list request rejected")
+        except (URLError, TimeoutError, ValueError, KeyError):
+            raise HTTPException(503, "Voice list unavailable")
+
+    return await run_in_threadpool(call)
 
 
 async def forward_training_order(request: Request, service: str):
@@ -43,6 +94,11 @@ async def forward_training_order(request: Request, service: str):
         if not isinstance(urls, list) or len(urls) != 1:
             raise HTTPException(409, "Select a saved voice sample")
         payload["sample"] = urls[0]
+        if body.get("credit_unit") == "cent" or body.get("creditUnit") == "cent":
+            payload["creditUnit"] = "cent"
+        consent = body.get("voiceConsentVersion") or body.get("voice_consent_version")
+        if consent:
+            payload["voiceConsentVersion"] = consent
 
     def call():
         req = HttpRequest(f"https://us-central1-{project}.cloudfunctions.net/generateAvatarTraining",

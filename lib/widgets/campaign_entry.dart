@@ -212,18 +212,30 @@ class _CampaignProductState extends State<CampaignProduct> {
               builder: (context, user) => FilledButton(
                 onPressed: user.data == null
                     ? null
-                    : () => showDialog<void>(
-                        context: context,
-                        builder: (_) => MediaPurchaseDialog(
-                          media: media,
-                          occurrence: {
-                            'campaignId': widget.id,
-                            'avatarName': item['owner'],
-                            'sellerDisclosure': item['sellerDisclosure'],
-                            'sellerReady': item['sellerReady'],
-                          },
-                        ),
-                      ),
+                    : () {
+                        final buyer = ownerLoginFor(user.data);
+                        if (buyer == null ||
+                            currentOwnerLogin() != buyer ||
+                            ModalRoute.isCurrentOf(context) != true) {
+                          return;
+                        }
+                        showDialog<void>(
+                          context: context,
+                          builder: (_) => MediaPurchaseDialog(
+                            buyer: buyer,
+                            media: media,
+                            occurrence: {
+                              'campaignId': widget.id,
+                              'avatarName': item['owner'],
+                              'sellerDisclosure': item['sellerDisclosure'],
+                              'sellerReady': item['sellerReady'],
+                              'cardSellerReady': item['cardSellerReady'],
+                              'licensedDownload': item['licensedDownload'],
+                              'musicTdmReserved': item['musicTdmReserved'],
+                            },
+                          ),
+                        );
+                      },
                 child: Text(
                   user.data == null
                       ? loc.t('campaign.signIn')

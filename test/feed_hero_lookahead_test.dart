@@ -10,6 +10,37 @@ import 'package:sunriza26/services/feed_hero_lookahead.dart';
 import 'package:sunriza26/widgets/guest_avatar_discovery.dart';
 
 void main() {
+  testWidgets('Home only prepares a public gallery original in photo mode', (
+    tester,
+  ) async {
+    setupFirebaseCoreMocks();
+    await Firebase.initializeApp();
+    final home = GuestAvatarDiscovery(memberHome: true);
+    final guest = GuestAvatarDiscovery();
+    addTearDown(home.dispose);
+    addTearDown(guest.dispose);
+    final row = AvatarData.fromMap({
+      'id': 'neighbor',
+      'isPublic': true,
+      'hasFeedVideo': true,
+      'avatarImageUrl': 'portrait',
+      'imageUrls': ['first', 'second'],
+    });
+    expect(home.needsGalleryPhoto(row, photos: false), isFalse);
+    expect(home.needsGalleryPhoto(row, photos: true), isTrue);
+    expect(guest.needsGalleryPhoto(row, photos: false), isTrue);
+    expect(
+      home.needsGalleryPhoto(row.copyWith(isPublic: false), photos: false),
+      isTrue,
+    );
+    final photo = AvatarData.fromMap({
+      'id': 'still',
+      'isPublic': true,
+      'imageUrls': ['first'],
+    });
+    expect(home.needsGalleryPhoto(photo, photos: false), isTrue);
+  });
+
   testWidgets(
     'a returning card reuses its preloaded portrait while the browser changes aliases',
     (tester) async {

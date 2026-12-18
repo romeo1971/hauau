@@ -1,6 +1,28 @@
 import type Stripe from 'stripe';
 import * as admin from 'firebase-admin';
 import { https } from 'firebase-functions/v1';
+import { validMediaId } from './mediaPricing';
+
+// The Auth deletion trigger is asynchronous. Include the reservation made
+// before Auth is called, in the same transaction as the new financial effect.
+export async function accountDeletionPending(tx:FirebaseFirestore.Transaction, uid:string) {
+  const db=admin.firestore();
+  const [job,guard]=await tx.getAll(db.doc('accountErasures/'+uid),db.doc('creditPackageOrders/'+uid));
+  return job.exists || guard.get('deletionUntil') > Date.now();
+}
+
+// Batch the same two checks as accountDeletionPending once per distinct owner.
+// Checkpoints pass their read transaction so the markers match the avatar snapshot.
+export async function activeAccountOwners(db: FirebaseFirestore.Firestore, owners: unknown[], tx?: FirebaseFirestore.Transaction) {
+  const ids = [...new Set(owners.filter(validMediaId))];
+  if (!ids.length) return new Set<string>();
+  const refs = ids.flatMap(uid => [
+    db.collection('accountErasures').doc(uid), db.collection('creditPackageOrders').doc(uid),
+  ]);
+  const markers = await (tx ?? db).getAll(...refs, {fieldMask: ['deletionUntil']});
+  const now = Date.now();
+  return new Set(ids.filter((_, i) => !(markers[2*i].exists || markers[2*i+1].get('deletionUntil') > now)));
+}
 
 export function customerForUser(stripe: Stripe, uid: string, create: true): Promise<Stripe.Customer>;
 export function customerForUser(stripe: Stripe, uid: string, create?: false): Promise<Stripe.Customer | null>;
@@ -17,12 +39,15 @@ export async function customerForUser(stripe: Stripe, uid: string, create = fals
     return customer;
   }
   if (!create) return null;
+  if (await ref.firestore.runTransaction(tx=>accountDeletionPending(tx,uid))) {
+    throw new https.HttpsError('failed-precondition','Account unavailable');
+  }
   const customer = await stripe.customers.create({metadata: {userId: uid}}, {
     idempotencyKey: 'profile-customer-' + uid + '-' + profile.createTime!.toMillis(),
   });
   await ref.firestore.runTransaction(async tx => {
     const current = await tx.get(ref);
-    if (!current.exists || !current.createTime?.isEqual(profile.createTime!) ||
+    if (!current.exists || !current.createTime?.isEqual(profile.createTime!) || await accountDeletionPending(tx,uid) ||
         (current.get('stripeCustomerId') && current.get('stripeCustomerId') !== customer.id)) {
       throw new https.HttpsError('aborted', 'Stripe-Kundenzuordnung hat sich geändert');
     }

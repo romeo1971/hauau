@@ -49,6 +49,8 @@
         {"fieldPath": "state", "order": "ASCENDING"}
       ]
     },
+    {"collectionGroup":"galleryUploads","queryScope":"COLLECTION_GROUP","fields":[{"fieldPath":"ownerUid","order":"ASCENDING"},{"fieldPath":"state","order":"ASCENDING"}]},
+    {"collectionGroup":"mediaRevisionJobs","queryScope":"COLLECTION_GROUP","fields":[{"fieldPath":"ownerUid","order":"ASCENDING"},{"fieldPath":"state","order":"ASCENDING"}]},
     {
       "collectionGroup": "moments",
       "queryScope": "COLLECTION",
@@ -94,6 +96,7 @@
     }
   ],
   "fieldOverrides": [
+    {"collectionGroup":"avatars","fieldPath":"id","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"arrayConfig":"CONTAINS","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"views","fieldPath":"uid","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"messages","fieldPath":"userId","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION"},{"order":"DESCENDING","queryScope":"COLLECTION"},{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},
     {"collectionGroup":"fanVideos","fieldPath":"expires","indexes":[{"order":"ASCENDING","queryScope":"COLLECTION_GROUP"}]},

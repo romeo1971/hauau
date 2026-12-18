@@ -1,6 +1,7 @@
 // Firebase plugins expose their test doubles through platform interfaces.
 // ignore_for_file: depend_on_referenced_packages
 import 'dart:async';
+import 'package:cloud_firestore/cloud_firestore.dart' show FirebaseFirestore;
 import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart'
     as store;
 import 'package:firebase_auth_platform_interface/firebase_auth_platform_interface.dart'
@@ -160,8 +161,27 @@ void main() {
         liked: true,
       ));
       expect(first.counts, (hearts: 5, comments: 2));
+      final mounted = <int>[];
+      final liked = <bool>[];
+      final summary = feedSnapshots(
+        FirebaseFirestore.instance.doc('avatars/a/community/feed'),
+        first,
+      ).listen((doc) => mounted.add(doc.data()!['hearts'] as int));
+      final heart = feedSnapshots(
+        feedEntryHeart('a', 'viewer'),
+        first,
+      ).listen((doc) => liked.add(doc.exists));
+      await Future<void>.delayed(Duration.zero);
+      expect(mounted, [5]);
+      expect(liked, [true]);
+      expect(db.watched.length, 4);
       await db.emit('a', 0, 0, cached: true);
       await db.emit('a', 0, 0, pending: true);
+      await emitHeart(false, pending: true);
+      expect(mounted, [5]);
+      expect(liked, [true]);
+      await summary.cancel();
+      await heart.cancel();
       expect(first.counts, (hearts: 5, comments: 2));
       expect(publicRail('b').liked, isNull);
       show(['b']);
@@ -212,6 +232,32 @@ void main() {
       viewer.currentUser = _User('other', 3);
       expect(publicRail('a').liked, isNull);
       expect(publicRail('a').counts, isNull);
+      window.clear();
+      await Future<void>.delayed(Duration.zero);
+      expect(db.updates.hasListener, isFalse);
+      final retryRail = publicRail('retry');
+      show(['retry']);
+      await db.emit('retry', 8, 1);
+      db.updates.addError(
+        FirebaseException(plugin: 'cloud_firestore', code: 'permission-denied'),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(retryRail.counts, isNull);
+      final afterError = <int>[];
+      final readsBefore = db.watched.length;
+      final retry = feedSnapshots(
+        FirebaseFirestore.instance.doc('avatars/retry/community/feed'),
+        retryRail,
+      ).listen((doc) => afterError.add(doc.data()!['hearts'] as int));
+      await Future<void>.delayed(Duration.zero);
+      expect(afterError, isEmpty);
+      expect(db.watched.length, readsBefore + 1);
+      await db.emit('retry', 9, 1);
+      expect(afterError, [9]);
+      expect(window.livePublicMarks('retry')?.hearts, 9);
+      window.clear();
+      await retry.cancel();
+      expect(db.updates.hasListener, isFalse);
     },
   );
 }

@@ -55,7 +55,8 @@ class RawMemoryImportTest(unittest.TestCase):
         # and inject its normal dependencies without starting Firebase clients or provider SDKs.
         path = ROOT / "backend/app/main.py"
         tree = ast.parse(path.read_text())
-        names = {"_process_memory_insert", "_delete_raw_file", "delete_by_file", "memory_query"}
+        names = {"_process_memory_insert", "_delete_raw_file", "delete_by_file", "memory_query",
+                 "_maybe_rolling_summary", "_write_reviewed_vector"}
         handlers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
         for handler in handlers:
             handler.decorator_list = []
@@ -90,6 +91,73 @@ class RawMemoryImportTest(unittest.TestCase):
                                                                     query="lookup",top_k=20)).results
         key = scope["source_id"](json.dumps(["raw", "text", self.body.file_path], ensure_ascii=False))
         self.source = self.avatar.collection("memorySources").document(key)
+        self.markers = self.avatar.collection("imports")
+
+    def test_import_marker_blocks_avatar_deletion_and_is_renewed_before_upsert(self):
+        from google.cloud.firestore_v1.base_query import FieldFilter
+        entered, resume = Event(), Event()
+        def delayed(*_):
+            entered.set()
+            if not resume.wait(5):
+                raise AssertionError("upsert did not resume")
+        def embed(*_):
+            writer = self.source.get().get("pending.writer")
+            marker = self.markers.document(writer)
+            self.claimed = marker.get().to_dict()
+            if self.claimed:
+                marker.update({"until": 0})
+            return [[1.0]], 1
+        self.embeddings.side_effect = embed
+        self.upsert.side_effect = delayed
+        with ThreadPoolExecutor() as pool:
+            request = pool.submit(self.importer, self.body)
+            try:
+                self.assertTrue(entered.wait(5))
+                now = int(time.time() * 1000)
+                self.assertIsNotNone(self.claimed)
+                self.assertGreater(self.claimed["until"], now)
+                # The exact millisecond query used by eraseOwnedAvatar must
+                # still see a live writer after the provider request starts.
+                active = list(self.markers.where(filter=FieldFilter("until", ">", now)).limit(1).stream())
+                self.assertEqual(len(active), 1)
+                pending = self.source.get().get("pending")
+                self.assertEqual(active[0].id, pending["writer"])
+                self.assertEqual(active[0].get("until"), int(pending["leaseUntil"] * 1000))
+            finally:
+                resume.set()
+            self.assertEqual(request.result().inserted, 1)
+        self.assertFalse(list(self.markers.stream()))
+        self.assertEqual(self.importer(self.body).inserted, 1)
+        self.assertFalse(list(self.markers.stream()))
+
+    def test_summary_refreshes_import_marker_and_lost_release_expires(self):
+        from google.cloud.firestore_v1.base_query import FieldFilter
+        self.body.source = "insight"
+        self.body.file_path = self.body.file_name = None
+        summary = Mock()
+        summary.chat.complete.return_value.choices = [SimpleNamespace(message=SimpleNamespace(content="summary"))]
+        observed = []
+        def embed(*_, timeout_sec=None):
+            if timeout_sec:
+                # Emulate an expired deadline while generating the derived vector.
+                marker, = self.markers.stream()
+                marker.reference.update({"until": 0})
+            return [[1.0]], 1
+        def write_summary(*_):
+            marker, = self.markers.stream()
+            observed.append(marker.get("until"))
+        self.embeddings.side_effect = embed
+        self.importer.__globals__.update(mistral_client=summary, MISTRAL_MODEL="local",
+                                         upsert_vector=write_summary, os=SimpleNamespace(getenv=lambda _, default: default))
+        with patch.object(type(self.source), "delete", side_effect=RuntimeError("interrupted release")):
+            self.importer(self.body)
+        marker, = self.markers.stream()
+        deadline = marker.get("until")
+        self.assertEqual(observed, [deadline])
+        self.assertGreater(deadline, int(time.time() * 1000))
+        self.assertLessEqual(deadline, int(time.time() * 1000) + 180_000)
+        expired = self.markers.where(filter=FieldFilter("until", ">", deadline)).limit(1)
+        self.assertFalse(list(expired.stream()))
 
     def test_current_profile_in_base_index_is_managed_even_with_legacy_lookup_disabled(self):
         self.avatar.update({"chatAdTopics.sport": "Golf"})
@@ -143,8 +211,10 @@ class RawMemoryImportTest(unittest.TestCase):
             late = pool.submit(self.importer, self.body)
             try:
                 self.assertTrue(started.wait(5))
+                writer = self.source.get().get("pending.writer")
                 self.source.update({"pending.leaseUntil": 0})
                 self.assertEqual(self.importer(self.body).inserted, 1)
+                self.assertEqual([row.id for row in self.markers.stream()], [writer])
             finally:
                 finish.set()
             with self.assertRaises(self.error) as rejected:
@@ -152,6 +222,7 @@ class RawMemoryImportTest(unittest.TestCase):
             self.assertEqual(rejected.exception.status_code, 409)
         self.assertEqual(self.upsert.call_count, 1)
         self.assertNotIn("pending", self.source.get().to_dict())
+        self.assertFalse(list(self.markers.stream()))
 
     def test_cleanup_resumes_only_the_unconfirmed_index_after_publish(self):
         self.importer(self.body)
@@ -177,6 +248,7 @@ class RawMemoryImportTest(unittest.TestCase):
             self.importer(self.body)
         self.assertEqual(rejected.exception.status_code, 503)
         self.assertEqual(self.source.get().get("pending.leaseUntil"), 0)
+        self.assertFalse(list(self.markers.stream()))
         self.embeddings.side_effect = None
         self.assertEqual(self.importer(self.body).inserted, 1)
         self.assertEqual(self.upsert.call_count, 1)
@@ -258,6 +330,7 @@ class RawMemoryImportTest(unittest.TestCase):
                 old.result()
             self.assertEqual(stale.exception.status_code,409)
         self.assertFalse(self.vectors)
+        self.assertFalse(list(self.markers.stream()))
         self.assertEqual(self.lookup(),[])
 
     def test_exact_path_also_removes_filename_only_legacy_sources_but_not_other_paths(self):

@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../services/localization_service.dart';
 import '../services/feed_hero_lookahead.dart';
 import '../web/web_helpers.dart' as web;
+import 'hero_sound_button.dart';
 
 String? heroVideoSourceUrl(Object? source) {
   if (source is! String) return null;
@@ -29,7 +30,9 @@ Future<VoidCallback?> prepareListCardMedia(
 }) async {
   if (video != null) {
     // A favorite detail has its own warmed decoder and publication listener.
-    final release = scope == id ? null : web.prepareUpcomingVideo(id, video);
+    final release = scope == id
+        ? null
+        : web.prepareUpcomingVideo(id, video, inFeed: false);
     return web.waitForUpcomingVideo(id, video, release, scope: scope);
   }
   if (photo != null) {
@@ -66,6 +69,58 @@ class HeroMediaToggle extends StatelessWidget {
 /// Each platform view has one visible owner even while two routes overlap.
 class HeroVideoCache {
   final _clips = <(String, String), _HeroClip>{};
+  ({_ChatHeroVideoState viewer, Duration position})? _homeWheel;
+
+  // Only the Flutter fallback already installed in this Home card can
+  // preview here. Never acquire a second decoder for the same gesture.
+  bool prepareHomeWheel(String avatar, String url, Object row) {
+    final clip = _clips[(avatar, url)];
+    final viewer = clip?.viewer;
+    if (clip == null ||
+        viewer is! _ChatHeroVideoState ||
+        !viewer.mounted ||
+        !identical(viewer._clip, clip) ||
+        !identical(viewer.widget.homeWheelRow, row) ||
+        !viewer._visible ||
+        !viewer._foreground ||
+        !viewer.widget.active ||
+        !viewer.widget.modeReady ||
+        !clip.initialized ||
+        clip.failed) {
+      return false;
+    }
+    final value = clip.controller.value;
+    if (_homeWheel?.viewer != viewer) {
+      cancelHomeWheel();
+      _homeWheel = (viewer: viewer, position: value.position);
+      viewer._sync();
+      return false;
+    }
+    return value.isPlaying &&
+        !value.isBuffering &&
+        !value.hasError &&
+        value.position != _homeWheel!.position;
+  }
+
+  void cancelHomeWheel() {
+    final wheel = _homeWheel;
+    if (wheel == null) return;
+    _homeWheel = null;
+    final viewer = wheel.viewer;
+    final clip = viewer._clip;
+    if (!viewer.mounted ||
+        clip == null ||
+        clip.viewer != viewer ||
+        !viewer.widget.paused) {
+      return;
+    }
+    viewer._sync();
+    if (clip.controller.value.position != wheel.position) {
+      unawaited(
+        clip.controller.seekTo(wheel.position).catchError((Object _) {}),
+      );
+    }
+  }
 
   bool isDisplayed(String avatar, String url) {
     final clip = _clips[(avatar, url)];
@@ -102,8 +157,12 @@ class HeroVideoCache {
     final idle = _clips.keys
         .where((key) => _clips[key]!.viewer == null)
         .toList();
+    // Before the first viewer mounts, the selected clip is still idle.
+    final limit = idle.length == _clips.length
+        ? feedHeroCardCount
+        : feedHeroLookahead;
     for (final key in idle.take(
-      idle.length > feedHeroLookahead ? idle.length - feedHeroLookahead : 0,
+      idle.length > limit ? idle.length - limit : 0,
     )) {
       _clips.remove(key)!.evict();
     }
@@ -162,9 +221,10 @@ class HeroMediaPosition {
   }
 }
 
-/// Plays the selected profile clip silently, without opening a live session.
+/// Plays the selected profile clip muted by default, without opening a live session.
 class ChatHeroVideo extends StatefulWidget {
   final String url;
+  final Object? homeWheelRow;
   final ValueChanged<bool>? onPlayableChanged;
   final bool active;
   final bool paused;
@@ -176,6 +236,7 @@ class ChatHeroVideo extends StatefulWidget {
   const ChatHeroVideo({
     super.key,
     required this.url,
+    this.homeWheelRow,
     required this.active,
     this.paused = false,
     required this.fallback,
@@ -206,7 +267,7 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
       _foreground &&
       widget.active &&
       widget.modeReady &&
-      !widget.paused;
+      (!widget.paused || _cacheFor(widget)._homeWheel?.viewer == this);
 
   bool _canPlayIn(AppLifecycleState? state) =>
       state == null ||
@@ -268,6 +329,8 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
   }
 
   void _release(ChatHeroVideo previous) {
+    final cache = _cacheFor(previous);
+    if (cache._homeWheel?.viewer == this) cache._homeWheel = null;
     final clip = _clip;
     _clip = null;
     _reportedPlayable = null;
@@ -310,6 +373,11 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
   @override
   void didUpdateWidget(ChatHeroVideo oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final cache = _cacheFor(oldWidget);
+    final preview = cache._homeWheel?.viewer == this;
+    if (preview && !identical(oldWidget.homeWheelRow, widget.homeWheelRow)) {
+      cache._homeWheel = null;
+    }
     if (widget.active != oldWidget.active ||
         widget.paused != oldWidget.paused) {
       _retriedAttachment = false;
@@ -319,7 +387,8 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
         _cacheFor(oldWidget) != _cacheFor(widget)) {
       _release(oldWidget);
     } else if (_clip case final clip?
-        when clip.initialized &&
+        when !preview &&
+            clip.initialized &&
             oldWidget.resume != widget.resume &&
             (widget.resume?.forUrl(widget.url) ?? Duration.zero) >
                 Duration.zero) {
@@ -416,6 +485,8 @@ class _ChatHeroVideoState extends State<ChatHeroVideo>
           offstage: playable && widget.modeReady && widget.active,
           child: SizedBox.expand(child: widget.fallback),
         ),
+        if (playable && _wantsPlayback && !widget.paused)
+          HeroSoundButton.player(video),
       ],
     );
   }

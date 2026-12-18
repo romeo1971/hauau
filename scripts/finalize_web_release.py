@@ -59,7 +59,7 @@ html = html.replace("<!-- hauau-first-feed-controls -->",
     f'<script>(() => {{{paint}\nwindow.hauauFirstPanel = {{paintFeedRail, fitFeedCaption}};}})();</script>')
 # Register the returning video's first-paint guard in the head. Inline its two
 # small helpers so a new guest can still paint without an extra blocking request.
-for script in ("avatar-playback-v1.js", "private-gallery-cache.js",
+for script in ("avatar-playback-v1.js", "hero-sound.js", "private-gallery-cache.js",
                "private-gallery-start.js", "hero-media-start.js"):
     source = (output / script).read_text()
     tag = rf'<script src="{re.escape(script)}(?:\?[^"]*)?"></script>'
@@ -102,7 +102,9 @@ if config_import:
     version = Path(unquote(urlsplit(sdk_file).path)).read_text()
     sdk = re.search(r"supportedFirebaseJsSdkVersion = '(\d+\.\d+\.\d+)'", version)[1]
     owner_worker = (output / "owner-avatar-worker.js").read_bytes()
+    entry = output / "main.dart.js"
     binding = {"build": "release-" + release, "sdk": sdk, "options": options,
+               "entryVersion": hashlib.sha256(entry.read_bytes()).hexdigest()[:16] if entry.is_file() else release,
                "ownerFeedWorker": hashlib.sha256(owner_worker).hexdigest()}
     encoded = json.dumps(binding, separators=(",", ":")).replace("<", "\\u003c")
     html = html.replace("<!-- hauau-firebase-release -->",

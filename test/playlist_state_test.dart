@@ -3,18 +3,23 @@
 import 'dart:async';
 import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:sunriza26/models/media_models.dart';
 import 'package:sunriza26/models/playlist_media_links.dart';
 import 'package:sunriza26/models/playlist_models.dart';
+import 'package:sunriza26/screens/playlist_scheduler_screen.dart';
 import 'package:sunriza26/services/playlist_cover_draft.dart';
 import 'package:sunriza26/services/playlist_service.dart';
+import 'package:sunriza26/theme/app_theme.dart';
 
 typedef Row = Map<String, dynamic>;
 
 class _Store extends Fake implements FirebaseFirestore {
   final rows = <String, Row>{};
+  int transactions = 0;
+  Completer<void>? beforeTransaction;
   int revisions = 0;
   bool loseNextAcknowledgement = false;
   @override
@@ -25,6 +30,10 @@ class _Store extends Fake implements FirebaseFirestore {
     Duration timeout = const Duration(seconds: 30),
     int maxAttempts = 5,
   }) async {
+    transactions++;
+    final gate = beforeTransaction;
+    beforeTransaction = null;
+    if (gate != null) await gate.future;
     final result = await transactionHandler(_Transaction());
     if (loseNextAcknowledgement) {
       loseNextAcknowledgement = false;
@@ -147,6 +156,188 @@ class _Files extends PlaylistCoverFiles {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  const path = 'avatars/a/playlists/schedule';
+  Future<List<Object?>> openScheduler(WidgetTester tester, _Store db) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(800, 1200);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final service = PlaylistService(db);
+    final results = <Object?>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(extensions: [AppGradients.defaultDark()]),
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () async {
+                final playlist = await service.getOne('a', 'schedule');
+                if (!context.mounted) return;
+                results.add(
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute<Object>(
+                      builder: (_) => PlaylistSchedulerScreen(
+                        playlist: playlist!,
+                        service: service,
+                      ),
+                    ),
+                  ),
+                );
+              },
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    return results;
+  }
+
+  testWidgets(
+    'shortening both dates trims a legacy range, including on immediate back and reopen',
+    (tester) async {
+      final db = _Store();
+      int start(int day) => DateTime(2026, 3, day).millisecondsSinceEpoch;
+      final row = db.rows[path] = {
+        'name': 'Range',
+        'scheduleMode': 'special',
+        'specialSchedules': [
+          {'startDate': start(27), 'endDate': start(28) - 1},
+          {
+            'startDate': start(28),
+            'endDate': start(32) - 1,
+            'timeSlots': [1],
+            'legacy': true,
+          },
+        ],
+      };
+      final results = await openScheduler(tester, db);
+      Future<void> pick(IconData icon, String day) async {
+        await tester.tap(find.byIcon(icon));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(day));
+        await tester.tap(find.text('OK'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+      }
+
+      await pick(Icons.calendar_today, '29');
+      await tester.pumpAndSettle();
+      await pick(Icons.event, '30');
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(results, [true]);
+      expect(db.transactions, 2);
+      expect(row['specialSchedules'], [
+        {
+          'startDate': start(29),
+          'endDate': start(31) - 1,
+          'timeSlots': [1],
+          'legacy': true,
+        },
+      ]);
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<ElevatedButton>(find.widgetWithText(ElevatedButton, 'Mo'))
+            .onPressed,
+        isNotNull,
+      );
+      expect(
+        tester
+            .widget<ElevatedButton>(find.widgetWithText(ElevatedButton, 'Di'))
+            .onPressed,
+        isNull,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(results, [true, null]);
+      expect(db.transactions, 2);
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('6-11 Uhr'));
+      await tester.pump();
+      await tester.tap(find.text('Mo'));
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.remove_circle_outline));
+      await tester.pump();
+      await tester.tap(find.byTooltip('Speichern'));
+      await tester.pumpAndSettle();
+      expect(results, [true, null, true]);
+      expect(db.transactions, 3);
+      expect(row['specialSchedules'], isEmpty);
+    },
+  );
+
+  testWidgets(
+    'system back waits for a running autosave, retries a failure and leaves detail edits manual',
+    (tester) async {
+      final db = _Store();
+      final row = db.rows[path] = {'name': 'Weekly'};
+      final results = await openScheduler(tester, db);
+      await tester.enterText(find.byType(TextField), 'Draft');
+      await tester.tap(find.text('Mo'));
+      await tester.pumpAndSettle();
+      final gate = db.beforeTransaction = Completer<void>();
+      await tester.tap(find.text('6-11 Uhr'));
+      await tester.pump(const Duration(milliseconds: 610));
+      await tester.binding.handlePopRoute();
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(db.transactions, 1);
+      expect(results, isEmpty);
+      gate.completeError(StateError('offline'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Speichern fehlgeschlagen'), findsOneWidget);
+      expect(results, isEmpty);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(results, [true]);
+      expect(db.transactions, 2);
+      expect(row['name'], 'Weekly');
+      expect(row['weeklySchedules'], [
+        {
+          'weekday': 1,
+          'timeSlots': [1],
+        },
+      ]);
+    },
+  );
+
+  testWidgets(
+    'completed autosave returns a change once and ignores an older acknowledgement',
+    (tester) async {
+      final db = _Store();
+      final row = db.rows[path] = {'name': 'Weekly'};
+      final results = await openScheduler(tester, db);
+      await tester.tap(find.text('Mo'));
+      await tester.pumpAndSettle();
+      final gate = db.beforeTransaction = Completer<void>();
+      await tester.tap(find.text('6-11 Uhr'));
+      await tester.pump(const Duration(milliseconds: 610));
+      await tester.tap(find.text('11-14 Uhr'));
+      await tester.pump(const Duration(milliseconds: 610));
+      expect(db.transactions, 1);
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(row['weeklySchedules'], [
+        {
+          'weekday': 1,
+          'timeSlots': [1, 2],
+        },
+      ]);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(results, [true]);
+      expect(db.transactions, 2);
+    },
+  );
+
   test(
     'a slow or failed cover save keeps the crop available for one retry',
     () async {

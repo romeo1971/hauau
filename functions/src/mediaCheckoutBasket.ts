@@ -19,7 +19,7 @@ type Source='avatars'|'campaign';
 type Item=Record<string,string|number>;
 type Group={order:string;requestId:string;indexes:number[];snapshot:string;total:number};
 type Basket={uid:string|null;tokenHash:string|null;signature:string;source:Source;items:Item[];
-  campaignId:string|null;origin:string;confirmRepeat:boolean;groups:Group[];createdAt:number;expiredGroup?:string;price?:CartPriceQuote};
+  campaignId:string|null;origin:string;confirmRepeat:boolean;repeatConfirmations?:string[];groups:Group[];createdAt:number;expiredGroup?:string;price?:CartPriceQuote};
 const db=()=>admin.firestore();
 const invalid=(message:string)=>new HttpsError('invalid-argument',message);
 const denied=()=>new HttpsError('permission-denied','Kein Zugriff auf diesen Warenkorb.');
@@ -49,10 +49,10 @@ function authorize(basket:Basket,uid:string|undefined,token:unknown){
   if(basket.uid&&uid||!key(token)||!basket.tokenHash||
       !timingSafeEqual(Buffer.from(basket.tokenHash,'hex'),Buffer.from(digest(token),'hex')))throw denied();
 }
-function childData(b:Pick<Basket,'source'|'campaignId'|'uid'|'items'|'origin'|'confirmRepeat'>,g:Pick<Group,'indexes'|'requestId'|'total'>){
+function childData(b:Basket,g:Pick<Group,'indexes'|'requestId'|'total'>){
   return {action:b.source==='campaign'?'start':b.uid?'startAvatarCart':'startAvatarGuest',
     method:'stripe',campaignId:b.campaignId,items:g.indexes.map(i=>b.items[i]),origin:b.origin,requestId:g.requestId,
-    confirmRepeat:b.confirmRepeat,expectedTotal:g.total};
+    ...(b.source==='campaign'?{repeatConfirmations:b.repeatConfirmations}:{confirmRepeat:b.confirmRepeat}),expectedTotal:g.total};
 }
 
 async function groupItems(items:Item[],uid:string|undefined,campaignId?:string){
@@ -113,7 +113,11 @@ export async function checkoutBasket(uid:string|undefined,data:any,client:()=>St
     if(!totals||typeof totals!=='object'||Array.isArray(totals)||!Object.entries(totals).length||
       Object.entries(totals).some(([currency,n])=>!(/^[a-z]{3}$/).test(currency)||typeof n!=='number'||!Number.isSafeInteger(n)||n<=0))throw invalid('Ungültige Währungssummen.');
     const ordered=Object.keys(totals).sort().map(c=>[c,totals[c]]);
-    const signature=mediaKey([source,data.campaignId??'',JSON.stringify(items),JSON.stringify(ordered),String(data.confirmRepeat===true)]);
+    // Confirmation retries belong to the same attempt. Keep the legacy flag
+    // in the signature for existing baskets only, never as campaign consent.
+    const signatureFor=(flag:boolean)=>mediaKey([source,data.campaignId??'',JSON.stringify(items),JSON.stringify(ordered),String(flag)]);
+    const confirmRepeat=source==='avatars'&&data.confirmRepeat===true;
+    const signature=signatureFor(confirmRepeat);
     id=mediaKey(['media-basket-v1',uid??'guest',data.requestId??'quote']);
     const ref=db().collection('mediaCheckoutBaskets').doc(id);
     basket=quoting?undefined:(await ref.get()).data() as Basket|undefined;
@@ -139,7 +143,8 @@ export async function checkoutBasket(uid:string|undefined,data:any,client:()=>St
       const price=await verifyQuote();
       if(price.reference&&!data.quoteId)throw new HttpsError('failed-precondition','Bitte den umgerechneten Gesamtpreis bestätigen.',{reason:'quote_changed'});
       const planned:Basket={source,uid:uid??null,items,signature,campaignId:data.campaignId??null,tokenHash:key(token)?digest(token):null,
-        origin:appOrigin(data.origin,origin),confirmRepeat:data.confirmRepeat===true,createdAt:Date.now(),groups:[],price};
+        origin:appOrigin(data.origin,origin),confirmRepeat,createdAt:Date.now(),groups:[],price,
+        ...(source==='campaign'&&{repeatConfirmations:data.repeatConfirmations??[]})};
       const indexes=items.map((_,i)=>i),total=price.chargeTotalMinor,requestId=randomUUID();
       const child=childData(planned,{indexes,total,requestId});
       const quote=await start(uid,child,client,ip,planned.origin,{id,price,quoteOnly:true});
@@ -161,7 +166,10 @@ export async function checkoutBasket(uid:string|undefined,data:any,client:()=>St
       }
     }
     authorize(basket,uid,token);
-    if(basket.signature!==signature||basket.price&&data.chargeCurrency&&basket.price.chargeCurrency!==data.chargeCurrency)throw changed();
+    const legacy=source==='campaign'&&basket.confirmRepeat&&basket.signature===signatureFor(true);
+    if(!legacy&&basket.signature!==signature||basket.price&&data.chargeCurrency&&basket.price.chargeCurrency!==data.chargeCurrency)throw changed();
+    // A newer purchase may have appeared after the preview, before reservation.
+    if(source==='campaign'&&data.repeatConfirmations)basket={...basket,repeatConfirmations:data.repeatConfirmations};
   }else{
     if(data.action!=='basketNext'||!key(data.basket))throw invalid('Ungültiger Warenkorb.');
     id=data.basket;

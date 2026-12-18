@@ -46,6 +46,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
   final TextEditingController _search = TextEditingController();
   String _term = '';
   final Map<String, VideoPlayerController> _videoCtrls = {};
+  final _initializing = <String, Future<VideoPlayerController>>{};
   final _thumbnailLookups =
       <(String, AvatarMediaType, String, String), Future<String?>>{};
   final _audio = PlaylistAudio();
@@ -67,6 +68,7 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
       c.dispose();
     }
     _videoCtrls.clear();
+    _initializing.clear();
     _audio.dispose();
     _search.dispose();
     super.dispose();
@@ -542,14 +544,22 @@ class _PlaylistMediaAssetsScreenState extends State<PlaylistMediaAssetsScreen> {
     );
   }
 
-  Future<VideoPlayerController> _videoControllerFor(String url) async {
-    if (_videoCtrls.containsKey(url)) return _videoCtrls[url]!;
-    final c = VideoPlayerController.networkUrl(Uri.parse(url));
-    await c.initialize();
-    c.setVolume(0);
-    _videoCtrls[url] = c;
-    return c;
-  }
+  Future<VideoPlayerController> _videoControllerFor(String url) =>
+      _initializing.putIfAbsent(url, () async {
+        final controller = VideoPlayerController.networkUrl(Uri.parse(url));
+        _videoCtrls[url] = controller;
+        try {
+          await controller.initialize();
+          if (!mounted) throw StateError('Preview closed');
+          await controller.setVolume(0);
+          if (!mounted) throw StateError('Preview closed');
+          return controller;
+        } catch (_) {
+          _initializing.remove(url);
+          if (_videoCtrls.remove(url) != null) await controller.dispose();
+          rethrow;
+        }
+      });
 
   Future<String?> _missingThumbnail(AvatarMedia media) async {
     final type = media.type;

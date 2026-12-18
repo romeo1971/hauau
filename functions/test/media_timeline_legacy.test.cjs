@@ -65,14 +65,16 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     await avatar.update({isPublic:false});
     const membership=avatar.collection('avatarMembers').doc('buyer');
     const credential=avatar.collection('privateAccess').doc('password');
-    await credential.set({version:'v1'});
     const timeline=(uid)=>getMediaTimelineOffers.run({...input,paged:true},uid?{auth:{uid}}:{});
+    await credential.set({version:'v1'});
+    assert.deepEqual((await timeline()).items,rows);
+    await credential.set({version:'v1',hash:'fixture'});
     await assert.rejects(timeline(),{code:'permission-denied'});
     await assert.rejects(timeline('buyer'),{code:'permission-denied'});
     await membership.set({joined:true,version:'v1'});
     assert.deepEqual((await timeline('buyer')).items,rows);
     assert.deepEqual(await canBuy('video'),[true]);
-    await credential.set({version:'v2'});
+    await credential.set({version:'v2',hash:'replacement'});
     await assert.rejects(timeline('buyer'),{code:'permission-denied'});
     await assert.rejects(canBuy('video'),{code:'permission-denied'});
     assert.ok((await timeline('owner')).items.length);
@@ -90,18 +92,34 @@ test('historical timeline types disambiguate occurrences and exact purchase refe
     await batch.commit();
     const buyer = db.doc('users/buyer');
     await buyer.collection('purchased_media').doc('shared').set({avatarId:avatar.id,type:'image',mediaUrl:url('image')});
-    const full = await getMediaTimelineOffers.run(input, {auth:{uid:'buyer'}});
-    const paged = [];
-    let after, pages = 0;
-    do {
-      const page = await getMediaTimelineOffers.run({...input,paged:true,after}, {auth:{uid:'buyer'}});
-      assert.ok(page.items.length <= 8);
-      paged.push(...page.items);
-      after = page.next;
-      assert.ok(++pages < 10);
-    } while (after);
-    assert.ok(pages > 1);
-    assert.deepEqual(paged,full);
+    async function readPages() {
+      const full = await getMediaTimelineOffers.run(input, {auth:{uid:'buyer'}});
+      const paged = [];
+      let after, pages = 0;
+      do {
+        const page = await getMediaTimelineOffers.run({...input,paged:true,after}, {auth:{uid:'buyer'}});
+        assert.ok(page.items.length <= 8);
+        paged.push(...page.items);
+        after = page.next;
+        assert.ok(++pages < 10);
+      } while (after);
+      assert.ok(pages > 1);
+      assert.deepEqual(paged,full);
+      return full;
+    }
+    const full = await readPages();
+    assert.equal(full[0].playlistId,'list');
+    // At equal order, priority beats the playlist ID on both sides of a page boundary.
+    await second.update({priority:10});
+    const expected = [
+      ...full.filter(row => row.playlistId === 'second' && row.order === 0),
+      ...full.filter(row => row.playlistId === 'list'),
+      ...full.filter(row => row.order > 0),
+    ];
+    assert.deepEqual(await readPages(), expected);
+    await second.update({priority:'10'});
+    assert.deepEqual(await readPages(), expected);
+    await second.update({priority:0});
     await playlist.collection('confirmedItems').doc('previous').set({userId:'buyer',type:'image',mediaId:'unique',mediaUrl:url('unique')});
     const later = await getMediaTimelineOffers.run({...input,paged:true,after:{order:0,playlistId:'second',itemId:'06'}}, {auth:{uid:'buyer'}});
     assert.deepEqual(later.items,[]);

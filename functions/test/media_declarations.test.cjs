@@ -34,16 +34,24 @@ test('new free files, revisions, prices, and immutable declarations use the owne
   const id='file',target=avatar.path+'/audios/'+id,source='avatars/'+avatar.id+'/audio/file.wav';
   const job=avatar.path+'/galleryUploads/'+id;
   const marker=(receipt,mode)=>({rightsUid:str(uid),rightsMode:str(mode),rightsReceipt:str(receipt)});
+  // The versioned receipt uses the same fixed statement for every locale.
+  // The translated checkbox copy is stored separately as text.
+  const sourceCode=require('node:fs').readFileSync(require.resolve('../../lib/services/media_rights.dart'),'utf8');
+  const statement=sourceCode.match(/static const statement\s*=\s*'([^']+)'/)[1];
+  assert.match(sourceCode,/'statement': statement/);
   function proof(receipt,mode,path,url){
     return doc(user.path+'/mediaDeclarations/'+receipt,{...marker(receipt,mode),target:str(target),
       source:str(path),...(url&&{url:str(url)}),version:str('media-rights-v1'),locale:str('en'),
-      accepted:{booleanValue:true},statement:str(require('../../assets/lang/de.json')['seller.mediaRights']),
+      accepted:{booleanValue:true},statement:str(statement),
       ...(!url&&{checksum:str('file-digest')}),
       text:str(require('../../assets/lang/en.json')['seller.mediaRights'])},['rightsAt']);
   }
   const intent={id:str(id),type:str('audio'),avatarId:str(avatar.id),createdAt:{integerValue:'1'},
     ownerUid:str(uid),contentMd5:str('file-digest'),storagePath:str(source),state:str('pending')};
   await commit([doc(job,intent)],false);
+  const changed=proof(id,'free',source);
+  changed.update.fields.statement=str(statement+'!');
+  await commit([changed,doc(job,{...intent,...marker(id,'free')},['rightsAt'])],false);
   await commit([proof(id,'free',source),doc(job,{...intent,...marker(id,'free')},['rightsAt'])],true);
   const at=(await db.doc(job).get()).get('rightsAt');
   const url='https://example.test/a.wav';

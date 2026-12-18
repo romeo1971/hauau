@@ -246,23 +246,26 @@ class AvatarData {
     Map<String, dynamic>? dynamics,
     Map<String, dynamic>? liveAvatar,
     bool clearAvatarImageUrl = false,
+    bool replaceProfile = false,
     String? slug,
   }) {
     return AvatarData(
       id: id ?? this.id,
       userId: userId ?? this.userId,
       firstName: firstName ?? this.firstName,
-      nickname: nickname ?? this.nickname,
-      lastName: lastName ?? this.lastName,
-      birthDate: birthDate ?? this.birthDate,
-      deathDate: deathDate ?? this.deathDate,
-      calculatedAge: calculatedAge ?? this.calculatedAge,
+      nickname: replaceProfile ? nickname : nickname ?? this.nickname,
+      lastName: replaceProfile ? lastName : lastName ?? this.lastName,
+      birthDate: replaceProfile ? birthDate : birthDate ?? this.birthDate,
+      deathDate: replaceProfile ? deathDate : deathDate ?? this.deathDate,
+      calculatedAge: replaceProfile
+          ? calculatedAge
+          : calculatedAge ?? this.calculatedAge,
       avatarImageUrl: clearAvatarImageUrl
           ? null
           : (avatarImageUrl ?? this.avatarImageUrl),
-      city: city ?? this.city,
-      postalCode: postalCode ?? this.postalCode,
-      country: country ?? this.country,
+      city: replaceProfile ? city : city ?? this.city,
+      postalCode: replaceProfile ? postalCode : postalCode ?? this.postalCode,
+      country: replaceProfile ? country : country ?? this.country,
       imageUrls: imageUrls ?? this.imageUrls,
       videoUrls: videoUrls ?? this.videoUrls,
       textFileUrls: textFileUrls ?? this.textFileUrls,
@@ -335,10 +338,7 @@ class AvatarData {
     return imageUrls.where((url) => url.isNotEmpty).firstOrNull;
   }
 
-  static String _galleryBio(Object? bio, Object? greeting) => [
-    bio,
-    greeting,
-  ]
+  static String _galleryBio(Object? bio, Object? greeting) => [bio, greeting]
       .whereType<String>()
       .map((s) => s.trim())
       .where((s) => s.isNotEmpty)
@@ -353,9 +353,11 @@ class AvatarData {
         'firstName': grant['name'],
         'firstNamePublic': true,
         'shortBio': _galleryBio(grant['bio'], grant['greeting']),
-        'hasFeedVideo': (grant['media'] as List?)?.any(
-          (item) => item is Map && item['type'] == 'video',
-        ) == true,
+        'hasFeedVideo':
+            (grant['media'] as List?)?.any(
+              (item) => item is Map && item['type'] == 'video',
+            ) ==
+            true,
       });
 
   /// Only a live, owner-confirmed private row may use the owner's name.
@@ -385,7 +387,8 @@ class AvatarData {
         firstNamePublic: firstNamePublic,
         nicknamePublic: nicknamePublic,
         lastNamePublic: lastNamePublic,
-        firstName: (privateOwner || firstNamePublic == true) && firstName.isNotEmpty
+        firstName:
+            (privateOwner || firstNamePublic == true) && firstName.isNotEmpty
             ? firstName
             : 'Avatar',
         nickname: privateOwner || nicknamePublic == true ? nickname : null,

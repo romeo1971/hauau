@@ -425,7 +425,36 @@ class _SurfaceState extends State<CommunitySurface> {
   }
 }
 
-// Reuse the decoded public portrait from the first frame in the live button.
+// Called only by the direct owner button after verifying the current grant.
+@JS('hauauPrivateGalleryConnection.owns')
+external JSBoolean _ownsGallery(JSString scope);
+
+String? visibleOwnerPortrait(String id, String scope) {
+  final connection = web.window.getProperty<JSObject?>(
+    'hauauPrivateGalleryConnection'.toJS,
+  );
+  if (connection == null ||
+      !connection.has('owns') ||
+      !_ownsGallery(scope.toJS).toDart) {
+    return null;
+  }
+  final gallery = web.document.getElementById('home-start');
+  if (gallery?.getAttribute('data-gallery-avatar') != id) return null;
+  final image =
+      gallery!.querySelector('img[data-avatar-portrait]')
+          as web.HTMLImageElement?;
+  if (image == null ||
+      image.hasAttribute('hidden') ||
+      !image.complete ||
+      image.naturalWidth == 0 ||
+      image.dataset['avatarPortrait'] != id ||
+      !image.src.startsWith('data:image/')) {
+    return null;
+  }
+  return image.src;
+}
+
+// Reuse the decoded portrait only when the button names the exact same image.
 Widget? startupFanclubPortrait(String? id, String? url, double diameter) {
   if (id == null || url == null) return null;
   final image =
@@ -435,7 +464,14 @@ Widget? startupFanclubPortrait(String? id, String? url, double diameter) {
       !image.complete ||
       image.naturalWidth == 0 ||
       image.dataset['avatarPortrait'] != id ||
-      image.dataset['photoUrl'] != url) {
+      (image.dataset['photoUrl'] != url &&
+          !(url.startsWith('data:image/') &&
+              !image.hasAttribute('hidden') &&
+              image.src == url &&
+              image
+                      .closest('#home-start')
+                      ?.getAttribute('data-gallery-avatar') ==
+                  id))) {
     return null;
   }
   return _FanclubImage(

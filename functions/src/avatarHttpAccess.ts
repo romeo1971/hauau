@@ -4,7 +4,7 @@ import type { Request, Response } from 'express';
 
 export async function verifiedToken(req: Request, res: Response) {
   const token = /^Bearer (\S+)$/i.exec(req.get('authorization') || '')?.[1];
-  const user = token ? await admin.auth().verifyIdToken(token).catch(() => null) : null;
+  const user = token ? await admin.auth().verifyIdToken(token,true).catch(() => null) : null;
   if (!user) { res.sendStatus(401); return null; }
   return user;
 }
@@ -13,6 +13,13 @@ export async function authorizedMaintenance(req: Request, res: Response) {
   const user = await verifiedToken(req, res);
   if (!user) return false;
   if (user.isAdmin !== true) { res.sendStatus(403); return false; }
+  const [record, erased] = await Promise.all([
+    admin.auth().getUser(user.uid).catch(() => null),
+    admin.firestore().doc('accountErasures/'+user.uid).get(),
+  ]);
+  if (!record || record.disabled || record.customClaims?.isAdmin !== true || erased.exists) {
+    res.sendStatus(403); return false;
+  }
   return true;
 }
 

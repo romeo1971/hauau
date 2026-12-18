@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,7 +9,15 @@ void main() {
   late List<int> selected;
   late List<int> visible;
 
-  Future<void> openFeed(WidgetTester tester, {List<int>? startupSteps}) async {
+  Future<void> openFeed(
+    WidgetTester tester, {
+    List<int>? startupSteps,
+    ({Object identity, bool ready})? Function(int, int)? wheelTarget,
+    bool Function(int, int)? canReplayStartupStep,
+    VoidCallback? cancelWheelPreview,
+    bool paintWheelNeighbors = false,
+    bool? Function(int)? waitingForWheelFile,
+  }) async {
     pages = PageController(initialPage: 2);
     selected = [];
     visible = [2];
@@ -20,6 +29,12 @@ void main() {
             controller: pages,
             index: index,
             itemCount: 6,
+            wheelTarget: wheelTarget,
+            paintWheelNeighbors: paintWheelNeighbors,
+            waitingForWheelFile: waitingForWheelFile,
+            pageKey: paintWheelNeighbors ? (index) => ValueKey(index) : null,
+            canReplayStartupStep: canReplayStartupStep,
+            cancelWheelPreview: cancelWheelPreview ?? () {},
             takeStartupSteps: () {
               final steps = startupSteps;
               startupSteps = null;
@@ -75,6 +90,415 @@ void main() {
     await tester.pumpAndSettle();
     expect(pages.page, 2);
     expect(selected, isEmpty);
+  });
+
+  Future<void> scroll(
+    WidgetTester tester,
+    double distance, {
+    int ms = 0,
+  }) async {
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        timeStamp: Duration(milliseconds: ms),
+        position: const Offset(300, 250),
+        scrollDelta: Offset(0, distance),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 16));
+  }
+
+  testWidgets(
+    'a captured Home wheel waits for motion before selecting and returning',
+    (tester) async {
+      var ready = false;
+      final cancelled = <int>[];
+      await openFeed(
+        tester,
+        startupSteps: [1],
+        canReplayStartupStep: (_, _) => true, // A still frame is decoded.
+        wheelTarget: (from, to) => (identity: (from, to), ready: ready),
+        cancelWheelPreview: () => cancelled.add(selected.length),
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(pages.page, 2);
+      expect(visible, [2]);
+      ready = true;
+      await tester.pumpAndSettle();
+      expect(selected, [3]);
+      ready = false;
+      await scroll(tester, -700);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(pages.page, 3);
+      ready = true;
+      await tester.pumpAndSettle();
+      expect(selected, [3, 2]);
+      expect(cancelled, isEmpty);
+    },
+  );
+
+  Finder card(int index) => find.text('Avatar $index', skipOffstage: false);
+
+  testWidgets(
+    'a mounted Home gallery keeps its player through a late grant and tab return',
+    (tester) async {
+      pages = PageController();
+      addTearDown(pages.dispose);
+      Future<void> show({int? proof, int account = 1, bool active = true}) =>
+          tester.pumpWidget(
+            MaterialApp(
+              home: AvatarMediaPages(
+                controller: pages,
+                index: 0,
+                itemCount: 2,
+                pageKey: (index) => ValueKey((account, index, false, 0)),
+                paintWheelNeighbors: true,
+                wheelTarget: !active
+                    ? null
+                    : (from, to) => proof == null
+                          ? null
+                          : (identity: (from, to, proof), ready: true),
+                itemBuilder: (_, page) => Center(child: Text('Avatar $page')),
+                onSettled: (_) {},
+              ),
+            ),
+          );
+      await show();
+      final mounted = tester.element(card(0));
+      await show(proof: 1);
+      expect(tester.element(card(0)), same(mounted));
+      await show(proof: 1, active: false);
+      await show(proof: 2);
+      expect(tester.element(card(0)), same(mounted));
+      await show(account: 2);
+      expect(mounted.mounted, isFalse);
+    },
+  );
+
+  testWidgets(
+    'a slow granted predecessor retains a single step until playback',
+    (tester) async {
+      var loading = true;
+      await openFeed(
+        tester,
+        paintWheelNeighbors: true,
+        waitingForWheelFile: (index) => index == 1 && loading,
+        wheelTarget: (from, to) => (identity: (from, to), ready: !loading),
+      );
+      final previous = tester.element(card(1));
+      await scroll(tester, -710);
+      await tester.pump(const Duration(seconds: 4));
+      expect(pages.page, 2);
+      expect(selected, isEmpty);
+      loading = false;
+      await tester.pumpAndSettle();
+      expect(selected, [1]);
+      expect(tester.element(card(1)), same(previous));
+      await scroll(tester, 710);
+      await tester.pumpAndSettle();
+      expect(selected, [1, 2]);
+    },
+  );
+
+  testWidgets(
+    'a gallery mounted on the next frame keeps the original eight second limit',
+    (tester) async {
+      bool? waiting;
+      var cancelled = 0;
+      await openFeed(
+        tester,
+        waitingForWheelFile: (_) => waiting,
+        wheelTarget: (from, to) =>
+            (identity: (from, to), ready: waiting == false),
+        cancelWheelPreview: () => cancelled++,
+      );
+      await scroll(tester, -710);
+      waiting = true;
+      await tester.pump(const Duration(seconds: 4));
+      expect(cancelled, 0);
+      await tester.pump(const Duration(milliseconds: 3984));
+      expect(cancelled, 1);
+      waiting = false;
+      await tester.pumpAndSettle();
+      expect(selected, isEmpty);
+      expect(pages.page, 2);
+    },
+  );
+
+  testWidgets(
+    'a stalled gallery step expires at eight seconds and ignores a late file',
+    (tester) async {
+      final file = Completer<void>();
+      var cancelled = 0;
+      await openFeed(
+        tester,
+        waitingForWheelFile: (index) => index == 1 && !file.isCompleted,
+        wheelTarget: (from, to) =>
+            (identity: (from, to), ready: file.isCompleted),
+        cancelWheelPreview: () => cancelled++,
+      );
+      await scroll(tester, -710);
+      // scroll() already pumped the first 16 ms.
+      await tester.pump(const Duration(milliseconds: 7983));
+      expect(cancelled, 0);
+      expect(pages.page, 2);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(cancelled, 1);
+      file.complete();
+      await tester.pumpAndSettle();
+      expect(pages.page, 2);
+      expect(selected, isEmpty);
+      await scroll(tester, -710, ms: 9000);
+      await tester.pumpAndSettle();
+      expect(selected, [1]);
+    },
+  );
+
+  testWidgets(
+    'Home paints the requested neighbor before moving the same card into view',
+    (tester) async {
+      var ready = false;
+      await openFeed(
+        tester,
+        paintWheelNeighbors: true,
+        wheelTarget: (from, to) => (identity: (from, to), ready: ready),
+      );
+      final target = tester.element(card(3));
+      await scroll(tester, 710);
+      expect(pages.page, 2);
+      expect(tester.element(card(3)), same(target));
+      expect(tester.getRect(card(3)), tester.getRect(card(2)));
+      ready = true;
+      await tester.pumpAndSettle();
+      expect(selected, [3]);
+      expect(tester.element(card(3)), same(target));
+      final previous = tester.element(card(2));
+      ready = false;
+      await scroll(tester, -710);
+      expect(tester.getRect(card(2)), tester.getRect(card(3)));
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      expect(pages.page, 3);
+      expect(tester.element(card(2)), same(previous));
+      expect(selected, [3]);
+    },
+  );
+
+  testWidgets(
+    'a Home wheel still waits after 1800 ms and accepts a confirmed photo',
+    (tester) async {
+      bool? photos;
+      await openFeed(
+        tester,
+        wheelTarget: (from, to) =>
+            (identity: (from, to), ready: photos == true),
+      );
+      await scroll(tester, 710);
+      await tester.pump(const Duration(milliseconds: 1950));
+      expect(pages.page, 2);
+      expect(selected, isEmpty);
+      photos = true;
+      await tester.pumpAndSettle();
+      expect(selected, [3]);
+    },
+  );
+
+  testWidgets(
+    'Home drops stale captured steps and releases a short wheel preview',
+    (tester) async {
+      var epoch = 0;
+      var primed = false;
+      await openFeed(
+        tester,
+        startupSteps: [1, 1],
+        canReplayStartupStep: (_, _) => true,
+        wheelTarget: (from, to) {
+          primed = true;
+          return (identity: (from, to, epoch), ready: epoch > 0);
+        },
+        cancelWheelPreview: () => primed = false,
+      );
+      expect(primed, isTrue);
+      epoch++;
+      await tester.pumpAndSettle();
+      expect(primed, isFalse);
+      await scroll(tester, 12);
+      expect(primed, isTrue);
+      await tester.pumpAndSettle();
+      expect(primed, isFalse);
+      expect(pages.page, 2);
+      expect(selected, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'the first guest wheel waits for the current video and commits once',
+    (tester) async {
+      var decoded = false;
+      await openFeed(
+        tester,
+        wheelTarget: (from, to) => (identity: (from, to), ready: decoded),
+      );
+      await scroll(tester, 710);
+      await scroll(tester, 160);
+      await tester.pump(const Duration(milliseconds: 340));
+      expect(pages.page, 2);
+      expect(visible, [2]);
+      expect(selected, isEmpty);
+      decoded = true;
+      await tester.pumpAndSettle();
+      expect(pages.page, 3);
+      expect(selected, [3]);
+      await scroll(tester, -710);
+      await tester.pumpAndSettle();
+      expect(selected, [3, 2]);
+    },
+  );
+
+  testWidgets(
+    'reversal, version change and touch cancel deferred wheel input',
+    (tester) async {
+      var epoch = 0;
+      await openFeed(
+        tester,
+        wheelTarget: (from, to) => (identity: (from, to, epoch), ready: false),
+      );
+      await scroll(tester, 510);
+      await scroll(tester, -510);
+      await tester.pumpAndSettle();
+      await scroll(tester, 510);
+      epoch++;
+      await tester.pumpAndSettle();
+      await scroll(tester, 510);
+      await tester.tapAt(const Offset(300, 250));
+      await tester.pumpAndSettle();
+      expect(visible, [2]);
+      expect(selected, isEmpty);
+      expect(pages.page, 2);
+    },
+  );
+
+  testWidgets('a reversal through zero also waits for the opposite video', (
+    tester,
+  ) async {
+    var decoded = false;
+    await openFeed(
+      tester,
+      wheelTarget: (from, to) =>
+          (identity: (from, to), ready: to < from || decoded),
+    );
+    await scroll(tester, -8);
+    await scroll(tester, 60);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(pages.page, 2);
+    expect(visible, [2]);
+    expect(selected, isEmpty);
+    decoded = true;
+    await tester.pumpAndSettle();
+    expect(selected, [3]);
+  });
+
+  testWidgets(
+    'an expired wheel never reveals an undecoded page or jumps later',
+    (tester) async {
+      var decoded = false;
+      await openFeed(
+        tester,
+        wheelTarget: (from, to) => (identity: (from, to), ready: decoded),
+      );
+      await scroll(tester, 610);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      expect(pages.page, 2);
+      expect(visible, [2]);
+      decoded = true;
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(selected, isEmpty);
+      await scroll(tester, 610);
+      await tester.pumpAndSettle();
+      expect(selected, [3]);
+    },
+  );
+
+  testWidgets(
+    'the first frame after a long render pause cannot replay a wheel',
+    (tester) async {
+      var decoded = false;
+      await openFeed(
+        tester,
+        wheelTarget: (from, to) => (identity: (from, to), ready: decoded),
+      );
+      await scroll(tester, 610);
+      decoded = true;
+      await tester.pump(const Duration(milliseconds: 3100));
+      await tester.pumpAndSettle();
+      expect(pages.page, 2);
+      expect(selected, isEmpty);
+    },
+  );
+
+  for (final startup in [true, false]) {
+    testWidgets(
+      'a trailing Home wheel keeps the pending video (startup: $startup)',
+      (tester) async {
+        var ready = false;
+        var resets = 0;
+        await openFeed(
+          tester,
+          paintWheelNeighbors: true,
+          startupSteps: startup ? [1] : null,
+          canReplayStartupStep: (_, _) => true,
+          wheelTarget: (from, to) => (identity: (from, to), ready: ready),
+          cancelWheelPreview: () => resets++,
+        );
+        if (!startup) await scroll(tester, 610, ms: 100);
+        await tester.pump(const Duration(milliseconds: 220));
+        await scroll(tester, 6, ms: 340);
+        expect(resets, 0);
+        expect(pages.page, 2);
+        ready = true;
+        await tester.pumpAndSettle();
+        expect(selected, [3]);
+      },
+    );
+  }
+
+  testWidgets('repeating a Home wheel preserves the video until reversal', (
+    tester,
+  ) async {
+    var resets = 0;
+    await openFeed(
+      tester,
+      paintWheelNeighbors: true,
+      wheelTarget: (from, to) => (identity: (from, to), ready: to == 1),
+      cancelWheelPreview: () => resets++,
+    );
+    await scroll(tester, 610, ms: 100);
+    await tester.pump(const Duration(milliseconds: 2900));
+    await scroll(tester, 610, ms: 3016);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(resets, 0);
+    await scroll(tester, -610, ms: 3152);
+    expect(resets, 1);
+    await tester.pumpAndSettle();
+    expect(selected, [1]);
+  });
+
+  testWidgets('a fresh wheel has its own deadline even in the same direction', (
+    tester,
+  ) async {
+    var decoded = false;
+    await openFeed(
+      tester,
+      wheelTarget: (from, to) => (identity: (from, to), ready: decoded),
+    );
+    await scroll(tester, 610, ms: 100);
+    await tester.pump(const Duration(milliseconds: 2934));
+    await scroll(tester, 610, ms: 3050);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(pages.page, 2);
+    decoded = true;
+    await tester.pumpAndSettle();
+    expect(selected, [3]);
   });
 
   testWidgets('small wheel steps move immediately and settle one neighbor', (
@@ -319,6 +743,182 @@ void main() {
   );
 
   testWidgets(
+    'the same Home card stays onscreen when a confirmed predecessor arrives',
+    (tester) async {
+      final controller = PageController(keepPage: false);
+      addTearDown(controller.dispose);
+      final order = ValueNotifier(['B', 'C']);
+      addTearDown(order.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ValueListenableBuilder<List<String>>(
+            valueListenable: order,
+            builder: (_, ids, _) {
+              final index = ids.indexOf('B');
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (controller.page != index.toDouble()) {
+                  controller.jumpToPage(index);
+                }
+              });
+              return AvatarMediaPages(
+                controller: controller,
+                index: index,
+                itemCount: ids.length,
+                pageKey: (i) => ValueKey(ids[i]),
+                onSettled: (_) => fail('renumbering is not a swipe'),
+                itemBuilder: (_, i) => ColoredBox(
+                  color: Colors.black,
+                  child: Text(ids[i], key: ValueKey(ids[i])),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      final original = tester.element(find.text('B'));
+      for (final ids in [
+        ['B', 'C', 'D'],
+        ['A', 'B', 'C', 'D'],
+        ['B', 'C', 'D'],
+        ['X', 'A', 'B', 'C', 'D'],
+        ['B'],
+      ]) {
+        order.value = ids;
+        await tester.pump();
+        expect(find.text('B'), findsOneWidget, reason: ids.join());
+        expect(tester.getTopLeft(find.text('B')).dy, 0, reason: ids.join());
+        expect(tester.element(find.text('B')), same(original));
+        await tester.pumpAndSettle();
+        expect(tester.element(find.text('B')), same(original));
+      }
+    },
+  );
+
+  testWidgets('a changed account or publication drops the retained page', (
+    tester,
+  ) async {
+    final controller = PageController(keepPage: false);
+    addTearDown(controller.dispose);
+    Future<void> show(int account, int version, bool published) =>
+        tester.pumpWidget(
+          MaterialApp(
+            home: AvatarMediaPages(
+              controller: controller,
+              index: 0,
+              itemCount: 1,
+              pageKey: (_) => ValueKey((account, 'B', published, version)),
+              onSettled: (_) => fail('replacement is not a swipe'),
+              itemBuilder: (_, _) => const Text('B'),
+            ),
+          ),
+        );
+    await show(1, 1, true);
+    for (final (account, version, published) in [
+      (1, 2, true),
+      (1, 2, false),
+      (2, 2, false),
+    ]) {
+      final old = tester.element(find.text('B'));
+      await show(account, version, published);
+      expect(old.mounted, isFalse);
+      expect(find.text('B'), findsOneWidget);
+    }
+  });
+
+  testWidgets(
+    'the first drag after renumbering reports the newly visible Home card',
+    (tester) async {
+      final controller = PageController(keepPage: false);
+      addTearDown(controller.dispose);
+      final order = ValueNotifier(['B']);
+      addTearDown(order.dispose);
+      final visible = <String>[];
+      final committed = <String>[];
+      final settled = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ValueListenableBuilder<List<String>>(
+            valueListenable: order,
+            builder: (_, ids, _) => AvatarMediaPages(
+              controller: controller,
+              index: ids.indexOf('B'),
+              itemCount: ids.length,
+              pageKey: (i) => ValueKey(ids[i]),
+              onVisiblePageChanged: (i) => visible.add(ids[i]),
+              onCommittedPage: (i) => committed.add(ids[i]),
+              onSettled: (i) => settled.add(ids[i]),
+              itemBuilder: (_, i) => Text(ids[i]),
+            ),
+          ),
+        ),
+      );
+      order.value = ['A', 'B'];
+      await tester.pumpAndSettle();
+      expect(controller.page, 1);
+      expect(settled, isEmpty);
+      final finger = await tester.startGesture(const Offset(300, 80));
+      await finger.moveBy(const Offset(0, 400));
+      await tester.pump();
+      expect(controller.page, lessThan(.5));
+      expect(visible, ['A']);
+      await finger.up();
+      await tester.pumpAndSettle();
+      expect(committed, ['A']);
+      expect(settled, ['A']);
+    },
+  );
+
+  for (final changed in [false, true]) {
+    testWidgets(
+      'a pending Home wheel follows the same pair only (changed: $changed)',
+      (tester) async {
+        final order = ValueNotifier(['B', 'C']);
+        final controller = PageController();
+        addTearDown(order.dispose);
+        addTearDown(controller.dispose);
+        final settled = <String>[];
+        var ready = false;
+        var queued = true;
+        void cancel() {}
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ValueListenableBuilder<List<String>>(
+              valueListenable: order,
+              builder: (_, ids, _) => AvatarMediaPages(
+                controller: controller,
+                index: ids.indexOf('B'),
+                itemCount: ids.length,
+                paintWheelNeighbors: true,
+                pageKey: (i) => ValueKey(ids[i]),
+                cancelWheelPreview: cancel,
+                takeStartupSteps: () {
+                  if (!queued) return null;
+                  queued = false;
+                  return [1];
+                },
+                canReplayStartupStep: (_, _) => true,
+                wheelTarget: (from, to) =>
+                    (identity: (ids[from], ids[to]), ready: ready),
+                onSettled: (i) => settled.add(ids[i]),
+                itemBuilder: (_, i) => Text(ids[i]),
+              ),
+            ),
+          ),
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+        order.value = ['A', 'B', if (changed) 'D', 'C'];
+        await tester.pump();
+        expect(controller.page, 1);
+        expect(settled, isEmpty);
+        ready = true;
+        await tester.pumpAndSettle();
+        expect(settled, changed ? <String>[] : ['C']);
+        expect(controller.page, changed ? 1 : 2);
+      },
+    );
+  }
+
+  testWidgets(
     'a buffered backwards drag survives inserting the predecessor before the restored Home card',
     (tester) async {
       final count = ValueNotifier(1);
@@ -527,14 +1127,15 @@ void main() {
                   relocated = true;
                   selected =
                       1; // The same private ID now has a public predecessor.
-                  WidgetsBinding.instance.addPostFrameCallback(
-                    (_) => controller.jumpToPage(1),
-                  );
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (controller.page != 1) controller.jumpToPage(1);
+                  });
                 }
                 return AvatarMediaPages(
                   controller: controller,
                   index: selected,
                   itemCount: confirmed ? 3 : 2,
+                  pageKey: (i) => ValueKey(confirmed ? i - 1 : i),
                   awaitingPreviousPage: !confirmed,
                   takeStartupSteps: () {
                     if (!startup) return null;

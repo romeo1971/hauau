@@ -44,7 +44,7 @@ function epoch(value: any): number {
   return typeof value === 'string' ? Date.parse(value) : NaN;
 }
 
-function active(p: FirebaseFirestore.DocumentData, profile: FirebaseFirestore.DocumentData, offset: number, now = Date.now()) {
+export function timelineScheduleActive(p: FirebaseFirestore.DocumentData, profile: FirebaseFirestore.DocumentData, offset: number, now = Date.now()) {
   const local = new Date(now + offset * 60000);
   const hour = local.getUTCHours();
   const slot = hour < 3 || hour >= 23 ? 5 : hour < 6 ? 0 : hour < 11 ? 1 : hour < 14 ? 2 : hour < 18 ? 3 : 4;
@@ -58,7 +58,12 @@ function active(p: FirebaseFirestore.DocumentData, profile: FirebaseFirestore.Do
   const target = p.targeting ?? {};
   if (target.gender && target.gender !== 'any' && target.gender !== profile.gender) return false;
   if (target.matchUserDob) {
-    const dob = new Date(epoch(profile.dob ?? profile.birthDate ?? profile.dateOfBirth));
+    // Keep historical instants unchanged. Only a tag for this exact write
+    // records the calendar day picked in the original local timezone.
+    const tag = profile.dobCalendar;
+    const tagged = Number.isSafeInteger(profile.dob) && tag?.source === profile.dob &&
+      Number.isSafeInteger(tag.utcDay) && tag.utcDay % 86400000 === 0;
+    const dob = new Date(tagged ? tag.utcDay : epoch(profile.dob ?? profile.birthDate ?? profile.dateOfBirth));
     if (dob.getUTCMonth() !== local.getUTCMonth() || dob.getUTCDate() !== local.getUTCDate()) return false;
   }
   const recent = (days: unknown, date: unknown) => days == null ||
@@ -114,14 +119,42 @@ export function requireReadySeller(profile: FirebaseFirestore.DocumentData | und
 type TimelineCursor = {order:number; playlistId:string; itemId:string};
 type TimelinePage = {after?:TimelineCursor; next?:TimelineCursor};
 const pageSize = 8;
+const listConcurrency = 8;
+
+async function timelineRows(tx: FirebaseFirestore.Transaction, query: FirebaseFirestore.Query) {
+  const rows: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+  const batchSize = 100;
+  for (;;) {
+    const batch = await tx.get(query.limit(batchSize));
+    rows.push(...batch.docs);
+    if (batch.size < batchSize) return rows;
+    query = query.startAfter(batch.docs[batch.size - 1]);
+  }
+}
 const compareId = (a:string, b:string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
-async function firstOccurrences(tx:FirebaseFirestore.Transaction, lists:FirebaseFirestore.DocumentSnapshot[], page:TimelinePage) {
+// Resolve the cursor's playlist from the same snapshot as the items. Keep
+// targeting data off the public cursor, including for older callers.
+function timelineOrder(lists: FirebaseFirestore.DocumentSnapshot[]) {
+  const priorities = new Map(lists.map(list => {
+    const raw = list.get('priority');
+    const value = typeof raw === 'string' && /^[+-]?\d+$/.test(raw.trim()) ? Number(raw) : raw;
+    return [list.id, Number.isFinite(value) ? Math.trunc(value) : 0];
+  }));
+  const compareLists = (a: string, b: string) =>
+    (priorities.get(b) ?? 0) - (priorities.get(a) ?? 0) || compareId(a, b);
+  const compareItems = (a: TimelineCursor, b: TimelineCursor) =>
+    a.order - b.order || compareLists(a.playlistId, b.playlistId) || compareId(a.itemId, b.itemId);
+  return {compareLists, compareItems};
+}
+
+async function firstOccurrences(tx:FirebaseFirestore.Transaction, lists:FirebaseFirestore.DocumentSnapshot[], page:TimelinePage,
+    order: ReturnType<typeof timelineOrder>) {
   const after = page.after;
-  const groups = await Promise.all(lists.map(async list => {
+  async function candidates(list:FirebaseFirestore.DocumentSnapshot) {
     let query = list.ref.collection('timelineItems').orderBy('order').orderBy(admin.firestore.FieldPath.documentId());
     if (after) {
-      const side = compareId(list.id, after.playlistId);
+      const side = order.compareLists(list.id, after.playlistId);
       if (side === 0) query = query.startAfter(after.order, after.itemId);
       else if (side < 0) query = query.startAfter(after.order);
       else query = query.startAt(after.order);
@@ -129,9 +162,15 @@ async function firstOccurrences(tx:FirebaseFirestore.Transaction, lists:Firebase
     return (await tx.get(query.limit(pageSize + 1))).docs.map(doc => ({
       doc, cursor:{order:doc.get('order'), playlistId:list.id, itemId:doc.id},
     }));
-  }));
-  const ordered = groups.flat().sort((a,b) => a.cursor.order - b.cursor.order ||
-    compareId(a.cursor.playlistId,b.cursor.playlistId) || compareId(a.doc.id,b.doc.id));
+  }
+  const ordered: Awaited<ReturnType<typeof candidates>> = [];
+  for (let i=0; i<lists.length; i+=listConcurrency) {
+    const groups = await Promise.all(lists.slice(i,i+listConcurrency).map(candidates));
+    ordered.push(...groups.flat());
+    ordered.sort((a,b) => order.compareItems(a.cursor, b.cursor));
+    // Keep one extra occurrence across all batches to detect the next page.
+    ordered.splice(pageSize+1);
+  }
   if (ordered.length > pageSize) page.next = ordered[pageSize - 1].cursor;
   const byList = new Map<string, FirebaseFirestore.DocumentSnapshot[]>();
   for (const {doc,cursor} of ordered.slice(0,pageSize)) {
@@ -158,7 +197,9 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
   const collection = avatar.ref.collection('playlists');
   const [buyerDoc, lists] = await Promise.all([
     buyer ? tx.get(buyer) : null,
-    specified ? tx.get(collection.doc(input.playlistId)).then(p => [p]) : tx.get(collection).then(q => q.docs),
+    specified ? tx.get(collection.doc(input.playlistId)).then(p => [p]) :
+      timelineRows(tx,collection.orderBy(admin.firestore.FieldPath.documentId()).select(
+        'priority','timelineEnabled','weeklySchedules','specialSchedules','scheduleMode','targeting','timelineLoop','timelineShowAsDuration')),
   ]);
   const profile = buyerDoc?.data() ?? {};
   const now = Date.now();
@@ -167,10 +208,11 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
     const p = playlist.data();
     if (!p || p.timelineEnabled === false) return false;
     return owner ? Array.isArray(p.weeklySchedules) && p.weeklySchedules.some((e: any) => Number(e?.weekday) === day)
-      : active(p, profile, offset, now);
+      : timelineScheduleActive(p, profile, offset, now);
   });
   if (!eligible.length) return [];
-  const window = page ? await firstOccurrences(tx, eligible, page) : null;
+  const order = timelineOrder(lists);
+  const window = page ? await firstOccurrences(tx, eligible, page, order) : null;
   if (window?.size === 0) return [];
   const historical = new Map<string, FirebaseFirestore.DocumentData[]>();
   function remember(row: FirebaseFirestore.DocumentData, fallbackId?: string) {
@@ -184,8 +226,8 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
   const sellerId = avatar.get('userId');
   const seller = !wanted && validKey(sellerId) && sellerId !== uid ? tx.get(users.doc(sellerId)) : buyerDoc;
   const history = !wanted && !page && buyer ? ['purchased_media', 'moments'].map(async table => {
-    const records = await tx.get(buyer.collection(table).where('avatarId', '==', avatar.id));
-    for (const doc of records.docs) remember({...doc.data(), recordedAt:doc.createTime}, table === 'purchased_media' ? doc.id : undefined);
+    const records = await timelineRows(tx,buyer.collection(table).where('avatarId', '==', avatar.id));
+    for (const doc of records) remember({...doc.data(), recordedAt:doc.createTime}, table === 'purchased_media' ? doc.id : undefined);
   }) : [];
   const sellerTerms = Promise.resolve(seller).then(doc => {
     const data = !wanted && validKey(sellerId) ? doc?.data() : undefined;
@@ -198,20 +240,25 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
   const sources = new Map<string, Awaited<ReturnType<typeof linkedMedia>>>();
   const aliases = new Map<string, FirebaseFirestore.DocumentSnapshot[]>();
   const confirmationLists: FirebaseFirestore.DocumentReference[] = [];
+  async function readConfirmations() {
+    while (confirmationLists.length) {
+      const confirmed = await Promise.all(confirmationLists.splice(0,listConcurrency).map(ref =>
+        timelineRows(tx,ref.collection('confirmedItems').where('userId', '==', uid))));
+      for (const docs of confirmed) {
+        docs.forEach(doc => remember({...doc.data(), recordedAt:doc.createTime}));
+      }
+    }
+  }
   for (const playlist of eligible) {
     if (!wanted && buyer) confirmationLists.push(playlist.ref);
     const pageItems = window?.get(playlist.id);
     if (window && !pageItems) continue;
     const p = playlist.data()!;
     const occurrences = playlist.ref.collection('timelineItems');
-    const [[{sellerDisclosure, sellerReady,directReady}], confirmed, items] = await Promise.all([details,
-      Promise.all(confirmationLists.splice(0).map(ref =>
-        tx.get(ref.collection('confirmedItems').where('userId', '==', uid)))),
-      pageItems ?? (specified ? tx.get(occurrences.doc(input.itemId)).then(doc => [doc]) : tx.get(occurrences.orderBy('order')).then(q => q.docs)),
+    const [[{sellerDisclosure, sellerReady,directReady}], , items] = await Promise.all([details,
+      readConfirmations(),
+      pageItems ?? (specified ? tx.get(occurrences.doc(input.itemId)).then(doc => [doc]) : timelineRows(tx,occurrences.orderBy('order'))),
     ]);
-    for (const snapshot of confirmed) {
-      snapshot.docs.forEach(doc => remember({...doc.data(), recordedAt:doc.createTime}));
-    }
     const assetRefs = new Map<string, FirebaseFirestore.DocumentReference>();
     for (const snap of items) {
       const item = snap.data();
@@ -338,7 +385,7 @@ export async function publishedItems(tx: FirebaseFirestore.Transaction, uid: str
           isFree: price.cents === 0}});
     }
   }
-  return result.sort((a, b) => a.order - b.order);
+  return result.sort(order.compareItems);
 }
 
 export const getMediaTimelineOffers = https.onCall(async (data, context) => {

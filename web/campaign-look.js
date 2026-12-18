@@ -68,6 +68,7 @@ export function analyzeScene(source) {
   if(!source.startsWith('data:')){analyzed.set(source,task);task.catch(()=>analyzed.delete(source));}
   return task;
 }
+const openViewers=new WeakMap();
 export function paintLook(element,look,colors=look?.colors||initialColors) {
   roles.forEach((key,index)=>element.style.setProperty('--shop-'+key,colors[index]));
   for(const key of ['lead','accent','subline']){
@@ -82,10 +83,22 @@ export function paintLook(element,look,colors=look?.colors||initialColors) {
   const whiteContrast=1.05/(Math.max(...endpoints)+.05);
   element.style.setProperty('--shop-button-text',colors[3]===initialColors[3]&&colors[4]===initialColors[4]?'#ffffff':darkContrast>=whiteContrast?'#09070a':'#ffffff');
   element.style.setProperty('--shop-scene','url("'+sceneUrl(look)+'")');
+  // Image analysis may complete while this shop's viewer is already open.
+  const viewer=openViewers.get(element);
+  if(viewer?.open)applyViewerPalette(viewer,element);
 }
 // Media dialogs live outside the shop. Only carry the active storefront's theme.
 export function styleMediaDialog(dialog,trigger){
   const shop=trigger.closest('.scene-shop');
+  if(shop){
+    openViewers.set(shop,dialog);
+    dialog.addEventListener('close',()=>{
+      if(!dialog.open&&openViewers.get(shop)===dialog)openViewers.delete(shop);
+    },{once:true});
+  }
+  applyViewerPalette(dialog,shop);
+}
+function applyViewerPalette(dialog,shop){
   dialog.classList.toggle('aurora-viewer',!!shop);
   dialog.classList.toggle('aurora-sunset-lights',!!shop?.classList.contains('aurora-sunset-lights'));
   for(const key of [...roles,'button-text','scene']){

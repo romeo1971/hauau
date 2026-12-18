@@ -16,6 +16,11 @@
     try { return /^\/feed\/[^/]+$/.test(url.pathname) ? decodeURIComponent(url.pathname.slice(6)) : null; }
     catch (_) { return null; }
   };
+  // A signed-in Home tab can live at the root URL with an empty hash.
+  // Only legacy hints without a hash belong exclusively to #/home.
+  function sameHomeRoute(file) {
+    return typeof file?.hash === 'string' ? file.hash === location.hash : location.hash === '#/home';
+  }
   function current(scope) {
     let parts;
     try { parts = JSON.parse(scope); } catch (_) { return false; }
@@ -38,7 +43,22 @@
   }
   let saved = read(sessionStorage,checkpoint), early, live, shell, controlsReady;
   let pausedPhoto, pausedVideo, selectedPreview, restoredProfile, homePortraitRevision;
-  let visibleOwner, fileConfirmation, releaseHomeFrame;
+  let visibleOwner, fileConfirmation, releaseHomeFrame, pendingMount;
+  let transferDecodeUntil = 0;
+  let awaitingTransfer = false;
+  function waitForFile() {
+    if (!fileConfirmation) {
+      let resolve;
+      const promise = new Promise(done => { resolve = done; });
+      fileConfirmation = {promise,resolve};
+    }
+    return fileConfirmation.promise;
+  }
+  function finishFileCheck() {
+    awaitingTransfer = false;
+    fileConfirmation?.resolve();
+    fileConfirmation = null;
+  }
   function rememberOwner(scope) {
     if (!current(scope)) return;
     if (visibleOwner !== scope) {
@@ -102,11 +122,13 @@
   }
   function stop(keepHome = false) {
     releaseHomeFrame?.();
-    fileConfirmation?.resolve();
-    fileConfirmation = null;
+    finishFileCheck();
     visibleOwner = null;
     restoredProfile = null;
+    transferDecodeUntil = 0;
     homePortraitRevision = undefined;
+    pendingMount?.cancel();
+    pendingMount = null;
     if (early) {
       early.ownerHandoff?.(false);
       early.events?.abort();
@@ -125,7 +147,11 @@
   function finishForeground(scope, adoptedFile) {
     if (!saved || route() !== JSON.parse(scope)[3] || route() !== JSON.parse(saved.scope)[3]) return '';
     let action, keepOwner;
-    if (scope === saved.scope && saved.hash === location.hash && current(scope)) {
+    const sameFileScope = scope === saved.scope && current(scope);
+    // Home can normalize / to #/home during the move. Preserve the verified
+    // decoder, but never replay a click from a different URL.
+    if (sameFileScope && adoptedFile && pendingMount?.file === adoptedFile) pendingMount = null;
+    if (sameFileScope && saved.hash === location.hash) {
       keepOwner = restoredProfile?.profile.isOwner === true;
       const cover = early || adoptedFile;
       if (cover?.ownerHandoff) {
@@ -149,24 +175,98 @@
     const element = document.createElement(video ? 'video' : 'img');
     const file = {scope,key,generation,url,video,element};
     element.style.cssText = 'display:block;width:100%;height:100%;object-fit:cover;pointer-events:none';
+    let startAt = 0;
     if (video) {
       element.autoplay = active;
       element.loop = element.playsInline = true;
       element.defaultMuted = element.muted = true;
+      window.hauauHeroSound?.prepare(element);
       element.preload = 'auto';
       const position = read(sessionStorage,stateKey(file));
       if (preview || (position?.[0] === generation && Number.isFinite(position[1]) && position[1] > 0)) {
+        const nativeResume = active && !preview && window.hauauPrivateGalleryConnection.transferring;
+        if (nativeResume) startAt = position[1] / 1000;
         element.addEventListener('loadedmetadata',() => {
           const seconds = preview?.readyState >= 2 && !preview.seeking
             ? preview.currentTime : position?.[0] === generation ? position[1] / 1000 : 0;
           const seek = resumeTime(seconds,element.duration);
-          if (seek > 0) element.currentTime = seek;
+          if (nativeResume && Math.abs(element.currentTime - seek) <= .035) return;
+          if (seek > 0 || nativeResume) element.currentTime = seek;
         },{once:true});
       }
     } else element.alt = '';
-    element.src = url;
+    if (startAt && typeof avatarPlayback !== 'undefined') avatarPlayback.startGuestClip(element,url,startAt);
+    else element.src = url;
     if (video && active) element.play().catch(() => {});
     return file;
+  }
+  // WebKit presents the seek target before playback actually advances.
+  // Wait on the same player, including after a move to Flutter's live slot.
+  function movingVideo(element,signal,ready) {
+    let last, handle, progressTimer, done = false;
+    const finish = () => {
+      if (done || signal.aborted) return;
+      done = true;
+      if (progressTimer != null) clearTimeout(progressTimer);
+      if (handle != null) element.cancelVideoFrameCallback?.(handle);
+      ready();
+    };
+    const frame = (_,metadata) => {
+      if (signal.aborted || done) return;
+      handle = null;
+      const time = metadata.mediaTime;
+      if (element.readyState < 2 || element.seeking || element.paused || !Number.isFinite(time)) {
+        last = undefined;
+      } else {
+        if (time > last) return finish();
+        last = time;
+      }
+      handle = element.requestVideoFrameCallback(frame);
+    };
+    handle = element.requestVideoFrameCallback(frame);
+    // A render blocker also suspends WebKit's compositor callbacks. Only
+    // while it is active, accept playback of a decoded range after the seek.
+    // Once rendering starts the compositor is the sole source of progress.
+    if (window.hauauHeroMedia?.privatePaintBlocked?.()) {
+      let start;
+      const reset = () => {
+        start = undefined;
+        if (progressTimer != null) clearTimeout(progressTimer);
+        progressTimer = undefined;
+      };
+      const progress = () => {
+        if (done || signal.aborted || !window.hauauHeroMedia?.privatePaintBlocked?.()) return reset();
+        if (element.paused || element.seeking || element.readyState < 3 || element.error) return reset();
+        const time = element.currentTime;
+        if (start === undefined || time < start) start = time;
+        // A timeupdate can be hundreds of milliseconds away. Check the
+        // playing decoder while the render blocker suppresses frame events.
+        if (progressTimer == null) {
+          progressTimer = setTimeout(() => { progressTimer = undefined; progress(); },20);
+        }
+        if (time - start < .04 || !element.videoWidth || !element.videoHeight) return;
+        const played = element.played;
+        for (let i = 0; i < played.length; ++i) {
+          if (played.start(i) <= start + .01 && played.end(i) >= time - .01) return finish();
+        }
+      };
+      for (const event of ['seeking','waiting','pause']) element.addEventListener(event,reset,{signal});
+      for (const event of ['playing','seeked','timeupdate']) element.addEventListener(event,progress,{signal});
+      progress();
+    }
+    signal.addEventListener('abort',() => {
+      if (progressTimer != null) clearTimeout(progressTimer);
+      if (!done && handle != null) element.cancelVideoFrameCallback?.(handle);
+    },{once:true});
+    // A user who disabled autoplay needs the playable original to interact.
+    if (element.paused) element.play().catch(error => {
+      if (signal.aborted || done || error?.name !== 'NotAllowedError') return;
+      const decoded = () => {
+        if (element.paused && element.readyState >= 2 && !element.seeking) finish();
+      };
+      for (const event of ['loadeddata','seeked']) element.addEventListener(event,decoded,{signal});
+      decoded();
+    });
   }
   function whenMediaReady(file, ready) {
     const element = file.element;
@@ -200,7 +300,12 @@
     outer.dataset.discovery = '';
     outer.dir = labels.rtl ? 'rtl' : 'ltr';
     const panel = outer.querySelector('[data-guest-preview]');
-    panel.hidden = true;
+    // A hidden player cannot produce compositor callbacks. Keep the whole
+    // slot out of the paint until the authorized original is moving.
+    const moving = file.waitForMotion = !!homeId && file.video &&
+      window.hauauPrivateGalleryConnection.transferring && !!file.element.requestVideoFrameCallback;
+    panel.hidden = !moving;
+    if (moving) outer.querySelector('main').style.opacity = '0';
     panel.querySelector(':scope > img, :scope > video').replaceWith(file.element);
     const canSwitch = profile.media.some(item=>item.type==='image') && profile.media.some(item=>item.type==='video');
     function onTool(action) {
@@ -281,22 +386,29 @@
     const present = () => {
       if (presenting || file.presented) return;
       presenting = true;
-      window.hauauReloadCard.present(panel,file.video ? file.element : null,file.video && !frameReady,() => {
+      window.hauauReloadCard.present(panel,file.video ? file.element : null,file.video && !frameReady && !moving,() => {
         presenting = false;
         return early === file && shell === outer && outer.isConnected && current(file.scope) &&
           (!file.video || (file.element.readyState >= 2 && !file.element.seeking));
       },() => {
+        if (moving) outer.querySelector('main').style.opacity = '';
         file.presented = true;
         releaseHomeFrame?.();
         performance.mark('hauau-private-gallery-ready');
       });
     };
-    if (frameReady) present();
+    if (moving) {
+      movingVideo(file.element,file.events.signal,present);
+    } else if (frameReady) present();
     else whenMediaReady(file,present);
   }
   function resume(data) {
     if (!saved) return;
-    if (data.homeWaiting) { releaseHomeFrame?.(); return; }
+    if (data.homeWaiting) {
+      if (awaitingTransfer && !restoredProfile) finishFileCheck();
+      releaseHomeFrame?.();
+      return;
+    }
     if (data.stop || !current(saved.scope) || !data.profile) {
       if (read(sessionStorage,portraitMarker)?.scope === saved.scope) sessionStorage.removeItem(portraitMarker);
       return stop();
@@ -312,18 +424,14 @@
     restoredProfile = data;
     // While an old worker supplies the rail, the file check can finish
     // before its initial reply reaches this page. Start that first file.
-    if (data.homeCheck === 'confirmed' && hadFile) {
-      fileConfirmation?.resolve();
-      fileConfirmation = null;
-      return;
-    }
-    if (data.homeCheck === 'checking') {
-      let resolve;
-      const promise = new Promise(done => { resolve = done; });
-      fileConfirmation = {promise,resolve};
-    }
+    if (data.homeCheck === 'checking') waitForFile();
+    else finishFileCheck();
+    if (data.homeCheck === 'confirmed' && hadFile) return;
     if (data.profile.isOwner) rememberOwner(saved.scope);
     const file = early = medium(saved.scope,saved.key,saved.generation,data.url,saved.video);
+    if (file.video && window.hauauPrivateGalleryConnection.transferring) {
+      transferDecodeUntil = performance.now() + 1200;
+    }
     const first = data.profile.media[0];
     if (data.profile.isOwner === true && first?.type === 'image') {
       file.portraitRevision = portraitRevision(saved.scope,data.sourceRevision,first.key) ?? undefined;
@@ -365,7 +473,7 @@
       pending.key === key && pending.generation === generation && pending.url === url;
     const prepared = !reuse && !adopting && !returning && proof && claimPreview && preview?.src === url &&
       (video ? preview.readyState >= 2 && !preview.seeking : preview.naturalWidth > 0);
-    const file = reuse ? early : adopting ? pending : returning ? pausedVideo : prepared ?
+    let file = reuse ? early : adopting ? pending : returning ? pausedVideo : prepared ?
       {scope,key,generation,url,video,element:preview} : medium(scope,key,generation,url,video,preview,active);
     let claimed = false;
     if (file === pending) borrowed.delete(preview);
@@ -377,11 +485,14 @@
       pausedVideo = null;
     }
     file.labels = labels;
-    const el = file.element, listeners = new AbortController();
+    let el = file.element;
+    const listeners = new AbortController();
     let ready = false;
     function setActive(next) {
+      if (listeners.signal.aborted) return;
       active = next;
       if (!active && video) {
+        window.hauauHeroSound?.silence(el);
         saveVideo(file);
         el.pause();
       } else if (active && el.parentNode === slot) {
@@ -402,20 +513,76 @@
       observer.disconnect();
       if (reuse && early !== file) return;
       if (prepared && !(claimed = claimPreview())) return;
+      // If the parked decoder was seeking, the swipe has already started the
+      // same verified file. Claim it in its visible slot before letting go of
+      // the parked element. A failed claim keeps the ordinary return path.
+      if (returning && !reuse && !adopting && active && proof && claimPreview &&
+          typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari &&
+          window.privateHomeAvatar?.() && current(scope) && window.hauauPrivateGalleryConnection.owns(scope) &&
+          preview !== el && preview?.src === url && preview.isConnected && !preview.error &&
+          !preview.paused && !preview.ended && !preview.seeking && preview.readyState >= 2 && claimPreview()) {
+        el.removeEventListener?.('error',onError);
+        el.removeAttribute('src');
+        el.load();
+        el = preview;
+        file = {scope,key,generation,url,video,labels,proof,element:el};
+        el.addEventListener('error',onError,{signal:listeners.signal});
+        claimed = true;
+      }
       if (active && live && live !== file && live.video) {
+        window.hauauHeroSound?.silence(live.element);
         saveVideo(live);
         live.element.pause();
       }
-      if (early === file) { file.events.abort(); early = null; }
+      if (early === file) {
+        file.events.abort();
+        early = null;
+        // The startup grant can still be withdrawn between the DOM move
+        // and the first frame accepted by the foreground renderer.
+        pendingMount = {file,cancel() {
+          listeners.abort();
+          if (live === file) live = null;
+          if (video) el.pause();
+          el.remove();
+          el.removeAttribute?.('src');
+          if (video) el.load?.();
+        }};
+      }
+      const safariVideo = video && typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari;
+      const reparenting = safariVideo && el.isConnected && !slot.moveBefore && !el.paused;
       if (el.isConnected && slot.moveBefore) slot.moveBefore(el,null);
       else slot.append(el);
-      if ((reuse || returning) && video && el.readyState >= 1) {
+      if ((reuse || returning) && !claimed && video && el.readyState >= 1 && !(reuse && file.waitForMotion)) {
         const seconds = preview?.readyState >= 2 && !preview.seeking
           ? preview.currentTime : el.currentTime;
         const seek = resumeTime(seconds,el.duration);
         if (el.ended || Math.abs(el.currentTime - seek) > .05) el.currentTime = seek;
       }
       setActive(active);
+      if (video) window.hauauHeroSound?.prepare(el);
+      if (safariVideo && (reparenting || window.privateHomeAvatar?.())) {
+        // A late pause or a hidden tab can strand a covered video before
+        // its first frame. Only restart this mount once per visible entry.
+        let retried = false;
+        const resume = () => {
+          if (retried || listeners.signal.aborted || !active || live !== file || !slot.isConnected ||
+              el.parentNode !== slot || document.hidden || !el.paused || el.error || el.ended ||
+              el.src !== url || !current(scope) || !window.hauauPrivateGalleryConnection.owns(scope)) return;
+          retried = true;
+          el.play().catch(() => {});
+        };
+        if (reparenting) requestAnimationFrame(resume);
+        if (window.privateHomeAvatar?.()) {
+          const options = {signal:listeners.signal};
+          el.addEventListener('pause',() => {
+            if (!ready && el.paused) requestAnimationFrame(resume);
+          },options);
+          document.addEventListener?.('visibilitychange',() => {
+            if (document.hidden) retried = false;
+            else requestAnimationFrame(resume);
+          },options);
+        }
+      }
       const restoringFrame = active && saved?.scope === scope && !file.presented;
       if (onFrame) {
         const presented = () => {
@@ -427,19 +594,23 @@
             trackHome(selectedPreview);
           }
           const action = active && saved ? finishForeground(scope,file) : '';
+          if (listeners.signal.aborted || el.parentNode !== slot) return;
           onFrame();
           if (action && current(scope)) onAction(action);
         };
         // The authorized swipe frame underneath stays visible until this
         // element has actually presented, including a buffered video.
-        if (covered && !reuse && !adopting && !prepared) el.style.opacity = '0';
+        if (covered && !reuse && !adopting && !claimed) el.style.opacity = '0';
         if (!video) el.decode().then(() => {
           if (listeners.signal.aborted || el.parentNode !== slot) return;
           el.style.opacity = '';
           if (restoringFrame) presented();
           else requestAnimationFrame(presented);
         }, () => {});
-        else if (restoringFrame) {
+        else if (restoringFrame && file.waitForMotion) {
+          el.style.opacity = '0';
+          movingVideo(el,listeners.signal,presented);
+        } else if (restoringFrame) {
           // A render-blocked document cannot deliver a compositor callback.
           // Keep the startup card until the adopted decoder has actual pixels.
           let checking = false;
@@ -473,10 +644,13 @@
     return foreground => {
       if (typeof foreground === 'boolean') return setActive(foreground);
       observer.disconnect();
+      if (listeners.signal.aborted) return;
+      if (pendingMount?.file === file) pendingMount = null;
       listeners.abort();
       if (prepared && !claimed) return;
       el.style.opacity = '';
       if (live === file) { saveVideo(file); live = null; }
+      if (video) window.hauauHeroSound?.silence(el);
       if (video) el.pause();
       el.remove();
       if (!el.error && navigator.onLine && window.hauauPrivateGalleryConnection.owns(scope)) {
@@ -494,6 +668,11 @@
     };
   }
   window.hauauPrivateGalleryStart = {
+    soundVideo(id) {
+      if (live?.video && JSON.parse(live.scope)[3] === id && current(live.scope) &&
+          window.hauauPrivateGalleryConnection.owns(live.scope)) return live.element;
+      return null;
+    },
     mount,dropVideo,takeSwipe,releaseSwipe,finishForeground,ownsSwipe:element => borrowed.has(element),
     refreshOwnerPortrait: () => early?.refreshOwnerPortrait?.(),rememberOwner,
     portraitRevision,
@@ -542,6 +721,10 @@
     },
     get hasLiveHomeFile() {
       return restoredProfile?.homeCheck === 'checking' || restoredProfile?.homeCheck === 'confirmed';
+    },
+    get transferDecodeRemaining() {
+      return transferDecodeUntil && this.pending && current(saved.scope)
+        ? Math.max(0,transferDecodeUntil - performance.now()) : 0;
     },
     get pending() {
       // The owner renderer mounts the same verified file in its own shell.
@@ -595,8 +778,7 @@
     }
     if (!file) {
       const preview = selectedPreview?.scope === markerData.scope ? selectedPreview : markerData.homeFile;
-      const sameRoute = preview?.hash ? preview.hash === location.hash : location.hash === '#/home';
-      if (sameRoute && preview?.scope === markerData.scope && current(preview.scope)) file = preview;
+      if (sameHomeRoute(preview) && preview?.scope === markerData.scope && current(preview.scope)) file = preview;
     }
     if (!file && saved?.scope === markerData.scope && current(saved.scope)) {
       sessionStorage.setItem(checkpoint,JSON.stringify({...saved,at:Date.now()}));
@@ -628,8 +810,7 @@
         !(age >= 0 && age <= 5000) || !current(saved.scope)) saved = null;
     if (!saved && reloading) {
       const markerData = read(sessionStorage,marker), last = markerData?.homeFile;
-      const sameRoute = last?.hash ? last.hash === location.hash : location.hash === '#/home';
-      if (sameRoute && last?.labels && last.scope === markerData.scope && last.key === markerData.key &&
+      if (sameHomeRoute(last) && last?.labels && last.scope === markerData.scope && last.key === markerData.key &&
           last.generation === markerData.generation && current(last.scope)) {
         saved = {...last,name:markerData.name,hash:location.hash,at:Date.now(),layout:{bottom:64}};
       }
@@ -646,12 +827,25 @@
         window.hauauPrivateGalleryStart.homeFrame = new Promise(resolve => { releaseHomeFrame = resolve; });
       }
       const checkpointFile = saved;
+      awaitingTransfer = home && window.hauauPrivateGalleryConnection.transferring && !restoredProfile;
       window.hauauOwnerPhoto?.usePrivateFavorite?.(checkpointFile.scope);
       window.hauauPrivateGalleryStart.takeNeighbor = async (viewer,avatar,revision,source) => {
         const [project,uid,login,id,version] = JSON.parse(checkpointFile.scope);
         if (saved !== checkpointFile || avatar !== id || version !== revision ||
             viewer !== JSON.stringify({project,uid,login})) return '';
-        if (fileConfirmation) await fileConfirmation.promise;
+        // A new Safari worker must verify the transferred file first. Flutter
+        // can reach this point before even the first worker response. Share
+        // that check, never the paint promise (it can depend on Flutter).
+        if (awaitingTransfer) {
+          let timer;
+          // Use only the remainder of the existing Home transfer window.
+          const remaining = 2500 - performance.now();
+          if (remaining <= 0) return '';
+          const timeout = new Promise(resolve => { timer = setTimeout(resolve,remaining); });
+          await Promise.race([waitForFile(),timeout]);
+          clearTimeout(timer);
+          if (awaitingTransfer || !window.hauauPrivateGalleryConnection.owns(checkpointFile.scope)) return '';
+        } else if (fileConfirmation) await fileConfirmation.promise;
         const data = restoredProfile;
         if (!data || saved !== checkpointFile || !current(checkpointFile.scope) ||
             window.hauauAvatarViewer?.() !== viewer || data.sourceRevision !== source ||
@@ -680,10 +874,15 @@
   // can confirm its last selected neighbour. This path paints no private UI.
   try {
     const hint = read(sessionStorage,marker);
-    if (saved || !hint?.key || !hint.generation || !navigator.onLine || location.hash !== '#/home' ||
+    if (saved || !hint?.key || !hint.generation || !navigator.onLine ||
         performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
     const [project,uid,login,id,version] = JSON.parse(hint.scope);
-    if (project !== config.options.projectId || !uid || !login || route() !== null) return;
+    const account = JSON.stringify({project,uid,login});
+    // Safari can reload signed-in Home at / before Flutter normalizes the hash.
+    // Recheck the same Home session after the worker's asynchronous grant.
+    const safari = typeof avatarPlayback !== 'undefined' && avatarPlayback.desktopSafari;
+    const onHome = () => safari ? window.memberHomeLogin?.() === account : location.hash === '#/home';
+    if (project !== config.options.projectId || !uid || !login || !onHome() || route() !== null) return;
     const connection = window.hauauPrivateGalleryConnection;
     let accept, result, ended = false, timer;
     const ready = new Promise(resolve => { accept = resolve; });
@@ -709,10 +908,10 @@
     if (!started) return;
     if (!result && !ended) timer = setTimeout(end,2000);
     window.hauauPrivateGalleryStart.takeNeighbor = async (viewer,avatar,revision,source) => {
-      const account = JSON.stringify({project,uid,login});
       if (ended || avatar !== id || viewer !== account || revision !== version) return '';
       await ready;
-      const valid = !ended && navigator.onLine && location.hash === '#/home' &&
+      const selected = safari ? route() : null;
+      const valid = !ended && navigator.onLine && onHome() && (!selected || selected === id) &&
         window.hauauAvatarViewer?.() === account && connection.owns(hint.scope) &&
         result?.sourceRevision === source && result.profile.confirmedKey === hint.key &&
         result.profile.generation === hint.generation && result.profile.version === revision;

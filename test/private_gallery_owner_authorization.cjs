@@ -57,7 +57,9 @@ function ownerFixture() {
   });
   const app = {
     options,auth:()=>auth,firestore:()=>({collection:name=>({doc:part=>document(name+'/'+part)})}),
-    storage:()=>({refFromURL(raw) {
+    storage:()=>({ref(name) {
+      return this.refFromURL(state.overrideHint || 'gs://'+options.storageBucket+'/'+name);
+    },refFromURL(raw) {
       const file = new URL(raw);
       return {bucket:file.hostname, fullPath:file.pathname.slice(1), async getMetadata() {
         calls.storage.push(raw);
@@ -71,7 +73,11 @@ function ownerFixture() {
       assert.equal(region,'us-central1');
       return {httpsCallable(name) {
         assert.equal(name,'avatarAccess');
-        return async request => { calls.fallbacks.push({...request}); return {data:state.fallback}; };
+        return async request => {
+          calls.fallbacks.push({...request});
+          if (state.waitForOpen) await state.waitForOpen;
+          return {data:state.fallback};
+        };
       }};
     }
   };
@@ -100,6 +106,245 @@ function ownerFixture() {
   }
   return {state, calls, results, emit, resume, signIn, initialAccount, guard, newGuard, timers, changes};
 }
+
+const navigationVideo = () => ({
+  state:'granted',version,confirmedKey:key,generation,media:[{key,type:'video'}],
+});
+
+test('only the live owner guard exposes the confirmed path until revocation', async () => {
+  const {calls,guard,newGuard,resume,emit,results} = ownerFixture();
+  await resume();
+  assert.equal(guard.ownerPath(key),null);
+  emit('source',source);
+  assert.equal(guard.ownerPath(key),null);
+  emit('member',{});
+  assert.equal(results[0].profile.isOwner,true);
+  assert.equal(guard.ownerPath(key),path('clip'));
+  assert.equal(guard.ownerPath('other'),null);
+  const other = newGuard();
+  other.warm();
+  assert.equal(other.ownerPath(key),null);
+  assert.deepEqual(calls.storage,[url('clip')]);
+  assert.deepEqual(calls.fallbacks,[]);
+  emit('member',{blocked:true});
+  assert.equal(results.at(-1).profile,null);
+  assert.equal(guard.ownerPath(key),null);
+});
+
+function incomingHome(hint = path('clip')) {
+  const fixture = ownerFixture();
+  const send = (profile,stamp) => fixture.results.push({profile,stamp});
+  return {...fixture,resume:(ownerHint = true,neighbor = true,home = true) =>
+    fixture.guard.resume(key,generation,send,neighbor,ownerHint,home,hint)};
+}
+
+test('a fresh worker checks Storage while the owner row is still pending', async () => {
+  const {guard,state,calls,results,resume,emit} = incomingHome();
+  const row = Promise.withResolvers(), storage = Promise.withResolvers();
+  state.waitForRow = row.promise;
+  state.onStorage = storage.resolve;
+  const done = resume();
+  await storage.promise;
+  assert.equal(calls.subscriptions.length,4);
+  emit('source',source);
+  emit('member',{});
+  assert.equal(guard.ownerPath(key),null);
+  assert.deepEqual(results,[]);
+  row.resolve();
+  await done;
+  assert.equal(results.length,1);
+  assert.equal(guard.ownerPath(key),path('clip'));
+  assert.deepEqual(calls.storage,[url('clip')]);
+  assert.deepEqual(calls.fallbacks,[]);
+  guard.end();
+  assert.equal(guard.ownerPath(key),null);
+});
+
+test('a signed-out viewer cannot prefetch metadata', async () => {
+  const {guard,calls,signIn,resume,results} = incomingHome();
+  signIn(null);
+  await resume();
+  assert.equal(guard.ownerPath(key),null);
+  assert.deepEqual(calls.storage,[]);
+  assert.deepEqual(calls.fallbacks,[]);
+  assert.deepEqual(results,[{profile:null,stamp:undefined}]);
+});
+
+for (const event of ['end','another user','new login','live revocation','failed request']) {
+  test('Home discards late metadata after '+event, async () => {
+    const {state,guard,calls,signIn,initialAccount,resume,emit,results} = incomingHome();
+    const storage = Promise.withResolvers(), started = Promise.withResolvers();
+    state.waitForStorage = storage.promise;
+    state.onStorage = started.resolve;
+    const pending = resume();
+    await started.promise;
+    emit('source',source);
+    emit('member',{});
+    assert.deepEqual(results,[]);
+    if (event === 'end') guard.end();
+    if (event === 'another user') signIn({...initialAccount,uid:'other'});
+    if (event === 'new login') signIn({...initialAccount,metadata:{lastSignInTime:new Date(7000).toUTCString()}});
+    if (event === 'live revocation') emit('member',{blocked:true});
+    if (event === 'failed request') storage.reject(Error('unavailable'));
+    else storage.resolve();
+    await pending;
+    assert.equal(guard.ownerPath(key),null);
+    assert.deepEqual(results,event === 'end' ? [] : [{profile:null,stamp:undefined}]);
+    assert.equal(calls.fallbacks.length,event === 'failed request' ? 1 : 0);
+    assert.deepEqual(calls.storage,[url('clip')]);
+  });
+}
+
+for (const [label,ownerHint,prior] of [
+  ['favorite',false,{isOwner:false,favorite:true}],
+  ['passwordless visitor',false,{isOwner:false,passwordless:true}],
+  ['visitor with an owner hint',true,{isOwner:false,favorite:true}],
+  ['owner without an owner hint',false,{isOwner:true}],
+]) {
+  test('Home requests the current server profile: '+label, async () => {
+    const {state,calls,results,resume,emit,guard} = incomingHome();
+    if (!prior.isOwner) state.row.userId = 'other';
+    const server = Promise.withResolvers();
+    state.waitForOpen = server.promise;
+    state.fallback = {...navigationVideo(),...prior,name:'Current name'};
+    const done = resume(ownerHint);
+    await flush();
+    emit('member',{joined:true,version});
+    emit('source',{...source,sourceRevision:'current'});
+    assert.deepEqual(results,[]);
+    server.resolve();
+    await done;
+    assert.deepEqual(calls.fallbacks,[{avatarId:id,action:'open',key,knownGeneration:generation,version}]);
+    assert.deepEqual(results,[{profile:state.fallback,stamp:'current'}]);
+    assert.equal(guard.ownerPath(key),null);
+    if (!ownerHint) assert.deepEqual(calls.storage,[]);
+    emit('member',{blocked:true});
+    assert.equal(results.at(-1).profile,null);
+  });
+}
+
+test('Home rejects a fresh visitor check when the server now denies access', async () => {
+  const {calls,results,resume,emit} = incomingHome();
+  await resume(false);
+  emit('member',{joined:true,version});
+  emit('source',source);
+  assert.equal(calls.fallbacks.length,1);
+  assert.deepEqual(results,[{profile:null,stamp:undefined}]);
+});
+
+for (const late of ['row','user','source','member']) {
+  test('Home waits for a live '+late+' snapshot even with the correct path', async () => {
+    const {state,calls,results,emit,resume} = incomingHome();
+    if (late === 'row') state.rowMetadata = {fromCache:true};
+    if (late === 'user') state.profileMetadata = {hasPendingWrites:true};
+    const done = resume();
+    await flush();
+    emit('member',{},late === 'member' ? {fromCache:true} : confirmed);
+    emit('source',source,late === 'source' ? {hasPendingWrites:true} : confirmed);
+    if (late === 'member' || late === 'source') await done;
+    else await flush();
+    assert.deepEqual(results,[]);
+    emit(late,{row:state.row,user:state.profile,source,member:{}}[late]);
+    await done;
+    assert.equal(results.length,1);
+    assert.equal(results[0].stamp,'4.17');
+    assert.equal(results[0].profile.name,state.row.nickname);
+    assert.equal(results[0].profile.isOwner,true);
+    assert.equal(results[0].profile.confirmedKey,key);
+    assert.equal(results[0].profile.generation,generation);
+    assert.deepEqual(calls.storage,[url('clip')]);
+    assert.deepEqual(calls.fallbacks,[]);
+    emit('member',{blocked:true});
+    assert.equal(results.at(-1).profile,null);
+  });
+}
+
+for (const replacement of ['generation','video','bucket']) {
+  test('a valid owner path cannot authorize a changed '+replacement, async () => {
+    const {state,calls,results,resume,emit,guard} = incomingHome();
+    const row = Promise.withResolvers(), storage = Promise.withResolvers();
+    state.waitForRow = row.promise;
+    state.onStorage = storage.resolve;
+    if (replacement === 'generation') state.generation = '22';
+    const done = resume();
+    await storage.promise;
+    emit('member',{});
+    emit('source',source);
+    if (replacement === 'video') state.row.training.heroVideoUrl = url('different');
+    if (replacement === 'bucket') state.row.training.heroVideoUrl = 'gs://other.test/'+path('clip');
+    row.resolve();
+    await done;
+    assert.deepEqual(calls.storage,[url('clip')]);
+    assert.deepEqual(calls.fallbacks,[{avatarId:id,action:'open',key,knownGeneration:generation,version}]);
+    assert.deepEqual(results,[{profile:null,stamp:undefined}]);
+    assert.equal(guard.ownerPath(key),null);
+  });
+}
+
+for (const [label,hint,override] of [
+  ['wrong digest',path('hidden')],
+  ['different avatar','avatars/other/clip'],
+  ['noncanonical path',path('../other/clip')],
+  ['Storage URL',url('clip')],
+  ['old confirmation object',{at:Date.now(),profile:{...navigationVideo(),isOwner:true}}],
+  ['foreign bucket',path('clip'),'gs://another.test/'+path('clip')],
+  ['different Storage reference',path('clip'),url('cover')],
+]) {
+  test('Home ignores a path hint with '+label, async () => {
+    const {state,calls,results,resume,emit,guard} = incomingHome(hint);
+    state.overrideHint = override;
+    state.generation = '22';
+    await resume();
+    emit('member',{});
+    emit('source',source);
+    assert.deepEqual(calls.storage,[url('clip')]);
+    assert.equal(guard.ownerPath(key),null);
+    assert.deepEqual(results,[{profile:null,stamp:undefined}]);
+  });
+}
+
+for (const [neighbor,home] of [[false,true],[true,false]]) {
+  test('only a Home transfer can prefetch a path, neighbor='+neighbor+' home='+home, async () => {
+    const {state,calls,results,resume,emit} = incomingHome();
+    state.row.training.heroVideoUrl = url('different');
+    await resume(true,neighbor,home);
+    emit('member',{});
+    emit('source',source);
+    assert.deepEqual(calls.storage,[]);
+    assert.deepEqual(results,[{profile:null,stamp:undefined}]);
+  });
+}
+
+for (const event of ['account','login','source','blocked membership']) {
+  test('Home rejects a pending grant after a change to '+event, async () => {
+    const {calls,results,resume,emit,initialAccount,signIn} = incomingHome();
+    await resume();
+    assert.deepEqual(results,[]);
+    if (event === 'account') signIn({...initialAccount,uid:'other'});
+    if (event === 'login') signIn({...initialAccount,metadata:{lastSignInTime:new Date(7000).toUTCString()}});
+    emit('source',source);
+    if (event === 'source') emit('source',{...source,sourceRevision:'changed'});
+    emit('member',{blocked:event === 'blocked membership'});
+    assert.deepEqual(results,[{profile:null,stamp:undefined}]);
+    assert.deepEqual(calls.storage,[url('clip')]);
+    assert.deepEqual(calls.fallbacks,[]);
+  });
+}
+
+test('a transferred owner path grants only the current visitor rights after an ownership change', async () => {
+  const {state,calls,results,resume,emit} = incomingHome();
+  state.row.userId = 'new-owner';
+  state.fallback = {...navigationVideo(),isOwner:false,favorite:true};
+  await resume();
+  emit('source',source);
+  assert.deepEqual(results,[]);
+  emit('member',{joined:true,version});
+  assert.deepEqual(calls.fallbacks,[{avatarId:id,action:'open',key,knownGeneration:generation,version}]);
+  assert.deepEqual(results,[{profile:state.fallback,stamp:'4.17'}]);
+  assert.equal(results[0].profile.isOwner,false);
+  emit('member',{joined:false,version});
+  assert.equal(results.at(-1).profile,null);
+});
 
 for (const order of ['owner first', 'access first']) {
   test('the native owner grant waits for current owner, member and source: '+order, async () => {

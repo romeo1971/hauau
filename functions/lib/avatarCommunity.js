@@ -42,6 +42,7 @@ const avatarAccess_1 = require("./avatarAccess");
 const circles_1 = require("./circles");
 const mediaPricing_1 = require("./mediaPricing");
 const commentNames_1 = require("./commentNames");
+const stripeAccountOwner_1 = require("./stripeAccountOwner");
 function commentKey(value) {
     return typeof value === 'string' && /^[A-Za-z0-9]{20}$/.test(value);
 }
@@ -67,8 +68,9 @@ async function changeCommunity(db, uid, input) {
         if (!profile.exists || profile.get('deleting'))
             throw new https_1.HttpsError('not-found', 'Avatar unavailable.');
         if (action === 'settings') {
-            if (profile.get('userId') !== uid)
+            if (profile.get('userId') !== uid || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid)) {
                 throw new https_1.HttpsError('permission-denied', 'Owner required.');
+            }
             if ((input.setting !== 'visible' && input.setting !== 'compose') || typeof input.value !== 'boolean') {
                 throw new https_1.HttpsError('invalid-argument', 'Invalid setting.');
             }

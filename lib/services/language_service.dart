@@ -143,15 +143,18 @@ class LanguageService extends ChangeNotifier {
     if (!current()) return;
     final key = _preferenceKey(user);
     final cached = prefs?.getString(key)?.trim();
-    final hasSavedLanguage = cached != null && cached.isNotEmpty;
+    final hasSavedLanguage = supportedLanguageCodes.contains(cached);
     final selection = _selectionRevision;
-    final fallback = prefs?.getString('language_code') ?? initialLanguageCode;
+    final guest = prefs?.getString('language_code')?.trim();
+    final fallback = supportedLanguageCodes.contains(guest)
+        ? guest
+        : initialLanguageCode;
     if (!_savingSelection) {
       _showLanguage(hasSavedLanguage ? cached : fallback);
     }
     if (!_pagePreferencesRead.isCompleted) _pagePreferencesRead.complete();
     if (user == null) return;
-    if (supportedLanguageCodes.contains(cached)) _confirmPageLanguage(user.uid);
+    if (hasSavedLanguage) _confirmPageLanguage(user.uid);
     _profile = _watchProfile(user.uid).listen(
       (snapshot) async {
         if (!current() ||
@@ -164,18 +167,24 @@ class LanguageService extends ChangeNotifier {
         if (snapshot.metadata.isFromCache) {
           if (!hasSavedLanguage &&
               selection == _selectionRevision &&
-              code != null &&
-              code.isNotEmpty) {
+              supportedLanguageCodes.contains(code)) {
             _showLanguage(code);
-            if (supportedLanguageCodes.contains(code)) {
-              _confirmPageLanguage(user.uid);
-            }
+            _confirmPageLanguage(user.uid);
           }
           return;
         }
-        final language = code == null || code.isEmpty ? fallback : code;
+        final language = supportedLanguageCodes.contains(code)
+            ? code
+            : fallback;
         _showLanguage(language);
         _confirmPageLanguage(user.uid);
+        // Keep the user's choice on the server. An unavailable catalog must
+        // not persist the device fallback as a confirmed account preference.
+        if (code != null &&
+            code.isNotEmpty &&
+            !supportedLanguageCodes.contains(code)) {
+          return;
+        }
         try {
           if (language != null && prefs?.getString(key) != language) {
             await prefs?.setString(key, language);

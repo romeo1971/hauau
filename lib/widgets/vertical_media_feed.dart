@@ -33,6 +33,7 @@ class VerticalMediaFeed extends StatelessWidget {
     required this.itemCount,
     required this.itemBuilder,
     this.onPageChanged,
+    this.findChildIndexCallback,
     this.pageSnapping = true,
     this.allowImplicitScrolling = false,
     this.dragStartBehavior = DragStartBehavior.start,
@@ -43,6 +44,7 @@ class VerticalMediaFeed extends StatelessWidget {
   final int itemCount;
   final IndexedWidgetBuilder itemBuilder;
   final ValueChanged<int>? onPageChanged;
+  final int? Function(Key)? findChildIndexCallback;
   final bool pageSnapping;
   final bool allowImplicitScrolling;
   final DragStartBehavior dragStartBehavior;
@@ -57,6 +59,7 @@ class VerticalMediaFeed extends StatelessWidget {
     dragStartBehavior: dragStartBehavior,
     itemCount: itemCount,
     itemBuilder: itemBuilder,
+    findChildIndexCallback: findChildIndexCallback,
     onPageChanged: onPageChanged,
     physics: physics,
     scrollBehavior: scrollBehavior,
@@ -87,9 +90,14 @@ class AvatarMediaPages extends StatefulWidget {
     this.scrollable = true,
     this.awaitingNextPage = false,
     this.awaitingPreviousPage = false,
+    this.pageKey,
     this.takeStartupSteps,
     this.canReplayStartupStep,
-  });
+    this.wheelTarget,
+    this.paintWheelNeighbors = false,
+    this.waitingForWheelFile,
+    this.cancelWheelPreview = web.cancelGuestWheel,
+  }) : assert(!paintWheelNeighbors || pageKey != null);
 
   final PageController controller;
   final int index;
@@ -100,8 +108,15 @@ class AvatarMediaPages extends StatefulWidget {
   final ValueChanged<int>? onCommittedPage;
   final bool scrollable;
   final bool awaitingNextPage, awaitingPreviousPage;
+  final Key Function(int)? pageKey;
   final List<int>? Function()? takeStartupSteps;
   final bool Function(int from, int to)? canReplayStartupStep;
+  final ({Object identity, bool ready})? Function(int from, int to)?
+  wheelTarget;
+  final bool paintWheelNeighbors;
+  // Null for a gallery whose preview has not mounted yet.
+  final bool? Function(int index)? waitingForWheelFile;
+  final VoidCallback cancelWheelPreview;
 
   @override
   State<AvatarMediaPages> createState() => AvatarMediaPagesState();
@@ -131,6 +146,72 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
     super.initState();
     _motion = AnimationController.unbounded(vsync: this)
       ..addListener(_advanceWheel);
+  }
+
+  @override
+  void didUpdateWidget(AvatarMediaPages oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final controller = widget.controller;
+    final key = widget.pageKey;
+    final moved = oldWidget.index != widget.index;
+    final sameOrigin =
+        moved &&
+        key != null &&
+        oldWidget.pageKey?.call(oldWidget.index) == key(widget.index);
+    final painting = _paintingWheelPage;
+    final next = painting == null
+        ? -1
+        : painting + widget.index - oldWidget.index;
+    // A grant can insert another card before this pair during startup.
+    // Keep the gesture and its original deadline only for the same two keys.
+    final samePair =
+        sameOrigin &&
+        widget.paintWheelNeighbors &&
+        _waitingFrame != null &&
+        painting != null &&
+        next >= 0 &&
+        next < widget.itemCount &&
+        oldWidget.pageKey?.call(painting) == key(next);
+    if (!widget.scrollable ||
+        widget.wheelTarget == null ||
+        oldWidget.cancelWheelPreview != widget.cancelWheelPreview ||
+        oldWidget.controller != widget.controller ||
+        (moved && !samePair)) {
+      _cancelWaitingWheel(previousCancel: oldWidget.cancelWheelPreview);
+    } else if (samePair) {
+      _paintingWheelPage = next;
+    }
+    if (!sameOrigin ||
+        oldWidget.controller != controller ||
+        controller.positions.length != 1) {
+      return;
+    }
+    // A confirmed predecessor can renumber the same stationary card. Keep
+    // it at the viewport origin in this layout, before the next paint.
+    final position = controller.position;
+    if (position.hasContentDimensions &&
+        position.hasViewportDimension &&
+        !position.isScrollingNotifier.value &&
+        controller.page == oldWidget.index.toDouble()) {
+      _renumberedPage = widget.index;
+      _reportedPage = null;
+      position.correctBy(
+        (widget.index - oldWidget.index) *
+            position.viewportDimension *
+            controller.viewportFraction,
+      );
+    }
+  }
+
+  int? _renumberedPage;
+
+  void _pageChanged(int page) {
+    _renumberedPage = null;
+    widget.onVisiblePageChanged?.call(page);
+    if (widget.canReplayStartupStep != null && page == widget.index) {
+      _scheduleStartupStep();
+    }
+    if (_swipe.destination == page) _reportCommittedPage(page);
   }
 
   final _startupSteps = <int>[];
@@ -179,6 +260,7 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
   }
 
   bool _playStartupStep() {
+    if (_waitingDeadline != null) return true;
     final controller = widget.controller;
     final page = controller.page;
     if (page == null || widget.itemCount == 0) return false;
@@ -190,21 +272,38 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
         0,
         widget.itemCount - 1,
       );
-      if (current != next &&
+      // A captured Home wheel step has no live pointer event. Prime its
+      // public video exactly as a wheel event after the handoff would.
+      final preview =
+          current != next &&
+              current == widget.index &&
+              widget.canReplayStartupStep != null
+          ? widget.wheelTarget?.call(current, next)
+          : null;
+      if (preview == null &&
+          current != next &&
           widget.canReplayStartupStep?.call(current, next) == false) {
         return false;
       }
       _startupSteps.removeAt(0);
       if (current == next) continue;
-      _swipe.commit(next);
-      controller.animateToPage(
-        next,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-      );
+      if (preview != null && !preview.ready) {
+        _waitForWheelFrame(null, next, preview.identity);
+      } else {
+        _animateStartupStep(next);
+      }
       return true;
     }
     return false;
+  }
+
+  void _animateStartupStep(int next) {
+    _swipe.commit(next);
+    widget.controller.animateToPage(
+      next,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
   }
 
   double _wheelDistance = 0;
@@ -227,6 +326,7 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
   }
 
   void _clearWheel() {
+    _cancelWaitingWheel();
     _wheelEnd?.cancel();
     _motion.stop();
     _wheelDrag = null;
@@ -245,6 +345,9 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
         : 0;
     final next = (base + step).clamp(0, widget.itemCount - 1);
     if (next == base) _keepEdgeStep(step, base);
+    if (widget.wheelTarget != null && next == widget.index) {
+      widget.cancelWheelPreview();
+    }
     _swipe.commit(next);
     _swipe.released = true;
     _swipe.wheelRelease = true;
@@ -257,17 +360,206 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
     );
   }
 
+  // Keep the playing page stationary while its direct neighbor decodes.
+  // Retain one wheel burst, never a queue of stale page numbers.
+  int? _waitingFrame;
+  Timer? _waitingDeadline;
+  Timer? _galleryDeadline;
+  Duration _lastWheelPacket = Duration.zero;
+  double _waitingDistance = 0;
+  int? _paintingWheelPage;
+  PageController? _paintingController;
+  final _wheelPageKeys = <Key, GlobalKey>{};
+
+  // PageView lays out the next page, but the engine does not paint its
+  // platform view until it intersects the viewport. Paint the requested
+  // card behind the current one and move that same subtree back on motion.
+  void _paintWheelPage(int index) {
+    if (_paintingWheelPage == index || !widget.paintWheelNeighbors) {
+      return;
+    }
+    _paintingController = widget.controller..addListener(_returnWheelPage);
+    setState(() => _paintingWheelPage = index);
+  }
+
+  void _returnWheelPage() {
+    if (_paintingWheelPage == null) return;
+    _paintingController?.removeListener(_returnWheelPage);
+    _paintingController = null;
+    setState(() => _paintingWheelPage = null);
+  }
+
+  void _cancelWaitingWheel({
+    bool commit = false,
+    VoidCallback? previousCancel,
+  }) {
+    if (!commit) _returnWheelPage();
+    if (!commit && _waitingDeadline != null) {
+      (previousCancel ?? widget.cancelWheelPreview)();
+      // Remaining recorded steps are relative to the cancelled first step.
+      if (_waitingDistance == 0) _startupSteps.clear();
+    }
+    if (_waitingFrame case final id?) {
+      WidgetsBinding.instance.cancelFrameCallbackWithId(id);
+    }
+    _waitingDeadline?.cancel();
+    _waitingDeadline = null;
+    _galleryDeadline?.cancel();
+    _galleryDeadline = null;
+    _waitingFrame = null;
+    _waitingDistance = 0;
+  }
+
+  void _waitForWheelFrame(
+    PointerScrollEvent? event,
+    int destination,
+    Object identity,
+  ) {
+    final step = destination - widget.index;
+    final binding = WidgetsBinding.instance;
+    _paintWheelPage(destination);
+    // A private original may still be arriving in authorized chunks. Bound
+    // that exception from the first wheel event, even if the request stalls.
+    final filePending = widget.waitingForWheelFile;
+    if (filePending != null && filePending(destination) != false) {
+      _galleryDeadline = Timer(const Duration(seconds: 8), _cancelWaitingWheel);
+    }
+    _armWheelDeadline(step);
+    void resume(Duration _) {
+      _waitingFrame = null;
+      if (!mounted) return;
+      final controller = widget.controller;
+      final from = widget.index;
+      final to = from + step;
+      if (controller.positions.length != 1 ||
+          !controller.position.hasContentDimensions ||
+          controller.position.isScrollingNotifier.value ||
+          controller.page != from.toDouble() ||
+          to < 0 ||
+          to >= widget.itemCount ||
+          _pointers.isNotEmpty ||
+          !widget.scrollable) {
+        _cancelWaitingWheel();
+        return;
+      }
+      final target = widget.wheelTarget?.call(from, to);
+      if (target == null || target.identity != identity) {
+        _cancelWaitingWheel();
+        return;
+      }
+      if (!target.ready) {
+        _paintWheelPage(to);
+        _waitingFrame = binding.scheduleFrameCallback(resume);
+        return;
+      }
+      final distance = _waitingDistance;
+      _cancelWaitingWheel(commit: true);
+      if (event == null) {
+        _animateStartupStep(to);
+      } else {
+        _applyWheel(event, distance);
+      }
+    }
+
+    _waitingFrame = binding.scheduleFrameCallback(resume);
+  }
+
+  void resumeGuestWheel(double distance) {
+    if (!widget.scrollable ||
+        widget.wheelTarget == null ||
+        _pointers.isNotEmpty ||
+        _wheelDrag != null ||
+        _waitingFrame != null ||
+        !distance.isFinite ||
+        widget.controller.positions.length != 1 ||
+        widget.controller.position.isScrollingNotifier.value) {
+      return;
+    }
+    _wheel(PointerScrollEvent(scrollDelta: Offset(0, distance)));
+  }
+
+  void _armWheelDeadline(int step) {
+    _waitingDeadline?.cancel();
+    _waitingDeadline = Timer(const Duration(seconds: 3), () {
+      final to = widget.index + step;
+      if (_galleryDeadline == null ||
+          !mounted ||
+          to < 0 ||
+          to >= widget.itemCount ||
+          widget.waitingForWheelFile?.call(to) != true) {
+        _cancelWaitingWheel();
+      }
+    });
+  }
+
   void _wheel(PointerScrollEvent event) {
     final controller = widget.controller;
     if (controller.positions.length != 1 || widget.itemCount == 0) return;
     final position = controller.position;
-    final delta = event.scrollDelta.dy;
+    var delta = event.scrollDelta.dy;
     final phase = web.avatarWheelPhase(event.timeStamp);
     if (phase == 'momentum') {
       _finishWheel();
       return;
     }
     if (_wheelDrag != null && phase == 'start') _finishWheel();
+    final fresh =
+        phase == 'start' || event.timeStamp - _lastWheelPacket > _wheelGap;
+    _lastWheelPacket = event.timeStamp;
+    if (_waitingFrame != null) {
+      // On Safari a trailing wheel packet can arrive after the HTML-to-Flutter
+      // handoff or a long frame. Cancelling here seeks the private video back.
+      // Keep the existing identity check and the original file timeout.
+      final step = delta.sign.toInt();
+      if (_paintingWheelPage == widget.index + step &&
+          (_waitingDistance == 0 ||
+              (fresh && _waitingDistance.abs() >= _wheelThreshold))) {
+        if (fresh && delta.abs() >= _wheelThreshold) _armWheelDeadline(step);
+        return;
+      }
+      if (!fresh) {
+        delta += _waitingDistance;
+        if (delta != 0 && delta.sign == _waitingDistance.sign) {
+          _waitingDistance = delta;
+          return;
+        }
+      }
+      _cancelWaitingWheel();
+      if (delta == 0) return;
+    }
+    if (widget.wheelTarget != null && _pointers.isEmpty) {
+      // A trackpad can cross the starting point in the same drag. Check the
+      // new neighbor before moving beyond the currently playing page.
+      final starting =
+          _wheelDrag == null &&
+          !position.isScrollingNotifier.value &&
+          controller.page == widget.index.toDouble();
+      final distance = _wheelDrag == null ? delta : _wheelDistance + delta;
+      final crossing =
+          _wheelDrag != null &&
+          _swipe.origin == widget.index &&
+          distance.sign != _wheelDistance.sign;
+      if (crossing) widget.cancelWheelPreview();
+      final to = widget.index + distance.sign.toInt();
+      if ((starting || crossing) &&
+          distance != 0 &&
+          to >= 0 &&
+          to < widget.itemCount) {
+        final target = widget.wheelTarget!(widget.index, to);
+        if (target != null && !target.ready) {
+          if (crossing) alignToPage(widget.index);
+          _waitingDistance = distance;
+          _waitForWheelFrame(event, to, target.identity);
+          return;
+        }
+      }
+    }
+    _applyWheel(event, delta);
+  }
+
+  void _applyWheel(PointerScrollEvent event, double delta) {
+    final controller = widget.controller;
+    final position = controller.position;
     if (_wheelDrag == null) {
       _wheelDistance = 0;
       _applied = _motion.value = position.pixels;
@@ -314,6 +606,12 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
 
   bool _onScroll(ScrollNotification event) {
     if (event.depth != 0 || event.metrics.axis != Axis.vertical) return false;
+    // correctBy is silent. If the first drag crosses the midpoint in one
+    // update, PageView can mistake the old index for an already reported page.
+    if (_renumberedPage != null && event is ScrollUpdateNotification) {
+      final page = (event.metrics as PageMetrics).page?.round();
+      if (page != null && page != _renumberedPage) _pageChanged(page);
+    }
     if (event is ScrollStartNotification && event.dragDetails != null) {
       _beginDrag(
         event.metrics.pixels,
@@ -366,7 +664,9 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
         WidgetsBinding.instance.ensureVisualUpdate();
       }
       if ((page - target).abs() < 0.0001 &&
-          (target != widget.index || _startupSteps.isNotEmpty)) {
+          (target != widget.index ||
+              _startupSteps.isNotEmpty ||
+              widget.wheelTarget != null)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted ||
               alignment != _alignment ||
@@ -378,7 +678,13 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
             return;
           }
           if (_startupSteps.isNotEmpty && _playStartupStep()) return;
-          if (target != widget.index) widget.onSettled(target);
+          if (target != widget.index) {
+            widget.onSettled(target);
+          } else if (widget.wheelTarget != null &&
+              _waitingDeadline == null &&
+              _wheelDrag == null) {
+            widget.cancelWheelPreview();
+          }
         });
         WidgetsBinding.instance.ensureVisualUpdate();
       }
@@ -388,6 +694,9 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
 
   @override
   void dispose() {
+    _paintingController?.removeListener(_returnWheelPage);
+    _paintingWheelPage = null;
+    _cancelWaitingWheel();
     _wheelDrag?.cancel();
     _wheelEnd?.cancel();
     _motion.dispose();
@@ -399,8 +708,9 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
   void _scheduleStartupStep() {
     if (_startupScheduled ||
         !widget.scrollable ||
-        (widget.takeStartupSteps == null && _startupSteps.isEmpty))
+        (widget.takeStartupSteps == null && _startupSteps.isEmpty)) {
       return;
+    }
     _startupScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _startupScheduled = false;
@@ -425,20 +735,35 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
   @override
   Widget build(BuildContext context) {
     _scheduleStartupStep();
+    final pageKey = widget.pageKey;
+    final painting = _paintingWheelPage;
+    Widget card(BuildContext context, int index) {
+      final child = widget.itemBuilder(context, index);
+      if (!widget.paintWheelNeighbors) return child;
+      // Grant confirmation or tab visibility may change wheelTarget while
+      // the same gallery is already mounted. Keep its layout key throughout.
+      final page = pageKey!(index);
+      if (!_wheelPageKeys.containsKey(page)) {
+        _wheelPageKeys.removeWhere((_, key) => key.currentContext == null);
+      }
+      return KeyedSubtree(
+        key: _wheelPageKeys[page] ??= GlobalKey(),
+        child: child,
+      );
+    }
+
     return NotificationListener<ScrollNotification>(
       onNotification: _onScroll,
       child: Stack(
         fit: StackFit.expand,
         children: [
+          if (painting != null && painting < widget.itemCount)
+            ExcludeSemantics(
+              child: IgnorePointer(child: card(context, painting)),
+            ),
           VerticalMediaFeed(
             controller: widget.controller,
-            onPageChanged: (page) {
-              widget.onVisiblePageChanged?.call(page);
-              if (widget.canReplayStartupStep != null && page == widget.index) {
-                _scheduleStartupStep();
-              }
-              if (_swipe.destination == page) _reportCommittedPage(page);
-            },
+            onPageChanged: _pageChanged,
             itemCount: widget.itemCount,
             scrollBehavior: VerticalMediaFeed.avatarScrolling(context),
             dragStartBehavior: DragStartBehavior.down,
@@ -453,13 +778,31 @@ class AvatarMediaPagesState extends State<AvatarMediaPages>
                     parent: const ClampingScrollPhysics(),
                   )
                 : const NeverScrollableScrollPhysics(),
-            itemBuilder: widget.itemBuilder,
+            findChildIndexCallback: pageKey == null
+                ? null
+                : (key) {
+                    for (var i = 0; i < widget.itemCount; i++) {
+                      if (pageKey(i) == key) return i;
+                    }
+                    return null;
+                  },
+            itemBuilder: pageKey == null
+                ? widget.itemBuilder
+                : (context, index) => KeyedSubtree(
+                    key: pageKey(index),
+                    child: index == painting
+                        ? const SizedBox.expand()
+                        : card(context, index),
+                  ),
           ),
           // PageView ignores hits on its children during motion. Keep receiving
           // wheel momentum here, including packets arriving between two pages.
           Listener(
             behavior: HitTestBehavior.translucent,
-            onPointerDown: (event) => _pointers.add(event.pointer),
+            onPointerDown: (event) {
+              _cancelWaitingWheel();
+              _pointers.add(event.pointer);
+            },
             onPointerUp: (event) => _pointers.remove(event.pointer),
             onPointerCancel: (event) => _pointers.remove(event.pointer),
             onPointerSignal: (event) {

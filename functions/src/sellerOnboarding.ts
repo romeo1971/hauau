@@ -3,7 +3,7 @@ import {https} from 'firebase-functions/v1';
 import type Stripe from 'stripe';
 import {randomUUID} from 'node:crypto';
 import {activeProjectId} from './config';
-import {ownedStripeAccount, sellerAccountBinding} from './stripeAccountOwner';
+import {accountDeletionPending, ownedStripeAccount, sellerAccountBinding} from './stripeAccountOwner';
 import {hasSellerFeeConsent} from './sellerFees';
 import {isDirectChargeAccount, sellerAccountStatus} from './directChargeAccount';
 
@@ -37,12 +37,27 @@ export async function verifiedSellerEmail(uid:string, expected:unknown) {
 export async function startSellerOnboarding(stripe:Stripe, uid:string, input:Record<string,unknown>, host?:string) {
   const db=admin.firestore(), user=db.collection('users').doc(uid);
   const order=user.collection('sellerOnboarding').doc('current');
-  const initial=await user.get(), oldId=initial.get('stripeConnectAccountId') as string | undefined;
+  const currentProfile=()=>db.runTransaction(async tx=>{
+    const profile=await tx.get(user);
+    if(!profile.exists || profile.get('sellerDisconnecting') || await accountDeletionPending(tx,uid)) {
+      throw new https.HttpsError('failed-precondition','Account unavailable.');
+    }
+    return profile;
+  },{readOnly:true});
+  const initial=await currentProfile(), oldId=initial.get('stripeConnectAccountId') as string | undefined;
+  async function checkConnection(expected:string|undefined) {
+    const current=await currentProfile();
+    if((current.get('stripeConnectAccountId') || null)!==(expected || null) ||
+       !current.createTime?.isEqual(initial.createTime!)) {
+      throw new https.HttpsError('aborted','Verkäuferkonto hat sich geändert.');
+    }
+  }
   const previous=oldId ? await ownedStripeAccount(stripe,oldId,uid) : undefined;
   const replacing=previous && !isDirectChargeAccount(previous) && input.replaceAccount===oldId;
   const request=await db.runTransaction(async tx=>{
     const [profile,prior]=await tx.getAll(user,order);
-    if(!profile.exists) throw new https.HttpsError('not-found','Profil fehlt.');
+    if(!profile.exists || !profile.createTime?.isEqual(initial.createTime!) || await accountDeletionPending(tx,uid))
+      throw new https.HttpsError('failed-precondition','Account unavailable.');
     if(profile.get('sellerDeclaration.version')!=='seller-professional-v1')
       throw new https.HttpsError('failed-precondition','Bitte zuerst die Verkäufererklärung auf hauau bestätigen.');
     if(!hasSellerFeeConsent(profile.data()))
@@ -97,6 +112,7 @@ export async function startSellerOnboarding(stripe:Stripe, uid:string, input:Rec
     }
     if(found) account=found;
     else {
+      await checkConnection(oldId);
       try {
         account=await stripe.accounts.create({
           // Stripe uses the platform's country-specific Connect onboarding settings.
@@ -116,6 +132,8 @@ export async function startSellerOnboarding(stripe:Stripe, uid:string, input:Rec
     await db.runTransaction(async tx=>{
       const binding=sellerAccountBinding(account.id);
       const [profile,prior,linked]=await tx.getAll(user,order,binding);
+      if(!profile.exists || !profile.createTime?.isEqual(initial.createTime!) || await accountDeletionPending(tx,uid))
+        throw new https.HttpsError('failed-precondition','Account unavailable.');
       if(linked.exists && linked.get('uid')!==uid) throw new https.HttpsError('permission-denied','Kontozuordnung widersprüchlich.');
       if(profile.get('stripeConnectAccountId')===account.id && linked.get('uid')===uid)return;
       if(!profile.exists || (profile.get('stripeConnectAccountId') || null)!==(oldId || null) ||
@@ -138,11 +156,13 @@ export async function startSellerOnboarding(stripe:Stripe, uid:string, input:Rec
         details:admin.firestore.FieldValue.delete()});
     });
   }
+  await checkConnection(account.id);
   if(!isDirectChargeAccount(account)) return {accountId:account.id,status:'reconnect_required'};
   if(sellerAccountStatus(account)==='active')return {accountId:account.id,status:'active'};
   const origin=appOrigin(input.origin,host);
   const link=await stripe.accountLinks.create({account:account.id,type:'account_onboarding',
     refresh_url:origin+'/?seller_return=refresh#/seller-onboarding',
     return_url:origin+'/?seller_return=complete#/seller-onboarding'});
+  await checkConnection(account.id);
   return {accountId:account.id,url:link.url,status:'pending'};
 }

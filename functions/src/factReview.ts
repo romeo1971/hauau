@@ -7,7 +7,7 @@ import { PineconeService } from './pinecone_service';
 const region = 'us-central1';
 const reviewStatuses = ['pending', 'approved', 'rejected', 'deleted'];
 const factFields = ['fact_text', 'confidence', 'scope', 'status', 'created_at', 'updated_at',
-  'author_email', 'author_display_name', 'author_hash', 'history'];
+  'author_hash', 'history'];
 
 function factItem(doc: FirebaseFirestore.DocumentSnapshot) {
   const data = doc.data()!;
@@ -25,11 +25,17 @@ function documentId(value: unknown): string {
   return value;
 }
 
-async function requireAvatarOwner(uid: string, avatar: string, tx: FirebaseFirestore.Transaction) {
+async function activeOwner(uid: string, avatar: string, tx: FirebaseFirestore.Transaction) {
   const db = admin.firestore();
-  const root = await tx.get(db.collection('avatars').doc(avatar));
-  if (root.exists ? root.get('userId') === uid :
-      (await tx.get(db.collection('users').doc(uid).collection('avatars').doc(avatar))).exists) return;
+  const [root,erasure] = await tx.getAll(db.collection('avatars').doc(avatar),db.collection('accountErasures').doc(uid));
+  if (erasure.exists) return false;
+  const profile = root.exists ? root : await tx.get(db.collection('users').doc(uid).collection('avatars').doc(avatar));
+  return profile.exists && !profile.get('deleting') && (root.exists ? profile.get('userId')===uid :
+    !profile.get('userId') || profile.get('userId')===uid);
+}
+
+async function requireAvatarOwner(uid: string, avatar: string, tx: FirebaseFirestore.Transaction) {
+  if (await activeOwner(uid,avatar,tx)) return;
   throw new HttpsError('permission-denied', 'Avatar access denied.');
 }
 
@@ -45,11 +51,12 @@ export const listAvatarFacts = onCall({ region }, async ({ auth, data }) => {
   const facts = db.collection('avatarFactsQueue');
   return db.runTransaction(async tx => {
     await requireAvatarOwner(auth.uid, avatar, tx);
-    let query = facts.where('avatar_id', '==', avatar).where('status', '==', status)
+    let query = facts.where('user_id', '==', auth.uid).where('avatar_id', '==', avatar).where('status', '==', status)
       .orderBy('created_at', 'desc');
     if (data.cursor != null) {
       const cursor = await tx.get(facts.doc(documentId(data.cursor)));
-      if (!cursor.exists || cursor.get('avatar_id') !== avatar) {
+      if (!cursor.exists || cursor.get('avatar_id') !== avatar || cursor.get('user_id') !== auth.uid ||
+          cursor.get('status') !== status) {
         throw new HttpsError('invalid-argument', 'Invalid page cursor.');
       }
       query = query.startAfter(cursor);
@@ -82,6 +89,16 @@ export const updateAvatarFact = onCall({ region }, async ({ auth, data }) => {
     if (previous === 'deleted' || (next !== 'deleted' && previous !== 'pending')) {
       throw new HttpsError('failed-precondition', 'Fact has already been reviewed.');
     }
+    if (next === 'approved' && snap.get('source_message_id')) {
+      const chatId = auth.uid + '_' + avatar;
+      const source = ref.firestore.collection('avatarUserChats').doc(chatId).collection('messages')
+        .doc(documentId(snap.get('source_message_id')));
+      const message = await tx.get(source);
+      if ((snap.get('source_chat_id') ?? chatId) !== chatId || message.get('sender') !== 'user' ||
+          message.get('avatar_id') !== avatar || message.get('user_id') !== auth.uid) {
+        throw new HttpsError('failed-precondition', 'Fact source removed.');
+      }
+    }
     const now = Date.now();
     const history = Array.isArray(item.history) ? [...item.history] : [];
     history.push({ action: next, at: now, by: createHash('sha256').update(auth.uid).digest('hex').slice(0, 16),
@@ -102,25 +119,32 @@ export const syncReviewedFact = onDocumentUpdated({
   if (!change || change.before.get('status') === change.after.get('status')) return;
   const ref = change.after.ref;
   const pinecone = new PineconeService();
-  let snapshot = await ref.get();
-  while (snapshot.exists) {
-    const fact = snapshot.data()!;
-    if (fact.status !== 'approved' && fact.status !== 'deleted') return;
-    const base = process.env.PINECONE_INDEX || 'avatars-index';
-    const part = (s: string) => s.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 24);
-    const index = (process.env.PINECONE_INDEX_MODE || 'per_avatar').toLowerCase() === 'per_avatar'
-      ? `${base}-${part(fact.user_id)}-${part(fact.avatar_id)}`.slice(0, 45) : base;
-    const namespace = `${fact.user_id}_${fact.avatar_id}`;
-    const id = `fact-${ref.id}`;
-    if (fact.status === 'approved') {
-      await pinecone.storeDocumentWithIndex(index, id, fact.fact_text, {
-        type: 'approved_fact', fact_id: ref.id, user_id: fact.user_id, avatar_id: fact.avatar_id,
-        text: fact.fact_text, created_at: fact.updated_at, source: 'fact_review',
-      }, namespace);
-    } else {
-      await pinecone.deleteFactVector(index, namespace, id);
-    }
-    snapshot = await ref.get();
-    if (snapshot.get('status') === fact.status) return;
+  if (!['approved','deleted'].includes(change.after.get('status'))) return;
+  const uid = documentId(change.after.get('user_id'));
+  const avatar = documentId(change.after.get('avatar_id'));
+  const base = process.env.PINECONE_INDEX || 'avatars-index';
+  const part = (s: string) => s.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 24);
+  const index = (process.env.PINECONE_INDEX_MODE || 'per_avatar').toLowerCase() === 'per_avatar'
+    ? `${base}-${part(uid)}-${part(avatar)}`.slice(0, 45) : base;
+  const namespace = `${uid}_${avatar}`;
+  const id = `fact-${ref.id}`;
+  const current = () => ref.firestore.runTransaction(async tx => {
+    const snapshot = await tx.get(ref);
+    if (!snapshot.exists || snapshot.get('user_id')!==uid || snapshot.get('avatar_id')!==avatar ||
+        snapshot.get('status')!=='approved' || !await activeOwner(uid,avatar,tx)) return null;
+    return snapshot;
+  },{readOnly:true});
+  let approved = await current();
+  while (approved) {
+    const fact = approved.data()!;
+    await pinecone.storeDocumentWithIndex(index, id, fact.fact_text, {
+      type: 'approved_fact', fact_id: ref.id, user_id: uid, avatar_id: avatar,
+      text: fact.fact_text, created_at: fact.updated_at, source: 'fact_review',
+    }, namespace);
+    const after = await current();
+    if (after?.updateTime?.isEqual(approved.updateTime!)) return;
+    approved = after;
   }
+  // The committed event retains the namespace even after physical deletion.
+  await pinecone.deleteFactVector(index,namespace,id);
 });

@@ -192,6 +192,36 @@ async function publishedOffer(uid: string | undefined, data: any) {
 }
 
 type OfferCheck = () => Promise<MediaOffer>;
+// The storage trigger and an on-demand request may run in separate instances.
+// Only a cache miss competes for the lease. A version change has its own key.
+async function sharedVideoRender(cache:File, version:string, create:()=>Promise<RenderResult>):Promise<RenderResult> {
+  const lock=admin.firestore().collection('videoPreviewLeases').doc(mediaKey([cache.name,version]));
+  const claimant=randomUUID();
+  const deadline=Date.now()+45000;
+  for(let pause=200;Date.now()<deadline;pause=Math.min(3000,pause*2)){
+    const mine=await lock.firestore.runTransaction(async tx=>{
+      const current=await tx.get(lock);
+      if (current.get('until')>Date.now()) return false;
+      tx.set(lock,{claimant,until:Date.now()+310000});
+      return true;
+    });
+    if(mine){
+      try{
+        const winner=await cachedMetadata(cache);
+        if(winner?.metadata?.previewVersion===version)return {metadata:winner};
+        return await create();
+      }finally{
+        await lock.firestore.runTransaction(async tx=>{
+          if((await tx.get(lock)).get('claimant')===claimant)tx.delete(lock);
+        });
+      }
+    }
+    await new Promise(resolve=>setTimeout(resolve,pause));
+    const winner=await cachedMetadata(cache);
+    if(winner?.metadata?.previewVersion===version)return {metadata:winner};
+  }
+  throw new functions.https.HttpsError('unavailable','Preview in progress.');
+}
 type PreviewFile = {cache:File; metadata:FileMetadata; version:string; bytes?:Buffer};
 type Unchanged = {unchanged:true; version:string};
 
@@ -224,8 +254,10 @@ async function preparePreview(offer:MediaOffer,recheck:OfferCheck,adminImage:boo
     const job = cache.name + ':' + version;
     let pending = renders.get(job);
     if (!pending) {
-      pending = render(bucket.file(path, {generation:original.generation}), cache, offer.mediaType, version, offer.sourceCreatedAt, metadata, adminImage,campaignAudio,
-        offer.mediaType === 'video' ? confirmSource : undefined)
+      const type = offer.mediaType;
+      const create = () => render(bucket.file(path, {generation:original.generation}), cache, type, version, offer.sourceCreatedAt, metadata, adminImage,campaignAudio,
+        type === 'video' ? confirmSource : undefined);
+      pending = (type === 'video' ? sharedVideoRender(cache,version,create) : create())
         .finally(() => renders.delete(job));
       renders.set(job, pending);
     }

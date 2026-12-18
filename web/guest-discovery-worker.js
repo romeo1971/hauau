@@ -1,59 +1,140 @@
 // One tab keeps its public directory subscription and nearby pages during a refresh.
-importScripts('avatar-playback-v1.js');
 let project, pivot, revision, selected, stopWatch, closeTimer, version = 0;
 const sdk = new URL(location.href).searchParams.get('sdk');
 const target = new URL(location.href).searchParams.get('avatar');
 const memberHome = new URL(location.href).searchParams.has('home');
 const discovery = target === null && !memberHome;
+const firefoxGuest = discovery && new URL(location.href).searchParams.get('protocol') === 'guest-public-v23';
+const safariGuest = discovery && new URL(location.href).searchParams.get('protocol') === 'guest-public-v25';
+// A new client can restore a page saved before the worker learned about
+// revocations. Its current protocol takes precedence over that old page.
+const verifyRows = new URL(location.href).searchParams.get('checkpointVersion') === '1';
 const localCounts = ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(location.href).hostname)
   ? {worker:performance.timeOrigin, pages:0, posters:0} : null;
 const ports = new Set(), pages = new Map(), pending = new Map();
 const homeClips = new WeakMap();
-let restore, posterUrl, poster, hotClip, revisionCheck;
+let restore, posterUrl, poster, hotClip, revisionCheck, terminal, checkUntilLive, reloadCheck;
 
 function finishRevisionCheck(valid) {
   revisionCheck?.finish(valid);
   revisionCheck = null;
 }
-let account, database, durableRead;
+let account, database, durableRead, databaseBlocked = false;
 function mediaDatabase() {
   if (!database) database = new Promise((resolve, reject) => {
     const request = indexedDB.open('hauau.publicPlayback.v1', 1);
     request.onupgradeneeded = () => {
       request.result.createObjectStore('clips', {keyPath:'key'}).createIndex('until','until');
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    // A blocked open can still succeed later. Release this card, then let
+    // subsequent reads and writes use the connection once it actually opens.
+    request.onblocked = () => { databaseBlocked = true; resolve(null); };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => { database = null; };
+      db.onversionchange = () => { database = null; db.close(); };
+      database = Promise.resolve(db);
+      databaseBlocked = false;
+      resolve(db);
+      if (queuedMedia.size && !writingMedia) drainMedia();
+    };
+    request.onerror = () => {
+      databaseBlocked = false;
+      queuedMedia.clear();
+      reject(request.error);
+    };
   }).catch(() => null);
   return database;
 }
-function clipKey(row) {
-  return JSON.stringify([project,account,row.id,revision,row.feedVideoUrl]);
+function clipKey(row, edition = revision, projectId = project) {
+  return JSON.stringify([projectId,account,row.id,edition,row.feedVideoUrl,row.publicationEpoch ?? 0]);
 }
-async function readMediaBlob(key) {
-  const db = await mediaDatabase();
-  if (!db) return null;
-  return new Promise(resolve => {
-    const get = db.transaction('clips').objectStore('clips').get(key);
-    get.onsuccess = () => resolve(get.result?.until > Date.now() ? get.result.blob : null);
-    get.onerror = () => resolve(null);
+async function readMediaBlob(key, lookup) {
+  // A suspended IndexedDB request may never complete or signal an error.
+  // Bound only this optional read. Publication still needs a server result.
+  let timer;
+  const deadline = new Promise(resolve => {
+    timer = setTimeout(() => resolve(null), 400);
   });
+  try {
+    const db = await Promise.race([mediaDatabase(), deadline]);
+    if (!db) return null;
+    const tx = db.transaction('clips');
+    const get = tx.objectStore('clips').get(key);
+    const result = new Promise(resolve => {
+      tx.onabort = get.onerror = () => resolve(null);
+      get.onsuccess = () => resolve(get);
+    });
+    const row = (await Promise.race([result, deadline]))?.result;
+    if (!(row?.until > Date.now())) return null;
+    if (lookup) lookup.until = row.until;
+    if (row.blob instanceof Blob) return row.blob;
+    return row.bytes instanceof ArrayBuffer ? new Blob([row.bytes], {type:row.type}) : null;
+  } finally { clearTimeout(timer); }
 }
-async function writeMediaBlob(key, blob) {
-  const db = await mediaDatabase();
-  if (!db) return;
-  const store = db.transaction('clips','readwrite').objectStore('clips');
-  store.put({key,blob,until:Date.now()+avatarPlayback.lifetime});
-  const expired = store.index('until').openKeyCursor(IDBKeyRange.upperBound(Date.now()));
-  expired.onsuccess = () => {
-    const cursor = expired.result;
-    if (cursor) { store.delete(cursor.primaryKey); cursor.continue(); }
-  };
+// A suspended store must not retain a full file for every swipe. Only the
+// newest pending poster and video are useful for a subsequent reload.
+const queuedMedia = new Map();
+let writingMedia = false;
+function cacheMedia(kind, key, blob) {
+  if (terminal || typeof indexedDB === 'undefined') return;
+  // Only writes need the shared lifetime. Never block a returning port's
+  // ping or its publication check on a synchronous helper download.
+  if (typeof avatarPlayback === 'undefined') {
+    try { importScripts('avatar-playback-v1.js'); } catch (_) { return; }
+  }
+  queuedMedia.set(kind,{key,blob,generation:version,until:Date.now() + avatarPlayback.lifetime});
+  if (!writingMedia && !databaseBlocked) drainMedia();
+}
+async function drainMedia() {
+  writingMedia = true;
+  try {
+    while (queuedMedia.size) {
+      const db = await mediaDatabase();
+      if (!db || !queuedMedia.size) break;
+      const next = queuedMedia.keys().next().value;
+      const entry = queuedMedia.get(next);
+      queuedMedia.delete(next);
+      if (entry.until > Date.now()) await writeMediaBlob(db,entry).catch(() => {});
+    }
+  } finally {
+    if (!databaseBlocked) queuedMedia.clear();
+    writingMedia = false;
+  }
+}
+async function writeMediaBlob(db, {key,blob,until,generation}) {
+  function put(media) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('clips','readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      const store = tx.objectStore('clips');
+      store.put({key,until,...media});
+      const expired = store.index('until').openKeyCursor(IDBKeyRange.upperBound(Date.now()));
+      expired.onsuccess = () => {
+        const cursor = expired.result;
+        if (cursor) { store.delete(cursor.primaryKey); cursor.continue(); }
+      };
+    });
+  }
+  try {
+    await put({blob});
+  } catch (error) {
+    // Some ephemeral stores accept binary values but reject Blob records.
+    // Retry once in the same store, with the original identity and expiry.
+    const current = () => generation === version && !terminal && ports.size && until > Date.now();
+    if (error?.name === 'QuotaExceededError' || !current()) return;
+    const bytes = await blob.arrayBuffer();
+    if (current()) await put({bytes,type:blob.type});
+  }
 }
 function keepClip(row, blob) {
   clearHotClip();
   hotClip = {id:row.id,url:row.feedVideoUrl,blob};
-  if ('onconnect' in self) hotClip.objectUrl = URL.createObjectURL(blob);
+  if ('onconnect' in self) {
+    try { hotClip.objectUrl = URL.createObjectURL(blob); }
+    catch (_) { /* The page can still open the bytes in its own document. */ }
+  }
 }
 function clearHotClip() {
   if (hotClip?.objectUrl) URL.revokeObjectURL(hotClip.objectUrl);
@@ -66,6 +147,7 @@ function posterFor(row) {
   if (posterUrl !== url) {
     posterUrl = url;
     if (localCounts) localCounts.posters++;
+    const generation = version;
     const key = !target && !memberHome && !account && revision && row.isPublic === true
       ? JSON.stringify(['guest-photo',project,row.id,revision,url]) : null;
     poster = (async () => {
@@ -76,8 +158,9 @@ function posterFor(row) {
       const response = await fetch(url, {cache:'force-cache', signal:AbortSignal.timeout(6000)});
       if (!response.ok) return null;
       const blob = await response.blob();
-      if (key && blob.size && !/no-store/i.test(response.headers?.get('cache-control') || '')) {
-        writeMediaBlob(key,blob).catch(() => {});
+      if (key && generation === version && posterUrl === url && blob.size &&
+          !/no-store/i.test(response.headers?.get('cache-control') || '')) {
+        cacheMedia('poster',key,blob);
       }
       return blob;
     })().catch(() => null);
@@ -85,6 +168,15 @@ function posterFor(row) {
   return {url, bytes:poster};
 }
 function sendAll(message) { for (const port of ports) port.postMessage(message); }
+
+function endWatch(type) {
+  terminal = {type};
+  queuedMedia.clear();
+  stopWatch?.();
+  stopWatch = null;
+  finishRevisionCheck(false);
+  sendAll(terminal);
+}
 
 function activePage() {
   for (const [cursor, page] of pages) {
@@ -94,7 +186,52 @@ function activePage() {
 }
 
 const prefetchedAfter = new WeakSet();
-async function announce(port) {
+function canAnnounce(port) {
+  return ports.has(port) && (port.opened || port.preparingLogin) && !port.awaitingRevision;
+}
+// A returning Safari guest can reuse one adjacent public original from disk.
+// Neither the selected decoder nor its in-flight lookup belongs to this read.
+async function guestReturnClip(port, data) {
+  function previous() {
+    if (!safariGuest || !verifyRows || !port.opened || !port.explore || !canAnnounce(port) ||
+        terminal || revisionCheck || account !== null || !revision || project !== data.project || pivot !== data.pivot ||
+        version !== data.version || revision !== data.revision || selected !== data.selected ||
+        port.reloadClip?.id !== selected || port.reloadClip.url !== data.source) return;
+    const items = activePage()?.page.items;
+    const index = items?.findIndex(row => row.id === selected);
+    if (!(index > 0)) return;
+    const current = items[index], row = items[index-1];
+    if (current.isPublic === true && current.hasFeedVideo && current.feedVideoUrl === data.source &&
+        (current.publicationEpoch ?? 0) === data.sourceEpoch && row.isPublic === true && row.hasFeedVideo &&
+        row.id === data.id && row.id !== selected && row.feedVideoUrl && row.feedVideoUrl === data.url &&
+        (row.publicationEpoch ?? 0) === data.epoch) return row;
+  }
+  const row = previous();
+  if (!row || port.returnRead || !Number.isSafeInteger(data.request) ||
+      hotClip?.blob.size >= 50 * 1024 * 1024) return;
+  port.returnRead = true;
+  const lookup = lookupClip(clipKey(row));
+  const blob = await lookup.result;
+  if (previous() !== row || lookup.key !== clipKey(row)) return;
+  if (!blob) {
+    port.postMessage({...data,miss:true});
+    return;
+  }
+  if (blob.size > 0 && blob.type.startsWith('video/') && lookup.until > Date.now() &&
+      blob.size + (hotClip?.blob.size ?? 0) <= 50 * 1024 * 1024) {
+    port.postMessage({...data,blob,until:lookup.until});
+  }
+}
+function sendMedia(port, message) {
+  try { port.postMessage(message); }
+  catch (error) {
+    if (error.name !== 'DataCloneError' || !(message.clipBytes || message.blob)) throw error;
+    // The verified row is independent of the optional local binary copies.
+    port.postMessage({...message,clipBytes:null,blob:null});
+  }
+}
+async function announce(port, selectedPortrait) {
+  if (!canAnnounce(port)) return;
   const checkpoint = port.homeReload;
   if (checkpoint && version && revision !== undefined) {
     port.homeReload = null;
@@ -113,9 +250,8 @@ async function announce(port) {
     prefetchedAfter.add(active.page);
     read(active.page.next).catch(() => {});
   }
-  // The ordered member directory returns only hasFeedVideo. Resolve the
-  // selected source before handing the same row to the shell and Flutter.
-  if (memberHome && row?.hasFeedVideo && !('feedVideoUrl' in row)) {
+  // Older directory responses can omit the selected public source.
+  if (memberHome && row?.isPublic === true && row.hasFeedVideo && !('feedVideoUrl' in row)) {
     let request = homeClips.get(row);
     if (!request) {
       request = publicPage({id:row.id, feedVideo:true});
@@ -123,19 +259,19 @@ async function announce(port) {
     }
     try {
       const result = await request;
-      if (generation !== version || selected !== id || !ports.has(port)) return;
+      if (generation !== version || selected !== id || !canAnnounce(port)) return;
       const clip = result.items.find(clip => clip.id === row.id);
       row.feedVideoUrl ??= clip?.feedVideoUrl || null;
     } catch (_) {
       if (homeClips.get(row) === request) homeClips.delete(row);
-      if (generation !== version || selected !== id || !ports.has(port)) return;
+      if (generation !== version || selected !== id || !canAnnounce(port)) return;
       // Flutter can retry the public clip lookup with this validated page.
     }
   }
   // The login form can prepare the ordered public directory. No viewer,
   // playback position or account-scoped media belongs to it yet.
   if (port.preparingLogin) {
-    port.postMessage({type:'state', version, revision, pivot, selected, active, localCounts});
+    port.postMessage({type:'state', preparingLogin:true, version, revision, pivot, selected, active, localCounts});
     if (row) posterFor(row);
     return;
   }
@@ -143,18 +279,36 @@ async function announce(port) {
     (port.photoAvatar === row.id || !row.feedVideoUrl);
   // Start the first photo in parallel with the local video lookup on guest entry.
   if (!target && !memberHome && !account && row && !port.reloadClip) posterFor(row);
-  if ((memberHome || guestPhoto || (target && port.photoAvatar === row?.id)) && active && !port.reloadClip &&
+  let pendingPhotoClip = false;
+  // On Home the playback checkpoint can precede Flutter's media selection.
+  // Do not start an HTTPS player while its own local lookup is in flight.
+  const restoredVideo = memberHome && checkpoint?.revision === revision && checkpoint?.id === row?.id &&
+    row?.isPublic === true && row.feedVideoUrl && port.photoAvatar !== row.id;
+  if (((memberHome && !restoredVideo) || guestPhoto || (target && port.photoAvatar === row?.id)) && active && !port.reloadClip &&
       (port.earlyId !== id || port.earlyVersion !== version)) {
     port.earlyId = id;
     port.earlyVersion = version;
-    port.postMessage({type:'state', version, revision, pivot, selected, active, localCounts});
+    // The photo is already authorized. Its hidden decoder still needs the
+    // result of the same local lookup used on a video reload.
+    pendingPhotoClip = !!row?.feedVideoUrl && port.photoAvatar === row.id;
+    port.postMessage({type:'state', version, revision, pivot, selected, active, localCounts, pendingPhotoClip});
   }
-  if (!hotClip && revision && row?.feedVideoUrl) {
+  // Confirm the tab's own frame before transferring even a resident clip.
+  // This port only needs the public row to draw while its player reconnects.
+  const reload = port.reloadClip;
+  if (!target && revision && row?.isPublic === true && row.feedVideoUrl &&
+      reload?.frameRevision === revision && reload.id === row.id &&
+      reload.url === row.feedVideoUrl && !port.sentFrame) {
+    port.sentFrame = true;
+    port.postMessage({type:'state',version,revision,pivot,selected,active,localCounts,pendingVideoClip:true});
+  }
+  if (!hotClip && revision && row?.isPublic === true && row.feedVideoUrl) {
     const key = clipKey(row);
-    if (durableRead?.key !== key) durableRead = {key, result:readMediaBlob(key).catch(() => null)};
-    const blob = await durableRead.result;
-    if (generation !== version || selected !== id || !ports.has(port)) return;
-    if (blob && !hotClip && key === clipKey(row)) keepClip(row,blob);
+    if (durableRead?.key !== key) durableRead = lookupClip(key);
+    const lookup = durableRead;
+    const blob = await lookup.result;
+    if (generation !== version || selected !== id || !canAnnounce(port)) return;
+    if (blob && lookup.until > Date.now() && !hotClip && key === clipKey(row)) keepClip(row,blob);
   }
   const clipBytes = hotClip && hotClip.id === row?.id && hotClip.url === row.feedVideoUrl ? hotClip.blob : null;
   const clipObjectUrl = clipBytes && hotClip.objectUrl;
@@ -162,34 +316,46 @@ async function announce(port) {
   // also needs the portrait from this worker in the same visit.
   const url = row?.avatarImageUrl || row?.imageUrls?.find(Boolean);
   const cachedPortrait = port.portraitCached;
-  if (row?.feedVideoUrl && port.reloadClip?.id === row.id &&
-      port.reloadClip.url === row.feedVideoUrl &&
-      (target || (cachedPortrait?.url === url && cachedPortrait?.revision === revision))) {
-    port.postMessage({type:'state', version, revision, pivot, selected, active, localCounts,
+  // The Home rail already has this small portrait. Do not fetch the original
+  // again on a video swipe. This hint applies only to this selection.
+  const prepared = hint => memberHome && account && revision && url && row?.isPublic === true &&
+    hint?.url === url && hint.revision === revision && hint.epoch === (row.publicationEpoch ?? 0);
+  const restored = row && port.reloadClip?.id === row.id &&
+    port.reloadClip.url === row.feedVideoUrl &&
+    (target || (cachedPortrait?.epoch !== undefined ? prepared(cachedPortrait) :
+      cachedPortrait?.url === url && cachedPortrait?.revision === revision));
+  if (row?.feedVideoUrl && (prepared(selectedPortrait) || restored)) {
+    sendMedia(port,{type:'state', version, revision, pivot, selected, active, localCounts,
       clipBytes, clipObjectUrl});
     return;
   }
-  if ((port.explore || discovery) && row?.feedVideoUrl && (port.earlyId !== row.id || port.earlyVersion !== version)) {
+  if (pendingPhotoClip || ((restoredVideo || port.explore || discovery) && row?.feedVideoUrl &&
+      (port.earlyId !== row.id || port.earlyVersion !== version))) {
     port.earlyId = row.id;
     port.earlyVersion = version;
-    port.postMessage({type:'state', version, revision, pivot, selected, active, localCounts, clipBytes, clipObjectUrl});
+    sendMedia(port,{type:'state', version, revision, pivot, selected, active, localCounts, clipBytes, clipObjectUrl});
   }
   const photo = posterFor(row);
   const bytes = photo && await photo.bytes;
-  if (generation !== version || selected !== id || !ports.has(port)) return;
+  if (generation !== version || selected !== id || !canAnnounce(port)) return;
   const include = photo && (port.lastPhoto !== photo.url || port.photoVersion !== version);
-  port.postMessage({type:'state', version, revision, pivot, selected, active, localCounts, clipBytes, clipObjectUrl,
+  sendMedia(port,{type:'state', version, revision, pivot, selected, active, localCounts, clipBytes, clipObjectUrl,
     ...(include && {photo:photo.url, blob:bytes})});
   port.lastPhoto = photo?.url;
   port.photoVersion = version;
 }
 
-async function publicPage(data) {
-  const response = await fetch('https://us-central1-' + project + '.cloudfunctions.net/getPublicAvatars', {
-    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({data})
-  });
-  if (!response.ok) throw Error('Public feed ' + response.status);
-  return (await response.json()).result;
+async function publicPage(data, projectId=project, signal) {
+  const controller = signal ? null : new AbortController();
+  const deadline = controller && setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch('https://us-central1-' + projectId + '.cloudfunctions.net/getPublicAvatars', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({data}),
+      signal: signal || controller.signal
+    });
+    if (!response.ok) throw Object.assign(Error('Public feed ' + response.status),{status:response.status});
+    return (await response.json()).result;
+  } finally { if (deadline) clearTimeout(deadline); }
 }
 
 async function read(cursor) {
@@ -200,12 +366,14 @@ async function read(cursor) {
     if (localCounts) localCounts.pages++;
     const requestedAt = Date.now();
     const [result, clip] = await Promise.all([
-      publicPage(target ? {id:target} : {...(memberHome ? {memberHome:true} : {discoverFrom:pivot}), ...(cursor && {after:cursor})}),
+      publicPage({checkpointVersion:1,...(target ? {id:target} :
+        {...(memberHome ? {memberHome:true} : {discoverFrom:pivot}), ...(cursor && {after:cursor})})}),
       target ? publicPage({id:target, feedVideo:true}).catch(() => null) : null,
     ]);
     if (generation !== version) throw Error('Directory changed');
     const page = {items:result.items.filter(row => row.isPublic === true ||
       (!discovery && row.isPublic === false && row.guestVisible === true && (!target || row.id === target))), next:result.next || null};
+    if (result.checkpointVersion===1) page.checkpointVersion=1;
     for (const row of page.items) {
       if ((target !== null || memberHome) && row.privateChatForMs > 0) row.privateChatUntilMs = requestedAt + row.privateChatForMs;
       if (row.hasFeedVideo && row.id === target && clip?.items?.[0]?.id === target) row.feedVideoUrl = clip.items[0].feedVideoUrl;
@@ -232,7 +400,10 @@ async function prepare(preferred) {
   const generation = version;
   try {
     let cursor = '';
+    const visited = new Set();
     while (true) {
+      if (visited.has(cursor)) throw Error('Repeated directory cursor');
+      visited.add(cursor);
       const page = await read(cursor);
       if (generation !== version) return;
       if (page.items.length || !page.next) {
@@ -243,23 +414,84 @@ async function prepare(preferred) {
     }
     for (const port of ports) announce(port);
   } catch (_) {
-    if (version === generation) sendAll({type:'fallback'});
+    if (version === generation) endWatch('fallback');
   }
 }
 
-function start(binding, saved) {
+function lookupClip(key) {
+  const lookup = {key};
+  lookup.result = readMediaBlob(key,lookup).catch(() => null);
+  return lookup;
+}
+
+function loadFeedModules(base) {
+  return Promise.all([import(base + 'app.js'),import(base + 'firestore.js')]);
+}
+
+function start(binding, saved, coldHome = false, coldExplore = false) {
+  // Only servers advertising this check support atomic public row + revision reads.
+  // The check replaces the REST probe and covers legacy direct owner updates.
+  function checkpointPage() {
+    const page = version ? activePage()?.page : saved?.active?.page;
+    if ((verifyRows || page?.checkpointVersion===1) && page?.items?.some(row=>row.isPublic===true)) return page;
+  }
   if (!/^\d+\.\d+\.\d+$/.test(sdk)) throw Error('SDK');
+  // A new worker cannot depend on the previous worker's blob URL. Race the
+  // local read with publication, but never announce from the checkpoint alone.
+  const candidate = saved?.active?.page?.items?.find(row => row.id === saved.selected);
+  let earlyKey, earlyClip, probe, timer, retryDelay = 300;
+  if (candidate?.isPublic === true && candidate.feedVideoUrl && saved.revision &&
+      saved.until > Date.now() && (saved.account ?? null) === account && (!target || target === candidate.id)) {
+    earlyKey = clipKey(candidate,saved.revision,binding.options.projectId);
+    mediaDatabase();
+    // A restarted worker has no live subscription. Check only the public
+    // revision in parallel with SDK loading and the local media read.
+    scheduleCheck(0);
+  }
+  const started = Date.now();
   const base = 'https://www.gstatic.com/firebasejs/' + sdk + '/firebase-';
-  importScripts(base + 'app-compat.js', base + 'firestore-compat.js');
-  const app = firebase.initializeApp(binding.options);
-  const db = app.firestore();
-  project = app.options.projectId;
-  pivot = saved?.pivot || db.collection('avatars').doc().id;
+  // Home has a fixed order, so its first page never needs an SDK-generated
+  // discovery pivot. Start the server check while the modules are in flight.
+  const firstHome = coldHome && memberHome && !target && account && !saved?.active;
+  const firstGuest = coldExplore && discovery && !account && !saved?.active;
+  const parallel = firstGuest || firstHome || earlyKey && !target && saved.pivot &&
+    saved.active.page.items.every(row => row.isPublic === true);
+  if (firstHome || firstGuest) scheduleCheck(0);
+  function classicDatabase() {
+    importScripts(base + 'app-compat.js', base + 'firestore-compat.js');
+    return firebase.initializeApp(binding.options).firestore();
+  }
+  let db;
+  try {
+    // For a complete feed checkpoint the pivot is already known. Keep this
+    // worker free for the revision and IndexedDB callbacks during SDK startup.
+    if (!parallel) db = classicDatabase();
+    if (firstGuest) {
+      // Use the same alphabet and length as an automatic Firestore document
+      // ID. A UUID's hex prefix would bias the random discovery cursor.
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+      pivot = '';
+      while (pivot.length < 20) {
+        for (const byte of self.crypto.getRandomValues(new Uint8Array(24))) {
+          if (byte < 248) pivot += alphabet[byte % 62];
+          if (pivot.length === 20) break;
+        }
+      }
+    } else pivot = saved?.pivot || (firstHome ? self.crypto?.randomUUID() : db.collection('avatars').doc().id);
+    project = binding.options.projectId;
+  } catch (error) {
+    cancelProbe();
+    finishRevisionCheck(false);
+    throw error;
+  }
+  // Open IndexedDB in parallel, but start its read deadline only once this
+  // worker can process the open/get callbacks again after importScripts.
+  if (earlyKey) earlyClip = lookupClip(earlyKey);
   restore = saved;
-  function confirmed(next) {
+  function confirmed(next, changed=false) {
     retryDelay = 300;
     finishRevisionCheck(true);
-    if (version && next === revision) {
+    if (!changed && version && next === revision) {
       for (const port of ports) {
         if (port.awaitingRevision) { port.awaitingRevision = false; announce(port); }
       }
@@ -269,35 +501,40 @@ function start(binding, saved) {
     revision = next;
     version++;
     posterUrl = poster = null;
+    queuedMedia.clear();
     clearHotClip();
     pages.clear();
     pending.clear();
     const saved = restore;
     restore = null;
     if (saved && revision && saved.revision === revision && saved.active?.page &&
+        (saved.until === undefined || saved.until > Date.now()) &&
+        (saved.account === undefined || saved.account === account) &&
         (!discovery || saved.active.page.items.every(row => row.isPublic === true)) &&
         (!target || saved.active.page.items.every(row => row.isPublic === true && row.id === target))) {
       pages.set(saved.active.cursor, saved.active.page);
       selected = saved.selected;
+      durableRead = earlyClip;
     } else {
       selected = undefined;
     }
+    earlyClip = null;
     for (const port of ports) { port.awaitingRevision = false; announce(port); }
     if (!activePage()) prepare(preferred);
   }
   // A reconnecting listener can report its cache before the server replies.
   // Check the same public revision independently; never authorize a new page
   // from that cache or discard the live player for a metadata-only event.
-  let probe, timer, retryDelay = 300;
   function unavailable() {
+    earlyClip = null;
     version++;
     revision = undefined;
     restore = selected = poster = posterUrl = null;
+    queuedMedia.clear();
     pages.clear();
     pending.clear();
     clearHotClip();
-    finishRevisionCheck(false);
-    sendAll({type:'unavailable'});
+    endWatch('unavailable');
   }
   function cancelProbe() {
     clearTimeout(timer);
@@ -305,14 +542,53 @@ function start(binding, saved) {
     probe = null;
   }
   async function checkRevision() {
-    if (probe) return;
+    if (probe || !revisionCheck) return;
+    revisionCheck.resume = null;
+    revisionCheck.started = Date.now();
     const request = probe = new AbortController();
     const timeout = setTimeout(() => request.abort(), 4000);
     const emulator = self.__FIREBASE_DEFAULTS__?.emulatorHosts?.firestore;
     const base = emulator ? 'http://' + emulator : 'https://firestore.googleapis.com';
-    const path = '/v1/projects/' + encodeURIComponent(project) +
+    const path = '/v1/projects/' + encodeURIComponent(binding.options.projectId) +
       '/databases/(default)/documents/publicAvatarDirectory/changes';
     try {
+      const page = checkpointPage();
+      if (page) {
+        const rows=page.items.filter(row=>row.isPublic===true);
+        const result = await publicPage({checkpointIds:rows.map(row=>row.id)},binding.options.projectId,request.signal);
+        if (probe!==request) return;
+        if (!Array.isArray(result?.items) || !(typeof result.revision==='string' || result.revision===null)) {
+          unavailable();
+          return;
+        }
+        const valid = page===checkpointPage() && rows.length===result.items.length &&
+          rows.every(row=>{
+            const current=result.items.find(item=>item.id===row.id && item.isPublic===true);
+            return current && Object.keys({...current,...row}).every(key=>
+              key==='privateChatUntilMs' || (key==='feedVideoUrl' && !('feedVideoUrl' in row)) ||
+              JSON.stringify(current[key])===JSON.stringify(row[key]));
+          });
+        // A renamed card does not need another discovery request. Only
+        // restore the ordering when every public row and its media edition
+        // still match. Use the server projection, never the saved captions.
+        if (!valid && discovery && !version && restore?.active?.page === page &&
+            restore.revision === result.revision && rows.length === page.items.length &&
+            rows.length === result.items.length && new Set(rows.map(row=>row.id)).size === rows.length) {
+          const fresh = rows.map(row=>result.items.find(item=>item.id===row.id && item.isPublic===true &&
+            (item.publicationEpoch ?? 0)===(row.publicationEpoch ?? 0) &&
+            item.hasFeedVideo===row.hasFeedVideo && item.feedVideoUrl===row.feedVideoUrl &&
+            item.avatarImageUrl===row.avatarImageUrl &&
+            JSON.stringify(item.imageUrls)===JSON.stringify(row.imageUrls)));
+          if (fresh.every(Boolean)) {
+            restore.active.page = {items:fresh,next:page.next,checkpointVersion:1};
+            confirmed(result.revision);
+            return;
+          }
+        }
+        if (!valid) {restore=null;earlyClip=null;}
+        confirmed(result.revision,!valid);
+        return;
+      }
       const response = await fetch(base + path, {cache:'no-store', credentials:'omit', signal:request.signal});
       if (response.status === 401 || response.status === 403) {
         if (probe === request) unavailable();
@@ -330,8 +606,14 @@ function start(binding, saved) {
       }
       const nanos = Number((stamp.match(/\.(\d+)Z$/)?.[1] || '').padEnd(9,'0'));
       if (probe === request) confirmed(Math.floor(Date.parse(stamp) / 1000) + ':' + nanos);
-    } catch (_) {
-      if (probe === request && ports.size) {
+    } catch (error) {
+      if (probe !== request || !revisionCheck) return;
+      if (error?.status === 401 || error?.status === 403) return unavailable();
+      if (!ports.size) {
+        // A reload can close the last port while this request is in flight.
+        // Leave the gate closed and resume one check when a reader returns.
+        revisionCheck.resume = checkRevision;
+      } else {
         retryDelay = Math.min(retryDelay * 2, 4000);
         timer = setTimeout(checkRevision, retryDelay);
       }
@@ -340,46 +622,147 @@ function start(binding, saved) {
       if (probe === request) probe = null;
     }
   }
-  function scheduleCheck() {
-    if (!revisionCheck) {
-      let finish;
-      const ready = new Promise(resolve => { finish = resolve; });
-      revisionCheck = {ready, finish};
-    }
-    clearTimeout(timer);
-    timer = setTimeout(checkRevision, 300);
+  function scheduleCheck(delay = 300) {
+    // Cache metadata must not restart the deadline or replace an in-flight retry.
+    if (revisionCheck) return;
+    // A REST answer only authorizes the current request. Recheck a later
+    // reader until the live subscription has seen a fresh server event.
+    checkUntilLive = () => scheduleCheck(0);
+    let finish;
+    const ready = new Promise(resolve => { finish = resolve; });
+    revisionCheck = {ready, finish, restart() {
+      // Keep readers behind the same gate if a newer reload overtakes it.
+      cancelProbe();
+      this.attempt = checkRevision();
+    }};
+    if (delay === 0) revisionCheck.attempt = checkRevision();
+    else timer = setTimeout(checkRevision, delay);
   }
-  if (saved?.active) scheduleCheck();
-  const unsubscribe = db.doc('publicAvatarDirectory/changes').onSnapshot({includeMetadataChanges:true}, snapshot => {
+  if (saved?.active) scheduleCheck(checkpointPage() ? 0 : Math.max(0,300-(Date.now()-started)));
+  function onRevision(snapshot) {
     if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
       scheduleCheck();
       return;
     }
+    if (revisionCheck && checkpointPage()) {
+      const stamp = snapshot.data()?.revision;
+      const next = stamp ? stamp.seconds + ':' + stamp.nanoseconds : null;
+      if (next === (version ? revision : saved?.revision)) return;
+    }
+    checkUntilLive = () => { if (checkpointPage()) scheduleCheck(0); };
     cancelProbe();
     const stamp = snapshot.data()?.revision;
     confirmed(stamp ? stamp.seconds + ':' + stamp.nanoseconds : null);
-  }, () => { cancelProbe(); unavailable(); });
-  stopWatch = () => { cancelProbe(); unsubscribe(); };
+  }
+  let stopped = false, unsubscribe, moduleTimer;
+  stopWatch = () => {
+    stopped = true;
+    checkUntilLive = null;
+    clearTimeout(moduleTimer);
+    cancelProbe();
+    unsubscribe?.();
+  };
+  function listen(modules) {
+    if (stopped) return;
+    clearTimeout(moduleTimer);
+    const path = 'publicAvatarDirectory/changes';
+    const options = {includeMetadataChanges:true};
+    try {
+      if (modules) {
+        const [app,store] = modules;
+        const live = store.getFirestore(app.initializeApp(binding.options));
+        unsubscribe = store.onSnapshot(store.doc(live,path),options,onRevision,unavailable);
+      } else {
+        unsubscribe = (db || classicDatabase()).doc(path).onSnapshot(options,onRevision,unavailable);
+      }
+      if (stopped) unsubscribe();
+    } catch (_) {
+      if (!stopped) endWatch('fallback');
+    }
+  }
+  if (parallel) {
+    moduleTimer = setTimeout(() => endWatch('fallback'),4000);
+    const firstCheck = revisionCheck?.attempt;
+    loadFeedModules(base).then(listen,async () => {
+      // Some workers reject dynamic import immediately. Synchronous importScripts
+      // would also block delivery of the in-flight public revision and frame.
+      // Wait for this attempt only, including a failed response, never a retry.
+      clearTimeout(moduleTimer);
+      await firstCheck;
+      if (!stopped && !terminal) listen();
+    });
+  }
+  else listen();
+}
+
+function closePort(port, data) {
+  ports.delete(port);
+  port.close();
+  if (ports.size) return;
+  function finish() {
+    stopWatch?.();
+    queuedMedia.clear();
+    clearHotClip();
+    self.close();
+  }
+  // Retain a reusable visit for a reload or a longer external share.
+  if (terminal || data.abandon) finish();
+  else closeTimer = setTimeout(finish, data.returningFromShare ? 60000 : 12000);
 }
 
 function connect(port) {
   clearTimeout(closeTimer);
   ports.add(port);
   port.onmessage = async ({data}) => {
-    if (data.type === 'close') {
-      ports.delete(port);
-      port.close();
-      // An external share can outlast a reload. Keep this tab's validated
-      // page and clip briefly available while the user is choosing a contact.
-      if (!ports.size) closeTimer = setTimeout(() => { stopWatch?.(); self.close(); },
-        data.returningFromShare === true ? 60000 : 12000);
-      return;
+    if (data.type === 'ping') {
+      const live = data.decoderUrl && hotClip?.objectUrl === data.decoderUrl &&
+        project === data.project && account === data.account && revision === data.revision &&
+        selected === data.id && hotClip.id === data.id && hotClip.url === data.url;
+      const open = data.opening;
+      // A stalled SharedWorker can receive a ping after its replacement is
+      // already live. An expired handshake must wait for an explicit open.
+      const startNow = !port.opened && (data.openBefore === undefined || Date.now() < data.openBefore) &&
+        open?.type==='open' && open.binding?.options?.projectId===data.project &&
+        open.account===data.account && open.saved?.revision===data.revision &&
+        open.reloadClip?.id===data.id && open.reloadClip?.url===data.url;
+      port.postMessage({type:'pong',...(live && {decoderUrl:data.decoderUrl}),...(startNow && {opened:true})});
+      if (!startNow) return;
+      data = open;
     }
+    if (data.type === 'close') return closePort(port,data);
+    // A missing local copy or a failed Blob transfer must not restart the feed.
+    if (data.type === 'guestReturnClip') return guestReturnClip(port,data).catch(() => {});
+    // A tab can reconnect before the failed visit's final close arrives.
+    if (terminal) return port.postMessage(terminal);
     try {
+      if (data.type === 'guestReload') {
+        const {ticket,id,reply} = data;
+        try {
+          if (!discovery || account !== null || !port.opened || !verifyRows || !ticket ||
+              !revision || version !== data.version || selected !== id ||
+              !activePage()?.page.items.some(row=>row.id === id && row.isPublic === true && row.feedVideoUrl)) return;
+          const started = Date.now();
+          if (revisionCheck) revisionCheck.restart();
+          else checkUntilLive?.();
+          if (!revisionCheck?.attempt) return;
+          const check = reloadCheck = {ticket,id,version,started};
+          // A failed attempt can wait for a later retry. Do not retain the
+          // navigation port across retries or authorize from a failed read.
+          await revisionCheck.attempt;
+          if (!revisionCheck && !terminal && version === check.version && selected === id) {
+            check.confirmed = Date.now();
+          }
+        } finally {
+          reply.postMessage(null);
+          reply.close();
+        }
+        return;
+      }
       if (data.type === 'prepareLogin' && memberHome && !project) {
         port.preparingLogin = true;
         start(data.binding);
       } else if (data.type === 'open') {
+        if (memberHome && data.coldHome && !data.saved?.active) port.postMessage({type:'opening'});
         if (port.preparingLogin && project === data.binding.options.projectId) {
           port.preparingLogin = false;
           account = data.account ?? null;
@@ -388,16 +771,52 @@ function connect(port) {
         port.photoAvatar = data.photoAvatar;
         port.portraitCached = data.portraitCached;
         port.explore = data.explore;
-        if (!project) { account = data.account ?? null; start(data.binding, data.saved); }
+        if (!project) { account = data.account ?? null; start(data.binding, data.saved, data.coldHome, data.coldExplore); }
         if (project !== data.binding.options.projectId || account !== (data.account ?? null)) {
-          ports.delete(port); port.postMessage({type:'fallback'}); port.close(); return;
+          port.postMessage({type:'fallback'});
+          return closePort(port,{abandon:true});
         }
+        port.opened = true;
         if (memberHome && data.homeReload && account && data.saved?.account === account &&
             data.saved.revision && data.saved.selected) {
           port.homeReload = {revision:data.saved.revision,id:data.saved.selected};
         }
-        if (revisionCheck) port.awaitingRevision = true;
-        else if (version && revision !== undefined) announce(port);
+        // Consume once, on this exact navigation. Never turn a recent
+        // confirmation into a time-based permission for a later reader.
+        const check = reloadCheck;
+        reloadCheck = null;
+        const verified = check?.confirmed && data.ticket === check.ticket &&
+          data.navigationStart <= check.started && check.started - data.navigationStart < 500 &&
+          Date.now() - check.confirmed < 500 &&
+          version === check.version && selected === check.id && data.reloadClip?.id === selected &&
+          data.saved?.revision === revision && data.saved.selected === selected &&
+          data.saved.until > Date.now() && activePage()?.page.items.some(row =>
+            row.id === selected && row.isPublic === true && row.feedVideoUrl === data.reloadClip.url);
+        if (version && !verified) {
+          // A swipe may cross the centre before Select. Resolve its identity
+          // against this worker's rows, then verify the destination page
+          // (which may be the next page) before announcing anything.
+          const media = data.saved?.media;
+          if (firefoxGuest && verifyRows && checkUntilLive && account === null && data.explore &&
+              data.saved?.account === null && data.saved.until > Date.now() && data.saved.revision === revision &&
+              media?.visibleEpoch != null && media.account === null && media.photos === false &&
+              revision && media.revision === revision && media.id === data.saved.selected && media.id !== selected &&
+              media.id === data.reloadClip?.id && media.video && media.video === data.reloadClip.url &&
+              [...pages.values()].some(page=>page.items.some(row=>row.id === media.id && row.isPublic === true &&
+                row.hasFeedVideo && row.feedVideoUrl === media.video && (row.publicationEpoch ?? 0) === media.visibleEpoch))) {
+            selected = media.id;
+            clearHotClip();
+            if (revisionCheck) revisionCheck.restart();
+            else checkUntilLive();
+          } else if (discovery && account === null && revisionCheck && data.navigationStart &&
+              (data.navigationStart > revisionCheck.started || (check && data.ticket !== check.ticket))) {
+            revisionCheck.restart();
+          } else checkUntilLive?.();
+        }
+        if (revisionCheck) {
+          port.awaitingRevision = true;
+          revisionCheck.resume?.();
+        } else if (version && revision !== undefined) announce(port);
       } else if (data.type === 'read') {
         if (revisionCheck && !(await revisionCheck.ready)) throw Error('Directory unavailable');
         if (!ports.has(port)) return;
@@ -407,11 +826,11 @@ function connect(port) {
         port.postMessage({type:'page', request:data.request, page});
       } else if (data.type === 'clipBytes') {
         const row = activePage()?.page.items.find(row => row.id === selected);
-        if (row && version === data.version && row.id === data.id && row.feedVideoUrl === data.url &&
+        if (row?.isPublic === true && version === data.version && row.id === data.id && row.feedVideoUrl === data.url &&
             data.blob instanceof Blob && data.blob.size > 0 && data.blob.size <= 50 * 1024 * 1024) {
           if (hotClip?.id !== row.id || hotClip.url !== data.url) {
             keepClip(row,data.blob);
-            if (revision) writeMediaBlob(clipKey(row),data.blob).catch(() => {});
+            if (revision) cacheMedia('video',clipKey(row),data.blob);
           }
           if (hotClip.objectUrl) port.postMessage({type:'warmClip', id:row.id, version, url:data.url, objectUrl:hotClip.objectUrl});
         }
@@ -427,14 +846,18 @@ function connect(port) {
               !('feedVideoUrl' in row) && typeof data.url === 'string' && data.url) row.feedVideoUrl = data.url;
           return;
         }
-        if (data.type === 'clip') row.feedVideoUrl = data.url;
-        else selected = row.id;
-        if (hotClip && (hotClip.id !== selected || (data.type === 'clip' && hotClip.url !== data.url))) clearHotClip();
-        announce(port);
+        if (data.type === 'clip') {
+          if (data.version !== version || row.isPublic !== true || !row.hasFeedVideo ||
+              row.feedVideoUrl || typeof data.url !== 'string' || !/^https?:\/\//i.test(data.url)) return;
+          row.feedVideoUrl = data.url;
+          if (selected !== row.id) return;
+        } else selected = row.id;
+        if (hotClip && (hotClip.id !== selected || hotClip.url !== row.feedVideoUrl)) clearHotClip();
+        announce(port,data.type === 'select' ? data.portraitCached : null);
       }
     } catch (_) {
       if (data.type === 'read') port.postMessage({type:'page', request:data.request, error:true});
-      else port.postMessage({type:'fallback'});
+      else port.postMessage({type:'fallback',startup:data.type === 'open' && !project});
     }
   };
   port.start();

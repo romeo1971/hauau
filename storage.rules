@@ -4,6 +4,10 @@ service firebase.storage {
     // Helper Functions (Struppi-System)
     function signedIn() { return request.auth != null; }
     function isOwner(userId) { return signedIn() && request.auth.uid == userId; }
+    function assetAdmin() {
+      return signedIn() && request.auth.token.get('isAdmin', false) == true
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(request.auth.uid));
+    }
     function isValidFileType() {
       return request.resource.contentType.matches('image/.*') ||
              request.resource.contentType.matches('video/.*') ||
@@ -26,15 +30,20 @@ service firebase.storage {
     function ownsAvatar(avatarId) {
       let root = /databases/(default)/documents/avatars/$(avatarId);
       let legacy = /databases/(default)/documents/users/$(request.auth.uid)/avatars/$(avatarId);
+      // The fallback already reads two documents. Enqueuing account erasure
+      // locks the legacy profile in the same commit as the account marker.
       return signedIn() && (firestore.exists(root)
         ? firestore.get(root).data.get('userId', '') == request.auth.uid && !firestore.get(root).data.get('deleting', false)
+          && !firestore.exists(/databases/(default)/documents/accountErasures/$(request.auth.uid))
         : firestore.get(legacy).data.get('userId', '') == request.auth.uid
-          && firestore.get(legacy).data.get('id', '') == avatarId);
+          && firestore.get(legacy).data.get('id', '') == avatarId
+          && !firestore.get(legacy).data.get('deleting', false));
     }
 
     function ownsReservation(avatarId, job) {
       let root = /databases/(default)/documents/avatars/$(avatarId);
-      // Firestore verified canonical or legacy ownership at reservation time.
+      // The job and canonical owner use both document reads. The server
+      // revokes these permits atomically with the account erasure marker.
       return signedIn() && job.ownerUid == request.auth.uid
         && (!firestore.exists(root) || (firestore.get(root).data.get('userId', '') == request.auth.uid
           && !firestore.get(root).data.get('deleting', false)));
@@ -54,6 +63,8 @@ service firebase.storage {
       let job = firestore.get(/databases/(default)/documents/avatars/$(avatarId)/mediaRevisionJobs/$(revision)).data;
       return ownsReservation(avatarId, job) && job.state == 'pending'
         && job.expiresAt > request.time && request.resource.name in job.paths
+        && job.get('storagePermits', {}) is map
+        && request.resource.metadata.get('storageKey', '') in job.get('storagePermits', {})
         && currentPermit(job.storagePermits[request.resource.metadata.storageKey]);
     }
 
@@ -76,7 +87,7 @@ service firebase.storage {
         && request.resource.metadata.ownerUid == request.auth.uid
         && job.type == request.resource.metadata.type && job.storagePath == request.resource.name
         && job.byteLength == request.resource.size && job.contentMd5 == request.resource.md5Hash
-        && currentPermit(job.storagePermit);
+        && job.get('storagePermit', null) is map && currentPermit(job.storagePermit);
     }
 
     // Gallery originals share folders with profile media. Publishing an avatar
@@ -91,7 +102,8 @@ service firebase.storage {
       allow create, update: if !galleryOriginal(request.resource.metadata)
         && (resource == null || !galleryOriginal(resource.metadata))
         && isValidFileType() && isValidFileSize() && (request.resource.metadata.get('mediaRevision', '') == ''
-          ? (ownsReservation(avatarId, storageReservation()) && currentPermit(storageReservation()))
+          ? (request.resource.metadata.get('storageKey', '') != '' &&
+             ownsReservation(avatarId, storageReservation()) && currentPermit(storageReservation()))
           : pendingRevision(avatarId, request.resource.metadata.mediaRevision));
       // Marked originals are released by the gallery's reference-checked deletion service.
       allow delete: if !galleryOriginal(resource.metadata) && ownsAvatar(avatarId);
@@ -108,27 +120,42 @@ service firebase.storage {
     function fanUploadMatches(aid,id) {
       let row=firestore.get(/databases/(default)/documents/avatars/$(aid)/fanVideos/$(id)).data;
       return row.sender == request.auth.uid && row.state == 'uploading'
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(request.auth.uid))
         && row.expires > request.time.toMillis() && row.size + 16 == request.resource.size;
     }
     // User Profile Images (Struppi-System)
     match /users/{userId}/images/profileImage/{allPaths=**} {
-      allow read: if true; // Public read
-      allow write, delete: if signedIn() && request.auth.uid == userId;
+      // A new crop is private until its download link is committed.
+      // Existing public photos keep their individual read permission.
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) || resource.metadata.get('profileUpload', '') != 'pending-v1';
+      allow create, update: if isOwner(userId) && isValidFileSize()
+        && request.resource.contentType.matches('image/.*')
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
+      allow delete: if isOwner(userId)
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
     }
 
     // User Uploads (Legacy-Fallback ohne avatarId)
     match /users/{userId}/uploads/{allPaths=**} {
-      allow read, delete: if isOwner(userId);
+      allow read: if isOwner(userId);
+      allow delete: if isOwner(userId)
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
       allow create, update: if isOwner(userId) && isValidFileType() && isValidFileSize()
-        && currentPermit(storageReservation());
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId))
+        && request.resource.metadata.get('storageKey', '') != '' && currentPermit(storageReservation());
     }
 
     // User Moments (angenommene/gekaufte Media-Kopien)
     match /users/{userId}/moments/{allPaths=**} {
       // Private Bibliothek: nur Owner darf lesen
       allow read: if isOwner(userId);
-      // Owner darf schreiben/löschen, mit Typ-/Größen-Checks
-      allow write, delete: if isOwner(userId) && isValidFileType() && isValidFileSize();
+      // Uploads can create new Moments. Existing delivery bytes and the
+      // protected repair path are server-owned evidence of a purchase.
+      allow create: if isOwner(userId) && resource == null
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId))
+        && isValidFileType() && isValidFileSize()
+        && !request.resource.name.matches('.*/moments/[^/]+/verified/.*');
     }
 
     // Buyer confirmations are written by the backend and remain private to the buyer.
@@ -138,24 +165,26 @@ service firebase.storage {
 
     // Chat Files (Struppi-System)
     match /chats/{chatId}/files/{allPaths=**} {
-      allow read, write: if signedIn() && isValidFileType() && isValidFileSize();
+      // Legacy chat IDs are avatar IDs. Uploads require the avatar's owner.
+      allow create, update: if ownsAvatar(chatId) && isValidFileType() && isValidFileSize();
     }
 
     // Legal Pages Files (Struppi-System)
     match /legal_pages/{type}/{allPaths=**} {
       allow read: if true; // Öffentlich lesbar
-      allow write: if signedIn() && isValidFileType() && isValidFileSize();
+      allow create, update: if assetAdmin() && isValidFileType() && isValidFileSize();
     }
 
     // Analytics Files (Struppi-System)
     match /analytics/{userId}/{allPaths=**} {
-      allow read, write: if isOwner(userId) && isValidFileType() && isValidFileSize();
+      allow read, write: if isOwner(userId) && isValidFileType() && isValidFileSize()
+        && !firestore.exists(/databases/(default)/documents/accountErasures/$(userId));
     }
 
     // Public Assets (Struppi-System)
     match /public/{allPaths=**} {
       allow read: if true; // Öffentlich lesbar
-      allow write: if signedIn() && isValidFileType() && isValidFileSize();
+      allow create, update: if assetAdmin() && isValidFileType() && isValidFileSize();
     }
   }
 }

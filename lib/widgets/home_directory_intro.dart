@@ -27,7 +27,7 @@ class HomeDirectoryIntro extends StatelessWidget {
           ),
           const SizedBox(height: 32),
           Text(
-            'Dein Avatar in 2 Minuten',
+            context.watch<LocalizationService>().t('avatars.introTitle'),
             style: TextStyle(
               color: Colors.white.withValues(alpha: 0.9),
               fontSize: 24,
@@ -63,7 +63,7 @@ class HomeDirectoryIntro extends StatelessWidget {
             maintainSize: true,
             maintainAnimation: true,
             child: Text(
-              'Noch keine öffentlichen Avatare',
+              context.watch<LocalizationService>().t('avatars.publicEmpty'),
               style: TextStyle(
                 color: Colors.white.withValues(alpha: 0.4),
                 fontSize: 14,

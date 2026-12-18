@@ -8,6 +8,29 @@ import '../models/user_profile.dart';
 import 'owner_start_session.dart' show ownerLoginFor;
 
 class UserService {
+  // Untagged profiles retain their historical timestamp interpretation.
+  static int? localBirthdayMillis(Map<String, dynamic> data) {
+    final millis = data['dob'];
+    if (millis is! int) return null;
+    final tag = data['dobCalendar'];
+    if (tag is Map && tag['source'] == millis && tag['utcDay'] is int) {
+      final day = tag['utcDay'] as int;
+      if (day % Duration.millisecondsPerDay == 0) {
+        try {
+          final date = DateTime.fromMillisecondsSinceEpoch(day, isUtc: true);
+          return DateTime(
+            date.year,
+            date.month,
+            date.day,
+          ).millisecondsSinceEpoch;
+        } on ArgumentError {
+          return millis;
+        }
+      }
+    }
+    return millis;
+  }
+
   UserService({FirebaseStorage? storage}) : _storage = storage;
 
   final FirebaseStorage? _storage;
@@ -98,6 +121,8 @@ class UserService {
     File? file,
     Uint8List? bytes,
     required bool Function() isCurrent,
+    required String? previousUrl,
+    void Function(String)? onUploaded,
   }) async {
     if ((file == null) == (bytes == null)) {
       throw ArgumentError('Expected one cropped image');
@@ -105,10 +130,15 @@ class UserService {
     final owner = ownerLoginFor(_auth.currentUser, _auth);
     if (owner == null || !isCurrent()) return;
     final image = _newProfileImage();
+    final metadata = SettableMetadata(
+      contentType: _profilePhotoMetadata.contentType,
+      cacheControl: _profilePhotoMetadata.cacheControl,
+      customMetadata: const {'profileUpload': 'pending-v1'},
+    );
     if (file != null) {
-      await image.putFile(file, _profilePhotoMetadata);
+      await image.putFile(file, metadata);
     } else {
-      await image.putData(bytes!, _profilePhotoMetadata);
+      await image.putData(bytes!, metadata);
     }
     bool sameAccount() => ownerLoginFor(_auth.currentUser, _auth) == owner;
     var mayBeReferenced = false;
@@ -116,9 +146,18 @@ class UserService {
       if (!sameAccount() || !isCurrent()) return;
       final url = await image.getDownloadURL();
       if (!sameAccount() || !isCurrent()) return;
+      onUploaded?.call(url);
       mayBeReferenced = true;
       try {
-        await _updateProfileImageUrl(owner.uid, url);
+        mayBeReferenced = await _updateProfileImageUrl(
+          owner.uid,
+          url,
+          previousUrl,
+          () => sameAccount() && isCurrent(),
+        );
+        if (!mayBeReferenced && sameAccount() && isCurrent()) {
+          throw StateError('profileImageUrl');
+        }
       } on FirebaseException catch (error) {
         // These server rejections cannot have committed this fresh URL.
         if (error.plugin == 'cloud_firestore' &&
@@ -144,18 +183,25 @@ class UserService {
   }
 
   Future<bool> deleteProfileImage() async {
-    final u = _auth.currentUser!;
-    final doc = await _col.doc(u.uid).get();
-    final url = (doc.data() ?? {})['profileImageUrl'] as String?;
+    final owner = ownerLoginFor(_auth.currentUser, _auth);
+    if (owner == null) return false;
+    final profile = _col.doc(owner.uid);
+    final original = await profile.get(const GetOptions(source: Source.server));
+    final url = original.data()?['profileImageUrl'];
+    if (ownerLoginFor(_auth.currentUser, _auth) != owner) return false;
     if (url == null) return true;
-    try {
-      await _st.refFromURL(url).delete();
-    } catch (_) {}
-    await _col.doc(u.uid).update({
-      'profileImageUrl': null,
-      'updatedAt': DateTime.now().millisecondsSinceEpoch,
+    return _fs.runTransaction((transaction) async {
+      final current = await transaction.get(profile);
+      if (ownerLoginFor(_auth.currentUser, _auth) != owner ||
+          current.data()?['profileImageUrl'] != url) {
+        return false;
+      }
+      transaction.update(profile, {
+        'profileImageUrl': null,
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      });
+      return true;
     });
-    return true;
   }
 
   Future<void> markOnboarded(bool value) async {
@@ -214,36 +260,46 @@ class UserService {
       throw StateError('Invalid personal profile update');
     }
     if (changes.isEmpty) return;
+    final millis = changes['dob'] as int?;
+    final dob = millis == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(millis);
     await _col.doc(uid).update({
       ...changes,
+      if (changes.containsKey('dob'))
+        'dobCalendar': dob == null
+            ? FieldValue.delete()
+            : {
+                'source': millis,
+                'utcDay': DateTime.utc(
+                  dob.year,
+                  dob.month,
+                  dob.day,
+                ).millisecondsSinceEpoch,
+              },
       if (changes.containsKey('phoneNumber')) 'phoneVerified': false,
       'updatedAt': DateTime.now().millisecondsSinceEpoch,
     });
   }
 
-  Future<void> _updateProfileImageUrl(String uid, String url) async {
+  // Only retireProfileImage deletes a replaced file, after a confirmed write.
+  Future<bool> _updateProfileImageUrl(
+    String uid,
+    String url,
+    String? previousUrl,
+    bool Function() current,
+  ) async {
     final profile = _col.doc(uid);
-    final previous = await _fs.runTransaction((transaction) async {
+    return _fs.runTransaction((transaction) async {
       final snapshot = await transaction.get(profile);
+      if (!current() || previousUrl != snapshot.data()?['profileImageUrl']) {
+        return false;
+      }
       transaction.update(profile, {
         'profileImageUrl': url,
         'updatedAt': DateTime.now().millisecondsSinceEpoch,
       });
-      return snapshot.data()?['profileImageUrl'];
+      return true;
     });
-    if (previous is! String || previous.isEmpty || previous == url) return;
-    // Retire only the image this confirmed transaction actually replaced.
-    try {
-      final oldImage = _st.refFromURL(previous);
-      final newImage = _st.refFromURL(url);
-      if (oldImage.bucket == newImage.bucket &&
-          oldImage.bucket == _st.ref().bucket &&
-          oldImage.fullPath.startsWith('users/$uid/images/profileImage/') &&
-          oldImage.fullPath != newImage.fullPath) {
-        await oldImage.delete();
-      }
-    } catch (_) {
-      // The replacement is committed even if a legacy URL cannot be removed.
-    }
   }
 }

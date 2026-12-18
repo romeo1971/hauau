@@ -25,7 +25,7 @@ async function restore(row, bucket) {
 }
 // A verified copy survives a process exit between the GCS delete and the
 // subsequent Firestore read. Only its creator can delete a source using it.
-async function releaseMediaFiles(bucket, event, versions, check) {
+async function releaseMediaFiles(bucket, event, versions, check, onRestore) {
     var _a, _b, _c;
     const prefix = 'protectedMediaCleanup/' + (0, mediaPricing_1.mediaKey)(event) + '/';
     const [earlier] = await bucket.getFiles({ prefix });
@@ -58,8 +58,10 @@ async function releaseMediaFiles(bucket, event, versions, check) {
         await Promise.all(rows.filter(row => before.has(row.name)).map(row => bucket.file(row.name, { generation: row.generation }).delete({ ignoreNotFound: true })));
         const after = await check(names);
         for (const row of rows) {
-            if (before.has(row.name) && !after.has(row.name))
+            if (before.has(row.name) && !after.has(row.name)) {
                 await restore(row, bucket);
+                await (onRestore === null || onRestore === void 0 ? void 0 : onRestore(row.name, row.generation, row.file));
+            }
             await row.file.delete({ ignoreNotFound: true });
         }
     }
@@ -79,8 +81,10 @@ async function releaseMediaFiles(bucket, event, versions, check) {
             throw Error('Invalid private release record');
         // A missing source with a live reference needs restoration immediately
         // on redelivery, including after a crash in the original invocation.
-        if (!(await check([name])).has(name) && !(await bucket.file(name).exists())[0]) {
+        if (!(await check([name])).has(name)) {
             await restore({ file, name, generation, attributes: JSON.parse(String((_c = meta.metadata) === null || _c === void 0 ? void 0 : _c.attributes)) }, bucket);
+            // A retry can follow a crash after the copy and before the index update.
+            await (onRestore === null || onRestore === void 0 ? void 0 : onRestore(name, generation, file));
         }
         // Never discard another invocation's safety copy while it can still be
         // between its last check and delete. The retry-enabled trigger sweeps

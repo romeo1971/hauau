@@ -9,6 +9,7 @@ import 'package:video_player/video_player.dart' show VideoPlayer;
 import 'package:sunriza26/services/hero_media_preference.dart';
 import 'package:sunriza26/services/localization_service.dart';
 import 'package:sunriza26/widgets/chat_hero_video.dart';
+import 'package:sunriza26/widgets/hero_sound_button.dart';
 import 'package:sunriza26/widgets/avatar_feed_toolbar.dart';
 import 'package:sunriza26/widgets/vertical_media_feed.dart';
 import 'package:sunriza26/models/avatar_data.dart';
@@ -54,8 +55,12 @@ class _Clip extends VideoPlayerPlatform {
   @override
   Widget buildViewWithOptions(VideoViewOptions options) =>
       const ColoredBox(color: Colors.black);
+  final volumes = <int, double>{};
   @override
-  Future<void> setVolume(int playerId, double volume) async {}
+  Future<void> setVolume(int playerId, double volume) async {
+    volumes[playerId] = volume;
+  }
+
   @override
   Future<void> setLooping(int playerId, bool looping) async {}
   @override
@@ -215,6 +220,89 @@ void main() {
   }
 
   testWidgets(
+    'feed sound uses the current player until a swipe, photo switch or app pause',
+    (tester) async {
+      final old = VideoPlayerPlatform.instance;
+      final platform = _Clip();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = old);
+      late StateSetter update;
+      var photos = false;
+      await tester.pumpWidget(
+        ChangeNotifierProvider(
+          create: (_) => LocalizationService(),
+          child: MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (_, rebuild) {
+                  update = rebuild;
+                  return PageView(
+                    scrollDirection: Axis.vertical,
+                    children: [
+                      HeroSoundScope(
+                        avatarId: 'current',
+                        child: ChatHeroVideo(
+                          avatarId: 'current',
+                          url: 'https://example.invalid/hero.mp4',
+                          active: !photos,
+                          fallback: const SizedBox(),
+                        ),
+                      ),
+                      const SizedBox(),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final unmute = find.byTooltip('hero.unmute');
+      expect(platform.volumes[1], 0);
+      expect(
+        tester.getSize(find.byType(IconButton)).shortestSide,
+        greaterThanOrEqualTo(48),
+      );
+      await tester.tap(unmute);
+      await tester.pump();
+      expect(platform.volumes[1], 1);
+      await tester.tap(find.byTooltip('hero.mute'));
+      await tester.pump();
+      expect(platform.volumes[1], 0);
+      await tester.tap(unmute);
+      await tester.pump();
+      final swipe = await tester.startGesture(const Offset(250, 450));
+      await swipe.moveBy(const Offset(0, -60));
+      await tester.pump();
+      expect(platform.volumes[1], 0);
+      expect(find.byType(IconButton), findsNothing);
+      await swipe.cancel();
+      await tester.pumpAndSettle();
+      await tester.tap(unmute);
+      await tester.pump();
+      update(() => photos = true);
+      await tester.pump();
+      expect(platform.volumes[1], 0);
+      expect(find.byType(IconButton), findsNothing);
+      update(() => photos = false);
+      await tester.pump();
+      await tester.tap(unmute);
+      await tester.pump();
+      expect(platform.volumes[1], 1);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(platform.volumes[1], 0);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(unmute, findsOneWidget);
+      expect(platform.creates, 1);
+      expect(platform.seeks, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
     'guest swipe plays the preloaded neighbor and prepares the next clip',
     (tester) async {
       setupFirebaseCoreMocks();
@@ -367,6 +455,97 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(poster.mounted, isFalse);
       expect(platform.disposals, 1);
+    },
+  );
+
+  testWidgets(
+    'Home primes only the mounted fallback, cancels and adopts the same player',
+    (tester) async {
+      final old = VideoPlayerPlatform.instance;
+      final platform = _Clip();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = old);
+      final cache = HeroVideoCache();
+      final row = Object();
+      const url = 'https://example.invalid/home.mp4';
+      Widget card({required bool selected}) => MaterialApp(
+        home: ChatHeroVideo(
+          avatarId: 'target',
+          url: url,
+          active: true,
+          paused: !selected,
+          videos: cache,
+          homeWheelRow: selected ? null : row,
+          fallback: const SizedBox(),
+        ),
+      );
+      await tester.pumpWidget(card(selected: false));
+      await tester.pump();
+      expect(cache.isDisplayed('target', url), isTrue);
+      expect(cache.prepareHomeWheel('other', url, row), isFalse);
+      expect(cache.prepareHomeWheel('target', url, Object()), isFalse);
+      expect(platform.playing, isFalse);
+      for (final cancel in [true, false]) {
+        expect(cache.prepareHomeWheel('target', url, row), isFalse);
+        await tester.pump();
+        expect(platform.playing, isTrue);
+        expect(cache.prepareHomeWheel('target', url, row), isFalse);
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(cache.prepareHomeWheel('target', url, row), isTrue);
+        if (cancel) {
+          cache.cancelHomeWheel();
+          await tester.pump();
+          expect(platform.playing, isFalse);
+          expect(platform.position, Duration.zero);
+        }
+      }
+      final before = platform.position;
+      await tester.pumpWidget(card(selected: true));
+      cache.cancelHomeWheel();
+      expect(platform.creates, 1);
+      expect(platform.playing, isTrue);
+      expect(platform.position, before);
+      await tester.pumpWidget(const SizedBox());
+      cache.clear();
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'a complete feed window keeps the selected clip until its first mount',
+    (tester) async {
+      final old = VideoPlayerPlatform.instance;
+      final platform = _Clip();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = old);
+      final cache = HeroVideoCache();
+      for (var i = 0; i < 5; i++) {
+        cache.prepare('$i', 'https://example.invalid/$i.mp4');
+      }
+      await tester.pump();
+      expect(platform.creates, 5);
+      expect(platform.disposals, 0);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ChatHeroVideo(
+            avatarId: '0',
+            url: 'https://example.invalid/0.mp4',
+            active: true,
+            videos: cache,
+            fallback: const SizedBox(),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(platform.creates, 5);
+      expect(platform.playing, isTrue);
+      cache.prepare('5', 'https://example.invalid/5.mp4');
+      await tester.pump();
+      expect(platform.disposals, 1);
+      await tester.pumpWidget(const SizedBox());
+      cache.clear();
+      await tester.pumpAndSettle();
+      expect(platform.disposals, 6);
     },
   );
 

@@ -11,7 +11,7 @@ const {promisify} = require('node:util');
 const web = path.join(__dirname, '../../web');
 const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const signedInSDK = `
-const auth={currentUser:{uid:'local-owner',emailVerified:true,auth:{app:{options:{projectId:'hauau-dev'}}}}};
+const auth={currentUser:{uid:'local-owner',emailVerified:true,getIdTokenResult:async()=>({claims:{}}),auth:{app:{options:{projectId:'hauau-dev'}}}}};
 export const initializeApp=()=>({}),getAuth=()=>auth,getFirestore=()=>({}),getFunctions=()=>({}),doc=(root,...parts)=>({parts:[...(root.parts||[]),...parts]}),onSnapshot=()=>()=>{};
 export async function getDocFromServer(ref){
   const fields=ref.parts.length===2?{userId:'local-owner'}:{id:ref.parts.at(-1),price:.69,currency:'eur',creditPriceEurCents:19};
@@ -330,8 +330,10 @@ async function adminCheckoutScenario(){
   await wait(()=>frame.contentWindow.location.pathname==='/kasse.html'&&el('purchaseDialog')?.querySelector('form'),'Vier Plätze in der Kasse');
   const purchases=[...el('purchaseDialog').querySelectorAll('.checkout-line-name')].map(row=>row.textContent);
   check(purchases.length===4&&purchases[0].includes('1')&&purchases[1].includes('Küstenbild')&&purchases[3].includes('Wald'),'Vier einzeln aufgelistete Plätze');
-  check(el('purchaseDialog').querySelector('.checkout-total').textContent.includes('1,43'),'Gesamtbetrag inklusive Abwicklung');
-  check(el('purchaseDialog').textContent.includes('0,27')&&el('purchaseDialog').textContent.includes('1,16'),'Abwicklung und Medienwert');
+  // New product-price-v2 checkouts charge exactly four prices, with no legacy surcharge.
+  check(el('purchaseDialog').querySelector('.checkout-total strong').textContent.replace(/\s/g,'')==='1,16€','Gesamtbetrag der vier Produkte');
+  const amounts=[...el('purchaseDialog').querySelectorAll('.checkout-lines li strong')];
+  check(amounts.length===4&&amounts.every(e=>e.textContent.replace(/\s/g,'')==='0,29€')&&!el('purchaseDialog').textContent.includes('0,27'),'Vier Endpreise ohne Altgebühr');
   const order=new URL(frame.contentWindow.location.href).searchParams.get('preview');
   const payload=JSON.parse(sessionStorage.getItem('hauau.checkout.preview.'+order));
   check(payload.items.every((i,n)=>i.position===n+1&&i.cents===29&&!i.avatarId&&!i.ownerId&&!i.mediaUrl),'Datensparsame Vorschau');
@@ -448,7 +450,7 @@ async function upgradeScenario(){
 
 async function normalEntryScenario(mode){
   const frame=document.querySelector('iframe');
-  const expectedHash=mode==='member'?'':'#/sign-in';
+  const expectedHash=mode==='guest'?'#/sign-in':'';
   let clickedLogout=false;
   for(let i=0;i<480;i++){
     const doc=frame.contentDocument;
@@ -932,7 +934,7 @@ test(title, {skip:!existsSync(chrome),timeout:55000},async t=>{
   if(mode==='admin'){
     const starts=backend.calls.filter(c=>c.input.action==='testCardCheckout');
     assert.equal(starts.length,1);
-    assert.equal(starts[0].input.expectedTotal,143);
+    assert.equal(starts[0].input.expectedTotal,116);
     assert.deepEqual(starts[0].input.items.map(i=>[i.position,i.cents]),[[1,29],[2,29],[3,29],[4,29]]);
     return;
   }

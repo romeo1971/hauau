@@ -7,6 +7,7 @@ import {fanPostAccess} from './circles';
 import {discussionScope} from './avatarCommunity';
 import {commentName} from './commentNames';
 import {mediaKey,validMediaId} from './mediaPricing';
+import {accountDeletionPending} from './stripeAccountOwner';
 
 const denied=()=>new HttpsError('permission-denied','Moderation unavailable.');
 export function legacyDigestMatches(uid:string,avatar:string,id:string,row:FirebaseFirestore.DocumentData,digest:string,replyIds:string[]) {
@@ -80,7 +81,7 @@ export const moderateAvatar=onCall({region:'us-central1'},async({auth,data})=>{
         index:kind==='text'?data.index??null:comment.get('index')??null,status:report.get('status')??'open',at:FieldValue.serverTimestamp()},{merge:true});
       return;
     }
-    if(avatar.get('userId')!==uid||!report.exists)throw denied();
+    if(avatar.get('userId')!==uid||!report.exists||await accountDeletionPending(tx,uid))throw denied();
     const archived=feed.collection('heldComments').doc(id);
     if(action==='block'||action==='unblock'){
       const author=report.get('author');

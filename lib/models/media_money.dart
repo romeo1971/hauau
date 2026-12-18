@@ -57,9 +57,11 @@ bool mediaCardAvailable(
   num price,
   String? currency, {
   bool licensedMusic = false,
+  bool campaign = false,
 }) {
   final cents = mediaPriceCents(price);
-  final minimum = licensedMusic && mediaCurrencyCode(currency) == 'eur'
+  final minimum =
+      (licensedMusic || campaign) && mediaCurrencyCode(currency) == 'eur'
       ? 50
       : 200;
   return supportedMediaCurrency(currency) && cents >= minimum;

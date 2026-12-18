@@ -1,6 +1,7 @@
-import {walletChanges, walletAmount, normalizeWallet} from './centWallet';
-import {debitWallet, earnedBalance} from './marketWallet';
+import {walletAmount, normalizeWallet} from './centWallet';
+import {debitWallet, earnedBalance, refundServiceFunds} from './marketWallet';
 import {liveVoiceChat} from './chatCapabilities';
+import {accountDeletionPending} from './stripeAccountOwner';
 import * as admin from 'firebase-admin';
 import { HttpsError, onCall } from 'firebase-functions/v2/https';
 
@@ -13,11 +14,18 @@ export function generationRef(uid: string, id: unknown) {
   return admin.firestore().collection('liveAvatarPayments').doc(uid).collection('requests').doc(id);
 }
 
-export async function ownedAvatar(tx: FirebaseFirestore.Transaction, uid: string, avatarId: unknown) {
+export async function ownedAvatar(tx: FirebaseFirestore.Transaction, uid: string, avatarId: unknown,
+    operation: 'claim' | 'status' = 'claim') {
   if (typeof avatarId !== 'string' || !avatarId || avatarId.includes('/') || ['.', '..'].includes(avatarId)) {
     throw new HttpsError('invalid-argument', 'Invalid avatar.');
   }
-  const avatar = await tx.get(admin.firestore().collection('avatars').doc(avatarId));
+  const db = admin.firestore();
+  // The reversible preflight blocks new work. Only a committed erasure can
+  // invalidate an existing result while it is being settled.
+  const deleting = operation === 'claim' ? await accountDeletionPending(tx, uid) :
+    (await tx.get(db.collection('accountErasures').doc(uid))).exists;
+  if (deleting) throw new HttpsError('failed-precondition', 'Account unavailable.');
+  const avatar = await tx.get(db.collection('avatars').doc(avatarId));
   if (avatar.get('userId') !== uid) throw new HttpsError('permission-denied', 'Avatar access denied.');
   if (avatar.get('deleting')) throw new HttpsError('failed-precondition', 'Avatar unavailable.');
   return avatar;
@@ -46,7 +54,7 @@ export async function refundLiveAvatar(tx: FirebaseFirestore.Transaction,
     avatarId:receipt.get('avatarId'), generationRequestId:receipt.id, originalTransactionId:debitId,
     status:'completed', createdAt:now, reason});
   tx.update(debit.ref, {status:'refunded', refundTransactionId:refund.id});
-  tx.update(user, {redeemableCredits:admin.firestore.FieldValue.increment(debit.get('earnedUsed')??0),...walletChanges(profile,{credits:amount,creditsSpent:-amount})});
+  tx.update(user, refundServiceFunds(profile, amount, debit.get('earnedUsed') ?? 0));
   tx.update(receipt.ref, {state:'refunded', refundTransactionId:refund.id, refundedAt:now, reason});
   return {status:'refunded'};
 }
@@ -100,6 +108,8 @@ export const spendServiceCredits = onCall({ region: 'us-central1' }, async (req)
         }
         return { ok: true, remaining: previous.get('remaining') };
       }
+    } else if (await accountDeletionPending(tx, uid)) {
+      throw new HttpsError('failed-precondition', 'Account unavailable.');
     }
     const snap = await tx.get(userRef);
     const data = snap.data() || {};

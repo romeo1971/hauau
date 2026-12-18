@@ -80,14 +80,29 @@ async function startSellerOnboarding(stripe, uid, input, host) {
     var _a;
     const db = admin.firestore(), user = db.collection('users').doc(uid);
     const order = user.collection('sellerOnboarding').doc('current');
-    const initial = await user.get(), oldId = initial.get('stripeConnectAccountId');
+    const currentProfile = () => db.runTransaction(async (tx) => {
+        const profile = await tx.get(user);
+        if (!profile.exists || profile.get('sellerDisconnecting') || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid)) {
+            throw new v1_1.https.HttpsError('failed-precondition', 'Account unavailable.');
+        }
+        return profile;
+    }, { readOnly: true });
+    const initial = await currentProfile(), oldId = initial.get('stripeConnectAccountId');
+    async function checkConnection(expected) {
+        var _a;
+        const current = await currentProfile();
+        if ((current.get('stripeConnectAccountId') || null) !== (expected || null) ||
+            !((_a = current.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(initial.createTime))) {
+            throw new v1_1.https.HttpsError('aborted', 'Verkäuferkonto hat sich geändert.');
+        }
+    }
     const previous = oldId ? await (0, stripeAccountOwner_1.ownedStripeAccount)(stripe, oldId, uid) : undefined;
     const replacing = previous && !(0, directChargeAccount_1.isDirectChargeAccount)(previous) && input.replaceAccount === oldId;
     const request = await db.runTransaction(async (tx) => {
-        var _a, _b;
+        var _a, _b, _c;
         const [profile, prior] = await tx.getAll(user, order);
-        if (!profile.exists)
-            throw new v1_1.https.HttpsError('not-found', 'Profil fehlt.');
+        if (!profile.exists || !((_a = profile.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(initial.createTime)) || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+            throw new v1_1.https.HttpsError('failed-precondition', 'Account unavailable.');
         if (profile.get('sellerDeclaration.version') !== 'seller-professional-v1')
             throw new v1_1.https.HttpsError('failed-precondition', 'Bitte zuerst die Verkäufererklärung auf hauau bestätigen.');
         if (!(0, sellerFees_1.hasSellerFeeConsent)(profile.data()))
@@ -115,7 +130,7 @@ async function startSellerOnboarding(stripe, uid, input, host) {
             if (binding.exists && (binding.get('uid') !== uid || binding.get('status') !== 'active'))
                 throw new v1_1.https.HttpsError('aborted', 'Die bisherige Kontoverbindung hat sich geändert.');
             // The old onboarding record will be replaced; preserve the active binding even across a lost response.
-            tx.set(historical, { uid, status: 'active', onboardingId: (_b = (_a = previous.metadata) === null || _a === void 0 ? void 0 : _a.onboardingId) !== null && _b !== void 0 ? _b : null }, { merge: true });
+            tx.set(historical, { uid, status: 'active', onboardingId: (_c = (_b = previous.metadata) === null || _b === void 0 ? void 0 : _b.onboardingId) !== null && _c !== void 0 ? _c : null }, { merge: true });
         }
         const draft = { id: (0, node_crypto_1.randomUUID)(), started: Date.now(), state: 'creating', consent: consentVersion,
             model: 'direct-v1', previousAccountId: oldId || null };
@@ -150,6 +165,7 @@ async function startSellerOnboarding(stripe, uid, input, host) {
         if (found)
             account = found;
         else {
+            await checkConnection(oldId);
             try {
                 account = await stripe.accounts.create({
                     // Stripe uses the platform's country-specific Connect onboarding settings.
@@ -169,8 +185,11 @@ async function startSellerOnboarding(stripe, uid, input, host) {
             }
         }
         await db.runTransaction(async (tx) => {
+            var _a;
             const binding = (0, stripeAccountOwner_1.sellerAccountBinding)(account.id);
             const [profile, prior, linked] = await tx.getAll(user, order, binding);
+            if (!profile.exists || !((_a = profile.createTime) === null || _a === void 0 ? void 0 : _a.isEqual(initial.createTime)) || await (0, stripeAccountOwner_1.accountDeletionPending)(tx, uid))
+                throw new v1_1.https.HttpsError('failed-precondition', 'Account unavailable.');
             if (linked.exists && linked.get('uid') !== uid)
                 throw new v1_1.https.HttpsError('permission-denied', 'Kontozuordnung widersprüchlich.');
             if (profile.get('stripeConnectAccountId') === account.id && linked.get('uid') === uid)
@@ -195,6 +214,7 @@ async function startSellerOnboarding(stripe, uid, input, host) {
                 details: admin.firestore.FieldValue.delete() });
         });
     }
+    await checkConnection(account.id);
     if (!(0, directChargeAccount_1.isDirectChargeAccount)(account))
         return { accountId: account.id, status: 'reconnect_required' };
     if ((0, directChargeAccount_1.sellerAccountStatus)(account) === 'active')
@@ -203,6 +223,7 @@ async function startSellerOnboarding(stripe, uid, input, host) {
     const link = await stripe.accountLinks.create({ account: account.id, type: 'account_onboarding',
         refresh_url: origin + '/?seller_return=refresh#/seller-onboarding',
         return_url: origin + '/?seller_return=complete#/seller-onboarding' });
+    await checkConnection(account.id);
     return { accountId: account.id, url: link.url, status: 'pending' };
 }
 //# sourceMappingURL=sellerOnboarding.js.map

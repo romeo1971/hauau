@@ -51,7 +51,12 @@ class MemoryImportTest(unittest.TestCase):
         def post(url, **kwargs):
             result = Mock()
             body = kwargs["json"]
-            if "input" in body:
+            if url.endswith("/vectors/delete"):
+                where = body["filter"]
+                for key, row in list(self.known.items()):
+                    if all(row["metadata"].get(field) == match["$eq"] for field, match in where.items()):
+                        del self.known[key]
+            elif "input" in body:
                 self.sizes.append(len(body["input"]))
                 result.json.return_value = {"data": [
                     {"index": i, "embedding": [] if invalid_embedding else [1.0]} for i in range(len(body["input"]))]}
@@ -85,6 +90,41 @@ class MemoryImportTest(unittest.TestCase):
                 self.assertEqual(len(self.known),20)
                 self.assertEqual(self.importer.import_text(self.body, worker=worker)["inserted"],20)
                 self.assertEqual(self.sizes,[8,8,8,3])
+
+    def test_revocation_during_first_write_removes_only_the_attempted_revision(self):
+        ledger = self.importer.ImportLedger.return_value
+        ledger.release.return_value = True
+        self.known["other"] = {"metadata": {"source_id": "fixture-source", "revision": "newer"}}
+        for worker in (False, True):
+            ids = []
+            self.replies(ids)
+            ledger.checkpoint.side_effect = [None, RuntimeError("superseded")]
+            with self.assertRaisesRegex(RuntimeError, "superseded"):
+                self.importer.import_text(self.body, worker=worker)
+            ledger.release.assert_called_with(0)
+            self.assertTrue(ids)
+            self.assertEqual(list(self.known), ["other"])
+
+    def test_invalid_limits_stop_before_claiming_or_embedding(self):
+        for bad in (dict(full_text="x" * 5_000_001), dict(overlap=201), dict(target_tokens=199),
+                    dict(target_tokens=2001), dict(min_chunk_tokens=501), dict(overlap=2.5), dict(overlap=True)):
+            with self.assertRaises(self.importer.InvalidImport):
+                self.importer.import_text({**self.body, **bad})
+        self.importer.ImportLedger.assert_not_called()
+        self.requests.get.assert_not_called()
+        self.requests.post.assert_not_called()
+        self.assertEqual(self.importer.parse_input({**self.body, "overlap": 200})[-2], 200)
+
+    def test_revocation_after_completed_window_removes_earlier_vectors(self):
+        ledger = self.importer.ImportLedger.return_value
+        ledger.release.return_value = True
+        ledger.checkpoint.side_effect = [None, None, self.importer.ImportConflict()]
+        self.replies([])
+        with self.assertRaises(self.importer.ImportConflict):
+            self.importer.import_text(self.body)
+        ledger.release.assert_called_with(0)
+        ledger.marker.delete.assert_called_once()
+        self.assertEqual(self.known, {})
 
     def test_invalid_and_failed_embeddings_never_write(self):
         for worker in (False, True):
@@ -161,11 +201,17 @@ class MemoryImportTest(unittest.TestCase):
             def remove_during_upsert(url, **options):
                 result = post(url, **options)
                 if url.endswith("/vectors/upsert"):
+                    import time
+                    markers = list(avatar.collection("imports").stream())
+                    self.assertEqual(len(markers), 1)
+                    self.assertGreater(markers[0].get("until"), int(time.time() * 1000))
                     fence.set({"uid": uid, "epoch": 2})
                 return result
             self.requests.post.side_effect = remove_during_upsert
             with self.assertRaises(self.importer.ImportConflict):
                 self.importer.import_text(self.body, worker=True)
+            self.assertFalse(any(row["metadata"]["raw_generation"] == 1 for row in self.known.values()))
+            self.assertFalse(list(avatar.collection("imports").stream()))
             self.assertEqual(visible(), [])
             self.requests.post.side_effect = post
             self.assertEqual(self.importer.import_text(self.body, worker=True)["inserted"], count)

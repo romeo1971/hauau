@@ -18,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 import 'package:sunriza26/models/avatar_data.dart';
 import 'package:sunriza26/widgets/avatar_bookmark.dart';
+import 'package:sunriza26/widgets/hero_sound_button.dart';
 import 'package:sunriza26/screens/private_avatar_screen.dart';
 import 'package:sunriza26/screens/explore_screen.dart' show ExploreScreen;
 import 'package:sunriza26/widgets/timeline_items_sheet.dart';
@@ -54,8 +55,12 @@ class _GalleryVideo extends VideoPlayerPlatform {
   Future<void> pause(int playerId) async => playing = false;
   @override
   Future<void> setLooping(int playerId, bool looping) async {}
+  double? lastVolume;
   @override
-  Future<void> setVolume(int playerId, double volume) async {}
+  Future<void> setVolume(int playerId, double volume) async {
+    lastVolume = volume;
+  }
+
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async {}
   @override
@@ -608,6 +613,20 @@ void main() {
         );
         await tester.pump();
         await tester.pump();
+        if (!direct) {
+          // Private entries must not appear in random discovery. A visitor can
+          // still open a shared link from that screen.
+          await tester.pumpAndSettle();
+          expect(find.byIcon(Icons.timeline), findsNothing);
+          expect(reads, isEmpty);
+          Navigator.of(tester.element(find.byType(ExploreScreen))).push(
+            MaterialPageRoute<void>(
+              builder: (_) =>
+                  const ExploreScreen(publicEntry: true, initialAvatarId: id),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
         await tester.tap(find.byIcon(Icons.timeline));
         await tester.pumpAndSettle();
         final sheet = tester.widget<TimelineItemsSheet>(
@@ -931,7 +950,9 @@ void main() {
                 id: id,
                 inHomeNavigation: true,
                 homePhotos: false,
-                feedBuilder: (grant) => Scaffold(body: grant.hero((_) {})),
+                feedBuilder: (grant) => Scaffold(
+                  body: HeroSoundScope(avatarId: id, child: grant.hero((_) {})),
+                ),
               ),
             ),
           ),
@@ -954,12 +975,20 @@ void main() {
       await tester.pump();
       expect(video.playing, true);
       video.position = const Duration(milliseconds: 2460);
+      expect(video.lastVolume, 0);
+      await tester.tap(find.byTooltip('hero.unmute'));
+      await tester.pump();
+      expect(video.lastVolume, 1);
       visible.value = false;
       await tester.pump();
       expect(video.playing, false);
       visible.value = true;
       await tester.pump();
       expect(video.playing, true);
+      expect(video.lastVolume, 0);
+      await tester.tap(find.byTooltip('hero.unmute'));
+      await tester.pump();
+      expect(video.lastVolume, 1);
       unawaited(
         nav.currentState!.push<void>(
           MaterialPageRoute(builder: (_) => const Scaffold()),
@@ -967,6 +996,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(video.playing, false);
+      expect(video.lastVolume, 0);
       nav.currentState!.pop();
       await tester.pumpAndSettle();
       expect(video.playing, true);
@@ -1115,6 +1145,8 @@ void main() {
       expect(find.byType(Image), findsNothing);
       expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 2));
+      expect(tester.takeException(), isNull);
       homeBackend.accessDocuments.clear();
       homeBackend.accessReads.clear();
       homeBackend.delayFirst.clear();

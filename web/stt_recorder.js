@@ -36,6 +36,11 @@ export async function startWebAudioRecording() {
       }
     };
     
+    // A browser-side cancellation can end the stream before the UI stops it.
+    const active = mediaRecorder;
+    active.onstop = () => {
+      if (mediaRecorder === active) releaseRecording();
+    };
     mediaRecorder.start();
     console.log('[STT] Aufnahme gestartet');
     return { success: true };
@@ -73,7 +78,17 @@ export function stopWebAudioRecording() {
       }
     };
     
-    mediaRecorder.stop();
+    try {
+      mediaRecorder.stop();
+      // Release the microphone immediately, also in a backgrounded tab.
+      // Keep chunks until the final dataavailable and stop events arrive.
+      audioStream?.getTracks().forEach(track => track.stop());
+      audioStream = null;
+    } catch (error) {
+      mediaRecorder.onstop = null;
+      releaseRecording();
+      reject(error);
+    }
   });
 }
 

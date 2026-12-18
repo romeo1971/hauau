@@ -65,5 +65,7 @@ class _SurfaceState extends State<CommunitySurface> {
   );
 }
 
+String? visibleOwnerPortrait(String id, String scope) => null;
+
 Widget? startupFanclubPortrait(String? id, String? url, double diameter) =>
     null;

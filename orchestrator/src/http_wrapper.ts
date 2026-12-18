@@ -1,6 +1,7 @@
 // HTTP Server mit WebSocket Upgrade für Modal.com
 import { createServer } from "http";
 import { WebSocketServer, WebSocket } from "ws";
+import { speechVoice } from "./speech_access.js";
 import { startElevenStream } from "./eleven_adapter.js";
 import dotenv from "dotenv";
 
@@ -43,7 +44,11 @@ wss.on("connection", (clientWs: WebSocket) => {
       const msg = JSON.parse(data.toString());
 
       if (msg.type === "speak") {
-        const voiceId = msg.voice_id;
+        const voiceId = await speechVoice(msg);
+        if (!voiceId || clientWs.readyState !== WebSocket.OPEN) {
+          clientWs.close(1008);
+          return;
+        }
         const text = msg.text;
         const apiKey = process.env.ELEVENLABS_API_KEY;
 

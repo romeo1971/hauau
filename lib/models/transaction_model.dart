@@ -6,6 +6,10 @@ enum TransactionType {
   creditGift, // Geschenk vom Hauptadmin
   walletAdjustment,
   sellerWithdrawal,
+  mediaDirectSale,
+  mediaConnectSale,
+  mediaDirectAdjustment,
+  mediaConnectAdjustment,
   creditSpent, // Credits ausgegeben
   creditEarned, // Credits durch Verkäufe erhalten
   mediaPurchase, // Media direkt gekauft (ohne Credits)
@@ -30,6 +34,7 @@ class Transaction {
   final int? sellerAdjustmentCents;
   final int? feeCents;
   final int? netCents;
+  final int? grossCents;
   final int? credits; // Credits amount (bei credit-bezogenen Transaktionen)
   final double? amount; // Geld amount in EUR/USD
   final String? currency; // eur, usd
@@ -40,6 +45,7 @@ class Transaction {
   final DateTime createdAt;
 
   // Für Media-Käufe
+  final bool isMediaRefund;
   final String? mediaId; // ID des gekauften Mediums
   final PurchasedMediaType? mediaType; // Typ des Mediums
   final String? mediaUrl; // URL des Mediums
@@ -62,6 +68,7 @@ class Transaction {
     this.sellerAdjustmentCents,
     this.feeCents,
     this.netCents,
+    this.grossCents,
     this.credits,
     this.amount,
     this.currency,
@@ -70,6 +77,7 @@ class Transaction {
     this.paymentIntent,
     required this.status,
     required this.createdAt,
+    this.isMediaRefund = false,
     this.mediaId,
     this.mediaType,
     this.mediaUrl,
@@ -102,6 +110,18 @@ class Transaction {
       case 'seller_withdrawal':
         type = TransactionType.sellerWithdrawal;
         break;
+      case 'media_direct_sale':
+        type = TransactionType.mediaDirectSale;
+        break;
+      case 'media_connect_sale':
+        type = TransactionType.mediaConnectSale;
+        break;
+      case 'media_direct_adjustment':
+        type = TransactionType.mediaDirectAdjustment;
+        break;
+      case 'media_connect_adjustment':
+        type = TransactionType.mediaConnectAdjustment;
+        break;
       case 'credit_spent':
         type = TransactionType.creditSpent;
         break;
@@ -111,6 +131,7 @@ class Transaction {
       case 'media_purchase_duplicate':
         type = TransactionType.duplicateMediaPayment;
         break;
+      case 'media_purchase_refund':
       case 'media_purchase':
         type = TransactionType.mediaPurchase;
         break;
@@ -146,6 +167,7 @@ class Transaction {
       sellerAdjustmentCents: (map['sellerAdjustmentCents'] as num?)?.toInt(),
       feeCents: (map['feeCents'] as num?)?.toInt(),
       netCents: (map['netCents'] as num?)?.toInt(),
+      grossCents: (map['grossCents'] as num?)?.toInt(),
       credits: (map['credits'] as num?) == null
           ? null
           : (map['credits'] as num).toInt() *
@@ -155,8 +177,12 @@ class Transaction {
       exchangeRate: (map['exchangeRate'] as num?)?.toDouble(),
       stripeSessionId: map['stripeSessionId'] as String?,
       paymentIntent: map['paymentIntent'] as String?,
-      status: (map['status'] as String?) ?? 'pending',
+      status:
+          (map['packageRefundStatus'] as String?) ??
+          (map['status'] as String?) ??
+          'pending',
       createdAt: (map['createdAt'] as Timestamp).toDate(),
+      isMediaRefund: map['type'] == 'media_purchase_refund',
       mediaId: map['mediaId'] as String?,
       mediaType: mediaType,
       mediaUrl: map['mediaUrl'] as String?,
@@ -190,11 +216,23 @@ class Transaction {
       case TransactionType.creditEarned:
         typeStr = 'credit_earned';
         break;
+      case TransactionType.mediaDirectSale:
+        typeStr = 'media_direct_sale';
+        break;
+      case TransactionType.mediaConnectSale:
+        typeStr = 'media_connect_sale';
+        break;
+      case TransactionType.mediaDirectAdjustment:
+        typeStr = 'media_direct_adjustment';
+        break;
+      case TransactionType.mediaConnectAdjustment:
+        typeStr = 'media_connect_adjustment';
+        break;
       case TransactionType.duplicateMediaPayment:
         typeStr = 'media_purchase_duplicate';
         break;
       case TransactionType.mediaPurchase:
-        typeStr = 'media_purchase';
+        typeStr = isMediaRefund ? 'media_purchase_refund' : 'media_purchase';
         break;
     }
 
@@ -225,6 +263,7 @@ class Transaction {
         'sellerAdjustmentCents': sellerAdjustmentCents,
       if (feeCents != null) 'feeCents': feeCents,
       if (netCents != null) 'netCents': netCents,
+      if (grossCents != null) 'grossCents': grossCents,
       if (credits != null) ...{'credits': credits, 'creditUnit': 'cent'},
       if (amount != null) 'amount': amount,
       if (currency != null) 'currency': currency,
@@ -269,6 +308,10 @@ class Transaction {
         return '🎁';
       case TransactionType.sellerWithdrawal:
         return '🏦';
+      case TransactionType.mediaDirectSale:
+      case TransactionType.mediaConnectSale:
+      case TransactionType.mediaDirectAdjustment:
+      case TransactionType.mediaConnectAdjustment:
       case TransactionType.walletAdjustment:
         return '📋';
       case TransactionType.creditSpent:
@@ -280,13 +323,22 @@ class Transaction {
     }
   }
 
+  bool get isSellerSale =>
+      type == TransactionType.mediaDirectSale ||
+      type == TransactionType.mediaConnectSale;
+  bool get isSellerAdjustment =>
+      type == TransactionType.mediaDirectAdjustment ||
+      type == TransactionType.mediaConnectAdjustment;
+
   bool get hasPurchaseInvoice =>
       invoiceNumber != null &&
+      !isSellerSale &&
+      !isSellerAdjustment &&
       !(type == TransactionType.creditEarned && id.startsWith('sale_'));
 
   int? get creditDelta {
     final value = credits;
-    if (value == null) return null;
+    if (value == null || isSellerSale || isSellerAdjustment) return null;
     if (type == TransactionType.walletAdjustment &&
         value == 0 &&
         sellerAdjustmentCents == null) {
@@ -298,6 +350,14 @@ class Transaction {
   String? get titleKey {
     if (type == TransactionType.creditGift) return 'transactions.creditGift';
     if (type == TransactionType.sellerWithdrawal) return 'wallet.sent';
+    if (isSellerSale) return 'wallet.gross';
+    if (isSellerAdjustment) {
+      return switch (action) {
+        'sale_reversal' => 'wallet.reversal',
+        'sale_reinstated' => 'wallet.reinstated',
+        _ => 'wallet.adjustment',
+      };
+    }
     if (type != TransactionType.walletAdjustment) return null;
     return switch (action) {
       'freeze' => 'wallet.frozen',
@@ -308,6 +368,7 @@ class Transaction {
       'timeline_ad_package' => 'timelineAd.title',
       'timeline_ad_reservation' => 'creatorAd.budget',
       'timeline_ad_return' => 'creatorAd.refunded',
+      'package_refund' => 'creatorAd.refunded',
       'sale_reversal' => 'wallet.reversal',
       'sale_reinstated' => 'wallet.reinstated',
       _ => 'wallet.adjustment',
@@ -323,6 +384,11 @@ class Transaction {
         return 'Credits geschenkt bekommen';
       case TransactionType.sellerWithdrawal:
         return 'Auszahlung';
+      case TransactionType.mediaDirectSale:
+      case TransactionType.mediaConnectSale:
+        return mediaName ?? titleKey!;
+      case TransactionType.mediaDirectAdjustment:
+      case TransactionType.mediaConnectAdjustment:
       case TransactionType.walletAdjustment:
         return 'Kontobuchung';
       case TransactionType.creditSpent:

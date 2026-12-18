@@ -17,10 +17,12 @@ import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sunriza26/screens/payment_methods_screen.dart';
 import 'package:sunriza26/screens/payment_overview_screen.dart';
 import 'package:sunriza26/screens/user_profile_screen.dart';
 import 'package:sunriza26/services/localization_service.dart';
+import 'package:sunriza26/services/user_service.dart';
 import 'package:sunriza26/theme/app_theme.dart';
 import 'package:sunriza26/widgets/account_session_view.dart';
 import 'package:url_launcher_platform_interface/link.dart' show LinkDelegate;
@@ -66,6 +68,7 @@ class _Auth extends FirebaseAuthPlatform {
 }
 
 class _Profiles extends FirebaseFirestorePlatform {
+  final updates = <Map<Object, Object?>>[];
   final documents = <String, Map<String, dynamic>>{};
   int requests = 0;
   int documentReads = 0;
@@ -93,6 +96,17 @@ class _Users extends CollectionReferencePlatform {
 
 class _Profile extends DocumentReferencePlatform {
   _Profile(super.firestore, super.path);
+  @override
+  Future<void> update(Map<Object, Object?> data) async {
+    (firestore as _Profiles).updates.add({
+      for (final entry in data.entries)
+        if (entry.key case FieldPath path)
+          path.components.join('.'): entry.value
+        else
+          entry.key: entry.value,
+    });
+  }
+
   @override
   Stream<DocumentSnapshotPlatform> snapshots({
     bool includeMetadataChanges = false,
@@ -124,7 +138,11 @@ class _Profile extends DocumentReferencePlatform {
   DocumentSnapshotPlatform _value() => DocumentSnapshotPlatform(
     firestore,
     path,
-    (firestore as _Profiles).documents[id] ?? {'isSeller': id == 'seller'},
+    (firestore as _Profiles).documents[id] ??
+        {
+          'isSeller': id == 'seller',
+          if (id == 'seller') 'stripeConnectAccountId': 'acct_seller',
+        },
     InternalSnapshotMetadata(hasPendingWrites: false, isFromCache: false),
   );
 }
@@ -133,6 +151,9 @@ class _Backend extends FirebaseFunctionsPlatform {
   _Backend() : super(null, 'us-central1');
   List<String> cards = [];
   int reads = 0;
+  int receiptReads = 0;
+  String action = 'unlink';
+  final disconnects = <Map<String, dynamic>>[];
   bool fail = false;
   String? denial;
   Completer<dynamic>? delayedCards;
@@ -152,6 +173,14 @@ class _Backend extends FirebaseFunctionsPlatform {
   ) => _Call(this, name, options);
   Future<dynamic> dispatch(String name, dynamic data) async {
     switch (name) {
+      case 'disconnectSellerAccount':
+        disconnects.add(Map<String, dynamic>.from(data as Map));
+        if (data['previewAccountId'] != null) return {'action': action};
+        return {'ok': true};
+      case 'getCreditsCheckoutDetails':
+        receiptReads++;
+        expect(data, {'sessionId': 'receipt-test'});
+        return {'credits': 700, 'amountTotal': 700, 'currency': 'eur'};
       case 'createConnectedAccount':
         onboarding.add(Map<String, dynamic>.from(data as Map));
         return {'url': 'https://connect.example/onboarding'};
@@ -184,6 +213,10 @@ class _Backend extends FirebaseFunctionsPlatform {
         setups.add(data['requestId'] as String);
         return {'url': 'https://checkout.example/setup'};
       case 'createSellerDashboardLink':
+        expect(data, {
+          'expectedUserId': 'seller',
+          'expectedAccountId': 'acct_seller',
+        });
         return {'url': 'https://dashboard.example/authorized'};
       default:
         throw StateError('Unexpected callable');
@@ -215,11 +248,12 @@ class _Call extends HttpsCallablePlatform {
 }
 
 class _Launcher extends UrlLauncherPlatform {
+  Completer<bool>? available;
   @override
   LinkDelegate? get linkDelegate => null;
   final opened = <String>[];
   @override
-  Future<bool> canLaunch(String url) async => true;
+  Future<bool> canLaunch(String url) async => available?.future ?? true;
   @override
   Future<bool> launchUrl(String url, LaunchOptions options) async {
     expect(options.mode, PreferredLaunchMode.externalApplication);
@@ -252,6 +286,10 @@ void main() {
     backend.denial = null;
     backend.delayedCards = null;
     backend.reads = 0;
+    backend.receiptReads = 0;
+    backend.disconnects.clear();
+    profiles.updates.clear();
+    launcher.available = null;
     backend.setups.clear();
     backend.disclosures.clear();
     backend.onboarding.clear();
@@ -793,6 +831,109 @@ void main() {
     },
   );
 
+  test('only an explicitly edited birthday has a bound calendar day', () async {
+    final service = UserService();
+    final millis = DateTime(2000, 2, 29).millisecondsSinceEpoch;
+    final utcDay = DateTime.utc(2000, 2, 29).millisecondsSinceEpoch;
+    await service.updatePersonalProfileFields('seller', {'dob': millis});
+    expect(profiles.updates.single['dobCalendar'], {
+      'source': millis,
+      'utcDay': utcDay,
+    });
+    await service.updatePersonalProfileFields('seller', {'firstName': 'New'});
+    expect(profiles.updates.last.containsKey('dobCalendar'), isFalse);
+    final source = utcDay - const Duration(hours: 9).inMilliseconds;
+    final tag = {'source': source, 'utcDay': utcDay};
+    expect(
+      UserService.localBirthdayMillis({'dob': source, 'dobCalendar': tag}),
+      millis,
+    );
+    expect(UserService.localBirthdayMillis({'dob': source}), source);
+    expect(
+      UserService.localBirthdayMillis({'dob': source + 1, 'dobCalendar': tag}),
+      source + 1,
+    );
+    await service.updatePersonalProfileFields('seller', {'dob': null});
+    expect(profiles.updates.last.containsKey('dobCalendar'), isTrue);
+    expect(profiles.updates.last['dob'], isNull);
+    expect(profiles.updates.last['dobCalendar'], isNot(isA<Map>()));
+  });
+
+  for (final action in ['delete', 'unlink']) {
+    testWidgets('a seller confirms only the previewed action $action', (
+      tester,
+    ) async {
+      backend.action = action;
+      final uid = 'seller-$action';
+      profiles.documents[uid] = {
+        'stripeConnectAccountId': 'acct_$action',
+        'stripeDirectChargeAccountId': 'acct_$action',
+      };
+      await openSellerProfile(tester, uid);
+      final open = find.widgetWithText(
+        OutlinedButton,
+        'Verkäuferkonto trennen',
+      );
+      Future<void> preview() async {
+        await tester.ensureVisible(open);
+        await tester.tap(open);
+        await tester.pumpAndSettle();
+        expect(backend.disconnects.last, {
+          'previewAccountId': 'acct_$action',
+          'expectedUserId': uid,
+        });
+        expect(
+          find.textContaining('endgültig löschen'),
+          action == 'delete' ? findsOneWidget : findsNothing,
+        );
+      }
+
+      await preview();
+      await tester.tap(find.text('Abbrechen'));
+      await tester.pumpAndSettle();
+      expect(backend.disconnects, hasLength(1));
+      await preview();
+      final confirm = find.widgetWithText(
+        TextButton,
+        action == 'delete' ? 'Löschen' : 'Verkäuferkonto trennen',
+      );
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+      expect(backend.disconnects.last, {
+        'accountId': 'acct_$action',
+        'expectedUserId': uid,
+        'confirmation': action,
+      });
+      await preview();
+      auth.currentUser = _User('another');
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+      expect(backend.disconnects, hasLength(4));
+    });
+  }
+
+  testWidgets(
+    'a seller link checked before an account change cannot launch afterwards',
+    (tester) async {
+      profiles.documents['late-artist'] = {
+        'sellerDeclaration': {
+          'version': 'seller-professional-v1',
+          'feeVersion': 'seller-fees-v4',
+        },
+      };
+      await openSellerProfile(tester, 'late-artist');
+      await beginSellerSetup(tester);
+      launcher.available = Completer<bool>();
+      await tester.tap(find.text('Weiter zu Stripe'));
+      await tester.pumpAndSettle();
+      expect(backend.onboarding, hasLength(1));
+      auth.currentUser = _User('another');
+      launcher.available!.complete(true);
+      await tester.pumpAndSettle();
+      expect(launcher.opened, isEmpty);
+    },
+  );
+
   testWidgets(
     'the active chat view discards its local text when the account changes',
     (tester) async {
@@ -832,6 +973,61 @@ void main() {
       expect(find.text('private details'), findsNothing);
     },
   );
+
+  for (final change in [false, true]) {
+    testWidgets(
+      'a credit receipt is bound to the initial buyer, account change $change',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        auth.signIn('buyer');
+        final loc = LocalizationService();
+        addTearDown(loc.dispose);
+        await tester.runAsync(() => loc.useLanguageCode('de'));
+        await tester.pumpWidget(
+          ChangeNotifierProvider.value(
+            value: loc,
+            child: MaterialApp(
+              onGenerateRoute: (_) => MaterialPageRoute<void>(
+                settings: const RouteSettings(
+                  arguments: {'sessionId': 'receipt-test'},
+                ),
+                builder: (_) => const PaymentOverviewScreen(),
+              ),
+            ),
+          ),
+        );
+        auth.changes.add(auth.currentUser);
+        await tester.pumpAndSettle();
+        expect(find.text('Credits: 700'), findsOneWidget);
+        if (change) {
+          final context = tester.element(find.text('Credits: 700'));
+          unawaited(
+            showDialog<void>(
+              context: context,
+              builder: (_) => const AlertDialog(content: Text('other route')),
+            ),
+          );
+          await tester.pumpAndSettle();
+          auth.signIn('other');
+          await tester.pumpAndSettle();
+          expect(find.text('other route'), findsOneWidget);
+          await tester.binding.handlePopRoute();
+        } else {
+          await tester.tap(find.text('Okay'));
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('Credits: 700'), findsNothing);
+        expect(find.byType(PaymentOverviewScreen), findsOneWidget);
+        expect(backend.receiptReads, 1);
+        final prefs = await SharedPreferences.getInstance();
+        expect(
+          prefs.getBool('stripe_return:buyer:receipt-test'),
+          change ? null : true,
+        );
+        expect(prefs.getBool('stripe_return:other:receipt-test'), isNull);
+      },
+    );
+  }
 
   testWidgets(
     'overview and repeated payment visits share one account document listener',

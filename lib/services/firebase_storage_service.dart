@@ -49,20 +49,14 @@ class FirebaseStorageService {
     String? customPath,
   }) async {
     try {
-      debugPrint('📤 uploadImage START: ${imageFile.path}');
-
       final user = _auth.currentUser;
       if (user == null) {
         debugPrint('❌ uploadImage FEHLER: Benutzer nicht angemeldet');
         throw Exception('Benutzer nicht angemeldet');
       }
-      debugPrint('✅ User authenticated: ${user.uid}');
 
       // Prüfe ob Datei existiert
       if (!await imageFile.exists()) {
-        debugPrint(
-          '❌ uploadImage FEHLER: Datei existiert nicht: ${imageFile.path}',
-        );
         throw Exception('Bild-Datei nicht gefunden');
       }
       final fileSize = await imageFile.length();
@@ -74,7 +68,6 @@ class FirebaseStorageService {
       final filePath =
           customPath ??
           'users/${user.uid}/uploads/images/${timestamp}_$fileName';
-      debugPrint('📁 Upload-Pfad: $filePath');
 
       final ref = _storage.ref().child(filePath);
       debugPrint('⏳ Starte Firebase Upload...');
@@ -91,9 +84,8 @@ class FirebaseStorageService {
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
       return downloadUrl;
-    } catch (e, stack) {
-      debugPrint('❌ FEHLER beim Upload des Bildes: $e');
-      debugPrint('Stack: $stack');
+    } catch (e) {
+      debugPrint('Bild-Upload fehlgeschlagen (${e.runtimeType})');
       return null;
     }
   }
@@ -116,14 +108,12 @@ class FirebaseStorageService {
         debugPrint('❌ uploadImageBytes FEHLER: Benutzer nicht angemeldet');
         throw Exception('Benutzer nicht angemeldet');
       }
-      debugPrint('✅ User authenticated: ${user.uid}');
 
       final timestamp = DateTime.now().millisecondsSinceEpoch;
       final sanitizedName = fileName.isEmpty ? 'image.jpg' : fileName;
       final filePath =
           customPath ??
           'users/${user.uid}/uploads/images/${timestamp}_$sanitizedName';
-      debugPrint('📁 Upload-Pfad (Bytes): $filePath');
 
       final ref = _storage.ref().child(filePath);
 
@@ -147,9 +137,8 @@ class FirebaseStorageService {
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
       return downloadUrl;
-    } catch (e, stack) {
-      debugPrint('❌ FEHLER beim Upload (Bytes): $e');
-      debugPrint('Stack (Bytes): $stack');
+    } catch (e) {
+      debugPrint('Bild-Upload fehlgeschlagen (${e.runtimeType})');
       return null;
     }
   }
@@ -201,20 +190,14 @@ class FirebaseStorageService {
     void Function(double progress)? onProgress,
   }) async {
     try {
-      debugPrint('📤 uploadVideo START: ${videoFile.path}');
-
       final user = _auth.currentUser;
       if (user == null) {
         debugPrint('❌ uploadVideo FEHLER: Benutzer nicht angemeldet');
         throw Exception('Benutzer nicht angemeldet');
       }
-      debugPrint('✅ User authenticated: ${user.uid}');
 
       // Prüfe ob Datei existiert
       if (!await videoFile.exists()) {
-        debugPrint(
-          '❌ uploadVideo FEHLER: Datei existiert nicht: ${videoFile.path}',
-        );
         throw Exception('Video-Datei nicht gefunden');
       }
       final fileSize = await videoFile.length();
@@ -226,7 +209,6 @@ class FirebaseStorageService {
       final filePath =
           customPath ??
           'users/${user.uid}/uploads/videos/${timestamp}_$fileName';
-      debugPrint('📁 Upload-Pfad: $filePath');
 
       final ref = _storage.ref().child(filePath);
       // Content-Type setzen, wichtig für mp4-Abspielbarkeit
@@ -246,9 +228,8 @@ class FirebaseStorageService {
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
       return downloadUrl;
-    } catch (e, stack) {
-      debugPrint('❌ FEHLER beim Upload des Videos: $e');
-      debugPrint('Stack: $stack');
+    } catch (e) {
+      debugPrint('Video-Upload fehlgeschlagen (${e.runtimeType})');
       return null;
     }
   }
@@ -263,7 +244,7 @@ class FirebaseStorageService {
   }) async {
     try {
       debugPrint(
-        '📤 uploadVideoBytes START (size=${bytes.lengthInBytes} bytes, name=$fileName)',
+        '📤 uploadVideoBytes START (size=${bytes.lengthInBytes} bytes)',
       );
 
       final user = _auth.currentUser;
@@ -271,14 +252,12 @@ class FirebaseStorageService {
         debugPrint('❌ uploadVideoBytes FEHLER: Benutzer nicht angemeldet');
         throw Exception('Benutzer nicht angemeldet');
       }
-      debugPrint('✅ User authenticated: ${user.uid}');
 
       final timestamp = DateTime.now().millisecondsSinceEpoch;
       final sanitizedName = fileName.isEmpty ? 'video.mp4' : fileName;
       final filePath =
           customPath ??
           'users/${user.uid}/uploads/videos/${timestamp}_$sanitizedName';
-      debugPrint('📁 Upload-Pfad (Bytes): $filePath');
 
       final ref = _storage.ref().child(filePath);
 
@@ -305,9 +284,8 @@ class FirebaseStorageService {
 
       final downloadUrl = await snapshot.ref.getDownloadURL();
       return downloadUrl;
-    } catch (e, stack) {
-      debugPrint('❌ FEHLER beim Upload des Videos (Bytes): $e');
-      debugPrint('Stack (Bytes): $stack');
+    } catch (e) {
+      debugPrint('Video-Upload fehlgeschlagen (${e.runtimeType})');
       return null;
     }
   }
@@ -365,7 +343,7 @@ class FirebaseStorageService {
 
       return downloadUrl;
     } catch (e) {
-      debugPrint('Fehler beim Upload der Audiodatei: $e');
+      debugPrint('Audio-Upload fehlgeschlagen (${e.runtimeType})');
       return null;
     }
   }
@@ -408,7 +386,7 @@ class FirebaseStorageService {
 
       return downloadUrl;
     } catch (e) {
-      debugPrint('Fehler beim Upload der Audiodatei (Bytes): $e');
+      debugPrint('Audio-Upload fehlgeschlagen (${e.runtimeType})');
       return null;
     }
   }
@@ -612,21 +590,19 @@ class FirebaseStorageService {
         await ref.delete();
         return true;
       } catch (e) {
-        debugPrint('refFromURL fehlgeschlagen, versuche Pfad-Extraktion: $e');
+        debugPrint('refFromURL fehlgeschlagen (${e.runtimeType})');
         // Fallback: Extrahiere Pfad aus signierter URL
         // Format: https://storage.googleapis.com/BUCKET/PATH?params
         final path = _extractPathFromSignedUrl(downloadUrl);
         if (path.isNotEmpty) {
-          debugPrint('Extrahierter Pfad: $path');
           final ref = _storage.ref().child(path);
           await ref.delete();
-          debugPrint('Datei mit Pfad gelöscht: $path');
           return true;
         }
         throw Exception('Konnte Pfad nicht extrahieren');
       }
     } catch (e) {
-      debugPrint('Fehler beim Löschen der Datei: $e');
+      debugPrint('Fehler beim Löschen der Datei (${e.runtimeType})');
       return false;
     }
   }
@@ -655,7 +631,7 @@ class FirebaseStorageService {
       }
       return '';
     } catch (e) {
-      debugPrint('Fehler beim Extrahieren des Pfads: $e');
+      debugPrint('Fehler beim Extrahieren des Pfads (${e.runtimeType})');
       return '';
     }
   }
@@ -676,7 +652,7 @@ class FirebaseStorageService {
         await deleteByPrefix(folder.fullPath);
       }
     } catch (e) {
-      debugPrint('Fehler beim Löschen mit Präfix $prefix: $e');
+      debugPrint('Fehler beim Löschen mit Präfix (${e.runtimeType})');
     }
   }
 
@@ -700,7 +676,7 @@ class FirebaseStorageService {
 
       return true;
     } catch (e) {
-      debugPrint('Fehler beim Löschen der Avatar-Dateien: $e');
+      debugPrint('Fehler beim Löschen der Avatar-Dateien (${e.runtimeType})');
       return false;
     }
   }
@@ -722,7 +698,7 @@ class FirebaseStorageService {
 
       return allFiles;
     } catch (e) {
-      debugPrint('Fehler beim Abrufen der Avatar-Dateien: $e');
+      debugPrint('Fehler beim Abrufen der Avatar-Dateien (${e.runtimeType})');
       return [];
     }
   }
@@ -767,7 +743,7 @@ class FirebaseStorageService {
 
       return downloadUrl;
     } catch (e) {
-      debugPrint('Fehler beim Upload mit Fortschritt: $e');
+      debugPrint('Fehler beim Upload mit Fortschritt (${e.runtimeType})');
       return null;
     }
   }

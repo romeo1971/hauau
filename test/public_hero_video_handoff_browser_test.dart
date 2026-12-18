@@ -169,6 +169,18 @@ void main() {
       web.document.body!.appendChild(registry.slot);
       await tester.runAsync(() => expectMotion(.5));
       expect(registry.slot.contains(video), isTrue);
+      // Simulate WebKit aborting play as the preview moves into its slot.
+      // Readiness must resume this decoder, still requiring fresh frames.
+      video.pause();
+      expect(medium.homeWheelReady, isFalse);
+      expect(video.paused, isFalse);
+      await tester.runAsync(() => expectMotion(.5));
+      await tester.runAsync(() => expectMotion(.5));
+      expect(medium.homeWheelReady, isTrue);
+      video.pause();
+      expect(medium.homeWheelReady, isFalse);
+      expect(video.paused, isTrue);
+      medium.finishHomeWheel(cancel: false);
       await show(false);
       expect(video.paused, isTrue);
       final parked = video.currentTime;
@@ -472,6 +484,204 @@ void main() {
     );
   }
   testWidgets(
+    'Home reload keeps the same playing decoder when Flutter replaces its first slot',
+    (tester) async {
+      const url = '/support/avatar_hero_media/wischtest-video.mp4';
+      final video = web.HTMLVideoElement()
+        ..muted = true
+        ..playsInline = true
+        ..dataset['feedReload'] = 'true';
+      const lookup = 'hauauGuestReloadPlayer';
+      final previous = globalContext[lookup];
+      globalContext[lookup] =
+          ((JSString id, JSString url, JSString? scope) => video).toJS;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (_) async => null,
+      );
+      final slots = <web.HTMLDivElement>[];
+      var emptied = 0;
+      final clear = video.onEmptied.listen((_) => emptied++);
+      addTearDown(() async {
+        await clear.cancel();
+        for (final slot in slots) {
+          slot.remove();
+        }
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+        ui_web.debugOverridePlatformViewRegistry(null);
+        if (previous != null) {
+          globalContext[lookup] = previous;
+        } else {
+          globalContext.delete(lookup.toJS);
+        }
+        video.remove();
+        video.removeAttribute('src');
+        video.load();
+      });
+
+      Future<double> frame() {
+        final next = Completer<double>();
+        video.requestVideoFrameCallback(
+          ((num _, JSObject meta) {
+            next.complete(
+              meta.getProperty<JSNumber>('mediaTime'.toJS).toDartDouble,
+            );
+          }).toJS,
+        );
+        return next.future.timeout(const Duration(seconds: 5));
+      }
+
+      final reports = <Object>[];
+      final failedRows = <Object>[];
+      Widget player(web.HTMLDivElement slot, Object row) => Directionality(
+        key: ObjectKey(slot),
+        textDirection: TextDirection.ltr,
+        child: reloadHeroVideo(
+          'avatar',
+          url,
+          scope: '/home',
+          privateChat: false,
+          active: true,
+          paused: false,
+          modeReady: true,
+          fallback: const SizedBox(),
+          playbackRow: row,
+          onPlayableChanged: (ready) {
+            (ready ? reports : failedRows).add(row);
+          },
+        )!,
+      );
+
+      var lastFrameTime = 0.0;
+      Future<void> replaceSlot({required bool detachFirst}) async {
+        final old = slots.lastOrNull;
+        if (detachFirst) old?.remove();
+        final registry = _VideoSlotRegistry();
+        ui_web.debugOverridePlatformViewRegistry(registry);
+        final slot = registry.slot..style.cssText = 'height:160px;width:160px';
+        slots.add(slot);
+        await tester.pumpWidget(player(slot, slot));
+        await tester.pump();
+        old?.remove();
+        await tester.runAsync(() async {
+          web.document.body!.appendChild(slot);
+          for (var i = 0; i < 90 && !slot.contains(video); i++) {
+            await _browserFrame();
+          }
+          expect(slot.firstElementChild, video);
+          expect(old?.contains(video), isNot(true));
+          final first = await frame();
+          expect(
+            first,
+            greaterThanOrEqualTo(lastFrameTime),
+            reason:
+                'Flutter slot ${slots.length} must retain the presented time',
+          );
+          lastFrameTime = await frame();
+          expect(lastFrameTime, greaterThan(first));
+          expect(video.paused, isFalse);
+        });
+      }
+
+      await tester.runAsync(() async {
+        // Start from a presented frame, independent of HTTP range support.
+        web.document.body!.appendChild(video);
+        video.src = url;
+        await video.play().toDart.timeout(const Duration(seconds: 5));
+        do {
+          lastFrameTime = await frame();
+        } while (lastFrameTime < .5);
+      });
+      await replaceSlot(detachFirst: false);
+      // A fresh directory snapshot can replace the row before the player
+      // changes. Each row needs its own readiness report exactly once.
+      final retained = tester.element(find.byType(HtmlElementView));
+      final confirmed = Object();
+      await tester.pumpWidget(player(slots.first, confirmed));
+      await tester.pumpWidget(player(slots.first, confirmed));
+      expect(tester.element(find.byType(HtmlElementView)), same(retained));
+      expect(reports, [slots.first, confirmed]);
+
+      const permission = 'hauauCanResumePlayer';
+      final before = globalContext[permission];
+      var allowed = false;
+      var checks = 0;
+      globalContext[permission] = ((web.HTMLVideoElement candidate) {
+        checks++;
+        return allowed && candidate == video;
+      }).toJS;
+      addTearDown(() {
+        if (before == null) {
+          globalContext.delete(permission.toJS);
+        } else {
+          globalContext[permission] = before;
+        }
+      });
+      // Keep the laid-out Flutter slot through a browser suspension. A
+      // decoder detached in the meantime needs a current publication grant.
+      expect(slots.first.isConnected, isTrue);
+      expect(slots.first.clientWidth, 160);
+      expect(slots.first.clientHeight, 160);
+      expect(video.getAttribute('data-feed-reload'), 'true');
+      expect(web.document.hidden, isFalse);
+      video.pause();
+      video.remove();
+      expect(video.isConnected, isFalse);
+      void resume() {
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+      }
+
+      resume();
+      await tester.pump();
+      expect(slots.first.firstElementChild, isNull);
+      expect(checks, greaterThan(0));
+      await tester.pumpWidget(player(slots.first, confirmed));
+      expect(slots.first.firstElementChild, isNull);
+
+      allowed = true;
+      slots.first.style.width = '0px';
+      resume();
+      await tester.pump();
+      expect(slots.first.firstElementChild, isNull);
+      await tester.runAsync(() async {
+        slots.first.style.width = '160px';
+        for (var i = 0; i < 30 && !slots.first.contains(video); i++) {
+          await _browserFrame();
+        }
+      });
+      expect(slots.first.firstElementChild, video);
+      await tester.runAsync(() async {
+        final resumed = await frame();
+        expect(resumed, greaterThanOrEqualTo(lastFrameTime));
+        lastFrameTime = await frame();
+        expect(lastFrameTime, greaterThan(resumed));
+      });
+      await replaceSlot(detachFirst: true);
+      await replaceSlot(detachFirst: false);
+      expect(emptied, 0);
+      expect(failedRows, isEmpty);
+      // A replacement row must also receive a persistent decoder error
+      // so its existing photo fallback can be shown.
+      await tester.runAsync(() async {
+        final failed = video.onError.first;
+        video.src = 'data:video/mp4;base64,AAAA';
+        await failed.timeout(const Duration(seconds: 5));
+      });
+      await tester.pump();
+      final nextRow = Object();
+      await tester.pumpWidget(player(slots.last, nextRow));
+      expect(failedRows, [slots.last, nextRow]);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
     'Home after login waits for a laid-out slot and a presented video frame',
     (tester) async {
       const url = '/support/avatar_hero_media/wischtest-video.mp4';
@@ -647,6 +857,18 @@ void main() {
           onPlayableChanged: (_) {},
         )!,
       );
+      // The WebKit window only requests metadata for paused neighbors. Even
+      // if pixels are available, mounting the slot must not start a download.
+      video.preload = 'metadata';
+      await tester.pumpWidget(hero(true));
+      await tester.pump();
+      await tester.runAsync(() async {
+        await _browserFrame();
+        await _browserFrame();
+      });
+      expect(video.paused, isTrue, reason: 'metadata neighbor');
+      expect(video.currentTime, 0, reason: 'metadata neighbor');
+      video.preload = 'auto';
       await tester.pumpWidget(hero(true));
       await tester.pump();
       final pixels = web.HTMLCanvasElement()
@@ -695,6 +917,44 @@ void main() {
         }
       });
       expect(video.paused, isFalse);
+      // Re-enter the same public card while its retained view is still hidden.
+      // A prepared decoder is not proof of a frame in the new visible slot.
+      for (final hidden in ['width', 'height']) {
+        await tester.pumpWidget(hero(true));
+        expect(video.paused, isTrue);
+        final position = video.currentTime;
+        registry.slot.style.setProperty(hidden, '0px');
+        registry.slot.style.transform = 'translateY(112px)';
+        await tester.pumpWidget(hero(false));
+        expect(video.paused, isTrue, reason: 'zero $hidden on return');
+        await tester.runAsync(() async {
+          registry.slot.style.setProperty(
+            hidden,
+            hidden == 'width' ? '160px' : '128px',
+          );
+          for (final y in [96, 64, 32, 0]) {
+            registry.slot.style.transform = 'translateY(${y}px)';
+            await _browserFrame();
+          }
+          expect(registry.slot.firstElementChild, video);
+          expect(video.paused, isFalse);
+          var last = position;
+          for (var i = 0; i < 2; i++) {
+            final next = Completer<double>();
+            video.requestVideoFrameCallback(
+              ((num _, JSObject meta) {
+                next.complete(
+                  meta.getProperty<JSNumber>('mediaTime'.toJS).toDartDouble,
+                );
+              }).toJS,
+            );
+            final time = await next.future.timeout(const Duration(seconds: 5));
+            expect(time, greaterThan(last));
+            last = time;
+            verifyPixel();
+          }
+        });
+      }
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -1161,10 +1421,65 @@ void main() {
       await tester.pump();
       expect(cover.contains(video), true);
       // A user returning to the same video can transfer its original decoder again.
+      registry.slot.style.width = '0px';
       video.removeAttribute('data-awaiting-photo');
       await tester.pumpWidget(hero());
       await tester.pump();
+      expect(cover.contains(video), true, reason: 'zero width at first move');
+      registry.slot.style.width = '160px';
+      await tester.runAsync(() async {
+        for (var i = 0; i < 30 && cover.contains(video); i++) {
+          await _browserFrame();
+        }
+      });
+      await tester.pump();
       expect(registry.slot.contains(video), true);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
+    'guest reload never mounts a profile photo over a seeking decoder',
+    (tester) async {
+      final video = web.HTMLVideoElement()
+        ..dataset['feedReload'] = 'true'
+        ..dataset['guestVideoResume'] = 'true'
+        ..currentTime = 3.38;
+      const lookup = 'hauauGuestReloadPlayer';
+      final previous = globalContext[lookup];
+      globalContext[lookup] =
+          ((JSString id, JSString url, JSString? scope) => video).toJS;
+      addTearDown(() {
+        if (previous != null) {
+          globalContext[lookup] = previous;
+        } else {
+          globalContext.delete(lookup.toJS);
+        }
+      });
+      const photo = ValueKey('guest profile');
+      Widget hero(bool active, bool ready) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: SizedBox.shrink(
+          child: reloadHeroVideo(
+            'park',
+            'https://example.invalid/park.mp4',
+            privateChat: false,
+            active: active,
+            paused: false,
+            modeReady: ready,
+            fallback: const SizedBox(key: photo),
+            onPlayableChanged: (_) {},
+          )!,
+        ),
+      );
+      await tester.pumpWidget(hero(true, false));
+      expect(find.byKey(photo, skipOffstage: false), findsNothing);
+      await tester.pumpWidget(hero(true, true));
+      video.dispatchEvent(web.Event('loadeddata'));
+      await tester.pump();
+      expect(find.byKey(photo, skipOffstage: false), findsNothing);
+      expect(video.currentTime, closeTo(3.38, .035));
+      await tester.pumpWidget(hero(false, true));
+      expect(find.byKey(photo), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
   );

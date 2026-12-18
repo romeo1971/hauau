@@ -233,10 +233,47 @@ class FavoritesScreen extends StatefulWidget {
     String id,
     AvatarData? row,
     bool Function() stillVisible,
-  )? showOnHome;
+  )?
+  showOnHome;
 
   @override
   State<FavoritesScreen> createState() => _FavoritesScreenState();
+}
+
+enum _FavoriteOption { all, privateOnly, publicOnly, ascending, descending }
+
+typedef _FavoriteView = ({_FavoriteOption filter, _FavoriteOption? sort});
+const _defaultFavoriteView = (filter: _FavoriteOption.all, sort: null);
+
+bool _matchesFavorite(_FavoriteOption filter, bool? published) =>
+    switch (filter) {
+      _FavoriteOption.publicOnly => published == true,
+      _FavoriteOption.privateOnly => published == false,
+      _ => true,
+    };
+
+String _favoriteName(
+  OwnerLogin? owner,
+  String id,
+  bool? published,
+  String fallback,
+) {
+  final gallery = owner == null || published != false
+      ? null
+      : PrivateFavoriteAccess.confirmedGallery(owner, id);
+  return ((gallery?['name'] as String?) ?? fallback).trim().toLowerCase();
+}
+
+int _compareFavorites(
+  _FavoriteOption? sort,
+  String a,
+  String b,
+  String aId,
+  String bId,
+) {
+  final result = a.compareTo(b);
+  if (result == 0) return aId.compareTo(bId);
+  return sort == _FavoriteOption.ascending ? result : -result;
 }
 
 class _FavoritesScreenState extends State<FavoritesScreen>
@@ -257,6 +294,9 @@ class _FavoritesScreenState extends State<FavoritesScreen>
   // Page and access confirmations can change the StreamBuilder ancestors.
   // Keep the displayed row widgets and their decoded images through that move.
   final _visibleList = GlobalKey();
+  // Presentation only. Keep the page, its access checks and reload order intact.
+  final _view = ValueNotifier<_FavoriteView>(_defaultFavoriteView);
+  final _choosing = ValueNotifier(false);
   final _profileList = GlobalKey<_FavoriteAvatarProfilesState>();
   bool _pageResolved = false;
   bool _onScreen = false;
@@ -467,6 +507,7 @@ class _FavoritesScreenState extends State<FavoritesScreen>
     bool confirmed = true,
     bool resolvedProfiles = false,
     List<String>? pendingOrder,
+    int? resultPage,
   }) {
     _resolvedPrivateFavorites = {
       if (confirmed && resolvedProfiles)
@@ -515,7 +556,8 @@ class _FavoritesScreenState extends State<FavoritesScreen>
         context,
         owner,
         rows.where(
-          (row) => row.isPublic == true || row.ownerFeedSource?.deleting == false,
+          (row) =>
+              row.isPublic == true || row.ownerFeedSource?.deleting == false,
         ),
         ownerList: false,
       );
@@ -537,20 +579,64 @@ class _FavoritesScreenState extends State<FavoritesScreen>
     }
     return KeyedSubtree(
       key: _visibleList,
-      child: ListView.builder(
-        key: ValueKey((owner, _favoritePage)),
-        padding: const EdgeInsets.all(16),
-        itemCount: slots.length,
-        itemBuilder: (_, i) {
-          final row = visible[i];
-          return KeyedSubtree(
-            key: ValueKey(row.id),
-            child: _buildFavoriteCard(
-              row,
-              balance: balances[row.id] ?? 0,
-              confirmed: confirmed,
-              resolving: !byId.containsKey(row.id),
-            ),
+      child: ValueListenableBuilder<_FavoriteView>(
+        valueListenable: _view,
+        builder: (context, view, _) {
+          bool matches(AvatarData row) =>
+              _matchesFavorite(view.filter, row.isPublic);
+          final ordered = visible.toList();
+          // A multi-page selection already supplies the global name order.
+          if (view.sort != null && _favoritePages <= 1) {
+            String name(AvatarData row) =>
+                _favoriteName(owner, row.id, row.isPublic, row.displayName);
+            ordered.sort(
+              (a, b) =>
+                  _compareFavorites(view.sort, name(a), name(b), a.id, b.id),
+            );
+          }
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              ListView.builder(
+                key: resultPage == null
+                    ? ValueKey((owner, _favoritePage))
+                    : ValueKey((owner, view, resultPage)),
+                padding: const EdgeInsets.all(16),
+                itemCount: ordered.length,
+                findChildIndexCallback: (key) {
+                  final index = ordered.indexWhere(
+                    (row) => ValueKey(row.id) == key,
+                  );
+                  return index < 0 ? null : index;
+                },
+                itemBuilder: (_, i) {
+                  final row = ordered[i];
+                  // A filter change must not dispose and re-open a private grant.
+                  return Offstage(
+                    key: ValueKey(row.id),
+                    offstage: !matches(row),
+                    child: _buildFavoriteCard(
+                      row,
+                      balance: balances[row.id] ?? 0,
+                      confirmed: confirmed,
+                      resolving: !byId.containsKey(row.id),
+                    ),
+                  );
+                },
+              ),
+              if (view.filter != _FavoriteOption.all && !ordered.any(matches))
+                Center(
+                  child: _pageResolved
+                      ? Text(
+                          context.watch<LocalizationService>().t(
+                            'moments.noMatchesYet',
+                          ),
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white70),
+                        )
+                      : const CircularProgressIndicator(),
+                ),
+            ],
           );
         },
       ),
@@ -576,6 +662,8 @@ class _FavoritesScreenState extends State<FavoritesScreen>
     _unbindReload();
     setState(() {
       _authReady = true;
+      _choosing.value = false;
+      if (_owner != owner) _view.value = _defaultFavoriteView;
       _owner = owner;
       _userChanges = owner == null
           ? null
@@ -615,6 +703,8 @@ class _FavoritesScreenState extends State<FavoritesScreen>
     _unbindMarks?.call();
     _unbindReload();
     _accounts?.cancel();
+    _choosing.dispose();
+    _view.dispose();
     super.dispose();
   }
 
@@ -640,45 +730,68 @@ class _FavoritesScreenState extends State<FavoritesScreen>
     return Scaffold(
       backgroundColor: Colors.black,
       drawer: widget.browseOnly ? null : const AppDrawer(),
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        elevation: 0,
-        leading: Builder(
-          builder: (context) {
-            final openMenu = Scaffold.of(context).openDrawer;
-            widget.onHeaderReady?.call(openMenu);
-            return IconButton(
-              icon: const Icon(Icons.menu, color: Colors.white),
-              onPressed: widget.browseOnly ? null : openMenu,
-            );
-          },
-        ),
-        title: Text(
-          _credits
-              ? context.watch<LocalizationService>().t('circles.credits')
-              : context.watch<LocalizationService>().t('navigation.favorites'),
-        ),
-        actions: [
-          if (_walletReady != null)
-            IconButton(
-              icon: Icon(
-                _credits
-                    ? Icons.star_outline
-                    : Icons.account_balance_wallet_outlined,
-              ),
-              tooltip: _credits
-                  ? context.watch<LocalizationService>().t(
-                      'navigation.favorites',
-                    )
-                  : context.watch<LocalizationService>().t('circles.credits'),
-              onPressed: widget.browseOnly
-                  ? null
-                  : () => setState(() {
-                      _credits = !_credits;
-                      _openedCredits = true;
-                    }),
+      // Keep every selection target in the header, clear of the row actions.
+      appBar: PreferredSize(
+        preferredSize: const Size.fromHeight(kToolbarHeight),
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _choosing,
+          builder: (_, choosing, header) => choosing && !widget.browseOnly
+              ? AppBar(
+                  automaticallyImplyLeading: false,
+                  backgroundColor: Colors.black,
+                  titleSpacing: 6,
+                  title: _favoriteMenu(expanded: true),
+                )
+              : header!,
+          child: AppBar(
+            backgroundColor: Colors.black,
+            elevation: 0,
+            leading: Builder(
+              builder: (context) {
+                final openMenu = Scaffold.of(context).openDrawer;
+                widget.onHeaderReady?.call(openMenu);
+                return IconButton(
+                  icon: const Icon(Icons.menu, color: Colors.white),
+                  onPressed: widget.browseOnly ? null : openMenu,
+                );
+              },
             ),
-        ],
+            title: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                _credits
+                    ? context.watch<LocalizationService>().t('circles.credits')
+                    : context.watch<LocalizationService>().t(
+                        'navigation.favorites',
+                      ),
+              ),
+            ),
+            actions: [
+              if (!_credits) _favoriteMenu(),
+              if (_walletReady != null)
+                IconButton(
+                  icon: Icon(
+                    _credits
+                        ? Icons.star_outline
+                        : Icons.account_balance_wallet_outlined,
+                  ),
+                  tooltip: _credits
+                      ? context.watch<LocalizationService>().t(
+                          'navigation.favorites',
+                        )
+                      : context.watch<LocalizationService>().t(
+                          'circles.credits',
+                        ),
+                  onPressed: widget.browseOnly
+                      ? null
+                      : () => setState(() {
+                          _credits = !_credits;
+                          _openedCredits = true;
+                        }),
+                ),
+            ],
+          ),
+        ),
       ),
       body: StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
         key: ValueKey(_owner),
@@ -699,7 +812,14 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    'Fehler: ${snapshot.error}',
+                    context.watch<LocalizationService>().t(
+                      'avatars.errorLoad',
+                      params: {
+                        'msg': context.watch<LocalizationService>().t(
+                          'campaignShop.retryTranslation',
+                        ),
+                      },
+                    ),
                     style: const TextStyle(color: Colors.white),
                   ),
                   IconButton(
@@ -721,13 +841,7 @@ class _FavoritesScreenState extends State<FavoritesScreen>
             if (_reloadRows case final rows? when rows.isNotEmpty) {
               return Column(
                 children: [
-                  Expanded(
-                    child: _cards(
-                      rows,
-                      const {},
-                      confirmed: false,
-                    ),
-                  ),
+                  Expanded(child: _cards(rows, const {}, confirmed: false)),
                   if (_favoritePages > 0) _pager(),
                 ],
               );
@@ -754,158 +868,216 @@ class _FavoritesScreenState extends State<FavoritesScreen>
             _favoritePage = page;
             OwnerStartSession.forOwner(userId)?.rememberFavoritePage(page);
           }
-          final favoriteIds = allFavoriteIds
+          final originalIds = allFavoriteIds
               .skip(page * _pageSize)
               .take(_pageSize)
               .toList();
-          _reloadRows?.removeWhere((row) => !favoriteIds.contains(row.id));
-          _shownRows = _shownRows
-              ?.where((row) => favoriteIds.contains(row.id))
-              .toList();
+          _reloadRows?.removeWhere((row) => !originalIds.contains(row.id));
 
-          Widget favorites(Map<String, int> balances) {
-            if (favoriteIds.isEmpty) {
-              _pageResolved = membershipConfirmed;
-              _reportPagePaint();
-              _reloadRows = null;
-              _shownRows = const [];
-              _warmVisibleFavorite();
-              return Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(
-                      Icons.star_border,
-                      size: 64,
-                      color: Colors.white.withValues(alpha: 0.3),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Noch keine Favoriten',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.6),
-                        fontSize: 16,
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            }
-
-            return FavoriteAvatarProfiles(
-              key: _profileList,
-              ids: favoriteIds,
-              directory: widget.directory?.call(),
-              returningAvatar: returning,
-              owner: _owner,
-              publishedRowsOnly: !membershipConfirmed,
-              retainOwnerPage: true,
-              builder: (context, avatarSnapshot, retry) {
-                if (avatarSnapshot.hasError) {
-                  _reportPagePaint();
-                  _shownRows = _reloadRows = null;
-                  _warmVisibleFavorite();
-                  return Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text('Fehler: ${avatarSnapshot.error}'),
-                        IconButton(
-                          onPressed: retry,
-                          icon: const Icon(Icons.refresh),
-                          tooltip: MaterialLocalizations.of(
-                            context,
-                          ).refreshIndicatorSemanticLabel,
-                        ),
-                      ],
-                    ),
-                  );
-                }
-                if (!avatarSnapshot.hasData) {
-                  return _cards(
-                    _reloadRows ?? const [],
-                    balances,
-                    confirmed: membershipConfirmed,
-                    pendingOrder: PublicAvatarService.orderedFavoriteIds(
-                      favoriteIds,
-                    ),
-                  );
-                }
-
-                final resolved =
-                    avatarSnapshot.connectionState != ConnectionState.waiting;
-                if (resolved) _reloadRows = null;
-                return _cards(
-                  avatarSnapshot.data!,
-                  balances,
-                  confirmed: membershipConfirmed,
-                  resolvedProfiles: resolved,
-                  pendingOrder: PublicAvatarService.orderedFavoriteIds(
-                    favoriteIds,
-                  ),
-                );
-              },
-            );
-          }
-
-          return _FavoriteCreditBalances(
-            key: ValueKey(_owner),
-            uid: userId,
-            ids: membershipConfirmed && _walletReady != null
+          Widget content(
+            List<String> favoriteIds,
+            Widget? pager, {
+            int? resultPage,
+          }) {
+            final selected = resultPage != null;
+            final order = selected
                 ? favoriteIds
-                : const [],
-            builder: (balances) => IndexedStack(
-              index: _credits ? 1 : 0,
-              children: [
-                Column(
-                  children: [
-                    Expanded(child: favorites(balances)),
-                    if (_favoritePages > 0) _pager(),
-                  ],
-                ),
-                if (_openedCredits)
-                  ListView(
-                    key: PageStorageKey(('ghost', _owner)),
-                    padding: const EdgeInsets.all(16),
+                : PublicAvatarService.orderedFavoriteIds(favoriteIds);
+            _shownRows = _shownRows
+                ?.where((row) => favoriteIds.contains(row.id))
+                .toList();
+
+            Widget favorites(Map<String, int> balances) {
+              if (favoriteIds.isEmpty) {
+                _pageResolved = membershipConfirmed;
+                _reportPagePaint();
+                _reloadRows = null;
+                _shownRows = const [];
+                _warmVisibleFavorite();
+                if (selected) {
+                  return Center(
+                    child: Text(
+                      context.watch<LocalizationService>().t(
+                        'moments.noMatchesYet',
+                      ),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                  );
+                }
+                return Center(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      FutureBuilder<String>(
-                        future: _walletReady,
-                        builder: (ctx, s) {
-                          if (s.hasError) {
-                            return IconButton(
-                              icon: const Icon(Icons.refresh),
-                              onPressed: () => setState(
-                                () => _walletReady = GhostCreditService.prepare(
-                                  userId,
-                                ),
-                              ),
-                            );
-                          }
-                          return s.data == 'review'
-                              ? Text(
-                                  ctx.watch<LocalizationService>().t(
-                                    'ghost.balanceReview',
-                                  ),
-                                )
-                              : const SizedBox.shrink();
-                        },
+                      Icon(
+                        Icons.star_border,
+                        size: 64,
+                        color: Colors.white.withValues(alpha: 0.3),
                       ),
-                      _ghostRows(
-                        favoriteIds
-                            .where((id) => (balances[id] ?? 0) > 0)
-                            .toList(),
-                        balances,
-                      ),
-                      _OtherGhostBalances(
-                        uid: userId,
-                        favorites: favoriteIds.toSet(),
-                        rows: _ghostRows,
-                        hasFavorites: balances.values.any((v) => v > 0),
+                      const SizedBox(height: 16),
+                      Text(
+                        context.watch<LocalizationService>().t(
+                          'favorites.empty',
+                        ),
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.6),
+                          fontSize: 16,
+                        ),
                       ),
                     ],
                   ),
-              ],
-            ),
+                );
+              }
+
+              return FavoriteAvatarProfiles(
+                key: _profileList,
+                ids: favoriteIds,
+                directory: widget.directory?.call(),
+                returningAvatar: returning,
+                owner: _owner,
+                publishedRowsOnly: !membershipConfirmed,
+                retainOwnerPage: true,
+                builder: (context, avatarSnapshot, retry) {
+                  if (avatarSnapshot.hasError) {
+                    _reportPagePaint();
+                    _shownRows = _reloadRows = null;
+                    _warmVisibleFavorite();
+                    return Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            context.watch<LocalizationService>().t(
+                              'avatars.errorLoad',
+                              params: {
+                                'msg': context.watch<LocalizationService>().t(
+                                  'campaignShop.retryTranslation',
+                                ),
+                              },
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: retry,
+                            icon: const Icon(Icons.refresh),
+                            tooltip: MaterialLocalizations.of(
+                              context,
+                            ).refreshIndicatorSemanticLabel,
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+                  if (!avatarSnapshot.hasData) {
+                    return _cards(
+                      _reloadRows ?? const [],
+                      balances,
+                      confirmed: membershipConfirmed,
+                      pendingOrder: order,
+                      resultPage: resultPage,
+                    );
+                  }
+
+                  final resolved =
+                      avatarSnapshot.connectionState != ConnectionState.waiting;
+                  if (resolved) _reloadRows = null;
+                  return _cards(
+                    avatarSnapshot.data!,
+                    balances,
+                    confirmed: membershipConfirmed,
+                    resolvedProfiles: resolved,
+                    pendingOrder: order,
+                    resultPage: resultPage,
+                  );
+                },
+              );
+            }
+
+            return _FavoriteCreditBalances(
+              key: ValueKey(_owner),
+              uid: userId,
+              ids: membershipConfirmed && _walletReady != null
+                  ? favoriteIds
+                  : const [],
+              builder: (balances) => IndexedStack(
+                index: _credits ? 1 : 0,
+                children: [
+                  Column(
+                    children: [
+                      Expanded(child: favorites(balances)),
+                      ?pager,
+                    ],
+                  ),
+                  if (_openedCredits)
+                    ListView(
+                      key: PageStorageKey(('ghost', _owner)),
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        FutureBuilder<String>(
+                          future: _walletReady,
+                          builder: (ctx, s) {
+                            if (s.hasError) {
+                              return IconButton(
+                                icon: const Icon(Icons.refresh),
+                                onPressed: () => setState(
+                                  () => _walletReady =
+                                      GhostCreditService.prepare(userId),
+                                ),
+                              );
+                            }
+                            return s.data == 'review'
+                                ? Text(
+                                    ctx.watch<LocalizationService>().t(
+                                      'ghost.balanceReview',
+                                    ),
+                                  )
+                                : const SizedBox.shrink();
+                          },
+                        ),
+                        _ghostRows(
+                          favoriteIds
+                              .where((id) => (balances[id] ?? 0) > 0)
+                              .toList(),
+                          balances,
+                        ),
+                        _OtherGhostBalances(
+                          uid: userId,
+                          favorites: favoriteIds.toSet(),
+                          rows: _ghostRows,
+                          hasFavorites: balances.values.any((v) => v > 0),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            );
+          }
+
+          Widget original() =>
+              content(originalIds, _favoritePages > 0 ? _pager() : null);
+          if (_favoritePages <= 1) return original();
+          return ValueListenableBuilder<_FavoriteView>(
+            valueListenable: _view,
+            builder: (_, view, child) {
+              if (view == _defaultFavoriteView) return original();
+              return _FavoriteSelection(
+                owner: _owner!,
+                ids: allFavoriteIds,
+                view: view,
+                confirmed: membershipConfirmed,
+                directory: widget.directory?.call(),
+                builder: (ids, selectedPage, pages, change) => content(
+                  ids,
+                  pages == 0
+                      ? null
+                      : _pager(
+                          selectedPage: selectedPage,
+                          selectedPages: pages,
+                          change: change,
+                        ),
+                  resultPage: selectedPage,
+                ),
+              );
+            },
           );
         },
       ),
@@ -1069,7 +1241,12 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                           ? Image.memory(pixels, fit: BoxFit.cover)
                           : owner != null && grant != null && photoKey is String
                           ? PrivateFavoritePortrait(
-                              key: ValueKey((owner, avatar.id, grant, photoKey)),
+                              key: ValueKey((
+                                owner,
+                                avatar.id,
+                                grant,
+                                photoKey,
+                              )),
                               owner: owner,
                               id: avatar.id,
                               grant: grant,
@@ -1111,6 +1288,8 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                             avatar.id,
                           ),
                   ),
+                  if (!overview && avatar.isPublic != null)
+                    _visibilityBadge(avatar.isPublic!, compact: balance > 0),
                   if (balance > 0)
                     Padding(
                       padding: const EdgeInsetsDirectional.only(end: 8),
@@ -1121,6 +1300,11 @@ class _FavoritesScreenState extends State<FavoritesScreen>
                       container: true,
                       toggled: !removing,
                       child: IconButton(
+                        visualDensity: VisualDensity.standard,
+                        constraints: const BoxConstraints.tightFor(
+                          width: 48,
+                          height: 48,
+                        ),
                         tooltip: context.watch<LocalizationService>().t(
                           'avatars.details.removeTooltip',
                         ),
@@ -1152,21 +1336,202 @@ class _FavoritesScreenState extends State<FavoritesScreen>
     );
   }
 
-  Widget _pager() {
-    final page = _favoritePage;
+  Widget _favoriteMenu({bool expanded = false}) {
+    final loc = context.watch<LocalizationService>();
+    final owner = _owner;
+    final labels = {
+      _FavoriteOption.all: loc.t('access.all'),
+      _FavoriteOption.privateOnly: loc.t('feed.private'),
+      _FavoriteOption.publicOnly: loc.t('feed.public'),
+      _FavoriteOption.ascending: 'A–Z',
+      _FavoriteOption.descending: 'Z–A',
+    };
+    return ValueListenableBuilder<_FavoriteView>(
+      valueListenable: _view,
+      builder: (context, view, _) {
+        final active = view.filter != _FavoriteOption.all || view.sort != null;
+        void select(_FavoriteOption choice) {
+          if (!mounted || owner != _owner || owner != currentOwnerLogin()) {
+            return;
+          }
+          final sort =
+              choice == _FavoriteOption.ascending ||
+              choice == _FavoriteOption.descending;
+          _choosing.value = false;
+          _view.value = sort
+              ? (filter: view.filter, sort: view.sort == choice ? null : choice)
+              : (filter: choice, sort: view.sort);
+        }
+
+        if (expanded) {
+          Widget choice(_FavoriteOption option, int flex) {
+            final selected = view.filter == option || view.sort == option;
+            return Expanded(
+              flex: flex,
+              child: TextButton(
+                onPressed: () => select(option),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  minimumSize: const Size(0, 40),
+                  foregroundColor: selected
+                      ? const Color(0xFFFFAFE9)
+                      : Colors.white,
+                  backgroundColor: selected
+                      ? const Color(0xFF372239)
+                      : Colors.transparent,
+                ),
+                child: Semantics(
+                  selected: selected,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      labels[option]!,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
+          return Row(
+            children: [
+              choice(_FavoriteOption.all, 5),
+              choice(_FavoriteOption.privateOnly, 6),
+              choice(_FavoriteOption.publicOnly, 9),
+              const SizedBox(
+                height: 22,
+                child: VerticalDivider(width: 8, color: Colors.white30),
+              ),
+              choice(_FavoriteOption.ascending, 5),
+              choice(_FavoriteOption.descending, 5),
+              IconButton(
+                tooltip: MaterialLocalizations.of(context).closeButtonTooltip,
+                icon: const Icon(Icons.close, size: 20),
+                onPressed: () => _choosing.value = false,
+              ),
+            ],
+          );
+        }
+
+        return InkWell(
+          key: const ValueKey('favorite-options'),
+          onTap: widget.browseOnly ? null : () => _choosing.value = true,
+          child: SizedBox(
+            height: 48,
+            child: Center(
+              child: Container(
+                constraints: const BoxConstraints(maxWidth: 96),
+                padding: const EdgeInsetsDirectional.fromSTEB(10, 5, 5, 5),
+                decoration: BoxDecoration(
+                  color: active
+                      ? const Color(0xFF372239)
+                      : const Color(0xFF202020),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          labels[view.filter]!,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      switch (view.sort) {
+                        _FavoriteOption.ascending => Icons.arrow_upward,
+                        _FavoriteOption.descending => Icons.arrow_downward,
+                        _ => Icons.expand_more,
+                      },
+                      size: 16,
+                      color: active ? const Color(0xFFFF98E8) : Colors.white70,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _visibilityBadge(bool published, {required bool compact}) {
+    final label = context.watch<LocalizationService>().t(
+      published ? 'feed.public' : 'feed.private',
+    );
+    final ink = published ? const Color(0xFFA0EDB3) : const Color(0xFFE0B5FF);
+    return Tooltip(
+      message: label,
+      excludeFromSemantics: true,
+      child: Semantics(
+        label: label,
+        excludeSemantics: true,
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 4),
+          constraints: const BoxConstraints(maxWidth: 84),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+          decoration: BoxDecoration(
+            color: ink.withValues(alpha: .1),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                published ? Icons.public : Icons.lock_outline,
+                color: ink,
+                size: 13,
+              ),
+              if (!compact) ...[
+                const SizedBox(width: 4),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      label,
+                      style: TextStyle(color: ink, fontSize: 11),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pager({
+    int? selectedPage,
+    int? selectedPages,
+    ValueChanged<int>? change,
+  }) {
+    final page = selectedPage ?? _favoritePage;
+    final pages = selectedPages ?? _favoritePages;
+    final go = change ?? _showPage;
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
         IconButton(
-          onPressed: page == 0 ? null : () => _showPage(page - 1),
+          visualDensity: VisualDensity.standard,
+          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+          onPressed: page == 0 ? null : () => go(page - 1),
           tooltip: MaterialLocalizations.of(context).previousPageTooltip,
           icon: const Icon(Icons.chevron_left),
         ),
-        Text('${page + 1} / $_favoritePages'),
+        Text('${page + 1} / $pages'),
         IconButton(
-          onPressed: page + 1 >= _favoritePages
-              ? null
-              : () => _showPage(page + 1),
+          visualDensity: VisualDensity.standard,
+          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+          onPressed: page + 1 >= pages ? null : () => go(page + 1),
           tooltip: MaterialLocalizations.of(context).nextPageTooltip,
           icon: const Icon(Icons.chevron_right),
         ),
@@ -1248,11 +1613,17 @@ class _FavoritesScreenState extends State<FavoritesScreen>
           context,
         ).showSnackBar(const SnackBar(content: Text('Aus Favoriten entfernt')));
       }
-    } catch (e) {
-      debugPrint('Fehler beim Entfernen: $e');
+    } catch (_) {
       if (mounted && owner == _owner && owner == currentOwnerLogin()) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Fehler: $e'), backgroundColor: Colors.red),
+          SnackBar(
+            content: Text(
+              context.read<LocalizationService>().t(
+                'avatars.details.deleteFailed',
+              ),
+            ),
+            backgroundColor: Colors.red,
+          ),
         );
       }
     } finally {
@@ -1260,6 +1631,166 @@ class _FavoritesScreenState extends State<FavoritesScreen>
         setState(() => _removing.remove(avatarId));
       }
     }
+  }
+}
+
+/// Exists only for an explicit multi-page selection. The unfiltered page and
+/// its saved position remain independent from the pages of the result set.
+class _FavoriteSelection extends StatefulWidget {
+  const _FavoriteSelection({
+    required this.owner,
+    required this.ids,
+    required this.view,
+    required this.confirmed,
+    required this.directory,
+    required this.builder,
+  });
+
+  final OwnerLogin owner;
+  final List<String> ids;
+  final _FavoriteView view;
+  final bool confirmed;
+  final PublicAvatarPages? directory;
+  final Widget Function(List<String>, int, int, ValueChanged<int>) builder;
+
+  @override
+  State<_FavoriteSelection> createState() => _FavoriteSelectionState();
+}
+
+class _FavoriteSelectionState extends State<_FavoriteSelection> {
+  int _page = 0;
+  late var _changes = PublicAvatarService.favoriteRevisions;
+  ({bool exists, String? revision})? _revision;
+  Future<Map<String, FavoriteLabel>>? _loading;
+  List<String> _missing = const [];
+  int _request = 0;
+  List<String>? _lastMatches;
+
+  @override
+  void didUpdateWidget(_FavoriteSelection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.view != widget.view) _page = 0;
+    final changed =
+        oldWidget.owner != widget.owner ||
+        !listEquals(oldWidget.ids, widget.ids);
+    if (changed || oldWidget.view != widget.view) _lastMatches = null;
+    if (changed || !widget.confirmed) {
+      _request++;
+      _loading = null;
+    }
+  }
+
+  Widget _retry() => Center(
+    child: IconButton(
+      tooltip: MaterialLocalizations.of(context).refreshIndicatorSemanticLabel,
+      icon: const Icon(Icons.refresh),
+      onPressed: () => setState(() {
+        _request++;
+        _loading = null;
+        _changes = PublicAvatarService.favoriteRevisions;
+      }),
+    ),
+  );
+
+  Widget _results(Map<String, FavoriteLabel> labels) {
+    final view = widget.view;
+    final ids = widget.ids
+        .where((id) => _matchesFavorite(view.filter, labels[id]?.published))
+        .toList();
+    if (view.sort != null) {
+      final names = {
+        for (final id in ids)
+          id: _favoriteName(
+            widget.owner,
+            id,
+            labels[id]?.published,
+            labels[id]?.name ?? 'Avatar',
+          ),
+      };
+      ids.sort(
+        (a, b) => _compareFavorites(view.sort, names[a]!, names[b]!, a, b),
+      );
+    }
+    if (widget.confirmed) _lastMatches = ids;
+    return _resultPage(ids);
+  }
+
+  Widget _resultPage(List<String> ids) {
+    const size = PublicAvatarService.favoritePageSize;
+    final pages = (ids.length + size - 1) ~/ size;
+    _page = pages == 0 ? 0 : _page.clamp(0, pages - 1);
+    return widget.builder(
+      ids.skip(_page * size).take(size).toList(),
+      _page,
+      pages,
+      (page) => setState(() => _page = page),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (currentOwnerLogin() != widget.owner) return const SizedBox.shrink();
+    // A reconnect can retain the result order, never the private labels.
+    if (!widget.confirmed && _lastMatches != null) {
+      return _resultPage(_lastMatches!);
+    }
+    final directory = widget.directory;
+    if (directory == null) return _resolve(const []);
+    return StreamBuilder<List<AvatarData>?>(
+      stream: directory.results,
+      initialData: directory.initialData,
+      builder: (_, snapshot) => _resolve(snapshot.data ?? const []),
+    );
+  }
+
+  Widget _resolve(List<AvatarData> rows) {
+    final wanted = widget.ids.toSet();
+    final known = {
+      for (final row in rows)
+        if (wanted.contains(row.id) &&
+            (row.isPublic == true ||
+                (widget.confirmed &&
+                    row.userId == widget.owner.uid &&
+                    row.isPublic == false)))
+          row.id: (published: row.isPublic == true, name: row.displayName),
+    };
+    final missing = wanted.difference(known.keys.toSet()).toList();
+    if (missing.isEmpty || !widget.confirmed) {
+      if (_loading != null) {
+        _request++;
+        _loading = null;
+      }
+      return _results(known);
+    }
+    const loading = Center(child: CircularProgressIndicator());
+    return StreamBuilder<({bool exists, String? revision})>(
+      stream: _changes,
+      builder: (_, edition) {
+        if (edition.hasError) return _retry();
+        if (!edition.hasData) return loading;
+        if (_loading == null ||
+            _revision != edition.data ||
+            !listEquals(_missing, missing)) {
+          final request = ++_request;
+          _revision = edition.data;
+          _missing = missing;
+          _loading = PublicAvatarService.favoriteLabels(
+            missing,
+            owner: widget.owner,
+            stillCurrent: () => mounted && _request == request,
+          );
+        }
+        return FutureBuilder<Map<String, FavoriteLabel>>(
+          key: ObjectKey(_loading),
+          future: _loading,
+          builder: (_, snapshot) {
+            if (snapshot.hasError) return _retry();
+            if (!snapshot.hasData) return loading;
+            return _results({...known, ...snapshot.requireData});
+          },
+        );
+      },
+    );
   }
 }
 

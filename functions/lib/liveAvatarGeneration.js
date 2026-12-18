@@ -64,7 +64,15 @@ function avatarAsset(value, avatarId, uid) {
 const stamp = () => admin.firestore.FieldValue.serverTimestamp();
 function recorded(receipt) {
     const agentId = receipt.get('agentId');
-    return { status: receipt.get('state'), ...(typeof agentId === 'string' && { agentId }) };
+    const status = receipt.get('state');
+    return { status, ...(status !== 'refunded' && typeof agentId === 'string' && { agentId }) };
+}
+// Re-read both records after a provider call, inside the transaction that
+// accepts its result. The avatar may still exist after erasure starts.
+async function settlementAvatar(tx, receipt) {
+    const db = receipt.ref.firestore, uid = receipt.ref.parent.parent.id;
+    const [avatar, erasure] = await tx.getAll(db.collection('avatars').doc(receipt.get('avatarId')), db.collection('accountErasures').doc(uid));
+    return !erasure.exists && avatar.get('userId') === uid && !avatar.get('deleting') ? avatar : null;
 }
 function expired(receipt, now) {
     var _a, _b;
@@ -87,15 +95,25 @@ function publishAvatar(tx, avatar, receipt) {
     const previous = (_b = current === null || current === void 0 ? void 0 : current.requestedAt) !== null && _b !== void 0 ? _b : current === null || current === void 0 ? void 0 : current.createdAt;
     if (!(previous === null || previous === void 0 ? void 0 : previous.toMillis) || previous.toMillis() <= version.toMillis()) {
         tx.update(avatar.ref, { liveAvatar: { agentId: receipt.get('agentId'), model: receipt.get('model'), createdAt: stamp(), requestedAt: version } });
+        return true;
     }
+    return false;
 }
 async function settleExpired(receipt, tx, now, avatar) {
+    var _a;
     if (expired(receipt, now))
         return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'handoff_expired');
     // Older clients published the model after a separate status write. Recover an interrupted handoff on replay.
-    if (receipt.get('state') === 'ready' && receipt.get('agentId') && !receipt.get('avatarPublished')) {
-        publishAvatar(tx, avatar, receipt);
-        tx.update(receipt.ref, { avatarPublished: true });
+    if (receipt.get('state') === 'ready' && receipt.get('agentId')) {
+        if (receipt.get('avatarPublished') === undefined) {
+            const applied = publishAvatar(tx, avatar, receipt);
+            tx.update(receipt.ref, { avatarPublished: applied });
+            if (applied)
+                return recorded(receipt);
+        }
+        if (((_a = avatar.get('liveAvatar')) === null || _a === void 0 ? void 0 : _a.agentId) !== receipt.get('agentId')) {
+            return { status: 'superseded' };
+        }
     }
     return recorded(receipt);
 }
@@ -146,6 +164,8 @@ exports.createPaidLiveAvatar = (0, https_1.onCall)(options, async ({ auth, data 
             return recorded(receipt);
         if (!agentId)
             return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'missing_provider_confirmation');
+        if (!await settlementAvatar(tx, receipt))
+            return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'avatar_unavailable');
         tx.update(payment, { state: 'submitted', agentId, submittedAt: stamp() });
         return { status: 'submitted', agentId };
     });
@@ -156,7 +176,7 @@ exports.getPaidLiveAvatarStatus = (0, https_1.onCall)(options, async ({ auth, da
     const db = admin.firestore();
     const payment = (0, serviceCredits_1.generationRef)(auth.uid, data === null || data === void 0 ? void 0 : data.requestId);
     const saved = await db.runTransaction(async (tx) => {
-        const avatar = await (0, serviceCredits_1.ownedAvatar)(tx, auth.uid, data === null || data === void 0 ? void 0 : data.avatarId);
+        const avatar = await (0, serviceCredits_1.ownedAvatar)(tx, auth.uid, data === null || data === void 0 ? void 0 : data.avatarId, 'status');
         const receipt = await tx.get(payment);
         if (!receipt.exists || receipt.get('avatarId') !== avatar.id)
             throw new https_1.HttpsError('not-found', 'Generation not found.');
@@ -180,52 +200,71 @@ async function finishSubmittedAvatar(payment, agentId) {
         return { status, agentId };
     return db.runTransaction(async (tx) => {
         const receipt = await tx.get(payment);
+        if (receipt.get('state') === 'ready') {
+            // Another poll may have finished during the provider request.
+            const avatar = await (0, serviceCredits_1.ownedAvatar)(tx, payment.parent.parent.id, receipt.get('avatarId'), 'status');
+            return settleExpired(receipt, tx, Date.now(), avatar);
+        }
         if (receipt.get('state') !== 'submitted' || receipt.get('agentId') !== agentId)
             return recorded(receipt);
         if (expired(receipt, Date.now()))
             return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'confirmation_expired');
         if (status === 'failed')
             return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'provider_failed');
-        const avatar = await tx.get(db.collection('avatars').doc(receipt.get('avatarId')));
-        if (!avatar.exists || avatar.get('deleting') || avatar.get('userId') !== payment.parent.parent.id) {
+        const avatar = await settlementAvatar(tx, receipt);
+        if (!avatar)
             return (0, serviceCredits_1.refundLiveAvatar)(tx, receipt, 'avatar_unavailable');
-        }
-        publishAvatar(tx, avatar, receipt);
-        tx.update(payment, { state: 'ready', avatarPublished: true, readyAt: stamp() });
-        return { status, agentId };
+        const applied = publishAvatar(tx, avatar, receipt);
+        tx.update(payment, { state: 'ready', avatarPublished: applied, readyAt: stamp() });
+        return applied ? { status, agentId } : { status: 'superseded' };
     });
 }
-// Payments also settle when the client never reopens the screen.
-async function reconcileLiveAvatarPayments(now) {
+// Settle expired orders independently of slow BitHuman status calls. Each pass
+// resumes after the last completed group if it approaches the 300 s deadline.
+async function reconcileLiveAvatarPayments(now, clock = Date.now) {
     const db = admin.firestore();
-    const query = db.collectionGroup('requests').where('state', 'in', ['paid', 'submitting', 'submitted', 'trainingRunning'])
-        .orderBy(admin.firestore.FieldPath.documentId()).limit(100);
-    let cursor;
+    const started = clock();
+    const stalled = [];
     let failure;
-    do {
-        const page = await (cursor ? query.startAfter(cursor) : query).get();
+    for (const phase of ['settle', 'poll']) {
+        const deadline = started + (phase === 'settle' ? 210000 : 250000);
+        const checkpoint = db.collection('paymentReconciliation').doc(phase);
+        const saved = await checkpoint.get();
+        const initial = saved.get('after');
+        let after = initial;
+        const states = phase === 'poll' ? ['submitted'] : ['paid', 'submitting', 'submitted', 'trainingRunning'];
+        const query = db.collectionGroup('requests').where('state', 'in', states)
+            .orderBy(admin.firestore.FieldPath.documentId()).limit(100);
         const processCandidate = async (candidate) => {
             const parts = candidate.ref.path.split('/');
             if (parts.length !== 4)
                 return;
             try {
+                const checkAt = now + (clock() - started);
                 if (parts[0] === 'avatarTrainingPayments') {
-                    if (candidate.get('state') === 'trainingRunning')
-                        await (0, avatarTraining_1.reconcileTraining)(candidate, now);
+                    if (phase === 'settle' && (0, avatarTraining_1.stalledDynamicsDispatch)(candidate, checkAt))
+                        stalled.push(candidate);
+                    else if (candidate.get('state') === 'trainingRunning')
+                        await (0, avatarTraining_1.reconcileTraining)(candidate, checkAt);
                     return;
                 }
                 if (parts[0] !== 'liveAvatarPayments')
                     return;
-                if (candidate.get('state') === 'submitted' && !expired(candidate, now)) {
-                    await finishSubmittedAvatar(candidate.ref, candidate.get('agentId'));
+                const erasure = db.collection('accountErasures').doc(parts[1]);
+                if (!expired(candidate, checkAt) && !(await erasure.get()).exists) {
+                    if (phase === 'poll' && candidate.get('agentId')) {
+                        await finishSubmittedAvatar(candidate.ref, candidate.get('agentId'));
+                    }
                     return;
                 }
-                if (!expired(candidate, now))
-                    return;
                 await db.runTransaction(async (tx) => {
                     const current = await tx.get(candidate.ref);
-                    if (current.exists && expired(current, now))
+                    if (!['paid', 'submitting', 'submitted'].includes(current.get('state')))
+                        return;
+                    if (expired(current, checkAt))
                         await (0, serviceCredits_1.refundLiveAvatar)(tx, current, 'handoff_expired');
+                    else if ((await tx.get(erasure)).exists)
+                        await (0, serviceCredits_1.refundLiveAvatar)(tx, current, 'avatar_unavailable');
                 });
             }
             catch (error) {
@@ -233,11 +272,42 @@ async function reconcileLiveAvatarPayments(now) {
                 failure = error;
             }
         };
-        for (let i = 0; i < page.docs.length; i += 8) {
-            await Promise.all(page.docs.slice(i, i + 8).map(processCandidate));
+        // Keep external retries out of the refund pass without scanning all
+        // training orders a second time.
+        if (phase === 'poll') {
+            for (let i = 0; i < stalled.length && clock() < deadline; i += 8) {
+                await Promise.all(stalled.slice(i, i + 8).map(processCandidate));
+            }
         }
-        cursor = page.size === 100 ? page.docs[page.size - 1] : undefined;
-    } while (cursor);
+        while (clock() < deadline) {
+            const page = await (after ? query.startAfter(db.doc(after)) : query).get();
+            let done = 0;
+            while (done < page.size && clock() < deadline) {
+                const batch = page.docs.slice(done, done + 8);
+                await Promise.all(batch.map(processCandidate));
+                done += batch.length;
+                after = batch[batch.length - 1].ref.path;
+            }
+            if (done !== page.size)
+                break;
+            if (page.size < 100) {
+                after = undefined;
+                break;
+            }
+        }
+        if (after !== initial) {
+            await db.runTransaction(async (tx) => {
+                const current = await tx.get(checkpoint);
+                // A late invocation must not replace a more recent checkpoint.
+                if (current.exists === saved.exists && (!saved.exists || current.updateTime.isEqual(saved.updateTime))) {
+                    if (after)
+                        tx.set(checkpoint, { after });
+                    else
+                        tx.delete(checkpoint);
+                }
+            });
+        }
+    }
     if (failure)
         throw failure;
 }

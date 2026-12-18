@@ -817,6 +817,46 @@ test('campaign media charge 19 community credits or the cash price with a 50-cen
   assert.equal((await settlement.ref.get()).get('processingChange')??0,0);
 });
 
+test('campaign checkout rejects an account switch before starting any payment or claim',async()=>{
+  const {campaignMediaCheckout}=require('../lib/campaignCart');
+  for(const action of ['start','basketQuote','basketStart','claim','library','basketNext']){
+    const data={action,source:'campaign',expectedBuyer:'first'};
+    await assert.rejects(campaignMediaCheckout.run(data,{auth:{uid:'second'}}),{code:'permission-denied'});
+    await assert.rejects(campaignMediaCheckout.run(data,{}),{code:'permission-denied'});
+    await assert.rejects(campaignMediaCheckout.run({...data,expectedBuyer:null},{auth:{uid:'second'}}),{code:'permission-denied'});
+  }
+});
+
+test('campaign library pages through overlapping ownership, empty pages and verified guest receipts',async t=>{
+  const {campaignMediaCheckout}=require('../lib/campaignCart');
+  const uid=randomUUID(),email=uid+'@example.invalid',emailKey=mediaKey(['checkout-email',email]);
+  const user={uid,email,emailVerified:true};
+  t.mock.method(admin.auth(),'getUser',async id=>{assert.equal(id,uid);return user;});
+  const batch=db.batch(),ids=[],prefix=mediaKey([uid]).slice(0,60);
+  for(let i=0;i<54;i++){
+    const key=prefix+i.toString(16).padStart(4,'0');
+    const paid=i>=25,owner=i<50?{uid,claimedBy:uid}:i===50?{claimedBy:randomUUID()}:{};
+    batch.set(db.doc('campaignMediaOrders/'+key),{...owner,emailKey,state:paid?'paid':'expired',
+      lines:i<50?[{mediaName:'file'}]:[],method:'credits'});
+    if(paid&&i!==50)ids.push(key);
+  }
+  await batch.commit();
+  const load=after=>campaignMediaCheckout.run({action:'library',after,expectedBuyer:uid},{auth:{uid}});
+  await assert.rejects(load('../bad'),/Seite/);
+  const first=await load();
+  assert.deepEqual(first.orders,[]);assert.ok(first.after);
+  const second=await load(first.after);
+  assert.equal(second.orders.length,25);assert.ok(second.after);
+  user.emailVerified=false;
+  assert.deepEqual(await load(second.after),{orders:[],after:null});
+  user.emailVerified=true;
+  const last=await load(second.after);
+  assert.equal(last.after,null);
+  assert.deepEqual([...second.orders,...last.orders].map(o=>o.order),ids);
+  assert.deepEqual(await load(second.after),last);
+  assert.equal((await db.doc('campaignMediaOrders/'+ids.at(-1)).get()).get('claimedBy'),uid);
+});
+
 test('each published position is a separately billable and downloadable product even with repeated files',async t=>{
   const storageHost=process.env.FIREBASE_STORAGE_EMULATOR_HOST;
   if(!storageHost)return t.skip('Storage emulator required.');
@@ -829,6 +869,7 @@ test('each published position is a separately billable and downloadable product 
   const {localMediaSeller,localMediaStripe}=require('./localMediaStripe.cjs');
   const owner=randomUUID(),buyer=randomUUID(),guest=randomUUID(),avatar=db.collection('avatars').doc();
   const campaign=db.collection('ownerCampaigns').doc(),bucket=admin.storage().bucket(),stripe=localMediaStripe(),seller=localMediaSeller();
+  t.mock.method(require('../lib/config'),'activeProjectId',()=> 'demo-hauau-campaigns');
   const b=db.batch();
   b.set(avatar,{userId:owner,isPublic:true});
   b.set(db.doc('users/'+owner),{...seller,walletVersion:2,credits:0});
@@ -853,8 +894,8 @@ test('each published position is a separately billable and downloadable product 
   const entries=publicPage.items.map(i=>({...i,amount:i.cents,expectedCredits:i.creditPriceEurCents,
     sellerRevision:i.sellerDisclosure.revision,deliveryConsent:'digital-media-v1'}));
   assert.deepEqual(entries.map(i=>[i.position,i.version]),lineup.map((item,i)=>[i+1,item.version]));
-  const start=(uid,method,items,requestId=randomUUID(),confirmRepeat=false)=>startCampaignCart(uid,
-    {campaignId:campaign.id,requestId,items,method,confirmRepeat,expectedTotal:items.reduce((sum,item)=>sum+item.amount,0)},stripe.client);
+  const start=(uid,method,items,requestId=randomUUID(),extra={})=>startCampaignCart(uid,
+    {campaignId:campaign.id,requestId,items,method,...extra,expectedTotal:items.reduce((sum,item)=>sum+item.amount,0)},stripe.client);
   await assert.rejects(start(buyer,'credits',[entries[0],entries[0]]),/mehrfach/);
   await assert.rejects(start(buyer,'credits',[entries[0],{...entries[1],position:undefined}]),/Platzzuordnung/);
   await assert.rejects(start(buyer,'credits',[{...entries[0],position:3}]),/Platz/);
@@ -905,8 +946,50 @@ test('each published position is a separately billable and downloadable product 
   await settleCampaignCart(memberSession,stripe.adapter,true);
   await settleCampaignCart(memberSession,stripe.adapter,true);
   await checkGrants(member,[3,4],memberCart.order,[4,3]);
-  const repeats=await start(buyer,'credits',[entries[1]],randomUUID(),true);
+  async function challenges(pending,positions,currency,unit){
+    let lines;
+    await assert.rejects(pending,error=>{
+      lines=error.details?.lines;
+      return error.details?.reason==='recent_purchase';
+    });
+    assert.deepEqual(lines.map(l=>l.position),positions);
+    for(const l of lines){
+      assert.equal(l.currency,currency);assert.equal(l.unit,unit);assert.ok(l.paidAt>0);
+      assert.equal(l.version,entries[l.position-1].version);
+    }
+    return lines.map(l=>l.confirmation);
+  }
+  const retry=randomUUID(),again=entries.slice(0,2);
+  const confirmations=await challenges(start(buyer,'credits',again,retry,{confirmRepeat:true}),[1,2],'credits',19);
+  assert.notEqual(confirmations[0],confirmations[1]);
+  await challenges(start(buyer,'credits',again,retry,{repeatConfirmations:confirmations.slice(0,1)}),[2],'credits',19);
+  const another=randomUUID(),single=[entries[1]];
+  const singleConsent=await challenges(start(buyer,'credits',single,another,{repeatConfirmations:[confirmations[1]]}),[2],'credits',19);
+  const repeats=await start(buyer,'credits',single,another,{repeatConfirmations:singleConsent});
+  assert.deepEqual(await start(buyer,'credits',single,another),repeats);
   await checkGrants(buyer,[2],repeats.order,[7]);
+  const refreshed=await challenges(start(buyer,'credits',again,retry,{repeatConfirmations:confirmations}),[1,2],'credits',19);
+  assert.notEqual(refreshed[0],confirmations[0]);
+  assert.equal((await db.doc('users/'+buyer).get()).get('credits'),155);
+  const {checkoutBasket}=require('../lib/mediaCheckoutBasket');
+  const plan={source:'campaign',campaignId:campaign.id,action:'basketStart',items:again,requestId:randomUUID(),expectedTotals:{eur:58}};
+  const basket=(uid,data)=>checkoutBasket(uid,data,stripe.client,'local',undefined,startCampaignCart);
+  const proof=await challenges(basket(buyer,{...plan,confirmRepeat:true}),[1,2],'eur',29);
+  await challenges(basket(buyer,{...plan,repeatConfirmations:[proof[1]]}),[1],'eur',29);
+  const paidBefore=stripe.sessions.size;
+  const open=await basket(buyer,{...plan,repeatConfirmations:proof});
+  assert.equal(open.state,'open');
+  assert.deepEqual(await basket(buyer,plan),open);
+  const guestPlan={...plan,requestId:randomUUID(),resumeToken:mediaKey([randomUUID()])};
+  const guestBasket=await basket(undefined,guestPlan);
+  assert.deepEqual(await basket(undefined,guestPlan),guestBasket);
+  const {campaignMediaCheckout}=require('../lib/campaignCart');
+  t.mock.method(require('../lib/mediaCheckout'),'getMediaStripe',()=>stripe.adapter);
+  const rawRequest={ip:'local',get:()=>undefined};
+  assert.deepEqual(await campaignMediaCheckout.run({...plan,expectedBuyer:buyer},{auth:{uid:buyer,token:{}},rawRequest}),open);
+  const anonymous={uid:randomUUID(),token:{firebase:{sign_in_provider:'anonymous'}}};
+  assert.deepEqual(await campaignMediaCheckout.run({...guestPlan,expectedBuyer:null},{auth:anonymous,rawRequest}),guestBasket);
+  assert.equal(stripe.sessions.size,paidBefore+2);
   for(const index of [0,1]){
     const args={order:card.order,index};
     const {attempt}=await campaignFile(guest,{...args,action:'begin'});

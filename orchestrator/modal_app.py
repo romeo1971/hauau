@@ -4,7 +4,7 @@ import modal
 # Image: Python ASGI + optional Node sources copied (nicht benötigt zur Laufzeit)
 image = (
     modal.Image.debian_slim()
-    .apt_install("bash")
+    .apt_install("bash", "ffmpeg")  # Decode one MP3 synthesis for LiveKit/LivePortrait.
     .pip_install(
         "fastapi",
         "uvicorn",
@@ -42,26 +42,10 @@ def asgi():
     return fastapi_app
 
 
-@app.function(
-    secrets=[
-        modal.Secret.from_name("lipsync-eleven"),
-        modal.Secret.from_name("liveportrait-ws"),
-        modal.Secret.from_name("livekit-cloud"),
-    ]
-)
+@app.function()
 @modal.fastapi_endpoint(method="GET")
 def check_secrets():
-    """Debug: Check loaded secrets"""
-    import os
-    return {
-        "app": "lipsync-orchestrator",
-        "secrets": {
-            "livekit_url": os.getenv("LIVEKIT_URL", "NOT SET")[:30] + "..." if os.getenv("LIVEKIT_URL") else "NOT SET",
-            "livekit_api_key": os.getenv("LIVEKIT_API_KEY", "NOT SET")[:10] + "..." if os.getenv("LIVEKIT_API_KEY") else "NOT SET",
-            "livekit_api_secret": "***" if os.getenv("LIVEKIT_API_SECRET") else "NOT SET",
-            "elevenlabs_api_key": "***" if os.getenv("ELEVENLABS_API_KEY") else "NOT SET",
-            "liveportrait_ws_url": os.getenv("LIVEPORTRAIT_WS_URL", "NOT SET")[:50] + "..." if os.getenv("LIVEPORTRAIT_WS_URL") else "NOT SET",
-        }
-    }
+    """Public liveness only. No configuration or credential hints."""
+    return {"app": "lipsync-orchestrator", "status": "ok"}
 
 # Force rebuild: 2025-10-20 14:05 - Updated ELEVENLABS_API_KEY

@@ -82,16 +82,26 @@ async function digest(parts) {
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
   return Array.from(hash,b => b.toString(16).padStart(2,'0')).join('');
 }
+// Only overlap a new Storage read with the live snapshots. A path from a
+// previous worker carries no profile, generation or authorization.
+async function warmOwnerMetadata(app,prior,id,key,path,current) {
+  let ref;
+  if (prior?.key === key) ref = prior.ref;
+  else {
+    if (typeof path !== 'string' || !path.startsWith('avatars/'+id+'/') ||
+        path.split('/').some(part => !part || part === '.' || part === '..') ||
+        await digest([path]) !== key || !current()) return null;
+    ref = app.storage().ref(path);
+    if (ref.fullPath !== path || ref.bucket !== app.options.storageBucket) return null;
+  }
+  if (!current()) return null;
+  return {ref,metadata:await ref.getMetadata().catch(() => null)};
+}
 // Owner reads use the existing Firestore and Storage owner rules. A browser
 // marker only selects this route. It cannot grant access to a cached file.
-async function ownerGallery(app,watches,uid,id,version,key,generation,ownerReads) {
-  // A file reference can start a fresh metadata read. It never grants access.
-  const prior = watches.lastFile;
-  const warm = prior?.key === key;
-  const [[avatar,user],priorMetadata] = await Promise.all([
-    ownerReads,
-    warm ? prior.ref.getMetadata().catch(() => null) : null
-  ]);
+async function ownerGallery(app,watches,uid,id,version,key,generation,ownerReads,path,current) {
+  const warm = warmOwnerMetadata(app,watches.lastFile,id,key,path,current).catch(() => null);
+  const [avatar,user] = await ownerReads;
   if (!avatar || !user?.data()) return null;
   const row = avatar.data();
   if (avatar.metadata.fromCache || avatar.metadata.hasPendingWrites || !row ||
@@ -109,16 +119,19 @@ async function ownerGallery(app,watches,uid,id,version,key,generation,ownerReads
     if (itemKey === key) selected = ref;
   }
   if (!selected) return null;
+  const prior = await warm;
+  if (!current()) return null;
   const [metadata, ownerPortraitRevision] = await Promise.all([
-    priorMetadata && prior.ref.fullPath === selected.fullPath ? priorMetadata : selected.getMetadata(),
+    prior && prior.ref.bucket === selected.bucket && prior.ref.fullPath === selected.fullPath
+      ? prior.metadata : selected.getMetadata(),
     portrait ? digest([id,portrait]) : null
   ]);
-  if (String(metadata.generation) !== generation || user.metadata.fromCache || user.metadata.hasPendingWrites) return null;
-  watches.lastFile = {key,ref:selected};
+  if (!metadata || String(metadata.generation) !== generation || user.metadata.fromCache || user.metadata.hasPendingWrites) return null;
   const favorites = user.data()?.favoriteAvatarIds;
-  return {state:'granted',isOwner:true,version,media,confirmedKey:key,generation,ownerPortraitRevision,
+  const profile = {state:'granted',isOwner:true,version,media,confirmedKey:key,generation,ownerPortraitRevision,
     name:row.nickname || row.firstName || 'Avatar',bio:row.shortBio || '',greeting:row.greetingText || '',
     favorite:Array.isArray(favorites) && favorites.includes(id)};
+  return {profile,ref:selected};
 }
 self.hauauGalleryAuthorization = ({scope,options,sdk}) => {
   const [project,uid,login,id,version] = JSON.parse(scope);
@@ -135,7 +148,7 @@ self.hauauGalleryAuthorization = ({scope,options,sdk}) => {
   });
   const matches = user => user && !user.isAnonymous && user.uid === uid &&
     Date.parse(user.metadata.lastSignInTime) === login;
-  let serial = 0, subscriptions = [], held;
+  let serial = 0, subscriptions = [], held, activeOwnerKey;
   function warm() {
     if (held && ownerWatches.get(scope) === held) return held;
     held?.release();
@@ -145,6 +158,7 @@ self.hauauGalleryAuthorization = ({scope,options,sdk}) => {
   }
   function end() {
     ++serial;
+    activeOwnerKey = null;
     for (const unsubscribe of subscriptions) unsubscribe();
     subscriptions = [];
     held?.release();
@@ -155,7 +169,13 @@ self.hauauGalleryAuthorization = ({scope,options,sdk}) => {
     end();
     shared?.close();
   }
-  return {end, clear, warm, async resume(key,generation,send,neighbor = false,ownerHint = false, home = false) {
+  function ownerPath(key) {
+    if (!key || key !== activeOwnerKey || !held || ownerWatches.get(scope) !== held ||
+        !matches(auth.currentUser) || held.lastFile?.key !== key) return null;
+    return held.lastFile.ref.fullPath;
+  }
+  return {end, clear, warm, ownerPath,
+  async resume(key,generation,send,neighbor = false,ownerHint = false, home = false, path = null) {
     end();
     const live = ownerHint ? warm() : null;
     const turn = serial;
@@ -166,7 +186,7 @@ self.hauauGalleryAuthorization = ({scope,options,sdk}) => {
       if (!matches(auth.currentUser)) return deny();
       if (!live) subscriptions.push(auth.onAuthStateChanged(user => { if (!matches(user)) deny(); }));
       const feed = db.collection('avatars').doc(id);
-      let profile, member, revision, sourceRevision, ownerFavorite, ownerPortrait, emitted = false;
+      let profile, selected, member, revision, sourceRevision, ownerFavorite, ownerPortrait, emitted = false;
       const needsMembership = () => profile.isOwner !== true && profile.passwordless !== true;
       function publish() {
         if (turn !== serial || !profile || emitted || ((neighbor || ownerHint) && (!member || !revision))) return;
@@ -177,6 +197,10 @@ self.hauauGalleryAuthorization = ({scope,options,sdk}) => {
         if (!matches(auth.currentUser) || member?.blocked || (revision && revision !== version) ||
             (member && needsMembership() && (!member.joined || member.version !== version))) return deny();
         emitted = true;
+        if (selected && profile.isOwner) {
+          live.lastFile = {key,ref:selected};
+          activeOwnerKey = key;
+        }
         if ((profile.isOwner || home) && ownerFavorite !== undefined) profile.favorite = ownerFavorite;
         send(profile,sourceRevision);
       }
@@ -247,7 +271,11 @@ self.hauauGalleryAuthorization = ({scope,options,sdk}) => {
               resolve(snapshot);
             });
           })));
-          profile = await ownerGallery(galleryApp,live,uid,id,version,key,generation,ownerReads);
+          const hint = home && neighbor && ownerHint === true ? path : null;
+          const owner = await ownerGallery(galleryApp,live,uid,id,version,key,generation,ownerReads,hint,
+            () => turn === serial && matches(auth.currentUser));
+          profile = owner?.profile;
+          selected = owner?.ref;
         } catch (_) { /* Unsupported legacy URLs still use the server gallery. */ }
         if (turn !== serial) return;
       }

@@ -17,6 +17,7 @@ class DynamicsExpansionTile extends StatelessWidget {
   final String? heroAudioUrl;
   final Future<void> Function(String model)? onGenerateLiveAvatar;
   final bool isGeneratingLiveAvatar;
+  final int liveAvatarCredits;
   final String? liveAvatarAgentId;
 
   // Dynamics State
@@ -73,6 +74,7 @@ class DynamicsExpansionTile extends StatelessWidget {
     this.heroAudioUrl,
     this.onGenerateLiveAvatar,
     this.isGeneratingLiveAvatar = false,
+    required this.liveAvatarCredits,
     this.liveAvatarAgentId,
     required this.dynamicsData,
     required this.drivingMultipliers,
@@ -394,7 +396,7 @@ class DynamicsExpansionTile extends StatelessWidget {
                 selectedVideoUrl: hasHeroVideo ? heroVideoUrl : null,
                 heroVideoTooLong: heroVideoTooLong,
                 isGenerating: generatingDynamics.contains(id),
-                timeRemaining: dynamicsTimeRemaining[id] ?? 0,
+                timeRemaining: dynamicsTimeRemaining[id] ?? -1,
                 drivingMultiplier: drivingMultipliers[id] ?? 0.41,
                 animationScale: animationScales[id] ?? 1.7,
                 sourceMaxDim: sourceMaxDims[id] ?? 2048,
@@ -441,7 +443,7 @@ class DynamicsExpansionTile extends StatelessWidget {
                 onGenerate: onGenerateLiveAvatar,
                 isGenerating: isGeneratingLiveAvatar,
                 agentId: liveAvatarAgentId,
-                costCredits: 25,
+                costCredits: liveAvatarCredits,
               ),
             ),
 

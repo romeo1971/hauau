@@ -56,7 +56,7 @@ case "$cmd" in
     cd "$ROOT_DIR"
     preview_dir=build/web-preview
     sh scripts/build_web_release.sh "$preview_dir" -t lib/main.dart --dart-define=HAUAU_GRAVITY_TEST_ADS=true
-    exec python3 -m http.server 8080 --bind 127.0.0.1 --directory "$preview_dir" ;;
+    exec python3 scripts/preview_web.py ;;
   run:macos)
     (cd "$ROOT_DIR" && flutter run -d macos) ;;
   run:ios)

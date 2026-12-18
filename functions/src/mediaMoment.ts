@@ -127,7 +127,27 @@ export function invoicePreviewPath(uid: string, momentId: string, asset: Purchas
   return undefined;
 }
 
-export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReference, uid: string, asset: PurchasedAsset, stagedOrder?: string) {
+// A damaged buyer file is never overwritten or accepted as purchase proof.
+// The copied GCS generation is pinned, and retries use the same protected path.
+export async function recoverPurchasedCopy(source:string, target:string, original:FileMetadata, name:string) {
+  const file=await copyOnce(source,target,name.replace(/[\x00-\x1f/"\\]/g,'_'),original);
+  const [meta]=await file.getMetadata();
+  if (!meta.generation || !original.crc32c || original.crc32c!==meta.crc32c ||
+      Number(original.size)!==Number(meta.size) || original.md5Hash && original.md5Hash!==meta.md5Hash) {
+    throw Error('Recovered buyer copy differs from original');
+  }
+  return {meta,url:buyerDownloadUrl(file.bucket.name,file.name,meta)};
+}
+
+function buyerDownloadUrl(bucket:string,path:string,meta:FileMetadata) {
+  const token=String(meta.metadata?.firebaseStorageDownloadTokens ?? '').split(',')[0];
+  if (!token) throw new Error('Missing download token on purchased copy');
+  const host=process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
+  return `${host}/v0/b/${bucket}/o/${encodeURIComponent(path)}?alt=media&token=${encodeURIComponent(token)}`;
+}
+
+export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReference, uid: string, asset: PurchasedAsset, stagedOrder?: string,
+    verifiedOriginal?: FileMetadata) {
   let downloadPage:string|undefined;
   async function copy(url: string, filename: string, slot: 'original' | 'thumbnail') {
     const path = sourcePath(asset, url);
@@ -137,7 +157,8 @@ export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReferenc
     const destinationPath = buyerCopyPath(uid, ref.id, asset, filename, slot, stagedOrder);
     let file;
     try {
-      file = await copyOnce(source, destinationPath, safeName);
+      file = await copyOnce(source, destinationPath, safeName,
+        slot === 'original' && !stagedOrder ? verifiedOriginal : undefined);
     } catch (error) {
       // After successful delivery the staging copy is released. A later repair
       // may use the seller's object only if it is the exact purchased generation.
@@ -150,6 +171,12 @@ export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReferenc
       file = await copyOnce(path, destinationPath, safeName, current);
     }
     const [destination] = await file.getMetadata();
+    if (slot === 'original' && verifiedOriginal &&
+        (!verifiedOriginal.crc32c || verifiedOriginal.crc32c !== destination.crc32c ||
+        Number(verifiedOriginal.size) !== Number(destination.size) ||
+        verifiedOriginal.md5Hash && verifiedOriginal.md5Hash !== destination.md5Hash)) {
+      throw Error('Historical original and buyer copy differ');
+    }
     if(slot==='original'&&stagedOrder&&(asset.price>0 || asset.paymentMethod==='ghost')){
       const original=await file.bucket.file(source).getMetadata().then(([m])=>m).catch(async error=>{
         if(Number((error as {code?:number}).code)!==404)throw error;
@@ -162,10 +189,7 @@ export async function copyPurchasedAsset(ref: FirebaseFirestore.DocumentReferenc
         throw Error('Kaufkopie weicht vom bestätigten Original ab.');
       downloadPage=libraryPage(await registerLibraryOriginal(uid,ref.id,file.name,destination,filename,'checkout_original'));
     }
-    const token = String(destination.metadata?.firebaseStorageDownloadTokens ?? '').split(',')[0];
-    if (!token) throw new Error('Missing download token on purchased copy');
-    const host = process.env.STORAGE_EMULATOR_HOST || 'https://firebasestorage.googleapis.com';
-    return `${host}/v0/b/${file.bucket.name}/o/${encodeURIComponent(file.name)}?alt=media&token=${encodeURIComponent(token)}`;
+    return buyerDownloadUrl(file.bucket.name,file.name,destination);
   }
   const storedUrl = await copy(asset.mediaUrl, asset.mediaName, 'original');
   const thumbUrl = asset.thumbUrl ? await copy(asset.thumbUrl, 'thumbnail', 'thumbnail').catch(() => asset.thumbUrl) : null;

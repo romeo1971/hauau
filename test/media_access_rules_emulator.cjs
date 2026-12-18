@@ -66,23 +66,23 @@ async function storageStatus(user, method, path, query = '') {
   const response = await fetch(storageBase+'/'+encodeURIComponent(path)+query, {method,headers:authHeaders(user)});
   return response.status;
 }
-async function uploadStatus(user, path, custom = {}, bytes = 'local image bytes') {
+async function uploadStatus(user, path, custom = {}, bytes = 'local image bytes', contentType = 'image/jpeg') {
   const boundary = 'hauau-local-upload';
-  const metadata = JSON.stringify({name:path, contentType:'image/jpeg', metadata:custom});
-  const body = '--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+metadata+
-    '\r\n--'+boundary+'\r\nContent-Type: image/jpeg\r\n\r\n'+bytes+'\r\n--'+boundary+'--\r\n';
+  const metadata = JSON.stringify({name:path, contentType, metadata:custom});
+  const body = Buffer.concat([Buffer.from('--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+metadata+
+    '\r\n--'+boundary+'\r\nContent-Type: '+contentType+'\r\n\r\n'),Buffer.from(bytes),Buffer.from('\r\n--'+boundary+'--\r\n')]);
   const response = await fetch('http://'+process.env.FIREBASE_STORAGE_EMULATOR_HOST+'/v0/b/'+storage.name+'/o?name='+encodeURIComponent(path),
-    {method:'POST',headers:{authorization:'Firebase '+user.token,'x-goog-upload-protocol':'multipart',
+    {method:'POST',headers:{...authHeaders(user),'x-goog-upload-protocol':'multipart',
       'content-type':'multipart/related; boundary='+boundary},body});
   return response.status;
 }
 // Emulator tests run the same reservation and finalization hooks as a real owner upload.
-async function ownerUpload(path, markers = {}, body = 'local image bytes') {
+async function ownerUpload(path, markers = {}, body = 'local image bytes', contentType = 'image/jpeg') {
   const {reserveOwnerStorage,ownerObjectFinalized}=local('./lib/ownerStorage');
   const permit=await reserveOwnerStorage.run({auth:{uid:owner.uid},data:{
     path,size:Buffer.byteLength(body), ...(markers.mediaRevision && {revision:markers.mediaRevision}),
     ...(markers.mediaId && {mediaId:markers.mediaId})}});
-  const result=await uploadStatus(owner,path,{...markers,storageOwner:owner.uid,storageKey:permit.key,storageToken:permit.token},body);
+  const result=await uploadStatus(owner,path,{...markers,storageOwner:owner.uid,storageKey:permit.key,storageToken:permit.token},body,contentType);
   if(result===200){
     const [stored]=await storage.file(path).getMetadata();
     await ownerObjectFinalized.run({data:stored});
@@ -158,24 +158,152 @@ test('only registered members can read visible avatar comments', async () => {
   assert.equal(await status(member,'GET',thread.path),403);
 });
 
+test('private voice upload needs a reservation and the same owner to finish after a retry', async()=>{
+  const root=db.collection('avatars').doc();
+  await root.set({id:root.id,userId:owner.uid,isPublic:true});
+  const bytes=local('./test/music_rights_fixture.cjs').silentWav(1000);
+  const digest=require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+  const path=root.path+'/audio/sample_'+digest+'.wav', markers={voiceSample:digest};
+  assert.equal(await uploadStatus(owner,path,markers,bytes,'audio/wav'),403);
+  assert.equal(await ownerUpload(path,markers,bytes,'audio/wav'),200);
+  const [stored]=await storage.file(path).getMetadata();
+  assert.equal(stored.metadata.storageOwner,owner.uid);
+  assert.equal(stored.metadata.voiceSample,digest);
+  const url='gs://'+storage.name+'/'+path, sample={stringValue:url}, urls={arrayValue:{values:[sample]}};
+  const info=restFields({generation:String(stored.generation),size:bytes.length,name:'local.wav'});
+  const voice={candidates:urls,activeUrl:sample,sampleInfo:{mapValue:{fields:{[digest]:{mapValue:{fields:info}}}}}};
+  const fields={audioUrls:urls,training:{mapValue:{fields:{voice:{mapValue:{fields:voice}}}}},
+    updatedAt:{integerValue:String(Date.now())}};
+  const commit=user=>fetch(base.slice(0,-1)+':commit',{method:'POST',headers:{'content-type':'application/json',
+    ...(user && {authorization:'Bearer '+user.token})},body:JSON.stringify({writes:[
+      {update:{name:restName(root.path),fields},updateMask:{fieldPaths:['audioUrls','training.voice','updatedAt']}},
+    ]})});
+  for(const viewer of [null,reader]){
+    assert.equal((await commit(viewer)).status,403);
+    assert.equal(await storageStatus(viewer,'GET',path),403);
+    assert.equal(await status(viewer,'GET',root.path),403);
+    assert.equal((await root.get()).get('audioUrls'),undefined);
+  }
+  for(let attempt=0;attempt<2;attempt++){
+    assert.equal(await storageStatus(owner,'GET',path),200);
+    assert.equal((await commit(owner)).status,200);
+    assert.deepEqual((await root.get()).get('audioUrls'),[url]);
+    assert.equal((await root.collection('audios').get()).size,0);
+  }
+  assert.equal((await storage.getFiles({prefix:root.path+'/audio/'}))[0].length,1);
+  assert.equal(await storageStatus(owner,'DELETE',path),204);
+  await local('./lib/ownerStorage').ownerObjectDeleted.run({data:stored});
+});
+
+test('social account documents stay private even if connected while canonical links follow the live grant', async()=>{
+  const {avatarAccess,assertCanParticipate}=local('./lib/avatarAccess');
+  const root=db.collection('avatars').doc(), raw=root.collection('social_accounts');
+  const changes=root.collection('social_updates').doc('current');
+  const account=raw.doc('instagram');
+  await root.set({id:root.id,userId:owner.uid,isPublic:true});
+  const connected={connected:true,login:'private',passwordEnc:'private',providerName:'private',token:'private'};
+  await account.set({...connected,profileUrl:'https://www.instagram.com/example/?token=private#private'});
+  await raw.doc('tiktok').set({...connected,manualUrls:['https://www.tiktok.com/@demo/video/12?key=private',
+    'https://evil.invalid/www.tiktok.com/@demo/video/12','https://private@www.tiktok.com/@demo/video/12',{}]});
+  await raw.doc('x').set({...connected,connected:false,manualUrls:['https://x.com/demo/status/99']});
+  await raw.doc('linkedin').set({...connected,manualUrls:[
+    '<iframe src="https://www.linkedin.com/embed/feed/update/urn:li:activity:55?query=private"></iframe>',
+    'https://www.linkedin.com.evil.invalid/posts/example','javascript:private']});
+  for(const viewer of [null,reader]) {
+    assert.equal(await status(viewer,'GET',account.path),403);
+    assert.equal(await status(viewer,'GET',raw.path),403);
+    assert.equal(await status(viewer,'PATCH',account.path,{connected:true}),403);
+    assert.equal(await status(viewer,'GET',changes.path),404);
+  }
+  assert.equal(await status(owner,'GET',account.path),200);
+  assert.equal(await status(owner,'GET',raw.path),200);
+  assert.equal(await status(owner,'PATCH',raw.doc('new').path,{login:'private'}),403);
+  const signal={update:{name:restName(changes.path),fields:{}},updateTransforms:[{fieldPath:'revision',setToServerValue:'REQUEST_TIME'}]};
+  assert.equal((await writeAsOwner(signal)).status,200);
+  assert.equal(await status(reader,'GET',changes.path),200);
+  assert.equal(await status(owner,'PATCH',changes.path,{revision:123,login:'private'}),403);
+  const call=(provider,auth)=>avatarAccess.run({auth,data:{action:'social',avatarId:root.id,provider}});
+  const member={uid:reader.uid,token:{firebase:{sign_in_provider:'password'}}};
+  assert.deepEqual(await call(),{state:'social',providers:['instagram','linkedin','tiktok']});
+  assert.deepEqual((await call('instagram')).urls,['https://www.instagram.com/example/']);
+  assert.deepEqual((await call('linkedin')).urls,['https://www.linkedin.com/embed/feed/update/urn:li:activity:55']);
+  assert.deepEqual((await call('tiktok',member)).urls,['https://www.tiktok.com/@demo/video/12']);
+  assert.deepEqual((await call('x')).urls,[]);
+  await assert.rejects(call('../other'),{code:'invalid-argument'});
+  const edit={update:{name:restName(account.path),fields:restFields({connected:false})},updateMask:{fieldPaths:['connected']}};
+  assert.equal((await writeAsOwner(edit,signal)).status,200);
+  assert.equal((await account.get()).get('login'),'private');
+  assert.deepEqual((await call('instagram')).urls,[]);
+  await root.update({isPublic:false});
+  assert.deepEqual((await call()).providers,['linkedin','tiktok']);
+  await root.collection('privateAccess').doc('password').set({hash:'fixture',version:'a'});
+  await assert.rejects(call(),{code:'permission-denied'});
+  await assert.rejects(call('tiktok',member),{code:'permission-denied'});
+  await root.collection('avatarMembers').doc(reader.uid).set({joined:true,version:'a'});
+  assert.deepEqual((await call('tiktok',member)).providers,['tiktok']);
+  await root.collection('privateAccess').doc('password').update({version:'b'});
+  await assert.rejects(call('tiktok',member),{code:'permission-denied'});
+  await root.update({isPublic:true});
+  const privateAvatar=db.collection('avatars').doc();
+  const slug='local-lookup-'+privateAvatar.id;
+  await privateAvatar.set({userId:owner.uid,slug,isPublic:false});
+  await db.doc('privateAvatarNames/'+privateAvatar.id).set({names:[slug.toLowerCase()]});
+  const bySlug=()=>avatarAccess.run({data:{action:'resolveSlug',slug}});
+  const byName=()=>avatarAccess.run({auth:member,data:{action:'search',name:slug}});
+  assert.deepEqual(await bySlug(),{id:privateAvatar.id});
+  assert.deepEqual(await byName(),{items:[{id:privateAvatar.id,name:slug}]});
+  for (const [collection,row] of [['creditPackageOrders',{deletionUntil:Date.now()+60_000}],['accountErasures',{phase:'profile'}]]) {
+    const guard=db.collection(collection).doc(owner.uid);
+    await guard.set(row);
+    try {
+      await assert.rejects(call(),{code:'permission-denied'});
+      assert.deepEqual(await bySlug(),{id:null});
+      assert.deepEqual(await byName(),{items:[]});
+      await assert.rejects(db.runTransaction(async tx=>assertCanParticipate(tx,await tx.get(root),member.uid)),
+        {code:'permission-denied'});
+    } finally {await guard.delete();}
+  }
+});
+
 test('owners publish without Premium; visitors read server chat messages only with a completed Circle and active owner term', async () => {
   const id='premium-draft', path='avatars/'+id;
   const data={id,userId:reader.uid,firstName:'Draft',createdAt:1,updatedAt:1};
-  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),200);
-  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:false}),200);
-  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),200);
+  const {avatarAccess}=local('./lib/avatarAccess');
+  const visibility=async visible=>{
+    const result=await avatarAccess.run({auth:{uid:reader.uid,token:{firebase:{sign_in_provider:'anonymous'}}},
+      data:{action:'visibility',avatarId:id,visible}});
+    assert.equal(result.state,'saved');
+    const avatar=await db.doc(path).get();
+    assert.equal(avatar.get('isPublic'),visible);
+    return avatar.get('publicationEpoch');
+  };
+  assert.equal(await status(reader,'PATCH',path,data),200);
+  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),403);
+  assert.equal(await status(reader,'PATCH',path,{...data,publicationEpoch:1}),403);
+  const first=await visibility(true);
+  const revoked=await visibility(false);
+  assert.ok(revoked>first);
+  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true,publicationEpoch:revoked}),403);
+  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:false,publicationEpoch:first}),403);
+  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:false}),403);
+  assert.equal(await status(reader,'PATCH',path,{...data,publicationEpoch:revoked}),403);
+  const publicationEpoch=await visibility(true);
+  assert.ok(publicationEpoch>revoked);
+  assert.equal(await visibility(true),publicationEpoch);
   assert.equal(await status(reader,'PATCH','users/'+reader.uid,{sellerDisclosureConfirmedAt:123}),403);
   const term=db.doc('ownerStorage/'+reader.uid);
   await term.set({plan:'month',paidUntil:Date.now()+60000});
-  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true}),200);
-  await db.doc(path+'/social_accounts/profile').set({name:'Fan preview'});
-  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
+  const profile={...data,isPublic:true,publicationEpoch,firstName:'Edited',updatedAt:Date.now()};
+  assert.equal(await status(reader,'PATCH',path,profile),200);
+  assert.equal((await db.doc(path).get()).get('firstName'),'Edited');
+  await db.doc(path+'/social_updates/current').set({revision:new Date()});
+  assert.equal(await status(owner,'GET',path+'/social_updates/current'),200);
   await term.update({paidUntil:Date.now()-1});
-  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
+  assert.equal(await status(owner,'GET',path+'/social_updates/current'),200);
   await term.update({paidUntil:Date.now()+60000,publicationEpoch:789});
-  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
-  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:true,publicationEpoch:789}),200);
-  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
+  assert.equal(await status(owner,'GET',path+'/social_updates/current'),200);
+  assert.equal(await status(reader,'PATCH',path,{...profile,publicationEpoch:789}),403);
+  assert.equal(await status(owner,'GET',path+'/social_updates/current'),200);
   const visitor={};
   await signIn(visitor, {email:'chat-visitor-'+Date.now()+'@example.test',password:'only-a-test'});
   const chat='avatarUserChats/'+visitor.uid+'_'+id+'/messages/';
@@ -202,10 +330,10 @@ test('owners publish without Premium; visitors read server chat messages only wi
   await term.update({paidUntil:Date.now()-1});
   assert.equal(await status(visitor,'GET',chat+'active'),403);
   assert.equal(await status(visitor,'PATCH',chat+'expired',message),403);
-  assert.equal(await status(reader,'PATCH',path,{...data,isPublic:false}),200);
-  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),200);
+  assert.ok(await visibility(false)>publicationEpoch);
+  assert.equal(await status(owner,'GET',path+'/social_updates/current'),200);
   await db.doc(path+'/privateAccess/password').set({hash:'fixture',version:'protected'});
-  assert.equal(await status(owner,'GET',path+'/social_accounts/profile'),403);
+  assert.equal(await status(owner,'GET',path+'/social_updates/current'),403);
   assert.equal(await status(reader,'GET','users/'+reader.uid+'/purchased_media/media_test'),200);
 });
 

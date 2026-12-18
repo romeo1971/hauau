@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:provider/provider.dart';
 import 'package:web/web.dart' as dom;
+import '../services/feed_hero_lookahead.dart' show PrivateSwipeFrames;
 import '../services/localization_service.dart';
 import 'avatar_start_slot_web.dart';
 import 'list_video_frame_web.dart';
@@ -187,6 +188,9 @@ external void _releaseSwipe(JSObject element);
 @JS('hauauPrivateGalleryStart.ownsSwipe')
 external JSBoolean _ownsSwipe(JSObject element);
 
+@JS('hauauHeroSound.prepare')
+external void _prepareHeroSound(dom.HTMLVideoElement video);
+
 ({PrivateSwipeMedium medium, String generation, String url})?
 takePresentedPrivateMedium(String scope, String key, int proof) {
   final start = globalContext.getProperty<JSObject?>(
@@ -249,6 +253,9 @@ class PrivateSwipeMedium {
       clip.onSeeked.listen((_) => _checkFrame());
       clip.onError.listen((_) => _finish(false));
       element = clip;
+      // Prepare before decoding. Changing the selected audio track while
+      // handing the visible swipe video to the gallery can interrupt Safari.
+      if (globalContext.has('hauauHeroSound')) _prepareHeroSound(clip);
       clip.src = url;
     } else {
       final image = dom.HTMLImageElement()..src = url;
@@ -285,6 +292,88 @@ class PrivateSwipeMedium {
   Future<bool> get firstFrame => _firstFrame.future;
   bool _foreground = false;
   bool _decoded = false;
+  double? _wheelStart;
+  bool _retriedWheelPlay = false;
+  int? _wheelFrame;
+  dom.HTMLElement? _surfaceSlot;
+  PrivateSwipeFrames? _frames;
+
+  dom.HTMLElement? get _wheelSlot {
+    if (!_foreground ||
+        !_owned ||
+        !decoded ||
+        !_hasPixels ||
+        _surfaceSlot?.isSameNode(element.parentNode) != true ||
+        !element.isConnected ||
+        element.clientWidth == 0 ||
+        element.clientHeight == 0) {
+      return null;
+    }
+    return _surfaceSlot;
+  }
+
+  bool get homeWheelReady {
+    final slot = _wheelSlot;
+    if (slot == null) return false;
+    if (element.tagName != 'VIDEO') return true;
+    final video = element as dom.HTMLVideoElement;
+    _wheelStart ??= video.currentTime;
+    // WebKit can pause a moving preview when its platform view is reparented.
+    // Retry once in the attached, laid-out slot and require new frame evidence.
+    if (video.paused) {
+      if (_retriedWheelPlay || video.ended) return false;
+      _retriedWheelPlay = true;
+      _frames = null;
+      setForeground(true);
+      if (video.paused) return false;
+    }
+    if (!video.has('requestVideoFrameCallback')) {
+      return !video.paused && (video.currentTime - _wheelStart!).abs() > .035;
+    }
+    if (!identical(_frames?.slot, slot)) {
+      if (_wheelFrame case final frame?) video.cancelVideoFrameCallback(frame);
+      final frames = _frames = PrivateSwipeFrames(slot, video.currentTime);
+      late final JSFunction presented;
+      presented = ((num _, JSObject metadata) {
+        if (_frames != frames) return;
+        _wheelFrame = null;
+        final current = _wheelSlot;
+        if (!identical(current, slot) || video.paused) {
+          _frames = null;
+          return;
+        }
+        frames.presented(
+          current,
+          metadata.getProperty<JSNumber>('mediaTime'.toJS).toDartDouble,
+          loopDuration: video.loop ? video.duration : null,
+        );
+        if (!frames.readyIn(current)) {
+          _wheelFrame = video.requestVideoFrameCallback(presented);
+        }
+      }).toJS;
+      _wheelFrame = video.requestVideoFrameCallback(presented);
+    }
+    return !video.paused && _frames!.readyIn(slot);
+  }
+
+  void finishHomeWheel({required bool cancel}) {
+    final start = _wheelStart;
+    if (start == null) return;
+    final video = element as dom.HTMLVideoElement;
+    if (_wheelFrame case final frame?) video.cancelVideoFrameCallback(frame);
+    _wheelFrame = null;
+    _frames = null;
+    _wheelStart = null;
+    _retriedWheelPlay = false;
+    if (cancel &&
+        _owned &&
+        decoded &&
+        video.readyState >= 2 &&
+        !video.seeking) {
+      video.currentTime = start;
+    }
+  }
+
   int? get playbackMilliseconds {
     if (!_foreground || !decoded || element.tagName != 'VIDEO') return null;
     final video = element as dom.HTMLVideoElement;
@@ -391,6 +480,7 @@ class PrivateSwipeMedium {
         onElementCreated: (slot) {
           if (_holders == 0 || !_owned) return;
           final target = slot as dom.HTMLElement;
+          _surfaceSlot = target;
           _cancelSlot?.call();
           _cancelSlot = onAvatarSlotReady(target, element, () {
             if (_holders == 0 || !_owned) return;
@@ -408,6 +498,7 @@ class PrivateSwipeMedium {
 
   void dispose() {
     if (--_holders != 0) return;
+    finishHomeWheel(cancel: false);
     _cancelSlot?.call();
     _finish(false);
     if (_transferred) return;

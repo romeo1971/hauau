@@ -4,6 +4,7 @@ import { assertCanParticipate } from './avatarAccess';
 import {fanPostAccess} from './circles';
 import { mediaKey, validMediaId } from './mediaPricing';
 import {resolveCommentNames} from './commentNames';
+import {accountDeletionPending} from './stripeAccountOwner';
 
 function commentKey(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9]{20}$/.test(value);
@@ -35,7 +36,9 @@ export async function changeCommunity(db: FirebaseFirestore.Firestore, uid: stri
     const profile = await tx.get(avatar);
     if (!profile.exists || profile.get('deleting')) throw new HttpsError('not-found', 'Avatar unavailable.');
     if (action === 'settings') {
-      if (profile.get('userId') !== uid) throw new HttpsError('permission-denied', 'Owner required.');
+      if (profile.get('userId') !== uid || await accountDeletionPending(tx,uid)) {
+        throw new HttpsError('permission-denied', 'Owner required.');
+      }
       if ((input.setting !== 'visible' && input.setting !== 'compose') || typeof input.value !== 'boolean') {
         throw new HttpsError('invalid-argument', 'Invalid setting.');
       }

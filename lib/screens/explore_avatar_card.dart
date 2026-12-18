@@ -112,6 +112,13 @@ extension _ExploreAvatarCard on ExploreScreenState {
       _clipFor(avatar).remember(ownerClip);
     }
     final guestFeed = discovery != null && discovery.browserScope == null;
+    final guestWheel =
+        kIsWeb &&
+        guestFeed &&
+        avatar.hasFeedVideo &&
+        !widget.inHomeNavigation &&
+        !widget.publicEntry &&
+        web.checksGuestWheelFrame;
     final waitingForPhoto =
         grant?.hasVideoCover ??
         (photos && _videoAwaitingPhoto == (avatar.id, _heroUrl(avatar)));
@@ -348,15 +355,21 @@ extension _ExploreAvatarCard on ExploreScreenState {
               ListenableBuilder(
                 listenable: _imageTick,
                 builder: (context, _) {
-                  final imageUrl =
-                      _currentImage[avatar.id] ??
-                      avatar.imageUrls.firstOrNull ??
-                      avatar.avatarImageUrl;
+                  final imageUrl = _feedImageUrl(avatar);
+                  void noteFallback(bool ready) {
+                    if (guestWheel && mediaAccount == _accountVersion) {
+                      _guestFallbackFrame[avatar] = ready
+                          ? (mediaAccount, imageUrl)
+                          : null;
+                    }
+                  }
+
                   Widget placeholder() {
                     final portrait = avatar.setupPhotoUrl;
                     if (avatar.isPublic != true ||
                         portrait == null ||
                         portrait.isEmpty) {
+                      noteFallback(true);
                       return _openingPortrait();
                     }
                     final source =
@@ -369,7 +382,16 @@ extension _ExploreAvatarCard on ExploreScreenState {
                         source,
                       )),
                       fit: BoxFit.cover,
-                      errorBuilder: (_, _, _) => _openingPortrait(),
+                      frameBuilder: guestWheel
+                          ? (_, child, frame, sync) {
+                              noteFallback(sync || frame != null);
+                              return child;
+                            }
+                          : null,
+                      errorBuilder: (_, _, _) {
+                        noteFallback(true);
+                        return _openingPortrait();
+                      },
                     );
                   }
 
@@ -440,6 +462,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                               }
                               return placeholder();
                             }
+                            noteFallback(true);
                             if (private && visible)
                               web.privateHeroFrame(avatar.id);
                             if (ownerPhoto && photos) {
@@ -473,6 +496,12 @@ extension _ExploreAvatarCard on ExploreScreenState {
                   // The gradient belongs to the photo surface. Hiding that
                   // surface must also hide its shade, including during handoff.
                   final photo = Stack(
+                    // A sign-in overlay can replace the web player around this
+                    // photo. Keep its painted frame in this card's own subtree.
+                    // The Image key above still invalidates changed content.
+                    key: kIsWeb && discovery != null
+                        ? GlobalObjectKey(context)
+                        : null,
                     fit: StackFit.expand,
                     children: [
                       image,
@@ -480,6 +509,13 @@ extension _ExploreAvatarCard on ExploreScreenState {
                         avatarPhotoShade,
                     ],
                   );
+                  final showPhoto =
+                      photos || identical(_photoBeforeVideo, avatar);
+                  final preparePhoto =
+                      ((swipeFeed && avatar.isPublic == true) ||
+                          (visible && (current || homeSwipe))) &&
+                      (discovery == null ||
+                          discovery.needsGalleryPhoto(avatar, photos: photos));
                   final heroFallback =
                       !guestFeed &&
                           (widget.inHomeNavigation ||
@@ -489,12 +525,8 @@ extension _ExploreAvatarCard on ExploreScreenState {
                           !widget.startPrivate &&
                           !private
                       ? Offstage(
-                          offstage:
-                              !photos && !identical(_photoBeforeVideo, avatar),
-                          child:
-                              photos ||
-                                  (swipeFeed && avatar.isPublic == true) ||
-                                  (visible && (current || homeSwipe))
+                          offstage: !showPhoto,
+                          child: showPhoto || preparePhoto
                               ? photo
                               : const SizedBox.expand(),
                         )
@@ -505,9 +537,7 @@ extension _ExploreAvatarCard on ExploreScreenState {
                       pauseForPanel ||
                       _fanclubAvatarId == avatar.id;
                   bool keepSwipePlayer(String url) =>
-                      swipeFeed &&
-                      (_incomingHomeAvatar != null || !web.hasHomeStart) &&
-                      _feedVideos?.isDisplayed(avatar.id, url) == true;
+                      swipeFeed && _keepSwipePlayer(avatar.id, url);
                   Widget video(String url) => TickerMode(
                     enabled: visible && (current || showVideo),
                     child:
@@ -530,12 +560,20 @@ extension _ExploreAvatarCard on ExploreScreenState {
                                 paused: paused,
                                 modeReady: mediaReady,
                                 prepareNeighbor: swipeFeed && !current,
+                                playbackRow: avatar,
                                 fallback: heroFallback,
                                 onPlayableChanged: (playable) =>
                                     _heroPlaybackChanged(avatar, url, playable),
                               )) ??
                         ChatHeroVideo(
                           key: ValueKey((avatar.id, url)),
+                          homeWheelRow:
+                              discovery?.memberHome == true &&
+                                  !current &&
+                                  avatar.isPublic == true &&
+                                  web.checksHomeWheelFrame
+                              ? avatar
+                              : null,
                           url: url,
                           onPlayableChanged: (playable) =>
                               _heroPlaybackChanged(avatar, url, playable),
@@ -564,8 +602,8 @@ extension _ExploreAvatarCard on ExploreScreenState {
                     builder: (context, data) {
                       final url = ownerClip ?? _feedClips[avatar]?.source;
                       if (url != null && url.isNotEmpty) return video(url);
-                      if (data.hasError && current && !photos) {
-                        if (visible) _homeContentReady(avatar.id);
+                      if (data.hasError && (current || guestWheel) && !photos) {
+                        if (current && visible) _homeContentReady(avatar.id);
                         return Center(
                           child: IconButton(
                             icon: const Icon(Icons.refresh),
@@ -644,7 +682,22 @@ extension _ExploreAvatarCard on ExploreScreenState {
       ],
     );
     return (
-      body: body,
+      body: HeroSoundScope(
+        avatarId:
+            visible &&
+                (current || grant != null) &&
+                !photos &&
+                !private &&
+                !widget.startPrivate &&
+                !liveVoiceChat &&
+                !panelOpen &&
+                !_searchOpen &&
+                _socialOverlayUrl == null &&
+                _fanclubAvatarId != avatar.id
+            ? avatar.id
+            : null,
+        child: body,
+      ),
       appBar: appBar,
       showDrawer: showDrawer,
       privateChat: private,

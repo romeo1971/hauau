@@ -31,6 +31,8 @@ async function beginChatTurn(chat, userId, avatarId, id, message, circleId, revi
         context = access.context;
         const now = Date.now();
         if (current.exists) {
+            if (!(await tx.get(question)).exists)
+                throw new TurnError(410, 'Question removed');
             if (current.get('digest') !== digest || current.get('circleId') !== circleId || current.get('revision') !== revision)
                 throw new TurnError(409, 'Turn ID already used');
             if (current.get('state') === 'done') {
@@ -57,7 +59,8 @@ async function beginChatTurn(chat, userId, avatarId, id, message, circleId, revi
         if (!current.exists) {
             tx.set(question, { sender: 'user', content: message, text: message, timestamp: now, user_id: userId,
                 avatar_id: avatarId, message_id: question.id, isUser: true });
-            tx.set(chat, { userId, avatarId, circleId, updatedAt: now }, { merge: true });
+            const sharedName = /\b(?:mein\s+name\s+ist|ich\s+hei(?:ss|ß)e?)\s+\S/i.test(message);
+            tx.set(chat, { userId, avatarId, circleId, updatedAt: now, ...(sharedName && { nameSource: question.id }) }, { merge: true });
         }
         tx.set(receipt, { digest, claim, circleId, revision, state: 'processing', leaseUntil: now + 15 * 60000 });
         return null;
@@ -67,6 +70,8 @@ async function beginChatTurn(chat, userId, avatarId, id, message, circleId, revi
         async finish(answer, sources, confidence, pendingSpeech = false) {
             await chat.firestore.runTransaction(async (tx) => {
                 const [current, profile] = await Promise.all([tx.get(receipt), tx.get(avatar)]);
+                if (!(await tx.get(question)).exists)
+                    throw new TurnError(410, 'Question removed');
                 const { member } = await (0, circles_1.chatMembership)(tx, profile, userId, circleId, revision);
                 const answers = member.get('answers') + 1;
                 if (member.get('lease') !== claim || answers > 5 || !answer.trim())

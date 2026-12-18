@@ -41,6 +41,14 @@ test('the owner can reimport readable text and the real RAG prompt uses its cont
     await avatarMemoryInsert({method:'POST', headers:{}, get:()=>'Bearer fixture', body}, res);
     return res;
   }
+  const original=body.full_text;
+  body.full_text='a'.repeat(5_000_001);
+  assert.equal((await post()).code,413);
+  body.full_text=original;
+  body.overlap=201;
+  assert.equal((await post()).code,400);
+  delete body.overlap;
+  assert.equal(paid,0);
   const pending = post();
   await starting;
   try {
@@ -60,12 +68,19 @@ test('the owner can reimport readable text and the real RAG prompt uses its cont
   await post();
   assert.equal(paid, 2*first.data.inserted);
   t.mock.method(PineconeService.prototype, 'searchChatContext', async () => [await visible(), []]);
-  let prompt;
+  const prompts = [];
   t.mock.method(globalThis, 'fetch', async (_url, {body}) => {
-    prompt = JSON.parse(body).messages[0].content;
+    prompts.push(JSON.parse(body).messages);
     return {ok:true, json:async () => ({choices:[{message:{content:'fixture reply'}}]})};
   });
   const result = await new RAGService().generateAvatarResponse({query:'fixture', userId:uid, avatarId:aid});
   assert.equal(result.response, 'fixture reply');
-  assert.match(prompt, /Lighthouse sample/);
+  const [system, user] = prompts.at(-1);
+  assert.equal(system.role, 'system');
+  assert.doesNotMatch(system.content, /Lighthouse sample/);
+  assert.equal(user.role, 'user');
+  const data = JSON.parse(user.content);
+  assert.match(data.personalMemory, /Lighthouse sample/);
+  assert.equal(data.question, 'fixture');
+  assert.doesNotMatch(data.generalKnowledge, /Lighthouse sample/);
 });

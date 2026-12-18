@@ -1,4 +1,5 @@
 import '../services/owner_storage.dart';
+import '../services/owner_start_session.dart';
 import 'avatar_media_setup_screen.dart';
 import 'media_gallery_screen.dart' show showVideoThumbnailSelector;
 import '../widgets/media/profile_video_clip_dialog.dart';
@@ -7,6 +8,7 @@ import '../services/media_rights.dart';
 import '../services/gallery_upload_recovery.dart';
 import '../services/gallery_media_upload.dart';
 import '../services/profile_media_update.dart';
+import '../services/profile_video_export.dart';
 import 'package:crypto/crypto.dart';
 import '../widgets/avatar_profile_fields.dart';
 import 'package:flutter/material.dart';
@@ -324,7 +326,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   void _applyProfileMediaUpdate(String avatarId, ProfileMediaUpdate update) {
-    if (!mounted || _avatarData?.id != avatarId) return;
+    if (!mounted ||
+        _avatarData?.id != avatarId ||
+        _avatarData?.userId != FirebaseAuth.instance.currentUser?.uid)
+      return;
     final media = update.media;
     final video = media.video;
     final training = update.training;
@@ -339,7 +344,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           ..clear()
           ..addAll(media.audio.cast<String, bool>());
         if (resetDynamics) {
-          _dynamicsData['basic']?['video_url'] = null;
+          for (final field in dynamicsOutputs) {
+            _dynamicsData['basic']?.remove(field);
+          }
           _dynamicsData['basic']?['status'] = 'pending';
         }
       } else {
@@ -505,11 +512,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   final List<File> _newImageFiles = [];
   final List<File> _newVideoFiles = [];
   final List<File> _newTextFiles = [];
-  final List<File> _newAudioFiles = [];
   String? _activeAudioUrl; // ausgewählte Stimmprobe
   String? _profileImageUrl; // Hero-Image
   String? _profileLocalPath; // Hero-Image (lokal, noch nicht hochgeladen)
   bool _isSaving = false;
+  final _pendingProfileFields = <String>{};
   VideoPlayerController? _inlineVideoController; // Inline-Player für Videos
   // Inline-Vorschaubild nicht nötig, Thumbnails entstehen in den Tiles per FutureBuilder
   final Map<String, Uint8List> _videoThumbCache = {};
@@ -569,6 +576,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       {}; // Set der gerade generierenden IDs
   final Map<String, int> _dynamicsTimeRemaining = {}; // dynamicsId -> seconds
   final Map<String, Object> _dynamicsWaiters = {};
+  final _cancelRequests = <String, Future<Map<String, dynamic>> Function()>{};
+  final _stoppingDynamics = <String>{};
+  final _deletingDynamics = <String>{};
   final Map<String, Timer?> _dynamicsTimers = {}; // dynamicsId -> Timer
   double _heroVideoDuration = 0; // Hero-Video Dauer in Sekunden
   bool _heroVideoTooLong = false; // Hero-Video > 10 Sek
@@ -1110,8 +1120,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     // Neue lokale Dateien oder Freitext
     if (_newImageFiles.isNotEmpty ||
         _newVideoFiles.isNotEmpty ||
-        _newTextFiles.isNotEmpty ||
-        _newAudioFiles.isNotEmpty) {
+        _newTextFiles.isNotEmpty) {
       dirty = true;
       nonGreetingDirty = true;
     }
@@ -1807,9 +1816,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       _profileLocalPath = null;
       // aktive Stimme aus training.voice.activeUrl lesen (falls vorhanden)
       final voice = (data.training != null) ? data.training!['voice'] : null;
-      _activeAudioUrl = (voice is Map && voice['activeUrl'] is String)
+      _activeAudioUrl =
+          voice is Map && data.audioUrls.contains(voice['activeUrl'])
           ? voice['activeUrl'] as String
-          : (data.audioUrls.isNotEmpty ? data.audioUrls.first : null);
+          : data.audioUrls.firstOrNull;
       if (voice is Map) {
         final st = voice['stability'];
         final si = voice['similarity'];
@@ -2300,6 +2310,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   // 🎭 Dynamics Section (Live Avatar Animation) ✨
   Widget _buildDynamicsSection() {
     return DynamicsExpansionTile(
+      liveAvatarCredits: _creditsPerLiveAvatarGeneration,
       heroVideoUrl: _getHeroVideoUrl(),
       heroVideoTooLong: _heroVideoTooLong,
       heroVideoDuration: _heroVideoDuration,
@@ -2315,7 +2326,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       flagsNormalizeLip: _flagsNormalizeLip,
       flagsPasteback: _flagsPasteback,
       generatingDynamics: _generatingDynamics,
-      dynamicsTimeRemaining: _dynamicsTimeRemaining,
+      dynamicsTimeRemaining: {
+        ..._dynamicsTimeRemaining,
+        for (final id in _stoppingDynamics) id: -1,
+      },
       onShowVideoTrimDialog: () => _runProfileAction(_showVideoTrimDialog),
       onSwitchToVideos: () => setState(() => _mediaTab = 'videos'),
       onResetDefaults: (id) => _resetToDefaults(id),
@@ -2345,8 +2359,20 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           training: training,
           updatedAt: DateTime.now(),
         );
-        final ok = await _avatarService.updateAvatar(updated);
-        if (ok && mounted) await _applyAvatar(updated);
+        final ok = await _avatarService.updateAvatar(
+          updated,
+          fields: const {'training.dynamicsEnabled'},
+        );
+        if (ok &&
+            mounted &&
+            _avatarData?.id == updated.id &&
+            _avatarData?.userId == updated.userId) {
+          setState(
+            () => _avatarData = _avatarData!.copyWith(
+              training: {...?_avatarData!.training, 'dynamicsEnabled': v},
+            ),
+          );
+        }
       },
       onToggleLipsync: (v) async {
         if (_avatarData == null) return;
@@ -2356,8 +2382,20 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           training: training,
           updatedAt: DateTime.now(),
         );
-        final ok = await _avatarService.updateAvatar(updated);
-        if (ok && mounted) await _applyAvatar(updated);
+        final ok = await _avatarService.updateAvatar(
+          updated,
+          fields: const {'training.lipsyncEnabled'},
+        );
+        if (ok &&
+            mounted &&
+            _avatarData?.id == updated.id &&
+            _avatarData?.userId == updated.userId) {
+          setState(
+            () => _avatarData = _avatarData!.copyWith(
+              training: {...?_avatarData!.training, 'lipsyncEnabled': v},
+            ),
+          );
+        }
       },
     );
   }
@@ -3150,6 +3188,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 ),
                 icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
                 onPressed: () async {
+                  final avatar = _avatarData;
+                  if (avatar == null ||
+                      _isSaving ||
+                      _voiceSelectionSaving ||
+                      _profileMediaBusy) {
+                    return;
+                  }
                   final ok = await showDialog<bool>(
                     context: context,
                     builder: (ctx) => AlertDialog(
@@ -3209,62 +3254,22 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                       ],
                     ),
                   );
-                  if (ok == true) {
-                    // Media-Dokument löschen (triggert Cloud Function für Storage-Cleanup)
-                    final mediaList = await _mediaSvc.list(_avatarData!.id);
-                    final mediaDoc = mediaList.firstWhere(
-                      (m) => m.type == AvatarMediaType.audio && m.url == url,
-                      orElse: () => AvatarMedia(
-                        id: '',
-                        avatarId: '',
-                        type: AvatarMediaType.audio,
-                        url: '',
-                        createdAt: 0,
-                      ),
-                    );
-                    if (mediaDoc.id.isNotEmpty) {
-                      // Media-Doc existiert → Cloud Function übernimmt Storage-Cleanup
-                      await _mediaSvc.delete(mediaDoc);
-                    } else {
-                      // Kein Media-Doc → manuell Storage löschen (alte Uploads)
-                      await FirebaseStorageService.deleteFile(url);
-                    }
-                    // URL aus Avatar-Dokument entfernen
-                    _avatarData!.audioUrls.remove(url);
-                    await _persistTextFileUrls();
-                    setState(() {});
+                  if (ok == true && mounted && _avatarData?.id == avatar.id) {
+                    await _runProfileAction(() async {
+                      try {
+                        await _removeVoiceSample(avatar, url);
+                      } catch (_) {
+                        if (mounted) {
+                          _showSystemSnack(
+                            loc.t('avatars.details.deleteFailed'),
+                          );
+                        }
+                      }
+                    });
                   }
                 },
               ),
             ],
-          ),
-        ),
-      );
-    }
-
-    // Lokale Audios
-    for (final f in _newAudioFiles) {
-      tiles.add(
-        ListTile(
-          dense: true,
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.upload_file, color: Colors.amber),
-          title: Text(
-            '${pathFromLocalFile(f.path)} ${context.read<LocalizationService>().t('avatars.details.newSuffix')}',
-            style: const TextStyle(color: Colors.white70),
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailing: IconButton(
-            tooltip: context.read<LocalizationService>().t(
-              'avatars.details.removeTooltip',
-            ),
-            icon: const Icon(Icons.close, color: Colors.white54),
-            onPressed: () {
-              setState(() {
-                _newAudioFiles.remove(f);
-                _updateDirty();
-              });
-            },
           ),
         ),
       );
@@ -3671,10 +3676,22 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         training: existing,
         updatedAt: DateTime.now(),
       );
-      final ok = await _avatarService.updateAvatar(updated);
+      final ok = await _avatarService.updateAvatar(
+        updated,
+        fields: const {'role', 'training.needsRetrain'},
+      );
 
-      if (ok && mounted) {
-        _applyAvatar(updated);
+      if (ok &&
+          mounted &&
+          _avatarData?.id == updated.id &&
+          _avatarData?.userId == updated.userId) {
+        setState(() {
+          _role = newRole;
+          _avatarData = _avatarData!.copyWith(
+            role: newRole,
+            training: {...?_avatarData!.training, 'needsRetrain': true},
+          );
+        });
         _showSystemSnack(
           'Rolle gespeichert - wird beim nächsten Training berücksichtigt',
         );
@@ -3773,10 +3790,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       return;
     }
     final loc = context.read<LocalizationService>();
-    if (_newAudioFiles.isNotEmpty) {
-      _showSystemSnack(loc.t('training.sample'));
-      return;
-    }
     final samples = avatar.audioUrls.where((url) => url.trim().isNotEmpty);
     final sample = samples.contains(_activeAudioUrl)
         ? _activeAudioUrl
@@ -3790,6 +3803,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     bool current() =>
         mounted &&
         _avatarData?.id == avatar.id &&
+        _activeAudioUrl == sample &&
+        _avatarData!.audioUrls.contains(sample) &&
         FirebaseAuth.instance.currentUser?.uid == uid;
     void report(String key, {String? detail, String? requestId}) {
       if (current()) {
@@ -3870,6 +3885,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               _avatarData = latest.copyWith(training: training);
               _cloneNotice = null;
             });
+          } else if (result['status'] == 'superseded') {
+            report('training.sample');
           } else if (result['status'] == 'trainingRunning') {
             report(
               'training.pending',
@@ -3897,6 +3914,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   String _fileNameFromUrl(String url) {
     // Verhindert kurzzeitig den technischen Pfad (Zahlenname), bis Mapping geladen ist
+    final digest = _voiceSampleKey(url);
+    if (digest != null) {
+      final original =
+          _avatarData?.training?['voice']?['sampleInfo']?[digest]?['name'];
+      if (original is String && original.isNotEmpty) return original;
+    }
     if (!_mediaOriginalNamesLoaded && !_guided) {
       return '';
     }
@@ -4110,16 +4133,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final allImages = [..._imageUrls];
     final allVideos = [..._videoUrls];
     final allTexts = [..._textFileUrls];
-    // Altes Verhalten: Audio nicht hier mitschreiben (nur beim großen Save)
-    // final List<String> allAudios = List<String>.from(
-    //   _avatarData?.audioUrls ?? const <String>[],
-    // );
 
     final totalDocuments =
         allImages.length +
         allVideos.length +
         allTexts.length +
-        // allAudios.length +
         (_avatarData!.writtenTexts.length);
 
     // WICHTIG: Bestehendes training-Objekt mergen, nicht überschreiben!
@@ -4151,82 +4169,332 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       textFileUrls: allTexts,
       imageUrls: allImages,
       videoUrls: allVideos,
-      // audioUrls: allAudios,
       avatarImageUrl: _profileImageUrl,
       training: training,
       updatedAt: DateTime.now(),
     );
-    final ok = await _avatarService.updateAvatar(updated);
+    final ok = await _avatarService.updateAvatar(
+      updated,
+      previous: _avatarData,
+      fields: const {
+        'textFileUrls',
+        'imageUrls',
+        'videoUrls',
+        'avatarImageUrl',
+        'training.needsRetrain',
+        'training.totalDocuments',
+        'training.totalFiles',
+      },
+    );
     if (ok) {
       _applyAvatar(updated);
     }
     return ok;
   }
 
-  /// Erstellt ein media-Dokument via MediaService (triggert serverseitige Thumb-Generierung)
-  Future<void> _saveVoiceSample(
-    AvatarData avatar,
-    String url,
-    String name, {
-    required bool select,
-  }) async {
-    final mediaRef = _mediaSvc
-        .collection(avatar.id, AvatarMediaType.audio)
-        .doc();
-    final avatarRef = mediaRef.parent.parent!;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final media = AvatarMedia(
-      id: mediaRef.id,
-      avatarId: avatar.id,
-      type: AvatarMediaType.audio,
-      url: url,
-      createdAt: now,
-      originalFileName: name,
-      voiceClone: true,
+  String? _voiceSampleKey(String url) {
+    if (!url.contains('sample_')) return null;
+    final path = FirebaseStorageService.pathFromUrl(url);
+    return RegExp(
+      r'/audio/sample_([a-f0-9]{64})\.[a-z0-9]+$',
+    ).firstMatch(path)?.group(1);
+  }
+
+  Future<void> _removeVoiceSample(AvatarData avatar, String url) async {
+    final digest = _voiceSampleKey(url);
+    final expectedGeneration = digest == null
+        ? null
+        : avatar.training?['voice']?['sampleInfo']?[digest]?['generation'];
+    final login = currentOwnerLogin();
+    final db = FirebaseFirestore.instance;
+    final ref = db.collection('avatars').doc(avatar.id);
+    bool owner() => login?.uid == avatar.userId && currentOwnerLogin() == login;
+    bool matches(String value) => FirebaseStorageService.sameObject(value, url);
+    if (!owner()) throw StateError('Owner changed');
+    final documents = await _mediaSvc.profileSourceDocuments(
+      avatar.id,
+      AvatarMediaType.audio,
+      [url],
     );
-    // Publish the sample and its existing editor selection together, including if the guide is closed.
-    final data = await FirebaseFirestore.instance.runTransaction((tx) async {
+    final media = documents[url]!.singleOrNull;
+    void applyRemoval(List<String> samples, Map<String, dynamic> voice) {
+      final latest = _avatarData;
+      if (!mounted || !owner() || latest == null || latest.id != avatar.id) {
+        return;
+      }
+      setState(() {
+        _avatarData = latest.copyWith(
+          audioUrls: samples,
+          training: {...?latest.training, 'voice': voice},
+        );
+        _activeAudioUrl = samples.contains(voice['activeUrl'])
+            ? voice['activeUrl'] as String
+            : samples.firstOrNull;
+        if (_cloneNotice?.sample == url) _cloneNotice = null;
+        _mediaOriginalNames.remove(ProfileMedia.key(url));
+      });
+    }
+
+    if (media == null) {
+      // The server atomically removes the selection and queues the exact
+      // Storage generation. A failed profile write leaves the file intact.
+      if (!owner()) throw StateError('Owner changed');
+      await FirebaseFunctions.instance
+          .httpsCallable('removePrivateVoiceSample')
+          .call({
+            'avatarId': avatar.id,
+            'sample': url,
+            'generation': ?expectedGeneration,
+          });
+      if (!owner()) return;
+      final current = (await ref.get(
+        const GetOptions(source: Source.server),
+      )).data();
+      if (!owner() ||
+          current?['userId'] != avatar.userId ||
+          current?['deleting'] == true) {
+        throw StateError('Avatar changed');
+      }
+      applyRemoval(
+        List<String>.from(current?['audioUrls'] ?? []),
+        Map<String, dynamic>.from(current?['training']?['voice'] ?? {}),
+      );
+      return;
+    }
+
+    final confirmed = await db.runTransaction((tx) async {
+      final current = (await tx.get(ref)).data();
+      if (current == null ||
+          !owner() ||
+          current['userId'] != avatar.userId ||
+          current['deleting'] == true) {
+        throw StateError('Avatar changed');
+      }
+      final samples = List<String>.from(current['audioUrls'] ?? []);
+      if (!samples.contains(url) && samples.any(matches)) {
+        throw StateError('Recording changed');
+      }
+      final row = (await tx.get(media.reference)).data();
+      if (!owner()) throw StateError('Owner changed');
+      if (row != null) {
+        final original = media.data();
+        if (row['url'] != original['url'] ||
+            row['id'] != original['id'] ||
+            row['createdAt'] != original['createdAt'] ||
+            row['mediaCreatedAt'] != original['mediaCreatedAt']) {
+          throw StateError('Recording changed');
+        }
+        tx.delete(media.reference);
+      }
+      samples.removeWhere(matches);
+      final voice = Map<String, dynamic>.from(
+        current['training']?['voice'] ?? {},
+      );
+      if (digest != null) {
+        final info = Map<String, dynamic>.from(voice['sampleInfo'] ?? {});
+        if (info.containsKey(digest) &&
+            info[digest]?['generation'] != expectedGeneration) {
+          throw StateError('Recording changed');
+        }
+        info.remove(digest);
+        voice['sampleInfo'] = info;
+      }
+      final active = samples.contains(voice['activeUrl'])
+          ? voice['activeUrl'] as String
+          : samples.firstOrNull;
+      voice['candidates'] = samples;
+      if (active == null) {
+        voice.remove('activeUrl');
+      } else {
+        voice['activeUrl'] = active;
+      }
+      final failed = voice['lastCloneFailure']?['sampleKey'];
+      final clearFailure = failed is String && matches(failed);
+      if (clearFailure) voice.remove('lastCloneFailure');
+      tx.update(ref, {
+        'audioUrls': samples,
+        'training.voice.activeUrl': active ?? FieldValue.delete(),
+        'training.voice.candidates': samples,
+        if (digest != null)
+          'training.voice.sampleInfo.$digest': FieldValue.delete(),
+        if (clearFailure)
+          'training.voice.lastCloneFailure': FieldValue.delete(),
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      });
+      return (samples: samples, voice: voice);
+    });
+    applyRemoval(confirmed.samples, confirmed.voice);
+  }
+
+  // A voice sample is a private profile input. Only gallery tracks have
+  // public rights declarations and entries in the audios collection.
+  Future<String> _saveVoiceSample(
+    AvatarData avatar,
+    OwnerLogin login,
+    PlatformFile input, {
+    required bool select,
+    required void Function(double) onProgress,
+  }) async {
+    void checkLogin() {
+      if (currentOwnerLogin() != login || login.uid != avatar.userId) {
+        throw StateError('Account changed');
+      }
+    }
+
+    checkLogin();
+    final bytes = input.bytes;
+    final file = bytes == null && !kIsWeb && input.path != null
+        ? File(input.path!)
+        : null;
+    final extension = GalleryMediaUpload.extension(input.name);
+    if ((bytes == null && file == null) ||
+        input.size <= 0 ||
+        input.size >= ProfileMedia.storageLimitBytes ||
+        !FirebaseStorageService.voiceSampleExtensions.contains(extension)) {
+      throw StateError('Invalid recording');
+    }
+    final digest =
+        (bytes != null
+                ? sha256.convert(bytes)
+                : await sha256.bind(file!.openRead()).first)
+            .toString();
+    final previous = avatar.audioUrls
+        .where((candidate) => _voiceSampleKey(candidate) == digest)
+        .firstOrNull;
+    final prefix = 'avatars/${avatar.id}/audio/sample_$digest.';
+    final path = previous == null
+        ? '$prefix$extension'
+        : FirebaseStorageService.pathFromUrl(previous);
+    if (!path.startsWith(prefix)) throw StateError('Invalid recording');
+    final ref = FirebaseStorage.instance.ref(path);
+    final type = FirebaseStorageService.audioContentType(path);
+    checkLogin();
+    // A lost response must reuse the confirmed object, including after reload.
+    FullMetadata object;
+    try {
+      object = await ref.getMetadata();
+    } on FirebaseException catch (error) {
+      if (error.code != 'object-not-found') rethrow;
+      checkLogin();
+      final permit = await ref.reserveStorage(
+        input.size,
+        SettableMetadata(
+          contentType: type,
+          customMetadata: {'voiceSample': digest},
+        ),
+      );
+      checkLogin();
+      final task = bytes != null
+          ? ref.putData(bytes, permit)
+          : ref.putFile(file!, permit);
+      await FirebaseStorageService.finishUpload(
+        task,
+        onProgress,
+        expectedBytes: input.size,
+      );
+      checkLogin();
+      object = await ref.getMetadata();
+    }
+    checkLogin();
+    if (object.fullPath != path ||
+        object.generation == null ||
+        object.size != input.size ||
+        object.contentType != type ||
+        object.customMetadata?['storageOwner'] != avatar.userId ||
+        object.customMetadata?['voiceSample'] != digest ||
+        object.customMetadata?['storageKey'] !=
+            sha256.convert(utf8.encode(path)).toString()) {
+      throw StateError('Recording changed');
+    }
+    final url = await ref.getDownloadURL();
+    checkLogin();
+    final db = FirebaseFirestore.instance,
+        avatarRef = db.collection('avatars').doc(avatar.id);
+    final confirmed = await db.runTransaction((tx) async {
+      checkLogin();
       final latest = (await tx.get(avatarRef)).data();
+      checkLogin();
       if (latest == null ||
           latest['userId'] != avatar.userId ||
-          FirebaseAuth.instance.currentUser?.uid != avatar.userId) {
-        throw StateError('Avatar');
+          latest['deleting'] == true) {
+        throw StateError('Avatar changed');
       }
       final samples = List<String>.from(latest['audioUrls'] ?? []);
-      if (!samples.contains(url)) samples.add(url);
-      tx.set(mediaRef, {
-        ...media.toMap(),
-        'mediaCreatedAt': FieldValue.serverTimestamp(),
-      });
-      tx.update(avatarRef, {
-        'audioUrls': samples,
-        'updatedAt': now,
-        if (select) 'training.voice.activeUrl': url,
-        if (select) 'training.voice.useOwnVoice': true,
-        if (select) 'training.voice.candidates': samples,
-      });
-      return samples;
-    });
-    if (!mounted || _avatarData?.id != avatar.id) return;
-    setState(() {
-      _mediaOriginalNames[ProfileMedia.key(url)] = name;
-      _avatarData = _avatarData!.copyWith(
-        audioUrls: data,
-        training: select
-            ? {
-                ...?_avatarData!.training,
-                'voice': <String, dynamic>{
-                  ...?(_avatarData!.training?['voice']
-                      as Map<String, dynamic>?),
-                  'activeUrl': url,
-                  'useOwnVoice': true,
-                  'candidates': data,
-                },
-              }
-            : _avatarData!.training,
+      final voice = Map<String, dynamic>.from(
+        latest['training']?['voice'] ?? {},
       );
-      if (select || _activeAudioUrl == null) _activeAudioUrl = url;
+      final info = Map<String, dynamic>.from(voice['sampleInfo'] ?? {});
+      final existing = samples.indexWhere(
+        (value) => FirebaseStorageService.sameObject(value, url),
+      );
+      final savedGeneration = info[digest]?['generation'] as String?;
+      if (voice['removing']?[digest] == object.generation ||
+          (existing < 0 &&
+              (previous != null ||
+                  samples.any((value) => _voiceSampleKey(value) == digest))) ||
+          (savedGeneration != null &&
+              BigInt.parse(savedGeneration) >
+                  BigInt.parse(object.generation!))) {
+        throw StateError('Recording changed');
+      }
+      // A retry can have read object metadata just before a queued deletion
+      // completed. Recheck after reading the profile inside this transaction.
+      if (existing < 0 &&
+          (await ref.getMetadata()).generation != object.generation) {
+        throw StateError('Recording changed');
+      }
+      checkLogin();
+      final choose =
+          select &&
+          voice['activeUrl'] == avatar.training?['voice']?['activeUrl'] &&
+          voice['useOwnVoice'] == avatar.training?['voice']?['useOwnVoice'];
+      if (existing < 0 ||
+          samples[existing] != url ||
+          info[digest]?['generation'] != object.generation ||
+          (choose &&
+              (voice['activeUrl'] != url || voice['useOwnVoice'] != true))) {
+        if (existing < 0) {
+          samples.add(url);
+        } else {
+          samples[existing] = url;
+        }
+        info[digest] = {
+          'name': input.name,
+          'generation': object.generation,
+          'size': input.size,
+        };
+        voice['sampleInfo'] = info;
+        voice['candidates'] = samples;
+        if (choose) {
+          voice['activeUrl'] = url;
+          voice['useOwnVoice'] = true;
+        }
+        tx.update(avatarRef, {
+          'audioUrls': samples,
+          'updatedAt': DateTime.now().millisecondsSinceEpoch,
+          'training.voice.sampleInfo.$digest': info[digest],
+          'training.voice.candidates': samples,
+          if (choose) 'training.voice.activeUrl': url,
+          if (choose) 'training.voice.useOwnVoice': true,
+        });
+      }
+      return (samples: samples, voice: voice);
     });
+    checkLogin();
+    if (mounted && _avatarData?.id == avatar.id) {
+      setState(() {
+        final latest = _avatarData!;
+        _avatarData = latest.copyWith(
+          audioUrls: confirmed.samples,
+          training: {...?latest.training, 'voice': confirmed.voice},
+        );
+        final active = confirmed.voice['activeUrl'];
+        _activeAudioUrl = confirmed.samples.contains(active)
+            ? active as String
+            : confirmed.samples.firstOrNull;
+      });
+    }
+    return url;
   }
 
   String pathFromLocalFile(String p) {
@@ -4273,29 +4541,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     } while (existing.contains(cand));
     existing.add(cand);
     return cand;
-  }
-
-  String _buildProfileTextContent({
-    required String firstName,
-    String? lastName,
-    String? nickname,
-    DateTime? birthDate,
-    DateTime? deathDate,
-    int? calculatedAge,
-  }) {
-    final List<String> lines = [];
-    final String fullName = [
-      firstName,
-      if (lastName != null && lastName.isNotEmpty) lastName,
-    ].join(' ').trim();
-    if (fullName.isNotEmpty) lines.add('Name: $fullName');
-    if (nickname != null && nickname.isNotEmpty) {
-      lines.add('Spitzname: $nickname');
-    }
-    if (birthDate != null) lines.add('Geburtsdatum: ${_formatDate(birthDate)}');
-    if (deathDate != null) lines.add('Sterbedatum: ${_formatDate(deathDate)}');
-    if (calculatedAge != null) lines.add('Alter (berechnet): $calculatedAge');
-    return lines.join('\n');
   }
 
   // Hero-Image Thumbnail mit GMBC Border 2px nur für Hero-Image
@@ -4516,11 +4761,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           setState(() {
             _liveAvatarAgentId = agentId;
           });
-          debugPrint('✅ Live Avatar Agent ID geladen: $agentId');
         }
       }
-    } catch (e) {
-      debugPrint('❌ Fehler beim Laden der Live Avatar Daten: $e');
+    } catch (_) {
+      debugPrint('Live-Avatar-Daten konnten nicht geladen werden.');
     }
   }
 
@@ -4558,7 +4802,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           imageStream.removeListener(listener);
         },
         onError: (exception, stackTrace) {
-          debugPrint('❌ Fehler beim Laden des Hero-Images: $exception');
           completer.completeError(exception);
           imageStream.removeListener(listener);
         },
@@ -4589,8 +4832,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
       debugPrint('✅ source-max-dim berechnet: ${width}x$height → $optimal px');
       debugPrint('💡 Empfehlung: $optimal (basierend auf Bild-Größe)');
-    } catch (e) {
-      debugPrint('❌ Fehler beim Berechnen von source-max-dim: $e');
+    } catch (_) {
+      debugPrint('Bildgröße konnte nicht ermittelt werden.');
       // Fallback auf 1600
       setState(() {
         _sourceMaxDims[dynamicsId] = 1600;
@@ -4599,7 +4842,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<bool> _confirmDynamicsChange() async {
-    if (_dynamicsData['basic']?['video_url'] == null) return true;
+    if (dynamicsVideoUrl(_dynamicsData['basic']) == null) return true;
     return await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
@@ -4625,7 +4868,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _setHeroVideo(String url) async {
-    final currentDynamics = _dynamicsData['basic']?['video_url'] as String?;
+    final currentDynamics = dynamicsVideoUrl(_dynamicsData['basic']);
     if (_isDeleteMode ||
         url == _getHeroVideoUrl() ||
         !await _confirmDynamicsChange() ||
@@ -4846,7 +5089,14 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                 updatedAt: DateTime.now(),
                 role: _role ?? _avatarData!.role,
               );
-              final ok = await _avatarService.updateAvatar(updated);
+              final ok = await _avatarService.updateAvatar(
+                updated,
+                previous: _avatarData,
+                fields: const {
+                  'training.bithuman.figureId',
+                  'training.bithuman.modelHash',
+                },
+              );
               if (ok) _applyAvatar(updated);
             } else {
               final b = await fRes.stream.bytesToString();
@@ -5097,6 +5347,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     Uint8List? bytes,
     File? file,
     int? durationMs,
+    bool convertHero = false,
     String? guidePhotoBefore,
     void Function(double)? onProgress,
   }) async {
@@ -5117,6 +5368,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       name,
       size,
       checksum,
+      convertHero: convertHero,
       guidePhotoBefore: guidePhotoBefore,
     );
     final collection = MediaService().collection(avatarId, type);
@@ -5156,6 +5408,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       checksum,
       rights: rights,
       profile: true,
+      convertHero: convertHero,
       guidePhotoBefore: guidePhotoBefore,
     );
     final ref = FirebaseStorage.instance.ref(upload.storagePath);
@@ -5167,6 +5420,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           upload,
           size,
           checksum,
+          convertHero: convertHero,
         )) {
           throw StateError('Upload source changed');
         }
@@ -5179,6 +5433,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       final metadata = SettableMetadata(
         contentType: type == AvatarMediaType.image
             ? GalleryMediaUpload.imageMime(upload.storagePath)
+            : convertHero
+            ? 'application/octet-stream'
             : FirebaseStorageService.videoContentType(name),
         customMetadata: {
           'mediaId': upload.id,
@@ -5194,10 +5450,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         expectedBytes: size,
       );
     }
+    final hero = convertHero ? await recovery.finishHeroMp4(upload) : null;
     if (type == AvatarMediaType.image) onProgress?.call(1.0);
     final media = AvatarMedia.fromMap({
       ...draft.toMap(),
-      'url': await ref.getDownloadURL(),
+      if (hero != null) 'durationMs': hero.durationMs,
+      'url': hero?.url ?? await ref.getDownloadURL(),
     }, documentId: upload.id);
     await recovery.publish(
       upload,
@@ -5216,7 +5474,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   void _showPublishedProfileUpload(String avatarId, AvatarMedia media) {
-    if (!mounted || _avatarData?.id != avatarId) return;
+    if (!mounted ||
+        _avatarData?.id != avatarId ||
+        _avatarData?.userId != FirebaseAuth.instance.currentUser?.uid)
+      return;
     setState(() {
       _mediaOriginalNames[ProfileMedia.key(media.url)] =
           media.originalFileName ?? media.id;
@@ -5228,17 +5489,40 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _resumeProfileUploads(String avatarId) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    final login = currentOwnerLogin();
+    if (login == null) return;
+    bool current() =>
+        mounted &&
+        _avatarData?.id == avatarId &&
+        _avatarData?.userId == login.uid &&
+        currentOwnerLogin() == login;
+    if (!current()) return;
     try {
-      final recovery = GalleryUploadRecovery(avatarId: avatarId, ownerUid: uid);
+      final recovery = GalleryUploadRecovery(
+        avatarId: avatarId,
+        ownerUid: login.uid,
+      );
       final files = await recovery.resume(
         profileOnly: true,
-        onProfileCommitted: (update) =>
-            _applyProfileMediaUpdate(avatarId, update),
+        onProfileCommitted: (update) {
+          if (current()) _applyProfileMediaUpdate(avatarId, update);
+        },
+        onHeroStorageFull: () {
+          if (!mounted || !current()) return;
+          _showSystemSnack(
+            context.read<LocalizationService>().t('storage.full'),
+          );
+        },
       );
+      if (!current()) return;
       for (final media in files) {
         _showPublishedProfileUpload(avatarId, media);
+      }
+    } on StateError {
+      if (mounted && current()) {
+        _showSystemSnack(
+          context.read<LocalizationService>().t('errorUploadFailed'),
+        );
       }
     } on FirebaseException {
       // The reservation remains available on the next connected visit.
@@ -5408,6 +5692,9 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           forUpload: true,
         );
         if (rights == null || !mounted) return;
+        // Inspect the selected clip after any user-requested edit. Never send
+        // the discarded part of the recording to the server.
+        final convertHero = !ProfileVideoExport.isMp4(clip.bytes!);
         final url = await _showBlockingProgress<String>(
           showInGuide: true,
           title: loc.t('avatars.details.uploadVideosTitle'),
@@ -5418,15 +5705,21 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           progress: progress,
           task: () => _saveProfileUpload(
             avatarId,
-            clip.name!,
+            p.setExtension(clip.name!, '.mp4'),
             type: AvatarMediaType.video,
+            convertHero: convertHero,
             rights: rights,
             bytes: clip.bytes!,
             durationMs: clip.endMs - clip.startMs,
             onProgress: (part) => progress.value = part,
           ),
         );
-        if (url != null) await _chooseGuideVideoPoster(url, bytes: clip.bytes);
+        if (url != null) {
+          await _chooseGuideVideoPoster(
+            url,
+            bytes: convertHero ? null : clip.bytes,
+          );
+        }
       } finally {
         progress.dispose();
       }
@@ -5520,15 +5813,17 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   Future<void> _onAddAudio() async {
     final locSvc = context.read<LocalizationService>();
+    final login = currentOwnerLogin();
+    final avatar = _avatarData;
+    if (login == null || avatar == null || login.uid != avatar.userId) return;
     final result = await _pickProfileFiles(
       FileType.custom,
       allowedExtensions: FirebaseStorageService.voiceSampleExtensions,
     );
     if (result != null && mounted && _avatarData != null) {
       if (result.files.isEmpty || !await _canContinueProfileAction()) return;
-      final avatar = _avatarData!;
+      if (currentOwnerLogin() != login || _avatarData?.id != avatar.id) return;
       final select = _guided;
-      final String avatarId = avatar.id;
       final List<String> uploaded = [];
       final progress = ValueNotifier<double>(0.0);
       if (_guided) {
@@ -5555,53 +5850,23 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           progress: progress,
           task: () async {
             for (int i = 0; i < result.files.length; i++) {
-              final sel = result.files[i];
-              final String origName = sel.name;
-              final String base = origName.isNotEmpty
-                  ? origName
-                  : 'audio_$i.mp3';
-              final String audioPath =
-                  'avatars/$avatarId/audio/${DateTime.now().millisecondsSinceEpoch}_$i$base';
-
-              String? url;
-              final perFileWeight = 1.0 / result.files.length;
-
-              if (kIsWeb) {
-                // Web: immer Bytes verwenden, kein dart:io File
-                final bytes = sel.bytes;
-                if (bytes == null) {
-                  throw StateError(locSvc.t('errorUploadFailed'));
-                }
-                url = await FirebaseStorageService.uploadAudioBytes(
-                  bytes,
-                  fileName: base,
-                  customPath: audioPath,
-                  onProgress: (v) {
-                    progress.value = (i * perFileWeight) + (v * perFileWeight);
-                  },
-                );
-              } else {
-                // Mobile/Desktop: File-basiert mit Fortschritt
-                if (sel.path == null) {
-                  throw StateError(locSvc.t('errorUploadFailed'));
-                }
-                final file = File(sel.path!);
-                url = await FirebaseStorageService.uploadWithProgress(
-                  file,
-                  'audio',
-                  customPath: audioPath,
-                  onProgress: (v) {
-                    progress.value = (i * perFileWeight) + (v * perFileWeight);
-                  },
-                );
-              }
-
-              if (url == null) throw StateError(locSvc.t('errorUploadFailed'));
-              await _saveVoiceSample(avatar, url, origName, select: select);
+              final url = await _saveVoiceSample(
+                avatar,
+                login,
+                result.files[i],
+                select: select,
+                onProgress: (v) =>
+                    progress.value = (i + v) / result.files.length,
+              );
               uploaded.add(url);
             }
           },
         );
+      } catch (_) {
+        if (mounted && currentOwnerLogin() == login) {
+          _showSystemSnack(locSvc.t('errorUploadFailed'));
+        }
+        return;
       } finally {
         if (mounted && _guided) setState(() => _guideAudioUpload = null);
         progress.dispose();
@@ -5685,7 +5950,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   : 'Wird nicht im Chat angezeigt',
               child: GestureDetector(
                 onTap: () async {
-                  final newValue = !(_avatarData?.firstNamePublic ?? false);
+                  final previous = _avatarData;
+                  if (previous == null ||
+                      !_pendingProfileFields.add('firstNamePublic'))
+                    return;
+                  final newValue = !(previous.firstNamePublic ?? false);
                   if (_avatarData != null) {
                     setState(() {
                       _avatarData = _avatarData!.copyWith(
@@ -5694,9 +5963,30 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                     });
 
                     // Sofort speichern
+                    final pending = _avatarData!;
                     final success = await _avatarService.updateAvatar(
-                      _avatarData!,
+                      pending,
+                      fields: const {'firstNamePublic'},
                     );
+                    _pendingProfileFields.remove('firstNamePublic');
+                    if (!mounted ||
+                        _avatarData?.id != pending.id ||
+                        _avatarData?.userId != pending.userId ||
+                        _avatarData?.firstNamePublic != newValue)
+                      return;
+                    if (!success) {
+                      setState(
+                        () => _avatarData = _avatarData!.copyWith(
+                          firstNamePublic: previous.firstNamePublic ?? false,
+                        ),
+                      );
+                      _showSystemSnack(
+                        context.read<LocalizationService>().t(
+                          'avatars.details.saveFailed',
+                        ),
+                      );
+                      return;
+                    }
                     if (success && mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
@@ -5780,7 +6070,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   : 'Wird nicht im Chat angezeigt',
               child: GestureDetector(
                 onTap: () async {
-                  final newValue = !(_avatarData?.nicknamePublic ?? false);
+                  final previous = _avatarData;
+                  if (previous == null ||
+                      !_pendingProfileFields.add('nicknamePublic'))
+                    return;
+                  final newValue = !(previous.nicknamePublic ?? false);
                   if (_avatarData != null) {
                     setState(() {
                       _avatarData = _avatarData!.copyWith(
@@ -5789,9 +6083,30 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                     });
 
                     // Sofort speichern
+                    final pending = _avatarData!;
                     final success = await _avatarService.updateAvatar(
-                      _avatarData!,
+                      pending,
+                      fields: const {'nicknamePublic'},
                     );
+                    _pendingProfileFields.remove('nicknamePublic');
+                    if (!mounted ||
+                        _avatarData?.id != pending.id ||
+                        _avatarData?.userId != pending.userId ||
+                        _avatarData?.nicknamePublic != newValue)
+                      return;
+                    if (!success) {
+                      setState(
+                        () => _avatarData = _avatarData!.copyWith(
+                          nicknamePublic: previous.nicknamePublic ?? false,
+                        ),
+                      );
+                      _showSystemSnack(
+                        context.read<LocalizationService>().t(
+                          'avatars.details.saveFailed',
+                        ),
+                      );
+                      return;
+                    }
                     if (success && mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
@@ -5875,7 +6190,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                   : 'Wird nicht im Chat angezeigt',
               child: GestureDetector(
                 onTap: () async {
-                  final newValue = !(_avatarData?.lastNamePublic ?? false);
+                  final previous = _avatarData;
+                  if (previous == null ||
+                      !_pendingProfileFields.add('lastNamePublic'))
+                    return;
+                  final newValue = !(previous.lastNamePublic ?? false);
                   if (_avatarData != null) {
                     setState(() {
                       _avatarData = _avatarData!.copyWith(
@@ -5884,9 +6203,30 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
                     });
 
                     // Sofort speichern
+                    final pending = _avatarData!;
                     final success = await _avatarService.updateAvatar(
-                      _avatarData!,
+                      pending,
+                      fields: const {'lastNamePublic'},
                     );
+                    _pendingProfileFields.remove('lastNamePublic');
+                    if (!mounted ||
+                        _avatarData?.id != pending.id ||
+                        _avatarData?.userId != pending.userId ||
+                        _avatarData?.lastNamePublic != newValue)
+                      return;
+                    if (!success) {
+                      setState(
+                        () => _avatarData = _avatarData!.copyWith(
+                          lastNamePublic: previous.lastNamePublic ?? false,
+                        ),
+                      );
+                      _showSystemSnack(
+                        context.read<LocalizationService>().t(
+                          'avatars.details.saveFailed',
+                        ),
+                      );
+                      return;
+                    }
                     if (success && mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
@@ -6456,28 +6796,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           );
         }
 
-        // Upload Text Files
-        // a) profile.txt mit Basisdaten immer aktualisieren (nicht in Liste)
-        final String profilePath = 'avatars/$avatarId/texts/profile.txt';
-        final String profileContent = _buildProfileTextContent(
-          firstName: _firstNameController.text.trim(),
-          lastName: _lastNameController.text.trim().isEmpty
-              ? null
-              : _lastNameController.text.trim(),
-          nickname: _nicknameController.text.trim().isEmpty
-              ? null
-              : _nicknameController.text.trim(),
-          birthDate: _birthDate,
-          deathDate: _deathDate,
-          calculatedAge: _calculatedAge,
-        );
-        final profileUrl = await FirebaseStorageService.uploadTextBytes(
-          Uint8List.fromList(utf8.encode(profileContent)),
-          customPath: profilePath,
-        );
-        if (profileUrl == null) throw StateError('Profile upload incomplete');
-
-        // b) Freitext als sichtbare Datei hochladen (in Liste aufnehmen)
+        // Freitext als sichtbare Datei hochladen (in Liste aufnehmen)
         if (freeText.isNotEmpty && freeTextLocalFileName != null) {
           final storageCopyPath =
               'avatars/$avatarId/texts/$freeTextLocalFileName';
@@ -6533,21 +6852,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           );
         }
 
-        // Upload Audio Files einzeln (wird gespeichert und im Avatar geführt)
-        final List<String> allAudios = List<String>.from(
-          _avatarData?.audioUrls ?? const <String>[],
-        );
-        for (int i = 0; i < _newAudioFiles.length; i++) {
-          final String base = p.basename(_newAudioFiles[i].path);
-          final String audioPath =
-              'avatars/$avatarId/audio/${DateTime.now().millisecondsSinceEpoch}_$i$base';
-          final url = await FirebaseStorageService.uploadAudio(
-            _newAudioFiles[i],
-            customPath: audioPath,
-          );
-          if (url != null) allAudios.add(url);
-        }
-
         // 3) Profilbild setzen, falls noch nicht gewählt
         String? avatarImageUrl = _profileImageUrl;
         if (avatarImageUrl == null && allImages.isNotEmpty) {
@@ -6555,35 +6859,11 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         }
 
         // 3b) Training-Counts aktualisieren
-        // Voice-Map aufbauen: bestehenden elevenVoiceId erhalten oder Auswahl verwenden
-        String? existingVoiceId;
-        try {
-          existingVoiceId =
-              (_avatarData?.training?['voice']?['elevenVoiceId'] as String?)
-                  ?.trim();
-        } catch (_) {}
-
         final totalDocuments =
             allImages.length +
             allVideos.length +
             allTexts.length +
             (_avatarData!.writtenTexts.length);
-        // ElevenLabs Voice-ID bestimmen
-        final Map<String, dynamic> prevVoice = Map<String, dynamic>.from(
-          _avatarData?.training?['voice'] ?? {},
-        );
-        final String? cloneVoiceId = (prevVoice['cloneVoiceId'] as String?)
-            ?.trim();
-        String? chosenVoiceId;
-        if (_selectedVoiceId == '__CLONE__') {
-          // explizit Klon nutzen
-          chosenVoiceId = cloneVoiceId ?? existingVoiceId;
-        } else if ((_selectedVoiceId ?? '').isNotEmpty) {
-          chosenVoiceId = _selectedVoiceId;
-        } else {
-          chosenVoiceId = existingVoiceId;
-        }
-
         final training = {
           'status': 'pending',
           'startedAt': null,
@@ -6604,16 +6884,12 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           'lastError': null,
           'jobId': null,
           'needsRetrain': true,
-          'voice': {
-            'activeUrl': _activeAudioUrl,
-            'candidates': allAudios,
-            if ((chosenVoiceId)?.isNotEmpty == true)
-              'elevenVoiceId': chosenVoiceId,
-          },
         };
 
         // Save the profile before the server indexes the selected files.
-        final updated = _avatarData!.copyWith(
+        final original = _avatarData!;
+        final updated = original.copyWith(
+          replaceProfile: true,
           firstName: _firstNameController.text.trim(),
           nickname: _nicknameController.text.trim().isEmpty
               ? null
@@ -6637,9 +6913,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           imageUrls: allImages,
           videoUrls: allVideos,
           textFileUrls: allTexts,
-          audioUrls: allAudios,
           avatarImageUrl: avatarImageUrl,
-          training: training,
+          training: {...?original.training, ...training},
           greetingText: _greetingController.text.trim(),
           role: _role,
         );
@@ -6649,7 +6924,30 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           title: locSvc.t('avatars.details.savingTitle'),
           message: locSvc.t('avatars.details.savingData'),
           task: () async {
-            ok = await _avatarService.updateAvatar(updated);
+            ok = await _avatarService.updateAvatar(
+              updated,
+              previous: original,
+              fields: const {
+                'firstName',
+                'nickname',
+                'lastName',
+                'city',
+                'postalCode',
+                'country',
+                'birthDate',
+                'deathDate',
+                'calculatedAge',
+                'imageUrls',
+                'videoUrls',
+                'textFileUrls',
+                'avatarImageUrl',
+                'greetingText',
+                'role',
+                'training.totalDocuments',
+                'training.totalFiles',
+                'training.needsRetrain',
+              },
+            );
           },
         );
         if (!mounted) return;
@@ -6684,7 +6982,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           if (_textAreaController.text.trim() == freeText)
             _textAreaController.clear();
           _newTextFiles.clear();
-          _newAudioFiles.clear();
           try {
             await _showBlockingProgress<void>(
               title: locSvc.t('avatars.details.savingTitle'),
@@ -6846,6 +7143,29 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     String? url,
     Set<String>? changedUrls,
   }) async {
+    List<int>? profileDateOffsets;
+    if (action == 'syncAll') {
+      // The server renders the profile from its current snapshot. Preserve
+      // the local calendar day at each date, including daylight saving time.
+      final snapshot = await FirebaseFirestore.instance
+          .collection('avatars')
+          .doc(avatarId)
+          .get(const GetOptions(source: Source.server));
+      final data = snapshot.data();
+      if (!mounted ||
+          data == null ||
+          _avatarData?.id != avatarId ||
+          data['deleting'] == true ||
+          data['userId'] != _avatarData?.userId ||
+          data['userId'] != FirebaseAuth.instance.currentUser?.uid) {
+        throw StateError('Profile unavailable');
+      }
+      final saved = AvatarData.fromMap({...data, 'id': avatarId});
+      profileDateOffsets = [
+        saved.birthDate?.timeZoneOffset.inMinutes ?? 0,
+        saved.deathDate?.timeZoneOffset.inMinutes ?? 0,
+      ];
+    }
     final result = await FirebaseFunctions.instance
         .httpsCallable(
           'manageAvatarMemoryFiles',
@@ -6854,14 +7174,19 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         .call({
           'avatarId': avatarId,
           'action': action,
-          if (url != null) 'url': url,
+          'profileDateOffsets': ?profileDateOffsets,
+          'url': ?url,
           if (changedUrls != null) 'changedUrls': changedUrls.toList(),
           'target_tokens': _targetTokens.round(),
-          'overlap': (_targetTokens * (_overlapPercent / 100.0)).round(),
+          'overlap': (_targetTokens * (_overlapPercent / 100.0)).round().clamp(
+            0,
+            _targetTokens.round() * 40 ~/ 100,
+          ),
           'min_chunk_tokens': _minChunkTokens.round(),
         });
-    if (result.data['complete'] != true)
+    if (result.data['complete'] != true) {
       throw StateError('Memory processing incomplete');
+    }
   }
 
   Future<void> _confirmDeleteSelectedImages() async {
@@ -6997,7 +7322,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       );
       if (selected.isEmpty) continue;
       final deletingVideoHero = video && selected.contains(_getHeroVideoUrl());
-      final confirmedDynamics = _dynamicsData['basic']?['video_url'] as String?;
+      final confirmedDynamics = dynamicsVideoUrl(_dynamicsData['basic']);
       if (deletingVideoHero && !await _confirmDynamicsChange()) return;
       final documents = await MediaService().profileSourceDocuments(
         avatarId,
@@ -7822,99 +8147,100 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
   }
 
   Future<void> _deleteDynamicsVideo(String dynamicsId) async {
-    if (_avatarData == null) return;
-
-    final dynamicsName =
-        (_dynamicsData[dynamicsId]?['name'] as String?) ??
-        (dynamicsId == 'basic' ? 'Basic' : dynamicsId);
-
-    // Bestätigung
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Video löschen?'),
-        content: Text(
-          'Möchtest du das generierte Video für "$dynamicsName" wirklich löschen?\n\n'
-          '${dynamicsId == 'basic' ? 'Im Chat wird dann nur das Hero-Image angezeigt.' : ''}',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Abbrechen'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Löschen'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed != true) return;
-
+    final avatar = _avatarData;
+    final url = dynamicsVideoUrl(_dynamicsData[dynamicsId]);
+    if (avatar == null || url == null) return;
+    bool current() =>
+        mounted &&
+        _avatarData?.id == avatar.id &&
+        FirebaseAuth.instance.currentUser?.uid == avatar.userId;
+    if (!current() || !_deletingDynamics.add(dynamicsId)) return;
     try {
-      // Lösche Video-URL aus Firestore
-      await FirebaseFirestore.instance
-          .collection('avatars')
-          .doc(_avatarData!.id)
-          .update({
-            'dynamics.$dynamicsId.video_url': FieldValue.delete(),
-            'dynamics.$dynamicsId.status': 'pending',
-          });
+      final dynamicsName =
+          (_dynamicsData[dynamicsId]?['name'] as String?) ??
+          (dynamicsId == 'basic' ? 'Basic' : dynamicsId);
 
-      // Aktualisiere lokalen State
+      // Bestätigung
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Video löschen?'),
+          content: Text(
+            'Möchtest du das generierte Video für "$dynamicsName" wirklich löschen?\n\n'
+            '${dynamicsId == 'basic' ? 'Im Chat wird dann nur das Hero-Image angezeigt.' : ''}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Abbrechen'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              style: TextButton.styleFrom(foregroundColor: Colors.red),
+              child: const Text('Löschen'),
+            ),
+          ],
+        ),
+      );
+
+      if (confirmed != true || !current()) return;
+      final db = FirebaseFirestore.instance;
+      final ref = db.collection('avatars').doc(avatar.id);
+      await db.runTransaction((tx) async {
+        final data = (await tx.get(ref)).data();
+        if (!current() ||
+            data?['userId'] != avatar.userId ||
+            data?['deleting'] == true ||
+            dynamicsVideoUrl(data?['dynamics']?[dynamicsId]) != url) {
+          throw StateError('Generation changed');
+        }
+        tx.update(ref, resetDynamicsFields(dynamicsId));
+      });
+      if (!current() || dynamicsVideoUrl(_dynamicsData[dynamicsId]) != url)
+        return;
       setState(() {
-        _dynamicsData[dynamicsId]?['video_url'] = null;
+        for (final field in dynamicsOutputs) {
+          _dynamicsData[dynamicsId]?.remove(field);
+        }
         _dynamicsData[dynamicsId]?['status'] = 'pending';
       });
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('✅ Video für "$dynamicsName" gelöscht'),
-            backgroundColor: Colors.green,
-          ),
+    } catch (_) {
+      if (current())
+        _showSystemSnack(
+          context.read<LocalizationService>().t('avatars.details.deleteFailed'),
         );
-      }
-    } catch (e) {
-      debugPrint('❌ Fehler beim Löschen: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Fehler beim Löschen: $e'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
+    } finally {
+      _deletingDynamics.remove(dynamicsId);
     }
   }
 
-  void _cancelDynamicsGeneration(String dynamicsId) {
-    if (!_generatingDynamics.contains(dynamicsId)) return;
-    _dynamicsWaiters.remove(dynamicsId);
-
-    // Timer stoppen
-    _dynamicsTimers[dynamicsId]?.cancel();
-    _dynamicsTimers.remove(dynamicsId);
-
-    // Status zurücksetzen
-    setState(() {
-      _generatingDynamics.remove(dynamicsId);
-      _dynamicsTimeRemaining.remove(dynamicsId);
-    });
-
-    final dynamicsName =
-        (_dynamicsData[dynamicsId]?['name'] as String?) ??
-        (dynamicsId == 'basic' ? 'Basic' : dynamicsId);
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('⚠️ Generierung von "$dynamicsName" abgebrochen'),
-        backgroundColor: Colors.orange,
-        duration: const Duration(seconds: 3),
-      ),
-    );
+  Future<void> _cancelDynamicsGeneration(String dynamicsId) async {
+    final cancel = _cancelRequests[dynamicsId];
+    if (cancel == null || !_stoppingDynamics.add(dynamicsId)) return;
+    final loc = context.read<LocalizationService>();
+    bool current() =>
+        mounted &&
+        _cancelRequests[dynamicsId] == cancel &&
+        _avatarData?.userId == FirebaseAuth.instance.currentUser?.uid;
+    setState(() {});
+    try {
+      final result = await cancel();
+      if (!current()) return;
+      if (result['status'] == 'refunded' && result['reason'] == 'cancelled') {
+        _dynamicsWaiters.remove(dynamicsId);
+        _cancelRequests.remove(dynamicsId);
+        _dynamicsTimers.remove(dynamicsId)?.cancel();
+        _dynamicsTimeRemaining.remove(dynamicsId);
+        _generatingDynamics.remove(dynamicsId);
+      } else if (result['status'] == 'trainingRunning') {
+        _showSystemSnack(loc.t('training.pending'));
+      }
+    } catch (_) {
+      if (current()) _showSystemSnack(loc.t('training.pending'));
+    } finally {
+      _stoppingDynamics.remove(dynamicsId);
+      if (mounted) setState(() {});
+    }
   }
 
   // 🚀 Live Avatar mit bitHuman generieren
@@ -7967,7 +8293,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           'bithuman-generation:${firestore.app.options.projectId}:$uid:$avatarId:$model';
       final requestId =
           prefs.getString(key) ?? firestore.collection('avatars').doc().id;
-      await prefs.setString(key, requestId);
+      if (!await prefs.setString(key, requestId)) {
+        throw StateError('Generation request could not be saved');
+      }
+      if (!mounted ||
+          FirebaseAuth.instance.currentUser?.uid != uid ||
+          _avatarData?.id != avatarId)
+        return;
       final ok = await CreditsService.trySpendCredits(
         credits: _creditsPerLiveAvatarGeneration,
         actionType: 'liveAvatar',
@@ -8006,7 +8338,6 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       }
 
       // BitHuman Agent erstellen (mit gewähltem Model)
-      debugPrint('🎬 Creating Agent with model: $model');
       final claim = await BitHumanService.createAgent(
         avatarId: avatarId,
         requestId: requestId,
@@ -8022,6 +8353,10 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       if (FirebaseAuth.instance.currentUser?.uid != uid) return;
       final status = generation.status;
       final agentId = generation.agentId;
+      if (status == 'superseded') {
+        if (prefs.getString(key) == requestId) await prefs.remove(key);
+        return;
+      }
       if ((status == 'failed' || status == 'refunded') &&
           prefs.getString(key) == requestId) {
         await prefs.remove(key);
@@ -8037,9 +8372,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(
-                '✅ Live Avatar erfolgreich erstellt!\nAgent ID: $agentId',
-              ),
+              content: const Text('✅ Live Avatar erfolgreich erstellt!'),
               backgroundColor: Colors.green,
               duration: const Duration(seconds: 5),
             ),
@@ -8063,13 +8396,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           );
         }
       }
-    } catch (e, stackTrace) {
-      debugPrint('❌ Fehler bei Live Avatar Generierung: $e');
-      debugPrint('   StackTrace: $stackTrace');
+    } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('❌ Fehler: $e'),
+            content: Text(
+              context.read<LocalizationService>().t('training.failed'),
+            ),
             backgroundColor: Colors.red,
             duration: const Duration(seconds: 5),
           ),
@@ -8106,11 +8439,13 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   Future<void> _generateDynamics(String dynamicsId) async {
     final avatar = _avatarData;
-    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final login = currentOwnerLogin();
     if (avatar == null ||
-        uid == null ||
-        _generatingDynamics.contains(dynamicsId))
+        login == null ||
+        avatar.userId != login.uid ||
+        _generatingDynamics.contains(dynamicsId)) {
       return;
+    }
     if ((_getHeroVideoUrl() ?? '').isEmpty) {
       _showSystemSnack('Bitte zuerst ein Hero-Video hochladen und definieren.');
       return;
@@ -8122,11 +8457,21 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
     final loc = context.read<LocalizationService>();
     final waiter = Object();
     _dynamicsWaiters[dynamicsId] = waiter;
+    final source = jsonEncode([_getHeroImageUrl(), _getHeroVideoUrl()]);
+    final parameters = {
+      'driving_multiplier': _drivingMultipliers[dynamicsId] ?? 0.41,
+      'scale': _animationScales[dynamicsId] ?? 1.7,
+      'source_max_dim': _sourceMaxDims[dynamicsId] ?? 1600,
+      'animation_region': _animationRegions[dynamicsId] ?? 'all',
+      'flag_normalize_lip': _flagsNormalizeLip[dynamicsId] ?? true,
+      'flag_pasteback': _flagsPasteback[dynamicsId] ?? true,
+    };
     bool watching() =>
         mounted &&
         _dynamicsWaiters[dynamicsId] == waiter &&
         _avatarData?.id == avatar.id &&
-        FirebaseAuth.instance.currentUser?.uid == uid;
+        _avatarData?.userId == login.uid &&
+        currentOwnerLogin() == login;
     setState(() => _generatingDynamics.add(dynamicsId));
     try {
       var maxCredits = 0;
@@ -8139,19 +8484,19 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
         maxCredits = _creditsPerDynamicsGeneration;
       }
 
-      Future<Map<String, dynamic>> submit() => AvatarTrainingService.generate(
-        uid: uid,
-        avatarId: avatar.id,
-        service: 'dynamics',
-        dynamicsId: dynamicsId,
-        maxCredits: maxCredits,
-        parameters: {
-          'driving_multiplier': _drivingMultipliers[dynamicsId] ?? 0.41,
-          'scale': _animationScales[dynamicsId] ?? 1.7,
-          'source_max_dim': _sourceMaxDims[dynamicsId] ?? 1600,
-          'animation_region': _animationRegions[dynamicsId] ?? 'all',
-        },
-      );
+      String? activeRequestId;
+      Future<Map<String, dynamic>> submit({bool cancel = false}) =>
+          AvatarTrainingService.generate(
+            uid: login.uid,
+            avatarId: avatar.id,
+            service: 'dynamics',
+            dynamicsId: dynamicsId,
+            dynamicsSource: source,
+            cancel: cancel,
+            resumeRequestId: activeRequestId,
+            maxCredits: maxCredits,
+            parameters: parameters,
+          );
 
       if (!watching()) return;
       Map<String, dynamic> result;
@@ -8173,15 +8518,18 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       final deadline = DateTime.now().add(const Duration(seconds: 120));
       if (!watching()) return;
       if (result['status'] == 'trainingRunning') {
-        _dynamicsTimeRemaining[dynamicsId] = 120;
+        activeRequestId = result['requestId'] as String;
+        _cancelRequests[dynamicsId] = () => submit(cancel: true);
+        setState(() => _dynamicsTimeRemaining[dynamicsId] = 120);
         _dynamicsTimers[dynamicsId]?.cancel();
         _dynamicsTimers[dynamicsId] = Timer.periodic(
           const Duration(seconds: 1),
           (timer) {
-            if (!mounted || !_generatingDynamics.contains(dynamicsId)) {
+            if (!watching()) {
               timer.cancel();
               return;
             }
+            if (!DateTime.now().isBefore(deadline)) timer.cancel();
             setState(
               () => _dynamicsTimeRemaining[dynamicsId] = deadline
                   .difference(DateTime.now())
@@ -8191,36 +8539,95 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           },
         );
       }
-      while (result['status'] == 'trainingRunning' &&
-          DateTime.now().isBefore(deadline)) {
-        await Future<void>.delayed(const Duration(seconds: 5));
+      // The display estimate is shorter than the worker's runtime. Keep
+      // polling the same reservation through server-side reconciliation.
+      var networkPending = false;
+      while (result['status'] == 'trainingRunning') {
+        await Future<void>.delayed(
+          Duration(
+            seconds: !networkPending && DateTime.now().isBefore(deadline)
+                ? 5
+                : 20,
+          ),
+        );
         if (!watching()) return;
-        result = await submit();
+        try {
+          result = await submit();
+          networkPending = false;
+        } on FirebaseFunctionsException catch (error) {
+          if (!watching()) return;
+          if (!const {
+            'unavailable',
+            'deadline-exceeded',
+            'internal',
+            'unknown',
+            'aborted',
+          }.contains(error.code)) {
+            rethrow;
+          }
+          if (!networkPending) _showSystemSnack(loc.t('training.pending'));
+          networkPending = true;
+        }
+        if (!watching()) return;
       }
-      if (!mounted ||
-          _avatarData?.id != avatar.id ||
-          FirebaseAuth.instance.currentUser?.uid != uid)
-        return;
+      if (!watching()) return;
       if (result['status'] == 'ready') {
-        await _fetchLatest(avatar.id);
-        if (mounted) await _loadDynamicsData(avatar.id);
+        // The confirmation commits the free-run flag. Keep the current form,
+        // media and controls, including edits made during generation.
+        setState(() {
+          _avatarData = _avatarData!.copyWith(
+            training: {...?_avatarData!.training, 'dynamicsFreeUsed': true},
+          );
+        });
+        final requestId = result['requestId'];
+        if (_dynamicsData[dynamicsId]?['generationRequestId'] != requestId) {
+          final DocumentSnapshot<Map<String, dynamic>> snapshot;
+          try {
+            snapshot = await AvatarSectionSession.avatar(
+              avatar.id,
+              fresh: true,
+            );
+          } on FirebaseException {
+            // Generation already succeeded. The listener can deliver the output
+            // when the connection resumes, without prompting a paid retry.
+            return;
+          }
+          if (!watching() ||
+              source != jsonEncode([_getHeroImageUrl(), _getHeroVideoUrl()])) {
+            return;
+          }
+          final data = snapshot.data();
+          final output = data?['dynamics']?[dynamicsId];
+          if (data?['userId'] == login.uid &&
+              data?['deleting'] != true &&
+              output is Map &&
+              output['status'] == 'ready' &&
+              output['generationRequestId'] == requestId) {
+            setState(() {
+              _dynamicsData[dynamicsId] = Map<String, dynamic>.from(output);
+            });
+          }
+        }
       } else if (result['status'] == 'refunded') {
-        _showSystemSnack(loc.t('training.failed'));
+        if (result['reason'] != 'cancelled')
+          _showSystemSnack(loc.t('training.failed'));
       } else {
         _showSystemSnack(loc.t('training.pending'));
       }
     } on FirebaseFunctionsException catch (e) {
-      if (mounted)
+      if (watching())
         _showSystemSnack(
           e.message == 'NOT_ENOUGH_CREDITS'
               ? loc.t('training.insufficient')
               : loc.t('training.failed'),
         );
     } catch (_) {
-      if (mounted) _showSystemSnack(loc.t('training.failed'));
+      if (watching()) _showSystemSnack(loc.t('training.failed'));
     } finally {
       if (_dynamicsWaiters[dynamicsId] == waiter) {
         _dynamicsWaiters.remove(dynamicsId);
+        _cancelRequests.remove(dynamicsId);
+        _dynamicsTimeRemaining.remove(dynamicsId);
         _dynamicsTimers.remove(dynamicsId)?.cancel();
         if (mounted) setState(() => _generatingDynamics.remove(dynamicsId));
       }
@@ -8422,13 +8829,24 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
               .doc(avatarId)
               .get();
 
-      if (!doc.exists) return;
+      if (!mounted || !doc.exists || _avatarData?.id != avatarId) return;
 
       final data = doc.data();
       if (data == null) return;
 
       final dynamics = data['dynamics'] as Map<String, dynamic>?;
       if (dynamics == null || dynamics.isEmpty) return;
+      final changed = <String>{
+        for (final entry in dynamics.entries)
+          if (!_generatingDynamics.contains(entry.key) &&
+              (snapshot == null ||
+                  !_dynamicsData.containsKey(entry.key) ||
+                  !mapEquals(
+                    _dynamicsData[entry.key]?['parameters'] as Map?,
+                    (entry.value as Map)['parameters'] as Map?,
+                  )))
+            entry.key,
+      };
 
       setState(() {
         _dynamicsData = Map<String, Map<String, dynamic>>.from(
@@ -8443,8 +8861,8 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
           }),
         );
 
-        // Lade Parameter für ALLE Dynamics
-        for (final dynamicsId in _dynamicsData.keys) {
+        // Unrelated changes must not reset unsaved controls.
+        for (final dynamicsId in changed) {
           _loadDynamicsParameters(dynamicsId);
         }
       });
@@ -8456,8 +8874,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       //   _restoreGeneratingTimer(dynamicsId);
       // }
 
-      // 🎯 Auto-berechne optimalen source-max-dim für alle Dynamics
-      for (final dynamicsId in _dynamicsData.keys) {
+      for (final dynamicsId in changed) {
         await _autoCalculateSourceMaxDim(dynamicsId);
       }
     } catch (e) {
@@ -8470,25 +8887,28 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
 
   void _startDynamicsListener(String avatarId) {
     _avatarDocSubscription?.cancel();
+    final login = currentOwnerLogin();
+    if (login == null || _avatarData?.userId != login.uid) return;
     _avatarDocSubscription = FirebaseFirestore.instance
         .collection('avatars')
         .doc(avatarId)
         .snapshots()
         .listen((snap) {
-          if (!mounted) return;
+          if (!mounted || currentOwnerLogin() != login) return;
           final data = snap.data();
-          if (data == null) return;
+          if (data == null ||
+              data['userId'] != login.uid ||
+              data['deleting'] == true) {
+            return;
+          }
           final dynamics = data['dynamics'] as Map<String, dynamic>?;
           if (dynamics == null) return;
-          final basic = dynamics['basic'] as Map<String, dynamic>?;
-          if (basic == null) return;
-
-          final status = basic['status'] as String?;
-          if (status == 'ready') {
+          if (dynamics.values.any(
+            (entry) => entry is Map && entry['status'] == 'ready',
+          )) {
             // The submitting action releases its own timer after server confirmation.
             // Lade Daten neu, damit URLs/Chunks im UI erscheinen
             _loadDynamicsData(avatarId, snapshot: snap);
-            setState(() {});
           }
         });
   }
@@ -8646,8 +9066,7 @@ class _AvatarDetailsScreenState extends State<AvatarDetailsScreen> {
       preparedClip: clip?.bytes,
       beforeTrim: hero
           ? () {
-              confirmedDynamics =
-                  _dynamicsData['basic']?['video_url'] as String?;
+              confirmedDynamics = dynamicsVideoUrl(_dynamicsData['basic']);
               return _confirmDynamicsChange();
             }
           : null,

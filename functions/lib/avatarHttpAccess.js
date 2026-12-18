@@ -42,7 +42,7 @@ const admin = __importStar(require("firebase-admin"));
 async function verifiedToken(req, res) {
     var _a;
     const token = (_a = /^Bearer (\S+)$/i.exec(req.get('authorization') || '')) === null || _a === void 0 ? void 0 : _a[1];
-    const user = token ? await admin.auth().verifyIdToken(token).catch(() => null) : null;
+    const user = token ? await admin.auth().verifyIdToken(token, true).catch(() => null) : null;
     if (!user) {
         res.sendStatus(401);
         return null;
@@ -50,10 +50,19 @@ async function verifiedToken(req, res) {
     return user;
 }
 async function authorizedMaintenance(req, res) {
+    var _a;
     const user = await verifiedToken(req, res);
     if (!user)
         return false;
     if (user.isAdmin !== true) {
+        res.sendStatus(403);
+        return false;
+    }
+    const [record, erased] = await Promise.all([
+        admin.auth().getUser(user.uid).catch(() => null),
+        admin.firestore().doc('accountErasures/' + user.uid).get(),
+    ]);
+    if (!record || record.disabled || ((_a = record.customClaims) === null || _a === void 0 ? void 0 : _a.isAdmin) !== true || erased.exists) {
         res.sendStatus(403);
         return false;
     }

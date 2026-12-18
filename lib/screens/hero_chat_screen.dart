@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../theme/app_layout.dart';
 import '../widgets/hero_chat_icon_picker.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -687,7 +688,7 @@ class _HeroChatScreenState extends State<HeroChatScreen> {
     // WhatsApp-Style Bubble (gleiche Größe wie Chat)
     final bubble = Container(
       constraints: BoxConstraints(
-        maxWidth: MediaQuery.of(context).size.width * 0.75,
+        maxWidth: AppLayout.contentWidth(context) * 0.75,
       ),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
       decoration: BoxDecoration(

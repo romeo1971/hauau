@@ -1,10 +1,10 @@
 import { authorizeAvatar } from './avatarHttpAccess';
 import {memorySourceId, rawFileGuards} from './memorySourceVisibility';
-import {fileChunks} from './avatarMemoryFiles';
+import {fileChunks, importSettings} from './avatarMemoryFiles';
 import {getStorage} from 'firebase-admin/storage';
 import {storageObjectPath} from './mediaDeletion';
 import {randomUUID} from 'node:crypto';
-import { onRequest } from 'firebase-functions/v2/https';
+import { HttpsError, onRequest } from 'firebase-functions/v2/https';
 import { PineconeService } from './pinecone_service';
 
 export const avatarMemoryInsert = onRequest({
@@ -41,9 +41,13 @@ export const avatarMemoryInsert = onRequest({
     const access = await authorizeAvatar(req, res, user_id, avatar_id);
     if (!access) return;
 
+    const settings = importSettings(req.body, true);
+    const parts = fileChunks(full_text, settings);
+    const defaults = settings.size === 500 && settings.overlap === 0 && settings.minimum === 1;
     const indexName = process.env.PINECONE_INDEX || 'avatars-index';
     const pinecone = new PineconeService();
-    const documentId = memorySourceId(JSON.stringify([user_id, avatar_id, source, file_name, full_text]));
+    const documentId = memorySourceId(JSON.stringify([user_id, avatar_id, source, file_name, full_text,
+      ...(defaults ? [] : [settings])]));
     const namespace = `${user_id}_${avatar_id}`;
     const root = access.avatar.ref, sources = root.collection('memorySources');
     const path = typeof req.body.file_path === 'string' && req.body.file_path ||
@@ -57,8 +61,8 @@ export const avatarMemoryInsert = onRequest({
       source_id:sourceId, legacy_mixed:origin === 'app', ...(name && {file_name:name}), ...(path && {file_path:path})};
     const guards = rawFileGuards(metadata).map(key => sources.doc(key));
     const epochIn = async (tx: FirebaseFirestore.Transaction) => {
-      const avatar = await tx.get(root);
-      if (avatar.get('userId') !== user_id || avatar.get('deleting')) return null;
+      const [avatar, erasure] = await tx.getAll(root, root.firestore.collection('accountErasures').doc(user_id));
+      if (erasure.exists || avatar.get('userId') !== user_id || avatar.get('deleting')) return null;
       if (origin === 'app' && (await tx.get(sources.doc('legacy'))).get('suppressMixed')) return null;
       if (path) {
         const managed = await tx.get(sources.doc(memorySourceId(path)));
@@ -67,8 +71,8 @@ export const avatarMemoryInsert = onRequest({
       const fences = guards.length ? await tx.getAll(...guards) : [];
       return Math.max(0, ...fences.filter(doc => doc.get('uid') === user_id).map(doc => Number(doc.get('epoch')) || 0));
     };
-    const parts = fileChunks(full_text, {size:500, overlap:0, minimum:1});
     const writer = randomUUID();
+    const marker = root.collection('imports').doc(writer);
     const claim = await root.firestore.runTransaction(async tx => {
       const epoch = await epochIn(tx);
       if (epoch === null) return {status:409} as const;
@@ -78,6 +82,8 @@ export const avatarMemoryInsert = onRequest({
       const same = state.get('staging') === revision;
       if (same && state.get('leaseUntil') > Date.now()) return {status:202} as const;
       const offset = same ? state.get('offset') || 0 : 0;
+      // Claim the erasure barrier in the same transaction as the first batch.
+      tx.create(marker, {until:Date.now()+540_000});
       tx.set(entry, {uid:user_id, writer, leaseUntil:Date.now()+540_000, staging:revision, offset}, {merge:true});
       return {status:201, epoch, revision, offset} as const;
     });
@@ -85,11 +91,19 @@ export const avatarMemoryInsert = onRequest({
     if (claim.status === 202) { res.set('Retry-After','2').status(202).json({status:'pending',ok:false}); return; }
     if (claim.status === 201) {
       const {epoch, revision} = claim;
+      let written = claim.offset > 0;
+      let superseded = false;
+      let target: Awaited<ReturnType<typeof pinecone.memoryNamespace>> | undefined;
       try {
-        const target = await pinecone.memoryNamespace(user_id, avatar_id);
+        target = await pinecone.memoryNamespace(user_id, avatar_id);
         for (let offset = claim.offset; offset < parts.length; offset += 8) {
           const batch = parts.slice(offset, offset + 8);
           const embeddings = await pinecone.generateTextEmbeddings(batch);
+          const current = await root.firestore.runTransaction(async tx =>
+            await epochIn(tx) === epoch && (await tx.get(entry)).get('writer') === writer);
+          if (!current) { superseded = true; break; }
+          // The remote write can succeed even when its acknowledgement is lost.
+          written = true;
           await target.upsert(batch.map((text, i) => ({
             // Preserve the historical ID for requests without a separate file path.
             id: !epoch && !path && offset + i === 0 ? documentId : revision + '-' + (offset + i),
@@ -103,13 +117,21 @@ export const avatarMemoryInsert = onRequest({
               : {offset:next, leaseUntil:Date.now()+540_000});
             return true;
           });
-          if (!published) { res.status(409).json({error:'Import superseded'}); return; }
+          if (!published) { superseded = true; break; }
         }
       } finally {
-        await root.firestore.runTransaction(async tx => {
+        const revoked = await root.firestore.runTransaction(async tx => {
+          const retired = (written || superseded) && await epochIn(tx) !== epoch;
           if ((await tx.get(entry)).get('writer') === writer) tx.update(entry, {leaseUntil:0});
+          return retired;
         });
+        if (revoked) {
+          superseded = true;
+          if (target) await target.deleteMany({source_id:{$eq:sourceId},revision:{$eq:revision}});
+        }
+        await marker.delete();
       }
+      if (superseded) { res.status(409).json({error:'Import superseded'}); return; }
     }
 
     res.status(200).json({
@@ -119,6 +141,10 @@ export const avatarMemoryInsert = onRequest({
       model: process.env.MISTRAL_EMBED_MODEL || 'mistral-embed',
     });
   } catch (error: any) {
+    if (error instanceof HttpsError && ['invalid-argument','resource-exhausted'].includes(error.code)) {
+      res.status(error.code === 'invalid-argument' ? 400 : 413).json({error:'Invalid import size or settings'});
+      return;
+    }
     console.warn('Memory import did not complete');
     res.status(503).json({ error: 'Memory import incomplete; retry' });
   }

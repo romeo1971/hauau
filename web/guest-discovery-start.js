@@ -30,30 +30,26 @@
     controls.drawCaption(panel, row);
     drawRail(panel, row);
   }
-  function decodedFrame(player, ready) {
+  function decodedFrame(player, ready, failed = ready) {
     if (!player || typeof createImageBitmap !== 'function') { ready(); return; }
     // A render-blocked document cannot wait for a compositor callback.
     createImageBitmap(player,{resizeWidth:1,resizeHeight:1}).then(frame => {
       frame.close();
       ready();
-    },ready);
+    },failed);
   }
-  function presentFeedCard(panel, player, verifyFrame, current, onReady) {
+  function presentFeedCard(panel, player, verifyFrame, current, onReady, failed) {
     decodedFrame(verifyFrame ? player : null, () => {
       if (!current()) return;
       panel.hidden = false;
       onReady?.();
       window.hauauHeroMedia?.reveal(player);
-    });
+    },failed);
   }
   window.hauauReloadCard = {draw:drawFeedCard, present:presentFeedCard, decodedFrame};
   const binding = JSON.parse(document.getElementById('hauau-firebase-release')?.textContent || 'null');
   if (!binding) return;
   const project = binding.options.projectId;
-  const panelUrl = 'assets/assets/community/avatar_panel_v3.html?release=' + encodeURIComponent(binding.build);
-  let panelRequest;
-  window.hauauCommunityDocument = () => panelRequest ??= fetch(panelUrl).then(response =>
-    response.ok ? response.text() : null).catch(() => null);
   function paintCaption(root, state) {
     root.querySelector('.card-media-title-line').textContent = state.heading;
     const text = root.querySelector('.card-media-caption-text');
@@ -230,6 +226,7 @@
   }
   window.hauauConfirmedFeedControls = confirmedControls;
   const visits = new Map();
+  const feedHeroCardCount = 5; // Shared window size with feed_hero_lookahead.dart.
   let readPublicFavoriteMarks;
   window.hauauBindPublicFavoriteMarks = read => {
     readPublicFavoriteMarks = read;
@@ -249,18 +246,30 @@
   let loginFeed;
   // A SharedWorker can survive a reload and continue running the previous
   // protocol. Reuse it only if it understands the visible-page checkpoint.
-  const homeWorkerProtocol = 'home-reload-v4';
+  const homeWorkerProtocol = 'home-reload-v6';
+  const desktopBlinkReload = navigator.userAgentData?.mobile === false &&
+    navigator.userAgentData.brands.some(item => item.brand === 'Google Chrome' || item.brand === 'Opera' ||
+      (navigator.userAgentData.platform === 'macOS' && item.brand === 'Chromium')) &&
+    typeof Request !== 'undefined' && 'isReloadNavigation' in Request.prototype;
+  const prepareReload = desktopBlinkReload || avatarPlayback.desktopSafari;
   function workerUrl(scope) {
     const url = new URL('guest-discovery-worker.js', document.baseURI);
     url.searchParams.set('sdk', binding.sdk);
-    url.searchParams.set('protocol', !scope ? 'guest-public-v3' : 'playback-v2');
+    url.searchParams.set('checkpointVersion', '1');
+    const guestProtocol = desktopBlinkReload ? 'guest-public-v22' : avatarPlayback.guestProtocol;
+    url.searchParams.set('protocol', !scope ? guestProtocol : 'playback-v17');
     if (scope === '/home') url.searchParams.set('home', homeWorkerProtocol);
     else if (scope) url.searchParams.set('avatar', scope);
     return url;
   }
-  function connectWorker(url, name) {
-    if (typeof SharedWorker === 'function') {
-      const worker = new SharedWorker(url, {name, extendedLifetime:true});
+  function sharedFeedWorker(url, name) {
+    // A previous page can still hold the old script under the same tab name.
+    const protocol = url.searchParams.get('protocol');
+    return new SharedWorker(url, {name:protocol ? protocol + ':' + name : name, extendedLifetime:true});
+  }
+  function connectWorker(url, name, dedicated = false) {
+    if (!dedicated && typeof SharedWorker === 'function') {
+      const worker = sharedFeedWorker(url, name);
       return {worker, port:worker.port};
     }
     const worker = new Worker(url);
@@ -273,35 +282,71 @@
     loginFeed = null;
     if (!feed) return;
     clearTimeout(feed.timer);
-    feed.port.postMessage({type:'close'});
+    feed.port.postMessage({type:'close',abandon:true});
     feed.port.close();
-    releasePreparedVideo(feed.video);
+    feed.resumeGuest?.();
+    releaseLoginVideos(feed);
+  }
+  function releaseLoginVideos(feed) {
+    if (!feed) return;
+    for (const video of feed.videos.values()) releasePreparedVideo(video);
+    feed.videos.clear();
+    feed.photos?.clear();
+  }
+  const firstFrameSeeks = new WeakMap();
+  function cancelFirstFrameSeek(video) {
+    const seek = firstFrameSeeks.get(video);
+    if (!seek) return;
+    video.removeEventListener('loadedmetadata',seek);
+    firstFrameSeeks.delete(video);
   }
   function releasePreparedVideo(video) {
     if (!video) return;
+    cancelFirstFrameSeek(video);
+    video.onloadedmetadata = null;
+    if (!video.paused) video.pause();
+    video.preload = 'none';
     video.removeAttribute('src');
     video.load();
   }
-  function preloadVideo(row, preload = 'auto') {
+  function publicClip(row) {
+    if (row?.isPublic !== true || !row.hasFeedVideo || typeof row.feedVideoUrl !== 'string') return false;
+    try { return ['http:','https:'].includes(new URL(row.feedVideoUrl).protocol); }
+    catch (_) { return false; }
+  }
+  function preloadVideo(row, preload = 'auto', guestWheel = false) {
     const video = document.createElement('video');
     video.dataset.avatar = row.id;
     video.dataset.source = row.feedVideoUrl;
     video.muted = video.playsInline = true;
-    video.preload = preload;
+    // A metadata-only range can consume the start of the response before
+    // the selected stream is registered. Keep the same element and let
+    // the first real Mac wheel gesture start its single cacheable request.
+    const preview = window.hauauHeroMedia?.preview?.(row.feedVideoUrl);
+    const deferred = preview && guestWheel && avatarPlayback.desktopSafari &&
+      video.requestVideoFrameCallback && video.cancelVideoFrameCallback && window.hauauHeroMedia.localRanges?.();
+    video.preload = deferred ? 'none' : preview ? 'metadata' : preload;
     if (new URL(row.feedVideoUrl).hostname === 'firebasestorage.googleapis.com') video.crossOrigin = 'anonymous';
     video.src = row.feedVideoUrl;
     return video;
   }
   function prepareFirstFrame(video, owns) {
+    cancelFirstFrameSeek(video);
+    // A seek can turn a metadata-only preload into a full download.
+    if (video.preload === 'metadata' || video.preload === 'none') return;
     // Metadata alone need not decode pixels. Seek only the first frame and
     // only while this paused decoder is still the requested neighbor.
     const seek = () => {
+      firstFrameSeeks.delete(video);
       if (owns() && video.paused && video.currentTime === 0 && video.readyState < 2 && video.duration > 0) {
         video.currentTime = Math.min(0.001, video.duration / 2);
       }
     };
     if (video.readyState >= 1) seek();
-    else video.addEventListener('loadedmetadata',seek,{once:true});
+    else {
+      firstFrameSeeks.set(video,seek);
+      video.addEventListener('loadedmetadata',seek,{once:true});
+    }
   }
   // The actual swipe order and media choice come from Flutter, including
   // public Home cards that the viewer has never marked as a favorite.
@@ -313,28 +358,39 @@
     const key = upcomingKey(id, url);
     const entry = upcomingVideos.get(key);
     if (!entry) return null;
+    entry.cancelReturn?.();
+    clearTimeout(entry.retire);
     upcomingVideos.delete(key);
     if (!entry.video.error) return entry.video;
     releasePreparedVideo(entry.video);
     return null;
   }
-  function discardFeedUpcoming(visit, revision) {
+  function discardFeedUpcoming(visit, revision, releaseConnected) {
     for (const [key,entry] of upcomingVideos) {
       if (entry.revision !== revision || entry.visit !== visit) continue;
+      entry.cancelReturn?.();
+      clearTimeout(entry.retire);
       upcomingVideos.delete(key);
-      if (!entry.video.isConnected) releasePreparedVideo(entry.video);
+      // Adopted players leave upcomingVideos before the handoff. A stale
+      // neighbor can still be in Flutter's slot when its visit ends.
+      if (entry.video.isConnected && releaseConnected) releaseConnected(entry.video);
+      else releasePreparedVideo(entry.video);
     }
   }
-  window.hauauPrepareUpcomingVideo = (id, url) => {
+  window.hauauPrepareUpcomingVideo = (id, url, inFeed) => {
     const feed = visits.get(!visibleScope() && !memberLogin() ? '' : '/home');
     const revision = feed?.NoteUpcomingClip(id,url);
+    // Without a matching feed revision ReloadPlayer cannot adopt this clip.
+    if (inFeed && !revision) return null;
     if (feed?.BufferedVideo(id, url)) return () => {};
     const key = upcomingKey(id, url);
     let entry = upcomingVideos.get(key);
     if (!entry) {
       // Preload the original and prime its first frame. Promote
       // this same paused element to the player when its card is selected.
-      const video = feed?.TakePreparedVideo(id, url) || preloadVideo({id, feedVideoUrl:url});
+      const video = feed?.TakePreparedVideo(id, url) ||
+        preloadVideo({id, feedVideoUrl:url},'auto',inFeed && !!revision &&
+          (feed === visits.get('') || feed?.CanPrimeHomeWheel?.()));
       video.dataset.feedReload = 'true';
       entry = {video, refs:0};
       upcomingVideos.set(key, entry);
@@ -344,14 +400,22 @@
       entry.revision = revision;
       entry.visit = feed;
     }
+    // A quick reversal can re-acquire and release the same neighbor twice.
+    // Only the most recent release owns the grace period.
+    clearTimeout(entry.retire);
+    entry.retire = null;
     entry.refs++;
+    if (inFeed && revision && entry.video.preload === 'none') feed.PrepareGuestReturn?.(id,url,entry);
     return () => {
-      if (--entry.refs) return;
+      if (--entry.refs || upcomingVideos.get(key) !== entry) return;
+      entry.cancelReturn?.();
       // The outgoing route can dispose just before the incoming visit adopts it.
-      setTimeout(() => {
+      entry.retire = setTimeout(() => {
         if (entry.refs || upcomingVideos.get(key) !== entry) return;
         upcomingVideos.delete(key);
-        if (!entry.video.isConnected) releasePreparedVideo(entry.video);
+        // Select takes an adopted feed player out of this map synchronously.
+        // List handoffs without a feed visit can own a connected player directly.
+        if (entry.visit || !entry.video.isConnected) releasePreparedVideo(entry.video);
       }, 1000);
     };
   };
@@ -385,8 +449,64 @@
     await Promise.all([frame,directory]);
     return decoded() && !video.error && feed?.AcceptListClip(viewer,id,url) ? video : null;
   };
-  // Only the ordered public directory crosses sign-in. Account data and
-  // selection are attached later by the regular Home visit.
+  // Keep the landing visit intact on cancel. Only its unused, matching public
+  // decoders can change hands when the member session is actually established.
+  function prepareLoginWindow(feed, data) {
+    const previous = feed.state;
+    const previousRows = feed.rows;
+    feed.state = data;
+    if (!data.active && !previous?.active && feed.guestRevision && data.revision === feed.guestRevision &&
+        (!previous || previous.version === data.version)) return;
+    const items = data.active?.page.items || [];
+    const selected = items.find(row => row.id === data.selected);
+    const rows = new Map(), photos = new Map();
+    if (data.revision && selected) {
+      for (const row of [selected,...items.filter(row => row !== selected)].slice(0,feedHeroCardCount)) {
+        if (publicClip(row)) rows.set(row.id,row);
+        else if (row.isPublic === true && !row.hasFeedVideo) {
+          // Home uses the first gallery original. Its portrait may differ.
+          const url = row.imageUrls?.[0] || row.avatarImageUrl;
+          if (/^https?:\/\//i.test(url) && (row !== selected || url !== (row.avatarImageUrl || row.imageUrls?.[0]))) {
+            photos.set(row.id,url);
+          }
+        }
+      }
+    }
+    feed.rows = rows;
+    for (const [id,video] of feed.videos) {
+      const old = previousRows?.get(id);
+      const row = rows.get(id);
+      if (row && old && !video.error && (!previous || previous.version === data.version) &&
+          (previous?.revision || feed.guestRevision) === data.revision &&
+          old.publicationEpoch === row.publicationEpoch && video.dataset.source === row.feedVideoUrl) continue;
+      feed.videos.delete(id);
+      releasePreparedVideo(video);
+    }
+    const guest = visits.get('')?.LoginClips(feed,false);
+    const available = feedHeroCardCount - (guest?.size || 0);
+    for (const [id,row] of rows) {
+      if (feed.videos.size >= available) break;
+      if (guest?.has(id) || feed.videos.has(id)) continue;
+      const video = preloadVideo(row, (window.hauauHeroMedia?.localRanges?.() || navigator.vendor === 'Apple Computer, Inc.') ? 'metadata' : 'auto');
+      feed.videos.set(id,video);
+      prepareFirstFrame(video, () => feed.videos.get(id) === video);
+    }
+    const remaining = available - feed.videos.size;
+    const ready = new Map();
+    for (const [id,url] of photos) {
+      if (ready.size >= remaining) break;
+      const image = feed.photos?.get(id);
+      if (image?.src === url && previous?.revision === data.revision && previous.version === data.version) {
+        ready.set(id,image);
+      } else {
+        const original = new Image();
+        original.crossOrigin = 'anonymous';
+        original.src = url;
+        ready.set(id,original);
+      }
+    }
+    feed.photos = ready;
+  }
   window.hauauHomeLoginForm = (opened, signedIn) => {
     if (!opened) {
       if (!signedIn) discardLoginFeed();
@@ -400,22 +520,14 @@
         !['', '#', '#/', '#/home', '#/sign-in'].includes(location.hash.split('?')[0])) return;
     try {
       const name = crypto.randomUUID();
-      const feed = loginFeed = {...connectWorker(workerUrl('/home'), name), name};
+      const feed = loginFeed = {...connectWorker(workerUrl('/home'), name), name, videos:new Map()};
+      visits.get('')?.LoginClips(feed,false);
       const fail = () => { if (loginFeed === feed) discardLoginFeed(); };
       feed.worker.onerror = feed.port.onmessageerror = fail;
       feed.port.onmessage = ({data}) => {
         if (loginFeed !== feed) return;
         if (data.type !== 'state') return fail();
-        feed.state = data;
-        const row = data.active?.page.items.find(item => item.id === data.selected);
-        if (feed.video && (feed.version !== data.version || feed.video.dataset.source !== row?.feedVideoUrl)) {
-          releasePreparedVideo(feed.video);
-          feed.video = null;
-        }
-        if (row?.feedVideoUrl && !feed.video) {
-          feed.video = preloadVideo(row);
-          feed.version = data.version;
-        }
+        prepareLoginWindow(feed,data);
       };
       feed.port.start();
       feed.port.postMessage({type:'prepareLogin', binding});
@@ -451,6 +563,12 @@
   }
   function start(api, scope) {
   const memberHome = scope === '/home';
+  const safariHome = memberHome && avatarPlayback.desktopSafari;
+  // Keep the native video on Safari, including iPhone and iPad. Desktop
+  // gesture, range and worker protocols stay specific to their platforms.
+  const nativeSafari = avatarPlayback.desktopSafari ||
+    (navigator.vendor === 'Apple Computer, Inc.' && /Mobile\//.test(navigator.userAgent) &&
+      /Version\/.*Safari\//.test(navigator.userAgent) && !/CriOS|FxiOS|EdgiOS|OPiOS/.test(navigator.userAgent));
   const selectedId = () => !scope || memberHome ? state?.selected : scope;
   let owner = account();
   let key = scope ? avatarPlayback.key(project,scope,owner) : 'hauau.guest.discovery.v1.' + project;
@@ -474,16 +592,54 @@
     ['#/avatar-list','#/favorites'].includes(location.hash.split('?')[0]);
   api.PreparingHome = preparingHome;
   const avatarRoute = () => foreground() && (!!scope || location.hash.split('?')[0] === '#/explore');
-  const events = scope ? new AbortController() : null;
+  const events = new AbortController();
   const listeners = new Map(), requests = new Map();
-  let port, worker, successor, state, media, resume, failed = false, number = 0, poster, localPoster, startupTimer;
+  let port, worker, state, media, resume, failed = false, number = 0, poster, localPoster, startupTimer;
   const homePortraits = new Map();
   let earlyRailImage;
   let thumb, galleryThumb, earlyImage, reloadPlayer, mediaOwner, shareReturn, previousClip, favoriteCover, swipeSlot, swipePhoto;
   const gallery = new Map();
   const recentVideos = new Map();
-  let guestPlayerRevision;
+  // Keep the time of each played public clip without retaining extra media.
+  const guestPositions = new Map();
+  let guestPlayerRevision, connectionTimer;
   const guestDirectory = () => !scope && !owner && !account() && !memberLogin() && avatarRoute();
+  const activeSafariHome = () => safariHome && owner && owner === memberLogin() && owner === account() && foreground();
+  if (safariHome) api.CanPrimeHomeWheel = activeSafariHome;
+  // Engines without a reload flag on Request must identify the navigation
+  // in the outgoing document. Never prepare on links, Back or a new tab.
+  let reloadNavigation;
+  if (!scope && avatarPlayback.desktopSafari) window.navigation?.addEventListener?.('navigate', event => {
+    reloadNavigation = event.navigationType === 'reload' && !event.defaultPrevented && event.destination.url === location.href
+      ? {signal:event.signal,started:performance.now()} : null;
+  },{signal:events.signal});
+  if (!scope && prepareReload) navigator.serviceWorker?.addEventListener('message', event => {
+    if (event.data?.type !== 'guest-reload' || event.source !== navigator.serviceWorker.controller) return;
+    const reply = event.ports[0];
+    if (!reply) return;
+    try {
+      const navigation = reloadNavigation;
+      reloadNavigation = null;
+      const reloading = !event.data.requireReload || (navigation && !navigation.signal.aborted &&
+        performance.now() - navigation.started < 1000);
+      const currentVisit = reloading && previewContext && (event.data.restore === true
+        ? mediaOwner === 'guest//' + state?.version + '/' + state?.selected
+        : event.data.context === previewContext);
+      if (currentVisit && (!avatarPlayback.desktopSafari || !media?.photos) && worker?.port === port && port &&
+          guestDirectory() && allowed() && navigator.onLine && state?.revision &&
+          (!selectedByFlutter || selectedByFlutter === state.selected) &&
+          reloadPlayer?.isConnected && !reloadPlayer.paused && !reloadPlayer.error &&
+          reloadPlayer.dataset.avatar === state.selected && !document.hidden &&
+          reloadPlayer.dataset.source === homeRow(state.selected)?.feedVideoUrl) {
+        const ticket = crypto.randomUUID();
+        sessionStorage.setItem(key+'.reload',ticket);
+        port.postMessage({type:'guestReload',ticket,version:state.version,id:state.selected,reply},[reply]);
+        return;
+      }
+    } catch (_) { /* The new page will perform the check itself. */ }
+    reply.postMessage(null);
+    reply.close();
+  },{signal:events.signal});
   // The full-size copy belongs to this visit, account and public edition.
   let reloadPhoto;
   function clearReloadPhoto() {
@@ -512,8 +668,9 @@
     earlyImage.decode().catch(() => {});
     redraw();
   }
-  let preparedVideo, nextPage;
-  const isFrame = value => typeof value === 'string' && /^data:image\/(?:webp|jpeg);base64,/.test(value);
+  let selectedByFlutter, nextPage, pendingLogin, guestWheel;
+  // Canvas falls back to PNG when the browser has no WebP encoder.
+  const isFrame = value => typeof value === 'string' && /^data:image\/(?:webp|png|jpeg);base64,/.test(value);
   const allowed = () => !['hauau.de', 'www.hauau.de'].includes(location.hostname) ||
     localStorage.getItem('flutter.web_password_verified') === 'true';
   let visibleHomePage;
@@ -523,11 +680,37 @@
   }
   api.MarkVisibleHomePage = (login,id) => {
     if (!memberHome || owner !== login || owner !== account() || !allowed()) return;
+    if (outgoing && outgoing.video.dataset.avatar !== id) dropOutgoing();
+    // A private page does not select a public row. Returning to the same
+    // public video skips Select in Flutter, so settle its preview here.
+    if (safariHome && id && visibleHomePage?.id === '' &&
+        id === (selectedByFlutter ?? state?.selected) && wheelPreview?.video.dataset.avatar === id) {
+      finishWheelPreview(id);
+    }
     visibleHomePage = {login,id};
-    if (id && state?.revision && verifiedHomePage(id,state.active)) {
+    const active = id && state?.revision && verifiedHomePage(id,state.active);
+    if (active) {
       // The next document may open before scroll-end or the final pagehide.
       // Keep the worker's current playback running until the swipe settles.
-      remember(media || restoredMedia(state.active?.page.items.find(row => row.id === id)));
+      const row = active.page.items.find(row => row.id === id);
+      const previous = restoredMedia(row);
+      // Flutter reports only the mode and URLs here. A second reload can
+      // read this checkpoint before pagehide supplies a fresh timestamp.
+      if (media?.id === id && media.video === row.feedVideoUrl) {
+        const same = previous?.account === login && previous.video === media.video &&
+          previous.photos === media.photos && (!media.photos || previous.photo === media.photo);
+        const current = {...(same && previous),...media,account:login,revision:state.revision};
+        const player = !media.photos && row.feedVideoUrl && playerFor(id,row.feedVideoUrl);
+        if (player && !player.paused && !outgoing) retainOutgoing(player);
+        if (player?.readyState >= 2 && !player.seeking && Number.isFinite(player.currentTime)) {
+          if (current.frame && (!Number.isFinite(current.frameSeconds ?? current.seconds) ||
+              Math.abs((current.frameSeconds ?? current.seconds) - player.currentTime) > .035)) delete current.frame;
+          current.seconds = player.currentTime;
+          delete current.playingAt;
+        }
+        if (state.selected === id) resume = current;
+        remember(current);
+      } else remember(previous);
       for (const readMarks of [...homePageReaders.values()].reverse()) {
         if (api.CaptureHomeMarks(id,readMarks)) break;
       }
@@ -554,14 +737,20 @@
           const portrait = homePortrait(row);
           if (portrait) value = {...value,railPortrait:portrait};
         }
-        avatarPlayback.write(project,scope,owner,value);
-        if (!scope) sessionStorage.setItem(key, JSON.stringify({...value, account:owner, until:Date.now()+avatarPlayback.lifetime}));
+        try { avatarPlayback.write(project,scope,owner,value); }
+        catch (error) {
+          if (!value.media?.frame) throw error;
+          value = {...value,media:{...value.media,frame:undefined}};
+          avatarPlayback.write(project,scope,owner,value);
+        }
         if (scope && !memberHome && value.active?.page?.items?.some(row => row.id === scope)) {
-          localStorage.setItem(lastAvatar, JSON.stringify({id:scope, build:binding.build, migrated:true,
-            revision:value.revision, active:value.active, selected:scope, thumb:value.thumb, media:value.media && {...value.media,frame:undefined}}));
+          // Legacy navigation reads the viewer and route. The sole copy of
+          // the full thumbnail is already in this avatar's playback record.
+          localStorage.setItem(lastAvatar, JSON.stringify({migrated:true,until:Date.now()+avatarPlayback.lifetime,
+            media:{account:owner,memberNav:value.media?.memberNav === true}}));
         }
       }
-      else if (!scope) sessionStorage.removeItem(key);
+      else if (!scope) avatarPlayback.removeLegacyGuest(project,owner);
     } catch (_) {}
   }
   function shell() {
@@ -573,9 +762,116 @@
     return host;
   }
   function restoredMedia(row) {
+    if (resume?.swipeEpoch !== undefined && !sameGuestClip(row,resume)) return null;
     return row && resume?.id === row.id && state?.active &&
       resume.revision === state.revision &&
       (state.revision || (resume.video && resume.video === row.feedVideoUrl)) ? resume : null;
+  }
+  // A release can change without changing the public video. Bind the picture
+  // to the publication that supplied its pixels, including on an early reload.
+  const frameIdentity = row => ({build:binding.build,frameVersion:1,frameEpoch:row.publicationEpoch ?? 0});
+  // Only the current tab keeps one full-resolution video still. A legacy
+  // checkpoint without a frame schema remains subject to its original bound.
+  const frameLimit = saved => saved.frameVersion === 1 ? 1536 * 1024 : 96000;
+  function matchingFrame(row,saved,revision = state?.revision) {
+    return memberHome && !nativeSafari && usesNativeResume() && publicClip(row) && revision &&
+      saved?.id === row.id && saved.revision === revision &&
+      saved.frameVersion === 1 && saved.frameEpoch === (row.publicationEpoch ?? 0) &&
+      (saved.frameSeconds === undefined || Math.abs(saved.frameSeconds - saved.seconds) <= .035) &&
+      saved.account === owner && owner === account() &&
+      saved.photos === false && saved.video === row.feedVideoUrl && isFrame(saved.frame) &&
+      saved.frame.length <= frameLimit(saved) && allowed() && navigator.onLine;
+  }
+  // A suspended decoder may lose its surface before pagehide. A fallback
+  // image is usable only at the playhead at which it was captured.
+  const webKitFrame = () => (memberHome || !scope) &&
+    (window.hauauHeroMedia?.localRanges?.() || navigator.vendor === 'Apple Computer, Inc.');
+  const usesNativeResume = () => webKitFrame() ||
+    (memberHome || !scope) && /Firefox\//.test(navigator.userAgent);
+  const firefoxGuest = !scope && avatarPlayback.firefoxDesktop;
+  let visibleGuest;
+  if (firefoxGuest) window.hauauMarkVisibleGuestPage = id => {
+    // The card crosses the centre before Flutter commits the swipe. Record
+    // only its identity. Do not select, download or play a neighbour here.
+    visibleGuest = guestDirectory() && state?.revision && allowed() && navigator.onLine &&
+      homeRow(id)?.isPublic === true ? id : null;
+  };
+  let pendingFrame, coldFrameId, guestSeekTarget;
+  function reachedGuestPosition(video, seconds = video.currentTime) {
+    // A time-zero frame and a decoder clock at zero can agree before
+    // metadata has applied the resume position. Check both against it.
+    return video === reloadPlayer && Number.isFinite(seconds) &&
+      (seconds + .15 >= guestSeekTarget || guestSeekTarget >= video.duration ||
+        (video.loop && guestSeekTarget + .15 >= video.duration && seconds <= .15));
+  }
+  function cancelFrameCapture() {
+    const request = pendingFrame;
+    pendingFrame = null;
+    if (request?.id != null) request.video.cancelVideoFrameCallback?.(request.id);
+  }
+  function captureFrame(row,video) {
+    if (!memberHome || nativeSafari || !usesNativeResume() || !avatarRoute() || !state?.revision || state.selected !== row.id ||
+        row.isPublic !== true || !row.feedVideoUrl || !video?.isConnected || video.readyState < 2 ||
+        video.seeking || video.error || !video.videoWidth || !video.videoHeight ||
+        owner !== account() || !allowed() || !navigator.onLine) return;
+    try {
+      const {videoWidth:width,videoHeight:height} = video;
+      if (width * height > 3840 * 2160) return;
+      const frame = scaledImage(video,width,height,Math.max(width,height),'image/jpeg',.96);
+      if (frame.length <= frameLimit(frameIdentity(row)) && isFrame(frame)) return frame;
+    } catch (_) { /* A non-CORS decoder can still save its playback position. */ }
+  }
+  function showGuestFrame(video) {
+    if (!video.dataset.guestSeeking || video !== reloadPlayer || !video.isConnected ||
+        owner !== account() || !allowed() || !navigator.onLine || video.error) return;
+    delete video.dataset.guestSeeking;
+    const panel = video.closest('[data-guest-preview]');
+    if (panel && !panel.hidden) revealFeed(panel,video);
+  }
+  function rememberPlayingFrame(row,video) {
+    // Listen before play() can queue its first frame, even before metadata.
+    if (!usesNativeResume() || (!video.dataset.guestSeeking && (video.paused || video.seeking || video.readyState < 2)) ||
+        !video.isConnected || pendingFrame || matchingFrame(row,resume) ||
+        (!memberHome && owner) ||
+        ((!memberHome || nativeSafari) && lastGuestTime.has(video) && !video.dataset.guestSeeking)) return;
+    const revision = state?.revision;
+    const request = pendingFrame = {video};
+    const presented = (_,frameInfo) => {
+      if (pendingFrame !== request) return;
+      pendingFrame = null;
+      if (video.dataset.guestSeeking) {
+        if (video.seeking || video.readyState < 2 || video.paused || state?.revision !== revision ||
+            state?.selected !== row.id || !resumeVideo(row) || video !== reloadPlayer) return;
+        // A decoded frame at zero can still be queued when seeked fires.
+        // Compare with the running media clock, including after a loop.
+        if (!reachedGuestPosition(video) || !reachedGuestPosition(video,frameInfo?.mediaTime) ||
+            (Number.isFinite(frameInfo?.mediaTime) && Math.abs(frameInfo.mediaTime - video.currentTime) > .15)) {
+          rememberPlayingFrame(row,video);
+          return;
+        }
+        showGuestFrame(video);
+      }
+      if (state?.revision !== revision || video.paused || !resumeVideo(row) ||
+          playerFor(row.id,row.feedVideoUrl) !== video || selectedByFlutter && selectedByFlutter !== row.id) return;
+      if (!memberHome || nativeSafari) {
+        if (!avatarRoute() || !revision || state?.selected !== row.id || !publicClip(row) ||
+            video.seeking || !video.isConnected || video.readyState < 2 || video.error ||
+            owner !== account() || !allowed() || !navigator.onLine || !Number.isFinite(video.currentTime)) return;
+        lastGuestTime.set(video,video.currentTime);
+        resume = {id:row.id,video:row.feedVideoUrl,photos:false,seconds:video.currentTime,account:owner,revision};
+        remember(resume);
+        return;
+      }
+      const frame = captureFrame(row,video);
+      if (!frame) return;
+      // Commit while the decoder is live. A subsequent pagehide can still
+      // refine the timestamp or replace this image with the final frame.
+      resume = {frame,frameSeconds:video.currentTime,id:row.id,video:row.feedVideoUrl,photos:false,seconds:video.currentTime,
+        account:owner,revision,...frameIdentity(row)};
+      remember(resume);
+    };
+    if (video.requestVideoFrameCallback) request.id = video.requestVideoFrameCallback(presented);
+    else presented();
   }
   let pendingHomeMedia;
   function matchesHomeMedia(intent, row) {
@@ -611,6 +907,7 @@
     ['', '#', '#/', '#/home'].includes(location.hash.split('?')[0]) && !account() && !memberLogin();
   const backToFeed = navType === 'back_forward' && location.hash.split('?')[0] === '#/explore';
   const restoring = navType === 'reload' || backToFeed;
+  let interruptedGuestStart = false;
   function resumeVideo(row) {
     if (!row?.hasFeedVideo) return false;
     const photos = scopedPhotoMode(row);
@@ -623,23 +920,33 @@
       return localStorage.getItem('flutter.hauau.guestHeroPhotos.' + JSON.stringify([project, row.id])) !== 'true';
     } catch (_) { return false; }
   }
-  function remember(savedMedia) {
+  function remember(savedMedia,leavingDocument = false) {
     if (!state?.active) return store(null);
     const url = savedMedia?.photos && savedMedia.photo;
     const preview = url && galleryPreview(url);
+    // Keep only small, already decoded portraits for the current swipe window.
+    // No original, additional read or persistent storage on exit.
+    const neighbors = leavingDocument && memberHome && webKitFrame() && allowed() && navigator.onLine
+      ? neighborRows(state.selected,state.active).map(homePortrait).filter(smallPortrait) : [];
     store({revision:state.revision, pivot:state.pivot, selected:state.selected, ...(memberHome && {account:account()}),
       active:state.active, thumb, media:savedMedia,
+      ...(neighbors.length && {neighborPortraits:{build:binding.build,items:neighbors}}),
       ...(preview && {galleryThumb:{id:state.selected,url,revision:state.revision,frame:preview}})});
+  }
+  function scaledImage(source, width, height, maxEdge, type, quality = .8) {
+    const scale = Math.min(1, maxEdge / Math.max(width,height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    try {
+      canvas.getContext('2d').drawImage(source,0,0,canvas.width,canvas.height);
+      return canvas.toDataURL(type,quality);
+    } finally { canvas.width = canvas.height = 0; }
   }
   async function thumbnail(blob, maxEdge = 480) {
     const bitmap = await createImageBitmap(blob);
     try {
-      const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      return canvas.toDataURL('image/webp', .8);
+      return scaledImage(bitmap,bitmap.width,bitmap.height,maxEdge,'image/webp');
     } finally { bitmap.close(); }
   }
   async function prepareThumb(blob, url, revision) {
@@ -690,35 +997,55 @@
     if (!foreground() || typeof warmHomeClip === 'undefined' || !warmHomeClip) return null;
     const warm = warmHomeClip;
     warmHomeClip = null;
-    if (row && warm.login === account() && warm.id === row.id && warm.url === row.feedVideoUrl && !warm.video.error &&
+    if (row && warm.video.src && warm.login === account() && warm.id === row.id && warm.url === row.feedVideoUrl && !warm.video.error &&
         warm.revision === state.revision && warm.objectUrl === state.clipObjectUrl) return warm;
+    warm.finish?.();
     warm.video.pause();
     warm.video.removeAttribute('src');
     warm.video.load();
     return null;
   }
   function discardVideo(video) {
+    video.remove();
     releasePreparedVideo(video);
     if (video.dataset.objectUrl) URL.revokeObjectURL(video.dataset.objectUrl);
   }
   function clearRecentVideos() {
+    guestPositions.clear();
     for (const video of recentVideos.values()) discardVideo(video);
     recentVideos.clear();
   }
-  function releasePlayer(keep = false) {
-    if (!reloadPlayer) return;
+  function detachPlayer() {
+    cancelFrameCapture();
     const video = reloadPlayer;
-    delete video.dataset.homeLoginVideo;
+    if (video === coldGuestPlayer) cancelColdFrame();
     firstFramePlayer = null;
     reloadPlayer = null;
+    guestSeekTarget = undefined;
+    delete video.dataset.guestSeeking;
+    video.ontimeupdate = null;
     video.onplaying = video.onloadeddata = video.onloadedmetadata = video.onseeked = video.onerror = null;
+    return video;
+  }
+  function releasePlayer(keep = false) {
+    dropOutgoing();
+    if (!reloadPlayer) return;
+    if (pendingPlayer?.expected === reloadPlayer) pendingPlayer.stop();
+    const video = detachPlayer();
+    delete video.dataset.homeLoginVideo;
     video.pause();
-    video.remove();
     const publicGuest = guestDirectory() && guestPlayerRevision && guestPlayerRevision === state?.revision;
     guestPlayerRevision = null;
     if (keep && (memberHome || publicGuest) && !video.error && owner === account() && state?.active) {
+      // Flutter can retain the previous card and reuse its slot before the
+      // worker confirms a reverse swipe. Detach only our own startup panel.
+      if (video.closest('[data-guest-preview]')) video.remove();
+      if (window.hauauHeroMedia?.localRanges?.() && !(publicGuest && video.currentTime > .01)) {
+        video.preload = 'metadata';
+      }
       recentVideos.set(video.dataset.avatar, video);
-      if (recentVideos.size > 5) {
+      // Keep Flutter's leased cards reusable until its window moves.
+      if (recentVideos.size > feedHeroCardCount) {
         const oldest = recentVideos.keys().next().value;
         discardVideo(recentVideos.get(oldest));
         recentVideos.delete(oldest);
@@ -730,13 +1057,71 @@
       ? reloadPlayer : null;
   }
   const preparedNeighbors = new Map();
+  function adoptLoginVideos(feed, data) {
+    // Version is a counter local to one worker. Across two workers only
+    // the directory revision, row epoch, ID and complete source identify the clip.
+    const revision = feed.state ? feed.state.revision : feed.guestRevision;
+    if (revision && revision === data.revision &&
+        (!memberHome || ((!feed.state || feed.state.version === data.version) && owner && owner === memberLogin())) &&
+        owner === account() && allowed() && navigator.onLine) {
+      for (const row of data.active?.page.items || []) {
+        const video = feed.videos.get(row.id);
+        if (!video || video.error || !publicClip(row) || video.dataset.source !== row.feedVideoUrl ||
+            feed.rows.get(row.id)?.publicationEpoch !== row.publicationEpoch) continue;
+        feed.videos.delete(row.id);
+        video.dataset.feedReload = 'true';
+        preparedNeighbors.set(row.id,video);
+        prepareFirstFrame(video, () => preparedNeighbors.get(row.id) === video);
+      }
+    }
+    releaseLoginVideos(feed);
+  }
+  if (!scope && !owner) api.LoginClips = (feed, transfer) => {
+    if (!state?.active || !state.revision || !allowed() || !navigator.onLine) return;
+    const videos = new Map(preparedNeighbors);
+    if (reloadPlayer) videos.set(reloadPlayer.dataset.avatar,reloadPlayer);
+    // The form can outlive Explore's outgoing Flutter leases. Keep the
+    // detached decoders in the same guest visit until sign-in or return.
+    for (const [key,entry] of upcomingVideos) {
+      if (entry.visit !== api || entry.revision !== state.revision) continue;
+      const video = entry.video, id = video.dataset.avatar;
+      const row = homeRow(id);
+      if (videos.has(id) || video.error || !publicClip(row) || video.dataset.source !== row.feedVideoUrl) continue;
+      videos.set(id,video);
+      if (video.isConnected || video.parentNode || !video.paused) continue;
+      clearTimeout(entry.retire);
+      upcomingVideos.delete(key);
+      preparedNeighbors.set(id,video);
+      prepareFirstFrame(video, () => preparedNeighbors.get(id) === video);
+    }
+    if (!transfer || !feed || !memberLogin() || (feed.state && state.revision !== feed.state.revision)) return videos;
+    // Login may finish before the first Home page. Retain only candidates,
+    // never expose a guest page or its selection as a member response.
+    if (!feed.state?.active) {
+      feed.guestRevision = state.revision;
+      feed.rows = new Map(state.active.page.items.filter(publicClip).map(row => [row.id,row]));
+    }
+    for (const [id,video] of videos) {
+      if (feed.videos.size >= feedHeroCardCount) break;
+      const row = homeRow(id), target = feed.rows.get(id);
+      if (!target || !publicClip(row) || video.error || video.isConnected || video.parentNode ||
+          !video.paused || video.currentTime > 0.001 || video.dataset.objectUrl || feed.videos.has(id) ||
+          row.publicationEpoch !== target.publicationEpoch || row.feedVideoUrl !== target.feedVideoUrl ||
+          video.dataset.source !== target.feedVideoUrl) continue;
+      if (video === reloadPlayer) {
+        detachPlayer();
+        guestPlayerRevision = null;
+      } else preparedNeighbors.delete(id);
+      feed.videos.set(id,video);
+    }
+    return videos;
+  };
   function preparedFor(id, url) {
-    const video = preparedVideo?.dataset.avatar === id && preparedVideo.dataset.source === url
-      ? preparedVideo : preparedNeighbors.get(id);
-    return video?.dataset.source === url && !video.error ? video : null;
+    const video = preparedNeighbors.get(id);
+    return video && video.dataset.source === url && !video.error ? video : null;
   }
   function clearPreparedNeighbors() {
-    for (const video of preparedNeighbors.values()) releasePreparedVideo(video);
+    for (const video of preparedNeighbors.values()) discardVideo(video);
     preparedNeighbors.clear();
   }
   function recentFor(id, url) {
@@ -747,12 +1132,58 @@
   api.PreparedVideo = (id, url) => owner === account() ? preparedFor(id, url) : null;
   api.TakePreparedVideo = (id, url) => {
     const video = preparedFor(id, url);
-    if (video === preparedVideo) preparedVideo = null;
-    if (video === preparedNeighbors.get(id)) preparedNeighbors.delete(id);
+    if (video) preparedNeighbors.delete(id);
     return video;
   };
   function homeRow(id) {
     return state?.active?.page.items.find(item => item.id === id) || nextPage?.page.items.find(item => item.id === id);
+  }
+  function sameGuestClip(row,saved) {
+    return guestDirectory() && publicClip(row) && allowed() && navigator.onLine &&
+      saved.id === row.id && saved.video === row.feedVideoUrl && saved.revision === state?.revision &&
+      saved.swipeEpoch === (row.publicationEpoch ?? 0);
+  }
+  function guestPosition(id, leaving, expected) {
+    if (scope || owner || !usesNativeResume() || !guestDirectory() || !state?.revision ||
+        !allowed() || !navigator.onLine) return;
+    const row = homeRow(id);
+    const saved = guestPositions.get(id);
+    if (!publicClip(row) || (saved && !sameGuestClip(row,saved))) {
+      guestPositions.delete(id);
+      return;
+    }
+    const url = row.feedVideoUrl;
+    const entry = upcomingVideos.get(upcomingKey(id,url));
+    const video = playerFor(id,url) || recentFor(id,url) || preparedFor(id,url) ||
+      (entry?.visit === api && entry.revision === state.revision && entry.video);
+    if (expected && expected !== video) return;
+    if (video && !video.error && video.readyState >= 1 && Number.isFinite(video.currentTime) &&
+        video.currentTime >= 0 && video.currentTime < video.duration &&
+        (leaving || !video.paused || video.currentTime > .01)) {
+      // Zero on departure is a valid new loop, not a lost decoder.
+      const position = {id,video:url,seconds:video.currentTime,account:null,revision:state.revision,
+        swipeEpoch:row.publicationEpoch ?? 0};
+      if (leaving) {
+        guestPositions.delete(id);
+        guestPositions.set(id,position);
+        if (guestPositions.size > feedHeroCardCount) guestPositions.delete(guestPositions.keys().next().value);
+      }
+      return position;
+    }
+    if (!leaving && saved && video && !video.error && saved.seconds > .01) {
+      if (!video.readyState && !video.onloadedmetadata) {
+        // Flutter may start this element during a drag, before Select.
+        video.onloadedmetadata = function restore() {
+          if (video.onloadedmetadata !== restore) return;
+          video.onloadedmetadata = null;
+          if (guestPositions.get(id) === saved) guestPosition(id,false,video);
+        };
+      } else if (video.readyState >= 1 && !video.seeking && video.currentTime <= .01 &&
+          saved.seconds < video.duration) {
+        try { video.currentTime = saved.seconds; } catch (_) { /* Native playback remains available. */ }
+      }
+    }
+    return saved;
   }
   api.NoteUpcomingClip = (id,url) => {
     if (!state?.revision || !(foreground() || preparingHome()) || !(guestDirectory() || guestLanding() ||
@@ -764,6 +1195,7 @@
       // Flutter already resolved this public row's clip for its swipe window.
       row.feedVideoUrl = url;
       if (memberHome) port?.postMessage({type:'prepareClip',id,url,version:state.version});
+      updatePreviews();
     }
     return state.revision;
   };
@@ -771,6 +1203,10 @@
     if (owner !== account() || (!scope && !owner && memberLogin())) return null;
     const existing = playerFor(id, url) || preparedFor(id, url);
     const row = homeRow(id);
+    // The incoming Flutter slot can play during the drag, before Select.
+    if (guestPositions.has(id) && row?.feedVideoUrl === url && id !== (selectedByFlutter ?? state.selected)) {
+      guestPosition(id,false);
+    }
     if (existing) {
       if (guestDirectory()) {
         if (row?.isPublic === true && row.feedVideoUrl === url) {
@@ -792,6 +1228,321 @@
     const buffered = recent || entry?.video;
     return buffered && state.selected === id ? preparePlayer({...row,feedVideoUrl:url}) : buffered || null;
   };
+  // A suspended document can return with an empty Flutter slot. Only the
+  // selected decoder of the live visit may move back there, never a neighbor.
+  api.CanResumePlayer = video => {
+    if (!video || video !== reloadPlayer || !avatarRoute() || !state?.revision ||
+        !allowed() || !navigator.onLine || owner !== account() || video.error) return false;
+    const viewer = window.hauauAvatarViewer?.();
+    if ((viewer !== undefined && viewer !== owner) || (memberHome && (!owner || owner !== memberLogin()))) return false;
+    const row = homeRow(state.selected);
+    return row?.isPublic === true && !!row.feedVideoUrl && resumeVideo(row) &&
+      playerFor(row.id,row.feedVideoUrl) === video;
+  };
+  if (prepareReload && guestReload) {
+    // The guest video is interactive before Flutter installs its wheel listener.
+    // Hand off one displacement, scoped to this visible card and its revision.
+    const options = {capture:true, signal:events.signal};
+    const cancelWheel = () => { guestWheel = null; };
+    const captureWheel = event => {
+      const host = shell();
+      if (!host || 'handoff' in host.dataset || document.hidden || !guestDirectory() ||
+          !state?.revision || !allowed() || !navigator.onLine || event.ctrlKey ||
+          Math.abs(event.deltaY) <= Math.abs(event.deltaX) ||
+          event.target.closest('button,a,input,iframe,[data-panel-paint],.hauau-start-nav') ||
+          window.hauauAvatarWheelPhase?.(event.timeStamp) === 'momentum') return;
+      const row = homeRow(state.selected);
+      if (!publicClip(row) || reloadPlayer?.closest('#home-start') !== host ||
+          playerFor(row.id,row.feedVideoUrl) !== reloadPlayer || reloadPlayer.paused) return;
+      const r = reloadPlayer.getBoundingClientRect();
+      if (event.clientX < r.left || event.clientX >= r.right ||
+          event.clientY < r.top || event.clientY >= r.bottom) return;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? r.height : 1;
+      const previous = guestWheel?.id === row.id && guestWheel.revision === state.revision
+        ? guestWheel.distance : 0;
+      guestWheel = {id:row.id,epoch:row.publicationEpoch ?? 0,revision:state.revision,
+        distance:previous + event.deltaY * unit};
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    window.addEventListener('wheel',captureWheel,{...options,passive:false});
+    window.addEventListener('pointerdown',cancelWheel,options);
+    api.TakeGuestWheel = (id,epoch) => {
+      window.removeEventListener('wheel',captureWheel,true);
+      window.removeEventListener('pointerdown',cancelWheel,true);
+      const pending = guestWheel;
+      cancelWheel();
+      return pending && pending.id === id && pending.epoch === epoch && pending.revision === state?.revision &&
+        state.selected === id && guestDirectory() && !document.hidden && allowed() && navigator.onLine
+        ? pending.distance : 0;
+    };
+  }
+  let wheelPreview, guestReturn;
+  function cancelGuestReturn() {
+    if (!guestReturn) return;
+    delete guestReturn.entry.cancelReturn;
+    guestReturn = null;
+  }
+  function matchesGuestReturn(data,entry) {
+    if (!guestDirectory() || !allowed() || !navigator.onLine || document.hidden || !port || !previewContext ||
+        !window.hauauHeroMedia?.localRanges?.() || !state?.active || !state.revision ||
+        state.pendingVideoClip || state.pendingPhotoClip || state.version !== data.version ||
+        state.revision !== data.revision || state.selected !== data.selected || data.project !== project ||
+        state.pivot !== data.pivot ||
+        (selectedByFlutter && selectedByFlutter !== data.selected) || entry.visit !== api ||
+        entry.revision !== data.revision || !entry.refs || entry.video.error || entry.video.preload !== 'none' ||
+        upcomingVideos.get(upcomingKey(data.id,data.url)) !== entry) return false;
+    const items = state.active.page.items, index = items.findIndex(row => row.id === data.selected);
+    const current = items[index], row = items[index-1];
+    return publicClip(current) && current.feedVideoUrl === data.source &&
+      (current.publicationEpoch ?? 0) === data.sourceEpoch && publicClip(row) && row.id === data.id &&
+      row.feedVideoUrl === data.url && (row.publicationEpoch ?? 0) === data.epoch && resumeVideo(row);
+  }
+  // Only the first reverse neighbour of a restored public card is eligible.
+  // Keep the element paused and never delay a gesture for the local read.
+  if (guestReload && avatarPlayback.desktopSafari) api.PrepareGuestReturn = (id,url,entry) => {
+    if (wheelPreview || !previousClip || previousClip.id !== state?.selected ||
+        previousClip.revision !== state.revision) return;
+    const data = {type:'guestReturnClip', project, pivot:state.pivot, version:state.version, revision:state.revision,
+      selected:state.selected, source:previousClip.url, sourceEpoch:homeRow(state.selected)?.publicationEpoch ?? 0,
+      id, url, epoch:homeRow(id)?.publicationEpoch ?? 0};
+    if (!matchesGuestReturn(data,entry)) return;
+    delete api.PrepareGuestReturn;
+    data.request = ++number;
+    guestReturn = {entry,data,context:previewContext};
+    entry.cancelReturn = cancelGuestReturn;
+    try { port.postMessage(data); } catch (_) { cancelGuestReturn(); }
+  };
+  function usableGuestReturn(pending) {
+    return pending.context === previewContext && matchesGuestReturn(pending.data,pending.entry) &&
+      pending.until > Date.now() && pending.blob?.size > 0 &&
+      pending.blob.size + (state.clipBytes?.size ?? 0) <= 50 * 1024 * 1024;
+  }
+  // A detached WebKit decoder can advance before Flutter has a drawable
+  // layer. Only the destination slot can confirm a Home wheel transition.
+  function homeWheelSlot(video) {
+    const slot = video.parentElement;
+    return video.isConnected && slot?.hasAttribute('data-home-wheel-slot') &&
+      video.clientWidth > 0 && video.clientHeight > 0 ? slot : null;
+  }
+  function currentWheelPlayer(video) {
+    // A private page has no public Select. While it is visible the last
+    // public decoder is a paused neighbor, even if the worker still names it.
+    const current = safariHome && visibleHomePage?.login === owner
+      ? visibleHomePage.id : selectedByFlutter ?? state?.selected;
+    return video === reloadPlayer && video.dataset.avatar === current;
+  }
+  function finishWheelPreview(selected) {
+    if (!wheelPreview) return;
+    const preview = wheelPreview;
+    const {video,timer,frame,startedPlayback,promoted,marked,originalTime} = preview;
+    wheelPreview = null;
+    clearTimeout(timer);
+    if (frame != null) video.cancelVideoFrameCallback(frame);
+    delete video.dataset.guestWheelPreview;
+    if (video.dataset.avatar === selected) return preview;
+    if (currentWheelPlayer(video)) return;
+    if (preview.watching && preview.owner === mediaOwner) {
+      preview.bytes = null;
+      window.hauauHeroMedia?.cancelWheel?.(mediaOwner,previewContext);
+      if (foreground() && owner === account() && (guestDirectory() || activeSafariHome()) && allowed() && navigator.onLine) {
+        updatePreviews();
+      } else {
+        window.hauauHeroMedia?.watch(mediaOwner,null);
+        mediaOwner = null;
+      }
+    }
+    if (marked) delete video.dataset.guestVideoResume;
+    if (startedPlayback && !video.paused) video.pause();
+    cancelFirstFrameSeek(video);
+    if (startedPlayback && video.readyState && !video.error && !video.seeking &&
+        originalTime >= 0 && video.currentTime !== originalTime) {
+      try { video.currentTime = originalTime; } catch (_) { /* Source already released. */ }
+    }
+    if (promoted && video.paused && video.preload === 'auto') {
+      video.preload = promoted;
+      // A discarded, still streaming request may otherwise leave a failed
+      // source in the lease. A fully buffered visit remains reusable.
+      if (preview.watching && video.networkState === 2) video.load();
+    }
+  }
+  // Let the page animation complete even when the first usable frame
+  // arrives just before the download deadline. Repeated polls never extend it.
+  function allowWheelHandoff(preview) {
+    if (preview.released) return;
+    preview.released = true;
+    clearTimeout(preview.timer);
+    preview.timer = setTimeout(() => {
+      if (wheelPreview === preview) finishWheelPreview();
+    },3000);
+  }
+  if ((!scope || memberHome) && avatarPlayback.desktopSafari) {
+    api.CancelGuestWheel = guestReload ? () => { cancelGuestReturn(); finishWheelPreview(); } : finishWheelPreview;
+    api.WheelVideoLoading = (id,viewer) => {
+      const preview = wheelPreview, video = preview?.video;
+      if (!video || preview.released || preview.denied || video.error ||
+          video.dataset.avatar !== id || document.hidden || !navigator.onLine ||
+          !foreground() || !allowed() || !(safariHome
+            ? activeSafariHome() && viewer === owner : guestDirectory())) return false;
+      const row = homeRow(id);
+      if (!publicClip(row) || row.feedVideoUrl !== video.dataset.source ||
+          (row.publicationEpoch ?? 0) !== preview.epoch) return false;
+      if (video.networkState === 2 && video.readyState < 3) return true;
+      // NETWORK_IDLE can precede the very first frame callback. Keep the
+      // same cold decoder until the pager can observe that frame.
+      return preview.waitedForData && !video.paused && video.readyState >= 2 &&
+        (preview.frame != null || preview.moving === true);
+    };
+  }
+  if (safariHome || (!scope && (avatarPlayback.desktopSafari || (desktopBlinkReload && guestReload)))) {
+    // Check the exact decoder the incoming slot will adopt. Selection and
+    // ownership stay with the visible card until its neighbor has pixels.
+    api.GuestWheelReady = (id,epoch,source,viewer) => {
+      if (wheelPreview && wheelPreview.video.dataset.avatar !== id) finishWheelPreview();
+      const eligible = () => safariHome
+        ? activeSafariHome() && viewer === owner && source && !document.hidden
+        : guestDirectory();
+      const row = homeRow(id);
+      if (!eligible() || !foreground() || !state?.revision || !allowed() || !navigator.onLine ||
+          !publicClip(row) || (row.publicationEpoch ?? 0) !== epoch ||
+          (source && row.feedVideoUrl !== source) || !resumeVideo(row)) {
+        if (safariHome) finishWheelPreview();
+        return null;
+      }
+      const url = row.feedVideoUrl;
+      const entry = upcomingVideos.get(upcomingKey(id,url));
+      const retained = safariHome ? playerFor(id,url) || preparedFor(id,url) || recentFor(id,url)
+        : api.BufferedVideo(id,url) || preparedFor(id,url);
+      const video = retained || (entry?.visit === api && entry.revision === state.revision && entry.video);
+      if (!video || video.error) {
+        if (safariHome) finishWheelPreview();
+        return null;
+      }
+      const decoded = () => !video.seeking && video.videoWidth > 0 && video.readyState >= 2;
+      if (!avatarPlayback.desktopSafari || currentWheelPlayer(video)) return decoded();
+      const canPrime = video.requestVideoFrameCallback && video.cancelVideoFrameCallback;
+      if (wheelPreview?.video !== video) {
+        finishWheelPreview();
+        const promoted = (video.preload === 'metadata' || video.preload === 'none') &&
+          video.readyState < 3 && video.preload;
+        const pending = wheelPreview = {video,promoted,epoch,started:performance.now(),
+          waitedForData:video.readyState < 3};
+        // Match the pager's 3 s deadline. Only a download for this exact
+        // target can use the remaining 5 s. Selection owns the decoder next.
+        const expire = () => {
+          if (wheelPreview === pending && !pending.released) finishWheelPreview();
+        };
+        pending.timer = setTimeout(() => {
+          if (wheelPreview !== pending || pending.released) return;
+          if (api.WheelVideoLoading(id,viewer)) pending.timer = setTimeout(expire,5000);
+          else expire();
+        },3000);
+        if (safariHome) video.dataset.guestWheelPreview = 'true';
+        if ((promoted === 'none' || (safariHome && promoted === 'metadata') ||
+            (guestReload && guestReturn?.entry.video === video && guestReturn.miss)) &&
+            window.hauauHeroMedia?.localRanges?.() && previewContext) {
+          wheelPreview.watching = true;
+          const cached = guestReturn?.entry.video === video && usableGuestReturn(guestReturn)
+            ? guestReturn.blob : null;
+          watchClip(id,url,state.version,wheelPreview,cached);
+          wheelPreview.owner = mediaOwner;
+        }
+        cancelGuestReturn();
+        if (promoted) video.preload = 'auto';
+        // A metadata seek stalls the very first swipe on WebKit. Let the
+        // requested decoder fetch the first frame directly through play().
+        if (canPrime) cancelFirstFrameSeek(video);
+        else if (promoted) {
+          prepareFirstFrame(video, () => wheelPreview?.video === video && eligible() && foreground() &&
+            (recentFor(id,url) === video || preparedFor(id,url) === video ||
+              (entry?.visit === api && entry.revision === state?.revision &&
+                upcomingVideos.get(upcomingKey(id,url))?.video === video)));
+        }
+      }
+      // Resolve a reverse swipe before testing the frame. Selecting first
+      // would expose the beginning of a discarded clip during the seek.
+      if (guestPositions.has(id) && video.paused) {
+        guestPosition(id,false,video);
+        if (!video.readyState) return false;
+      }
+      if (video.seeking) return false;
+      const preview = wheelPreview;
+      if (!canPrime || preview.denied) {
+        const ready = (!safariHome || !!homeWheelSlot(video)) && decoded() &&
+          (!preview.promoted || video.readyState >= 3 || performance.now() - preview.started >= 120);
+        if (ready) allowWheelHandoff(preview);
+        return ready;
+      }
+      // A paused Safari preload can report enough data while still showing
+      // poster pixels. Prime just the requested muted decoder, including on
+      // return. Flutter adopts this element and its advancing playback.
+      if (video.paused && preview.start != null && preview.starting) return false;
+      if (safariHome && preview.moving && preview.slot !== homeWheelSlot(video)) {
+        // Flutter rebuilt the slot while the wheel gesture was pending.
+        preview.start = null;
+        preview.retried = false;
+      }
+      if (preview.start == null || video.paused) {
+        // Flutter can pause the element once during layout. Retry the
+        // interrupted start once, ignoring its late callback and promise.
+        if (preview.retried) return false;
+        preview.retried = preview.start != null;
+        if (preview.frame != null) video.cancelVideoFrameCallback(preview.frame);
+        preview.originalTime ??= video.currentTime;
+        preview.start = video.currentTime;
+        preview.moving = false;
+        let last = preview.start;
+        const presented = (_, {mediaTime}) => {
+          if (wheelPreview !== preview || preview.presented !== presented) return;
+          preview.frame = null;
+          const slot = safariHome ? homeWheelSlot(video) : null;
+          if (!video.paused && decoded() && mediaTime > last && (!safariHome || slot)) {
+            preview.moving = true;
+            preview.slot = slot;
+          } else {
+            // At a loop boundary compare consecutive presented frames.
+            if (video.loop && last > video.duration / 2 && mediaTime < video.duration / 2) last = mediaTime;
+            preview.frame = video.requestVideoFrameCallback(presented);
+          }
+        };
+        preview.presented = presented;
+        preview.frame = video.requestVideoFrameCallback(presented);
+        if (video.paused) {
+          video.dataset.guestWheelPreview = 'true';
+          preview.startedPlayback = preview.starting = true;
+          video.muted = true;
+          video.play().then(() => {
+            if (preview.presented === presented) preview.starting = false;
+          }, error => {
+            if (wheelPreview !== preview || preview.presented !== presented) return;
+            preview.starting = false;
+            if (preview.frame != null) video.cancelVideoFrameCallback(preview.frame);
+            preview.frame = preview.presented = null;
+            preview.denied = error?.name !== 'AbortError';
+            if (preview.denied) delete video.dataset.guestWheelPreview;
+          });
+        }
+      }
+      // Detached WebKit players can withhold compositor callbacks until
+      // insertion. Check that the clock actually advanced across any loop.
+      if (!decoded() || video.paused) return false;
+      const elapsed = video.currentTime - preview.start;
+      const progress = elapsed < 0 && video.loop ? elapsed + video.duration : elapsed;
+      if (!preview.moving) {
+        if (safariHome || video.readyState < 3 || !(progress > .035)) return false;
+        if (video.isConnected) {
+          const rect = video.getBoundingClientRect();
+          if (rect.height && rect.width && !(rect.bottom <= 0 || rect.top >= window.innerHeight)) return false;
+        }
+      }
+      allowWheelHandoff(preview);
+      if (!safariHome && !video.dataset.guestVideoResume) {
+        video.dataset.guestVideoResume = 'true';
+        preview.marked = true;
+      }
+      return true;
+    };
+  }
   api.ReadyHomeClip = (id,epoch) => {
     if (!memberHome || !(foreground() || preparingHome()) || !state?.revision || !owner ||
         owner !== memberLogin() || owner !== account() || !allowed() || !navigator.onLine) return null;
@@ -808,46 +1559,60 @@
     const index = items.findIndex(row => row.id === id);
     if (index < 0) return [];
     const ahead = items.slice(index + 1).concat(next && nextPage?.cursor === next ? nextPage.page.items : []);
-    return [...ahead, ...items.slice(0,index).reverse()].slice(0,4).filter(row => row?.isPublic === true);
+    return [...ahead, ...items.slice(0,index).reverse()].slice(0,feedHeroCardCount-1).filter(row => row?.isPublic === true);
   }
-  function preloadNeighbors() {
-    if (memberHome && state?.active && (foreground() || preparingHome())) {
-      for (const row of neighborRows(state.selected,state.active)) prepareHomePortrait(row);
-    }
+  function preloadNeighbors(afterLogin = false) {
     if (!state?.active || !(foreground() || preparingHome())) return;
     const landing = guestLanding();
-    if (!landing && (!memberHome || !state.revision || !owner || owner !== account() || document.querySelector('flutter-view'))) return;
-    // The landing and the swipe feed use the very same paused video elements.
+    if (!landing && !memberHome && !guestDirectory()) return;
     const neighbors = neighborRows(state.selected,state.active);
-    const rows = neighbors.filter(row => row.feedVideoUrl && (!landing || resumeVideo(row)));
+    if (memberHome) {
+      for (const row of neighbors) prepareHomePortrait(row);
+    }
+    const rows = neighbors.filter(row => publicClip(row) && (!landing || resumeVideo(row)));
     for (const [id,video] of preparedNeighbors) {
+      if (video.isConnected) continue;
       if (state.selected === id && homeRow(id)?.feedVideoUrl === video.dataset.source) continue;
       if (rows.some(row => row.id === id && row.feedVideoUrl === video.dataset.source)) continue;
       preparedNeighbors.delete(id);
-      releasePreparedVideo(video);
+      discardVideo(video);
     }
+    // Flutter owns future preloads, but the startup page still owns any
+    // unclaimed players it created before Flutter mounted.
+    const guestStart = desktopBlinkReload && guestReload && guestDirectory() &&
+      state.revision && navigator.onLine && allowed() && !document.querySelector('flutter-view');
+    if (!guestStart && !landing && (!memberHome || !state.revision || !owner || owner !== account() ||
+        (!afterLogin && document.querySelector('flutter-view')))) return;
+    // At the first wheel event Flutter may only have mounted the current
+    // slot. Start the adjacent public originals from this verified page now.
+    // ReloadPlayer hands precisely these elements to the pager.
+    const items = state.active.page.items;
+    const index = guestStart ? items.findIndex(row => row.id === state.selected) : -1;
     for (const row of rows) {
+      if (guestStart && ((row !== items[index+1] && row !== items[index-1]) || !resumeVideo(row))) continue;
       const url = row.feedVideoUrl;
       if (playerFor(row.id,url) || recentFor(row.id,url) || preparedFor(row.id,url) ||
           upcomingVideos.has(upcomingKey(row.id,url))) continue;
-      const video = preloadVideo(row);
+      const video = preloadVideo(row, webKitFrame() ? 'metadata' : 'auto',guestDirectory() || safariHome);
       preparedNeighbors.set(row.id,video);
       video.dataset.feedReload = 'true';
       prepareFirstFrame(video, () => preparedNeighbors.get(row.id) === video);
     }
   }
-  function preparePlayer(row, panel) {
+  function preparePlayer(row, panel, host) {
     let video = playerFor(row.id, row.feedVideoUrl);
     if (!video) {
-      releasePlayer(true);
-      const warm = takeHomeClip(row);
       const recent = recentFor(row.id, row.feedVideoUrl);
       if (recentVideos.has(row.id)) {
         if (!recent) discardVideo(recentVideos.get(row.id));
         recentVideos.delete(row.id);
       }
+      // Replacing a clip on the same card invalidates its old source.
+      releasePlayer(reloadPlayer?.dataset.avatar !== row.id);
+      const warm = takeHomeClip(row);
       const prepared = recent || api.TakePreparedVideo(row.id, row.feedVideoUrl) || takeUpcomingVideo(row.id, row.feedVideoUrl);
       video = reloadPlayer = warm?.video || prepared || document.createElement('video');
+      cancelFirstFrameSeek(video);
       if (prepared) {
         if (video !== prepared) discardVideo(prepared);
       }
@@ -856,14 +1621,23 @@
       if (scope || navType === 'reload' || coldGuest) video.dataset.feedReload = 'true';
       video.defaultMuted = video.muted = true;
       video.loop = video.playsInline = true;
-      video.preload = 'auto';
+      window.hauauHeroSound?.prepare(video);
+      if (video.preload !== 'auto') video.preload = 'auto';
       // Keep using anonymous Storage requests for the public streaming source.
       if (!warm && !prepared && new URL(row.feedVideoUrl).hostname === 'firebasestorage.googleapis.com') {
         video.crossOrigin = 'anonymous';
       }
-      if (!warm && !prepared && state.clipBytes) video.dataset.objectUrl = URL.createObjectURL(state.clipBytes);
+      let localOwner = !warm && !prepared && ranged.has(state) ? mediaOwner : null;
+      if (!warm && !prepared && state.clipBytes && !localOwner) {
+        video.dataset.objectUrl = URL.createObjectURL(state.clipBytes);
+      }
       const source = new URL(warm?.objectUrl || video.dataset.objectUrl || row.feedVideoUrl);
       const saved = restoredMedia(row);
+      // The native poster follows this decoder through the Flutter handoff.
+      // Only a freshly confirmed public video may use its own last frame.
+      if (movingReload && memberHome && video.readyState < 2 && matchingFrame(row,saved)) {
+        video.poster = saved.frame;
+      }
       let seconds = saved?.video === row.feedVideoUrl && Number.isFinite(saved.seconds) ? saved.seconds : 0;
       if (saved?.photos && saved.pausedClip?.url === row.feedVideoUrl) seconds = saved.pausedClip.seconds;
       if (warm) seconds = warm.seconds;
@@ -871,28 +1645,79 @@
       // Some HTTP media responses ignore a time fragment. Seek the actual
       // decoder as soon as its metadata is available, also on a URL retry.
       if (seconds > 0 && !backToFeed) source.hash = 't=' + seconds;
-      if (!warm && (scope || backToFeed || guestReload) && seconds > 0) video.onloadedmetadata = () => {
+      const swipe = saved?.swipeEpoch !== undefined;
+      if (!warm && (scope || backToFeed || guestReload || coldGuest || swipe || (prepared && !recent)) && seconds > 0) video.onloadedmetadata = () => {
+        if (swipe && (!sameGuestClip(homeRow(row.id),saved) || video.currentTime > .01 || video.seeking ||
+            (prepared && !video.paused))) return;
         if (reloadPlayer === video && seconds < video.duration &&
             Math.abs(video.currentTime - seconds) > .035) video.currentTime = seconds;
       };
+      if (!scope && !owner && usesNativeResume()) {
+        // Guest Explore resumes the decoder itself, even when WebKit has
+        // already suspended its surface by the time pagehide runs.
+        if (guestReload && !saved?.photos && resumeVideo(row)) {
+          video.dataset.guestVideoResume = 'true';
+          if (!recent && !swipe && seconds > 0 && video.requestVideoFrameCallback) {
+            guestSeekTarget = seconds;
+            video.dataset.guestSeeking = 'true';
+          }
+        }
+        video.ontimeupdate = () => {
+          if (reloadPlayer === video && video.readyState >= 2 && !video.seeking && !video.error &&
+              Number.isFinite(video.currentTime)) {
+            // A clock tick alone does not establish that the video is visible.
+            if (video.dataset.guestSeeking) {
+              const panel = video.closest('[data-guest-preview]');
+              // A frame arriving during seek can consume the one-shot
+              // callback before Flutter moves this player out of the panel.
+              // Rearm it, but never reveal a clock tick without actual pixels.
+              if (avatarPlayback.desktopSafari && !video.paused && reachedGuestPosition(video)) {
+                rememberPlayingFrame(row,video);
+              }
+              if (panel && !panel.hidden && reachedGuestPosition(video)) revealFeed(panel,video);
+            } else lastGuestTime.set(video,video.currentTime);
+          }
+        };
+      }
       video.onloadeddata = video.onplaying = video.onseeked = () => {
         if (reloadPlayer !== video) return;
         if (movingReload && (video.seeking || video.paused || video.readyState < 2)) return;
+        // A seek can finish after playing without a second playing event.
+        rememberPlayingFrame(row,video);
+        if (!video.paused) retainOutgoing(video);
         const preview = video.closest('[data-guest-preview]');
         if (preview) {
           const previous = preview.querySelector('img[data-video-frame]');
-          if (previous) { previous.hidden = true; previous.onload = null; delete previous.dataset.videoFrame; }
+          if (previous && previous.dataset.videoFrame !== 'reload') {
+            previous.hidden = true;
+            previous.onload = null;
+            delete previous.dataset.videoFrame;
+          }
+          if (waitingForColdFrame(video)) return;
           preview.hidden = false;
           revealFeed(preview, video);
         }
       };
       let workerSource = !!warm;
       video.onerror = () => {
-        if (video.dataset.objectUrl) {
+        if (localOwner) {
+          // A decoder error must retry Storage, not the same cached bytes.
+          window.hauauHeroMedia?.watch(localOwner,null);
+          localOwner = null;
+        } else if (video.dataset.objectUrl) {
           URL.revokeObjectURL(video.dataset.objectUrl);
           delete video.dataset.objectUrl;
         } else if (workerSource) {
           workerSource = false;
+          // A worker URL can expire after adoption. Reopen its confirmed
+          // bytes in this document once before falling back to the network.
+          if (reloadPlayer === video && state?.selected === row.id && state.revision === warm.revision &&
+              state.clipObjectUrl === warm.objectUrl && state.clipBytes && owner === account() && allowed()) {
+            video.dataset.objectUrl = URL.createObjectURL(state.clipBytes);
+            video.src = video.dataset.objectUrl + source.hash;
+            resumeStartupPlayer(video);
+            return;
+          }
         } else if (video.crossOrigin === 'anonymous') {
           video.removeAttribute('crossorigin');
         } else {
@@ -905,27 +1730,51 @@
         retry.hash = source.hash;
         video.src = retry.href;
         if (backToFeed && seconds > 0) video.currentTime = seconds;
+        resumeStartupPlayer(video);
       };
-      if (!warm && !prepared) video.src = source.href;
-      if (!warm && !recent && prepared && seconds > 0) {
-        const seek = () => {
-          if (reloadPlayer === video && seconds < video.duration && Math.abs(video.currentTime - seconds) > .035) {
-            video.currentTime = seconds;
-          }
-        };
-        if (video.readyState >= 1) seek();
-        else video.addEventListener('loadedmetadata', seek, {once:true});
+      if (!warm && !prepared) {
+        // Set the playhead before WebKit can present a time-zero frame.
+        const resumeHome = nativeSafari && memberHome && movingReload && !saved?.photos && saved?.video === row.feedVideoUrl;
+        if ((video.dataset.guestVideoResume || resumeHome) && !swipe) {
+          // Safari applies a media fragment again after the explicit seek,
+          // interrupting a decoder that is already playing at the saved time.
+          if (nativeSafari) source.hash = '';
+          avatarPlayback.startGuestClip(video,source.href,seconds);
+        } else video.src = source.href;
       }
-      if (backToFeed && seconds > 0) video.currentTime = seconds;
+      if (!warm && !recent && prepared && !swipe && seconds > 0 && video.readyState >= 1) {
+        video.onloadedmetadata();
+      }
+      if (backToFeed && !swipe && seconds > 0) video.currentTime = seconds;
+      // Flutter may already have started this neighbor before selection
+      // was acknowledged. Do not restart it to provoke another event.
+      if (prepared && video === prepared) {
+        rememberPlayingFrame(row,video);
+        if (!video.paused && memberHome) retainOutgoing(video);
+      }
     }
     if (guestDirectory() && row.isPublic === true && row.feedVideoUrl === video.dataset.source) {
       guestPlayerRevision = state?.revision;
       video.dataset.feedReload = 'true';
     }
-    if (panel && !video.isConnected) {
+    // A Flutter slot can be disconnected between layout passes. A late
+    // redraw must not pull its player back into the retiring startup panel.
+    // A cached source can already have a frame when autoplay starts.
+    if (host && video.requestVideoFrameCallback) waitForColdGuestFrame(host,video,row.id);
+    if (panel && !video.parentNode) {
       video.autoplay = true;
       panel.prepend(video);
-      video.play().catch(() => {});
+      if (video.dataset.guestSeeking) rememberPlayingFrame(row,video);
+      video.play().catch(error => {
+        if (error?.name !== 'NotAllowedError' || !waitingForColdFrame(video)) return;
+        // A user gesture is required. Leave the same decoder available
+        // for the interactive player, without a perpetual loading cover.
+        // A portrait update can redraw this same player without play().
+        cancelColdFrame(video);
+        delete host.dataset.coldGuestVideo;
+        if (video === reloadPlayer && panel.contains(video) && video.readyState >= 2 &&
+            owner === account() && foreground() && allowed() && navigator.onLine) panel.hidden = false;
+      });
     }
     return video;
   }
@@ -1087,9 +1936,10 @@
   function closeRailViewer() {
     if (!viewerPort) return;
     clearTimeout(viewerPort.deadline);
-    viewerPort.port.postMessage('stop');
-    viewerPort.port.close();
+    const {port} = viewerPort;
     viewerPort = null;
+    port.onmessage = port.onmessageerror = null;
+    try { port.postMessage('stop'); } finally { port.close(); }
   }
   function watchRailViewer(login, name) {
     if (!scope || !login || !binding.options.appId || typeof SharedWorker !== 'function') return;
@@ -1281,8 +2131,13 @@
       entry.epoch === (row.publicationEpoch ?? 0) && entry.revision === state?.revision &&
       entry.login === owner && entry.frame ? entry : null;
   }
-  // Flutter already warms the public neighbors. A compact copy follows only the
-  // selected card across the document boundary; a full-size hero uses its own source.
+  function smallPortrait(entry) {
+    return isFrame(entry?.frame) && entry.frame.length <= 32768;
+  }
+  function portraitHint(entry) {
+    if (smallPortrait(entry)) return {url:entry.url,revision:entry.revision,epoch:entry.epoch};
+  }
+  // Full-size gallery photos always use their own source.
   function prepareHomePortrait(row) {
     const url = publicPortraitUrl(row);
     if (!memberHome || !url || !state?.revision || !(foreground() || preparingHome()) || !owner ||
@@ -1334,11 +2189,14 @@
   }
   if (!scope && !owner) window.addEventListener('hauau-avatar-viewer', () => {
     if (!memberLogin()) return;
+    if (mediaOwner) window.hauauHeroMedia?.watch(mediaOwner,null);
+    mediaOwner = null;
+    api.LoginClips(loginFeed,true);
     if (state?.revision) discardFeedUpcoming(api,state.revision);
     releasePlayer();
     clearRecentVideos();
     clearPreparedNeighbors();
-  });
+  }, {signal:events.signal});
   if (scope) window.addEventListener('hauau-avatar-viewer', () => {
     const current = account();
     if (viewerPort && viewerPort.login !== current) closeRailViewer();
@@ -1355,10 +2213,12 @@
     }
     if (confirmedRail?.login !== window.hauauAvatarViewer?.()) confirmedRail = null;
     redraw();
+    // A source retry can precede the member confirmation required to play.
+    if (memberHome && current) resumeStartupPlayer(reloadPlayer);
   }, {signal:events.signal});
   let toolbarIntent, reloadIntent;
   const controls = feedControls({
-    rich:!!scope || guestReload, signal:events?.signal, account,
+    rich:!!scope || guestReload, signal:events.signal, account,
     portrait(image, url) {
       if (guestReload) {
         guestPortrait = image;
@@ -1427,20 +2287,70 @@
     if (scope && row.isPublic === true && member) saved = {...saved,heartKnown:typeof saved?.liked === 'boolean'};
     controls.drawRail(panel, row, id, member, saved, favoriteCover?.contains(panel) && !!viewer && viewer === owner);
   }
-  let firstFramePlayer, coldGuestPlayer;
+  const lastGuestTime = new WeakMap();
+  let firstFramePlayer, coldGuestPlayer, outgoing;
+  function showReloadFrame(panel,img,row,saved) {
+    // The decoder moves to Flutter. Its last image stays behind it in the
+    // original panel until WaitForVideo confirms a frame at the destination.
+    if (earlyImage?.src === saved.frame) {
+      img.replaceWith(earlyImage);
+      img = earlyImage;
+      earlyImage = null;
+    }
+    img.dataset.videoFrame = 'reload';
+    img.decoding = 'sync';
+    const ready = () => {
+      img.onload = null;
+      if (panel.querySelector('img') === img && img.dataset.videoFrame === 'reload' &&
+          img.src === saved.frame && !img.hidden && state?.selected === row.id &&
+          foreground() && matchingFrame(row,saved)) revealFeed(panel);
+    };
+    img.onload = ready;
+    if (img.src !== saved.frame) img.src = saved.frame;
+    img.hidden = false;
+    if (img.complete && img.naturalWidth) ready();
+  }
+  function cancelColdFrame(handledPlayer = null) {
+    if (coldFrameId != null) coldGuestPlayer?.cancelVideoFrameCallback?.(coldFrameId);
+    coldFrameId = null;
+    coldGuestPlayer = handledPlayer;
+  }
+  function waitingForColdFrame(player) {
+    return !!player && player === coldGuestPlayer && shell()?.dataset.coldGuestVideo === player.dataset.avatar;
+  }
   function waitForColdGuestFrame(host, player, id) {
     if (!coldGuest || coldGuestPlayer === player) return;
+    cancelColdFrame();
     coldGuestPlayer = player;
     host.dataset.coldGuestVideo = id;
     const presented = () => {
-      if (coldGuestPlayer === player && host.dataset.coldGuestVideo === id) delete host.dataset.coldGuestVideo;
+      if (coldGuestPlayer !== player) return;
+      coldFrameId = null;
+      if (host.dataset.coldGuestVideo !== id) return;
+      delete host.dataset.coldGuestVideo;
+      if (player !== reloadPlayer || player.error || state?.selected !== id ||
+          owner !== account() || !foreground() || !allowed() || !navigator.onLine) return;
+      const panel = player.closest('[data-guest-preview]');
+      if (panel && player.isConnected && panel.contains(player) && host.dataset.mediaChoice !== 'photos') {
+        panel.hidden = false;
+        revealFeed(panel,player);
+      }
     };
-    if (player.requestVideoFrameCallback) player.requestVideoFrameCallback(presented);
+    if (player.requestVideoFrameCallback) coldFrameId = player.requestVideoFrameCallback(presented);
     else if (!player.paused && player.readyState >= 2) requestAnimationFrame(presented);
-    else player.addEventListener('playing', () => requestAnimationFrame(presented), {once:true});
+    else player.addEventListener('playing', () => requestAnimationFrame(presented), {once:true,signal:events.signal});
   }
   function revealFeed(panel, player) {
-    if (awaitingRailViewer) return;
+    if (awaitingRailViewer || waitingForColdFrame(player)) return;
+    // A render-blocking script can suspend compositor callbacks. Only in
+    // that case verify the decoded frame at the restored time directly.
+    const seeking = !!player?.dataset.guestSeeking;
+    const atTarget = () => player === reloadPlayer && !player.seeking && !player.paused &&
+      !player.error && player.readyState >= 2 && reachedGuestPosition(player) &&
+      player.dataset.avatar === state?.selected && guestPlayerRevision === state?.revision &&
+      owner === account() && allowed() && foreground() && navigator.onLine;
+    if (seeking && (!window.hauauHeroMedia?.guestPaintBlocked?.() ||
+        typeof createImageBitmap !== 'function' || !atTarget())) return;
     // The directory has confirmed the public card. drawRail restores personal
     // marks separately when Firebase confirms the viewer.
     const verify = movingReload && !!player && typeof createImageBitmap === 'function';
@@ -1450,12 +2360,18 @@
       if (verify && firstFramePlayer !== player) return false;
       if (!panel.isConnected || panel.hidden || (verify && (player !== reloadPlayer ||
           !player.isConnected || player.closest('[data-guest-preview]') !== panel ||
-          player.paused || player.seeking || player.readyState < 2))) {
+          player.paused || player.seeking || player.readyState < 2 ||
+          (player.dataset.guestSeeking && (!seeking || !atTarget()))))) {
         if (verify) firstFramePlayer = null;
         return false;
       }
+      if (seeking) delete player.dataset.guestSeeking;
       return true;
-    }));
+    }, undefined, seeking ? () => {
+      if (firstFramePlayer !== player) return;
+      firstFramePlayer = null;
+      if (!player.dataset.guestSeeking) revealFeed(panel,player);
+    } : undefined));
   }
   api.TakeToolbarAction = (mediaReady,mediaOnly) => {
     if (!toolbarIntent && reloadIntent && scope) {
@@ -1489,6 +2405,19 @@
     }
     const url = row?.avatarImageUrl || row?.imageUrls?.[0];
     const panel = host.querySelector('[data-guest-preview]');
+    // Keep ownership of the initial loading state in one place. A failed
+    // or empty response must immediately expose Flutter's error/empty UI.
+    if (!scope && !owner && (coldGuest || guestReload) && usesNativeResume() &&
+        (!items || state?.pendingVideoClip || state?.pendingPhotoClip) && port && !failed && allowed() && navigator.onLine && !account()) {
+      // Only a first visit needs the directory's loading indicator. Firefox
+      // can repaint the guest shell before a returning clip is authorized.
+      // Keep that shell, with no media or profile data until the worker replies.
+      const returningVideo = guestReload && /Firefox\//.test(navigator.userAgent) &&
+        previousClip && resume?.photos === false && resume.account === null &&
+        resume.video === previousClip.url && resume.revision === previousClip.revision &&
+        resume.id === previousClip.id && reloadIntent?.action !== 'photos';
+      host.dataset.guestOpening = returningVideo ? 'video' : '';
+    } else delete host.dataset.guestOpening;
     if (favoriteCover && host === favoriteCover && (!row?.isPublic || row.id !== scope)) {
       panel.hidden = true;
       return;
@@ -1523,34 +2452,62 @@
     const choice = host.dataset.mediaChoice;
     const videoMode = choice ? choice === 'video' : resumeVideo(row);
     drawFeedCard(host, panel, row, controls, videoMode, (scope || guestReload) && row.id === selectedId(), drawRail);
+    if (state.pendingVideoClip) {
+      if ((videoMode || img.dataset.videoFrame === 'reload') && movingReload && matchingFrame(row,saved)) {
+        panel.hidden = false;
+        showReloadFrame(panel,img,row,saved);
+      } else panel.hidden = true;
+      return;
+    }
     if (videoMode) {
       // The loop can briefly seek while a portrait or the viewer state arrives.
       // Only a player already displayed in this public card can keep its frame.
-      const visiblePlayer = memberHome && row.isPublic && !panel.hidden && img.hidden &&
+      const visiblePlayer = row.isPublic === true && state.revision && !panel.hidden &&
+        (img.hidden || img.dataset.videoFrame === 'reload') &&
         reloadPlayer && panel.contains(reloadPlayer) && !reloadPlayer.error &&
         owner === account() && allowed() && navigator.onLine ? reloadPlayer : null;
-      delete img.dataset.heroPhoto;
+      // Flutter can detach a slot together with its player during a rebuild.
+      // Its parent still owns it until the replacement slot presents a frame.
+      const transferring = img.dataset.videoFrame === 'reload' && !img.hidden &&
+        matchingFrame(row,saved) && img.src === saved.frame && !panel.contains(reloadPlayer) &&
+        reloadPlayer?.parentNode && playerFor(row.id,row.feedVideoUrl) === reloadPlayer;
+      if (transferring) return;
+      const currentPhoto = img.dataset.heroAvatar === row.id && img.dataset.heroRevision === state.revision &&
+        img.dataset.heroPhoto && (row.imageUrls?.includes(img.dataset.heroPhoto) ||
+          row.avatarImageUrl === img.dataset.heroPhoto);
+      if (!currentPhoto) delete img.dataset.heroPhoto;
       img.hidden = true;
       img.onload = null;
       if (!row.feedVideoUrl) { panel.hidden = true; return; }
-      const player = preparePlayer(row, panel);
+      const player = preparePlayer(row, panel, host);
       delete player.dataset.awaitingPhoto;
-      waitForColdGuestFrame(host,player,row.id);
+      if (!player.requestVideoFrameCallback) waitForColdGuestFrame(host,player,row.id);
       if (choice === 'video' && player.paused) player.play().catch(() => {});
-      if (choice === 'video' && player.readyState < 2 && img.complete && img.naturalWidth) {
+      if (choice === 'video' && currentPhoto && player.readyState < 2 && img.complete && img.naturalWidth) {
         img.dataset.videoFrame = '';
         img.hidden = panel.hidden = false;
         return;
       }
+      delete img.dataset.heroPhoto;
       const ready = player.readyState >= 2 && (!movingReload || (!player.seeking && !player.paused));
-      panel.hidden = !ready && player !== visiblePlayer;
+      // On a confirmed return the card and controls are already valid.
+      // Keep the decoder laid out while it seeks, without claiming a frame.
+      const returning = (memberHome || guestReload) && movingReload && row.isPublic === true &&
+        state.revision && saved?.video === row.feedVideoUrl && saved.photos === false &&
+        (saved.account ?? null) === owner && owner === account() && allowed() && navigator.onLine &&
+        panel.contains(player) && !player.error;
+      panel.hidden = waitingForColdFrame(player) || (!ready && !returning && player !== visiblePlayer);
+      if (returning && matchingFrame(row,saved)) {
+        showReloadFrame(panel,img,row,saved);
+      }
       if (ready) revealFeed(panel, player);
       return;
     }
     delete host.dataset.coldGuestVideo;
     takeHomeClip(null);
     let outgoingVideo;
-    if (row.feedVideoUrl) {
+    if (!row.feedVideoUrl) releasePlayer(true);
+    else if (!state.pendingPhotoClip || playerFor(row.id, row.feedVideoUrl)) {
       const prepared = preparePlayer(row);
       if (panel.contains(prepared)) {
         outgoingVideo = prepared;
@@ -1559,9 +2516,8 @@
         prepared.dataset.awaitingPhoto = '';
       }
       if (outgoingVideo || !prepared.isConnected) prepared.pause();
-    } else releasePlayer(true);
+    }
     img.hidden = false;
-    delete img.dataset.videoFrame;
     const photo = saved?.photo && row.imageUrls?.includes(saved.photo)
       ? saved.photo : (scope && row.imageUrls?.[0]) || url;
     const preview = url && thumb?.url === url && thumb.revision === state.revision ? thumb.frame : null;
@@ -1584,7 +2540,23 @@
       galleryPreview(photo) ||
       (photo === url && preview) || (photo === poster && localPoster) ||
       ((scope || !owner || photo !== url) && photo);
+    // A photo tap can overtake the local clip lookup. Keep its outgoing
+    // frame until the selected photo is available in this same card.
+    if (source && choice === 'photos' && img.dataset.videoFrame === 'reload' &&
+        matchingFrame(row,saved) && img.src === saved.frame && !outgoingVideo) {
+      if (earlyImage?.getAttribute('src') !== source) {
+        const next = earlyImage = new Image();
+        next.alt = '';
+        next.decoding = 'sync';
+        next.onload = () => { if (next === earlyImage && foreground()) redraw(); };
+        next.onerror = () => { if (next === earlyImage) earlyImage = null; };
+        next.src = source;
+      }
+      if (!earlyImage.complete || !earlyImage.naturalWidth) return;
+    }
+    delete img.dataset.videoFrame;
     if (earlyImage && earlyImage.getAttribute('src') === source && earlyImage !== img) {
+      earlyImage.onload = null;
       img.replaceWith(earlyImage);
       img = earlyImage;
     }
@@ -1621,24 +2593,55 @@
     if (localPoster?.startsWith('blob:')) URL.revokeObjectURL(localPoster);
     localPoster = poster = undefined;
   }
-  function watchClip(id, url, version) {
-    if (!foreground()) return;
+  const ranged = new WeakSet();
+  let previewContext;
+  function updatePreviews() {
+    if (!foreground() || !window.hauauHeroMedia?.localRanges?.()) return;
+    const row = state?.active?.page.items.find(item => item.id === state.selected);
+    if (row?.isPublic === true && (memberHome || guestDirectory() || guestLanding())) {
+      watchClip(row.id,row.feedVideoUrl || null,state.version);
+    }
+  }
+  function watchClip(id, url, version, preview, returning) {
+    if (!foreground() || (wheelPreview?.watching && !preview)) return;
     mediaOwner = 'guest/' + scope + '/' + version + '/' + id;
     const row = state.active?.page.items.find(item => item.id === id);
     const saved = restoredMedia(row);
     // A guest reloading in photo mode also needs a seekable video response.
-    const resuming = (saved?.video === url && saved.seconds > 0) ||
-      (guestReload && saved?.photos === true && saved.pausedClip?.url === url && saved.pausedClip.seconds > 0);
-    window.hauauHeroMedia?.watch(mediaOwner, url, blob => {
-      port?.postMessage({type:'clipBytes', version, id, url, blob});
-      if (successor?.revision === state?.revision && successor.id === id) {
-        successor.port.postMessage({type:'clipBytes',version:successor.version,id,url,blob});
+    const resuming = !!url && ((saved?.video === url && saved.seconds > 0) ||
+      (guestReload && saved?.photos === true && saved.pausedClip?.url === url && saved.pausedClip.seconds > 0));
+    const cached = row?.isPublic === true && row.feedVideoUrl === url && state.revision &&
+      state.selected === id && owner === account() && allowed() ? state.clipBytes : returning ?? null;
+    const upcoming = (memberHome || guestDirectory() || guestLanding()) && state.revision &&
+      row?.isPublic === true && (state.selected === id || preview) && owner === account() && allowed() &&
+      navigator.onLine && window.hauauHeroMedia?.localRanges?.()
+      ? neighborRows(id,state.active).filter(publicClip).map(next=>next.feedVideoUrl) : undefined;
+    const served = window.hauauHeroMedia?.watch(mediaOwner, url, blob => {
+      const message = {type:'clipBytes', version, id, url, blob};
+      if (preview) {
+        // The worker accepts bytes only for the selected public card.
+        // Never select on a speculative gesture or persist a cancelled one.
+        if (wheelPreview === preview) { preview.bytes = message; return; }
+        if (!preview.committed || selectedByFlutter !== id || !(guestDirectory() || activeSafariHome()) ||
+            !allowed() || !navigator.onLine || state?.version !== version || homeRow(id)?.feedVideoUrl !== url) return;
       }
-    }, !!(scope || backToFeed || guestReload) && resuming,
+      port?.postMessage(message);
+    }, !!(scope || backToFeed || guestReload || coldGuest) && resuming,
       !!scope && previousClip?.revision === state.revision && previousClip.url === url,
-      movingReload && resuming);
+      movingReload && resuming, cached, upcoming, previewContext);
+    if (preview) return;
+    if (served) ranged.add(state);
+    else ranged.delete(state);
   }
   function disconnect(returningFromShare = false) {
+    guestWheel = null;
+    cancelGuestReturn();
+    finishWheelPreview();
+    closeRailViewer();
+    pendingPlayer?.stop();
+    if (loginFeed && memberLogin()) api.LoginClips?.(loginFeed,true);
+    releaseLoginVideos(pendingLogin);
+    pendingLogin = null;
     if (state?.revision) discardFeedUpcoming(api,state.revision);
     swipeSlot?.replaceChildren();
     swipePhoto = null;
@@ -1652,31 +2655,40 @@
     clearRecentVideos();
     clearPreparedNeighbors();
     homePortraits.clear();
-    earlyRailImage = null;
-    releasePreparedVideo(preparedVideo);
-    preparedVideo = nextPage = null;
-    clearTimeout(startupTimer);
-    if (port) { port.onmessage = port.onmessageerror = null; port.postMessage({type:'close', returningFromShare}); port.close(); }
-    if (worker) worker.onerror = null;
-    releaseSuccessor();
-    port = worker = null;
+    earlyRailImage = earlyImage = null;
+    nextPage = null;
+    closeFeedConnection(returningFromShare);
     for (const url of gallery.keys()) dropPhoto(url);
     galleryThumb = null;
     clearReloadPhoto();
     clearPoster();
-    for (const wait of requests.values()) wait.reject(Error('Guest visit ended'));
-    requests.clear();
-    state = media = null;
+    state = media = selectedByFlutter = visibleGuest = null;
     redraw();
   }
-  function releaseSuccessor() {
-    if (!successor) return;
-    successor.port.postMessage({type:'close'});
-    successor.port.close();
-    successor = null;
+  function closeFeedConnection(returningFromShare) {
+    for (const wait of requests.values()) wait.reject(Error('Guest visit ended'));
+    requests.clear();
+    clearTimeout(startupTimer);
+    clearTimeout(connectionTimer);
+    connectionTimer = null;
+    if (port) {
+      port.onmessage = port.onmessageerror = null;
+      try { port.postMessage({type:'close', returningFromShare, abandon:failed || owner !== account()}); } catch (_) {}
+      port.close();
+    }
+    if (worker) {
+      worker.onerror = null;
+      // Only a dedicated worker belongs to this document.
+      worker.terminate?.();
+    }
+    port = worker = null;
   }
   function fallback() {
-    if (foreground()) window.hauauHeroMedia?.reveal();
+    if (foreground()) {
+      window.hauauHeroMedia?.reveal();
+      const host = shell();
+      if (host) delete host.dataset.guestOpening;
+    }
     failed = true;
     disconnect();
     store(null);
@@ -1689,9 +2701,12 @@
       return false;
     }
     try {
-      let saved, name, upgrade, prepared;
+      // BFCache can resume a navigation before Flutter has subscribed.
+      // Revalidate the checkpoint just as on a history navigation.
+      const restoreVisit = scope || restoring || interruptedGuestStart;
+      let saved, name, prepared;
       try {
-        saved = (scope || restoring) ? avatarPlayback.read(binding,scope,account()) : undefined;
+        saved = restoreVisit ? avatarPlayback.read(binding,scope,account()) : undefined;
         if (scope || guestReload) {
           const intent = JSON.parse(sessionStorage.getItem(key+'.mediaClick') || 'null');
           sessionStorage.removeItem(key+'.mediaClick');
@@ -1700,16 +2715,36 @@
         const previousRow = (scope || guestReload) && saved?.active?.page?.items?.find(row =>
           row.id === (!scope || memberHome ? saved.selected : scope));
         if (previousRow?.feedVideoUrl && saved.revision) {
-          previousClip = {url:previousRow.feedVideoUrl, revision:saved.revision};
+          previousClip = {id:previousRow.id, url:previousRow.feedVideoUrl, revision:saved.revision};
         }
         resume = saved?.media;
         if ((scope || resume?.frame) && resume?.account !== account()) resume = null;
-        // A new app build invalidates the cached picture. The media position
-        // still belongs to the same confirmed public revision and clip.
-        if (!scope && resume?.frame && resume.build !== binding.build) {
-          resume = {...resume, frame:undefined};
+        if ((!scope || (memberHome && nativeSafari)) && resume?.frame) resume = {...resume,frame:undefined};
+        if (resume?.frame) {
+          // Older releases stored a JPEG and its public row together, before
+          // the frame had an explicit schema. Decode offscreen only. The live
+          // directory must still confirm the same edition before presentation.
+          const sameBuild = resume.build === binding.build;
+          const compatible = sameBuild || (typeof resume.frame === 'string' && resume.frame.length <= frameLimit(resume) &&
+            /^release-\d+$/.test(resume.build) && /^release-\d+$/.test(binding.build) &&
+            /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(resume.frame));
+          if (compatible && previousRow && resume.frameVersion === undefined && resume.frameEpoch === undefined) {
+            resume = {...resume,...frameIdentity(previousRow)};
+          }
+          if (!compatible || saved.selected !== resume.id || !matchingFrame(previousRow,resume,saved.revision)) {
+            resume = {...resume,frame:undefined};
+          }
         }
         thumb = saved?.thumb;
+        const neighbors = saved?.neighborPortraits;
+        if (neighbors) delete saved.neighborPortraits;
+        if (memberHome && movingReload && webKitFrame() && owner && neighbors?.build === binding.build &&
+            Array.isArray(neighbors.items)) {
+          for (const entry of neighbors.items.slice(0,feedHeroCardCount-1)) {
+            if (smallPortrait(entry) && entry.login === owner && entry.revision === saved.revision &&
+                entry.id !== previousRow?.id) homePortraits.set(entry.id,entry);
+          }
+        }
         const portrait = saved?.railPortrait;
         if (memberHome && portrait && previousRow?.id === portrait.id && portrait.login === owner &&
             portrait.revision === saved.revision && portrait.epoch === (previousRow.publicationEpoch ?? 0) &&
@@ -1722,7 +2757,8 @@
         }
         galleryThumb = scope || !owner ? saved?.galleryThumb : null;
         // Decode while the worker confirms publication. The panel stays hidden until confirmed.
-        const early = !resume?.video && (resume?.photos && galleryThumb && galleryThumb.url === resume.photo &&
+        const videoFrame = movingReload && matchingFrame(previousRow,resume,saved?.revision);
+        const early = videoFrame ? resume.frame : !resume?.video && (resume?.photos && galleryThumb && galleryThumb.url === resume.photo &&
           galleryThumb.id === resume.id && galleryThumb.revision === resume.revision && galleryThumb.frame ||
           (!resume?.photo || resume.photo === thumb?.url) && thumb?.frame);
         const cachedPhoto = movingReload && previousRow?.isPublic && resume?.photos &&
@@ -1732,40 +2768,67 @@
         if (avatarRoute() && cachedPhoto) {
           reloadPhoto = {id:previousRow.id, revision:saved.revision, url:cachedPhoto};
           reloadPhoto.ready = prepareReloadPhoto(reloadPhoto);
-        } else if (!memberHome && avatarRoute() && isFrame(early)) {
+        } else if ((videoFrame || !memberHome) && avatarRoute() && isFrame(early)) {
           earlyImage = new Image();
           earlyImage.alt = '';
           earlyImage.decoding = 'sync';
           earlyImage.src = early;
-          earlyImage.decode().catch(() => {});
+          const image = earlyImage;
+          image.decode().catch(() => {
+            if (!videoFrame || resume?.frame !== early || image.naturalWidth) return;
+            if (earlyImage === image) earlyImage = null;
+            resume = {...resume,frame:undefined};
+            if (reloadPlayer?.poster === early) reloadPlayer.removeAttribute('poster');
+            if (image.dataset.videoFrame === 'reload' && image.src === early) {
+              image.hidden = true;
+              image.onload = null;
+              delete image.dataset.videoFrame;
+            }
+          });
         }
         const tabKey = key + '.tab' + (memberHome ? '.' + homeWorkerProtocol + '.' + owner : !scope ? '.public' : '');
         if (memberHome && loginFeed && !saved) {
           prepared = loginFeed;
+          visits.get('')?.LoginClips(prepared,true);
           loginFeed = null;
           clearTimeout(prepared.timer);
         } else if (memberHome && loginFeed) discardLoginFeed();
         name = prepared?.name || sessionStorage.getItem(tabKey) || crypto.randomUUID();
         sessionStorage.setItem(tabKey, name);
-        if (scope && !memberHome && restoring && !prepared) upgrade = JSON.parse(sessionStorage.getItem(key+'.upgradeWorker') || 'null');
         if (scope) sessionStorage.removeItem(key+'.upgradeWorker');
       } catch (_) {}
       const script = workerUrl(scope);
-      const startupScript = new URL(script);
-      if (upgrade && !prepared && typeof SharedWorker === 'function') {
-        // Reconnect to the outgoing release's still-live publication listener and clip.
-        // SharedWorker identity includes both the complete URL and the name.
-        startupScript.search = '';
-        startupScript.searchParams.set('sdk',binding.sdk);
-        startupScript.searchParams.set('build',upgrade.build);
-        startupScript.searchParams.set('avatar',scope);
-      }
-      ({worker, port} = prepared || connectWorker(startupScript, upgrade?.worker || name || crypto.randomUUID()));
-      preparedVideo = prepared?.video;
+      // Restore the selection, but validate it through this release's worker.
+      pendingLogin = prepared;
       let firstLoginVideo = !!prepared;
-      worker.onerror = fallback;
-      port.onmessageerror = fallback;
-      port.onmessage = ({data}) => {
+      function receive({data}) {
+        if (data.type === 'opening') {
+          // The port is responsive. Do not start a second directory read
+          // just because the first network response takes more than 700 ms.
+          if (coldHome && !state?.active) {
+            clearTimeout(startupTimer);
+            startupTimer = setTimeout(fallback, 2500);
+          }
+          return;
+        }
+        if (data.preparingLogin) return;
+        if (data.type === 'guestReturnClip') {
+          if (!guestReturn || wheelPreview || guestReturn.blob || guestReturn.miss ||
+              !Object.keys(guestReturn.data).every(key => guestReturn.data[key] === data[key])) return;
+          // A fast swipe can interrupt the first clip's cache write. Only on
+          // a confirmed miss, let the existing range handler warm its prefix.
+          if (data.miss === true && !data.blob && guestReturn.context === previewContext &&
+              matchesGuestReturn(guestReturn.data,guestReturn.entry) &&
+              window.hauauHeroMedia.preview?.(data.url)) {
+            guestReturn.miss = true;
+            guestReturn.entry.video.preload = 'metadata';
+            return;
+          }
+          if (!(data.blob instanceof Blob) || !data.blob.type.startsWith('video/')) return;
+          const hit = {...guestReturn,blob:data.blob,until:data.until};
+          if (usableGuestReturn(hit)) guestReturn = hit;
+          return;
+        }
         if (data.type === 'fallback' || data.type === 'unavailable') return fallback();
         if (data.type === 'warmClip') {
           const row = state?.active?.page.items.find(row => row.id === state.selected);
@@ -1781,19 +2844,60 @@
           else {
             if ((memberHome || guestDirectory()) && wait.cursor && wait.version === state?.version) {
               nextPage = {cursor:wait.cursor, page:data.page};
+              updatePreviews();
               preloadNeighbors();
             }
             wait.resolve(JSON.stringify(data.page));
           }
           return;
         }
-        if (data.active) clearTimeout(startupTimer);
+        // A warm worker can finish startup from memory and send the pending
+        // hint only on a later swipe back. Never regress an interactive page.
+        if (data.pendingVideoClip && state?.active && !state.pendingVideoClip &&
+            state.version === data.version && state.revision === data.revision) return;
+        if (data.active && !data.pendingPhotoClip && !data.pendingVideoClip) clearTimeout(startupTimer);
         const hadResult = !!state?.active;
+        // If the form won the race, the hidden landing has no existing
+        // card to update. On cancel use only its latest confirmed page.
+        if (!scope && loginFeed) loginFeed.resumeGuest = null;
+        if (!hadResult && guestLanding() && (loginFeed?.videos.size || loginFeed?.photos?.size)) {
+          const feed = loginFeed, activePort = port;
+          feed.resumeGuest = data.active ? () => {
+            if (port !== activePort || !guestLanding() || !allowed() || !navigator.onLine || state?.active) return;
+            adoptLoginVideos(feed,data);
+            activePort.onmessage({data});
+          } : null;
+          if (data.active) return;
+        }
+        const loginConfirmed = firstLoginVideo && !hadResult && !!data.active;
+        if (pendingLogin && (data.active || data.revision !== (pendingLogin.state?.revision ?? pendingLogin.guestRevision) ||
+            (pendingLogin.state && data.version !== pendingLogin.state.version))) {
+          adoptLoginVideos(pendingLogin,data);
+          pendingLogin = null;
+        }
+        for (const row of data.active?.page.items || []) {
+          if (row.feedVideoUrl && !publicClip(row)) {
+            row.feedVideoUrl = null;
+            row.hasFeedVideo = false;
+          }
+        }
         if (!hadResult && data.active && data.localCounts) {
           console.debug('Hauau Gast-Feed', JSON.stringify(data.localCounts));
         }
-        const changed = state?.version !== data.version;
-        if (state?.revision && state.revision !== data.revision) discardFeedUpcoming(api,state.revision);
+        const changed = state?.version !== data.version || state?.revision !== data.revision;
+        // A previous selection may already have been in transit when Flutter
+        // moved back. Never let it pause the current player or replace its checkpoint.
+        if (changed || !data.active || owner !== account() || !allowed()) selectedByFlutter = visibleGuest = null;
+        if (selectedByFlutter && selectedByFlutter !== data.selected &&
+            homeRow(selectedByFlutter)?.isPublic === true) return;
+        if (state?.revision && (changed || !data.active)) {
+          finishWheelPreview();
+          discardFeedUpcoming(api,state.revision);
+        }
+        if (state && (changed || state.selected !== data.selected) && earlyImage) {
+          earlyImage.onload = earlyImage.onerror = null;
+          earlyImage = null;
+        }
         if (reloadPhoto && (!data.active || data.revision !== reloadPhoto.revision || data.selected !== reloadPhoto.id)) {
           clearReloadPhoto();
         }
@@ -1801,12 +2905,21 @@
           for (const url of gallery.keys()) dropPhoto(url);
         }
         if (changed) {
+          // A worker's version counter can restart on reconnect. Keep the
+          // registration local to this visit and this confirmed revision.
+          previewContext = crypto.randomUUID();
+          // A request from the invalidated directory cannot complete the
+          // next edition. Release Flutter's pending page read immediately.
+          for (const [request,wait] of requests) {
+            if (wait.version === undefined || wait.version === data.version) continue;
+            requests.delete(request);
+            wait.reject(Error('Directory changed'));
+          }
           releasePlayer();
           clearRecentVideos();
           if (state) {
             clearPreparedNeighbors();
-            releasePreparedVideo(preparedVideo);
-            preparedVideo = nextPage = null;
+            nextPage = null;
           }
         }
         if (changed || (data.photo && data.photo !== poster)) clearPoster();
@@ -1814,8 +2927,44 @@
           poster = data.photo;
           localPoster = data.blob ? URL.createObjectURL(data.blob) : data.photo;
         }
+        if (!changed && (guestDirectory() || activeSafariHome()) && usesNativeResume()) {
+          // A per-card publication can change after Select but before its
+          // reply, even with an unchanged directory version and Storage URL.
+          for (const row of data.active?.page.items || []) {
+            const prior = homeRow(row.id);
+            if (!publicClip(prior) || (row.isPublic === true && row.hasFeedVideo &&
+                (!('feedVideoUrl' in row) || row.feedVideoUrl === prior.feedVideoUrl) &&
+                (prior.publicationEpoch ?? 0) === (row.publicationEpoch ?? 0))) continue;
+            if (wheelPreview?.video.dataset.avatar === row.id) finishWheelPreview();
+            guestPositions.delete(row.id);
+            if (visibleGuest === row.id) visibleGuest = null;
+            if (resume?.id === row.id) resume = null;
+            if (reloadPlayer?.dataset.avatar === row.id) releasePlayer();
+            for (const pool of [recentVideos,preparedNeighbors]) {
+              const stale = pool.get(row.id);
+              if (!stale) continue;
+              pool.delete(row.id);
+              discardVideo(stale);
+            }
+            const key = upcomingKey(row.id,prior.feedVideoUrl);
+            const stale = upcomingVideos.get(key);
+            if (stale?.visit === api) {
+              clearTimeout(stale.retire);
+              upcomingVideos.delete(key);
+              discardVideo(stale.video);
+            }
+            previewContext = crypto.randomUUID();
+            if (row.id === data.selected) data.clipBytes = data.clipObjectUrl = null;
+          }
+        }
         state = data;
+        if (guestReturn && (!matchesGuestReturn(guestReturn.data,guestReturn.entry) ||
+            (guestReturn.blob && !usableGuestReturn(guestReturn)))) cancelGuestReturn();
         const selected = data.active?.page.items.find(row => row.id === data.selected);
+        if (data.pendingVideoClip) {
+          redraw();
+          return;
+        }
         // Before Flutter mounts, start the same public cover requests it will
         // decode. The worker already fetches the selected card's portrait.
         if (selected && !hadResult && guestLanding() && !document.querySelector('flutter-view')) {
@@ -1828,29 +2977,6 @@
           }
         }
         if (pendingHomeMedia && !matchesHomeMedia(pendingHomeMedia, selected)) pendingHomeMedia = null;
-        if (upgrade && !successor && selected?.feedVideoUrl && data.revision) {
-          // Prime the build-independent owner after the old one confirms publication.
-          // It accepts bytes only for its own confirmed edition and selected row.
-          successor = new SharedWorker(script,{name,extendedLifetime:true});
-          const next = successor.port;
-          next.onmessage = ({data:current}) => {
-            if (successor?.port !== next) return;
-            if (current.type === 'warmClip' && successor.revision === state?.revision &&
-                current.id === state.selected && current.url === selected.feedVideoUrl) {
-              state.clipObjectUrl = current.objectUrl;
-              return;
-            }
-            if (current.type !== 'state' || !current.active || state?.revision !== current.revision ||
-                state?.selected !== current.selected) return;
-            Object.assign(successor,{revision:current.revision,version:current.version,id:current.selected});
-            if (current.clipObjectUrl) state.clipObjectUrl = current.clipObjectUrl;
-            else if (state.clipBytes) next.postMessage({type:'clipBytes',version:current.version,
-              id:current.selected,url:selected.feedVideoUrl,blob:state.clipBytes});
-          };
-          next.start();
-          next.postMessage({type:'open',binding,account:owner,saved:data,explore:true,
-            reloadClip:{id:selected.id,url:selected.feedVideoUrl}});
-        }
         const guestCard = selected && guestDirectory() && !shell();
         const guestVideo = guestCard && selected.isPublic === true && selected.feedVideoUrl && resumeVideo(selected);
         if (guestCard && !guestVideo && reloadPlayer?.dataset.avatar !== selected.id) releasePlayer(true);
@@ -1858,7 +2984,7 @@
           watchClip(selected.id, selected.feedVideoUrl, data.version);
           if ((movingReload && resumeVideo(selected)) ||
               guestVideo ||
-              (scope && selectedId() === selected.id && !shell()) || guestLanding()) {
+              (scope && !data.pendingPhotoClip && selectedId() === selected.id && !shell()) || guestLanding()) {
             const player = preparePlayer(selected);
             if (firstLoginVideo && !shell()) {
               // This player has no visible startup cover. Flutter must attach
@@ -1867,11 +2993,14 @@
               firstLoginVideo = false;
             }
           }
+        } else if (selected?.isPublic === true && foreground() && (memberHome || guestDirectory() || guestLanding()) &&
+            window.hauauHeroMedia?.localRanges?.()) {
+          updatePreviews();
         } else if (mediaOwner) {
           window.hauauHeroMedia?.watch(mediaOwner, null);
           mediaOwner = null;
         }
-        preloadNeighbors();
+        preloadNeighbors(loginConfirmed);
         if (thumb && thumb.revision !== data.revision) thumb = null;
         if (data.blob && (thumb?.url !== poster || thumb?.revision !== data.revision)) {
           prepareThumb(data.blob, poster, data.revision);
@@ -1879,6 +3008,9 @@
         remember(resume);
         updateGuestPortrait();
         redraw();
+        // The cover can paint the confirmed photo now. Hand Flutter the
+        // row once it can also adopt the paused decoder, just as on video.
+        if (data.pendingPhotoClip) return;
         if (data.active || (changed && hadResult)) {
           for (const [fn, seen] of listeners) {
             if (seen === data.version) continue;
@@ -1886,19 +3018,121 @@
             fn('revision');
           }
         }
-      };
-      port.start();
-      const reloadClip = (scope || restoring) && resume?.video ? {id:resume.id, url:resume.video} : null;
-      port.postMessage({type:'open', binding, account:owner, saved, reloadClip,
-        homeReload:memberHome && movingReload,
-        photoAvatar:(scope || !owner) && resume?.photos === true ? resume.id : null, explore:avatarRoute() || scope === warmFavorite,
-        portraitCached:(guestReload || memberHome) && isFrame(thumb?.frame) ? {url:thumb.url, revision:thumb.revision} : null});
-      // With no Home card to restore, Flutter can read the live public directory
-      // itself if the browser worker stalls on its first server subscription.
+      }
+      const reloadClip = restoreVisit && resume?.video ? {id:resume.id, url:resume.video} : null;
+      if (reloadClip && movingReload && earlyImage && earlyImage.src === resume.frame) {
+        reloadClip.frameRevision = resume.revision;
+      }
       const coldHome = memberHome && !saved?.active && !prepared?.state?.active &&
         !window.privateHomeAvatar?.();
-      startupTimer = setTimeout(fallback, coldHome ? 700 : 9000);
-      if (prepared?.state) port.onmessage({data:prepared.state});
+      // Session images are only drawn in this document. Never clone them
+      // into the worker along with the directory and playback position.
+      const checkpoint = avatarPlayback.workerCheckpoint(saved);
+      const rail = memberHome && reloadClip && resume.photos === false && resume.id === saved?.selected
+        ? portraitHint(homePortraits.get(resume.id)) : null;
+      const opening = {type:'open', binding, account:owner, saved:checkpoint, reloadClip, coldHome,
+        coldExplore:!scope && !owner && avatarRoute() && !saved?.active && usesNativeResume(),
+        homeReload:memberHome && movingReload,
+        photoAvatar:(scope || !owner) && resume?.photos === true ? resume.id : null, explore:avatarRoute() || scope === warmFavorite,
+        portraitCached:rail || ((guestReload || memberHome) && isFrame(thumb?.frame) ? {url:thumb.url, revision:thumb.revision} : null)};
+      if (prepareReload && guestReload && !owner && reloadClip) avatarPlayback.takeReloadTicket(project,opening);
+      function canRetry() {
+        return !state && !requests.size && movingReload && avatarRoute() && saved?.revision &&
+          saved.until > Date.now() && saved.account === owner &&
+          saved.active?.page?.items?.some(row => row.id === saved.selected && row.isPublic === true) &&
+          owner === account() && allowed() && navigator.onLine && !window.privateHomeAvatar?.();
+      }
+      function attach(connection, retry) {
+        ({worker,port} = connection);
+        const current = port;
+        // A broken shared port used to drop the checkpoint and force a live
+        // Flutter page read. Reuse the existing dedicated-worker path once,
+        // only before the first response and never for a permission denial.
+        function startupFailed() {
+          if (current !== port) return;
+          clearTimeout(connectionTimer);
+          connectionTimer = null;
+          if (!retry || !canRetry()) return fallback();
+          worker.onerror = current.onmessage = current.onmessageerror = null;
+          try { current.postMessage({type:'close',abandon:true}); } catch (_) {}
+          current.close();
+          try { attach(connectWorker(script,null,true),false); }
+          catch (_) { fallback(); }
+        }
+        worker.onerror = current.onmessageerror = startupFailed;
+        current.onmessage = event => {
+          if (current !== port) return;
+          if (event.data.type === 'pong') {
+            if (connectionTimer == null) return;
+            clearTimeout(connectionTimer);
+            connectionTimer = null;
+            if (!canRetry()) return fallback();
+            if (warmHomeClip && foreground()) {
+              if (!window.hauauHeroMedia?.localRanges?.() &&
+                  event.data.decoderUrl === warmHomeClip.objectUrl) {
+                if (!warmHomeClip.video.src) {
+                  if (guestReload && usesNativeResume()) {
+                    avatarPlayback.startGuestClip(warmHomeClip.video,event.data.decoderUrl,warmHomeClip.seconds);
+                  } else warmHomeClip.video.src = event.data.decoderUrl;
+                }
+              }
+              else takeHomeClip(null);
+            }
+            if (!event.data.opened) {
+              try { current.postMessage(opening); } catch (_) { startupFailed(); }
+            }
+            return;
+          }
+          if (event.data.type === 'fallback' && event.data.startup) return startupFailed();
+          receive(event);
+        };
+        try {
+          if (connection.primed) {
+            connectionTimer = setTimeout(startupFailed,300);
+            current.start();
+            if (connection.video) {
+              const video = connection.video;
+              connection.video = null;
+              if (canRetry() && !preparedNeighbors.has(video.dataset.avatar)) {
+                preparedNeighbors.set(video.dataset.avatar,video);
+              } else discardVideo(video);
+            }
+            if (connection.ack) current.onmessage(connection.ack);
+            for (const event of connection.queued) {
+              if (current !== port) break;
+              current.onmessage(event);
+            }
+            connection.queued.length = 0;
+            return;
+          }
+          current.start();
+          // A port can outlive its worker without ever reporting an error.
+          // Check only the local connection, before starting any shared read.
+          if (retry && canRetry()) {
+            connectionTimer = setTimeout(startupFailed,300);
+            current.postMessage({type:'ping', project, account:owner, revision:saved.revision,
+              id:reloadClip?.id, url:reloadClip?.url, decoderUrl:resume?.decoderUrl});
+          } else current.postMessage(opening);
+        } catch (_) { startupFailed(); }
+      }
+      let shared = !prepared && typeof SharedWorker === 'function';
+      let connection;
+      try {
+        const primed = avatarPlayback.takeGuest(guestReload && canRetry() ? script : null,name,saved);
+        if (primed?.dedicated) shared = false;
+        connection = prepared || primed || connectWorker(script,name || crypto.randomUUID());
+      } catch (error) {
+        if (!shared || (!canRetry() && !opening.coldExplore)) throw error;
+        shared = false;
+        connection = connectWorker(script,null,true);
+      }
+      attach(connection,shared);
+      if (failed) return false;
+      // With no Home card to restore, Flutter can read the live public directory
+      // itself if the browser worker stalls on its first server subscription.
+      if (!state?.active || state.pendingPhotoClip || state.pendingVideoClip) {
+        startupTimer = setTimeout(fallback, coldHome ? 700 : 9000);
+      }
       return true;
     } catch (_) { fallback(); return false; }
   }
@@ -1916,43 +3150,103 @@
   api.WaitForVideo = (url, done) => {
     const host = shell();
     if (!host) { done(); return; }
-    const expected = guestReload || favoriteCover ? playerFor(state?.selected, url) : null;
-    if (pendingPlayer?.url === url && pendingPlayer.expected === expected) return;
+    const choice = selectedByFlutter && homeRow(selectedByFlutter);
+    const selected = choice?.isPublic === true && choice.feedVideoUrl === url && owner === account()
+      ? choice.id : state?.selected;
+    const expected = guestReload || favoriteCover ? playerFor(selected, url) : null;
+    if (pendingPlayer?.url === url && pendingPlayer.selected === selected &&
+        pendingPlayer.expected === expected && pendingPlayer.host === host) {
+      // Flutter can replace the card while the same decoder is waiting.
+      pendingPlayer.done = done;
+      return;
+    }
     pendingPlayer?.stop();
-    let player, frameId;
+    let player, frameId, onFrame, layout, paintId;
     const observer = new MutationObserver(attach);
+    function detach() {
+      layout?.disconnect();
+      layout = null;
+      if (frameId != null) player?.cancelVideoFrameCallback?.(frameId);
+      if (paintId != null) cancelAnimationFrame(paintId);
+      paintId = null;
+      for (const event of ['playing','seeked','loadeddata']) player?.removeEventListener(event,onFrame);
+      player = frameId = onFrame = null;
+    }
     function stop() {
       observer.disconnect();
-      if (frameId != null) player?.cancelVideoFrameCallback?.(frameId);
-      player?.removeEventListener('playing', presented);
+      document.removeEventListener('playing', attach, true);
+      detach();
       pendingPlayer = null;
     }
     function presented() {
-      if (!host.isConnected || !player?.isConnected) { stop(); return; }
+      if (!host.isConnected) { stop(); return; }
       if (host.dataset.mediaChoice === 'photos' || player.dataset.awaitingPhoto !== undefined) {
         stop();
         return;
       }
-      if (player.seeking || player.paused || player.readyState < 2) {
-        if (player.requestVideoFrameCallback) frameId = player.requestVideoFrameCallback(presented);
+      if (!player.isConnected || host.contains(player) || !hasSize(player)) {
+        detach();
+        attach();
         return;
       }
+      // The decoded start frame may still be queued after the native seek.
+      // Flutter must not retire the cover before the same frame is visible.
+      if (player.dataset.guestSeeking || player.seeking || player.paused || player.readyState < 2) {
+        if (player.requestVideoFrameCallback) frameId = player.requestVideoFrameCallback(onFrame);
+        return;
+      }
+      retainOutgoing(player);
+      const finish = pendingPlayer.done;
       stop();
       if (movingReload) window.hauauHeroMedia?.reveal();
-      done();
+      finish();
+    }
+    function hasSize(video) {
+      const rect = video.getBoundingClientRect();
+      return rect.width && rect.height;
     }
     function attach() {
+      if (pendingPlayer?.stop !== stop) return;
       if (!host.isConnected) { stop(); return; }
-      if (player?.isConnected) return;
-      player = [...document.querySelectorAll('video')].find(v =>
-        !host.contains(v) && (!expected || v === expected) &&
-        (v.dataset.source === url || v.currentSrc === url || v.src === url) && v.getBoundingClientRect().height);
-      if (!player) return;
-      if (player.requestVideoFrameCallback) frameId = player.requestVideoFrameCallback(presented);
-      else if (!player.paused && player.readyState >= 2) requestAnimationFrame(presented);
-      else player.addEventListener('playing', presented);
+      if (player?.isConnected && !player.paused && hasSize(player) && !host.contains(player)) return;
+      const candidates = [...document.querySelectorAll('video')].filter(v =>
+        v.isConnected && !host.contains(v) && (!expected || v === expected) &&
+        (!selected || !v.dataset.avatar || v.dataset.avatar === selected) &&
+        (v.dataset.source === url || v.currentSrc === url || v.src === url));
+      const visible = candidates.filter(hasSize);
+      const next = visible.find(v => !v.paused && !v.seeking && v.readyState >= 2) ||
+        visible.find(v => !v.paused) || visible[0];
+      if (next && next === player) return;
+      detach();
+      player = next;
+      if (!player) {
+        // Flutter can finish sizing an existing slot without adding any nodes.
+        if (candidates.length) {
+          layout = new ResizeObserver(entries => {
+            if (entries.some(entry => hasSize(entry.target))) attach();
+          });
+          for (const candidate of candidates) layout.observe(candidate);
+        }
+        return;
+      }
+      const current = player;
+      // moveBefore can preserve playback without a new playing event.
+      onFrame = () => { if (player === current) presented(); };
+      if (player.requestVideoFrameCallback) frameId = player.requestVideoFrameCallback(onFrame);
+      else {
+        onFrame = () => {
+          if (player !== current || paintId != null) return;
+          paintId = requestAnimationFrame(() => {
+            paintId = null;
+            if (player === current) presented();
+          });
+        };
+        for (const event of ['playing','seeked','loadeddata']) player.addEventListener(event,onFrame);
+        onFrame();
+      }
     }
-    pendingPlayer = {url, expected, stop};
+    pendingPlayer = {url, expected, selected, host, done, stop};
+    document.addEventListener('playing', attach, true);
     observer.observe(document.body, {subtree:true, childList:true});
     attach();
   };
@@ -1960,7 +3254,12 @@
     if (typeof photos !== 'boolean') return;
     if (pendingHomeMedia?.settled && pendingHomeMedia.id === id &&
         (pendingHomeMedia.action === 'photos') !== photos) pendingHomeMedia = null;
+    if (outgoing && (photos || outgoing.video.dataset.avatar !== id ||
+        outgoing.video.dataset.source !== video)) dropOutgoing();
     media = {id, photo, video, photos};
+    // A prepared neighbor can already be playing when Flutter reports its mode.
+    if (!photos && !outgoing && reloadPlayer && !reloadPlayer.paused &&
+        playerFor(id,video) === reloadPlayer) retainOutgoing(reloadPlayer);
   };
   api.PendingHomeMedia = (id, photos, settled = false) => {
     if (photos === null) {
@@ -1987,41 +3286,90 @@
       video:row.feedVideoUrl === saved.video ? saved.video : null, seconds:saved.seconds, photos:photos ?? saved.photos
     });
   };
-  api.Initial = () => state?.active ? JSON.stringify(state.active.page) : '';
+  const pageReady = () => state?.active && !state.pendingPhotoClip && !state.pendingVideoClip;
+  api.Initial = () => pageReady() ? JSON.stringify(state.active.page) : '';
   api.Selected = () => state?.selected || '';
   api.FavoritePortrait = url => favoritePortrait(url, true);
-  api.Poster = (url, portraitOnly) => ((movingReload || memberHome || (!scope && !owner)) && portraitOnly && (cachedPortrait(url) || galleryPreview(url))) ||
+  function preparedHomePortrait(url) {
+    if (!memberHome || !owner || !allowed() || !navigator.onLine) return;
+    for (const entry of homePortraits.values()) {
+      if (entry.url === url && homePortrait(homeRow(entry.id)) === entry) return entry.frame;
+    }
+  }
+  api.Poster = (url, portraitOnly) => ((movingReload || memberHome || (!scope && !owner)) && portraitOnly && (preparedHomePortrait(url) || cachedPortrait(url) || galleryPreview(url))) ||
     (reloadPhoto && reloadPhoto.url === url && reloadPhoto.id === state?.selected &&
       reloadPhoto.revision === state?.revision && owner === account() && reloadPhoto.source) ||
     gallery.get(url)?.objectUrl || (url === poster && localPoster) || url;
   api.Select = id => {
+    if (outgoing && outgoing.video.dataset.avatar !== id) dropOutgoing();
     if ((!scope || memberHome) && resume && resume.id !== id) resume = null;
-    if (state?.selected === id) return;
+    // On a rapid A → B → A the last worker reply can still name A.
+    const previous = selectedByFlutter ?? state?.selected;
+    const preview = finishWheelPreview(id);
+    if (previous === id) return;
+    cancelGuestReturn();
+    if (previous) guestPosition(previous,true);
+    if (!resume && guestPositions.has(id)) resume = guestPosition(id,false) || null;
+    if (pendingPlayer && pendingPlayer.selected !== id) pendingPlayer.stop();
     const row = homeRow(id);
-    if (!preparedVideo && owner === account() && row?.isPublic === true && row.feedVideoUrl) {
+    if (!preparedNeighbors.has(id) && owner === account() && row?.isPublic === true && row.feedVideoUrl) {
       const entry = upcomingVideos.get(upcomingKey(id,row.feedVideoUrl));
-      if (entry?.visit === api && entry.revision === state.revision && entry.video.isConnected) {
-        // Flutter selected this visible player. It must outlive the neighbor
-        // lease even if the worker has not confirmed the new selection yet.
-        preparedVideo = takeUpcomingVideo(id,row.feedVideoUrl);
+      if (entry?.visit === api && entry.revision === state.revision &&
+          (entry.video.isConnected || ((guestDirectory() || (activeSafariHome() && preview?.video === entry.video)) &&
+            publicClip(row) && resumeVideo(row) && foreground() && allowed() && navigator.onLine && port))) {
+        // Selection can precede DOM attachment. The selected decoder
+        // must outlive the neighbor lease until the worker confirms it.
+        const video = takeUpcomingVideo(id,row.feedVideoUrl);
+        if (video) preparedNeighbors.set(id,video);
       }
     }
-    port?.postMessage({type:'select',id});
+    if (port) {
+      const selection = {type:'select',id};
+      if (memberHome && owner === memberLogin() && allowed() && navigator.onLine &&
+          publicClip(row) && resumeVideo(row)) {
+        const hint = portraitHint(homePortrait(row));
+        if (hint) selection.portraitCached = hint;
+      }
+      port.postMessage(selection);
+      selectedByFlutter = id;
+      if (preview?.watching && (guestDirectory() || activeSafariHome()) && allowed() && navigator.onLine &&
+          publicClip(row) && row.feedVideoUrl === preview.video.dataset.source) {
+        preview.committed = true;
+        if (preview.bytes) port.postMessage(preview.bytes);
+        preview.bytes = null;
+      }
+    }
   };
   api.Clip = (id,url) => {
-    if (id === state?.selected && url) {
+    const row = homeRow(id);
+    if (!state?.active || owner !== account() || !row || row.feedVideoUrl ||
+        !publicClip({...row,feedVideoUrl:url})) return;
+    if (id === state.selected) {
       watchClip(id, url, state.version);
-      const row = state.active?.page.items.find(item => item.id === id);
-      if (row && guestLanding()) {
+      if (guestLanding()) {
         preparePlayer({...row, feedVideoUrl:url});
       }
+    } else {
+      row.feedVideoUrl = url;
+      updatePreviews();
     }
-    port?.postMessage({type:'clip',id,url});
+    port?.postMessage({type:'clip',id,url,version:state.version});
   };
   api.Watch = (id, fn) => {
-    if (id !== project || !open()) return null;
-    listeners.set(fn, state?.active ? state.version : 0);
-    if (state?.active) fn('revision');
+    if (id !== project) return null;
+    // The guest root owns shared navigation handlers. Retry on the next
+    // subscription without rebuilding that root or duplicating listeners.
+    if (!scope && failed && !listeners.size && !port) failed = false;
+    if (!open()) {
+      // Flutter takes the fallback for this visit. A later visit may retry.
+      if (failed && !listeners.size && scope && visits.get(scope) === api) {
+        events.abort();
+        visits.delete(scope);
+      }
+      return null;
+    }
+    listeners.set(fn, pageReady() ? state.version : 0);
+    if (pageReady()) fn('revision');
     return () => {
       listeners.delete(fn);
       if (!listeners.size) {
@@ -2160,8 +3508,15 @@
     if (state?.active?.cursor === cursor) return Promise.resolve(JSON.stringify(state.active.page));
     if (!port) return Promise.reject(Error('Guest feed unavailable'));
     return new Promise((resolve,reject) => {
-      requests.set(++number,{resolve,reject,cursor,version:state?.version});
-      port.postMessage({type:'read', cursor, request:number});
+      const request = ++number;
+      const timer = setTimeout(() => {
+        if (requests.delete(request)) reject(Error('Guest page timed out'));
+      }, 18000);
+      requests.set(request,{cursor,version:state?.version,
+        resolve(value) { clearTimeout(timer); resolve(value); },
+        reject(error) { clearTimeout(timer); reject(error); }});
+      try { port.postMessage({type:'read', cursor, request}); }
+      catch (error) { clearTimeout(timer); requests.delete(request); reject(error); }
     });
   };
   // Both return paths require confirmation of the public directory revision.
@@ -2198,7 +3553,33 @@
     catch (error) { shareReturn = null; throw error; }
     return true;
   };
+  function visiblePlayer(row) {
+    const prepared = playerFor(row.id,row.feedVideoUrl);
+    if ((scope && !memberHome && prepared) || prepared?.isConnected) return prepared;
+    return [...document.querySelectorAll('video')].find(v =>
+      (!v.dataset.avatar || v.dataset.avatar === row.id) &&
+      (v.dataset.source === row.feedVideoUrl || v.currentSrc === row.feedVideoUrl || v.src === row.feedVideoUrl) &&
+      v.getBoundingClientRect().height) || (memberHome ? prepared : null);
+  }
   function saveVisibleMedia(leavingDocument = false) {
+    // Flutter can settle on a confirmed card before the worker replies.
+    if (leavingDocument && guestDirectory() && state?.revision && allowed() && navigator.onLine) {
+      const id = visibleGuest || selectedByFlutter;
+      if (id && (id !== state.selected || (firefoxGuest && media?.id !== id))) {
+        const active = verifiedHomePage(id,state.active);
+        const row = active?.page.items.find(item => item.id === id);
+        const choice = media?.id === id ? media :
+          firefoxGuest && publicClip(row) && resumeVideo(row) ? {id,video:row.feedVideoUrl,photos:false} : null;
+        if (row && choice && (choice.photos ? choice.photo && (choice.photo === row.avatarImageUrl || row.imageUrls?.includes(choice.photo)) :
+            publicClip(row) && choice.video === row.feedVideoUrl)) {
+          media = choice;
+          if (id !== state.selected) {
+            state = {...state,active,selected:id,clipObjectUrl:null,clipBytes:null};
+            if (thumb?.url !== row.avatarImageUrl) thumb = null;
+          }
+        }
+      }
+    }
     if (leavingDocument && memberHome && foreground() && state?.revision &&
         owner && owner === memberLogin() && owner === account() && allowed()) {
       for (const [read,readMarks] of [...homePageReaders].reverse()) {
@@ -2250,7 +3631,7 @@
       ? {id:row.id, photos:choice === 'photos', photo:host?.querySelector('[data-guest-preview] img')?.dataset.heroPhoto ||
         (media?.id === row.id && media.photo) || restoredMedia(row)?.photo || row.imageUrls?.[0] || row.avatarImageUrl}
       : media || (reloadPlayer?.isConnected ?
-      {id:reloadPlayer.dataset.avatar, video:reloadPlayer.dataset.source} : null);
+      {id:reloadPlayer.dataset.avatar, photos:false, video:reloadPlayer.dataset.source} : null);
     if (state?.active && activeMedia && activeMedia.id === state.selected && avatarRoute()) {
       const row = state.active.page.items.find(item => item.id === activeMedia.id);
       if (row) {
@@ -2267,18 +3648,27 @@
             (!v.dataset.avatar || v.dataset.avatar === row.id) &&
             (v.dataset.source === row.feedVideoUrl || v.currentSrc === row.feedVideoUrl));
           const previous = restoredMedia(row);
-          if (player?.readyState >= 2) saved.pausedClip = {url:row.feedVideoUrl,seconds:player.currentTime};
+          if (player?.readyState >= 2 && !player.dataset?.guestSeeking && !player.seeking &&
+              Number.isFinite(player.currentTime)) saved.pausedClip = {url:row.feedVideoUrl,seconds:player.currentTime};
           else if (previous?.pausedClip?.url === row.feedVideoUrl) saved.pausedClip = previous.pausedClip;
+          else if ((matchingFrame(row,previous) || ((guestReload || (memberHome && nativeSafari)) && previous?.video === row.feedVideoUrl)) &&
+              Number.isFinite(previous.seconds) && previous.seconds >= 0) {
+            saved.pausedClip = {url:row.feedVideoUrl,seconds:previous.seconds};
+          }
         }
         if (saved.photos === false) saved.video ||= row.feedVideoUrl;
         if (row.feedVideoUrl && saved.video === row.feedVideoUrl) {
+          if (firefoxGuest && leavingDocument && !saved.photos && publicClip(row) &&
+              (visibleGuest || selectedByFlutter) === row.id) saved.visibleEpoch = row.publicationEpoch ?? 0;
           const previous = restoredMedia(row);
-          const prepared = playerFor(row.id, saved.video);
-          const element = ((scope && !memberHome) || prepared?.isConnected ? prepared : null) || [...document.querySelectorAll('video')].find(v =>
-            (!v.dataset.avatar || v.dataset.avatar === row.id) &&
-            (v.dataset.source === saved.video || v.currentSrc === saved.video || v.src === saved.video) &&
-            v.getBoundingClientRect().height) || (memberHome ? prepared : null);
-          if (element?.readyState >= 2) {
+          const element = visiblePlayer(row);
+          const exiting = leavingDocument && !saved.photos && outgoing?.video === element &&
+            outgoing?.exit && outgoing.exit.revision === state.revision &&
+            outgoing.exit.epoch === (row.publicationEpoch ?? 0) && owner === account() && allowed() &&
+            navigator.onLine && publicClip(row) && Date.now() - outgoing.exit.at < 1000 ? outgoing : null;
+          if (element?.dataset?.guestSeeking && previous?.video === saved.video && previous.seconds > 0) {
+            saved.seconds = previous.seconds;
+          } else if (element?.readyState >= 2 && Number.isFinite(element.currentTime)) {
             saved.seconds = element.currentTime;
             if (!saved.photos && leavingDocument && !element.paused && !element.seeking &&
                 Number.isFinite(element.duration) && element.duration > 0 && element.playbackRate > 0) {
@@ -2288,17 +3678,129 @@
               saved.rate = element.playbackRate;
             }
           }
+          else if (lastGuestTime.has(element)) saved.seconds = lastGuestTime.get(element);
           else if (previous?.video === saved.video) saved.seconds = previous.seconds;
+          if (memberHome && !nativeSafari && saved.photos === false) {
+            let frame;
+            if (exiting && !element.seeking &&
+                (element.readyState < 2 || Math.abs(saved.seconds - exiting.exit.seconds) <= .035)) {
+              // Reuse the full-resolution canvas that kept WebKit's outgoing
+              // layer visible. Its pixels survive a suspended video surface.
+              try {
+                const jpeg = exiting.frame.toDataURL('image/jpeg',.96);
+                if (isFrame(jpeg) && jpeg.length <= frameLimit(frameIdentity(row))) {
+                  frame = jpeg;
+                  saved.seconds = exiting.exit.seconds;
+                }
+              } catch (_) { /* Retry from the decoder while it is still live. */ }
+            }
+            if (!frame && leavingDocument) frame = captureFrame(row,element);
+            if (!frame && matchingFrame(row,previous) &&
+                Math.abs(previous.seconds - saved.seconds) <= .035) frame = previous.frame;
+            if (frame) {
+              Object.assign(saved,{frame,frameSeconds:saved.seconds},frameIdentity(row));
+            }
+          }
         }
         resume = saved;
-        remember(saved);
+        remember(saved,leavingDocument);
       }
     }
   }
-  if (scope) document.addEventListener('visibilitychange', () => {
-    if (document.hidden) saveVisibleMedia();
+  // Changing a failed source also resets the pending play request. A hidden
+  // startup panel cannot depend on the browser starting autoplay again.
+  function resumeStartupPlayer(player) {
+    if (document.hidden || !player?.paused || player !== reloadPlayer) return;
+    const host = shell();
+    if (!host || host.dataset.handoff !== undefined || host.dataset.mediaChoice === 'photos' ||
+        !player.isConnected || player.dataset.awaitingPhoto !== undefined ||
+        !host.querySelector('[data-guest-preview]')?.contains(player) || !api.CanResumePlayer(player)) return;
+    player.play().catch(() => {});
+  }
+  if (scope || guestReload || coldGuest) document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      finishWheelPreview();
+      if (scope) saveVisibleMedia();
+      return;
+    }
+    resumeStartupPlayer(reloadPlayer);
+    if (!scope && avatarPlayback.desktopSafari) {
+      if (!mediaOwner && state?.revision && guestDirectory()) updatePreviews();
+    }
   }, {signal:events.signal});
+  // Only legacy member views that use a poster need a backing image.
+  function dropOutgoing() {
+    if (!outgoing) return;
+    const {frame} = outgoing;
+    outgoing = null;
+    frame.remove();
+    frame.width = frame.height = 0;
+  }
+  function retainOutgoing(video, refresh = false) {
+    if (nativeSafari || !memberHome || !webKitFrame()) return;
+    const row = homeRow(selectedByFlutter || state?.selected);
+    const preview = video?.closest('[data-guest-preview]');
+    if (!video?.isConnected || !avatarRoute() || !state?.revision || !allowed() || !navigator.onLine ||
+        owner !== account() || !publicClip(row) || video.dataset.avatar !== row.id ||
+        video.dataset.source !== row.feedVideoUrl || (visibleHomePage && visibleHomePage.id !== row.id) ||
+        (media && (media.photos || media.id !== row.id || media.video !== row.feedVideoUrl)) ||
+        preview || video.parentElement?.firstElementChild !== video ||
+        video.error || video.videoWidth * video.videoHeight > 3840 * 2160) {
+      if (outgoing?.video === video) dropOutgoing();
+      return;
+    }
+    if (video.readyState < 2 || video.seeking || !video.videoWidth || !video.videoHeight) return;
+    if (outgoing && (outgoing.video !== video || outgoing.frame.parentElement !== video.parentElement)) dropOutgoing();
+    if (outgoing && !refresh) return;
+    try {
+      if (!outgoing) {
+        const frame = document.createElement('canvas');
+        frame.width = video.videoWidth;
+        frame.height = video.videoHeight;
+        frame.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none;z-index:-1;transform:translateZ(0)';
+        outgoing = {frame,video};
+        video.after(frame);
+      }
+      outgoing.frame.getContext('2d').drawImage(video,0,0);
+      if (refresh) outgoing.exit = {seconds:video.currentTime,at:Date.now(),
+        revision:state.revision,epoch:row.publicationEpoch ?? 0};
+    } catch (_) { dropOutgoing(); }
+  }
+  if (webKitFrame() || firefoxGuest) {
+    window.addEventListener('beforeunload',event => {
+      if (event.defaultPrevented) return;
+      if (outgoing) retainOutgoing(outgoing.video,true);
+      else if (firefoxGuest && guestDirectory()) {
+        // The visible player can still be in the incoming Flutter slot.
+        const row = homeRow(visibleGuest || selectedByFlutter || state?.selected);
+        if (!publicClip(row)) return;
+        const video = visiblePlayer(row);
+        if (video?.readyState >= 2 && !video.seeking && !video.dataset.guestSeeking &&
+            !video.error && Number.isFinite(video.currentTime)) lastGuestTime.set(video,video.currentTime);
+      } else if (!scope && !owner) reloadPlayer?.ontimeupdate?.();
+    },{signal:events.signal});
+  }
+  function releaseFinalPlayer(video) {
+    if (!video.isConnected) return discardVideo(video);
+    if (!webKitFrame()) return;
+    // WebKit can dispatch pagehide before it hides the old document.
+    // A hidden tab by itself is never permission to discard the source.
+    const source = video.src;
+    const release = () => {
+      if (!document.hidden) return;
+      if (outgoing?.video === video) dropOutgoing();
+      if (video.src !== source) return;
+      video.pause();
+      discardVideo(video);
+    };
+    if (document.hidden) release();
+    else document.addEventListener('visibilitychange',release,{once:true});
+  }
   window.addEventListener('pagehide', event => {
+    cancelGuestReturn();
+    finishWheelPreview();
+    if (event.persisted && (!scope || safariHome)) dropOutgoing();
+    cancelFrameCapture();
     if (!event.persisted && scope && foreground() && owner && state?.active &&
         owner === window.hauauAvatarViewer?.() && owner === account() && allowed() && navigator.onLine) {
       try {
@@ -2311,14 +3813,37 @@
     if (scope || avatarRoute()) handoffRail();
     closeRailViewer();
     if ((scope || avatarRoute()) && !event.persisted) {
-      events?.abort(); // visibilitychange can fire after pagehide.
-      // The browser releases the outgoing document. Tearing down its visible
-      // decoder here would blank the last frame before the new document paints.
-      port?.postMessage({type:'close', returningFromShare:!!shareReturn});
-      port?.close();
-      releaseSuccessor();
-    } else if (!(event.persisted && shareReturn)) disconnect(!!shareReturn);
-  }, {capture:!scope, signal:events?.signal});
+      pendingPlayer?.stop();
+      events.abort(); // visibilitychange can fire after pagehide, also for guests.
+      cancelColdFrame();
+      takeHomeClip(null);
+      // The final checkpoint and handoff are complete. Leave the last
+      // painted video in the DOM without retaining the visit through it.
+      if (outgoing && (outgoing.video !== reloadPlayer || !reloadPlayer.isConnected)) dropOutgoing();
+      if (reloadPlayer) releaseFinalPlayer(detachPlayer());
+      if (mediaOwner) window.hauauHeroMedia?.watch(mediaOwner, null);
+      if (state?.revision) discardFeedUpcoming(api,state.revision,releaseFinalPlayer);
+      releaseLoginVideos(pendingLogin);
+      for (const video of preparedNeighbors.values()) releaseFinalPlayer(video);
+      for (const video of recentVideos.values()) releaseFinalPlayer(video);
+      preparedNeighbors.clear();
+      recentVideos.clear();
+      guestPositions.clear();
+      closeFeedConnection(!!shareReturn);
+      listeners.clear();
+      // These references otherwise retain the worker's Blob, session image
+      // and gallery object URLs in a discarded document. BFCache skips this.
+      for (const url of gallery.keys()) dropPhoto(url);
+      clearReloadPhoto();
+      clearPoster();
+      homePortraits.clear();
+      earlyRailImage = earlyImage = galleryThumb = thumb = null;
+      state = resume = media = nextPage = null;
+    } else if (!(event.persisted && shareReturn)) {
+      interruptedGuestStart = event.persisted && !!port && !listeners.size && guestDirectory();
+      disconnect(!!shareReturn);
+    }
+  }, {capture:!scope, signal:events.signal});
   if (scope) window.addEventListener('storage', event => {
     if (viewerPort && (!event.key || event.key === 'hauau.profile.login.' + project) &&
         avatarPlayback.login(project) !== viewerPort.login) {
@@ -2327,13 +3852,26 @@
     }
   }, {signal:events.signal});
   if (scope) window.addEventListener('hashchange', () => {
-    if (!foreground()) closeRailViewer();
+    if (!foreground()) {
+      if (safariHome) finishWheelPreview();
+      dropOutgoing();
+      closeRailViewer();
+    }
   }, {signal:events.signal});
-  window.addEventListener('offline', fallback, {signal:events?.signal});
-  window.addEventListener('storage', event => { if (!allowed()) fallback(); }, {signal:events?.signal});
+  if (!scope) window.addEventListener('hashchange', () => {
+    if (!guestDirectory()) {
+      cancelGuestReturn();
+      finishWheelPreview();
+      dropOutgoing();
+    }
+    else if (state?.revision && !mediaOwner) updatePreviews();
+  }, {signal:events.signal});
+  navigator.serviceWorker?.addEventListener?.('controllerchange',updatePreviews,{signal:events.signal});
+  window.addEventListener('offline', fallback, {signal:events.signal});
+  window.addEventListener('storage', event => { if (!allowed()) fallback(); }, {signal:events.signal});
   // Release speculative work when the landing route resolves to a member area.
   setTimeout(() => { if (!listeners.size && port && !shell()) { disconnect(); store(null); } }, 30000);
-  window.addEventListener('online', () => { failed = false; }, {signal:events?.signal});
+  window.addEventListener('online', () => { failed = false; }, {signal:events.signal});
   window.addEventListener('pageshow', event => {
     if (!event.persisted) return;
     const returned = shareReturn;
@@ -2342,7 +3880,9 @@
       if (!allowed() || !navigator.onLine) fallback();
       returned();
     } else if (listeners.size) fallback();
-  }, {signal:events?.signal});
+    else if (interruptedGuestStart && guestDirectory() && shell()) open();
+    interruptedGuestStart = false;
+  }, {signal:events.signal});
   }
   const currentVisit = id => {
     const scope = visibleScope();
@@ -2420,11 +3960,27 @@
     currentVisit(id)?.TakeToolbarAction(ready,!!document.querySelector('#home-start:not([data-owner-avatar])')) || '';
   window.hauauPendingHomeMedia = (id, photos, scope = '/home', settled = false) =>
     visits.get(scope)?.PendingHomeMedia(id, photos, settled);
+  window.hauauCanResumePlayer = video => visits.get(visibleScope())?.CanResumePlayer(video) === true;
   window.hauauReadyHomeClip = (id, epoch) => visits.get('/home')?.ReadyHomeClip(id,epoch) || null;
   window.hauauAcceptedOwnerListVideo = (viewer,id,url,scope,preparedScope) => {
     if (scope !== visibleScope() || (scope !== '/home' && scope !== id) || (preparedScope && preparedScope !== scope)) return false;
     return visits.get(preparedScope === id ? id : '/home')?.AcceptListClip(viewer,id,url) === true;
   };
+  if (prepareReload && performance.getEntriesByType('navigation')[0]?.type === 'reload') {
+    window.hauauTakeGuestWheel = (id,epoch) => visits.get('')?.TakeGuestWheel?.(id,epoch) || 0;
+  }
+  if (avatarPlayback.desktopSafari) {
+    window.hauauCancelGuestWheel = () => visits.get('')?.CancelGuestWheel();
+    window.hauauWheelVideoLoading = (id,viewer) =>
+      visits.get(viewer ? '/home' : '')?.WheelVideoLoading?.(id,viewer) ?? false;
+    window.hauauHomeWheelReady = (id,epoch,url,viewer) =>
+      visits.get('/home')?.GuestWheelReady?.(id,epoch,url,viewer) ?? null;
+    window.hauauCancelHomeWheel = () => visits.get('/home')?.CancelGuestWheel?.();
+  }
+  if (avatarPlayback.desktopSafari || (desktopBlinkReload && performance.getEntriesByType('navigation')[0]?.type === 'reload')) {
+    window.hauauGuestWheelReady = (id,epoch,url) =>
+      visits.get('')?.GuestWheelReady?.(id,epoch,url) ?? null;
+  }
   window.hauauGuestReloadPlayer = (id,url,scope) => {
     if (scope && scope !== visibleScope()) {
       const home = visits.get('/home');

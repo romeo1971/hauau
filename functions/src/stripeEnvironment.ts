@@ -47,7 +47,7 @@ export function checkoutBelongsHere(successUrl: string | null, project = activeP
 
 export async function ownsStripeSession(session: Stripe.Checkout.Session, stripe: Stripe, account?: string) {
   const md = session.metadata;
-  if (!md || !['credits_purchase','storage_subscription','media_purchase','campaign_cart','hauau_promotion'].includes(md.type)) {
+  if (!md || !['credits_purchase','storage_subscription','media_purchase','campaign_cart','hauau_promotion','ghost_cash'].includes(md.type)) {
     return false;
   }
   if (account) {
@@ -62,6 +62,16 @@ export async function ownsStripeSession(session: Stripe.Checkout.Session, stripe
     return expected === session.id;
   }
   const url = session.success_url || (await stripe.checkout.sessions.retrieve(session.id)).success_url;
+  if (md.type === 'ghost_cash') {
+    if (!/^[a-f0-9]{64}$/.test(md.orderKey || '')) return false;
+    const order = await firestore().collection('ghostCashOrders').doc(md.orderKey).get();
+    if (!order.exists || !order.get('origin') ||
+        url !== order.get('origin') + '/ghost-return.html?order=' + order.id) return false;
+    // A signed event can arrive before checkout creation returns. Only the
+    // exact local order may claim it, even in a shared Stripe sandbox.
+    const expected = order.get('session');
+    return expected ? expected === session.id : checkoutBelongsHere(url);
+  }
   if (checkoutBelongsHere(url)) return true;
   // A legacy custom return domain can have changed since checkout. Use the original local order.
   // The other project's canonical URL is unambiguous, even for early purchases without an order document.
@@ -70,7 +80,6 @@ export async function ownsStripeSession(session: Stripe.Checkout.Session, stripe
   if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return false;
   const db = firestore();
   switch (md.type) {
-    case 'ghost_cash': return (await db.collection('ghostCashOrders').doc(id).get()).exists;
     case 'media_purchase': return (await db.collection('mediaCheckoutOrders').doc(id).get()).exists;
     case 'campaign_cart': return (await db.collection('campaignMediaOrders').doc(id).get()).exists;
     case 'hauau_promotion': return (await db.collection('promotionPayments').doc(id).get()).exists;

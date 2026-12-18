@@ -1,3 +1,4 @@
+import {accountDeletionPending} from './stripeAccountOwner';
 import * as admin from 'firebase-admin';
 import * as functions from 'firebase-functions/v1';
 import Stripe from 'stripe';
@@ -61,12 +62,35 @@ type Cart={lines:Line[];minimumFeeCents?:number;musicRightsChecked?:true;connect
 async function receiptFor(tx:FirebaseFirestore.Transaction,uid:string,item:Line){
   return scopedReceipt(tx,userRef(uid).collection('purchased_media'),item.key,item.documentId,item.sourceCreated,[],item.sourceCreatedAt);
 }
-async function checkRecent(tx:FirebaseFirestore.Transaction,uid:string,line:Line,receipt:FirebaseFirestore.DocumentSnapshot|undefined,confirmed:boolean){
-  if(confirmed)return;
-  const recent=await tx.get(userRef(uid).collection('recentCampaignPurchases').doc(sourceVersion(line)));
-  const purchase=receipt?.get('purchasedAt');
+async function purchaseFor(tx:FirebaseFirestore.Transaction,uid:string,offer:MediaOffer,receipt:FirebaseFirestore.DocumentSnapshot){
+  if(receipt.exists)return receipt;
+  const legacy=await tx.get(userRef(uid).collection('purchased_media').doc(offer.mediaId));
+  return await legacyOwnership(tx,legacy,offer,true)?legacy:receipt;
+}
+async function recentPurchase(tx:FirebaseFirestore.Transaction,uid:string,line:Line,receipt:FirebaseFirestore.DocumentSnapshot){
+  const version=sourceVersion(line);
+  const recent=await tx.get(userRef(uid).collection('recentCampaignPurchases').doc(version));
+  const purchase=receipt.get('purchasedAt');
   const time=Math.max(Number(recent.get('paidAt'))||0,typeof purchase==='number'?purchase:purchase?.toMillis?.()||0);
-  if(time>Date.now()-300000)throw new functions.https.HttpsError('already-exists','Vor weniger als fünf Minuten gekauft.',{reason:'recent_purchase',name:line.mediaName});
+  if(time<=Date.now()-300000)return;
+  // A second sale can have the same timestamp. The marker revision also changes
+  // when another copy is granted without replacing the canonical receipt.
+  const prior=mediaKey([uid,version,String(time),receipt.id,receipt.get('transactionId')??'',
+    String(recent.updateTime?.seconds),String(recent.updateTime?.nanoseconds)]);
+  return {version,paidAt:time,prior};
+}
+type RecentPurchase=Awaited<ReturnType<typeof recentPurchase>>;
+function requireConfirmed(items:Line[],recent:Map<string,RecentPurchase>,scope:string,currency:string,confirmed:string[]){
+  // Read each prior purchase once but confirm every billable placement.
+  const lines=items.flatMap(item=>{
+    const previous=recent.get(item.key);
+    if(!previous)return [];
+    const {prior,version,paidAt}=previous,position=item.position??null,unit=item.unit;
+    const confirmation=mediaKey([scope,prior,String(position),String(unit),currency]);
+    return confirmed.includes(confirmation)?[]:[{name:item.mediaName,position,version,unit,currency,paidAt,confirmation}];
+  });
+  if(lines.length)throw new functions.https.HttpsError('already-exists','Vor weniger als fünf Minuten gekauft.',
+    {reason:'recent_purchase',name:lines[0].name,lines});
 }
 function checkoutBase(){
   return (process.env.APP_URL||'https://'+activeProjectId()+'.web.app').replace(/\/$/,'');
@@ -123,7 +147,13 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
   // Keep the original signature for clients resuming an existing checkout without positions.
   const signature=mediaKey([campaign?.id??'avatar-guest',method,...inputs.map(i=>i.bundleId?JSON.stringify(['bundle',i.avatarId,i.bundleId,i.revision,i.amount,i.currency,i.expectedCredits,i.sellerRevision,i.deliveryConsent]):JSON.stringify([i.avatarId,i.documentId,i.mediaType,i.mediaId,
     i.amount,i.currency,i.expectedCredits,i.sellerRevision,i.deliveryConsent,...(positioned?[i.position,i.version]:[]),...(avatarCheckout?[i.playlistId,i.itemId]:[]),...(i.campaignId?[i.campaignId]:[]),...(i.timelineVersion?[i.timelineVersion]:[])]))]);
+  // Stripe allocates a fresh child ID during each preview. Bind consent to
+  // the stable parent attempt, including the displayed conversion, instead.
+  const repeatScope=mediaKey([control?.id??ref.id,signature,control?.price?.quoteId??'']);
+  const confirmed=campaign?data.repeatConfirmations??[]:[];
+  if(!Array.isArray(confirmed)||confirmed.length>inputs.length||!confirmed.every(validKey))throw fail('Ungültige Kaufbestätigung.');
   const cart=await db().runTransaction(async tx=>{
+    if(uid && !control?.quoteOnly && await accountDeletionPending(tx,uid))throw fail('Konto nicht verfügbar.');
     const old=(await tx.get(ref)).data() as Cart|undefined;
     if(old){
       if(old.basketId!==control?.id||old.signature!==signature||old.campaign!==(campaign?.id??null)||old.uid!==(uid||null)||
@@ -147,7 +177,7 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     if(count>=30)throw new functions.https.HttpsError('resource-exhausted','Bitte später erneut versuchen.');
     const expiresTomorrow=Date.now()+86400000;
     let deadline=campaign?Math.min(expiresTomorrow,(await tx.get(campaign)).data()?.end||0):expiresTomorrow;
-    const lines:Line[]=[],keys=new Set<string>();
+    const lines:Line[]=[],keys=new Set<string>(),recent=new Map<string,RecentPurchase>();
     const sellerProfiles=new Map<string,FirebaseFirestore.DocumentSnapshot>();
     const expanded:{offer:MediaOffer;input:any;inputIndex:number;bundle?:BundleLine}[]=[],bundles=new Set<string>(),bundleFiles=new Set<string>();
     for(const [inputIndex,input] of inputs.entries()){
@@ -216,16 +246,16 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
         ...(externalOriginal&&{externalOriginal:true as const}),stage:mediaKey([ref.id,offer.key]),generation,unit:price&&unit?price.chargeMinor:unit,consent};
       if(uid&&!existing){
         if(!bundle){
-          const owned=await receiptFor(tx,uid,line),legacy=await tx.get(userRef(uid).collection('purchased_media').doc(line.mediaId));
-          const purchase=owned.exists?owned:await legacyOwnership(tx,legacy,offer,true)?legacy:undefined;
-          if(signedCart&&purchase?.exists)throw new functions.https.HttpsError('already-exists','Dieses Medium gehört dir bereits.');
-          await checkRecent(tx,uid,line,purchase,data.confirmRepeat===true);
+          const purchase=await purchaseFor(tx,uid,offer,await receiptFor(tx,uid,line));
+          if(signedCart&&purchase.exists)throw new functions.https.HttpsError('already-exists','Dieses Medium gehört dir bereits.');
+          if(campaign||data.confirmRepeat!==true)recent.set(line.key,await recentPurchase(tx,uid,line,purchase));
         }
         if(await currentOrder(tx,uid,offer))throw fail('Für dieses Medium ist bereits ein Checkout offen.');
       }
       lines.push(line);
     }
     const currency=method==='credits'?'eur':(control?.price?.chargeCurrency||lines.find(l=>l.unit)?.currency||lines[0].currency);
+    requireConfirmed(lines,recent,repeatScope,method==='credits'?'credits':currency,confirmed);
     if(method==='stripe'&&!control?.price&&lines.some(l=>l.unit&&l.currency!==currency))throw fail('Für eine Kartenzahlung müssen die Medien dieselbe Währung haben.');
     const subtotal=lines.reduce((sum,l)=>sum+l.unit,0),expires=Math.floor(deadline/1000);
     if(method==='stripe'&&currency==='eur'&&subtotal<50)throw fail('Kartenzahlung ist ab 0,50 € Warenwert möglich.');
@@ -314,8 +344,13 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
     await db().runTransaction(async tx=>{
       const state=(await tx.get(ref)).data() as Cart, buyer=await tx.get(userRef(uid!));
       if(state.state==='paid')return;
-      if(!buyer.exists||state.state!=='open'||Date.now()/1000>=state.expires)throw fail('Konto oder Angebot nicht verfügbar.');
+      if(!buyer.exists||state.state!=='open'||Date.now()/1000>=state.expires||await accountDeletionPending(tx,uid!))throw fail('Konto oder Angebot nicht verfügbar.');
       const verifiedBundles=new Map<number,Awaited<ReturnType<typeof readAvatarBundle>>>();
+      const recent=new Map<string,RecentPurchase>(),reads=new Map<string,ReturnType<typeof receiptFor>>();
+      const receipts=await Promise.all(state.lines.map(line=>{
+        if(!reads.has(line.key))reads.set(line.key,receiptFor(tx,uid!,line));
+        return reads.get(line.key)!;
+      }));
       for(const [i,line] of state.lines.entries()){
         if(line.bundle){
           const member=line.bundle,input=inputs[member.inputIndex];
@@ -346,12 +381,12 @@ export async function startCampaignCart(uid:string|undefined,data:any,client:()=
         if(offer.sellerId!==line.sellerId||await currentOrder(tx,uid!,offer))throw fail('Angebot geändert.');
         const seller=await tx.get(userRef(line.sellerId));
         if(line.unit){requireReadySeller(seller.data(),offer);quotedSeller(seller.data(),input.sellerRevision);}
-      }
-      const receipts=await Promise.all(state.lines.map(l=>receiptFor(tx,uid!,l)));
-      for(const [i,line] of state.lines.entries())if(!line.bundle){
         if(signedCart&&receipts[i].exists)throw new functions.https.HttpsError('already-exists','Dieses Medium gehört dir bereits.');
-        await checkRecent(tx,uid!,line,receipts[i],data.confirmRepeat===true);
+        if(recent.has(line.key))continue;
+        const purchase=campaign?await purchaseFor(tx,uid!,offer,receipts[i]):receipts[i];
+        if(campaign||data.confirmRepeat!==true)recent.set(line.key,await recentPurchase(tx,uid!,line,purchase));
       }
+      requireConfirmed(state.lines,recent,repeatScope,'credits',confirmed);
       const sellers=await tx.getAll(...[...new Set(state.lines.map(l=>l.sellerId))].map(userRef));
       const balances=new Map<string,FirebaseFirestore.DocumentData>();
       const creditFees=state.total&&state.creditCartFeePolicy?allocateCreditCartFees(state.lines.flatMap((l,i)=>l.unit?[{id:String(i),amountMinor:l.unit}]:[])):null;
@@ -745,8 +780,11 @@ async function reconcileKnownCartSession(key:string,order:Cart,stripe:Stripe){
   if(session.status==='expired'||session.payment_status==='paid'||(order.platformPrice||order.challengeDirectCart)&&session.status==='complete')await settleCampaignCart(session,stripe,false,order.stripeAccount);
 }
 export const campaignMediaCheckout=functions.runWith({timeoutSeconds:240}).https.onCall(async(data,ctx)=>{
+  const uid=ctx.auth?.token?.firebase?.sign_in_provider==='anonymous'?undefined:ctx.auth?.uid;
+  const campaignStart=data?.action==='start'||data?.source==='campaign'&&['basketQuote','basketStart'].includes(data.action);
+  if((campaignStart||data?.expectedBuyer!==undefined)&&data.expectedBuyer!==(uid??null))
+    throw new functions.https.HttpsError('permission-denied','Das Konto hat sich geändert. Bitte öffne die Kasse erneut.');
   if(data?.action==='basketQuote'||data?.action==='basketStart'||data?.action==='basketNext'){
-    const uid=ctx.auth?.token?.firebase?.sign_in_provider==='anonymous'?undefined:ctx.auth?.uid;
     return checkoutBasket(uid,data,getMediaStripe,ctx.rawRequest.ip??'unknown',ctx.rawRequest.get('origin'),
       (buyer,input,client,ip,origin,control)=>startCampaignCart(buyer,input,client,ip,origin,control,
         buyer&&buyer===ctx.auth?.uid?confirmedOrderAddress(ctx.auth.token):undefined));
@@ -811,16 +849,24 @@ export const campaignMediaCheckout=functions.runWith({timeoutSeconds:240}).https
   if(data?.action==='library'){
     if(!ctx.auth)throw new functions.https.HttpsError('unauthenticated','Bitte anmelden.');
     const user=await admin.auth().getUser(ctx.auth.uid),orders=db().collection('campaignMediaOrders');
-    const owned=await orders.where('claimedBy','==',user.uid).get();
-    const signed=await orders.where('uid','==',user.uid).get();
-    const guest=user.emailVerified&&user.email?await orders.where('emailKey','==',mailHash(user.email)).get():null;
-    const docs=new Map([...owned.docs,...signed.docs,...(guest?.docs||[])].map(doc=>[doc.id,doc]));
+    const {Filter,FieldPath}=admin.firestore;
+    const filters=[Filter.where('claimedBy','==',user.uid),Filter.where('uid','==',user.uid)];
+    if(user.emailVerified&&user.email)filters.push(Filter.where('emailKey','==',mailHash(user.email)));
+    const pageSize=25;
+    let query=orders.where(Filter.or(...filters)).orderBy(FieldPath.documentId()).limit(pageSize+1).select('state','claimedBy','uid');
+    if(data.after!=null){
+      if(!validKey(data.after))throw fail('Ungültige Seite.');
+      query=query.startAfter(data.after);
+    }
+    // Advance on scanned orders even when a whole page is pending or bound
+    // to another owner. The disjunction deduplicates all three access paths.
+    const page=await query.get();
     const result=[];
-    for(const doc of docs.values()){
+    for(const doc of page.docs.slice(0,pageSize)){
       const bound=doc.get('claimedBy')||doc.get('uid');
       if(doc.get('state')==='paid'&&(!bound||bound===user.uid))result.push(await claimCart(user.uid,doc.id,user.emailVerified?user.email:undefined));
     }
-    return {orders:result};
+    return {orders:result,after:page.size>pageSize?page.docs[pageSize-1].id:null};
   }
   if(data?.action==='claim'){
     if(!ctx.auth)throw new functions.https.HttpsError('unauthenticated','Bitte im hauau-Konto anmelden.');
@@ -836,7 +882,5 @@ export const campaignMediaCheckout=functions.runWith({timeoutSeconds:240}).https
     return {paid:status==='paid',expired:status==='expired',review:status==='review',...(status==='expired'&&declinedMediaReason(saved.get('reason'))),...(saved.get('reason')==='music_review'&&{refundStatus:saved.get('refundStatus')||'pending'})};
   }
   if(!['start','startAvatarGuest','startAvatarBundle','startAvatarCart'].includes(data?.action))throw fail('Unbekannte Aktion.');
-  const anonymous=ctx.auth?.token?.firebase?.sign_in_provider==='anonymous';
-  const uid=anonymous?undefined:ctx.auth?.uid;
   return startCampaignCart(uid,data,getMediaStripe,ctx.rawRequest.ip,ctx.rawRequest.get('origin'),undefined,confirmedOrderAddress(ctx.auth?.token));
 });

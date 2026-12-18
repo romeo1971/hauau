@@ -28,6 +28,7 @@ import 'circles_screen.dart';
 import 'ghost_labels_screen.dart';
 import '../widgets/timeline_cart_sheet.dart';
 import '../widgets/chat_hero_video.dart';
+import '../widgets/hero_sound_button.dart';
 import '../widgets/guest_avatar_discovery.dart';
 import '../widgets/home_tab_bar.dart';
 import '../services/hero_media_preference.dart';
@@ -56,6 +57,42 @@ export '../widgets/home_directory_intro.dart' show HomeDirectoryIntro;
 part 'explore_avatar_card.dart';
 
 /// Entdecken Screen - Öffentliche Avatare im Feed-Style
+class _DelayedGuestStatus extends StatefulWidget {
+  const _DelayedGuestStatus();
+
+  @override
+  State<_DelayedGuestStatus> createState() => _DelayedGuestStatusState();
+}
+
+class _DelayedGuestStatusState extends State<_DelayedGuestStatus> {
+  late final Timer timer;
+  bool waiting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    timer = Timer(
+      const Duration(milliseconds: 1200),
+      () => setState(() => waiting = true),
+    );
+  }
+
+  @override
+  void dispose() {
+    timer.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => waiting
+      ? Center(
+          child: Text(
+            context.watch<LocalizationService>().t('creatorAd.loading'),
+          ),
+        )
+      : const SizedBox.expand();
+}
+
 class ExploreScreen extends StatefulWidget {
   final ValueNotifier<String?>? circleAvatar;
   final Function(String avatarId)? onCurrentAvatarChanged;
@@ -125,6 +162,11 @@ class ExploreScreenState extends State<ExploreScreen> {
   var _homeScaffold = GlobalKey<ScaffoldState>();
   String? _directGuestScope;
   final _feedClips = Expando<PublicFeedClip>();
+  // Only a frame signal. Never retain a decoded fallback image here.
+  final _guestFallbackFrame = Expando<(int, String?)>();
+
+  String? _feedImageUrl(AvatarData row) =>
+      _currentImage[row.id] ?? row.imageUrls.firstOrNull ?? row.avatarImageUrl;
   AvatarData? _visibleClipRow;
   var _heroPlayback = Expando<(String?, bool)>();
   (String, String?)? _videoAwaitingPhoto;
@@ -282,6 +324,18 @@ class ExploreScreenState extends State<ExploreScreen> {
   String? _currentAvatarId;
   List<AvatarData> _cachedAvatars = [];
   HeroVideoCache? get _feedVideos => widget.videos ?? _guestVisit?.videos;
+  PrivateFeedSwipePreviewState? _privateWheel;
+
+  bool _keepSwipePlayer(String id, String url) =>
+      (_incomingHomeAvatar != null || !web.hasHomeStart) &&
+      _feedVideos?.isDisplayed(id, url) == true;
+
+  void _cancelHomeWheel() {
+    _privateWheel?.cancelHomeWheel();
+    _privateWheel = null;
+    web.cancelHomeWheel();
+    (widget.videos ?? _directVisit?.videos)?.cancelHomeWheel();
+  }
 
   final _heroWindow = FeedHeroWindow<_UpcomingHero>();
   final _countWindow = FeedCountWindow();
@@ -337,6 +391,7 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   void _adoptPreparedPrivate(String id) {
+    _privateWheel = null;
     _startupPrivateMedium = null;
     if (_selectedPreviewId == id && _selectedPreview?.available == true) return;
     _releaseSelectedPreview();
@@ -492,7 +547,10 @@ class ExploreScreenState extends State<ExploreScreen> {
       }
       if (!mounted || !current() || row == null || row.isPublic != true) return;
       final visit = _guestVisit;
-      if (photo != null && photo.isNotEmpty) {
+      if (photo != null &&
+          photo.isNotEmpty &&
+          (visit == null ||
+              visit.needsGalleryPhoto(row, photos: _showsPhotos(row)))) {
         unawaited(
           visit?.precacheGalleryPhoto(
                 context,
@@ -752,7 +810,8 @@ class ExploreScreenState extends State<ExploreScreen> {
                 return;
               }
             } finally {
-              if (!identical(_selectedPreview, prepared)) prepared.finishSwipe();
+              if (!identical(_selectedPreview, prepared))
+                prepared.finishSwipe();
             }
           }
           if (!current()) return;
@@ -777,23 +836,23 @@ class ExploreScreenState extends State<ExploreScreen> {
       final rows = targetRow != null
           ? [targetRow]
           : _cachedAvatars.isNotEmpty
-              ? _cachedAvatars
-              : _publicProfiles.initialData ??
-                    await _publicProfiles.results
-                        .timeout(const Duration(seconds: 8))
-                        .firstWhere((rows) => rows != null);
+          ? _cachedAvatars
+          : _publicProfiles.initialData ??
+                await _publicProfiles.results
+                    .timeout(const Duration(seconds: 8))
+                    .firstWhere((rows) => rows != null);
       if (!current() || rows == null || rows.isEmpty) return;
-      final id = targetId ??
+      final id =
+          targetId ??
           _currentAvatarId ??
           _restoreAvatarId ??
           _guestVisit?.avatarId;
       final row = rows.where((row) => row.id == id).firstOrNull ?? rows.first;
       if (row.isPublic != true) return;
       final photos = _showsPhotos(row);
-      final decoded = photos ? null : web.readyHomeClip(
-        row.id,
-        row.publicationEpoch,
-      );
+      final decoded = photos
+          ? null
+          : web.readyHomeClip(row.id, row.publicationEpoch);
       if (decoded != null) {
         _clipFor(row).remember(decoded);
         return;
@@ -977,6 +1036,12 @@ class ExploreScreenState extends State<ExploreScreen> {
 
   (String?, DateTime?, bool)? _observedAccount;
 
+  String _homeLogin(OwnerLogin owner) => jsonEncode({
+    'project': owner.project,
+    'uid': owner.uid,
+    'login': owner.login,
+  });
+
   // PageController für persistente Scroll-Position
   late PageController _pageController;
   String? _incomingHomeAvatar;
@@ -1028,7 +1093,8 @@ class ExploreScreenState extends State<ExploreScreen> {
         row.isPublic != true &&
         (_pendingHomeId == row.id ||
             _homePrivateCards.containsKey(row.id) ||
-            (_selectedPreviewId == row.id && _selectedPreview?.available == true));
+            (_selectedPreviewId == row.id &&
+                _selectedPreview?.available == true));
     if (!private && row.isPublic != true) return null;
     final changed =
         _visibleHomePageId != row.id ||
@@ -1329,7 +1395,7 @@ class ExploreScreenState extends State<ExploreScreen> {
         : const [];
     _homePrivateStorageKey =
         widget.inHomeNavigation && owner != null && user?.isAnonymous == false
-        ? 'hauau.home.private.${jsonEncode({'project': owner.project, 'uid': owner.uid, 'login': owner.login})}'
+        ? 'hauau.home.private.${_homeLogin(owner)}'
         : null;
     _restorePrivateHome = _homePrivateStorageKey == null
         ? null
@@ -1997,7 +2063,11 @@ class ExploreScreenState extends State<ExploreScreen> {
                           )
                         : context.watch<LocalizationService>().t(
                             'avatars.errorLoad',
-                            params: {'msg': '${snapshot.error}'},
+                            params: {
+                              'msg': context.watch<LocalizationService>().t(
+                                'campaignShop.retryTranslation',
+                              ),
+                            },
                           ),
                   ),
                   IconButton(
@@ -2027,11 +2097,20 @@ class ExploreScreenState extends State<ExploreScreen> {
           final id = widget.initialAvatarId;
           if (widget.publicEntry &&
               id != null &&
-                !widget.ownerPreview &&
-                (widget.favoriteSwipeFrame?.available == true ||
-                    PrivateAvatarScreen.hasWarmVisit(id))) {
+              !widget.ownerPreview &&
+              (widget.favoriteSwipeFrame?.available == true ||
+                  PrivateAvatarScreen.hasWarmVisit(id))) {
             finishStart();
             return _privateEntry(id);
+          }
+          // The guest worker owns the cover until it publishes a live row.
+          // Keep the Flutter loader for native visits and the worker fallback.
+          if (kIsWeb &&
+              !_signedIn &&
+              !widget.publicEntry &&
+              !widget.inHomeNavigation &&
+              web.guestOpening) {
+            return const _DelayedGuestStatus();
           }
           if (!widget.publicEntry || widget.ownerCard != null) {
             return Center(
@@ -2435,7 +2514,8 @@ class ExploreScreenState extends State<ExploreScreen> {
           }
           final rows = {
             if (current.isPublic == true ||
-                (!visible && !_hasBeenVisible &&
+                (!visible &&
+                    !_hasBeenVisible &&
                     _homePrivateCards.containsKey(current.id)))
               current.id: current,
             for (final row in next) row.id: row,
@@ -2463,7 +2543,7 @@ class ExploreScreenState extends State<ExploreScreen> {
                 ))
               return;
             Navigator.of(context).pushReplacementNamed(
-                publicFeedPath(current.id),
+              publicFeedPath(current.id),
               arguments: widget.favoriteOpening,
             );
           });
@@ -2521,11 +2601,172 @@ class ExploreScreenState extends State<ExploreScreen> {
                 _favoriteAccessSubs.keys.any(
                   (id) => _favoriteAccess[id] == null,
                 ));
+        final pageAccount = _accountVersion;
+        final homeWheel =
+            kIsWeb &&
+            personalHome &&
+            !widget.publicEntry &&
+            web.checksHomeWheelFrame;
+        final wheelOwner = homeWheel && visible ? currentOwnerLogin() : null;
+        final homeViewer = wheelOwner != null && wheelOwner.login != null
+            ? _homeLogin(wheelOwner)
+            : null;
+        final guestWheel =
+            kIsWeb &&
+            visible &&
+            !_signedIn &&
+            !widget.publicEntry &&
+            !widget.inHomeNavigation &&
+            web.checksGuestWheelFrame;
+        int? galleryProof(AvatarData row) =>
+            wheelOwner != null &&
+                directoryGallery(row) &&
+                web.supportsPrivateGallerySurface &&
+                _favoriteAccess[row.id] == 'granted'
+            ? PrivateFavoriteAccess.mediaProof(wheelOwner, row.id)
+            : null;
+        Key homePageKey(int index) {
+          final row = avatars[index];
+          return ValueKey((
+            pageAccount,
+            row.id,
+            row.isPublic,
+            row.publicationEpoch,
+          ));
+        }
+
         Widget pagedFeed(Widget currentBody) => AvatarMediaPages(
           key: personalHome || !_signedIn ? _homePagesKey : null,
           controller: _pageController,
           index: _currentPageIndex,
           itemCount: avatars.length,
+          pageKey: personalHome && kIsWeb ? homePageKey : null,
+          waitingForWheelFile:
+              homeViewer == null && !(guestWheel && web.primesGuestWheelVideo)
+              ? null
+              : (index) {
+                  final row = avatars[index];
+                  if (homeViewer != null &&
+                      directoryGallery(row) &&
+                      web.supportsPrivateGallerySurface) {
+                    if (galleryProof(row) == null) return true;
+                    return _homePreviewKeys[row.id]
+                        ?.currentState
+                        ?.waitingForFile;
+                  }
+                  if (row.isPublic != true || !row.hasFeedVideo) return false;
+                  // At gesture start the request may not have begun yet.
+                  // At the deadline only a confirmed download extends the wait.
+                  return web.wheelVideoLoading(row.id, homeViewer)
+                      ? true
+                      : null;
+                },
+          paintWheelNeighbors: homeWheel,
+          cancelWheelPreview: homeViewer == null
+              ? web.cancelGuestWheel
+              : _cancelHomeWheel,
+          wheelTarget: guestWheel || homeViewer != null
+              ? (from, to) {
+                  final row = avatars[to];
+                  if (pageAccount != _accountVersion ||
+                      _signedIn != personalHome ||
+                      _currentAvatarId != avatars[from].id ||
+                      liveVoiceChat ||
+                      (guestWheel && _prefersHeroPhotos(row)) ||
+                      _activePanel != null ||
+                      _searchOpen ||
+                      _privateOpen ||
+                      ModalRoute.isCurrentOf(context) == false) {
+                    return null;
+                  }
+                  if (homeViewer != null) {
+                    if (currentOwnerLogin() != wheelOwner) return null;
+                    if (directoryGallery(row) &&
+                        web.supportsPrivateGallerySurface) {
+                      // Keep the same wheel request through the first grant.
+                      // The frame itself must match the current proof below.
+                      final identity = (homePageKey(from), homePageKey(to));
+                      final proof = galleryProof(row);
+                      if (proof == null)
+                        return (identity: identity, ready: false);
+                      final entry = _privateSwipeMedia[row.id];
+                      final prepared = entry?.lease.active == true
+                          ? entry!.medium
+                          : null;
+                      final state = _homePreviewKeys[row.id]?.currentState;
+                      if (_privateWheel != state) {
+                        _privateWheel?.cancelHomeWheel();
+                        _privateWheel = state;
+                      }
+                      return (
+                        identity: identity,
+                        ready: state?.prepareHomeWheel(proof, prepared) == true,
+                      );
+                    }
+                  }
+                  if (row.isPublic != true || !row.hasFeedVideo) return null;
+                  final url = _heroUrl(row);
+                  final playable = _heroPlayable(row);
+                  if (homeViewer != null) {
+                    final identity = (homePageKey(from), homePageKey(to));
+                    final photos = _knownHeroPhotos(row.id);
+                    if (photos == null || _heroWrites.containsKey(row.id)) {
+                      return (identity: identity, ready: false);
+                    }
+                    if (photos ||
+                        playable == false ||
+                        _feedClips[row]?.failed == true) {
+                      _cancelHomeWheel();
+                      return (identity: identity, ready: true);
+                    }
+                    if (url == null) return (identity: identity, ready: false);
+                    if (_keepSwipePlayer(row.id, url)) {
+                      web.cancelHomeWheel();
+                      return (
+                        identity: identity,
+                        ready:
+                            _feedVideos?.prepareHomeWheel(row.id, url, row) ==
+                            true,
+                      );
+                    }
+                    // A missing JS decoder and a decoded still do not confirm
+                    // motion. Require both the lease and Flutter's matching row.
+                    return (
+                      identity: identity,
+                      ready:
+                          web.homeWheelReady(
+                                row.id,
+                                row.publicationEpoch,
+                                url,
+                                homeViewer,
+                              ) ==
+                              true &&
+                          playable == true,
+                    );
+                  }
+                  // The guest player must match the medium Flutter will
+                  // actually mount. Until then the card still shows a photo.
+                  final waitForMode =
+                      web.primesGuestWheelVideo &&
+                      (_knownHeroPhotos(row.id) == null || url == null) &&
+                      playable != false &&
+                      _feedClips[row]?.failed != true;
+                  final ready = waitForMode
+                      ? false
+                      : web.guestWheelReady(row.id, row.publicationEpoch, url);
+                  final fallback =
+                      _guestFallbackFrame[row] ==
+                      (pageAccount, _feedImageUrl(row));
+                  return (
+                    identity: (homePageKey(from), homePageKey(to)),
+                    ready:
+                        ready ??
+                        (playable == true ||
+                            (playable == false && fallback) ||
+                            _feedClips[row]?.failed == true),
+                  );
+                }
+              : null,
           scrollable: !_privateOpen,
           awaitingPreviousPage: personalHome && awaitingHomeNeighbors,
           awaitingNextPage:
@@ -2555,13 +2796,16 @@ class ExploreScreenState extends State<ExploreScreen> {
                       : null;
                 },
           onVisiblePageChanged: (i) {
-            if (!visible || _pendingHomeId != null || i >= avatars.length) return;
+            if (!visible || _pendingHomeId != null || i >= avatars.length)
+              return;
             final row = avatars[i];
             final id = row.id;
             if (personalHome) {
               if (_rememberHomePage(row) == '') {
                 _homePreviewKeys[id]?.currentState?.rememberHomeSelection();
               }
+            } else if (kIsWeb && !widget.publicEntry && !_signedIn) {
+              web.markVisibleGuestPage(id);
             }
             _showSwipeActions(id, current.id);
           },
@@ -2569,7 +2813,8 @@ class ExploreScreenState extends State<ExploreScreen> {
             if (!visible ||
                 _pendingHomeId != null ||
                 index >= avatars.length ||
-                _cachedAvatars.elementAtOrNull(index)?.id != avatars[index].id) {
+                _cachedAvatars.elementAtOrNull(index)?.id !=
+                    avatars[index].id) {
               return;
             }
             _restorePrivateHome = null;
@@ -2647,12 +2892,8 @@ class ExploreScreenState extends State<ExploreScreen> {
           final source = photos
               ? current.setupPhotoUrl
               : current.training?['heroVideoUrl'];
-            if (source == null ||
-              _ownerStorageSource(current, source)) {
-            return _privateEntry(
-              current.id,
-              ownerRow: current,
-            );
+          if (source == null || _ownerStorageSource(current, source)) {
+            return _privateEntry(current.id, ownerRow: current);
           }
         }
         return _buildFullscreenAvatarPage(
@@ -2799,6 +3040,9 @@ class ExploreScreenState extends State<ExploreScreen> {
         : privatePreview && _favoriteAccess[current.id] == 'granted'
         ? _privateOwnerPortrait(current.id)
         : null;
+    final thumbnail = portrait == null && grant?.isOwner == true
+        ? grant?.ownerThumbnail
+        : null;
     final view = grant != null
         ? _timelineFor(current, accessScope: grant.accessScope)
         : null;
@@ -2852,7 +3096,10 @@ class ExploreScreenState extends State<ExploreScreen> {
           (_) => AvatarFanclubProfile(
             avatarId: current.id,
             name: current.firstName,
-            photo: _feedPortrait(current, verifiedOwnerPhoto: portrait),
+            photo: _feedPortrait(
+              current,
+              verifiedOwnerPhoto: portrait ?? thumbnail?.value,
+            ),
             bio: current.shortBio ?? '',
           ),
           showDragHandle: true,
@@ -2886,11 +3133,16 @@ class ExploreScreenState extends State<ExploreScreen> {
           ? grant.favorite
           : _favoriteButton(current.id),
       socialButton: _buildSocialDropupButton(current.id, height: 40),
-      fanclubButton: _fanclubButton(
-        current,
-        portrait: portrait,
-        onPressed: openFanclub,
-      ),
+      fanclubButton: thumbnail == null
+          ? _fanclubButton(current, portrait: portrait, onPressed: openFanclub)
+          : ValueListenableBuilder<String?>(
+              valueListenable: thumbnail,
+              builder: (_, photo, _) => _fanclubButton(
+                current,
+                portrait: photo,
+                onPressed: openFanclub,
+              ),
+            ),
       openFanclub: openFanclub,
       openTimeline: openTimeline,
       bio: current.shortBio?.trim() ?? '',
@@ -2926,9 +3178,7 @@ class ExploreScreenState extends State<ExploreScreen> {
       final position = directory.indexWhere((row) => row.id.compareTo(id) >= 0);
       // One swipe may advance one page. A distant owner selection must
       // never cause an automatic scan through all intervening public pages.
-      if (position < 0 &&
-          !swiped &&
-          directory.length >= feedHeroCardCount) {
+      if (position < 0 && !swiped && directory.length >= feedHeroCardCount) {
         return;
       }
       index = position < 0 ? directory.length : position;
@@ -2942,40 +3192,41 @@ class ExploreScreenState extends State<ExploreScreen> {
     Widget Function(Widget)? pages,
     AvatarData? ownerRow,
   }) => PrivateAvatarScreen(
-        key: ValueKey((id, _observedAccount)),
-        id: id,
-        ownerPhotos: ownerRow != null && _heroModeReady
-            ? _showsPhotos(ownerRow)
-            : null,
-        ownerPortrait: _privateOwnerPortrait(id),
-        homePhotos: _homePrivatePhotos(id),
-        onHomeContentReady: () => _homeContentReady(id),
-        onMemberMode: (avatar, target, scope) =>
-            _toggleFeedHero(avatar, targetPhotos: target, grantScope: scope),
-        inHomeNavigation: widget.inHomeNavigation,
-        swipeFrame:
-            pages != null &&
-                id == _selectedPreviewId &&
-        _selectedPreview?.available == true &&
-        PrivateFavoriteAccess.confirmedGrant(_selectedPreview!.owner, id) != null
-            ? _selectedPreview
+    key: ValueKey((id, _observedAccount)),
+    id: id,
+    ownerPhotos: ownerRow != null && _heroModeReady
+        ? _showsPhotos(ownerRow)
+        : null,
+    ownerPortrait: _privateOwnerPortrait(id),
+    homePhotos: _homePrivatePhotos(id),
+    onHomeContentReady: () => _homeContentReady(id),
+    onMemberMode: (avatar, target, scope) =>
+        _toggleFeedHero(avatar, targetPhotos: target, grantScope: scope),
+    inHomeNavigation: widget.inHomeNavigation,
+    swipeFrame:
+        pages != null &&
+            id == _selectedPreviewId &&
+            _selectedPreview?.available == true &&
+            PrivateFavoriteAccess.confirmedGrant(_selectedPreview!.owner, id) !=
+                null
+        ? _selectedPreview
         : widget.favoriteSwipeFrame?.id == id
-            ? widget.favoriteSwipeFrame
-            : null,
+        ? widget.favoriteSwipeFrame
+        : null,
     gateWrapper: pages,
-        feedBuilder: (grant) => _buildFullscreenAvatarPage(
-          grant.isOwner && ownerRow != null
-              ? ownerRow.copyWith(
-                  firstName: grant.avatar.firstName,
-                  // The grant already resolves nickname versus first name.
-                  nickname: '',
-                  shortBio: grant.avatar.shortBio,
-                )
-              : grant.avatar,
-          grant: grant,
-          pages: pages,
-        ),
-      );
+    feedBuilder: (grant) => _buildFullscreenAvatarPage(
+      grant.isOwner && ownerRow != null
+          ? ownerRow.copyWith(
+              firstName: grant.avatar.firstName,
+              // The grant already resolves nickname versus first name.
+              nickname: '',
+              shortBio: grant.avatar.shortBio,
+            )
+          : grant.avatar,
+      grant: grant,
+      pages: pages,
+    ),
+  );
 
   void _closeSocialOverlay() => setState(() => _socialOverlayUrl = null);
 
@@ -2988,10 +3239,21 @@ class ExploreScreenState extends State<ExploreScreen> {
         return;
       final selected = _restorePrivateHome ?? _currentAvatarId;
       if (selected != null && web.isRestoringPrivateHome(selected)) return;
+      final row = _cachedAvatars.elementAtOrNull(_currentPageIndex);
+      final wheel =
+          !_signedIn &&
+              !widget.inHomeNavigation &&
+              !widget.publicEntry &&
+              row != null &&
+              row.id == selected &&
+              row.isPublic == true
+          ? web.takeGuestWheel(row.id, row.publicationEpoch)
+          : 0.0;
       if (web.finishHomeStart()) {
         _homeScaffold.currentState?.openDrawer();
-      } else if (_directVisit != null) {
-        setState(() {});
+      } else {
+        if (wheel != 0) _homePagesKey.currentState?.resumeGuestWheel(wheel);
+        if (_directVisit != null) setState(() {});
       }
     });
   }
@@ -3027,6 +3289,11 @@ class ExploreScreenState extends State<ExploreScreen> {
   }
 
   String? _feedPortrait(AvatarData avatar, {String? verifiedOwnerPhoto}) {
+    if (verifiedOwnerPhoto != null &&
+        (verifiedOwnerPhoto.startsWith('data:image/') ||
+            verifiedOwnerPhoto.startsWith('blob:'))) {
+      return verifiedOwnerPhoto;
+    }
     final url = verifiedOwnerPhoto ?? avatar.setupPhotoUrl;
     if (kIsWeb &&
         (widget.ownerPreview || verifiedOwnerPhoto != null) &&

@@ -47,6 +47,8 @@ async function fixture(){
   const storage=admin.storage().bucket(),jpeg=await require('sharp')({create:{width:4,height:4,channels:3,background:'#369'}}).jpeg().toBuffer();
   await Promise.all([storage.file(path+'photo.jpg').save(jpeg,{resumable:false}),
     storage.file(path+'book.pdf').save('%PDF-1.7\nSynthetic document without media\n%%EOF',{resumable:false})]);
+  await declareFixtureMusicRights({sellerId:owner,avatarId,documentId:'photo',mediaType:'image',
+    expectedUrl:'gs://'+bucket+'/'+path+'photo.jpg'},{kind:'noMusic'});
   await declareFixtureMusicRights({sellerId:owner,avatarId,documentId:'book',mediaType:'document',
     expectedUrl:'gs://'+bucket+'/'+path+'book.pdf'},{kind:'noMusic'});
   const act=(action,uid=owner,extra={})=>promotionAction.run({auth:uid?{uid}:undefined,data:{action,id,avatarId,...extra}});

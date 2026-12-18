@@ -2,12 +2,14 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.mediaDocuments = mediaDocuments;
 exports.updateUnchanged = updateUnchanged;
+exports.publishImageThumbnail = publishImageThumbnail;
 exports.restoreSelectedProfileCover = restoreSelectedProfileCover;
 exports.needsVideoPoster = needsVideoPoster;
 exports.attachVideoPoster = attachVideoPoster;
 exports.repairOriginalName = repairOriginalName;
 exports.repairDocumentThumbs = repairDocumentThumbs;
 exports.repairVideoDocuments = repairVideoDocuments;
+const node_crypto_1 = require("node:crypto");
 const firestore_1 = require("firebase-admin/firestore");
 const mediaDeletion_1 = require("./mediaDeletion");
 const mediaPricing_1 = require("./mediaPricing");
@@ -28,6 +30,30 @@ async function updateUnchanged(row, fields) {
         tx.update(row.ref, fields);
         return true;
     });
+}
+async function publishImageThumbnail(row, bucket, jpeg, aspectRatio) {
+    const file = bucket.file(`${row.ref.parent.path}/thumbs/${row.id}_${(0, node_crypto_1.randomUUID)()}.jpg`);
+    await file.save(jpeg, { contentType: 'image/jpeg', preconditionOpts: { ifGenerationMatch: 0 },
+        metadata: { cacheControl: 'public,max-age=31536000,immutable' } });
+    // Capture the upload response. A later metadata lookup could see a replacement.
+    const generation = file.metadata.generation;
+    let writeAttempted = false;
+    try {
+        const [thumbUrl] = await file.getSignedUrl({ action: 'read', expires: Date.now() + 365 * 24 * 3600 * 1000 });
+        return await row.ref.firestore.runTransaction(async (tx) => {
+            if (!sameVersion(row, await tx.get(row.ref)))
+                return false;
+            tx.update(row.ref, { thumbUrl, aspectRatio });
+            // A retry or a lost commit response cannot prove the first write failed.
+            writeAttempted = true;
+            return true;
+        });
+    }
+    finally {
+        if (!writeAttempted && generation) {
+            await file.delete({ ifGenerationMatch: generation, ignoreNotFound: true });
+        }
+    }
 }
 // Only the profile's ordered imageUrls represent an owner's publication choice.
 // Gallery rows and objects in Storage include paid originals and training files.
